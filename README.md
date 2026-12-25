@@ -71,6 +71,16 @@ ket sync ./src ./my-workspace
 - **Sign & verify releases offline.** `ket release sign` and `ket release verify` attest frozen Frontier snapshots using a persistent stateful hash-based **LMS** Merkle signing keypair (`.ket/lms-release-key.json`).
 - **Work with Git.** `ket git-export <src-dir> <git-dir>` exports any verified Frontier into a standard Git commit.
 
+### Signing a conflict resolution
+
+Both `ket_resolve` and `ket_resolve_superposition` require a registered actor or a valid short-lived certificate. The daemon checks node scope and network/database effects before submitting the patch.
+
+1. Send `actorId`, `nodeId` (or `symbol`), `code`, and `prepareOnly: true`. Include `cert` when using a certificate. Restricted effects also require `humanCoSignerId` and `humanCoSignature` over `canonical_human_cosign_payload(actor_id, module, code)`.
+2. Inspect the returned `unsignedPatch`, including the frontier and competing patch IDs. Deserialize it as a `CausalPatch` and sign it locally with `ket_crypto::sign_patch`.
+3. Repeat the request with `prepareOnly: false` and the returned signature as `clientSignature`. If the patch changed, review and sign a fresh proposal.
+
+Pending changes and conflicts survive restarts. Withdrawing a queued patch removes it from affected previews and clears their approvals and deployment details.
+
 ## Repository map
 
 | Path | What you’ll find |

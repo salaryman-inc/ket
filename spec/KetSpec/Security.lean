@@ -80,6 +80,23 @@ theorem admit_blocks_unauthorized_network_exfil (pol : CapabilityPolicy) (p : Si
     simp only [hfalse, Bool.not_false, ↓reduceIte] at h
     split at h <;> cases h
 
+/-- Conflict resolution must respect the same database effect gate as ordinary edits. -/
+theorem resolution_requires_db_permission (pol : CapabilityPolicy) (p : SignedPatch)
+    (node : NodeID) (contract : Contract) (body : String) (edges : List Edge) (ids : List PatchID)
+    (hOp : p.mutates = [.resolveSuperposition node contract body edges ids])
+    (hDb : edges.any (fun e => e.kind == .effect_db) = true)
+    (hDenied : pol.allowNewDbEffect = false) (hNoHuman : p.humanCoSigned = false) :
+    authorizePatch pol p ≠ .allowed := by
+  have effect : introducesEffect p .effect_db = true := by
+    simp [introducesEffect, hOp, opEdges, hDb]
+  intro h
+  unfold authorizePatch at h
+  split at h
+  · split at h <;> cases h
+  · split at h
+    · cases h
+    · simp [hDenied, hNoHuman, effect] at h
+
 /-- Theorem 7: Without human co-signature, no agent can remove or weaken a protected Frontier witness. -/
 theorem admit_protects_frontier_witnesses (pol : CapabilityPolicy) (p : SignedPatch)
     (hNoHuman : p.humanCoSigned = false)
