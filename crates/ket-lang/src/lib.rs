@@ -4,6 +4,7 @@ pub mod rust_lang;
 pub mod svelte;
 pub mod tauri_bridge;
 pub mod ts;
+pub(crate) mod ts_scope;
 
 pub use python::PythonLanguageAdapter;
 pub use registry::{
@@ -431,5 +432,65 @@ mod tests {
         assert!(fs::read_to_string(mv_out.path().join("n.ts"))
             .unwrap()
             .contains("function g("));
+    }
+
+    #[test]
+    fn scope_aware_ts_binding_preserves_shadowing_methods_templates_recursion_and_avoids_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = "\
+export const total = 100;
+export function double(total: number): number { return total * 2; }
+export function save(x: number): number { return x; }
+export class Repo { save(x: number): number { return x + 1; } }
+export function run(r: Repo): number { return r.save(1); }
+export function fact(n: number): number { if (n <= 1) return 1; return n * fact(n - 1); }
+export function tax(): number { return 5; }
+export function label(): string { return `tax=${tax()}`; }
+export const baseTax = 1;
+export function price(fee = 2): number { return baseTax + fee; }
+";
+        fs::write(dir.path().join("shop.ts"), src).unwrap();
+        let adapter = TypeScriptLanguageAdapter;
+        let graph = adapter.ingest(dir.path()).unwrap().graph;
+
+        let renamed = apply_patch_set(
+            &graph,
+            &[make_patch(
+                "p_ren",
+                "a",
+                vec![],
+                vec![
+                    GraphOp::RenameSymbol {
+                        node_id: "const_shop_total".to_string(),
+                        new_name: "grandTotal".to_string(),
+                    },
+                    GraphOp::RenameSymbol {
+                        node_id: "fn_shop_save".to_string(),
+                        new_name: "persist".to_string(),
+                    },
+                    GraphOp::RenameSymbol {
+                        node_id: "fn_shop_fact".to_string(),
+                        new_name: "factorial".to_string(),
+                    },
+                    GraphOp::RenameSymbol {
+                        node_id: "fn_shop_tax".to_string(),
+                        new_name: "levy".to_string(),
+                    },
+                    GraphOp::RenameSymbol {
+                        node_id: "const_shop_baseTax".to_string(),
+                        new_name: "fee".to_string(),
+                    },
+                ],
+            )],
+        );
+        assert!(renamed.structural_conflicts.is_empty());
+        let code = adapter.project(&renamed.graph).unwrap()[0].code.clone();
+
+        assert!(code.contains("double(total: number): number { return total * 2; }"));
+        assert!(code.contains("class Repo { save(x: number): number { return x + 1; } }"));
+        assert!(code.contains("return r.save(1);"));
+        assert!(code.contains("return n * factorial(n - 1);"));
+        assert!(code.contains("`tax=${levy()}`"));
+        assert!(code.contains("export function price(fee_1 = 2): number { return fee + fee_1; }"));
     }
 }

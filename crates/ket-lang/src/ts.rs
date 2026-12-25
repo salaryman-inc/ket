@@ -2,6 +2,7 @@ use crate::registry::{
     BoundSymbol, LanguageAdapter, LanguageBindRequest, LanguageBindResult, LanguageIngestOutput,
 };
 use crate::tauri_bridge::extract_tauri_invoke_calls;
+use crate::ts_scope::{bind_ts_body_scoped, render_ts_template_capture_safe};
 use ket_core::{
     resolve_template, Contract, Edge, EdgeKind, ExternalImport, GraphOp, ModuleName, NodeId,
     NodeKind, ProjectedAsset, ProjectedModule, SemanticGraph, SemanticNode, VerificationResult,
@@ -37,17 +38,6 @@ const SKIP_DIRS: &[&str] = &[
 const ASSET_EXTS: &[&str] = &[
     ".css", ".scss", ".json", ".mdx", ".md", ".svg", ".sql", ".txt", ".yml", ".yaml", ".toml",
     ".mjs", ".cjs", ".js", ".env",
-];
-
-const TS_KEYWORDS: &[&str] = &[
-    "as", "async", "await", "boolean", "break", "case", "catch", "class", "const", "continue",
-    "declare", "default", "delete", "do", "else", "enum", "export", "extends", "false", "finally",
-    "for", "from", "function", "if", "implements", "import", "in", "instanceof", "interface",
-    "let", "new", "null", "number", "object", "of", "private", "protected", "public", "readonly",
-    "return", "static", "string", "super", "switch", "this", "throw", "true", "try", "type",
-    "typeof", "undefined", "unknown", "var", "void", "while", "yield", "Promise", "Error", "Math",
-    "Array", "Record", "Set", "Map", "JSON", "Object", "String", "Number", "Boolean", "Date",
-    "console",
 ];
 
 #[derive(Debug, Clone)]
@@ -394,118 +384,7 @@ pub(crate) fn bind_ts_body<F>(
 where
     F: Fn(&str) -> Option<(NodeId, ModuleName, NodeKind)>,
 {
-    let bytes = body.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-    let mut last_word = String::new();
-    let mut replaced_self = false;
-    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
-    let mut edges_map: BTreeMap<(NodeId, String), Edge> = BTreeMap::new();
-    let mut bound = Vec::new();
-
-    while i < len {
-        if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
-            while i < len && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(len);
-            continue;
-        }
-        if bytes[i] == b'"' || bytes[i] == b'\'' {
-            let q = bytes[i];
-            i += 1;
-            while i < len {
-                if bytes[i] == b'\\' {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == q {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            continue;
-        }
-
-        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' || bytes[i] == b'$' {
-            let start = i;
-            while i < len
-                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
-            {
-                i += 1;
-            }
-            let word = &body[start..i];
-            let prev_ws = body[..start].trim_end();
-            let prev_char = prev_ws.as_bytes().last().copied().unwrap_or(0);
-            let next_ws = body[i..].trim_start();
-            let next_char = next_ws.as_bytes().first().copied().unwrap_or(0);
-
-            if !TS_KEYWORDS.contains(&word) {
-                if !replaced_self
-                    && word == self_name
-                    && matches!(
-                        last_word.as_str(),
-                        "function" | "const" | "let" | "var" | "class" | "interface" | "type" | "enum"
-                    )
-                {
-                    replacements.push((start, i, "@{self}".to_string()));
-                    replaced_self = true;
-                } else if prev_char != b'.'
-                    && !(next_char == b':' && prev_char != b'?')
-                {
-                    if let Some((tid, tmod, tkind)) = resolve_sym(word) {
-                        if tid != self_id {
-                            let edge_kind = if next_char == b'(' {
-                                EdgeKind::Calls
-                            } else if tkind == NodeKind::Type {
-                                EdgeKind::UsesType
-                            } else {
-                                EdgeKind::Reads
-                            };
-                            replacements.push((start, i, format!("@{{{tid}}}")));
-                            edges_map.insert(
-                                (tid.clone(), format!("{edge_kind:?}")),
-                                Edge {
-                                    to: tid.clone(),
-                                    kind: edge_kind.clone(),
-                                },
-                            );
-                            bound.push(BoundSymbol {
-                                identifier: word.to_string(),
-                                resolved_node_id: tid,
-                                resolved_module: tmod,
-                                edge_kind,
-                            });
-                        }
-                    }
-                }
-            }
-            last_word = word.to_string();
-            continue;
-        }
-        i += 1;
-    }
-
-    let mut out = String::with_capacity(body.len());
-    let mut cursor = 0;
-    for (s, e, rep) in replacements {
-        if s < cursor {
-            continue;
-        }
-        out.push_str(&body[cursor..s].replace("@{", "@@{"));
-        out.push_str(&rep);
-        cursor = e;
-    }
-    out.push_str(&body[cursor..].replace("@{", "@@{"));
-    (out, edges_map.into_values().collect(), bound)
+    bind_ts_body_scoped(body, self_id, self_name, resolve_sym)
 }
 
 fn relative_import_specifier(from_file_path: &str, to_file_path: &str) -> String {
@@ -1025,7 +904,7 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
                 sections.push(generated_imports.join("\n"));
             }
             for n in &ordered {
-                let rendered = resolve_template(&n.body, graph, Some(n))?;
+                let rendered = render_ts_template_capture_safe(&n.body, graph, n)?;
                 if let Some(trivia) = n.leading_trivia.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     sections.push(format!("{trivia}\n{}", rendered.trim()));
                 } else {
