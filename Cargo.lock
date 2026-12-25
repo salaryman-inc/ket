@@ -843,12 +843,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "ket-agent"
+version = "0.2.0"
+dependencies = [
+ "ket-core",
+ "ket-crypto",
+ "ket-lang",
+ "serde_json",
+ "ureq",
+]
+
+[[package]]
 name = "ket-cli"
 version = "0.2.0"
 dependencies = [
  "clap",
  "ctrlc",
  "hex",
+ "ket-agent",
  "ket-core",
  "ket-crypto",
  "ket-daemon",

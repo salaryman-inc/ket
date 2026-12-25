@@ -1334,15 +1334,25 @@ impl KetWorkspaceServer {
 
                 if args["prepareOnly"].as_bool() == Some(true) {
                     patch.signature = None;
+                    if args["includeBindingContext"] == true {
+                        return Ok(json!({
+                            "ok": true, "unsignedPatch": patch, "bindingGraph": bind_graph,
+                            "baseFrontier": patch.base_frontier,
+                            "tips": self.repo.tip_patch_ids_at(&patch.base_frontier),
+                            "reads": patch.read_deps,
+                        }));
+                    }
                     return Ok(json!({"ok": true, "unsignedPatch": patch}));
                 }
                 if args["clientSignature"].is_null() && key.private_key_b64.is_some() {
                     sign_patch(&mut patch, &key)?;
                 } else if !verify_patch_signature(&patch, &key) {
-                    return Ok(self.reject(
+                    let mut rejection = self.reject(
                         &actor_id,
                         "Missing or invalid ML-DSA-87 clientSignature. Retry with prepareOnly: true and sign the complete unsignedPatch using ket_crypto::sign_patch.",
-                    ));
+                    );
+                    rejection["retryPreparation"] = json!(true);
+                    return Ok(rejection);
                 }
                 self.patch_counter += 1;
                 self.remember_signer(&key);
@@ -1503,13 +1513,21 @@ impl KetWorkspaceServer {
                 }
                 if args["prepareOnly"].as_bool() == Some(true) {
                     synth_patch.signature = None;
+                    if args["includeBindingContext"] == true {
+                        return Ok(json!({
+                            "ok": true, "unsignedPatch": synth_patch, "bindingGraph": self.repo.graph,
+                            "baseFrontier": self.repo.frontier_id(), "superposition": sup,
+                        }));
+                    }
                     return Ok(json!({"ok": true, "unsignedPatch": synth_patch}));
                 }
                 if !verify_patch_signature(&synth_patch, &key) {
-                    return Ok(self.reject(
+                    let mut rejection = self.reject(
                         synth_actor,
                         "Missing or invalid ML-DSA-87 resolution signature",
-                    ));
+                    );
+                    rejection["retryPreparation"] = json!(true);
+                    return Ok(rejection);
                 }
                 self.patch_counter += 1;
                 self.remember_signer(&key);

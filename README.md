@@ -139,7 +139,7 @@ Ket syncs sibling temporary files before replacing state and syncs parent direct
 
 ## Working with ket
 
-- **Connect an agent.** Use `ket serve <src-dir> --profile agent` for a streamlined 5-verb MCP server (`ket_explore`, `ket_read`, `ket_check`, `ket_land`, `ket_resolve`) over stdio, or share `ket serve-http` over `POST /rpc`.
+- **Connect an agent.** Use `ket serve <src-dir> --profile agent` over stdio or connect to `ket serve-http` at `/mcp` with Streamable HTTP. [The agent guide](AGENTS-MCP.md) covers resource subscriptions, local signing with `ket agent-proxy`, and the Rust and TypeScript clients. The agent profile lists `ket_explore`, `ket_read`, `ket_check`, `ket_land`, and `ket_resolve`.
 - **Polyglot & Tauri-aware.** ket unifies TypeScript/TSX (Next.js App Router directives, `tsconfig.json` paths, opaque assets), Rust (`#[tauri::command]` + `rustc` witness runner), Svelte SFC (lossless markup & `<style>` CST), and Python into one semantic graph — catching cross-language Rust ↔ Svelte IPC breaks before `cargo tauri build`.
 - **Review changes together.** Auto-rebasing Preview Lenses (`preview:<slug>`) refresh automatically when `prod` advances, emit vendor-neutral deploy webhooks (`--webhook-url`), accept live preview URL callbacks (`POST /api/preview/deployment`), and promote cleanly from `dev` → `staging` → `prod`.
 - **Manage access.** [Keys and certificates](ACCESS.md) covers user-scoped private keys, actor enrollment, short-lived agent certificates, revocation and policy gates.
