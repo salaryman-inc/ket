@@ -723,4 +723,93 @@ mod tests {
         ));
         assert!(dual_ren.solve(None).advanced_patch_ids.is_empty());
     }
+
+    #[test]
+    fn partial_advance_never_commits_dangling_references() {
+        let base = SemanticGraph::new([
+            make_fn("x", "m", "x", "1"),
+            make_fn("y", "m", "y", "@{z}()"),
+            make_fn("z", "m", "z", "2"),
+        ]);
+        let patch_a = make_patch(
+            "A",
+            "a",
+            vec![GraphOp::ChangeContract {
+                node_id: "x".to_string(),
+                new_contract: Contract {
+                    signature: "() => string".to_string(),
+                    behavior_tags: vec![],
+                },
+                new_body: "'1'".to_string(),
+                new_edges: vec![],
+            }],
+        );
+        let mut patch_b = make_patch(
+            "B",
+            "b",
+            vec![GraphOp::MutateBody {
+                node_id: "y".to_string(),
+                new_body: "3".to_string(),
+                new_edges: vec![],
+            }],
+        );
+        patch_b.assumes.push(base.assume_contract("x").unwrap());
+        let mut patch_c = make_patch(
+            "C",
+            "c",
+            vec![GraphOp::RemoveNode {
+                node_id: "z".to_string(),
+            }],
+        );
+        patch_c.assumes.push(base.assume_contract("y").unwrap());
+
+        let mut repo = KetRepo::new(base, vec![]);
+        repo.submit_patch(patch_a);
+        repo.submit_patch(patch_b);
+        repo.submit_patch(patch_c);
+        let report = repo.solve(None);
+        assert_eq!(report.advanced_patch_ids, vec!["A"]);
+        let node_y = repo.graph.get_node("y").unwrap();
+        assert!(resolve_template(&node_y.body, &repo.graph, Some(node_y)).is_ok());
+        assert!(repo.graph.get_node("z").is_some());
+
+        let dep_base = SemanticGraph::new([
+            make_fn("fn_a", "m", "a", "1"),
+            make_fn("fn_util", "m", "util", "1"),
+        ]);
+        let mut held = make_patch(
+            "p_held",
+            "a",
+            vec![
+                GraphOp::AddNode {
+                    node: make_fn("fn_x", "m", "x", "1"),
+                },
+                GraphOp::RenameSymbol {
+                    node_id: "fn_a".to_string(),
+                    new_name: "a2".to_string(),
+                },
+            ],
+        );
+        held.assumes.push(Assumption::Contract {
+            node_id: "fn_util".to_string(),
+            expected_contract_hash: "stale".to_string(),
+            expected_summary: "old".to_string(),
+        });
+        let dependent = make_patch(
+            "p_dependent",
+            "b",
+            vec![GraphOp::MutateBody {
+                node_id: "fn_a".to_string(),
+                new_body: "export function @{self}() { return @{fn_x}(); }".to_string(),
+                new_edges: vec![],
+            }],
+        );
+        let mut dep_repo = KetRepo::new(dep_base, vec![]);
+        dep_repo.submit_patch(held);
+        dep_repo.submit_patch(dependent);
+        let dep_report = dep_repo.solve(None);
+        assert!(dep_report.advanced_patch_ids.is_empty());
+        let node_a = dep_repo.graph.get_node("fn_a").unwrap();
+        assert!(resolve_template(&node_a.body, &dep_repo.graph, Some(node_a)).is_ok());
+    }
 }

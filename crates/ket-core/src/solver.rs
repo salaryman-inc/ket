@@ -208,21 +208,91 @@ impl KetRepo {
             }
 
             if !res.causal_conflicts.is_empty() {
-                let conflicted_ids: BTreeSet<PatchId> =
-                    res.causal_conflicts.iter().map(|c| c.patch_id.clone()).collect();
-                let clean_subset: Vec<CausalPatch> = comp
+                let mut held_ids: BTreeSet<PatchId> = res
+                    .causal_conflicts
                     .iter()
-                    .filter(|p| !conflicted_ids.contains(&p.id))
-                    .cloned()
-                    .collect();
-                let held_subset: Vec<CausalPatch> = comp
-                    .iter()
-                    .filter(|p| conflicted_ids.contains(&p.id))
-                    .cloned()
+                    .map(|c| c.patch_id.clone())
                     .collect();
 
-                if !clean_subset.is_empty() {
+                let mut valid_partial: Option<(Vec<CausalPatch>, crate::algebra::ApplyPatchSetResult)> =
+                    None;
+
+                loop {
+                    let clean_subset: Vec<CausalPatch> = comp
+                        .iter()
+                        .filter(|p| !held_ids.contains(&p.id))
+                        .cloned()
+                        .collect();
+                    if clean_subset.is_empty() {
+                        break;
+                    }
                     let clean_res = apply_patch_set(&self.graph, &clean_subset);
+                    if clean_res.structural_conflicts.is_empty()
+                        && clean_res.superpositions.is_empty()
+                        && clean_res.causal_conflicts.is_empty()
+                    {
+                        valid_partial = Some((clean_subset, clean_res));
+                        break;
+                    }
+
+                    let prev_held_len = held_ids.len();
+                    for c in &clean_res.causal_conflicts {
+                        held_ids.insert(c.patch_id.clone());
+                    }
+                    for s in &clean_res.superpositions {
+                        for v in &s.variants {
+                            held_ids.insert(v.patch_id.clone());
+                        }
+                    }
+                    for sc in &clean_res.structural_conflicts {
+                        let mut matched_specific = false;
+                        for p in &clean_subset {
+                            let touches_conflict_node = p.mutates.iter().any(|op| {
+                                op.target_node_id() == sc.node_id
+                                    || op.edges().iter().any(|e| e.to == sc.node_id)
+                                    || match op {
+                                        crate::types::GraphOp::AddNode { node } => {
+                                            crate::graph::extract_template_refs(&node.body)
+                                                .iter()
+                                                .any(|r| r == &sc.node_id)
+                                        }
+                                        crate::types::GraphOp::MutateBody { new_body, .. }
+                                        | crate::types::GraphOp::ChangeContract {
+                                            new_body, ..
+                                        } => crate::graph::extract_template_refs(new_body)
+                                            .iter()
+                                            .any(|r| r == &sc.node_id),
+                                        crate::types::GraphOp::ResolveSuperposition {
+                                            unified_body,
+                                            ..
+                                        } => crate::graph::extract_template_refs(unified_body)
+                                            .iter()
+                                            .any(|r| r == &sc.node_id),
+                                        _ => false,
+                                    }
+                            });
+                            if touches_conflict_node {
+                                held_ids.insert(p.id.clone());
+                                matched_specific = true;
+                            }
+                        }
+                        if !matched_specific {
+                            for pid in &sc.patch_ids {
+                                held_ids.insert(pid.clone());
+                            }
+                        }
+                    }
+                    if held_ids.len() == prev_held_len {
+                        break;
+                    }
+                }
+
+                if let Some((clean_subset, clean_res)) = valid_partial {
+                    let held_subset: Vec<CausalPatch> = comp
+                        .iter()
+                        .filter(|p| held_ids.contains(&p.id))
+                        .cloned()
+                        .collect();
                     let mut combined_w = self.registered_witnesses.clone();
                     for p in &clean_subset {
                         combined_w.extend(p.witnesses.clone());
@@ -246,7 +316,10 @@ impl KetRepo {
                             causal_conflicts: res.causal_conflicts,
                             structural_conflicts: vec![],
                             verification: ver,
-                            notes: vec!["Clean patches advanced; conflicted patches held".to_string()],
+                            notes: vec![
+                                "Clean patches advanced after revalidation; conflicted patches held"
+                                    .to_string(),
+                            ],
                         });
                         continue;
                     }
