@@ -812,4 +812,42 @@ mod tests {
         let node_a = dep_repo.graph.get_node("fn_a").unwrap();
         assert!(resolve_template(&node_a.body, &dep_repo.graph, Some(node_a)).is_ok());
     }
+
+    #[test]
+    fn query_assumptions_couple_with_writers_independent_of_submission_order() {
+        let base = SemanticGraph::new([make_fn("summary", "other", "summary", "0")]);
+        let mut reader = make_patch(
+            "A",
+            "a",
+            vec![GraphOp::MutateBody {
+                node_id: "summary".to_string(),
+                new_body: "empty".to_string(),
+                new_edges: vec![],
+            }],
+        );
+        reader
+            .assumes
+            .push(base.assume_query(QueryKind::ModuleNodes, "m"));
+        let writer = make_patch(
+            "B",
+            "b",
+            vec![GraphOp::AddNode {
+                node: make_fn("x", "m", "x", "1"),
+            }],
+        );
+
+        let mut ab = KetRepo::new(base.clone(), vec![]);
+        ab.submit_patch(reader.clone());
+        ab.submit_patch(writer.clone());
+        let rep_ab = ab.solve(None);
+        assert_eq!(rep_ab.advanced_patch_ids, vec!["B"]);
+        assert_eq!(rep_ab.still_pending_patch_ids, vec!["A"]);
+
+        let mut ba = KetRepo::new(base, vec![]);
+        ba.submit_patch(writer);
+        ba.submit_patch(reader);
+        let rep_ba = ba.solve(None);
+        assert_eq!(rep_ba.advanced_patch_ids, vec!["B"]);
+        assert_eq!(rep_ba.still_pending_patch_ids, vec!["A"]);
+    }
 }

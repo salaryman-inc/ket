@@ -90,6 +90,18 @@ impl KetRepo {
                 match op {
                     crate::types::GraphOp::AddNode { node } => {
                         touched.insert(format!("ns:{}::{}", node.module, node.name));
+                        touched.insert(format!("query_mod:{}", node.module));
+                        for edge in &node.edges {
+                            match edge.kind {
+                                crate::types::EdgeKind::Implements => {
+                                    touched.insert(format!("query_impl:{}", edge.to));
+                                }
+                                crate::types::EdgeKind::Calls => {
+                                    touched.insert(format!("query_callers:{}", edge.to));
+                                }
+                                _ => {}
+                            }
+                        }
                     }
                     crate::types::GraphOp::RenameSymbol { node_id, new_name } => {
                         if let Some(existing) = graph.get_node(node_id) {
@@ -104,17 +116,66 @@ impl KetRepo {
                         node_id,
                         target_module,
                     } => {
+                        touched.insert(format!("query_mod:{target_module}"));
                         if let Some(existing) = graph.get_node(node_id) {
                             touched.insert(format!("ns:{}::{}", existing.module, existing.name));
                             touched.insert(format!("ns:{target_module}::{}", existing.name));
+                            touched.insert(format!("query_mod:{}", existing.module));
                         }
                     }
                     crate::types::GraphOp::RemoveNode { node_id } => {
                         if let Some(existing) = graph.get_node(node_id) {
                             touched.insert(format!("ns:{}::{}", existing.module, existing.name));
+                            touched.insert(format!("query_mod:{}", existing.module));
+                            for edge in &existing.edges {
+                                match edge.kind {
+                                    crate::types::EdgeKind::Implements => {
+                                        touched.insert(format!("query_impl:{}", edge.to));
+                                    }
+                                    crate::types::EdgeKind::Calls => {
+                                        touched.insert(format!("query_callers:{}", edge.to));
+                                    }
+                                    _ => {}
+                                }
+                            }
                         }
                     }
-                    _ => {}
+                    crate::types::GraphOp::MutateBody {
+                        node_id, new_edges, ..
+                    }
+                    | crate::types::GraphOp::ChangeContract {
+                        node_id, new_edges, ..
+                    }
+                    | crate::types::GraphOp::ResolveSuperposition {
+                        node_id,
+                        unified_edges: new_edges,
+                        ..
+                    } => {
+                        for edge in new_edges {
+                            match edge.kind {
+                                crate::types::EdgeKind::Implements => {
+                                    touched.insert(format!("query_impl:{}", edge.to));
+                                }
+                                crate::types::EdgeKind::Calls => {
+                                    touched.insert(format!("query_callers:{}", edge.to));
+                                }
+                                _ => {}
+                            }
+                        }
+                        if let Some(existing) = graph.get_node(node_id) {
+                            for edge in &existing.edges {
+                                match edge.kind {
+                                    crate::types::EdgeKind::Implements => {
+                                        touched.insert(format!("query_impl:{}", edge.to));
+                                    }
+                                    crate::types::EdgeKind::Calls => {
+                                        touched.insert(format!("query_callers:{}", edge.to));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
                 }
             }
             for a in &p.assumes {
@@ -123,8 +184,13 @@ impl KetRepo {
                     | Assumption::BehaviorTag { node_id, .. } => {
                         touched.insert(node_id.clone());
                     }
-                    Assumption::Query { target, .. } => {
-                        touched.insert(format!("query:{target}"));
+                    Assumption::Query { query, target, .. } => {
+                        let key = match query {
+                            crate::types::QueryKind::ModuleNodes => format!("query_mod:{target}"),
+                            crate::types::QueryKind::Implementors => format!("query_impl:{target}"),
+                            crate::types::QueryKind::Callers => format!("query_callers:{target}"),
+                        };
+                        touched.insert(key);
                     }
                 }
             }
