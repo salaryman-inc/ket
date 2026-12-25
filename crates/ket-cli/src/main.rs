@@ -155,11 +155,16 @@ fn main() {
 }
 
 fn run(cli: Cli) -> Result<(), String> {
-    if !matches!(cli.command, Commands::Serve { .. } | Commands::ServeHttp { .. } | Commands::ProbeWorker { .. }) {
+    if !matches!(
+        cli.command,
+        Commands::Serve { .. } | Commands::ServeHttp { .. } | Commands::ProbeWorker { .. }
+    ) {
         ket_daemon::workspace::use_probe_process()?;
     }
     match cli.command {
-        Commands::ProbeWorker { source, store } => return ket_daemon::workspace::run_probe_worker(&source, &store),
+        Commands::ProbeWorker { source, store } => {
+            return ket_daemon::workspace::run_probe_worker(&source, &store)
+        }
         Commands::Bridge(command) => bridge::run(command)?,
         Commands::Watch(options) => return options.run(),
         Commands::Init {
@@ -256,16 +261,20 @@ fn run(cli: Cli) -> Result<(), String> {
             );
         }
         Commands::Check { dir } => {
-            let registry = create_default_language_registry();
-            let project = registry.ingest_polyglot_repo(&dir)?;
             let result = if dir.join(".ket/config.json").is_file() {
                 let mut ws = KetWorkspaceServer::new(&dir, None, McpProfile::Full)?;
-                ws.with_snapshot(|ws| Ok(ws.verify_graph(&project.graph, &ws.repo.registered_witnesses)))?
+                ws.with_snapshot(KetWorkspaceServer::check_project)?
             } else {
+                let registry = create_default_language_registry();
+                let project = registry.ingest_polyglot_repo(&dir)?;
                 registry.verify_polyglot_graph(&project.graph, &[])?
             };
             for witness in &result.witness_results {
-                println!("{} {}", if witness.passed { "PASS" } else { "FAIL" }, witness.witness_id);
+                println!(
+                    "{} {}",
+                    if witness.passed { "PASS" } else { "FAIL" },
+                    witness.witness_id
+                );
             }
             if !result.ok {
                 let mut errors = result.type_errors;

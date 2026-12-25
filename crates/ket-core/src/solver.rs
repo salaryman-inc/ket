@@ -10,7 +10,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 pub type VerifyFn<'a> = &'a dyn Fn(&SemanticGraph, &[Witness]) -> VerificationResult;
 
 /// Verification with the exact pre-component graph and incoming signed patches.
-pub type ComponentVerifier<'a> = &'a dyn Fn(&KetRepo, &SemanticGraph, &[Witness], &[CausalPatch]) -> VerificationResult;
+pub type ComponentVerifier<'a> =
+    &'a dyn Fn(&KetRepo, &SemanticGraph, &[Witness], &[CausalPatch]) -> VerificationResult;
 
 /// First-class causal patch DAG tracking parent ancestry and per-dimension head writers.
 ///
@@ -466,7 +467,9 @@ impl KetRepo {
     /// Clean components advance immediately even if another component has a `Superposition` or `CausalConflict`.
     pub fn solve(&mut self, verifier: Option<VerifyFn<'_>>) -> SolveReport {
         match verifier {
-            Some(check) => self.solve_with_context(Some(&|_, graph, witnesses, _| check(graph, witnesses))),
+            Some(check) => {
+                self.solve_with_context(Some(&|_, graph, witnesses, _| check(graph, witnesses)))
+            }
             None => self.solve_with_context(None),
         }
     }
@@ -899,7 +902,8 @@ impl KetRepo {
                     for p in &clean_subset {
                         combined_w.extend(p.witnesses.clone());
                     }
-                    let ver = verifier.map(|v| v(self, &clean_res.graph, &combined_w, &clean_subset));
+                    let ver =
+                        verifier.map(|v| v(self, &clean_res.graph, &combined_w, &clean_subset));
                     if ver.as_ref().is_none_or(|v| v.ok) {
                         self.graph = clean_res.graph;
                         for p in &clean_subset {

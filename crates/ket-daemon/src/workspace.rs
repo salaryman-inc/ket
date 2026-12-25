@@ -1,6 +1,4 @@
 mod probes;
-pub use probes::{finality_events, run_probe_worker, use_probe_process};
-use ket_lang::suites::TestPolicy;
 use crate::object_store::ContentObjectStore;
 use crate::transaction::{revision, Transaction};
 use crate::write_atomic;
@@ -17,9 +15,11 @@ use ket_crypto::{
     KeyRegistry, LmsReleaseAttestation, LmsReleaseKeyPair, PatchLogStore, ReleaseManifest,
     ShortLivedCert,
 };
+use ket_lang::suites::TestPolicy;
 use ket_lang::{
     create_default_language_registry, LanguageBindRequest, LanguageRegistry,
 };
+pub use probes::{finality_events, run_probe_worker, use_probe_process};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha512};
@@ -169,50 +169,106 @@ struct Checks<'a> {
 }
 
 impl Checks<'_> {
-    fn verify(&self, repo: &KetRepo, graph: &SemanticGraph, witnesses: &[Witness], patches: &[CausalPatch]) -> VerificationResult {
-        let mut result = run_verifier(self.registry, self.custom, graph, witnesses);
-        if result.ok {
-            if let Err(error) = self.check_tests(repo, graph, patches, &mut result) {
-                result.ok = false;
-                result.type_errors.push(error);
+    fn verify(
+        &self,
+        repo: &KetRepo,
+        graph: &SemanticGraph,
+        witnesses: &[Witness],
+        patches: &[CausalPatch],
+    ) -> VerificationResult {
+        let base = match self.red_base(repo, patches) {
+            Ok(graph) => graph,
+            Err(reason) => {
+                return VerificationResult {
+                    ok: false,
+                    type_errors: vec![reason],
+                    witness_results: vec![],
+                    timings: VerificationTimings {
+                        projection_ms: 0.,
+                        typecheck_ms: 0.,
+                        witnesses_ms: 0.,
+                        total_ms: 0.,
+                    },
+                }
             }
+        };
+        let mut result = run_verifier(self.registry, self.custom, graph, witnesses);
+        if self.tests.red_to_green && result.ok {
+            for w in patches.iter().flat_map(|patch| &patch.witnesses) {
+                if !result
+                    .witness_results
+                    .iter()
+                    .any(|r| r.witness_id == w.id && r.passed)
+                {
+                    result.ok = false;
+                    result
+                        .type_errors
+                        .push(format!("Missing passing result for {}", w.id));
+                }
+            }
+        }
+        if let Err(error) =
+            self.tests
+                .verify_suites(self.registry, &repo.graph, base, graph, &mut result)
+        {
+            result.ok = false;
+            result.type_errors.push(error);
         }
         result
     }
 
-    fn check_tests(&self, repo: &KetRepo, graph: &SemanticGraph, patches: &[CausalPatch],
-                   result: &mut VerificationResult) -> Result<(), String> {
+    fn red_base<'r>(
+        &self,
+        repo: &'r KetRepo,
+        patches: &[CausalPatch],
+    ) -> Result<&'r SemanticGraph, String> {
+        self.tests.require_trust()?;
+        if !self.tests.red_to_green {
+            return Ok(&repo.graph);
+        }
         let mut base = &repo.graph;
-        if self.tests.red_to_green {
-            let mut seen = BTreeSet::new();
-            for patch in patches {
-                if patch.witnesses.is_empty() && self.tests.runners.is_empty() { continue; }
-                let snapshot = repo.graph_at_frontier(&patch.base_frontier)
-                    .ok_or_else(|| format!("Missing red-to-green base {}", patch.base_frontier))?;
-                if !self.tests.runners.is_empty() {
-                    if patch.base_frontier != patches[0].base_frontier {
-                        return Err("Red-to-green requires a common suite base frontier".into());
-                    }
-                    base = snapshot;
+        let mut seen = BTreeSet::new();
+        for patch in patches {
+            if patch.witnesses.is_empty() && self.tests.runners.is_empty() {
+                continue;
+            }
+            let snapshot = repo
+                .graph_at_frontier(&patch.base_frontier)
+                .ok_or_else(|| format!("Missing red-to-green base {}", patch.base_frontier))?;
+            if !self.tests.runners.is_empty() {
+                if patch.base_frontier != patches[0].base_frontier {
+                    return Err("Red-to-green requires a common suite base frontier".into());
                 }
-                for w in &patch.witnesses {
-                    if !seen.insert(&w.id) || repo.registered_witnesses.iter().any(|old| old.id == w.id) {
-                        return Err(format!("Duplicate witness id {}", w.id));
-                    }
-                    let red = run_verifier(self.registry, self.custom, snapshot, std::slice::from_ref(w));
-                    if !red.type_errors.is_empty() || !red.witness_results.iter().any(|r| {
-                        r.witness_id == w.id && !r.passed && !r.error.as_deref().is_some_and(|e|
-                            e.contains("timed out") || e.contains("unavailable"))
-                    }) {
-                        return Err(format!("Red-to-green rejected {}: already passes or no failing result on {}", w.id, patch.base_frontier));
-                    }
-                    if !result.witness_results.iter().any(|r| r.witness_id == w.id && r.passed) {
-                        return Err(format!("Missing passing result for {}", w.id));
-                    }
+                base = snapshot;
+            }
+            for w in &patch.witnesses {
+                if !seen.insert(&w.id) || repo.registered_witnesses.iter().any(|old| old.id == w.id)
+                {
+                    return Err(format!("Duplicate witness id {}", w.id));
+                }
+                let red = run_verifier(
+                    self.registry,
+                    self.custom,
+                    snapshot,
+                    std::slice::from_ref(w),
+                );
+                if !red.type_errors.is_empty()
+                    || !red.witness_results.iter().any(|r| {
+                        r.witness_id == w.id
+                            && !r.passed
+                            && !r.error.as_deref().is_some_and(|e| {
+                                e.contains("timed out") || e.contains("unavailable")
+                            })
+                    })
+                {
+                    return Err(format!(
+                        "Red-to-green rejected {}: already passes or no failing result on {}",
+                        w.id, patch.base_frontier
+                    ));
                 }
             }
         }
-        self.tests.verify_suites(self.registry, base, graph, result)
+        Ok(base)
     }
 }
 
@@ -397,13 +453,34 @@ impl KetWorkspaceServer {
         self.custom_verifier = verifier.map(VerifierHook);
     }
 
-    pub fn verify_graph(
-        &self,
-        graph: &SemanticGraph,
-        witnesses: &[Witness],
-    ) -> VerificationResult {
-        Checks { registry: &self.registry, custom: self.custom_verifier.as_ref(), tests: &self.tests }
-            .verify(&self.repo, graph, witnesses, &[])
+    /// A fresh ingest may assign different IDs to declarations added through a lens.
+    /// Restore stable identities before computing the dirty cone or overlaying tests.
+    pub fn check_project(&self) -> Result<VerificationResult, String> {
+        let project = self.registry.ingest_polyglot_repo(&self.source_dir)?;
+        let candidate = crate::git::align(&self.repo.graph, &project.graph, &BTreeSet::new())
+            .with_project_root(&self.source_dir);
+        let changed = self.repo.graph.diff_node_ids(&candidate);
+        let witnesses: Vec<_> = candidate
+            .select_affected_witnesses(&changed, &self.repo.registered_witnesses)
+            .into_iter()
+            .cloned()
+            .collect();
+        if !witnesses.is_empty() {
+            let audit = self.log.verify_integrity(Some(&self.keys));
+            if !audit.ok {
+                return Err(audit.errors.join(", "));
+            }
+        }
+        Ok(self.verify_graph(&candidate, &witnesses))
+    }
+
+    pub fn verify_graph(&self, graph: &SemanticGraph, witnesses: &[Witness]) -> VerificationResult {
+        Checks {
+            registry: &self.registry,
+            custom: self.custom_verifier.as_ref(),
+            tests: &self.tests,
+        }
+        .verify(&self.repo, graph, witnesses, &[])
     }
 
     fn solve_repo(&mut self) -> Result<SolveReport, String> {
@@ -418,11 +495,16 @@ impl KetWorkspaceServer {
                 ));
             }
         }
-        let checks = Checks { registry: &self.registry, custom: self.custom_verifier.as_ref(), tests: &self.tests };
-        Ok(self.repo.solve_with_context(Some(&|repo, graph, witnesses, patches| {
-            checks.verify(repo, graph, witnesses, patches)
-        }))
-        )
+        let checks = Checks {
+            registry: &self.registry,
+            custom: self.custom_verifier.as_ref(),
+            tests: &self.tests,
+        };
+        Ok(self
+            .repo
+            .solve_with_context(Some(&|repo, graph, witnesses, patches| {
+                checks.verify(repo, graph, witnesses, patches)
+            })))
     }
 
     fn commit_advanced_patches(
@@ -470,7 +552,8 @@ impl KetWorkspaceServer {
             });
             if let Some(ms) = verified_ms {
                 if self.tests.probes.is_empty() {
-                    self.finality.settle(pid);
+                    self.finality
+                        .settle_with_reason(pid, "Loop-1 passed, no probes configured");
                 } else {
                     self.wake_probes.set(true);
                 }
@@ -601,10 +684,28 @@ impl KetWorkspaceServer {
         let landed = report.advanced_patch_ids.contains(&patch_id);
         self.commit_advanced_patches(&report, "dev", Some(patch_id.as_str()), Some("dev"));
         if landed {
-            Ok(Some(patch_id))
-        } else {
-            Ok(None)
+            return Ok(Some(patch_id));
         }
+        if !self.tests.runners.is_empty() || !self.tests.probes.is_empty() {
+            if let Some(failure) = report
+                .components
+                .iter()
+                .find(|component| component.patch_ids.contains(&patch_id))
+                .and_then(|component| component.verification.as_ref())
+                .filter(|result| !result.ok)
+            {
+                let mut errors = failure.type_errors.clone();
+                for check in failure.witness_results.iter().filter(|check| !check.passed) {
+                    errors.push(format!(
+                        "{}: {}",
+                        check.witness_id,
+                        check.error.as_deref().unwrap_or("failed")
+                    ));
+                }
+                return Err(format!("Lens verification failed: {}", errors.join("\n")));
+            }
+        }
+        Ok(None)
     }
 
     pub fn add_deploy_webhook(&mut self, url: impl Into<String>) {
@@ -809,7 +910,9 @@ impl KetWorkspaceServer {
             fresh.sse_events = std::mem::take(&mut self.sse_events);
             fresh.narrative = std::mem::take(&mut self.narrative);
             for (name, data) in finality_events(&self.finality, &fresh.finality) {
-                fresh.sse_events.push(format!("event: {name}\ndata: {data}\n\n"));
+                fresh
+                    .sse_events
+                    .push(format!("event: {name}\ndata: {data}\n\n"));
             }
             *self = fresh;
         }
@@ -1041,7 +1144,7 @@ impl KetWorkspaceServer {
                 json!({ "name": "ket_read", "description": "Read a semantic node by nodeId or module::name symbol alias" }),
                 json!({ "name": "ket_check", "description": "Dry-run check a plain-code edit against typechecker & capabilities" }),
                 json!({ "name": "ket_land", "description": "Prepare an edit with prepareOnly, then submit or queue it with a clientSignature over unsignedPatch" }),
-                json!({ "name": "ket_resolve", "description": "Resolve an A âŠ• B superposition with unified code" }),
+                json!({ "name": "ket_resolve", "description": "Resolve an A ⊕ B superposition with unified code" }),
             ];
         }
         vec![
@@ -1050,7 +1153,7 @@ impl KetWorkspaceServer {
             json!({ "name": "ket_read", "description": "Read a node by nodeId or module::name alias" }),
             json!({ "name": "ket_edit", "description": "Prepare an edit with prepareOnly, then submit or queue it with a clientSignature over unsignedPatch" }),
             json!({ "name": "ket_solve", "description": "Solve queued patches component-by-component" }),
-            json!({ "name": "ket_resolve_superposition", "description": "Resolve an active A âŠ• B superposition" }),
+            json!({ "name": "ket_resolve_superposition", "description": "Resolve an active A ⊕ B superposition" }),
             json!({ "name": "ket_withdraw", "description": "Withdraw a pending patch" }),
             json!({ "name": "ket_story", "description": "Read intent-grouped narrative entries for a goalId" }),
             json!({ "name": "ket_envs", "description": "List dev/staging/prod environments and active preview Lenses" }),
@@ -1294,7 +1397,11 @@ impl KetWorkspaceServer {
                             targeted.push(w.clone());
                         }
                     }
-                    let checks = Checks { registry: &self.registry, custom: self.custom_verifier.as_ref(), tests: &self.tests };
+                    let checks = Checks {
+                        registry: &self.registry,
+                        custom: self.custom_verifier.as_ref(),
+                        tests: &self.tests,
+                    };
                     Some(checks.verify(&self.repo, &dry_res.graph, &targeted, &[dry_patch]))
                 };
                 let ok = !has_conflicts && verification.as_ref().is_some_and(|v| v.ok);

@@ -36,12 +36,16 @@ impl FinalityController {
     }
 
     pub fn settle(&mut self, patch_id: &str) {
+        self.settle_with_reason(patch_id, "Loop-2 behavioral probes passed");
+    }
+
+    pub fn settle_with_reason(&mut self, patch_id: &str, reason: &str) {
         self.records.insert(
             patch_id.to_string(),
             FinalityRecord {
                 patch_id: patch_id.to_string(),
                 state: FinalityState::Settled,
-                reason: Some("Loop-2 behavioral probes passed".to_string()),
+                reason: Some(reason.to_string()),
             },
         );
     }

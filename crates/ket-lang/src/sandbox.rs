@@ -17,6 +17,8 @@ const SAFE_BOOTSTRAP_ENV_KEYS: &[&str] = &[
     "WINDIR",
     "COMSPEC",
     "PATHEXT",
+    #[cfg(windows)]
+    "ProgramData",
     "LANG",
     "LC_ALL",
 ];

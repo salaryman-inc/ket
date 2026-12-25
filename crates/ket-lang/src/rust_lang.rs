@@ -163,10 +163,13 @@ fn parse_rust_item_header(item_text: &str) -> Option<(NodeKind, String, bool)> {
             return Some((NodeKind::Const, name.to_string(), exported));
         }
     }
-    // Keep inline test modules whole. Splitting them into top-level functions loses scope.
     if let Some(module) = rest.strip_prefix("mod ") {
         if module.contains("#[test]") {
-            return Some((NodeKind::Statement, read_ident(module.trim_start())?.into(), exported));
+            return Some((
+                NodeKind::Statement,
+                read_ident(module.trim_start())?.into(),
+                exported,
+            ));
         }
     }
     if let Some(r) = rest.strip_prefix("impl") {
@@ -429,7 +432,10 @@ pub(super) fn test_cases(source: &str) -> Vec<(String, String)> {
     let mut tests = vec![];
     for item in parse_rust_source(source).items {
         if item.kind == NodeKind::Function
-            && item.leading_trivia.as_ref().is_some_and(|s| s.contains("#[test]"))
+            && item
+                .leading_trivia
+                .as_ref()
+                .is_some_and(|s| s.contains("#[test]"))
         {
             tests.push((item.name, item.body));
         } else if item.kind == NodeKind::Statement && item.body.contains("#[test]") {

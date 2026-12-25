@@ -1,5 +1,6 @@
 //! Bidirectional Git bridge. A cursor stores the Git-only graph, independent of local edits.
 mod reconcile;
+pub(crate) use reconcile::align;
 mod transport;
 
 use crate::KetWorkspaceServer;

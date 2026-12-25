@@ -34,7 +34,9 @@ fn normalize_py_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn parse_py_imports(source: &str) -> (BTreeMap<String, (String, String)>, Vec<ExternalImport>) {
+pub(super) fn parse_py_imports(
+    source: &str,
+) -> (BTreeMap<String, (String, String)>, Vec<ExternalImport>) {
     let mut imported_symbols = BTreeMap::new();
     let mut raw_imports = Vec::new();
     let lines: Vec<&str> = source.lines().collect();

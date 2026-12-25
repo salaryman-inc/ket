@@ -60,7 +60,7 @@ fn rel_posix(root: &Path, abs: &Path) -> String {
         .replace('\\', "/")
 }
 
-fn file_to_ts_module(root: &Path, abs: &Path) -> ModuleName {
+pub(super) fn file_to_ts_module(root: &Path, abs: &Path) -> ModuleName {
     let rel = rel_posix(root, abs);
     let no_ext = rel
         .strip_suffix(".tsx")
