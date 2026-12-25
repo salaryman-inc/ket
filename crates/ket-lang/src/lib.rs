@@ -351,4 +351,85 @@ mod tests {
         assert_eq!(incremental_written.len(), 1);
         assert!(incremental_written[0].ends_with("OrderPanel.svelte"));
     }
+
+    #[test]
+    fn lossless_ts_roundtrip_preserves_barrels_statements_files_and_moves() {
+        let messy_src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../sample-messy-app/src");
+        let adapter = TypeScriptLanguageAdapter;
+        let messy_out = tempfile::tempdir().unwrap();
+        let messy_ingested = adapter.ingest(&messy_src).unwrap();
+        adapter
+            .export_to_dir(&messy_ingested.graph, messy_out.path())
+            .unwrap();
+        assert!(messy_out.path().join("index.ts").exists());
+        let index_code = fs::read_to_string(messy_out.path().join("index.ts")).unwrap();
+        assert!(index_code.contains("export * from \"./accounts.ts\";"));
+        assert!(index_code.contains("export type { Identifiable } from \"./base.ts\";"));
+
+        let src_dir = tempfile::tempdir().unwrap();
+        let boot = "// SPDX-License-Identifier: MIT\nimport \"./polyfill.ts\";\nimport { helper } from \"./helper.ts\";\nconst { a, b } = helper();\nexport * from \"./helper.ts\";\nconsole.log(a, b);\nexport let counter = 0;\ncounter += 1;\nexport function main(): number { return a + b + counter; }\n";
+        fs::write(src_dir.path().join("boot.ts"), boot).unwrap();
+        fs::write(
+            src_dir.path().join("helper.ts"),
+            "export function helper() { return { a: 1, b: 2 }; }\n",
+        )
+        .unwrap();
+        fs::write(
+            src_dir.path().join("polyfill.ts"),
+            "(globalThis as Record<string, unknown>).ready = true;\n",
+        )
+        .unwrap();
+        fs::write(src_dir.path().join("main.test.ts"), "export const ok = true;\n").unwrap();
+        fs::write(src_dir.path().join("legacy.js"), "module.exports = 1;\n").unwrap();
+
+        let ingested = adapter.ingest(src_dir.path()).unwrap();
+        let out_dir = tempfile::tempdir().unwrap();
+        adapter.export_to_dir(&ingested.graph, out_dir.path()).unwrap();
+        let exported_boot = fs::read_to_string(out_dir.path().join("boot.ts")).unwrap();
+        for expected in [
+            "SPDX-License-Identifier: MIT",
+            "import \"./polyfill.ts\";",
+            "const { a, b } = helper();",
+            "export * from \"./helper.ts\";",
+            "console.log(a, b);",
+            "counter += 1;",
+        ] {
+            assert!(
+                exported_boot.contains(expected),
+                "Missing `{expected}` in:\n{exported_boot}"
+            );
+        }
+        assert!(out_dir.path().join("polyfill.ts").exists());
+        assert!(out_dir.path().join("main.test.ts").exists());
+        assert!(out_dir.path().join("legacy.js").exists());
+
+        let mv_dir = tempfile::tempdir().unwrap();
+        fs::write(
+            mv_dir.path().join("m.ts"),
+            "export function f() { return 0; }\nexport function g() { return 2; }\n",
+        )
+        .unwrap();
+        let mv_ingested = adapter.ingest(mv_dir.path()).unwrap();
+        let moved = apply_patch_set(
+            &mv_ingested.graph,
+            &[make_patch(
+                "p_mv",
+                "a",
+                vec![],
+                vec![GraphOp::MoveNode {
+                    node_id: "fn_m_g".to_string(),
+                    target_module: "n".to_string(),
+                }],
+            )],
+        );
+        assert!(moved.structural_conflicts.is_empty());
+        let mv_out = tempfile::tempdir().unwrap();
+        adapter.export_to_dir(&moved.graph, mv_out.path()).unwrap();
+        assert!(fs::read_to_string(mv_out.path().join("m.ts"))
+            .unwrap()
+            .contains("function f("));
+        assert!(fs::read_to_string(mv_out.path().join("n.ts"))
+            .unwrap()
+            .contains("function g("));
+    }
 }

@@ -36,7 +36,7 @@ const SKIP_DIRS: &[&str] = &[
 
 const ASSET_EXTS: &[&str] = &[
     ".css", ".scss", ".json", ".mdx", ".md", ".svg", ".sql", ".txt", ".yml", ".yaml", ".toml",
-    ".mjs", ".cjs", ".env",
+    ".mjs", ".cjs", ".js", ".env",
 ];
 
 const TS_KEYWORDS: &[&str] = &[
@@ -238,6 +238,7 @@ pub(crate) fn parse_ts_with_oxc(file_name: &str, source: &str) -> ParsedTsFile {
         .directives
         .last()
         .map_or(0, |d| d.span.end as usize);
+    let mut pending_trivia: Vec<&str> = Vec::new();
     let mut seq = 0i64;
 
     for stmt in &program.body {
@@ -245,53 +246,61 @@ pub(crate) fn parse_ts_with_oxc(file_name: &str, source: &str) -> ParsedTsFile {
         let s_start = sp.start as usize;
         let s_end = sp.end as usize;
 
+        for &(cs, ce) in &comments {
+            if cs >= prev_stmt_end && ce <= s_start {
+                pending_trivia.push(&source[cs..ce]);
+            }
+        }
+
         if let Statement::ImportDeclaration(imp) = stmt {
             let spec = imp.source.value.as_str().to_string();
             let is_type_only = imp.import_kind.is_type();
             if let Some(ref specs) = imp.specifiers {
-                for sp_item in specs {
-                    match sp_item {
-                        ImportDeclarationSpecifier::ImportDefaultSpecifier(d) => {
-                            let local = d.local.name.as_str().to_string();
-                            out.imports.push(ParsedTsImport {
-                                specifier: spec.clone(),
-                                local_name: local.clone(),
-                                imported_name: "default".to_string(),
-                                clause: local,
-                                is_type_only,
-                            });
-                        }
-                        ImportDeclarationSpecifier::ImportNamespaceSpecifier(ns) => {
-                            let local = ns.local.name.as_str().to_string();
-                            out.imports.push(ParsedTsImport {
-                                specifier: spec.clone(),
-                                local_name: local.clone(),
-                                imported_name: "*".to_string(),
-                                clause: format!("* as {local}"),
-                                is_type_only,
-                            });
-                        }
-                        ImportDeclarationSpecifier::ImportSpecifier(named) => {
-                            let imported = named.imported.name().as_str().to_string();
-                            let local = named.local.name.as_str().to_string();
-                            let clause = if imported == local {
-                                format!("{{ {local} }}")
-                            } else {
-                                format!("{{ {imported} as {local} }}")
-                            };
-                            out.imports.push(ParsedTsImport {
-                                specifier: spec.clone(),
-                                local_name: local,
-                                imported_name: imported,
-                                clause,
-                                is_type_only: is_type_only || named.import_kind.is_type(),
-                            });
+                if !specs.is_empty() {
+                    for sp_item in specs {
+                        match sp_item {
+                            ImportDeclarationSpecifier::ImportDefaultSpecifier(d) => {
+                                let local = d.local.name.as_str().to_string();
+                                out.imports.push(ParsedTsImport {
+                                    specifier: spec.clone(),
+                                    local_name: local.clone(),
+                                    imported_name: "default".to_string(),
+                                    clause: local,
+                                    is_type_only,
+                                });
+                            }
+                            ImportDeclarationSpecifier::ImportNamespaceSpecifier(ns) => {
+                                let local = ns.local.name.as_str().to_string();
+                                out.imports.push(ParsedTsImport {
+                                    specifier: spec.clone(),
+                                    local_name: local.clone(),
+                                    imported_name: "*".to_string(),
+                                    clause: format!("* as {local}"),
+                                    is_type_only,
+                                });
+                            }
+                            ImportDeclarationSpecifier::ImportSpecifier(named) => {
+                                let imported = named.imported.name().as_str().to_string();
+                                let local = named.local.name.as_str().to_string();
+                                let clause = if imported == local {
+                                    format!("{{ {local} }}")
+                                } else {
+                                    format!("{{ {imported} as {local} }}")
+                                };
+                                out.imports.push(ParsedTsImport {
+                                    specifier: spec.clone(),
+                                    local_name: local,
+                                    imported_name: imported,
+                                    clause,
+                                    is_type_only: is_type_only || named.import_kind.is_type(),
+                                });
+                            }
                         }
                     }
+                    prev_stmt_end = s_end;
+                    continue;
                 }
             }
-            prev_stmt_end = s_end;
-            continue;
         }
 
         let extracted = match stmt {
@@ -344,28 +353,32 @@ pub(crate) fn parse_ts_with_oxc(file_name: &str, source: &str) -> ParsedTsFile {
             _ => None,
         };
 
-        if let Some((kind, name, exported, is_default_export)) = extracted {
-            seq += 1;
-            let trivia_parts: Vec<&str> = comments
-                .iter()
-                .filter(|&&(cs, ce)| cs >= prev_stmt_end && ce <= s_start)
-                .map(|&(cs, ce)| &source[cs..ce])
-                .collect();
-            let leading_trivia = if trivia_parts.is_empty() {
-                None
-            } else {
-                Some(trivia_parts.join("\n"))
-            };
-            out.decls.push(ParsedTsDecl {
-                kind,
-                name,
-                exported,
-                is_default_export,
-                text: source[s_start..s_end].to_string(),
-                leading_trivia,
-                order_rank: seq * 100,
-            });
-        }
+        seq += 1;
+        let leading_trivia = if pending_trivia.is_empty() {
+            None
+        } else {
+            let joined = pending_trivia.join("\n");
+            pending_trivia.clear();
+            Some(joined)
+        };
+        let (kind, name, exported, is_default_export) = extracted.unwrap_or_else(|| {
+            let is_exp = matches!(
+                stmt,
+                Statement::ExportNamedDeclaration(_)
+                    | Statement::ExportAllDeclaration(_)
+                    | Statement::ExportDefaultDeclaration(_)
+            );
+            (NodeKind::Statement, format!("__stmt_{seq}__"), is_exp, false)
+        });
+        out.decls.push(ParsedTsDecl {
+            kind,
+            name,
+            exported,
+            is_default_export,
+            text: source[s_start..s_end].to_string(),
+            leading_trivia,
+            order_rank: seq * 100,
+        });
         prev_stmt_end = s_end;
     }
 
@@ -559,7 +572,11 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
                 if p.is_dir() {
                     walk(&p, ts_files, asset_files);
                 } else {
-                    if name.ends_with(".d.ts") || name.ends_with(".test.ts") || name.ends_with(".test.tsx") {
+                    if name.ends_with(".d.ts")
+                        || name.ends_with(".test.ts")
+                        || name.ends_with(".test.tsx")
+                    {
+                        asset_files.push(p);
                         continue;
                     }
                     let is_ts = p.extension().is_some_and(|e| {
@@ -636,6 +653,7 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
                     NodeKind::Type => "ty",
                     NodeKind::Const => "const",
                     NodeKind::Class => "cls",
+                    NodeKind::Statement => "stmt",
                     _ => "fn",
                 };
                 let id = format!("{prefix}_{module}_{}", d.name);
@@ -941,10 +959,11 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
                 continue;
             }
             let ordered = graph.order_module_nodes(&raw_nodes);
+            let canonical_path = format!("{}.ts", module.replace("__", "/"));
             let exact_path = ordered
                 .iter()
                 .find_map(|n| n.file_path.clone())
-                .unwrap_or_else(|| format!("{module}.ts"));
+                .unwrap_or_else(|| canonical_path.clone());
             let directive = ordered.iter().find_map(|n| n.directive.clone());
 
             let mut imports_by_target: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)> =
@@ -1027,21 +1046,34 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
 
     fn export_to_dir(&self, graph: &SemanticGraph, out_dir: &Path) -> Result<Vec<String>, String> {
         fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
-        let mut written = Vec::new();
+        let mut planned: BTreeMap<PathBuf, (String, String)> = BTreeMap::new();
         for m in self.project(graph)? {
-            let dest = out_dir.join(m.file_path.as_deref().unwrap_or(&m.file_name));
-            if let Some(parent) = dest.parent() {
-                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            let rel = m.file_path.as_deref().unwrap_or(&m.file_name).to_string();
+            let dest = out_dir.join(&rel);
+            if let Some((other_mod, _)) = planned.get(&dest) {
+                return Err(format!(
+                    "Export path collision at {rel}: both module {other_mod} and module {} map to the same file",
+                    m.module_name
+                ));
             }
-            fs::write(&dest, m.code).map_err(|e| e.to_string())?;
-            written.push(dest.to_string_lossy().to_string());
+            planned.insert(dest, (m.module_name, m.code));
         }
         for asset in project_asset_nodes(graph) {
             let dest = out_dir.join(&asset.file_path);
+            if let Some((other_mod, _)) = planned.get(&dest) {
+                return Err(format!(
+                    "Export path collision at {}: conflicts with module {other_mod}",
+                    asset.file_path
+                ));
+            }
+            planned.insert(dest, ("__assets__".to_string(), asset.content));
+        }
+        let mut written = Vec::with_capacity(planned.len());
+        for (dest, (_, code)) in planned {
             if let Some(parent) = dest.parent() {
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
-            fs::write(&dest, asset.content).map_err(|e| e.to_string())?;
+            fs::write(&dest, code).map_err(|e| e.to_string())?;
             written.push(dest.to_string_lossy().to_string());
         }
         Ok(written)

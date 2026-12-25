@@ -722,7 +722,12 @@ impl SemanticGraph {
                     .get_node(node_id)
                     .cloned()
                     .ok_or_else(|| format!("MoveNode on missing node {node_id}"))?;
+                let target_file_path = self
+                    .get_nodes_by_module(target_module)
+                    .into_iter()
+                    .find_map(|n| n.file_path.clone());
                 node.module.clone_from(target_module);
+                node.file_path = target_file_path;
                 self.upsert_node(node);
                 Ok(())
             }
