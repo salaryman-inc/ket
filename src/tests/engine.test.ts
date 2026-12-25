@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, it } from "node:test";
@@ -45,6 +46,10 @@ import {
 } from "../core/python-frontend.ts";
 import { exportGraphToDir } from "../core/ingestor.ts";
 import { runBenchmarkVsGit } from "../demos/benchmark-vs-git.ts";
+import {
+  createDefaultLanguageRegistry,
+  verifyExternalPluginDigest,
+} from "../languages/index.ts";
 import { KetHttpDaemon } from "../mcp/ket-http-server.ts";
 import { KetWorkspaceServer } from "../mcp/ket-server.ts";
 import { AgentForgeRepo } from "../core/solver.ts";
@@ -1666,5 +1671,347 @@ describe("AgentForge Patch Algebra & Frontier Solver", () => {
     assert.equal(bench.ket.silentBrokenBuildsMerged, 0);
     assert.ok(bench.ket.silentRegressionsCaught >= 1);
     assert.equal(bench.ket.unauthorizedEditsBlocked, 1);
+  });
+
+  it("completes Phase 2 Polyglot Tauri Kit: lazy LanguageRegistry, Svelte SFC, Rust AST + real rustc witnesses & cross-language Tauri IPC causal conflicts (#6, #7)", async () => {
+    // 1. Lazy LanguageRegistry: pure TS repo ONLY loads "ts", leaving rs/py/svelte unloaded!
+    const tsOnlyRegistry = createDefaultLanguageRegistry();
+    const tsIngest = await tsOnlyRegistry.ingestPolyglotRepo(resolve("sample-app/src"));
+    assert.deepEqual(tsIngest.languagesDetected, ["ts"]);
+    assert.equal(tsOnlyRegistry.isLoaded("ts"), true);
+    assert.equal(tsOnlyRegistry.isLoaded("rs"), false);
+    assert.equal(tsOnlyRegistry.isLoaded("py"), false);
+    assert.equal(tsOnlyRegistry.isLoaded("svelte"), false);
+
+    // 2. Tier-2 external language plugin SHA-512 verification (valid vs tampered)
+    const pluginDir = mkdtempSync(join(tmpdir(), "ket-plugin-pin-"));
+    try {
+      const pluginPath = join(pluginDir, "ket-lang-go.mjs");
+      const pluginSrc = "export default { id: 'go', extensions: ['.go'] };\n";
+      writeFileSync(pluginPath, pluginSrc, "utf8");
+      const sha512 = createHash("sha512").update(pluginSrc).digest("hex");
+
+      assert.equal(
+        verifyExternalPluginDigest({
+          id: "go",
+          extensions: [".go"],
+          entryPath: pluginPath,
+          expectedSha512: sha512,
+        }).ok,
+        true,
+      );
+      writeFileSync(pluginPath, `${pluginSrc}// tampered!\n`, "utf8");
+      assert.equal(
+        verifyExternalPluginDigest({
+          id: "go",
+          extensions: [".go"],
+          entryPath: pluginPath,
+          expectedSha512: sha512,
+        }).ok,
+        false,
+      );
+    } finally {
+      rmSync(pluginDir, { recursive: true, force: true });
+    }
+
+    // 3. Real Polyglot Tauri App (Rust src-tauri/ + Svelte src/routes/)
+    const tauriRoot = mkdtempSync(join(tmpdir(), "ket-tauri-polyglot-"));
+    const tauriExport = mkdtempSync(join(tmpdir(), "ket-tauri-out-"));
+    try {
+      mkdirSync(join(tauriRoot, "src-tauri", "src"), { recursive: true });
+      mkdirSync(join(tauriRoot, "src", "routes"), { recursive: true });
+
+      writeFileSync(
+        join(tauriRoot, "src-tauri", "src", "pricing.rs"),
+        [
+          "/// Compute sales tax in cents.",
+          "pub fn compute_tax(subtotal: i64) -> i64 {",
+          "    subtotal * 8 / 100",
+          "}",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+
+      writeFileSync(
+        join(tauriRoot, "src-tauri", "src", "commands.rs"),
+        [
+          "use crate::pricing::compute_tax;",
+          "",
+          "/// Tauri IPC handler for order quoting.",
+          "#[tauri::command]",
+          "pub fn quote_order(order_id: String, subtotal: i64) -> i64 {",
+          "    let _ = order_id;",
+          "    subtotal + compute_tax(subtotal)",
+          "}",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+
+      const styleBlock = "<style>\n  .panel { border: 1px solid #30363d; padding: 12px; }\n</style>";
+      writeFileSync(
+        join(tauriRoot, "src", "routes", "OrderPanel.svelte"),
+        [
+          '<script lang="ts">',
+          'import { invoke } from "@tauri-apps/api/core";',
+          "",
+          "export function formatQuote(cents: number): string {",
+          '  return "$" + (cents / 100).toFixed(2);',
+          "}",
+          "",
+          "export async function submitOrder(orderId: string, subtotal: number): Promise<string> {",
+          '  const total = await invoke<number>("quote_order", { order_id: orderId, subtotal });',
+          "  return formatQuote(total);",
+          "}",
+          "</script>",
+          "",
+          '<div class="panel">',
+          "  <span>{formatQuote(1000)}</span>",
+          '  <button on:click={() => submitOrder("ord-1", 1000)}>Place Order</button>',
+          "</div>",
+          "",
+          styleBlock,
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+
+      const registry = createDefaultLanguageRegistry();
+      const ingested = await registry.ingestPolyglotRepo(tauriRoot);
+      assert.deepEqual(ingested.languagesDetected, ["rs", "svelte"]);
+      assert.equal(registry.isLoaded("rs"), true);
+      assert.equal(registry.isLoaded("svelte"), true);
+      assert.equal(registry.isLoaded("py"), false);
+      assert.equal(ingested.polyglotResourcesLinked, 1);
+
+      const baseGraph = ingested.graph;
+      const tauriNode = baseGraph.getNode("tauri_cmd_quote_order");
+      assert.ok(tauriNode, "Expected first-class tauri_cmd_quote_order resource node");
+      assert.equal(tauriNode.kind, "tauri_command");
+
+      const rustCmdNode = [...baseGraph.nodes.values()].find(
+        (n) => n.language === "rs" && n.name === "quote_order",
+      )!;
+      const svelteSubmitNode = [...baseGraph.nodes.values()].find(
+        (n) => n.language === "svelte" && n.name === "submitOrder",
+      )!;
+      assert.ok(
+        rustCmdNode.edges.some((e) => e.to === tauriNode.id && e.kind === "implements"),
+        "Expected Rust handler -> tauri_command `implements` edge",
+      );
+      assert.ok(
+        svelteSubmitNode.edges.some((e) => e.to === tauriNode.id && e.kind === "uses_resource"),
+        "Expected Svelte caller -> tauri_command `uses_resource` edge",
+      );
+
+      const rsAdapter = await registry.getAdapter("rs");
+      const svAdapter = await registry.getAdapter("svelte");
+
+      // 4. Rust Commutation + real `rustc 1.97.0` compilation & witness execution!
+      const rustTaxNode = [...baseGraph.nodes.values()].find(
+        (n) => n.language === "rs" && n.name === "compute_tax",
+      )!;
+      const pRustRename: CausalPatch = {
+        id: "p_rs_rename",
+        author: "agent-rust-a",
+        intent: "Rename compute_tax -> calculate_sales_tax",
+        baseFrontier: "F0",
+        parents: [],
+        assumes: [],
+        mutates: [{ kind: "RenameSymbol", nodeId: rustTaxNode.id, newName: "calculate_sales_tax" }],
+        witnesses: [],
+      };
+      const pRustMutate: CausalPatch = {
+        id: "p_rs_rate",
+        author: "agent-rust-b",
+        intent: "Update tax rate from 8% to 10%",
+        baseFrontier: "F0",
+        parents: [],
+        assumes: [],
+        mutates: [
+          {
+            kind: "MutateBody",
+            nodeId: rustTaxNode.id,
+            newBody: "pub fn @{self}(subtotal: i64) -> i64 {\n    subtotal * 10 / 100\n}",
+            newEdges: [],
+          },
+        ],
+        witnesses: [],
+      };
+      const rsMerged = applyPatchSet(baseGraph, [pRustRename, pRustMutate]);
+      assert.equal(rsMerged.superpositions.length, 0);
+      assert.equal(rsMerged.causalConflicts.length, 0);
+
+      // Verify auto-rewritten `use crate::pricing::calculate_sales_tax;` and real rustc + witness!
+      const rsProj = rsAdapter.project(rsMerged.graph);
+      const cmdMod = rsProj.find((m) => m.moduleName === "commands")!;
+      assert.ok(cmdMod.code.includes("use crate::pricing::calculate_sales_tax;"));
+      assert.ok(cmdMod.code.includes("calculate_sales_tax(subtotal)"));
+      assert.ok(cmdMod.code.includes("#[tauri::command]"));
+
+      const rustVerify = await rsAdapter.verify(rsMerged.graph, [
+        {
+          id: "w_rust_quote_10pct",
+          description: "quote_order applies 10% calculate_sales_tax",
+          targetNodes: [rustCmdNode.id],
+          code: `assert_eq!(@{${rustCmdNode.id}}("ord-1".to_string(), 1000), 1100);`,
+        },
+      ]);
+      assert.equal(rustVerify.ok, true, `Rust verify failed: ${JSON.stringify(rustVerify)}`);
+      assert.equal(rustVerify.witnessResults.length, 1);
+      assert.equal(rustVerify.witnessResults[0]!.passed, true);
+
+      // 5. Svelte Rename Commutation + Lossless Markup/Style CST + real `tsc` verification!
+      const svFormatNode = [...baseGraph.nodes.values()].find(
+        (n) => n.language === "svelte" && n.name === "formatQuote",
+      )!;
+      const svMerged = applyPatchSet(rsMerged.graph, [
+        {
+          id: "p_sv_rename",
+          author: "agent-ui",
+          intent: "Rename formatQuote -> renderQuoteLabel",
+          baseFrontier: "F1",
+          parents: [],
+          assumes: [],
+          mutates: [{ kind: "RenameSymbol", nodeId: svFormatNode.id, newName: "renderQuoteLabel" }],
+          witnesses: [],
+        },
+      ]);
+      const svProj = svAdapter.project(svMerged.graph)[0]!;
+      assert.ok(svProj.code.includes("return renderQuoteLabel(total);"));
+      assert.ok(svProj.code.includes("<span>{renderQuoteLabel(1000)}</span>"));
+      assert.ok(svProj.code.includes(styleBlock), "Expected Svelte <style> preserved byte-for-byte");
+
+      const svVerify = await svAdapter.verify(svMerged.graph, []);
+      assert.equal(svVerify.ok, true, `Svelte tsc verify failed: ${JSON.stringify(svVerify.typeErrors)}`);
+
+      // 6. Rust & Svelte A ⊕ B Superpositions on concurrent same-function edits
+      const rsEdit1 = await rsAdapter.bindEdit(baseGraph, {
+        module: "pricing",
+        targetNodeId: rustTaxNode.id,
+        code: "pub fn compute_tax(subtotal: i64) -> i64 {\n    subtotal * 9 / 100\n}",
+      });
+      const rsEdit2 = await rsAdapter.bindEdit(baseGraph, {
+        module: "pricing",
+        targetNodeId: rustTaxNode.id,
+        code: "pub fn compute_tax(subtotal: i64) -> i64 {\n    subtotal * 12 / 100\n}",
+      });
+      const rsSup = applyPatchSet(baseGraph, [
+        { id: "p_rs_s1", author: "a", intent: "9%", baseFrontier: "F0", parents: [], assumes: rsEdit1.assumes, mutates: rsEdit1.ops, witnesses: [] },
+        { id: "p_rs_s2", author: "b", intent: "12%", baseFrontier: "F0", parents: [], assumes: rsEdit2.assumes, mutates: rsEdit2.ops, witnesses: [] },
+      ]);
+      assert.equal(rsSup.superpositions.length, 1);
+      assert.equal(rsSup.superpositions[0]!.nodeId, rustTaxNode.id);
+
+      // 7. Issue #7: Cross-Language Rust <-> Svelte CausalConflict on Tauri IPC signature change!
+      const rustBreakingEdit = await rsAdapter.bindEdit(baseGraph, {
+        module: "commands",
+        targetNodeId: rustCmdNode.id,
+        code: [
+          "#[tauri::command]",
+          "pub fn quote_order(order_id: String, subtotal: i64, currency: String) -> i64 {",
+          "    let _ = (order_id, currency);",
+          "    subtotal + compute_tax(subtotal)",
+          "}",
+        ].join("\n"),
+      });
+      assert.ok(
+        rustBreakingEdit.ops.some(
+          (o) => o.kind === "ChangeContract" && o.nodeId === "tauri_cmd_quote_order",
+        ),
+        "Expected Rust #[tauri::command] signature change to auto-emit ChangeContract on tauri_cmd_quote_order",
+      );
+
+      const svelteConcurrentEdit = await svAdapter.bindEdit(baseGraph, {
+        module: svelteSubmitNode.module,
+        targetNodeId: svelteSubmitNode.id,
+        code: [
+          "export async function submitOrder(orderId: string, subtotal: number): Promise<string> {",
+          '  const total = await invoke<number>("quote_order", { order_id: orderId, subtotal });',
+          '  return "Total: " + formatQuote(total);',
+          "}",
+        ].join("\n"),
+      });
+      assert.ok(
+        svelteConcurrentEdit.assumes.some(
+          (a) => a.kind === "contract" && a.nodeId === "tauri_cmd_quote_order",
+        ),
+        "Expected Svelte invoke() edit to auto-assume tauri_cmd_quote_order contract",
+      );
+
+      const crossLangRes = applyPatchSet(baseGraph, [
+        {
+          id: "p_rust_break_ipc",
+          author: "agent-rust",
+          intent: "Add required currency arg to quote_order Tauri command",
+          baseFrontier: "F0",
+          parents: [],
+          assumes: rustBreakingEdit.assumes,
+          mutates: rustBreakingEdit.ops,
+          witnesses: [],
+        },
+        {
+          id: "p_svelte_old_ipc",
+          author: "agent-svelte",
+          intent: "Prefix quote label using old quote_order IPC contract",
+          baseFrontier: "F0",
+          parents: [],
+          assumes: svelteConcurrentEdit.assumes,
+          mutates: svelteConcurrentEdit.ops,
+          witnesses: [],
+        },
+      ]);
+      assert.equal(
+        crossLangRes.causalConflicts.length,
+        1,
+        "Expected deterministic cross-language Rust <-> Svelte CausalConflict on Tauri IPC break!",
+      );
+      assert.equal(crossLangRes.causalConflicts[0]!.assumption.kind, "contract");
+      if (crossLangRes.causalConflicts[0]!.assumption.kind === "contract") {
+        assert.equal(crossLangRes.causalConflicts[0]!.assumption.nodeId, "tauri_cmd_quote_order");
+      }
+      assert.equal(crossLangRes.causalConflicts[0]!.patchId, "p_svelte_old_ipc");
+
+      // Unrelated Svelte edit commutes cleanly with the Rust IPC signature change!
+      const svelteUnrelated = await svAdapter.bindEdit(baseGraph, {
+        module: svFormatNode.module,
+        targetNodeId: svFormatNode.id,
+        code: 'export function formatQuote(cents: number): string {\n  return "USD $" + (cents / 100).toFixed(2);\n}',
+      });
+      const unrelatedRes = applyPatchSet(baseGraph, [
+        {
+          id: "p_rust_break_ipc_2",
+          author: "agent-rust",
+          intent: "Add currency param",
+          baseFrontier: "F0",
+          parents: [],
+          assumes: rustBreakingEdit.assumes,
+          mutates: rustBreakingEdit.ops,
+          witnesses: [],
+        },
+        {
+          id: "p_svelte_unrelated",
+          author: "agent-svelte",
+          intent: "Update currency prefix",
+          baseFrontier: "F0",
+          parents: [],
+          assumes: svelteUnrelated.assumes,
+          mutates: svelteUnrelated.ops,
+          witnesses: [],
+        },
+      ]);
+      assert.equal(unrelatedRes.causalConflicts.length, 0);
+      assert.equal(unrelatedRes.superpositions.length, 0);
+
+      // 8. Export unified polyglot graph back to disk
+      const exported = await registry.exportPolyglotGraph(svMerged.graph, tauriExport);
+      assert.equal(exported.length, 3);
+      assert.ok(readFileSync(join(tauriExport, "src-tauri", "src", "commands.rs"), "utf8").includes("#[tauri::command]"));
+      assert.ok(readFileSync(join(tauriExport, "src", "routes", "OrderPanel.svelte"), "utf8").includes("renderQuoteLabel"));
+    } finally {
+      rmSync(tauriRoot, { recursive: true, force: true });
+      rmSync(tauriExport, { recursive: true, force: true });
+    }
   });
 });

@@ -55,6 +55,7 @@ function orderModuleNodes(nodes: SemanticNode[]): SemanticNode[] {
     db_column: 6,
     db_migration: 7,
     http_route: 8,
+    tauri_command: 8,
     env_var: 9,
     package_dep: 10,
   };

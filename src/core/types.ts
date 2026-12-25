@@ -14,6 +14,7 @@ export type NodeKind =
   | "db_column"
   | "db_migration"
   | "http_route"
+  | "tauri_command"
   | "env_var"
   | "package_dep";
 
@@ -54,7 +55,7 @@ export interface SemanticNode {
   kind: NodeKind;
   name: string;
   /** Source language of this node (defaults to "ts"). */
-  language?: "ts" | "py";
+  language?: "ts" | "py" | "rs" | "svelte" | (string & {});
   /** Exact relative POSIX file path (e.g., "app/orders/[id]/page.tsx", "styles/globals.css"). */
   filePath?: string;
   /** Top-of-file directive preserved strictly above imports (e.g., "use client", "use server"). */

@@ -10,6 +10,7 @@ import {
 import { exportGraphToDir, ingestTypeScriptRepo } from "../core/ingestor.ts";
 import type { ActorKeyPair } from "../core/security.ts";
 import { WarmTypecheckDaemon } from "../core/warm-verifier.ts";
+import { createDefaultLanguageRegistry } from "../languages/index.ts";
 import { KetHttpDaemon } from "../mcp/ket-http-server.ts";
 import { KetWorkspaceServer } from "../mcp/ket-server.ts";
 
@@ -95,22 +96,37 @@ if (cmd === "init" && arg1) {
   ws.dispose();
 } else if (cmd === "ingest" && arg1) {
   const dir = resolve(arg1);
-  const { graph, report } = ingestTypeScriptRepo(dir);
-  const daemon = new WarmTypecheckDaemon(dir);
-  const check = daemon.typecheckLens(graph);
-  daemon.dispose();
+  const registry = createDefaultLanguageRegistry();
+  const detected = registry.detectLanguagesInDir(dir);
+  const isPolyglot = detected.some((l) => l !== "ts");
 
-  console.log("ket ingest summary:");
-  console.log(`  sourceDir:        ${report.sourceDir}`);
-  console.log(`  filesIngested:    ${report.filesIngested}`);
-  console.log(`  assetsIngested:   ${report.assetsIngested ?? 0}`);
-  console.log(`  nodesExtracted:   ${report.nodesExtracted}`);
-  console.log(`  edgesResolved:    ${report.edgesResolved}`);
-  console.log(`  externalImports:  ${report.externalImportsPreserved}`);
-  console.log(`  roundTrip tsc OK: ${check.ok} (${check.timingsMs.typecheck}ms)`);
-  if (!check.ok) {
-    for (const err of check.typeErrors) console.error(`  ✗ ${err}`);
-    process.exit(1);
+  if (isPolyglot) {
+    const res = await registry.ingestPolyglotRepo(dir);
+    console.log("ket polyglot ingest summary:");
+    console.log(`  sourceDir:          ${dir}`);
+    console.log(`  languagesDetected:  ${res.languagesDetected.join(", ")}`);
+    console.log(`  filesIngested:      ${res.filesIngested}`);
+    console.log(`  nodesExtracted:     ${res.nodesExtracted}`);
+    console.log(`  edgesResolved:      ${res.edgesResolved}`);
+    console.log(`  polyglotResources:  ${res.polyglotResourcesLinked}`);
+  } else {
+    const { graph, report } = ingestTypeScriptRepo(dir);
+    const daemon = new WarmTypecheckDaemon(dir);
+    const check = daemon.typecheckLens(graph);
+    daemon.dispose();
+
+    console.log("ket ingest summary:");
+    console.log(`  sourceDir:        ${report.sourceDir}`);
+    console.log(`  filesIngested:    ${report.filesIngested}`);
+    console.log(`  assetsIngested:   ${report.assetsIngested ?? 0}`);
+    console.log(`  nodesExtracted:   ${report.nodesExtracted}`);
+    console.log(`  edgesResolved:    ${report.edgesResolved}`);
+    console.log(`  externalImports:  ${report.externalImportsPreserved}`);
+    console.log(`  roundTrip tsc OK: ${check.ok} (${check.timingsMs.typecheck}ms)`);
+    if (!check.ok) {
+      for (const err of check.typeErrors) console.error(`  ✗ ${err}`);
+      process.exit(1);
+    }
   }
 } else if (cmd === "export" && arg1 && arg2) {
   const { graph } = ingestTypeScriptRepo(resolve(arg1));
