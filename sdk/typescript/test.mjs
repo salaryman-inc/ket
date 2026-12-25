@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { once } from "node:events";
+import { EventEmitter, on, once } from "node:events";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -14,7 +14,7 @@ test("failure to start a local signer rejects initialization", async () => {
   }), { code: "ENOENT" });
 });
 
-test("a signed SDK call publishes a resource update", {
+test("signed SDK edits notify subscribers of settlement and rollback", {
   skip: !process.env.KET_BIN, timeout: 45_000,
 }, async t => {
   const ket = resolve(process.env.KET_BIN);
@@ -41,6 +41,11 @@ test("a signed SDK call publishes a resource update", {
   run("init");
   run("actor", "keygen", "agent", "--key", key, "--public-out", pub);
   run("cert", "issue", "agent", "--public-key", pub, "--out", cert);
+  const configPath = join(cwd, ".ket/config.json");
+  const config = JSON.parse(readFileSync(configPath, "utf8"));
+  config.tests = { probes: [["python", "-c", "from m import price; assert price() >= 0"]] };
+  writeFileSync(configPath, JSON.stringify(config));
+  env.KET_TRUST_PROJECT_RUNNERS = "1";
   daemon = spawn(ket, ["serve-http", ".", "--port", "0", "--profile", "agent"], { cwd, env });
   let descriptor;
   for (let i = 0; i < 200 && !descriptor; i++) {
@@ -52,16 +57,38 @@ test("a signed SDK call publishes a resource update", {
     }
   }
   assert.ok(descriptor);
-  const updated = Promise.withResolvers();
+  const updates = new EventEmitter();
+  const frontier = once(updates, "ket://frontier");
+  const statusUpdates = on(updates, "ket://status", { signal: AbortSignal.timeout(30_000) });
   const agent = await connectAgent({
-    ket, daemon: descriptor.addr, token: descriptor.token, key, cert, onUpdate: updated.resolve,
+    ket, daemon: descriptor.addr, token: descriptor.token, key, cert, onUpdate: uri => updates.emit(uri),
   });
   try {
+    const uri = "ket://status";
+    const finalState = async patchId => {
+      for (;;) {
+        await statusUpdates.next();
+        const response = await agent.request("resources/read", { uri });
+        const status = JSON.parse(response.contents[0].text);
+        const state = status.finality[patchId]?.state;
+        if (state && state !== "tentative") return { state, frontier: status.frontier };
+      }
+    };
+    await agent.request("resources/subscribe", { uri });
     await agent.request("resources/subscribe", { uri: "ket://frontier" });
     const result = await agent.call("ket_land", { symbol: "price", code: "def price():\n    return 2\n" });
     assert.equal(result.status, "collapsed", JSON.stringify(result));
-    assert.equal(await updated.promise, "ket://frontier");
+    assert.equal(result.finality.state, "tentative");
+    await frontier;
+    assert.deepEqual(await finalState(result.patchId), { state: "settled", frontier: "F1" });
+    const rejected = await agent.call("ket_land", { symbol: "price", code: "def price():\n    return -1\n" });
+    assert.equal(rejected.finality.state, "tentative");
+    assert.deepEqual(await finalState(rejected.patchId), { state: "excised", frontier: "F1" });
+    const node = await agent.call("ket_read", { symbol: "price" });
+    assert.match(node.code, /return 2/);
+    assert.match(run("fsck").toString(), /signed entries 2/);
   } finally {
+    await statusUpdates.return();
     agent.close();
   }
 });
