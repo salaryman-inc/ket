@@ -389,3 +389,206 @@ fn a_successful_rename_captures_a_local_parameter() {
     assert!(after.contains("return fee + fee;"));
     assert_eq!(evaluate(&after, "price()"), "4");
 }
+
+fn check_file(path: &std::path::Path, file: &str) -> (bool, String) {
+    let mut cmd = if let Some(tsc) = std::env::var_os("TSC_JS") {
+        let mut node = Command::new("node");
+        node.arg(tsc);
+        node
+    } else {
+        Command::new(if cfg!(windows) { "tsc.cmd" } else { "tsc" })
+    };
+    let result = cmd
+        .current_dir(path)
+        .args([
+            "--noEmit",
+            "--strict",
+            "--skipLibCheck",
+            "--allowImportingTsExtensions",
+            "--module",
+            "NodeNext",
+            "--target",
+            "ES2023",
+            file,
+        ])
+        .output()
+        .expect("Install tsc on PATH or set TSC_JS to typescript/bin/tsc");
+    (
+        result.status.success(),
+        String::from_utf8(result.stdout).unwrap(),
+    )
+}
+
+fn typecheck(ws: &KetWorkspaceServer) -> (bool, String) {
+    check_file(export(ws).path(), "m.ts")
+}
+
+#[test]
+fn multiline_parameter_change_and_new_caller_land_but_tsc_rejects() {
+    let initial = "export function f(\n  x: number\n) { return x; }";
+    let changed = initial.replace("number", "string");
+    let caller = "export function g() { return f(42); }";
+    let (_a, mut wa) = fixture(initial);
+    assert_eq!(
+        land(&mut wa, "a", "f", &changed, false)["status"],
+        "collapsed"
+    );
+    assert!(typecheck(&wa).0);
+    let (_b, mut wb) = fixture(initial);
+    assert_eq!(
+        land(&mut wb, "b", "g", caller, false)["status"],
+        "collapsed"
+    );
+    assert!(typecheck(&wb).0);
+
+    let (_d, mut ws) = fixture(initial);
+    let before = ws.repo.graph.assume_contract("fn_m_f").unwrap();
+    assert_eq!(land(&mut ws, "a", "f", &changed, true)["status"], "queued");
+    assert_eq!(
+        land(&mut ws, "b", "g", caller, false)["status"],
+        "collapsed"
+    );
+    assert_eq!(ws.repo.landed_patches.len(), 2);
+    assert!(ws.repo.landed_patches[1].assumes.contains(&before));
+    assert!(ws.repo.graph.check_assumption(&before).is_ok());
+    let (passed, diagnostic) = typecheck(&ws);
+    assert!(!passed && diagnostic.contains("TS2345"), "{diagnostic}");
+    println!("{diagnostic}");
+}
+
+#[test]
+fn a_rename_and_an_edit_commute_but_jointly_capture_a_binding() {
+    let src = "export const tax = 1;\nexport function price() { return tax; }";
+    let run = |rename: bool, change: bool| {
+        let (_d, mut ws) = fixture(src);
+        if rename {
+            assert_eq!(
+                land(&mut ws, "a", "tax", "export const fee = 1;", change)["ok"],
+                true
+            );
+        }
+        if change {
+            assert_eq!(
+                land(
+                    &mut ws,
+                    "b",
+                    "price",
+                    "export function price(fee = 2) { return tax + fee; }",
+                    false
+                )["status"],
+                "collapsed"
+            );
+        }
+        if rename && change {
+            assert_eq!(ws.repo.landed_patches.len(), 2);
+            let a = &ws.repo.landed_patches[0];
+            let b = &ws.repo.landed_patches[1];
+            for op in &a.mutates {
+                for other in &b.mutates {
+                    assert_eq!(classify_op_pair(op, other), PairRelation::Commutes);
+                }
+            }
+            assert!(typecheck(&ws).0);
+        }
+        let result = fs::read_to_string(export(&ws).path().join("m.ts")).unwrap();
+        evaluate(&result, "price()")
+    };
+    assert_eq!(run(false, false), "1");
+    assert_eq!(run(true, false), "1");
+    assert_eq!(run(false, true), "3");
+    assert_eq!(run(true, true), "4");
+}
+
+#[test]
+fn move_to_empty_module_projects_two_modules_onto_one_file() {
+    let (_d, mut ws) = fixture(&format!("{ZERO}\nexport function g() {{ return 2; }}"));
+    ws.repo.submit_patch(patch(
+        "move",
+        GraphOp::MoveNode {
+            node_id: "fn_m_g".into(),
+            target_module: "n".into(),
+        },
+    ));
+    assert_eq!(ws.repo.solve(None).advanced_patch_ids, ["move"]);
+    assert_eq!(ws.repo.graph.get_modules().len(), 2);
+    let out = export(&ws);
+    assert!(!out.path().join("n.ts").exists());
+    let code = fs::read_to_string(out.path().join("m.ts")).unwrap();
+    assert!(code.contains("function g("));
+    assert!(!code.contains("function f("));
+}
+
+#[test]
+fn real_sample_loses_its_barrel_module_without_edits() {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../sample-messy-app/src");
+    let store = tempdir().unwrap();
+    let ws =
+        KetWorkspaceServer::new(&src, Some(store.path().to_owned()), McpProfile::Full).unwrap();
+    assert!(check_file(&src, "service.ts").0);
+    let out = export(&ws);
+    assert!(!out.path().join("index.ts").exists());
+    let (passed, diagnostic) = check_file(out.path(), "service.ts");
+    assert!(
+        !passed && diagnostic.contains("TS2307") && diagnostic.contains("./index.ts"),
+        "{diagnostic}"
+    );
+    println!("{diagnostic}");
+}
+
+#[test]
+fn reusing_an_old_name_replaces_the_renamed_node() {
+    let (_d, mut ws) = fixture(ZERO);
+    assert_eq!(
+        land(
+            &mut ws,
+            "a",
+            "g",
+            "export function g() { return 1; }",
+            false
+        )["status"],
+        "collapsed"
+    );
+    let id = ws.resolve_symbol_alias("g").unwrap();
+    assert_eq!(
+        land(
+            &mut ws,
+            "a",
+            "g",
+            "export function h() { return 1; }",
+            false
+        )["status"],
+        "collapsed"
+    );
+    assert_eq!(ws.resolve_symbol_alias("h").unwrap(), id);
+    assert!(ws.resolve_symbol_alias("g").is_none());
+    assert_eq!(
+        land(
+            &mut ws,
+            "a",
+            "g",
+            "export function g() { return 2; }",
+            false
+        )["status"],
+        "collapsed"
+    );
+    assert_eq!(ws.resolve_symbol_alias("g").unwrap(), id);
+    assert!(ws.resolve_symbol_alias("h").is_none());
+}
+
+#[test]
+fn inserting_one_key_marks_an_unchanged_node_dirty() {
+    let base = SemanticGraph::new([node("x", "1")]);
+    let mut next = base.clone();
+    let mut added = node("y", "2");
+    added.module = "other".into();
+    next.upsert_node(added);
+    assert_eq!(base.get_node("x"), next.get_node("x"));
+    assert_eq!(
+        base.diff_node_ids(&next),
+        ["x".into(), "y".into()].into_iter().collect()
+    );
+    assert_eq!(
+        base.dirty_modules(&next),
+        ["m".into(), "other".into()].into_iter().collect()
+    );
+}

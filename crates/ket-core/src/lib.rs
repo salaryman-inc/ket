@@ -20,7 +20,7 @@ pub use graph::{
     extract_template_refs, format_contract_summary, hash_body, hash_contract, resolve_template,
     SemanticGraph,
 };
-pub use merkle::{MerkleNodeMap, MerkleValue};
+pub use merkle::{MerkleNodeMap, MerkleValue, PersistentMap};
 pub use migration::{BilingualMigrationTracker, BilingualNode, MigrationStatus};
 pub use solver::KetRepo;
 pub use types::*;

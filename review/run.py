@@ -13,6 +13,7 @@ with tempfile.TemporaryDirectory(prefix="ket-review-") as scratch:
         shutil.copyfile(root / name, work / name)
     shutil.copytree(root / "crates", work / "crates",
                     ignore=shutil.ignore_patterns(".ket", "target", ".git"))
+    shutil.copytree(root / "sample-messy-app" / "src", work / "sample-messy-app" / "src")
     tests = work / "crates" / "ket-daemon" / "tests"
     tests.mkdir(exist_ok=True)
     shutil.copyfile(review / "counterexamples.rs", tests / "counterexamples.rs")

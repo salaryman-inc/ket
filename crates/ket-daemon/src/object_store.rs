@@ -167,11 +167,11 @@ impl ContentObjectStore {
 
     /// Hydrate a full [`SemanticGraph`] from a [`FrontierCheckpoint`] and verify its Merkle root.
     pub fn hydrate_graph(&self, checkpoint: &FrontierCheckpoint) -> Result<SemanticGraph, String> {
-        let mut graph = SemanticGraph::default();
+        let mut nodes = Vec::with_capacity(checkpoint.node_headers.len());
         for header in checkpoint.node_headers.values() {
-            let node = self.get_node_blob(&header.blob_hash)?;
-            graph.upsert_node(node);
+            nodes.push(self.get_node_blob(&header.blob_hash)?);
         }
+        let graph = SemanticGraph::new(nodes);
         if graph.merkle_root_hex() != checkpoint.merkle_root_hex {
             return Err(format!(
                 "Checkpoint Merkle root mismatch: expected {}, got {}",

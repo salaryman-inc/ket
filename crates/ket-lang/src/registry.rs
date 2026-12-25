@@ -255,7 +255,7 @@ impl LanguageRegistry {
         }
 
         let languages_detected = self.detect_languages_in_dir(root_dir);
-        let mut graph = SemanticGraph::default();
+        let mut collected_nodes = Vec::new();
         let mut files_ingested = 0;
         let mut assets_ingested = 0;
         let mut edges_resolved = 0;
@@ -269,9 +269,10 @@ impl LanguageRegistry {
             assets_ingested += out.assets_ingested;
             edges_resolved += out.edges_resolved;
             for node in out.graph.nodes.values() {
-                graph.upsert_node(node.clone());
+                collected_nodes.push(node.clone());
             }
         }
+        let mut graph = SemanticGraph::new(collected_nodes);
 
         let mut polyglot_resources_linked = 0;
 

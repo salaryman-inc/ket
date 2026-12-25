@@ -1,4 +1,4 @@
-use crate::merkle::{MerkleNodeMap, MerkleValue};
+use crate::merkle::{MerkleNodeMap, MerkleValue, PersistentMap};
 use crate::types::{
     Assumption, Contract, Edge, EdgeKind, GraphOp, ModuleName, NodeId, NodeKind, QueryKind,
     SemanticNode, Witness,
@@ -7,13 +7,80 @@ use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256, Sha384};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
+
+fn feed_str(h: &mut Sha256, s: &str) {
+    h.update((s.len() as u64).to_be_bytes());
+    h.update(s.as_bytes());
+}
+
+fn feed_opt_str(h: &mut Sha256, opt: Option<&str>) {
+    match opt {
+        Some(s) => {
+            h.update([1u8]);
+            feed_str(h, s);
+        }
+        None => h.update([0u8]),
+    }
+}
 
 impl MerkleValue for SemanticNode {
     fn merkle_digest(&self) -> [u8; 32] {
         let mut h = Sha256::new();
-        h.update(b"ket-node-v1:");
-        h.update(serde_json::to_vec(self).unwrap_or_default());
+        h.update(b"ket-node-bin-v2:");
+        feed_str(&mut h, &self.id);
+        feed_str(&mut h, &self.module);
+        h.update([self.kind.rank()]);
+        feed_str(&mut h, &self.name);
+        feed_str(&mut h, &self.language);
+        feed_opt_str(&mut h, self.file_path.as_deref());
+        feed_opt_str(&mut h, self.directive.as_deref());
+        match self.order_rank {
+            Some(r) => {
+                h.update([1u8]);
+                h.update(r.to_be_bytes());
+            }
+            None => h.update([0u8]),
+        }
+        feed_opt_str(&mut h, self.leading_trivia.as_deref());
+        h.update((self.previous_names.len() as u64).to_be_bytes());
+        for pn in &self.previous_names {
+            feed_str(&mut h, pn);
+        }
+        h.update([u8::from(self.exported), u8::from(self.is_default_export)]);
+        feed_str(&mut h, &self.contract.signature);
+        h.update((self.contract.behavior_tags.len() as u64).to_be_bytes());
+        for tag in &self.contract.behavior_tags {
+            feed_str(&mut h, tag);
+        }
+        feed_str(&mut h, &self.body);
+        h.update((self.edges.len() as u64).to_be_bytes());
+        for e in &self.edges {
+            feed_str(&mut h, &e.to);
+            h.update([edge_kind_code(&e.kind)]);
+        }
+        h.update((self.external_imports.len() as u64).to_be_bytes());
+        for ei in &self.external_imports {
+            feed_str(&mut h, &ei.specifier);
+            feed_str(&mut h, &ei.clause);
+            h.update([u8::from(ei.is_type_only)]);
+        }
         h.finalize().into()
+    }
+}
+
+const fn edge_kind_code(kind: &EdgeKind) -> u8 {
+    match kind {
+        EdgeKind::Calls => 0,
+        EdgeKind::UsesType => 1,
+        EdgeKind::Reads => 2,
+        EdgeKind::Implements => 3,
+        EdgeKind::UsesResource => 4,
+        EdgeKind::OrderedAfter => 5,
+        EdgeKind::EffectNet => 6,
+        EdgeKind::EffectDb => 7,
+        EdgeKind::EffectFs => 8,
+        EdgeKind::EffectEnv => 9,
     }
 }
 
@@ -120,39 +187,51 @@ pub fn resolve_template(
     Ok(out)
 }
 
-fn set_insert(map: &mut MerkleNodeMap<BTreeSet<NodeId>>, key: &str, value: &str) {
-    let mut set = map.get(key).cloned().unwrap_or_default();
-    if set.insert(value.to_string()) {
-        map.insert(key.to_string(), set);
-    }
-}
-
-fn set_remove(map: &mut MerkleNodeMap<BTreeSet<NodeId>>, key: &str, value: &str) {
-    if let Some(existing) = map.get(key) {
-        if !existing.contains(value) {
-            return;
-        }
-        let mut next = existing.clone();
-        next.remove(value);
-        if next.is_empty() {
-            map.remove(key);
+fn set_insert(map: &mut PersistentMap<BTreeSet<NodeId>>, key: &str, value: &str) {
+    map.mutate_entry(key, |slot| {
+        if let Some(arc) = slot {
+            Arc::make_mut(arc).insert(value.to_string());
         } else {
-            map.insert(key.to_string(), next);
+            let mut set = BTreeSet::new();
+            set.insert(value.to_string());
+            *slot = Some(Arc::new(set));
         }
-    }
+    });
 }
 
-/// Persistent, content-addressed `SemanticGraph` backed by 16-way Merkle tries.
+fn set_remove(map: &mut PersistentMap<BTreeSet<NodeId>>, key: &str, value: &str) {
+    map.mutate_entry(key, |slot| {
+        if let Some(arc) = slot {
+            let set = Arc::make_mut(arc);
+            set.remove(value);
+            if set.is_empty() {
+                *slot = None;
+            }
+        }
+    });
+}
+
+/// Persistent, content-addressed `SemanticGraph` backed by a 16-way Merkle trie for `nodes`
+/// and fast non-hashed `Arc`-shared persistent tries for derived secondary indexes.
 ///
 /// Cloning is `O(1)` (structural sharing), point updates are `O(deg(v) log_16 N)`,
-/// Frontier hashing is `O(1)`, and diffing two Frontiers is `O(k log N)`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// bulk construction hashes each Merkle node once bottom-up, Frontier hashing is `O(1)`,
+/// and diffing two Frontiers is `O(k log N)`.
+#[derive(Debug, Clone, Default)]
 pub struct SemanticGraph {
     pub nodes: MerkleNodeMap<SemanticNode>,
-    by_module: MerkleNodeMap<BTreeSet<NodeId>>,
-    by_name: MerkleNodeMap<BTreeSet<NodeId>>,
-    reverse_edges: MerkleNodeMap<BTreeSet<NodeId>>,
+    by_module: PersistentMap<BTreeSet<NodeId>>,
+    by_name: PersistentMap<BTreeSet<NodeId>>,
+    reverse_edges: PersistentMap<BTreeSet<NodeId>>,
 }
+
+impl PartialEq for SemanticGraph {
+    fn eq(&self, other: &Self) -> bool {
+        self.nodes == other.nodes
+    }
+}
+
+impl Eq for SemanticGraph {}
 
 impl Serialize for SemanticGraph {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -177,11 +256,18 @@ impl<'de> Deserialize<'de> for SemanticGraph {
 }
 
 impl SemanticGraph {
+    /// Bulk-construct a `SemanticGraph` with in-place index building and a single
+    /// bottom-up SHA-256 Merkle hash pass over `nodes`.
     pub fn new(nodes: impl IntoIterator<Item = SemanticNode>) -> Self {
         let mut graph = Self::default();
-        for n in nodes {
-            graph.upsert_node(n);
+        for node in nodes {
+            if let Some(old) = graph.nodes.get(&node.id).cloned() {
+                graph.unindex_node(&old);
+            }
+            graph.index_node(&node);
+            graph.nodes.insert_deferred(node.id.clone(), node);
         }
+        graph.nodes.finalize_hashes();
         graph
     }
 

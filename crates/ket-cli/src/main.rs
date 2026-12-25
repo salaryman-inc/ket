@@ -68,9 +68,9 @@ enum Commands {
     GitExport { src_dir: PathBuf, git_dir: PathBuf },
     /// Print dogfood telemetry summary
     Metrics { store_dir: PathBuf },
-    /// Run Track B systems scaling ladder benchmark (1k -> 10k -> 50k semantic nodes)
+    /// Run Track B systems scaling ladder benchmark (1k -> 10k -> 50k -> 100k semantic nodes)
     Bench {
-        #[arg(long, default_value_t = 50_000)]
+        #[arg(long, default_value_t = 100_000)]
         max_nodes: usize,
     },
     /// Sign or offline-verify CNSA 2.0 LMS (SP 800-208) release attestations
@@ -324,7 +324,10 @@ fn run(cli: Cli) -> Result<(), String> {
 
 fn run_scale_benchmark(max_nodes: usize) {
     let mut tiers = vec![1_000usize, 10_000usize];
-    if max_nodes > 10_000 {
+    if max_nodes >= 50_000 {
+        tiers.push(50_000);
+    }
+    if max_nodes > 50_000 {
         tiers.push(max_nodes);
     }
     println!(
@@ -332,8 +335,7 @@ fn run_scale_benchmark(max_nodes: usize) {
         "Nodes", "Build(ms)", "Clone(us)", "Apply(us)", "Diff(us)", "Cone(us)"
     );
     for count in tiers {
-        let t_build = Instant::now();
-        let mut graph = SemanticGraph::default();
+        let mut nodes = Vec::with_capacity(count);
         for i in 0..count {
             let module = format!("mod_{}", i / 50);
             let mut edges = Vec::new();
@@ -343,7 +345,7 @@ fn run_scale_benchmark(max_nodes: usize) {
                     kind: EdgeKind::Calls,
                 });
             }
-            graph.upsert_node(SemanticNode {
+            nodes.push(SemanticNode {
                 id: format!("fn_{i}"),
                 module,
                 kind: NodeKind::Function,
@@ -365,6 +367,8 @@ fn run_scale_benchmark(max_nodes: usize) {
                 external_imports: vec![],
             });
         }
+        let t_build = Instant::now();
+        let graph = SemanticGraph::new(nodes);
         let build_ms = t_build.elapsed().as_millis();
 
         let target_id = format!("fn_{}", count / 2);

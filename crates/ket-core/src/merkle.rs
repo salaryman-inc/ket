@@ -1,8 +1,10 @@
-//! Persistent 16-way content-addressed Merkle trie (`MerkleNodeMap`).
+//! Persistent 16-way content-addressed Merkle trie (`MerkleNodeMap`) and fast non-hashed
+//! structural-sharing index trie (`PersistentMap`).
 //!
-//! Provides `O(1)` structural-sharing snapshot clones, `O(log_16 N)` point updates,
-//! `O(1)` cryptographic root hashes, and `O(k log N)` subtree-skipping diffs between
-//! Frontiers even at multi-million-node repository scale.
+//! Both provide `O(1)` structural-sharing clones and `O(log_16 N)` point updates with in-place
+//! `Arc::make_mut` mutation when uniquely owned. `MerkleNodeMap` additionally maintains `O(1)`
+//! cryptographic SHA-256 root hashes, `O(k log N)` subtree-skipping diffs, and single-pass
+//! bottom-up bulk construction (`from_entries`).
 
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -15,32 +17,33 @@ pub trait MerkleValue {
     fn merkle_digest(&self) -> [u8; 32];
 }
 
-impl MerkleValue for BTreeSet<String> {
-    fn merkle_digest(&self) -> [u8; 32] {
-        let mut h = Sha256::new();
-        h.update(b"ket-set-v1:");
-        for item in self {
-            h.update((item.len() as u64).to_be_bytes());
-            h.update(item.as_bytes());
-        }
-        h.finalize().into()
-    }
-}
-
-fn hash_key(key: &str) -> [u8; 32] {
+fn hash_key_merkle(key: &str) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(b"ket-key-v1:");
     h.update(key.as_bytes());
     h.finalize().into()
 }
 
-const fn nibble_at(hash: &[u8; 32], depth: usize) -> usize {
+fn hash_key_fast(key: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in key.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+const fn nibble_at_bytes(hash: &[u8; 32], depth: usize) -> usize {
     let byte = hash[depth / 2];
     if depth.is_multiple_of(2) {
         (byte >> 4) as usize
     } else {
         (byte & 0x0f) as usize
     }
+}
+
+const fn nibble_at_u64(hash: u64, depth: usize) -> usize {
+    ((hash >> (depth * 4)) & 0x0f) as usize
 }
 
 fn compute_leaf_hash<V: MerkleValue>(key_hash: &[u8; 32], entries: &[(String, Arc<V>)]) -> [u8; 32] {
@@ -81,6 +84,31 @@ enum TrieNode<V> {
     },
 }
 
+impl<V> Clone for TrieNode<V> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Leaf {
+                key_hash,
+                entries,
+                content_hash,
+            } => Self::Leaf {
+                key_hash: *key_hash,
+                entries: entries.clone(),
+                content_hash: *content_hash,
+            },
+            Self::Branch {
+                children,
+                len,
+                content_hash,
+            } => Self::Branch {
+                children: children.clone(),
+                len: *len,
+                content_hash: *content_hash,
+            },
+        }
+    }
+}
+
 impl<V> TrieNode<V> {
     const fn len(&self) -> usize {
         match self {
@@ -106,7 +134,7 @@ impl<V> TrieNode<V> {
                 entries.iter().find(|(k, _)| k == key).map(|(_, v)| v)
             }
             Self::Branch { children, .. } => {
-                let idx = nibble_at(kh, depth);
+                let idx = nibble_at_bytes(kh, depth);
                 children[idx]
                     .as_ref()
                     .and_then(|c| c.get(key, kh, depth + 1))
@@ -146,79 +174,119 @@ impl<V> TrieNode<V> {
 }
 
 impl<V: MerkleValue> TrieNode<V> {
-    fn insert(
-        node: Option<&Arc<Self>>,
+    fn insert_in_place(
+        slot: &mut Option<Arc<Self>>,
         key: String,
         kh: [u8; 32],
         value: Arc<V>,
         depth: usize,
-    ) -> Arc<Self> {
-        let Some(existing) = node else {
+        rehash: bool,
+    ) {
+        let Some(existing_arc) = slot else {
             let entries = vec![(key, value)];
-            let content_hash = compute_leaf_hash(&kh, &entries);
-            return Arc::new(Self::Leaf {
+            let content_hash = if rehash {
+                compute_leaf_hash(&kh, &entries)
+            } else {
+                [0u8; 32]
+            };
+            *slot = Some(Arc::new(Self::Leaf {
                 key_hash: kh,
                 entries,
                 content_hash,
-            });
+            }));
+            return;
         };
 
-        match existing.as_ref() {
+        let existing_mut = Arc::make_mut(existing_arc);
+        match existing_mut {
             Self::Leaf {
-                key_hash, entries, ..
+                key_hash,
+                entries,
+                content_hash,
             } => {
                 if *key_hash == kh || depth >= 64 {
-                    let mut next = entries.clone();
-                    if let Some(slot) = next.iter_mut().find(|(k, _)| k == &key) {
-                        slot.1 = value;
+                    if let Some(entry) = entries.iter_mut().find(|(k, _)| k == &key) {
+                        entry.1 = value;
                     } else {
-                        next.push((key, value));
-                        next.sort_by(|a, b| a.0.cmp(&b.0));
+                        entries.push((key, value));
+                        entries.sort_by(|a, b| a.0.cmp(&b.0));
                     }
-                    let content_hash = compute_leaf_hash(key_hash, &next);
-                    return Arc::new(Self::Leaf {
-                        key_hash: *key_hash,
-                        entries: next,
-                        content_hash,
-                    });
+                    if rehash {
+                        *content_hash = compute_leaf_hash(key_hash, entries);
+                    }
+                    return;
                 }
 
-                let mut children: Box<[Option<Arc<Self>>; 16]> = Box::new(std::array::from_fn(|_| None));
-                let old_idx = nibble_at(key_hash, depth);
-                children[old_idx] = Some(Arc::clone(existing));
-                let new_idx = nibble_at(&kh, depth);
-                children[new_idx] = Some(Self::insert(
-                    children[new_idx].as_ref(),
+                let old_kh = *key_hash;
+                let old_leaf = Self::Leaf {
+                    key_hash: old_kh,
+                    entries: std::mem::take(entries),
+                    content_hash: *content_hash,
+                };
+                let mut children: Box<[Option<Arc<Self>>; 16]> =
+                    Box::new(std::array::from_fn(|_| None));
+                let old_idx = nibble_at_bytes(&old_kh, depth);
+                children[old_idx] = Some(Arc::new(old_leaf));
+                let new_idx = nibble_at_bytes(&kh, depth);
+                Self::insert_in_place(
+                    &mut children[new_idx],
                     key,
                     kh,
                     value,
                     depth + 1,
-                ));
+                    rehash,
+                );
                 let len = children.iter().flatten().map(|c| c.len()).sum();
-                let content_hash = compute_branch_hash(&children);
-                Arc::new(Self::Branch {
+                let branch_hash = if rehash {
+                    compute_branch_hash(&children)
+                } else {
+                    [0u8; 32]
+                };
+                *existing_mut = Self::Branch {
                     children,
                     len,
-                    content_hash,
-                })
+                    content_hash: branch_hash,
+                };
             }
-            Self::Branch { children, .. } => {
-                let mut next_children = children.clone();
-                let idx = nibble_at(&kh, depth);
-                next_children[idx] = Some(Self::insert(
-                    next_children[idx].as_ref(),
-                    key,
-                    kh,
-                    value,
-                    depth + 1,
-                ));
-                let len = next_children.iter().flatten().map(|c| c.len()).sum();
-                let content_hash = compute_branch_hash(&next_children);
-                Arc::new(Self::Branch {
-                    children: next_children,
-                    len,
-                    content_hash,
-                })
+            Self::Branch {
+                children,
+                len,
+                content_hash,
+            } => {
+                let idx = nibble_at_bytes(&kh, depth);
+                let prev_child_len = children[idx].as_ref().map_or(0, |c| c.len());
+                Self::insert_in_place(&mut children[idx], key, kh, value, depth + 1, rehash);
+                let next_child_len = children[idx].as_ref().map_or(0, |c| c.len());
+                *len = *len - prev_child_len + next_child_len;
+                if rehash {
+                    *content_hash = compute_branch_hash(children);
+                }
+            }
+        }
+    }
+
+    fn finalize_hashes(arc: &mut Arc<Self>) {
+        let node = Arc::make_mut(arc);
+        match node {
+            Self::Leaf {
+                key_hash,
+                entries,
+                content_hash,
+            } => {
+                *content_hash = compute_leaf_hash(key_hash, entries);
+            }
+            Self::Branch {
+                children,
+                len,
+                content_hash,
+            } => {
+                let mut total = 0usize;
+                for child in children.iter_mut().flatten() {
+                    Self::finalize_hashes(child);
+                    total += child.len();
+                }
+                *len = total;
+                *content_hash = compute_branch_hash(children);
             }
         }
     }
@@ -247,7 +315,7 @@ impl<V: MerkleValue> TrieNode<V> {
                 }
             }
             Self::Branch { children, .. } => {
-                let idx = nibble_at(kh, depth);
+                let idx = nibble_at_bytes(kh, depth);
                 let child = children[idx].as_ref()?;
                 let updated_child = Self::remove(child, key, kh, depth + 1);
                 let mut next_children = children.clone();
@@ -407,7 +475,7 @@ impl<V> MerkleNodeMap<V> {
 
     /// Lookup a value by key in `O(log_16 N)`.
     pub fn get(&self, key: &str) -> Option<&V> {
-        let kh = hash_key(key);
+        let kh = hash_key_merkle(key);
         self.root
             .as_ref()
             .and_then(|r| r.get(key, &kh, 0))
@@ -416,7 +484,7 @@ impl<V> MerkleNodeMap<V> {
 
     /// Lookup an `Arc<V>` handle by key in `O(log_16 N)`.
     pub fn get_arc(&self, key: &str) -> Option<Arc<V>> {
-        let kh = hash_key(key);
+        let kh = hash_key_merkle(key);
         self.root
             .as_ref()
             .and_then(|r| r.get(key, &kh, 0))
@@ -462,27 +530,38 @@ impl<V> MerkleNodeMap<V> {
 }
 
 impl<V: MerkleValue> MerkleNodeMap<V> {
-    /// Insert or replace `key` in `O(log_16 N)` with structural sharing.
+    /// Insert or replace `key` in `O(log_16 N)` with `Arc::make_mut` structural sharing.
     pub fn insert(&mut self, key: String, value: V) {
-        let kh = hash_key(&key);
-        self.root = Some(TrieNode::insert(
-            self.root.as_ref(),
-            key,
-            kh,
-            Arc::new(value),
-            0,
-        ));
+        let kh = hash_key_merkle(&key);
+        TrieNode::insert_in_place(&mut self.root, key, kh, Arc::new(value), 0, true);
     }
 
-    /// Insert an already-wrapped `Arc<V>` in `O(log_16 N)`.
-    pub fn insert_arc(&mut self, key: String, value: Arc<V>) {
-        let kh = hash_key(&key);
-        self.root = Some(TrieNode::insert(self.root.as_ref(), key, kh, value, 0));
+    /// Insert without recomputing Merkle hashes yet (pair with [`Self::finalize_hashes`] for bulk builds).
+    pub fn insert_deferred(&mut self, key: String, value: V) {
+        let kh = hash_key_merkle(&key);
+        TrieNode::insert_in_place(&mut self.root, key, kh, Arc::new(value), 0, false);
+    }
+
+    /// Compute every leaf and branch SHA-256 Merkle hash in a single bottom-up pass.
+    pub fn finalize_hashes(&mut self) {
+        if let Some(ref mut root) = self.root {
+            TrieNode::finalize_hashes(root);
+        }
+    }
+
+    /// Bulk-construct a `MerkleNodeMap` in a single bottom-up hash pass.
+    pub fn from_entries(entries: impl IntoIterator<Item = (String, V)>) -> Self {
+        let mut map = Self::new();
+        for (k, v) in entries {
+            map.insert_deferred(k, v);
+        }
+        map.finalize_hashes();
+        map
     }
 
     /// Remove `key` in `O(log_16 N)` with structural sharing.
     pub fn remove(&mut self, key: &str) -> bool {
-        let kh = hash_key(key);
+        let kh = hash_key_merkle(key);
         let Some(ref root) = self.root else {
             return false;
         };
@@ -499,5 +578,217 @@ impl<V: MerkleValue> MerkleNodeMap<V> {
         let mut out = BTreeSet::new();
         TrieNode::diff_nodes(self.root.as_ref(), other.root.as_ref(), &mut out);
         out
+    }
+}
+
+#[derive(Debug, Clone)]
+enum FastTrieNode<V> {
+    Leaf {
+        key_hash: u64,
+        entries: Vec<(String, Arc<V>)>,
+    },
+    Branch {
+        children: Box<[Option<Arc<Self>>; 16]>,
+        len: usize,
+    },
+}
+
+impl<V> FastTrieNode<V> {
+    const fn len(&self) -> usize {
+        match self {
+            Self::Leaf { entries, .. } => entries.len(),
+            Self::Branch { len, .. } => *len,
+        }
+    }
+
+    fn get(&self, key: &str, kh: u64, depth: usize) -> Option<&Arc<V>> {
+        match self {
+            Self::Leaf { key_hash, entries } => {
+                if *key_hash != kh {
+                    return None;
+                }
+                entries.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+            }
+            Self::Branch { children, .. } => {
+                let idx = nibble_at_u64(kh, depth);
+                children[idx]
+                    .as_ref()
+                    .and_then(|c| c.get(key, kh, depth + 1))
+            }
+        }
+    }
+
+    fn collect_keys(&self, out: &mut BTreeSet<String>) {
+        match self {
+            Self::Leaf { entries, .. } => {
+                for (k, _) in entries {
+                    out.insert(k.clone());
+                }
+            }
+            Self::Branch { children, .. } => {
+                for child in children.iter().flatten() {
+                    child.collect_keys(out);
+                }
+            }
+        }
+    }
+}
+
+impl<V: Clone> FastTrieNode<V> {
+    fn mutate_entry(
+        slot: &mut Option<Arc<Self>>,
+        key: String,
+        kh: u64,
+        depth: usize,
+        mutate_fn: &mut dyn FnMut(&mut Option<Arc<V>>),
+    ) {
+        let Some(existing_arc) = slot else {
+            let mut val: Option<Arc<V>> = None;
+            mutate_fn(&mut val);
+            if let Some(v) = val {
+                *slot = Some(Arc::new(Self::Leaf {
+                    key_hash: kh,
+                    entries: vec![(key, v)],
+                }));
+            }
+            return;
+        };
+
+        let existing_mut = Arc::make_mut(existing_arc);
+        match existing_mut {
+            Self::Leaf { key_hash, entries } => {
+                if *key_hash == kh || depth >= 16 {
+                    if let Some(pos) = entries.iter().position(|(k, _)| k == &key) {
+                        let mut val = Some(Arc::clone(&entries[pos].1));
+                        mutate_fn(&mut val);
+                        if let Some(next_v) = val {
+                            entries[pos].1 = next_v;
+                        } else {
+                            entries.remove(pos);
+                        }
+                    } else {
+                        let mut val = None;
+                        mutate_fn(&mut val);
+                        if let Some(v) = val {
+                            entries.push((key, v));
+                        }
+                    }
+                    if entries.is_empty() {
+                        *slot = None;
+                    }
+                    return;
+                }
+
+                let mut probe = None;
+                mutate_fn(&mut probe);
+                let Some(new_v) = probe else {
+                    return;
+                };
+
+                let old_kh = *key_hash;
+                let old_leaf = Self::Leaf {
+                    key_hash: old_kh,
+                    entries: std::mem::take(entries),
+                };
+                let mut children: Box<[Option<Arc<Self>>; 16]> =
+                    Box::new(std::array::from_fn(|_| None));
+                let old_idx = nibble_at_u64(old_kh, depth);
+                children[old_idx] = Some(Arc::new(old_leaf));
+                let new_idx = nibble_at_u64(kh, depth);
+                let mut inserted = Some(new_v);
+                Self::mutate_entry(&mut children[new_idx], key, kh, depth + 1, &mut |dst| {
+                    *dst = inserted.take();
+                });
+                let len = children.iter().flatten().map(|c| c.len()).sum();
+                *existing_mut = Self::Branch { children, len };
+            }
+            Self::Branch { children, len } => {
+                let idx = nibble_at_u64(kh, depth);
+                let prev_len = children[idx].as_ref().map_or(0, |c| c.len());
+                Self::mutate_entry(&mut children[idx], key, kh, depth + 1, mutate_fn);
+                let next_len = children[idx].as_ref().map_or(0, |c| c.len());
+                *len = *len - prev_len + next_len;
+                if *len == 0 {
+                    *slot = None;
+                }
+            }
+        }
+    }
+}
+
+/// Fast non-hashed persistent `Arc`-shared map for derived secondary indexes
+/// (`by_module`, `by_name`, `reverse_edges`).
+///
+/// Cloning is `O(1)` via structural sharing, updates use `Arc::make_mut` in-place mutation
+/// when uniquely owned, and zero cryptographic hashing is spent on derived index buckets.
+pub struct PersistentMap<V> {
+    root: Option<Arc<FastTrieNode<V>>>,
+}
+
+impl<V> Clone for PersistentMap<V> {
+    fn clone(&self) -> Self {
+        Self {
+            root: self.root.clone(),
+        }
+    }
+}
+
+impl<V> Default for PersistentMap<V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<V> fmt::Debug for PersistentMap<V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PersistentMap")
+            .field("len", &self.len())
+            .finish()
+    }
+}
+
+impl<V> PersistentMap<V> {
+    /// Create an empty `PersistentMap`.
+    pub const fn new() -> Self {
+        Self { root: None }
+    }
+
+    /// Number of stored keys in `O(1)`.
+    pub fn len(&self) -> usize {
+        self.root.as_ref().map_or(0, |r| r.len())
+    }
+
+    /// Returns `true` if empty.
+    pub const fn is_empty(&self) -> bool {
+        self.root.is_none()
+    }
+
+    /// Lookup a value by key in `O(log_16 N)`.
+    pub fn get(&self, key: &str) -> Option<&V> {
+        let kh = hash_key_fast(key);
+        self.root
+            .as_ref()
+            .and_then(|r| r.get(key, kh, 0))
+            .map(Arc::as_ref)
+    }
+
+    /// Collect all keys in sorted order.
+    pub fn keys_sorted(&self) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        if let Some(ref r) = self.root {
+            r.collect_keys(&mut out);
+        }
+        out
+    }
+}
+
+impl<V: Clone> PersistentMap<V> {
+    /// Mutate or insert the entry at `key` in place when uniquely owned, or copy-on-write when shared.
+    pub fn mutate_entry<F>(&mut self, key: &str, mut f: F)
+    where
+        F: FnMut(&mut Option<Arc<V>>),
+    {
+        let kh = hash_key_fast(key);
+        FastTrieNode::mutate_entry(&mut self.root, key.to_string(), kh, 0, &mut f);
     }
 }
