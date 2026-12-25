@@ -11,7 +11,7 @@ pub fn extract_tauri_invoke_calls(code: &str) -> Vec<String> {
     let bytes = code.as_bytes();
     let mut i = 0;
     while i + 6 < bytes.len() {
-        if &code[i..].starts_with("invoke") == &true {
+        if code[i..].starts_with("invoke") {
             let prev_ok = i == 0
                 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
             if prev_ok {
@@ -19,7 +19,6 @@ pub fn extract_tauri_invoke_calls(code: &str) -> Vec<String> {
                 while p < bytes.len() && bytes[p].is_ascii_whitespace() {
                     p += 1;
                 }
-                // Optional generic `<T>`
                 if p < bytes.len() && bytes[p] == b'<' {
                     let mut depth = 1usize;
                     p += 1;
@@ -72,8 +71,7 @@ pub fn is_rust_tauri_command_handler(node: &SemanticNode) -> bool {
     }
     node.leading_trivia
         .as_deref()
-        .map(|t| t.contains("tauri::command"))
-        .unwrap_or(false)
+        .is_some_and(|t| t.contains("tauri::command"))
         || node.body.contains("tauri::command")
         || node
             .contract

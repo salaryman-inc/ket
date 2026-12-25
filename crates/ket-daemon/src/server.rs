@@ -36,7 +36,7 @@ fn handle_json_rpc(server: &mut KetWorkspaceServer, req: &Value) -> Value {
                     "id": id,
                     "result": {
                         "content": [{ "type": "text", "text": serde_json::to_string(&val).unwrap_or_default() }],
-                        "isError": val.get("ok").and_then(|v| v.as_bool()) == Some(false)
+                        "isError": val.get("ok").and_then(Value::as_bool) == Some(false)
                     }
                 }),
                 Err(err) => json!({
@@ -75,6 +75,7 @@ pub fn serve_stdio(server: &mut KetWorkspaceServer) -> Result<(), String> {
 }
 
 /// Shared multi-agent HTTP + SSE + JSON-RPC daemon (`ket serve-http`).
+#[derive(Debug)]
 pub struct KetHttpDaemon {
     pub addr: String,
     stop_flag: Arc<AtomicBool>,
@@ -85,20 +86,18 @@ impl KetHttpDaemon {
     pub fn start(workspace: Arc<Mutex<KetWorkspaceServer>>, port: u16) -> Result<Self, String> {
         let server =
             Server::http(format!("127.0.0.1:{port}")).map_err(|e| format!("HTTP bind failed: {e}"))?;
-        let actual_addr = server
-            .server_addr()
-            .to_ip()
-            .map(|a| format!("http://{a}"))
-            .unwrap_or_else(|| format!("http://127.0.0.1:{port}"));
+        let actual_addr = server.server_addr().to_ip().map_or_else(
+            || format!("http://127.0.0.1:{port}"),
+            |a| format!("http://{a}"),
+        );
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let flag_clone = stop_flag.clone();
 
         let handle = thread::spawn(move || {
             while !flag_clone.load(Ordering::Relaxed) {
-                let req = match server.recv_timeout(Duration::from_millis(50)) {
-                    Ok(Some(r)) => r,
-                    _ => continue,
+                let Ok(Some(req)) = server.recv_timeout(Duration::from_millis(50)) else {
+                    continue;
                 };
                 let url = req.url().to_string();
                 let method = req.method().clone();

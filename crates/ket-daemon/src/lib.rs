@@ -50,7 +50,6 @@ mod tests {
         )
         .unwrap();
 
-        // 5-verb agent profile exposes ONLY the 5 core verbs!
         let tool_names: Vec<String> = ws
             .get_tool_definitions()
             .iter()
@@ -61,7 +60,6 @@ mod tests {
             vec!["ket_explore", "ket_read", "ket_check", "ket_land", "ket_resolve"]
         );
 
-        // Human opens local Lens, edits pricing.ts, and lands!
         open_human_lens(&ws.registry, &ws.repo.graph, ide_tmp.path(), "F0").unwrap();
         let pricing_path = ide_tmp.path().join("pricing.ts");
         let mut p_text = fs::read_to_string(&pricing_path).unwrap();
@@ -72,10 +70,8 @@ mod tests {
             land_human_lens(ide_tmp.path(), &mut ws, "human-dev", "Add humanTip from IDE").unwrap();
         assert_eq!(files.len(), 1);
         assert_eq!(landed.len(), 1);
-        // Zero-trust: server holds NO private key for human-dev!
         assert!(!ws.keys.has_private_key("human-dev"));
 
-        // Agent reads & lands via `module::name` symbol alias!
         let read_res = ws
             .call_tool(
                 "ket_read",
@@ -97,7 +93,6 @@ mod tests {
             .unwrap();
         assert_eq!(land_res["ok"], true);
 
-        // Sync human workspace: untouched orders.ts gets calculateSalesTax, locally dirty customers.ts is preserved!
         let cust_path = ide_tmp.path().join("customers.ts");
         let mut c_text = fs::read_to_string(&cust_path).unwrap();
         c_text.push_str("\n// local wip\n");
@@ -111,18 +106,15 @@ mod tests {
             .unwrap()
             .contains("calculateSalesTax"));
 
-        // Issue #10: Sign & verify frozen LMS (SP 800-208) release attestation!
         let mut lms = LmsReleaseKeyPair::generate("ket-prod-key").unwrap();
         let att = ws.sign_release_snapshot(&mut lms, "v0.2.0").unwrap();
         assert!(verify_lms_release_attestation(&lms.public, &att));
 
-        // Git bridge export into real Git commit!
         let (sha, written, log_ok) = export_frontier_to_git(&ws, git_tmp.path()).unwrap();
         assert!(sha.len() >= 40);
         assert!(written >= 4);
         assert!(log_ok);
 
-        // Persist & cold-restart server
         ws.persist_all().unwrap();
         drop(ws);
 
@@ -142,7 +134,6 @@ mod tests {
         let sample_src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../sample-app/src");
         let store_tmp = tempfile::tempdir().unwrap();
 
-        // Spin up a local webhook receiver simulating KetHub / Vercel / CI
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let hook_addr = listener.local_addr().unwrap();
         let received = Arc::new(Mutex::new(Vec::<Value>::new()));
@@ -171,9 +162,8 @@ mod tests {
         ws.add_deploy_webhook(format!("http://{hook_addr}/hook"));
 
         let shared = Arc::new(Mutex::new(ws));
-        let mut daemon = KetHttpDaemon::start(shared.clone(), 0).unwrap();
+        let mut daemon = KetHttpDaemon::start(shared, 0).unwrap();
 
-        // 1. Queue an edit and create a preview over HTTP JSON-RPC
         let edit_resp: Value = serde_json::from_str(&http_post(
             &daemon.addr,
             "/rpc",
@@ -226,7 +216,6 @@ mod tests {
         assert_eq!(hooks[0]["kind"], "created");
         assert_eq!(hooks[0]["slug"], "promo-deal");
 
-        // 2. External deployer reports live HTTPS preview URL via POST /api/preview/deployment callback!
         let cb_resp: Value = serde_json::from_str(&http_post(
             &daemon.addr,
             "/api/preview/deployment",

@@ -6,8 +6,8 @@ use crate::types::{
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Exact implementation of `KetSpec.Algebra.classifyOpPair`:
-/// Determines whether two GraphOps commute, form an explicit typed Superposition (`A ⊕ B`),
-/// or produce a hard StructuralConflict.
+/// Determines whether two `GraphOp`s commute, form an explicit typed Superposition (`A ⊕ B`),
+/// or produce a hard `StructuralConflict`.
 pub fn classify_op_pair(op1: &GraphOp, op2: &GraphOp) -> PairRelation {
     let t1 = op1.target_node_id();
     let t2 = op2.target_node_id();
@@ -22,28 +22,8 @@ pub fn classify_op_pair(op1: &GraphOp, op2: &GraphOp) -> PairRelation {
     }
 
     match (op1, op2) {
-        (GraphOp::AddNode { .. }, _) | (_, GraphOp::AddNode { .. }) => {
-            PairRelation::StructuralConflict
-        }
-        (GraphOp::RemoveNode { .. }, GraphOp::RemoveNode { .. }) => PairRelation::Commutes,
-        (GraphOp::RemoveNode { .. }, _) | (_, GraphOp::RemoveNode { .. }) => {
-            PairRelation::StructuralConflict
-        }
-        (GraphOp::RenameSymbol { new_name: a, .. }, GraphOp::RenameSymbol { new_name: b, .. }) => {
-            if a == b {
-                PairRelation::Commutes
-            } else {
-                PairRelation::StructuralConflict
-            }
-        }
-        (GraphOp::MoveNode { target_module: a, .. }, GraphOp::MoveNode { target_module: b, .. }) => {
-            if a == b {
-                PairRelation::Commutes
-            } else {
-                PairRelation::StructuralConflict
-            }
-        }
-        (
+        (GraphOp::RemoveNode { .. }, GraphOp::RemoveNode { .. })
+        | (
             GraphOp::RenameSymbol { .. } | GraphOp::MoveNode { .. },
             GraphOp::MutateBody { .. } | GraphOp::ChangeContract { .. },
         )
@@ -52,15 +32,32 @@ pub fn classify_op_pair(op1: &GraphOp, op2: &GraphOp) -> PairRelation {
             GraphOp::RenameSymbol { .. } | GraphOp::MoveNode { .. },
         )
         | (GraphOp::RenameSymbol { .. }, GraphOp::MoveNode { .. })
-        | (GraphOp::MoveNode { .. }, GraphOp::RenameSymbol { .. }) => PairRelation::Commutes,
-
+        | (GraphOp::MoveNode { .. }, GraphOp::RenameSymbol { .. })
+        | (GraphOp::ResolveSuperposition { .. }, _)
+        | (_, GraphOp::ResolveSuperposition { .. }) => PairRelation::Commutes,
+        (GraphOp::AddNode { .. } | GraphOp::RemoveNode { .. }, _)
+        | (_, GraphOp::AddNode { .. } | GraphOp::RemoveNode { .. }) => {
+            PairRelation::StructuralConflict
+        }
+        (GraphOp::RenameSymbol { new_name: a, .. }, GraphOp::RenameSymbol { new_name: b, .. })
+        | (
+            GraphOp::MoveNode {
+                target_module: a, ..
+            },
+            GraphOp::MoveNode {
+                target_module: b, ..
+            },
+        ) => {
+            if a == b {
+                PairRelation::Commutes
+            } else {
+                PairRelation::StructuralConflict
+            }
+        }
         (
             GraphOp::MutateBody { .. } | GraphOp::ChangeContract { .. },
             GraphOp::MutateBody { .. } | GraphOp::ChangeContract { .. },
         ) => PairRelation::Superposition,
-        (GraphOp::ResolveSuperposition { .. }, _) | (_, GraphOp::ResolveSuperposition { .. }) => {
-            PairRelation::Commutes
-        }
     }
 }
 
@@ -82,7 +79,6 @@ pub fn apply_patch_set(base: &SemanticGraph, patches: &[CausalPatch]) -> ApplyPa
     let mut superpositions = Vec::new();
     let mut causal_conflicts = Vec::new();
 
-    // Filter out patches superseded by a ResolveSuperposition op in this batch
     let mut superseded_ids: BTreeSet<PatchId> = BTreeSet::new();
     for p in patches {
         for op in &p.mutates {
@@ -98,7 +94,6 @@ pub fn apply_patch_set(base: &SemanticGraph, patches: &[CausalPatch]) -> ApplyPa
         .filter(|p| !superseded_ids.contains(&p.id))
         .collect();
 
-    // Index all (patch, op) pairs
     let mut indexed_ops: Vec<(&CausalPatch, &GraphOp)> = Vec::new();
     for &p in &active_patches {
         for op in &p.mutates {
@@ -106,10 +101,8 @@ pub fn apply_patch_set(base: &SemanticGraph, patches: &[CausalPatch]) -> ApplyPa
         }
     }
 
-    // Track nodes in superposition
     let mut superposed_nodes: BTreeSet<NodeId> = BTreeSet::new();
 
-    // 1. Pairwise op classification across distinct patches
     for i in 0..indexed_ops.len() {
         for j in (i + 1)..indexed_ops.len() {
             let (p1, op1) = indexed_ops[i];
@@ -163,8 +156,6 @@ pub fn apply_patch_set(base: &SemanticGraph, patches: &[CausalPatch]) -> ApplyPa
         };
     }
 
-    // 2. Apply operations deterministically in canonical order:
-    //    AddNode -> RenameSymbol/MoveNode -> non-superposed MutateBody/ChangeContract/Resolve -> RemoveNode
     let mut apply_phase = |filter: &dyn Fn(&GraphOp) -> bool| {
         for &(p, op) in &indexed_ops {
             if !filter(op) {
@@ -200,7 +191,6 @@ pub fn apply_patch_set(base: &SemanticGraph, patches: &[CausalPatch]) -> ApplyPa
     });
     apply_phase(&|op| matches!(op, GraphOp::RemoveNode { .. }));
 
-    // 3. Build explicit typed SuperpositionNodes for every superposed node
     for node_id in &superposed_nodes {
         let Some(base_node) = graph.get_node(node_id).cloned() else {
             continue;
@@ -256,7 +246,6 @@ pub fn apply_patch_set(base: &SemanticGraph, patches: &[CausalPatch]) -> ApplyPa
         }
     }
 
-    // 4. Verify referential integrity (no dangling @{nodeId} refs after RemoveNode)
     for node in graph.nodes.values() {
         for r in extract_template_refs(&node.body) {
             if !graph.nodes.contains_key(&r) {
@@ -270,7 +259,6 @@ pub fn apply_patch_set(base: &SemanticGraph, patches: &[CausalPatch]) -> ApplyPa
         }
     }
 
-    // 5. Verify causal assumptions of every active patch against the merged graph
     let mut writers_by_node: BTreeMap<NodeId, Vec<PatchId>> = BTreeMap::new();
     for &(p, op) in &indexed_ops {
         writers_by_node
@@ -280,9 +268,8 @@ pub fn apply_patch_set(base: &SemanticGraph, patches: &[CausalPatch]) -> ApplyPa
     }
 
     for &p in &active_patches {
-        let own_targets: BTreeSet<&str> = p.mutates.iter().map(|o| o.target_node_id()).collect();
+        let own_targets: BTreeSet<&str> = p.mutates.iter().map(GraphOp::target_node_id).collect();
         for assumption in &p.assumes {
-            // Skip self-modified nodes
             if let crate::types::Assumption::Contract { node_id, .. }
             | crate::types::Assumption::BehaviorTag { node_id, .. } = assumption
             {

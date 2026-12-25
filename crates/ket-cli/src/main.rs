@@ -56,9 +56,9 @@ enum Commands {
         #[arg(long)]
         store: Option<PathBuf>,
     },
-    /// Auto-detect languages (TS/TSX/Rust/Svelte/Python) and ingest into a SemanticGraph
+    /// Auto-detect languages (TS/TSX/Rust/Svelte/Python) and ingest into a `SemanticGraph`
     Ingest { dir: PathBuf },
-    /// Export unified SemanticGraph to disk
+    /// Export unified `SemanticGraph` to disk
     Export { src_dir: PathBuf, out_dir: PathBuf },
     /// Export verified Frontier to a Git commit
     GitExport { src_dir: PathBuf, git_dir: PathBuf },
@@ -303,7 +303,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 daemon.addr
             );
             loop {
-                thread::sleep(Duration::from_secs(3600));
+                thread::sleep(Duration::from_hours(1));
             }
         }
     }

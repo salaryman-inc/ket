@@ -109,6 +109,7 @@ fn file_to_svelte_mod(root: &Path, abs: &Path) -> ModuleName {
     format!("svelte__{clean}")
 }
 
+#[derive(Debug, Default)]
 pub struct SvelteLanguageAdapter;
 
 impl LanguageAdapter for SvelteLanguageAdapter {
@@ -121,7 +122,6 @@ impl LanguageAdapter for SvelteLanguageAdapter {
     }
 
     fn ingest(&self, source_dir: &Path) -> Result<LanguageIngestOutput, String> {
-        let mut files = Vec::new();
         fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
             let Ok(rd) = fs::read_dir(dir) else {
                 return;
@@ -134,11 +134,15 @@ impl LanguageAdapter for SvelteLanguageAdapter {
                 let p = entry.path();
                 if p.is_dir() {
                     walk(&p, out);
-                } else if name.ends_with(".svelte") {
+                } else if p
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("svelte"))
+                {
                     out.push(p);
                 }
             }
         }
+        let mut files = Vec::new();
         walk(source_dir, &mut files);
         files.sort();
 
@@ -297,10 +301,11 @@ impl LanguageAdapter for SvelteLanguageAdapter {
 
         let mut by_name: BTreeMap<String, &SemanticNode> = BTreeMap::new();
         for n in graph.nodes.values() {
-            if (n.language == "svelte" || n.language == "ts") && n.kind != NodeKind::Statement {
-                if !by_name.contains_key(&n.name) || n.module == input.module {
-                    by_name.insert(n.name.clone(), n);
-                }
+            if (n.language == "svelte" || n.language == "ts")
+                && n.kind != NodeKind::Statement
+                && (!by_name.contains_key(&n.name) || n.module == input.module)
+            {
+                by_name.insert(n.name.clone(), n);
             }
         }
 
@@ -337,7 +342,6 @@ impl LanguageAdapter for SvelteLanguageAdapter {
                 bound_symbols.push(b);
             }
 
-            // Auto-bind Tauri IPC `invoke("cmd_name")` calls to first-class `tauri_command` nodes!
             for cmd in extract_tauri_invoke_calls(&d.text) {
                 if let Some(tauri_node) = graph
                     .nodes

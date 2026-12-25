@@ -16,13 +16,13 @@ pub enum MigrationStatus {
 impl MigrationStatus {
     pub fn as_oracle_str(&self) -> String {
         match self {
-            MigrationStatus::Unmigrated => "unmigrated".to_string(),
-            MigrationStatus::Draft => "draft".to_string(),
-            MigrationStatus::Equivalent { verified_hash } => format!("equivalent:{verified_hash}"),
-            MigrationStatus::Stale { old_hash, new_hash } => {
+            Self::Unmigrated => "unmigrated".to_string(),
+            Self::Draft => "draft".to_string(),
+            Self::Equivalent { verified_hash } => format!("equivalent:{verified_hash}"),
+            Self::Stale { old_hash, new_hash } => {
                 format!("stale:{old_hash}->{new_hash}")
             }
-            MigrationStatus::Cutover => "cutover".to_string(),
+            Self::Cutover => "cutover".to_string(),
         }
     }
 }

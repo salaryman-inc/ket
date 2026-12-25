@@ -163,8 +163,7 @@ fn resolve_import_target_module(
     for cand in candidates {
         let mut tries = vec![cand.clone()];
         let s = cand.to_string_lossy().to_string();
-        if s.ends_with(".js") {
-            let stem = &s[..s.len() - 3];
+        if let Some(stem) = s.strip_suffix(".js").or_else(|| s.strip_suffix(".JS")) {
             tries.push(PathBuf::from(format!("{stem}.ts")));
             tries.push(PathBuf::from(format!("{stem}.tsx")));
         }
@@ -226,7 +225,6 @@ pub(crate) fn parse_ts_with_oxc(file_name: &str, source: &str) -> ParsedTsFile {
         out.directive = Some(dir.expression.value.as_str().to_string());
     }
 
-    // Collect comment spans for lossless leading trivia attachment
     let comments: Vec<(usize, usize)> = program
         .comments
         .iter()
@@ -236,8 +234,7 @@ pub(crate) fn parse_ts_with_oxc(file_name: &str, source: &str) -> ParsedTsFile {
     let mut prev_stmt_end = program
         .directives
         .last()
-        .map(|d| d.span.end as usize)
-        .unwrap_or(0);
+        .map_or(0, |d| d.span.end as usize);
     let mut seq = 0i64;
 
     for stmt in &program.body {
@@ -304,16 +301,14 @@ pub(crate) fn parse_ts_with_oxc(file_name: &str, source: &str) -> ParsedTsFile {
                 ExportDefaultDeclarationKind::FunctionDeclaration(f) => Some((
                     NodeKind::Function,
                     f.id.as_ref()
-                        .map(|i| i.name.as_str().to_string())
-                        .unwrap_or_else(|| "default".to_string()),
+                        .map_or_else(|| "default".to_string(), |i| i.name.as_str().to_string()),
                     true,
                     true,
                 )),
                 ExportDefaultDeclarationKind::ClassDeclaration(c) => Some((
                     NodeKind::Class,
                     c.id.as_ref()
-                        .map(|i| i.name.as_str().to_string())
-                        .unwrap_or_else(|| "default".to_string()),
+                        .map_or_else(|| "default".to_string(), |i| i.name.as_str().to_string()),
                     true,
                     true,
                 )),
@@ -393,7 +388,6 @@ where
     let mut bound = Vec::new();
 
     while i < len {
-        // Skip comments and string literals (note: inside template literals `` `${...}` `` we DO want identifiers!)
         if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
             while i < len && bytes[i] != b'\n' {
                 i += 1;
@@ -514,9 +508,7 @@ fn relative_import_specifier(from_file_path: &str, to_file_path: &str) -> String
     if ups == 0 {
         rel.push(".");
     } else {
-        for _ in 0..ups {
-            rel.push("..");
-        }
+        rel.resize(ups, "..");
     }
     for seg in &to_dir[common..] {
         rel.push(seg);
@@ -538,6 +530,7 @@ pub fn project_asset_nodes(graph: &SemanticGraph) -> Vec<ProjectedAsset> {
         .collect()
 }
 
+#[derive(Debug, Default)]
 pub struct TypeScriptLanguageAdapter;
 
 impl LanguageAdapter for TypeScriptLanguageAdapter {
@@ -550,8 +543,6 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
     }
 
     fn ingest(&self, source_dir: &Path) -> Result<LanguageIngestOutput, String> {
-        let mut ts_files = Vec::new();
-        let mut asset_files = Vec::new();
         fn walk(dir: &Path, ts_files: &mut Vec<PathBuf>, asset_files: &mut Vec<PathBuf>) {
             let Ok(rd) = fs::read_dir(dir) else {
                 return;
@@ -568,7 +559,10 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
                     if name.ends_with(".d.ts") || name.ends_with(".test.ts") || name.ends_with(".test.tsx") {
                         continue;
                     }
-                    if name.ends_with(".ts") || name.ends_with(".tsx") {
+                    let is_ts = p.extension().is_some_and(|e| {
+                        e.eq_ignore_ascii_case("ts") || e.eq_ignore_ascii_case("tsx")
+                    });
+                    if is_ts {
                         ts_files.push(p);
                     } else if ASSET_EXTS.iter().any(|ext| name.ends_with(ext)) {
                         asset_files.push(p);
@@ -576,6 +570,8 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
                 }
             }
         }
+        let mut ts_files = Vec::new();
+        let mut asset_files = Vec::new();
         walk(source_dir, &mut ts_files, &mut asset_files);
         ts_files.sort();
         asset_files.sort();
@@ -588,7 +584,6 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
             }
         }
 
-        // Pass 1: parse all TS/TSX files via oxc_parser
         let mut parsed_files = Vec::new();
         let mut mod_lookup: BTreeMap<String, BTreeMap<String, (NodeId, ModuleName, NodeKind)>> =
             BTreeMap::new();
@@ -615,7 +610,6 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
             parsed_files.push((abs.clone(), rel, module, parsed));
         }
 
-        // Pass 2: resolve internal imports & external imports, bind symbols to @{nodeId}
         let mut nodes = Vec::new();
         let mut total_edges = 0;
         let mut modules = BTreeSet::new();
@@ -650,10 +644,10 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
 
             let local_map = mod_lookup.get(&module);
             for d in parsed.decls {
-                let self_id = local_map
-                    .and_then(|m| m.get(&d.name))
-                    .map(|(id, _, _)| id.clone())
-                    .unwrap_or_else(|| format!("fn_{module}_{}", d.name));
+                let self_id = local_map.and_then(|m| m.get(&d.name)).map_or_else(
+                    || format!("fn_{module}_{}", d.name),
+                    |(id, _, _)| id.clone(),
+                );
 
                 let (template_body, edges, _) = bind_ts_body(&d.text, &self_id, &d.name, |ident| {
                     if let Some(v) = local_map.and_then(|m| m.get(ident)) {
@@ -692,7 +686,6 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
             }
         }
 
-        // Pass 3: Opaque non-code assets (Issue #2)
         for abs in &asset_files {
             let rel = rel_posix(source_dir, abs);
             if let Ok(content) = fs::read_to_string(abs) {
@@ -746,10 +739,11 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
 
         let mut ts_by_name: BTreeMap<String, &SemanticNode> = BTreeMap::new();
         for n in graph.nodes.values() {
-            if n.language == "ts" && n.kind != NodeKind::Asset {
-                if !ts_by_name.contains_key(&n.name) || n.module == input.module {
-                    ts_by_name.insert(n.name.clone(), n);
-                }
+            if n.language == "ts"
+                && n.kind != NodeKind::Asset
+                && (!ts_by_name.contains_key(&n.name) || n.module == input.module)
+            {
+                ts_by_name.insert(n.name.clone(), n);
             }
         }
 
@@ -787,7 +781,6 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
                 bound_symbols.push(b);
             }
 
-            // Auto-bind Tauri IPC `invoke("cmd_name")` calls!
             for cmd in extract_tauri_invoke_calls(&d.text) {
                 if let Some(tauri_node) = graph
                     .nodes
@@ -832,9 +825,15 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
                 let old_sig = resolve_template(&ex.contract.signature, graph, Some(ex))
                     .unwrap_or_else(|_| ex.contract.signature.clone());
                 let mut tmp = ex.clone();
-                tmp.name = d.name.clone();
+                tmp.name.clone_from(&d.name);
                 let new_sig = resolve_template(&sig, graph, Some(&tmp)).unwrap_or_else(|_| sig.clone());
-                if old_sig != new_sig {
+                if old_sig == new_sig {
+                    ops.push(GraphOp::MutateBody {
+                        node_id,
+                        new_body: template_body,
+                        new_edges: edges,
+                    });
+                } else {
                     ops.push(GraphOp::ChangeContract {
                         node_id,
                         new_contract: Contract {
@@ -845,12 +844,6 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
                                 input.behavior_tags.clone()
                             },
                         },
-                        new_body: template_body,
-                        new_edges: edges,
-                    });
-                } else {
-                    ops.push(GraphOp::MutateBody {
-                        node_id,
                         new_body: template_body,
                         new_edges: edges,
                     });
@@ -913,7 +906,6 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
                 .unwrap_or_else(|| format!("{module}.ts"));
             let directive = ordered.iter().find_map(|n| n.directive.clone());
 
-            // Auto-derive internal imports grouped by target module
             let mut imports_by_target: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)> =
                 BTreeMap::new();
             for n in &ordered {
@@ -1038,7 +1030,6 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
             });
         }
 
-        // Write a strict tsconfig.json inside temp dir
         fs::write(
             tmp.path().join("tsconfig.json"),
             r#"{"compilerOptions":{"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext","strict":true,"noEmit":true,"allowImportingTsExtensions":true,"skipLibCheck":true,"jsx":"preserve"}}"#,

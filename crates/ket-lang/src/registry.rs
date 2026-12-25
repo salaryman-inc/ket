@@ -127,14 +127,27 @@ pub struct PolyglotIngestSummary {
     pub polyglot_resources_linked: usize,
 }
 
-/// Lazy-Loading Language Adapter Registry:
-/// Pure TS repos never instantiate Rust/Svelte/Python adapters; polyglot repos (e.g. Tauri)
+/// Lazy-loading language adapter registry.
+///
+/// Pure TS repos never instantiate Rust, Svelte, or Python adapters; polyglot repos (e.g., Tauri)
 /// detect and unify all present languages into ONE `SemanticGraph` with cross-language IPC edges.
 pub struct LanguageRegistry {
     factories: BTreeMap<String, AdapterFactory>,
     ext_to_lang: BTreeMap<String, String>,
     loaded: RwLock<BTreeMap<String, Arc<dyn LanguageAdapter>>>,
     resource_linkers: Vec<ResourceLinker>,
+}
+
+impl std::fmt::Debug for LanguageRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LanguageRegistry")
+            .field("registered", &self.factories.keys().collect::<Vec<_>>())
+            .field(
+                "loaded",
+                &self.loaded.read().unwrap().keys().cloned().collect::<Vec<_>>(),
+            )
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for LanguageRegistry {
@@ -191,7 +204,6 @@ impl LanguageRegistry {
     }
 
     pub fn detect_languages_in_dir(&self, root_dir: &Path) -> Vec<String> {
-        let mut found = BTreeSet::new();
         fn walk(dir: &Path, ext_to_lang: &BTreeMap<String, String>, found: &mut BTreeSet<String>) {
             let Ok(rd) = fs::read_dir(dir) else {
                 return;
@@ -217,6 +229,7 @@ impl LanguageRegistry {
                 }
             }
         }
+        let mut found = BTreeSet::new();
         if root_dir.exists() {
             walk(root_dir, &self.ext_to_lang, &mut found);
         }
@@ -224,6 +237,26 @@ impl LanguageRegistry {
     }
 
     pub fn ingest_polyglot_repo(&self, root_dir: &Path) -> Result<PolyglotIngestSummary, String> {
+        fn apply_link(
+            graph: &mut SemanticGraph,
+            res: PolyglotResourceLinkResult,
+            polyglot_resources_linked: &mut usize,
+            edges_resolved: &mut usize,
+        ) {
+            for n in res.added_nodes {
+                graph.nodes.insert(n.id.clone(), n);
+                *polyglot_resources_linked += 1;
+            }
+            for (from, edge) in res.added_edges {
+                if let Some(src) = graph.get_node_mut(&from) {
+                    if !src.edges.iter().any(|e| e.to == edge.to && e.kind == edge.kind) {
+                        src.edges.push(edge);
+                        *edges_resolved += 1;
+                    }
+                }
+            }
+        }
+
         let languages_detected = self.detect_languages_in_dir(root_dir);
         let mut merged_nodes: BTreeMap<NodeId, SemanticNode> = BTreeMap::new();
         let mut files_ingested = 0;
@@ -247,26 +280,6 @@ impl LanguageRegistry {
             nodes: merged_nodes,
         };
         let mut polyglot_resources_linked = 0;
-
-        fn apply_link(
-            graph: &mut SemanticGraph,
-            res: PolyglotResourceLinkResult,
-            polyglot_resources_linked: &mut usize,
-            edges_resolved: &mut usize,
-        ) {
-            for n in res.added_nodes {
-                graph.nodes.insert(n.id.clone(), n);
-                *polyglot_resources_linked += 1;
-            }
-            for (from, edge) in res.added_edges {
-                if let Some(src) = graph.get_node_mut(&from) {
-                    if !src.edges.iter().any(|e| e.to == edge.to && e.kind == edge.kind) {
-                        src.edges.push(edge);
-                        *edges_resolved += 1;
-                    }
-                }
-            }
-        }
 
         for adapter in &loaded_adapters {
             let res = adapter.extract_resources(&graph);

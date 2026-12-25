@@ -26,20 +26,20 @@ pub enum NodeKind {
 }
 
 impl NodeKind {
-    pub fn rank(&self) -> u8 {
+    pub const fn rank(&self) -> u8 {
         match self {
-            NodeKind::Type => 0,
-            NodeKind::Const => 1,
-            NodeKind::Class => 2,
-            NodeKind::Function => 3,
-            NodeKind::Statement => 4,
-            NodeKind::DbTable => 5,
-            NodeKind::DbColumn => 6,
-            NodeKind::DbMigration => 7,
-            NodeKind::HttpRoute | NodeKind::TauriCommand => 8,
-            NodeKind::EnvVar => 9,
-            NodeKind::PackageDep => 10,
-            NodeKind::Asset => 11,
+            Self::Type => 0,
+            Self::Const => 1,
+            Self::Class => 2,
+            Self::Function => 3,
+            Self::Statement => 4,
+            Self::DbTable => 5,
+            Self::DbColumn => 6,
+            Self::DbMigration => 7,
+            Self::HttpRoute | Self::TauriCommand => 8,
+            Self::EnvVar => 9,
+            Self::PackageDep => 10,
+            Self::Asset => 11,
         }
     }
 }
@@ -207,22 +207,23 @@ pub enum GraphOp {
 impl GraphOp {
     pub fn target_node_id(&self) -> &str {
         match self {
-            GraphOp::AddNode { node } => &node.id,
-            GraphOp::RemoveNode { node_id }
-            | GraphOp::MutateBody { node_id, .. }
-            | GraphOp::ChangeContract { node_id, .. }
-            | GraphOp::RenameSymbol { node_id, .. }
-            | GraphOp::MoveNode { node_id, .. }
-            | GraphOp::ResolveSuperposition { node_id, .. } => node_id,
+            Self::AddNode { node } => &node.id,
+            Self::RemoveNode { node_id }
+            | Self::MutateBody { node_id, .. }
+            | Self::ChangeContract { node_id, .. }
+            | Self::RenameSymbol { node_id, .. }
+            | Self::MoveNode { node_id, .. }
+            | Self::ResolveSuperposition { node_id, .. } => node_id,
         }
     }
 
     pub fn edges(&self) -> &[Edge] {
         match self {
-            GraphOp::AddNode { node } => &node.edges,
-            GraphOp::MutateBody { new_edges, .. }
-            | GraphOp::ChangeContract { new_edges, .. } => new_edges,
-            GraphOp::ResolveSuperposition { unified_edges, .. } => unified_edges,
+            Self::AddNode { node } => &node.edges,
+            Self::MutateBody { new_edges, .. } | Self::ChangeContract { new_edges, .. } => {
+                new_edges
+            }
+            Self::ResolveSuperposition { unified_edges, .. } => unified_edges,
             _ => &[],
         }
     }
@@ -318,11 +319,11 @@ pub enum PairRelation {
 }
 
 impl PairRelation {
-    pub fn as_oracle_str(&self) -> &'static str {
+    pub const fn as_oracle_str(&self) -> &'static str {
         match self {
-            PairRelation::Commutes => "commutes",
-            PairRelation::Superposition => "superposition",
-            PairRelation::StructuralConflict => "structural_conflict",
+            Self::Commutes => "commutes",
+            Self::Superposition => "superposition",
+            Self::StructuralConflict => "structural_conflict",
         }
     }
 }

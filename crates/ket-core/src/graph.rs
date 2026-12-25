@@ -287,8 +287,8 @@ impl SemanticGraph {
                     .nodes
                     .get_mut(node_id)
                     .ok_or_else(|| format!("MutateBody on missing node {node_id}"))?;
-                node.body = new_body.clone();
-                node.edges = new_edges.clone();
+                node.body.clone_from(new_body);
+                node.edges.clone_from(new_edges);
                 Ok(())
             }
             GraphOp::ChangeContract {
@@ -302,8 +302,8 @@ impl SemanticGraph {
                     .get_mut(node_id)
                     .ok_or_else(|| format!("ChangeContract on missing node {node_id}"))?;
                 node.contract = new_contract.clone();
-                node.body = new_body.clone();
-                node.edges = new_edges.clone();
+                node.body.clone_from(new_body);
+                node.edges.clone_from(new_edges);
                 Ok(())
             }
             GraphOp::RenameSymbol { node_id, new_name } => {
@@ -314,7 +314,7 @@ impl SemanticGraph {
                 if node.name != *new_name && !node.previous_names.contains(&node.name) {
                     node.previous_names.push(node.name.clone());
                 }
-                node.name = new_name.clone();
+                node.name.clone_from(new_name);
                 Ok(())
             }
             GraphOp::MoveNode {
@@ -325,7 +325,7 @@ impl SemanticGraph {
                     .nodes
                     .get_mut(node_id)
                     .ok_or_else(|| format!("MoveNode on missing node {node_id}"))?;
-                node.module = target_module.clone();
+                node.module.clone_from(target_module);
                 Ok(())
             }
             GraphOp::ResolveSuperposition {
@@ -340,8 +340,8 @@ impl SemanticGraph {
                     .get_mut(node_id)
                     .ok_or_else(|| format!("ResolveSuperposition on missing node {node_id}"))?;
                 node.contract = unified_contract.clone();
-                node.body = unified_body.clone();
-                node.edges = unified_edges.clone();
+                node.body.clone_from(unified_body);
+                node.edges.clone_from(unified_edges);
                 Ok(())
             }
         }
@@ -405,11 +405,10 @@ impl SemanticGraph {
             for edge in &n.edges {
                 let target_id = edge.to.as_str();
                 if let Some(&target_node) = by_id.get(target_id) {
-                    if edge.kind == EdgeKind::OrderedAfter {
-                        add_order(target_node.id.as_str(), n.id.as_str());
-                    } else if matches!(n.kind, NodeKind::Const | NodeKind::Class)
-                        && matches!(target_node.kind, NodeKind::Const | NodeKind::Class)
-                    {
+                    let is_ordered_after = edge.kind == EdgeKind::OrderedAfter;
+                    let is_tdz_pair = matches!(n.kind, NodeKind::Const | NodeKind::Class)
+                        && matches!(target_node.kind, NodeKind::Const | NodeKind::Class);
+                    if is_ordered_after || is_tdz_pair {
                         add_order(target_node.id.as_str(), n.id.as_str());
                     }
                 }

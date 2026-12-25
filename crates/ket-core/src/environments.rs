@@ -22,9 +22,10 @@ pub enum PreviewDeployEventKind {
     Deleted,
 }
 
-/// Issue #9: Vendor-neutral Preview Deploy Webhook payload emitted by `ket`
-/// whenever a Preview Lens is created, algebraically refreshed onto a new `prod` Frontier,
-/// promoted, or deleted. External deployers (KetHub / Vercel / Cloudflare / CI) subscribe
+/// Vendor-neutral Preview Deploy Webhook payload emitted by `ket`.
+///
+/// Fired whenever a Preview Lens is created, algebraically refreshed onto a new `prod` Frontier,
+/// promoted, or deleted. External deployers (`KetHub`, Vercel, Cloudflare, CI) subscribe
 /// to this event and call back via `set_preview_deployment(...)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -94,6 +95,16 @@ pub struct EnvironmentManager {
     pub patch_catalog: BTreeMap<PatchId, CausalPatch>,
     deploy_hooks: Vec<Box<dyn PreviewDeployHook>>,
     pub emitted_events: Vec<PreviewDeployEvent>,
+}
+
+impl std::fmt::Debug for EnvironmentManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EnvironmentManager")
+            .field("environments", &self.environments)
+            .field("previews", &self.previews)
+            .field("emitted_events", &self.emitted_events.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl EnvironmentManager {
@@ -246,7 +257,7 @@ impl EnvironmentManager {
         Ok(pv)
     }
 
-    /// Issue #9 callback: record live deployment URL and health status reported by KetHub / CI.
+    /// Record live deployment URL and health status reported by `KetHub` or CI.
     pub fn set_preview_deployment(
         &mut self,
         slug: &str,
@@ -298,13 +309,12 @@ impl EnvironmentManager {
             ));
         }
 
-        let mut merged_ids = target.patch_ids.clone();
+        let mut merged_ids = target.patch_ids;
         for pid in &pv.patch_ids {
             if !merged_ids.contains(pid) {
                 merged_ids.push(pid.clone());
             }
         }
-        // Verify algebraic merge cleanly before advancing
         let _ = self.materialize_graph(&merged_ids)?;
 
         let updated = {
@@ -346,7 +356,7 @@ impl EnvironmentManager {
             .ok_or_else(|| format!("Unknown target environment: {to_env}"))?
             .clone();
 
-        let mut merged_ids = dst.patch_ids.clone();
+        let mut merged_ids = dst.patch_ids;
         for pid in &src.patch_ids {
             if !merged_ids.contains(pid) {
                 merged_ids.push(pid.clone());

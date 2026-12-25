@@ -42,7 +42,6 @@ struct ParsedRustFile {
 }
 
 fn collect_rust_files(dir: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
     fn walk(cur: &Path, out: &mut Vec<PathBuf>) {
         let Ok(rd) = fs::read_dir(cur) else {
             return;
@@ -55,11 +54,15 @@ fn collect_rust_files(dir: &Path) -> Vec<PathBuf> {
             let p = entry.path();
             if p.is_dir() {
                 walk(&p, out);
-            } else if name.ends_with(".rs") {
+            } else if p
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("rs"))
+            {
                 out.push(p);
             }
         }
     }
+    let mut out = Vec::new();
     walk(dir, &mut out);
     out.sort();
     out
@@ -97,7 +100,6 @@ pub fn extract_rust_signature(item_text: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         let ch = bytes[i];
-        // Skip @{...} template tokens
         if ch == b'@' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
             if let Some(rel) = item_text[i + 2..].find('}') {
                 i = i + 2 + rel + 1;
@@ -132,7 +134,7 @@ fn strip_pub_prefix(s: &str) -> (bool, &str) {
     let trimmed = s.trim_start();
     if let Some(after_pub) = trimmed.strip_prefix("pub") {
         let bytes = after_pub.as_bytes();
-        if bytes.first().map(|b| b.is_ascii_whitespace()).unwrap_or(false) {
+        if bytes.first().is_some_and(u8::is_ascii_whitespace) {
             return (true, after_pub.trim_start());
         }
         if bytes.first() == Some(&b'(') {
@@ -158,19 +160,15 @@ fn read_ident(s: &str) -> Option<&str> {
 
 fn parse_rust_item_header(item_text: &str) -> Option<(NodeKind, String, bool)> {
     let (exported, mut rest) = strip_pub_prefix(item_text);
-    loop {
-        if let Some(r) = rest
-            .strip_prefix("async ")
-            .or_else(|| rest.strip_prefix("unsafe "))
-            .or_else(|| rest.strip_prefix("const "))
-        {
-            if rest.starts_with("const ") && !r.trim_start().starts_with("fn ") {
-                break;
-            }
-            rest = r.trim_start();
-        } else {
+    while let Some(r) = rest
+        .strip_prefix("async ")
+        .or_else(|| rest.strip_prefix("unsafe "))
+        .or_else(|| rest.strip_prefix("const "))
+    {
+        if rest.starts_with("const ") && !r.trim_start().starts_with("fn ") {
             break;
         }
+        rest = r.trim_start();
     }
 
     if let Some(r) = rest.strip_prefix("fn ") {
@@ -195,8 +193,7 @@ fn parse_rust_item_header(item_text: &str) -> Option<(NodeKind, String, bool)> {
         let after = if after.starts_with('<') {
             after
                 .find('>')
-                .map(|idx| after[idx + 1..].trim_start())
-                .unwrap_or(after)
+                .map_or(after, |idx| after[idx + 1..].trim_start())
         } else {
             after
         };
@@ -290,7 +287,6 @@ fn parse_rust_source(source: &str) -> ParsedRustFile {
             break;
         }
 
-        // Line / doc comment
         if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
             let start = i;
             while i < len && bytes[i] != b'\n' {
@@ -303,13 +299,11 @@ fn parse_rust_source(source: &str) -> ParsedRustFile {
             continue;
         }
 
-        // Block comment
         if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
             i = read_block_comment(bytes, i);
             continue;
         }
 
-        // Outer attribute `#[...]`
         if bytes[i] == b'#' && i + 1 < len && bytes[i + 1] == b'[' {
             let end = read_balanced(bytes, i + 1, b'[', b']');
             pending_trivia.push(source[i..end].to_string());
@@ -317,7 +311,6 @@ fn parse_rust_source(source: &str) -> ParsedRustFile {
             continue;
         }
 
-        // Inner attribute `#![...]`
         if bytes[i] == b'#' && i + 2 < len && bytes[i + 1] == b'!' && bytes[i + 2] == b'[' {
             i = read_balanced(bytes, i + 2, b'[', b']');
             continue;
@@ -512,8 +505,8 @@ where
                     replacements.push((start, i, "@{self}".to_string()));
                     replaced_self = true;
                 } else if prev_char != b'.'
-                    && !(next_char == b':' && !next_ws.starts_with("::"))
-                    && !(prev_two == "::" && next_char == b':')
+                    && (next_char != b':' || next_ws.starts_with("::"))
+                    && (prev_two != "::" || next_char != b':')
                 {
                     if let Some((tid, tmod, tkind)) = resolve_sym(word) {
                         if tid != self_id {
@@ -562,6 +555,7 @@ where
     (out, edges_map.into_values().collect(), bound)
 }
 
+#[derive(Debug, Default)]
 pub struct RustLanguageAdapter;
 
 impl LanguageAdapter for RustLanguageAdapter {
@@ -629,8 +623,7 @@ impl LanguageAdapter for RustLanguageAdapter {
                 let is_tauri_cmd = item
                     .leading_trivia
                     .as_deref()
-                    .map(|t| t.contains("tauri::command"))
-                    .unwrap_or(false);
+                    .is_some_and(|t| t.contains("tauri::command"));
 
                 nodes.push(SemanticNode {
                     id: self_id,
@@ -683,10 +676,9 @@ impl LanguageAdapter for RustLanguageAdapter {
 
         let mut rs_by_name: BTreeMap<String, &SemanticNode> = BTreeMap::new();
         for n in graph.nodes.values() {
-            if n.language == "rs" {
-                if !rs_by_name.contains_key(&n.name) || n.module == input.module {
-                    rs_by_name.insert(n.name.clone(), n);
-                }
+            if n.language == "rs" && (!rs_by_name.contains_key(&n.name) || n.module == input.module)
+            {
+                rs_by_name.insert(n.name.clone(), n);
             }
         }
 
@@ -754,7 +746,7 @@ impl LanguageAdapter for RustLanguageAdapter {
                 let old_resolved = resolve_template(&ex.contract.signature, graph, Some(ex))
                     .unwrap_or_else(|_| ex.contract.signature.clone());
                 let mut renamed_node = ex.clone();
-                renamed_node.name = item.name.clone();
+                renamed_node.name.clone_from(&item.name);
                 let new_resolved = resolve_template(&new_sig, graph, Some(&renamed_node))
                     .unwrap_or_else(|_| new_sig.clone());
                 let sig_changed = old_resolved != new_resolved;
@@ -781,7 +773,6 @@ impl LanguageAdapter for RustLanguageAdapter {
                     });
                 }
 
-                // Cross-language Tauri IPC sync!
                 if sig_changed || renamed {
                     for edge in &preserved_res {
                         if edge.kind != EdgeKind::Implements {
@@ -962,7 +953,6 @@ impl LanguageAdapter for RustLanguageAdapter {
             if m.module_name == "lib" || m.module_name == "main" {
                 continue;
             }
-            // Strip standalone `#[tauri::command]` attribute when checking with bare `rustc`
             let standalone: String = m
                 .code
                 .lines()
@@ -1008,7 +998,7 @@ impl LanguageAdapter for RustLanguageAdapter {
             .filter(|w| {
                 w.target_nodes
                     .iter()
-                    .any(|id| graph.get_node(id).map(|n| n.language == "rs").unwrap_or(false))
+                    .any(|id| graph.get_node(id).is_some_and(|n| n.language == "rs"))
             })
             .collect();
 
@@ -1048,17 +1038,7 @@ impl LanguageAdapter for RustLanguageAdapter {
                 .output()
                 .map_err(|e| e.to_string())?;
 
-            if !compile_out.status.success() {
-                let err = String::from_utf8_lossy(&compile_out.stderr).trim().to_string();
-                for w in rs_witnesses {
-                    witness_results.push(WitnessResult {
-                        witness_id: w.id.clone(),
-                        description: w.description.clone(),
-                        passed: false,
-                        error: Some(format!("Rust witness compile failed: {err}")),
-                    });
-                }
-            } else {
+            if compile_out.status.success() {
                 let run_out = Command::new(&test_bin)
                     .arg("--nocapture")
                     .output()
@@ -1075,6 +1055,16 @@ impl LanguageAdapter for RustLanguageAdapter {
                         description: w.description.clone(),
                         passed: all_ok,
                         error: if all_ok { None } else { Some(combined.clone()) },
+                    });
+                }
+            } else {
+                let err = String::from_utf8_lossy(&compile_out.stderr).trim().to_string();
+                for w in rs_witnesses {
+                    witness_results.push(WitnessResult {
+                        witness_id: w.id.clone(),
+                        description: w.description.clone(),
+                        passed: false,
+                        error: Some(format!("Rust witness compile failed: {err}")),
                     });
                 }
             }

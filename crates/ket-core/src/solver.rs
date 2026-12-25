@@ -20,7 +20,7 @@ pub struct KetRepo {
 }
 
 impl KetRepo {
-    pub fn new(initial_graph: SemanticGraph, baseline_witnesses: Vec<Witness>) -> Self {
+    pub const fn new(initial_graph: SemanticGraph, baseline_witnesses: Vec<Witness>) -> Self {
         Self {
             frontier_index: 0,
             graph: initial_graph,
@@ -48,11 +48,6 @@ impl KetRepo {
 
     /// Partition pending patches into independent connected components by touched/assumed nodes.
     fn partition_components(patches: &[CausalPatch]) -> Vec<Vec<CausalPatch>> {
-        if patches.is_empty() {
-            return Vec::new();
-        }
-        let n = patches.len();
-        let mut parent: Vec<usize> = (0..n).collect();
         fn find(parent: &mut [usize], mut x: usize) -> usize {
             while parent[x] != x {
                 parent[x] = parent[parent[x]];
@@ -67,6 +62,12 @@ impl KetRepo {
                 parent[rb] = ra;
             }
         }
+
+        if patches.is_empty() {
+            return Vec::new();
+        }
+        let n = patches.len();
+        let mut parent: Vec<usize> = (0..n).collect();
 
         let mut node_to_patches: BTreeMap<NodeId, Vec<usize>> = BTreeMap::new();
         let mut patch_id_to_idx: BTreeMap<&str, usize> = BTreeMap::new();
@@ -98,7 +99,6 @@ impl KetRepo {
             }
         }
 
-        // Union superseding ResolveSuperposition patches with their superseded patches
         for (idx, p) in patches.iter().enumerate() {
             for op in &p.mutates {
                 if let crate::types::GraphOp::ResolveSuperposition { supersedes, .. } = op {
@@ -120,7 +120,7 @@ impl KetRepo {
     }
 
     /// Solve all queued pending patches component-by-component.
-    /// Clean components advance immediately even if another component has a Superposition or CausalConflict!
+    /// Clean components advance immediately even if another component has a `Superposition` or `CausalConflict`.
     pub fn solve(&mut self, verifier: Option<VerifyFn<'_>>) -> SolveReport {
         let previous_frontier = self.frontier_id();
         let components = Self::partition_components(&self.pending_patches);
@@ -168,7 +168,6 @@ impl KetRepo {
             }
 
             if !res.causal_conflicts.is_empty() {
-                // Partial advancement: advance patches NOT implicated as conflicted, hold conflicted ones!
                 let conflicted_ids: BTreeSet<PatchId> =
                     res.causal_conflicts.iter().map(|c| c.patch_id.clone()).collect();
                 let clean_subset: Vec<CausalPatch> = comp
@@ -189,7 +188,7 @@ impl KetRepo {
                         combined_w.extend(p.witnesses.clone());
                     }
                     let ver = verifier.map(|v| v(&clean_res.graph, &combined_w));
-                    if ver.as_ref().map(|v| v.ok).unwrap_or(true) {
+                    if ver.as_ref().is_none_or(|v| v.ok) {
                         self.graph = clean_res.graph;
                         for p in &clean_subset {
                             self.registered_witnesses.extend(p.witnesses.clone());
@@ -229,7 +228,6 @@ impl KetRepo {
                 continue;
             }
 
-            // Clean component: run optional verifier + combined witnesses
             let mut combined_witnesses = self.registered_witnesses.clone();
             for p in &comp {
                 combined_witnesses.extend(p.witnesses.clone());
@@ -276,8 +274,9 @@ impl KetRepo {
             self.frontier_index += 1;
         }
         self.pending_patches = still_pending;
-        self.active_superpositions = next_superpositions.clone();
-        self.active_causal_conflicts = next_causal_conflicts.clone();
+        self.active_superpositions.clone_from(&next_superpositions);
+        self.active_causal_conflicts
+            .clone_from(&next_causal_conflicts);
 
         SolveReport {
             previous_frontier,

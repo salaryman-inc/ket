@@ -137,9 +137,9 @@ mod tests {
             }],
         ));
 
-        let rep1 = repo.solve(None);
-        assert_eq!(rep1.active_superpositions.len(), 1);
-        assert_eq!(rep1.new_frontier, "F0");
+        let first_report = repo.solve(None);
+        assert_eq!(first_report.active_superpositions.len(), 1);
+        assert_eq!(first_report.new_frontier, "F0");
 
         repo.submit_patch(make_patch(
             "p_synth",
@@ -155,9 +155,9 @@ mod tests {
                 supersedes: vec!["p1".to_string(), "p2".to_string()],
             }],
         ));
-        let rep2 = repo.solve(None);
-        assert!(rep2.active_superpositions.is_empty());
-        assert_eq!(rep2.new_frontier, "F1");
+        let resolved_report = repo.solve(None);
+        assert!(resolved_report.active_superpositions.is_empty());
+        assert_eq!(resolved_report.new_frontier, "F1");
         assert!(repo.graph.get_node("fn_tax").unwrap().body.contains("0.105"));
     }
 
@@ -194,7 +194,7 @@ mod tests {
                 node: make_fn("fn_feat", "m", "feat", "export function @{self}() { return 3; }"),
             }],
         );
-        mgr.record_patch(p_feat.clone());
+        mgr.record_patch(p_feat);
 
         let pv = mgr
             .create_preview("feat-x", "agent", "prod", vec!["p_feat".to_string()])
@@ -202,7 +202,6 @@ mod tests {
         assert!(pv.clean);
         assert_eq!(pv.base_frontier, "prod@F0");
 
-        // Record deployment callback from external deployer (Issue #9)
         let updated = mgr
             .set_preview_deployment(
                 "feat-x",
@@ -216,14 +215,12 @@ mod tests {
             Some("https://feat-x.preview.kethub.dev")
         );
 
-        // Prod hotfix lands -> preview automatically algebraically rebases & emits Refreshed event!
         mgr.land_in_env("prod", p_hotfix).unwrap();
         let pv_after = mgr.previews.get("feat-x").unwrap();
         assert_eq!(pv_after.base_frontier, "prod@F1");
         assert_eq!(pv_after.rebase_count, 1);
         assert!(pv_after.clean);
 
-        // Promotion requires human approval on prod
         assert!(mgr.promote_preview("feat-x", "prod", "agent").is_err());
         mgr.approve_preview("feat-x", "alice").unwrap();
         let prod = mgr.promote_preview("feat-x", "prod", "alice").unwrap();
@@ -247,7 +244,6 @@ mod tests {
             oracle.display()
         );
 
-        // Deterministic PRNG (xorshift64) for 500 algebra + migration + subgraph-pull traces
         let mut seed: u64 = 0x5EED_CAFE_1234_ABCD;
         let mut next_u64 = || {
             seed ^= seed << 13;
@@ -264,7 +260,6 @@ mod tests {
         let names = ["alpha", "beta", "gamma"];
         let bodies = ["b1", "b2", "b3"];
 
-        // 300 algebra classify traces
         for _ in 0..300 {
             let gen_op = |rng: &mut dyn FnMut() -> u64| -> (String, GraphOp) {
                 let kind = rng() % 6;
@@ -327,7 +322,6 @@ mod tests {
             rust_answers.push(classify_op_pair(&op1, &op2).as_oracle_str().to_string());
         }
 
-        // 100 bilingual migration traces
         let mig_events = ["verify", "mutate", "cutover"];
         let mig_statuses = ["unmigrated", "draft", "equivalent", "stale", "cutover"];
         for _ in 0..100 {
@@ -373,7 +367,6 @@ mod tests {
             rust_answers.push(bnode.status.as_oracle_str());
         }
 
-        // 100 subgraph dependency pull & supply-chain effect gate traces
         for _ in 0..100 {
             let allow_net = next_u64() % 2 == 0;
             let b_net = next_u64() % 2 == 0;

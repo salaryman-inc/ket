@@ -12,10 +12,6 @@ use std::path::{Path, PathBuf};
 
 const KET_ML_DSA_CTX: &[u8] = b"ket-cnsa-2.0";
 
-// ============================================================================
-// Real NIST FIPS 204 ML-DSA-87 (CNSA 2.0 Level 5) Keys & Signatures
-// ============================================================================
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActorKeyPair {
@@ -143,10 +139,6 @@ impl KeyRegistry {
     }
 }
 
-// ============================================================================
-// Capability & Effect-Escalation Gate (Matches Lean 4 KetSpec.Security)
-// ============================================================================
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CapabilityPolicy {
@@ -177,10 +169,10 @@ pub enum AuthDecision {
 impl AuthDecision {
     pub fn as_oracle_str(&self) -> String {
         match self {
-            AuthDecision::Allowed => "allowed".to_string(),
-            AuthDecision::DeniedOutOfScope { node_id } => format!("denied_out_of_scope:{node_id}"),
-            AuthDecision::DeniedEscalation { reason } => format!("denied_escalation:{reason}"),
-            AuthDecision::DeniedProtectedWitness { witness_id } => {
+            Self::Allowed => "allowed".to_string(),
+            Self::DeniedOutOfScope { node_id } => format!("denied_out_of_scope:{node_id}"),
+            Self::DeniedEscalation { reason } => format!("denied_escalation:{reason}"),
+            Self::DeniedProtectedWitness { witness_id } => {
                 format!("denied_protected_witness:{witness_id}")
             }
         }
@@ -237,11 +229,6 @@ pub fn authorize_patch(policy: &CapabilityPolicy, patch: &CausalPatch) -> AuthDe
     AuthDecision::Allowed
 }
 
-// ============================================================================
-// Transitive Causal Taint Tracing & Malicious Excision (M / T / C)
-// Matches Lean 4 Theorems 8, 9, 10, 16, 17
-// ============================================================================
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExcisionPartition {
     pub malicious: Vec<PatchId>,
@@ -252,8 +239,7 @@ pub struct ExcisionPartition {
 fn patch_actor(p: &CausalPatch) -> &str {
     p.principal
         .as_ref()
-        .map(|pr| pr.actor_id.as_str())
-        .unwrap_or(p.author.as_str())
+        .map_or(p.author.as_str(), |pr| pr.actor_id.as_str())
 }
 
 fn patch_supersedes(p: &CausalPatch) -> Vec<&str> {
@@ -328,11 +314,6 @@ pub fn partition_for_excision(log: &[CausalPatch], bad_actor: &str) -> ExcisionP
     }
 }
 
-// ============================================================================
-// Issue #10 Part 1: Short-Lived ML-DSA-87 Delegation Certs (TTL + CRL Gate)
-// Matches Lean 4 Theorems 18 & 19 (`KetSpec.Security.verifyCertGate`)
-// ============================================================================
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShortLivedCert {
@@ -376,14 +357,14 @@ pub enum CertDecision {
 impl CertDecision {
     pub fn as_oracle_str(&self) -> String {
         match self {
-            CertDecision::Valid => "valid".to_string(),
-            CertDecision::DeniedUntrustedIssuer { issuer_id } => {
+            Self::Valid => "valid".to_string(),
+            Self::DeniedUntrustedIssuer { issuer_id } => {
                 format!("denied_untrusted_issuer:{issuer_id}")
             }
-            CertDecision::DeniedInvalidSignature => "denied_invalid_signature".to_string(),
-            CertDecision::DeniedRevoked { cert_id } => format!("denied_revoked:{cert_id}"),
-            CertDecision::DeniedNotYetValid { .. } => "denied_not_yet_valid".to_string(),
-            CertDecision::DeniedExpired { .. } => "denied_expired".to_string(),
+            Self::DeniedInvalidSignature => "denied_invalid_signature".to_string(),
+            Self::DeniedRevoked { cert_id } => format!("denied_revoked:{cert_id}"),
+            Self::DeniedNotYetValid { .. } => "denied_not_yet_valid".to_string(),
+            Self::DeniedExpired { .. } => "denied_expired".to_string(),
         }
     }
 }
@@ -475,13 +456,9 @@ pub fn verify_signed_cert_offline(
     CertDecision::Valid
 }
 
-// ============================================================================
-// Issue #10 Part 2: Stateful LMS (RFC 8554 / NIST SP 800-208) Release Signing
-// ============================================================================
-
-const LMS_TREE_HEIGHT: usize = 4; // 2^4 = 16 one-time release signatures per Merkle keypair
+const LMS_TREE_HEIGHT: usize = 4;
 const LMS_LEAF_COUNT: usize = 1 << LMS_TREE_HEIGHT;
-const LMOTS_CHAINS: usize = 34; // 32 message bytes + 2 checksum bytes (w = 8 -> 255 steps max)
+const LMOTS_CHAINS: usize = 34;
 
 fn sha256_bytes(parts: &[&[u8]]) -> [u8; 32] {
     let mut h = Sha256::new();
@@ -539,7 +516,6 @@ fn lmots_leaf_public_hash(master_seed: &[u8; 32], leaf_idx: u32) -> [u8; 32] {
 }
 
 fn lms_merkle_tree(leaves: &[[u8; 32]; LMS_LEAF_COUNT]) -> Vec<[u8; 32]> {
-    // 1-indexed binary tree of size 2 * LMS_LEAF_COUNT
     let mut tree = vec![[0u8; 32]; 2 * LMS_LEAF_COUNT];
     for (i, leaf) in leaves.iter().enumerate() {
         tree[LMS_LEAF_COUNT + i] = sha256_bytes(&[b"ket-lms-leaf", &(i as u32).to_be_bytes(), leaf]);
@@ -684,15 +660,15 @@ pub fn verify_lms_release_attestation(
     let mut leaf_hasher = Sha256::new();
     leaf_hasher.update(b"ket-lmots-pk");
     leaf_hasher.update(att.leaf_index.to_be_bytes());
-    for i in 0..LMOTS_CHAINS {
+    for (i, &digit) in digits.iter().enumerate() {
         let Ok(raw) = hex::decode(&att.ots_values_hex[i]) else {
             return false;
         };
         let Ok(sig_i): Result<[u8; 32], _> = raw.try_into() else {
             return false;
         };
-        let remaining = 255u8 - digits[i];
-        let pk_i = lmots_chain(&sig_i, att.leaf_index, i as u16, digits[i], remaining);
+        let remaining = 255u8 - digit;
+        let pk_i = lmots_chain(&sig_i, att.leaf_index, i as u16, digit, remaining);
         leaf_hasher.update(pk_i);
     }
     let pk_leaf: [u8; 32] = leaf_hasher.finalize().into();
@@ -707,7 +683,7 @@ pub fn verify_lms_release_attestation(
             return false;
         };
         let parent = node_idx / 2;
-        if node_idx % 2 == 0 {
+        if node_idx.is_multiple_of(2) {
             cur = sha256_bytes(&[b"ket-lms-node", &(parent as u32).to_be_bytes(), &cur, &sib]);
         } else {
             cur = sha256_bytes(&[b"ket-lms-node", &(parent as u32).to_be_bytes(), &sib, &cur]);
@@ -717,10 +693,6 @@ pub fn verify_lms_release_attestation(
 
     hex::encode(cur) == public_key.root_hex
 }
-
-// ============================================================================
-// SHA-512 Hash-Chained Immutable Audit Log (`.ket/log.jsonl`)
-// ============================================================================
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -740,6 +712,7 @@ pub struct LogIntegrityReport {
     pub errors: Vec<String>,
 }
 
+#[derive(Debug)]
 pub struct PatchLogStore {
     pub path: PathBuf,
     pub entries: Vec<LogEntry>,
@@ -782,8 +755,7 @@ impl PatchLogStore {
     pub fn tip_hash(&self) -> String {
         self.entries
             .last()
-            .map(|e| e.entry_hash.clone())
-            .unwrap_or_else(Self::genesis_hash)
+            .map_or_else(Self::genesis_hash, |e| e.entry_hash.clone())
     }
 
     pub fn append(&mut self, patch: CausalPatch) -> Result<LogEntry, String> {
@@ -830,7 +802,7 @@ impl PatchLogStore {
                     }
                 }
             }
-            expected_prev = entry.entry_hash.clone();
+            expected_prev.clone_from(&entry.entry_hash);
         }
         LogIntegrityReport {
             ok: errors.is_empty(),
@@ -897,7 +869,6 @@ mod tests {
         assert!(rep.ok);
         assert_eq!(rep.checked_entries, 1);
 
-        // Tamper on disk and re-open -> caught deterministically!
         let bad_text = fs::read_to_string(&log_path)
             .unwrap()
             .replace("\"body\"", "\"evil_body\"");
@@ -908,14 +879,13 @@ mod tests {
 
     #[test]
     fn verifies_short_lived_ml_dsa_87_certs_and_lms_sp800_208_releases_offline() {
-        // 1. Short-lived ML-DSA-87 cert TTL + CRL + CA signature verification
         let ca = ActorKeyPair::generate("kethub-ca").unwrap();
         let agent = ActorKeyPair::generate("agent-ci").unwrap();
         let cert = issue_signed_cert(
             &ca,
             "cert-001",
             "agent-ci",
-            agent.public_key_b64.clone(),
+            agent.public_key_b64,
             1000,
             2000,
             vec!["fn_tax".to_string()],
@@ -950,14 +920,13 @@ mod tests {
             }
         );
 
-        let mut forged = cert.clone();
+        let mut forged = cert;
         forged.not_after = 999_999;
         assert_eq!(
             verify_signed_cert_offline(&trusted, &[], 1500, &forged),
             CertDecision::DeniedInvalidSignature
         );
 
-        // 2. Stateful LMS (RFC 8554 / SP 800-208) release attestation
         let mut lms = LmsReleaseKeyPair::generate("ket-prod-release-key-1").unwrap();
         let pub_key = lms.public.clone();
         let manifest = ReleaseManifest {
@@ -971,12 +940,10 @@ mod tests {
         assert_eq!(att1.leaf_index, 0);
         assert!(verify_lms_release_attestation(&pub_key, &att1));
 
-        // Tamper release manifest -> rejected offline!
-        let mut tampered_att = att1.clone();
+        let mut tampered_att = att1;
         tampered_att.manifest.frontier_id = "prod@F999".to_string();
         assert!(!verify_lms_release_attestation(&pub_key, &tampered_att));
 
-        // Second release uses monotonic leaf index 1!
         let att2 = lms.sign_release(manifest).unwrap();
         assert_eq!(att2.leaf_index, 1);
         assert!(verify_lms_release_attestation(&pub_key, &att2));
@@ -991,7 +958,6 @@ mod tests {
         let mut lines = Vec::new();
         let mut rust_ans = Vec::new();
 
-        // Authorization checks
         let cases = [
             (vec!["fn_a"], false, false, vec!["w1"], "fn_a", false, false, vec![], false),
             (vec!["fn_a"], false, false, vec!["w1"], "fn_b", false, false, vec![], false),
@@ -1042,7 +1008,6 @@ mod tests {
             rust_ans.push(authorize_patch(&pol, &p).as_oracle_str());
         }
 
-        // Cert TTL/CRL/Issuer checks (Lean Theorems 18 & 19!)
         let cert_cases = [
             ("ca1", "", 1500u64, "c1", "ag", "ca1", 1000u64, 2000u64),
             ("ca1", "", 1500, "c1", "ag", "evil-ca", 1000, 2000),

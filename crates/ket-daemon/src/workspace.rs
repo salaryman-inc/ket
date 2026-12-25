@@ -41,6 +41,7 @@ pub struct PersistedKetConfig {
 }
 
 /// Issue #9: Vendor-neutral HTTP POST Preview Deploy Webhook dispatcher.
+#[derive(Debug)]
 pub struct HttpPreviewWebhookHook {
     pub urls: Arc<Mutex<Vec<String>>>,
 }
@@ -72,6 +73,7 @@ fn post_json_best_effort(url: &str, body: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug)]
 pub struct KetWorkspaceServer {
     pub source_dir: PathBuf,
     pub store_root: PathBuf,
@@ -104,7 +106,7 @@ impl KetWorkspaceServer {
 
         let registry = create_default_language_registry();
         let ingested = registry.ingest_polyglot_repo(&source_dir)?;
-        let base_graph = ingested.graph.clone();
+        let base_graph = ingested.graph;
 
         let repo = KetRepo::new(base_graph.clone(), vec![]);
         let mut envs = EnvironmentManager::new(base_graph);
@@ -134,7 +136,6 @@ impl KetWorkspaceServer {
             sse_events: Vec::new(),
         };
 
-        // Restore durable config & state if present
         server.load_persisted_config()?;
         server.load_persisted_state()?;
         server.replay_log_if_needed();
@@ -203,7 +204,6 @@ impl KetWorkspaceServer {
         )
         .map_err(|e| e.to_string())?;
 
-        // Append metrics snapshot
         let metrics_path = ket_dir.join("metrics.jsonl");
         let mut lines = String::new();
         for ev in &self.metrics.events {
@@ -402,8 +402,7 @@ impl KetWorkspaceServer {
                 let lang = target_node_id
                     .as_deref()
                     .and_then(|id| self.repo.graph.get_node(id))
-                    .map(|n| n.language.clone())
-                    .unwrap_or_else(|| "ts".to_string());
+                    .map_or_else(|| "ts".to_string(), |n| n.language.clone());
                 let adapter = self.registry.get_adapter(&lang)?;
                 let bound = adapter.bind_edit(
                     &self.repo.graph,
@@ -461,16 +460,16 @@ impl KetWorkspaceServer {
                 let lang = target_node_id
                     .as_deref()
                     .and_then(|id| self.repo.graph.get_node(id))
-                    .map(|n| n.language.clone())
-                    .unwrap_or_else(|| {
-                        args["language"].as_str().unwrap_or("ts").to_string()
-                    });
+                    .map_or_else(
+                        || args["language"].as_str().unwrap_or("ts").to_string(),
+                        |n| n.language.clone(),
+                    );
 
                 let adapter = self.registry.get_adapter(&lang)?;
                 let bound = adapter.bind_edit(
                     &self.repo.graph,
                     &LanguageBindRequest {
-                        module: module.clone(),
+                        module,
                         code,
                         target_node_id,
                         behavior_tags: vec![],
@@ -507,7 +506,6 @@ impl KetWorkspaceServer {
                     human_co_signed: args["humanCoSigned"].as_bool().unwrap_or(false),
                 };
 
-                // Sign if server holds key; otherwise verify client-supplied zero-trust signature!
                 if patch.signature.is_none() {
                     if let Some(kp) = self.keys.get(&actor_id) {
                         if kp.private_key_b64.is_some() {
@@ -525,7 +523,6 @@ impl KetWorkspaceServer {
                     }
                 }
 
-                // Deterministic Capability Gate (matches Lean 4 Theorems 5-7)
                 if let Some(pol) = self.policies.get(&actor_id) {
                     let decision = authorize_patch(pol, &patch);
                     if decision != AuthDecision::Allowed {
@@ -799,8 +796,7 @@ impl KetWorkspaceServer {
     ) -> Result<LmsReleaseAttestation, String> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+            .map_or(0, |d| d.as_secs());
         let manifest = ReleaseManifest {
             release_tag: release_tag.to_string(),
             frontier_id: self.repo.frontier_id(),
@@ -811,10 +807,6 @@ impl KetWorkspaceServer {
         lms_keys.sign_release(manifest)
     }
 }
-
-// ============================================================================
-// Human IDE Workspace Loop (`ket init`, `open`, `land`, `sync`) & Git Bridge
-// ============================================================================
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -930,14 +922,11 @@ pub fn land_human_lens(
             continue;
         }
         processed_files.push(rel.clone());
-        let lang = if rel.ends_with(".rs") {
-            "rs"
-        } else if rel.ends_with(".svelte") {
-            "svelte"
-        } else if rel.ends_with(".py") {
-            "py"
-        } else {
-            "ts"
+        let lang = match abs.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
+            Some("rs") => "rs",
+            Some("svelte") => "svelte",
+            Some("py") => "py",
+            _ => "ts",
         };
         let module = rel
             .trim_end_matches(".tsx")

@@ -20,10 +20,11 @@ pub use ts::{project_asset_nodes, TypeScriptLanguageAdapter};
 
 use std::sync::Arc;
 
-/// Create the default lazy-loading `LanguageRegistry`:
+/// Create the default lazy-loading `LanguageRegistry`.
+///
 /// Registers Tier-1 built-in adapters (`ts`, `py`, `svelte`, `rs`) lazily so pure TS repos
 /// never instantiate Rust/Svelte/Python adapters, while polyglot repos (such as Tauri)
-/// unify all present languages into ONE `SemanticGraph` with Tauri IPC edges!
+/// unify all present languages into ONE `SemanticGraph` with Tauri IPC edges.
 pub fn create_default_language_registry() -> LanguageRegistry {
     let mut registry = LanguageRegistry::new();
     registry.register_lazy("ts", &[".ts", ".tsx"], || Arc::new(TypeScriptLanguageAdapter));
@@ -78,7 +79,6 @@ mod tests {
         assert!(!reg.is_loaded("py"));
         assert!(ingested.nodes_extracted >= 10);
 
-        // Tier-2 SHA-512 external plugin digest verification
         let tmp = tempfile::tempdir().unwrap();
         let plugin_path = tmp.path().join("ket-lang-go.wasm");
         let bytes = b"fake-wasm-plugin-binary";
@@ -231,7 +231,6 @@ mod tests {
         let rs_adapter = reg.get_adapter("rs").unwrap();
         let sv_adapter = reg.get_adapter("svelte").unwrap();
 
-        // 1. Rust Rename ⇄ MutateBody commutation + real `rustc` compilation & witness execution!
         let rs_tax = base
             .nodes
             .values()
@@ -272,15 +271,17 @@ mod tests {
                     id: "w_rust_10pct".to_string(),
                     description: "quote_order applies 10% calculate_sales_tax".to_string(),
                     target_nodes: vec![rs_cmd.id.clone()],
-                    code: format!("assert_eq!(@{{{}}}(\"o1\".to_string(), 1000), 1100);", rs_cmd.id),
+                    code: {
+                        let id = &rs_cmd.id;
+                        format!("assert_eq!(@{{{id}}}(\"o1\".to_string(), 1000), 1100);")
+                    },
                 }],
             )
             .unwrap();
-        assert!(rust_verify.ok, "rustc verify failed: {:?}", rust_verify);
+        assert!(rust_verify.ok, "rustc verify failed: {rust_verify:?}");
         assert_eq!(rust_verify.witness_results.len(), 1);
         assert!(rust_verify.witness_results[0].passed);
 
-        // 2. Svelte rename auto-updates template markup & preserves <style> byte-for-byte!
         let sv_fmt = base
             .nodes
             .values()
@@ -302,7 +303,6 @@ mod tests {
         assert!(sv_proj[0].code.contains("<span>{renderQuoteLabel(1000)}</span>"));
         assert!(sv_proj[0].code.contains(style_block));
 
-        // 3. Cross-language Rust <-> Svelte CausalConflict on Tauri IPC signature change!
         let rust_break = rs_adapter
             .bind_edit(
                 &base,
@@ -336,7 +336,6 @@ mod tests {
         assert_eq!(cross.causal_conflicts.len(), 1);
         assert_eq!(cross.causal_conflicts[0].patch_id, "p_sv_old");
 
-        // 4. Unified polyglot export
         let written = reg
             .export_polyglot_graph(&sv_merged.graph, out_dir.path())
             .unwrap();

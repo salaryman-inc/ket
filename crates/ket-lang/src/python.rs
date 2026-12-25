@@ -15,7 +15,6 @@ use std::time::Instant;
 const SKIP_DIRS: &[&str] = &["__pycache__", ".venv", ".git", ".ket", "node_modules", "target"];
 
 fn collect_py_files(dir: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
     fn walk(cur: &Path, out: &mut Vec<PathBuf>) {
         let Ok(rd) = fs::read_dir(cur) else {
             return;
@@ -28,11 +27,15 @@ fn collect_py_files(dir: &Path) -> Vec<PathBuf> {
             let p = entry.path();
             if p.is_dir() {
                 walk(&p, out);
-            } else if name.ends_with(".py") {
+            } else if p
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("py"))
+            {
                 out.push(p);
             }
         }
     }
+    let mut out = Vec::new();
     walk(dir, &mut out);
     out.sort();
     out
@@ -97,6 +100,7 @@ fn parse_py_defs(source: &str) -> Vec<(NodeKind, String, String, Option<String>,
     items
 }
 
+#[derive(Debug, Default)]
 pub struct PythonLanguageAdapter;
 
 impl LanguageAdapter for PythonLanguageAdapter {
@@ -124,7 +128,7 @@ impl LanguageAdapter for PythonLanguageAdapter {
             let src = fs::read_to_string(abs).map_err(|e| e.to_string())?;
             for (kind, name, body, trivia, rank) in parse_py_defs(&src) {
                 let id = format!("py_fn_{module}_{name}");
-                let template = body.replacen(&format!(" {name}("), " @{self}(", 1);
+                let template = body.replacen(&format!(" {name}("), concat!(" @{", "self}("), 1);
                 nodes.push(SemanticNode {
                     id,
                     module: module.clone(),
@@ -187,7 +191,7 @@ impl LanguageAdapter for PythonLanguageAdapter {
                 h.update(format!("{}::{}", input.module, name).as_bytes());
                 format!("py_fn_{}", &hex::encode(h.finalize())[..8])
             };
-            let template = body.replacen(&format!(" {name}("), " @{self}(", 1);
+            let template = body.replacen(&format!(" {name}("), concat!(" @{", "self}("), 1);
             if let Some(ex) = existing {
                 if ex.name != name {
                     ops.push(GraphOp::RenameSymbol {
