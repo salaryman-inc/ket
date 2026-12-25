@@ -20,6 +20,7 @@ def opEdges : GraphOp → List Edge
   | .addNode node => node.edges
   | .mutateBody _ _ edges => edges
   | .changeContract _ _ _ edges => edges
+  | .resolveSuperposition _ _ _ edges _ => edges
   | _ => []
 
 def introducesEffect (p : SignedPatch) (kind : EdgeKind) : Bool :=

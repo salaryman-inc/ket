@@ -95,6 +95,8 @@ inductive GraphOp where
   | changeContract (nodeId : NodeID) (newContract : Contract) (newBody : String) (newEdges : List Edge)
   | renameSymbol (nodeId : NodeID) (newName : String)
   | moveNode (nodeId : NodeID) (targetModule : ModuleName)
+  | resolveSuperposition (nodeId : NodeID) (unifiedContract : Contract) (unifiedBody : String)
+      (unifiedEdges : List Edge) (supersedes : List PatchID)
   deriving DecidableEq, Repr, BEq
 
 def opTargetNodeId : GraphOp → NodeID
@@ -104,6 +106,7 @@ def opTargetNodeId : GraphOp → NodeID
   | .changeContract id _ _ _ => id
   | .renameSymbol id _ => id
   | .moveNode id _ => id
+  | .resolveSuperposition id _ _ _ _ => id
 
 inductive PairRelation where
   | commutes

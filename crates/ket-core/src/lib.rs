@@ -264,9 +264,9 @@ mod tests {
         let names = ["alpha", "beta", "gamma"];
         let bodies = ["b1", "b2", "b3"];
 
-        for _ in 0..300 {
+        for _ in 0..350 {
             let gen_op = |rng: &mut dyn FnMut() -> u64| -> (String, GraphOp) {
-                let kind = rng() % 6;
+                let kind = rng() % 7;
                 let nid = nodes[(rng() as usize) % nodes.len()];
                 let m = mods[(rng() as usize) % mods.len()];
                 let nm = names[(rng() as usize) % names.len()];
@@ -311,11 +311,24 @@ mod tests {
                             new_name: nm.to_string(),
                         },
                     ),
-                    _ => (
+                    5 => (
                         format!("MoveNode|{nid}|{m}|_"),
                         GraphOp::MoveNode {
                             node_id: nid.to_string(),
                             target_module: m.to_string(),
+                        },
+                    ),
+                    _ => (
+                        format!("ResolveSuperposition|{nid}|{nm}|{b}"),
+                        GraphOp::ResolveSuperposition {
+                            node_id: nid.to_string(),
+                            unified_contract: Contract {
+                                signature: nm.to_string(),
+                                behavior_tags: vec![],
+                            },
+                            unified_body: b.to_string(),
+                            unified_edges: vec![],
+                            supersedes: vec![],
                         },
                     ),
                 }
@@ -430,6 +443,106 @@ mod tests {
             rust_answers.push(format!("{ok}|{}", names.join(",")));
         }
 
+        for idx in 0..50 {
+            let new_name = names[(next_u64() as usize) % names.len()];
+            let new_mod = mods[(next_u64() as usize) % mods.len()];
+            let new_body = bodies[(next_u64() as usize) % bodies.len()];
+            let new_sig = format!("sig{idx}");
+            let write_tag = match next_u64() % 3 {
+                0 => "MutateBody",
+                1 => "ChangeContract",
+                _ => "ResolveSuperposition",
+            };
+            let write_op = match write_tag {
+                "MutateBody" => GraphOp::MutateBody {
+                    node_id: "n1".to_string(),
+                    new_body: new_body.to_string(),
+                    new_edges: vec![],
+                },
+                "ChangeContract" => GraphOp::ChangeContract {
+                    node_id: "n1".to_string(),
+                    new_contract: Contract {
+                        signature: new_sig.clone(),
+                        behavior_tags: vec![],
+                    },
+                    new_body: new_body.to_string(),
+                    new_edges: vec![],
+                },
+                _ => GraphOp::ResolveSuperposition {
+                    node_id: "n1".to_string(),
+                    unified_contract: Contract {
+                        signature: new_sig.clone(),
+                        behavior_tags: vec![],
+                    },
+                    unified_body: new_body.to_string(),
+                    unified_edges: vec![],
+                    supersedes: vec![],
+                },
+            };
+            let write_spec = if write_tag == "MutateBody" {
+                format!("MutateBody,n1,{new_body},_")
+            } else {
+                format!("{write_tag},n1,{new_sig},{new_body}")
+            };
+            let base_csv = "n1,m1,init1,s0,b0;n2,m2,init2,s0,b0";
+            let ops_csv = format!(
+                "RenameSymbol,n1,{new_name},_;MoveNode,n1,{new_mod},_;{write_spec};MutateBody,n2,{new_body},_"
+            );
+            batch_lines.push(format!("apply-seq|{base_csv}|{ops_csv}|n1,n2"));
+
+            let mut n1 = make_fn("n1", "m1", "init1", "b0");
+            n1.contract.signature = "s0".to_string();
+            let mut n2 = make_fn("n2", "m2", "init2", "b0");
+            n2.contract.signature = "s0".to_string();
+            let base = SemanticGraph::new([n1, n2]);
+            let patches = vec![
+                make_patch(
+                    "p_ren",
+                    "a",
+                    vec![GraphOp::RenameSymbol {
+                        node_id: "n1".to_string(),
+                        new_name: new_name.to_string(),
+                    }],
+                ),
+                make_patch(
+                    "p_mv",
+                    "b",
+                    vec![GraphOp::MoveNode {
+                        node_id: "n1".to_string(),
+                        target_module: new_mod.to_string(),
+                    }],
+                ),
+                make_patch("p_wr", "c", vec![write_op]),
+                make_patch(
+                    "p_n2",
+                    "d",
+                    vec![GraphOp::MutateBody {
+                        node_id: "n2".to_string(),
+                        new_body: new_body.to_string(),
+                        new_edges: vec![],
+                    }],
+                ),
+            ];
+            let fwd = apply_patch_set(&base, &patches);
+            let rev_patches: Vec<CausalPatch> = patches.into_iter().rev().collect();
+            let rev = apply_patch_set(&base, &rev_patches);
+            assert!(fwd.structural_conflicts.is_empty());
+            assert!(fwd.superpositions.is_empty());
+            assert_eq!(fwd.graph.merkle_root_hex(), rev.graph.merkle_root_hex());
+            let render = |g: &SemanticGraph, id: &str| match g.get_node(id) {
+                None => format!("{id}=NONE"),
+                Some(n) => format!(
+                    "{id}={}/{}/{}/{}",
+                    n.module, n.name, n.contract.signature, n.body
+                ),
+            };
+            rust_answers.push(format!(
+                "{};{}",
+                render(&fwd.graph, "n1"),
+                render(&fwd.graph, "n2")
+            ));
+        }
+
         let mut child = Command::new(&oracle)
             .arg("batch-oracle")
             .stdin(Stdio::piped())
@@ -452,7 +565,7 @@ mod tests {
             .filter(|l| !l.is_empty())
             .collect();
 
-        assert_eq!(lean_lines.len(), 500);
+        assert_eq!(lean_lines.len(), 600);
         for (i, (r, l)) in rust_answers.iter().zip(lean_lines.iter()).enumerate() {
             assert_eq!(
                 r, l,

@@ -25,6 +25,8 @@ private def parseOp (tag nodeId arg1 arg2 : String) : Except String GraphOp :=
     .ok (.changeContract nodeId { signature := arg1, behaviorTags := [] } arg2 [])
   | "RenameSymbol" => .ok (.renameSymbol nodeId arg1)
   | "MoveNode" => .ok (.moveNode nodeId arg1)
+  | "ResolveSuperposition" =>
+    .ok (.resolveSuperposition nodeId { signature := arg1, behaviorTags := [] } arg2 [] [])
   | other => .error s!"Unknown op tag: {other}"
 
 private def formatRelation : PairRelation → String
@@ -46,6 +48,34 @@ private def handleBatchLine (line : String) : String :=
     | .ok op1, .ok op2 => formatRelation (classifyOpPair op1 op2)
     | .error e, _ => s!"ERROR:{e}"
     | _, .error e => s!"ERROR:{e}"
+  | ["apply-seq", baseCsv, opsCsv, queryIdsCsv] =>
+    let splitSemi (s : String) : List String := if s == "" then [] else s.splitOn ";"
+    let baseNodes : List SemanticNode := (splitSemi baseCsv).filterMap (fun row =>
+      match row.splitOn "," with
+      | [nid, m, nm, sig, body] =>
+        some {
+          id := nid,
+          moduleName := m,
+          name := nm,
+          contract := { signature := sig, behaviorTags := [] },
+          body := body,
+          edges := []
+        }
+      | _ => none)
+    let ops : List GraphOp := (splitSemi opsCsv).filterMap (fun row =>
+      match row.splitOn "," with
+      | [tag, nid, a1, a2] =>
+        match parseOp tag nid a1 a2 with
+        | .ok op => some op
+        | .error _ => none
+      | _ => none)
+    let finalG := applyOps (SemanticGraph.ofList baseNodes) ops
+    let qids := if queryIdsCsv == "" then [] else queryIdsCsv.splitOn ","
+    let rendered := qids.map (fun id =>
+      match finalG.nodes id with
+      | none => s!"{id}=NONE"
+      | some n => s!"{id}={n.moduleName}/{n.name}/{n.contract.signature}/{n.body}")
+    String.intercalate ";" rendered
   | ["authorize", allowedCsv, allowNet, allowDb, protCsv, targetNode, hasNet, hasDb, removedW, humanCo] =>
     let allowedNodes := if allowedCsv == "" then [] else allowedCsv.splitOn ","
     let protW := if protCsv == "" then [] else protCsv.splitOn ","

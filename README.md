@@ -75,12 +75,12 @@ ket sync ./src ./my-workspace
 
 | Path | What you’ll find |
 | --- | --- |
-| [crates/ket-core/](crates/ket-core/) | Semantic graph, Patch Algebra, Superpositions, Frontier Solver, Promotions/Previews & 500-trace Lean 4 oracle verifier |
+| [crates/ket-core/](crates/ket-core/) | Semantic graph, Patch Algebra, Superpositions, Frontier Solver, Promotions/Previews & 600-trace Lean 4 oracle verifier |
 | [crates/ket-crypto/](crates/ket-crypto/) | `ML-DSA-87` (FIPS 204), `SHA-512` hash-chained log with tip attestations, capability gate, taint excision, short-lived cert TTL/CRL & persistent stateful `LMS` (custom H=4 demo profile) release signing |
 | [crates/ket-lang/](crates/ket-lang/) | Pluggable lazy `LanguageRegistry`, `oxc_parser` TS/TSX + Next.js, Rust (`rustc`), Svelte SFC, Python & Tauri IPC bridge |
 | [crates/ket-daemon/](crates/ket-daemon/) | Shared HTTP/SSE/MCP daemon, 5-verb agent profile, preview deploy webhooks, durable `.ket/` store, IDE workspace loop & Git bridge |
 | [crates/ket-cli/](crates/ket-cli/) | Single static `ket` CLI binary |
-| [spec/KetSpec/](spec/KetSpec/) | Machine-checked Lean 4 formal specification (19 theorems) & compiled oracle |
+| [spec/KetSpec/](spec/KetSpec/) | Machine-checked Lean 4 formal specification (30 numbered theorems + 4 graph lemmas) & compiled oracle |
 | [sample-app/](sample-app/) | Sample TypeScript app for quick testing |
 
 *(The earlier TypeScript prototype is preserved on the [`prototype-ts`](../../tree/prototype-ts) branch & tag.)*
@@ -89,7 +89,7 @@ ket sync ./src ./my-workspace
 
 - **Zero-dependency native parsing:** TypeScript & TSX use `oxc_parser`; Rust, Svelte SFC, and Python adapters run in-process and only load when their file extensions are detected. Tier-2 external language plugins are verified by `SHA-512` digest before execution.
 - **Post-quantum cryptography:** Changes and certificates are signed with NIST FIPS 204 `ML-DSA-87`, audit logs are chained with `SHA-512` in `.ket/log.jsonl` (requiring registered signatures on every entry plus signed tip attestations), contracts are hashed with `SHA-384` (internal Merkle trie uses `SHA-256`), and releases are attested with a persistent stateful hash-based `LMS` (height-4 custom RFC 8554-style demo profile) keypair.
-- **Formal verification:** [spec/KetSpec/](spec/KetSpec/) proves 19 theorems in Lean 4 covering Patch Algebra commutation, capability isolation, transitive taint-closure completeness, short-lived cert rejection, and subgraph dependency security. `cargo test --workspace` differentially tests the Rust implementation directly against the compiled Lean 4 oracle.
+- **Formal verification:** [spec/KetSpec/](spec/KetSpec/) proves 30 numbered theorems (+ 4 graph lemmas, 34 total) in Lean 4 covering Patch Algebra commutation (including `ResolveSuperposition`), namespace-uniqueness preservation, capability isolation, transitive taint-closure completeness, short-lived cert rejection, and subgraph dependency security. `cargo test --workspace` differentially tests the Rust implementation directly against the compiled Lean 4 oracle across 600+ traces.
 
 ### Development checks
 
