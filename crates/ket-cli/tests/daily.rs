@@ -205,6 +205,24 @@ fn environments_approval_and_excision_persist() {
 }
 
 #[test]
+fn discovery_ignores_a_user_key_directory_and_recognizes_recovery() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let dir = home.join(".ket");
+    let child = home.join("unrelated");
+    fs::create_dir_all(dir.join("keys")).unwrap();
+    fs::create_dir(&child).unwrap();
+    for cmd in ["status", "diff", "land", "sync"] {
+        assert!(fails(&child, &[cmd]).contains("No .ket workspace"));
+    }
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    fs::write(dir.join("transaction.json"), "invalid recovery journal").unwrap();
+    let err = fails(&child, &["status"]);
+    assert!(!err.contains("No .ket workspace"), "{err}");
+    assert!(dir.join("transaction.json").exists());
+}
+
+#[test]
 fn discovery_does_not_initialize_by_accident() {
     let tmp = tempfile::tempdir().unwrap();
     for cmd in ["status", "diff", "land", "sync"] {
