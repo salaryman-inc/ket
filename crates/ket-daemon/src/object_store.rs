@@ -7,6 +7,8 @@
 //! without replaying the audit log from genesis.
 
 use ket_core::{hash_contract, ModuleName, NodeId, NodeKind, SemanticGraph, SemanticNode};
+use ket_crypto::persistence::{ensure_directory, write_atomic, WorkspaceLock};
+use ket_lang::{asset_bytes, asset_node, binary_asset_digest};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha384};
 use std::collections::BTreeMap;
@@ -35,6 +37,9 @@ pub struct FrontierCheckpoint {
     pub frontier_index: usize,
     pub merkle_root_hex: String,
     pub log_entry_count: usize,
+    /// Binds this cache to the exact log prefix and excision set that produced it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_hash: Option<String>,
     pub node_headers: BTreeMap<NodeId, NodeHeader>,
 }
 
@@ -59,6 +64,7 @@ pub struct CheckpointWriteStats {
 /// Content-addressed `.ket/objects/` and `.ket/checkpoints/` store.
 #[derive(Debug, Clone)]
 pub struct ContentObjectStore {
+    root: PathBuf,
     objects_dir: PathBuf,
     checkpoints_dir: PathBuf,
 }
@@ -68,9 +74,10 @@ impl ContentObjectStore {
         let ket_dir = store_root.as_ref().join(".ket");
         let objects_dir = ket_dir.join("objects");
         let checkpoints_dir = ket_dir.join("checkpoints");
-        fs::create_dir_all(&objects_dir).map_err(|e| e.to_string())?;
-        fs::create_dir_all(&checkpoints_dir).map_err(|e| e.to_string())?;
+        ensure_directory(&objects_dir)?;
+        ensure_directory(&checkpoints_dir)?;
         Ok(Self {
+            root: ket_dir,
             objects_dir,
             checkpoints_dir,
         })
@@ -81,9 +88,47 @@ impl ContentObjectStore {
         self.objects_dir.join(prefix).join(format!("{hash}.json"))
     }
 
+    pub(crate) fn stored_node(node: &SemanticNode) -> SemanticNode {
+        let mut stored = node.clone();
+        if binary_asset_digest(node).is_some() {
+            if let Some(index) = stored.body.rfind(':') {
+                stored.body.truncate(index);
+            }
+        }
+        stored
+    }
+
+    fn hydrate_asset(&self, mut node: SemanticNode) -> Result<SemanticNode, String> {
+        if let Some(hash) = binary_asset_digest(&node) {
+            if hash.len() != 96 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(format!("Invalid binary digest for {}", node.name));
+            }
+            let path = self.blob_path(hash).with_extension("bin");
+            let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let hydrated = asset_node(&node.name, &bytes);
+            if binary_asset_digest(&hydrated) != Some(hash) {
+                return Err(format!("Corrupt binary asset {}", node.name));
+            }
+            node.body = hydrated.body;
+        }
+        Ok(node)
+    }
+
     /// Persist a single `SemanticNode` blob if not already stored, returning `(blob_hash, was_new)`.
     pub fn put_node_blob(&self, node: &SemanticNode) -> Result<(String, bool), String> {
-        let bytes = serde_json::to_vec(node).map_err(|e| e.to_string())?;
+        let _lock = WorkspaceLock::acquire(&self.root)?;
+        self.put_node_blob_locked(node)
+    }
+
+    pub(crate) fn put_node_blob_locked(&self, node: &SemanticNode) -> Result<(String, bool), String> {
+        if let Some(hash) = binary_asset_digest(node) {
+            let bytes = asset_bytes(node)?;
+            let path = self.blob_path(hash).with_extension("bin");
+            if !path.exists() {
+                write_atomic(&path, &bytes)?;
+            }
+        }
+        let bytes = serde_json::to_vec(&Self::stored_node(node)).map_err(|e| e.to_string())?;
         let mut h = Sha384::new();
         h.update(&bytes);
         let hash = hex::encode(h.finalize());
@@ -91,10 +136,7 @@ impl ContentObjectStore {
         if path.exists() {
             return Ok((hash, false));
         }
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        fs::write(&path, bytes).map_err(|e| e.to_string())?;
+        write_atomic(&path, &bytes)?;
         Ok((hash, true))
     }
 
@@ -103,22 +145,9 @@ impl ContentObjectStore {
         let path = self.blob_path(hash);
         let raw = fs::read(&path)
             .map_err(|e| format!("Missing object blob {hash} at {}: {e}", path.display()))?;
-        serde_json::from_slice(&raw).map_err(|e| format!("Corrupt object blob {hash}: {e}"))
-    }
-
-    fn write_pack_file(
-        &self,
-        pack_name: &str,
-        merkle_root_hex: &str,
-        graph: &SemanticGraph,
-    ) -> Result<(), String> {
-        let pack = CheckpointPack {
-            merkle_root_hex: merkle_root_hex.to_string(),
-            nodes: graph.nodes.values().cloned().collect(),
-        };
-        let encoded = serde_json::to_vec(&pack).map_err(|e| e.to_string())?;
-        fs::write(self.checkpoints_dir.join(format!("{pack_name}.pack")), encoded)
-            .map_err(|e| e.to_string())
+        let node =
+            serde_json::from_slice(&raw).map_err(|e| format!("Corrupt object blob {hash}: {e}"))?;
+        self.hydrate_asset(node)
     }
 
     fn try_read_pack(
@@ -145,56 +174,15 @@ impl ContentObjectStore {
         log_entry_count: usize,
         graph: &SemanticGraph,
     ) -> Result<CheckpointWriteStats, String> {
-        let mut node_headers = BTreeMap::new();
-        let mut new_blobs_written = 0usize;
-        let mut deduplicated_blobs = 0usize;
-
-        for node in graph.nodes.values() {
-            let (blob_hash, is_new) = self.put_node_blob(node)?;
-            if is_new {
-                new_blobs_written += 1;
-            } else {
-                deduplicated_blobs += 1;
-            }
-            node_headers.insert(
-                node.id.clone(),
-                NodeHeader {
-                    id: node.id.clone(),
-                    module: node.module.clone(),
-                    name: node.name.clone(),
-                    kind: node.kind.clone(),
-                    language: node.language.clone(),
-                    contract_hash: hash_contract(&node.contract),
-                    blob_hash,
-                },
-            );
-        }
-
-        let merkle_root_hex = graph.merkle_root_hex();
-        let checkpoint = FrontierCheckpoint {
-            frontier_id: frontier_id.to_string(),
+        let _lock = WorkspaceLock::acquire(&self.root)?;
+        self.write_checkpoint_locked(
+            None,
+            frontier_id,
             frontier_index,
-            merkle_root_hex: merkle_root_hex.clone(),
             log_entry_count,
-            node_headers,
-        };
-        let encoded = serde_json::to_vec_pretty(&checkpoint).map_err(|e| e.to_string())?;
-        fs::write(self.checkpoints_dir.join("latest.json"), &encoded)
-            .map_err(|e| e.to_string())?;
-        fs::write(
-            self.checkpoints_dir.join(format!("{frontier_id}.json")),
-            &encoded,
+            graph,
+            None,
         )
-        .map_err(|e| e.to_string())?;
-        self.write_pack_file("latest", &merkle_root_hex, graph)?;
-        self.write_pack_file(frontier_id, &merkle_root_hex, graph)?;
-
-        Ok(CheckpointWriteStats {
-            total_nodes: graph.nodes.len(),
-            new_blobs_written,
-            deduplicated_blobs,
-            merkle_root_hex,
-        })
     }
 
     /// Write a named checkpoint manifest (e.g., `genesis`) plus its sequential packfile without
@@ -207,12 +195,34 @@ impl ContentObjectStore {
         log_entry_count: usize,
         graph: &SemanticGraph,
     ) -> Result<CheckpointWriteStats, String> {
+        let _lock = WorkspaceLock::acquire(&self.root)?;
+        self.write_checkpoint_locked(
+            Some(name),
+            frontier_id,
+            frontier_index,
+            log_entry_count,
+            graph,
+            None,
+        )
+    }
+
+    /// Publish manifests last so a crash leaves either the old blob references
+    /// or a full new set of matching blobs and packs.
+    pub(crate) fn write_checkpoint_locked(
+        &self,
+        name: Option<&str>,
+        frontier_id: &str,
+        frontier_index: usize,
+        log_entry_count: usize,
+        graph: &SemanticGraph,
+        history_hash: Option<String>,
+    ) -> Result<CheckpointWriteStats, String> {
         let mut node_headers = BTreeMap::new();
         let mut new_blobs_written = 0usize;
         let mut deduplicated_blobs = 0usize;
 
         for node in graph.nodes.values() {
-            let (blob_hash, is_new) = self.put_node_blob(node)?;
+            let (blob_hash, is_new) = self.put_node_blob_locked(node)?;
             if is_new {
                 new_blobs_written += 1;
             } else {
@@ -239,11 +249,25 @@ impl ContentObjectStore {
             merkle_root_hex: merkle_root_hex.clone(),
             log_entry_count,
             node_headers,
+            history_hash,
         };
         let encoded = serde_json::to_vec_pretty(&checkpoint).map_err(|e| e.to_string())?;
-        fs::write(self.checkpoints_dir.join(format!("{name}.json")), &encoded)
-            .map_err(|e| e.to_string())?;
-        self.write_pack_file(name, &merkle_root_hex, graph)?;
+        let pack = serde_json::to_vec(&CheckpointPack {
+            merkle_root_hex: merkle_root_hex.clone(),
+            nodes: graph.nodes.values().map(Self::stored_node).collect(),
+        })
+        .map_err(|e| e.to_string())?;
+        let publish = |label: &str| -> Result<(), String> {
+            write_atomic(&self.checkpoints_dir.join(format!("{label}.pack")), &pack)?;
+            write_atomic(
+                &self.checkpoints_dir.join(format!("{label}.json")),
+                &encoded,
+            )
+        };
+        publish(name.unwrap_or(frontier_id))?;
+        if name.is_none() {
+            publish("latest")?;
+        }
 
         Ok(CheckpointWriteStats {
             total_nodes: graph.nodes.len(),
@@ -278,7 +302,9 @@ impl ContentObjectStore {
             .or_else(|| self.try_read_pack("latest", &checkpoint.merkle_root_hex))
             .or_else(|| self.try_read_pack("genesis", &checkpoint.merkle_root_hex));
         let nodes = if let Some(ns) = packed_nodes {
-            ns
+            ns.into_iter()
+                .map(|n| self.hydrate_asset(n))
+                .collect::<Result<Vec<_>, _>>()?
         } else {
             let mut loaded = Vec::with_capacity(checkpoint.node_headers.len());
             for header in checkpoint.node_headers.values() {

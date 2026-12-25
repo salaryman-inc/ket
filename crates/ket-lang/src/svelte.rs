@@ -3,7 +3,8 @@ use crate::registry::{
 };
 use crate::tauri_bridge::extract_tauri_invoke_calls;
 use crate::ts::{
-    bind_ts_body, extract_ts_signature, parse_ts_with_oxc, run_ts_witnesses, run_tsc_no_emit,
+    bind_ts_body, check_typescript, extract_ts_signature, parse_ts_with_oxc, run_ts_witnesses,
+    ts_workspace, TypeScriptLanguageAdapter,
 };
 use ket_core::{
     resolve_template, Contract, Edge, EdgeKind, ExternalImport, GraphOp, ModuleName, NodeId,
@@ -12,10 +13,8 @@ use ket_core::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Instant;
-
-const SKIP_DIRS: &[&str] = &["node_modules", ".git", ".ket", ".svelte-kit", "dist", "target"];
 
 struct ParsedSvelteSfc {
     script_open_tag: String,
@@ -122,35 +121,19 @@ impl LanguageAdapter for SvelteLanguageAdapter {
     }
 
     fn ingest(&self, source_dir: &Path) -> Result<LanguageIngestOutput, String> {
-        fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
-            let Ok(rd) = fs::read_dir(dir) else {
-                return;
-            };
-            for entry in rd.flatten() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if SKIP_DIRS.contains(&name.as_str()) {
-                    continue;
-                }
-                let p = entry.path();
-                if p.is_dir() {
-                    walk(&p, out);
-                } else if p
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("svelte"))
-                {
-                    out.push(p);
-                }
-            }
-        }
-        let mut files = Vec::new();
-        walk(source_dir, &mut files);
-        files.sort();
+        crate::registry::ingest_adapter(self, source_dir)
+    }
 
+    fn ingest_files(
+        &self,
+        source_dir: &Path,
+        files: &[std::path::PathBuf],
+    ) -> Result<LanguageIngestOutput, String> {
         let mut nodes = Vec::new();
         let mut total_edges = 0;
         let mut modules = Vec::new();
 
-        for abs in &files {
+        for abs in files {
             let rel = rel_posix(source_dir, abs);
             let module = file_to_svelte_mod(source_dir, abs);
             modules.push(module.clone());
@@ -274,7 +257,7 @@ impl LanguageAdapter for SvelteLanguageAdapter {
             }
         }
 
-        let graph = SemanticGraph::new(nodes);
+        let graph = SemanticGraph::new(nodes).with_project_root(source_dir);
         Ok(LanguageIngestOutput {
             nodes_extracted: graph.nodes.len(),
             graph,
@@ -530,7 +513,8 @@ impl LanguageAdapter for SvelteLanguageAdapter {
         fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
         let mut written = Vec::new();
         for m in self.project(graph)? {
-            let dest = out_dir.join(m.file_path.as_deref().unwrap_or(&m.file_name));
+            let dest =
+                crate::files::output_path(out_dir, m.file_path.as_deref().unwrap_or(&m.file_name))?;
             if let Some(parent) = dest.parent() {
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
@@ -560,63 +544,30 @@ impl LanguageAdapter for SvelteLanguageAdapter {
                 },
             });
         }
-        let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
-        fs::write(
-            tmp.path().join("__svelte_shims__.d.ts"),
-            "declare module \"@tauri-apps/api/core\" {\n  export function invoke<T = unknown>(cmd: string, args?: Record<string, unknown>): Promise<T>;\n}\n",
-        )
-        .map_err(|e| e.to_string())?;
-        fs::write(
-            tmp.path().join("tsconfig.json"),
-            r#"{"compilerOptions":{"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext","strict":true,"noEmit":true,"skipLibCheck":true}}"#,
-        )
-        .map_err(|e| e.to_string())?;
-
-        for m in &projected {
-            let sfc = split_svelte_sfc(&m.code);
-            if !sfc.script_content.is_empty() {
-                fs::write(
-                    tmp.path().join(format!("{}.ts", m.module_name)),
-                    format!("{}\n", sfc.script_content),
-                )
-                .map_err(|e| e.to_string())?;
+        let mut scripts = Vec::new();
+        for mut module in projected {
+            let script = split_svelte_sfc(&module.code).script_content;
+            if !script.is_empty() {
+                let path = module.file_path.as_deref().unwrap_or(&module.file_name);
+                module.file_path = Some(format!("{path}.ts"));
+                module.code = script;
+                scripts.push(module);
             }
         }
+        let mut modules = TypeScriptLanguageAdapter.project(graph)?;
+        modules.extend(scripts.iter().cloned());
+        let workspace = ts_workspace(graph, &modules)?;
         let proj_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let t_type = Instant::now();
-        let run = run_tsc_no_emit(&tmp.path().join("tsconfig.json"));
-
-        let mut type_errors = Vec::new();
-        match run {
-            Ok(output) => {
-                if !output.status.success() {
-                    let msg = format!(
-                        "{}\n{}",
-                        String::from_utf8_lossy(&output.stdout),
-                        String::from_utf8_lossy(&output.stderr)
-                    )
-                    .trim()
-                    .to_string();
-                    type_errors.push(if msg.is_empty() {
-                        format!(
-                            "TypeScript compiler exited with status {}",
-                            output.status
-                        )
-                    } else {
-                        msg
-                    });
-                }
-            }
-            Err(e) => {
-                type_errors.push(format!(
-                    "TypeScript compiler unavailable (fail-closed): {e}"
-                ));
-            }
-        }
+        let type_errors = if scripts.is_empty() {
+            vec![]
+        } else {
+            check_typescript(graph, &workspace, &scripts, true)?
+        };
         let type_ms = t_type.elapsed().as_secs_f64() * 1000.0;
         let t_wit = Instant::now();
         let witness_results = if type_errors.is_empty() {
-            run_ts_witnesses(graph, tmp.path(), &projected, witnesses, "svelte")?
+            run_ts_witnesses(graph, &workspace.sources, &scripts, witnesses, "svelte")?
         } else {
             vec![]
         };

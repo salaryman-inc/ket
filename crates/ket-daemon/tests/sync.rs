@@ -342,3 +342,46 @@ fn native_sync_deduplicates_and_checks_signatures_history_and_blobs() {
     assert!(fresh.log.entries.is_empty());
     assert!(fresh.repo.graph.nodes.is_empty());
 }
+
+#[test]
+fn native_sync_preserves_binary_blobs_and_batched_frontiers_after_restart() {
+    let src = tempdir().unwrap();
+    let remote = tempdir().unwrap();
+    let replica = tempdir().unwrap();
+    let bytes = [0xff, 0, 1, 2];
+    fs::write(src.path().join("image.bin"), bytes).unwrap();
+    fs::write(
+        src.path().join("m.ts"),
+        "export function a() { return 0; }\nexport function b() { return 0; }\n",
+    )
+    .unwrap();
+    init_ket_workspace(src.path(), "dev").unwrap();
+    let mut ws = open(src.path());
+    ws.ensure_agent("bot").unwrap();
+    for name in ["a", "b"] {
+        let response = ws
+            .call_tool(
+                "ket_land",
+                &serde_json::json!({
+                    "actorId": "bot", "symbol": name, "solve":name=="b",
+                    "code": format!("export function {name}() {{ return 1; }}"),
+                }),
+            )
+            .unwrap();
+        assert_eq!(response["ok"], true, "{response}");
+    }
+    assert_eq!(ws.repo.frontier_id(), "F1");
+    assert_eq!(ws.repo.tip_patch_ids_at("F1").len(), 2);
+    remote::push(&ws, remote.path()).unwrap();
+    assert_eq!(remote::push(&ws, remote.path()).unwrap().new_objects, 0);
+    remote::pull(&mut open(replica.path()), remote.path()).unwrap();
+    let copy = open(replica.path());
+    assert_eq!(copy.repo.graph, ws.repo.graph);
+    assert_eq!(copy.repo.frontier_tips, ws.repo.frontier_tips);
+    let asset = copy
+        .repo
+        .graph
+        .find_by_module_and_name("__assets__", "image.bin")
+        .unwrap();
+    assert_eq!(ket_lang::asset_bytes(asset).unwrap(), bytes);
+}

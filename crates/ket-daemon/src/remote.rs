@@ -1,14 +1,13 @@
 //! Ket object protocol v1. HEAD authenticates an immutable inventory. Each signed audit
 //! entry is also its DAG node (patch ID, parent IDs and operations), addressed once.
 
-use crate::{FrontierCheckpoint, KetWorkspaceServer};
+use crate::{write_atomic, ContentObjectStore, FrontierCheckpoint, KetWorkspaceServer};
 use ket_core::{KetRepo, SemanticGraph, SemanticNode};
 use ket_crypto::{ActorKeyPair, KeyRegistry, LogEntry, PatchLogStore};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha384};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 type Result<T> = std::result::Result<T, String>;
@@ -26,6 +25,7 @@ struct Inventory {
     genesis: String,
     latest: String,
     audit: Vec<String>,
+    frontier_tips: BTreeMap<String, Vec<String>>,
     public_keys: BTreeMap<String, String>,
 }
 
@@ -51,13 +51,6 @@ fn validate(hash: &str) -> Result<()> {
     }
     Ok(())
 }
-fn replace(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap()).map_err(err)?;
-    tmp.write_all(bytes).map_err(err)?;
-    tmp.persist(path).map_err(err)?;
-    Ok(())
-}
-
 struct Store<'a>(&'a Path);
 
 impl Store<'_> {
@@ -88,7 +81,7 @@ impl Store<'_> {
             }
         } else {
             fs::create_dir_all(path.parent().unwrap()).map_err(err)?;
-            replace(&path, &data)?;
+            write_atomic(&path, &data)?;
             stats.new_objects += 1;
         }
         Ok(hash)
@@ -131,7 +124,18 @@ impl Store<'_> {
         for header in cp.node_headers.values() {
             validate(&header.blob_hash)?;
             let node = ws.object_store.get_node_blob(&header.blob_hash)?;
-            if self.put(&node, stats)? != header.blob_hash {
+            if let Some(hash) = ket_lang::binary_asset_digest(&node) {
+                let path = self.path(hash)?.with_extension("bin");
+                if path.try_exists().map_err(err)? {
+                    if digest(&fs::read(&path).map_err(err)?) != hash {
+                        return Err(format!("corrupt remote asset {hash}"));
+                    }
+                } else {
+                    write_atomic(&path, &ket_lang::asset_bytes(&node)?)?;
+                    stats.new_objects += 1;
+                }
+            }
+            if self.put(&ContentObjectStore::stored_node(&node), stats)? != header.blob_hash {
                 return Err("invalid local blob".into());
             }
         }
@@ -150,16 +154,24 @@ impl Store<'_> {
             let hash = &header.blob_hash;
             validate(hash)?;
             let node: SemanticNode = if let Ok(n) = ws.object_store.get_node_blob(hash) {
-                if digest(&encode(&n)?) != *hash {
+                if digest(&encode(&ContentObjectStore::stored_node(&n))?) != *hash {
                     return Err(format!("corrupt local blob {hash}"));
                 }
                 n
             } else {
-                let n: SemanticNode = self.get(hash)?;
+                let mut n: SemanticNode = self.get(hash)?;
                 if digest(&encode(&n)?) != *hash {
                     return Err("noncanonical remote blob".into());
                 }
-                if ws.object_store.put_node_blob(&n)?.1 {
+                if let Some(address) = ket_lang::binary_asset_digest(&n) {
+                    let bytes = fs::read(self.path(address)?.with_extension("bin")).map_err(err)?;
+                    let asset = ket_lang::asset_node(&n.name, &bytes);
+                    if ket_lang::binary_asset_digest(&asset) != Some(address) {
+                        return Err(format!("corrupt remote asset {address}"));
+                    }
+                    n.body = asset.body;
+                }
+                if ws.object_store.put_node_blob_locked(&n)?.1 {
                     stats.new_objects += 1;
                 }
                 n
@@ -190,6 +202,7 @@ fn ready(ws: &KetWorkspaceServer) -> Result<()> {
 
 /// Publish missing blobs and audit segments, then atomically replace the signed head.
 pub fn push(ws: &KetWorkspaceServer, remote: &Path) -> Result<Transfer> {
+    let _lock = ws.lock_snapshot()?;
     ready(ws)?;
     let signer: ActorKeyPair =
         serde_json::from_slice(&fs::read(ws.store_root.join(".ket/human-key.json")).map_err(err)?)
@@ -201,7 +214,7 @@ pub fn push(ws: &KetWorkspaceServer, remote: &Path) -> Result<Transfer> {
     {
         return Err("local signing key is not registered".into());
     }
-    ws.persist_all()?;
+    ws.publish_locked()?;
     fs::create_dir_all(remote).map_err(err)?;
     let _writer = tempfile::Builder::new()
         .prefix("LOCK")
@@ -232,6 +245,7 @@ pub fn push(ws: &KetWorkspaceServer, remote: &Path) -> Result<Transfer> {
         genesis: digest(&encode(&initial)?),
         latest: digest(&encode(&checkpoint)?),
         audit,
+        frontier_tips: ws.repo.frontier_tips.clone(),
         public_keys: ws
             .keys
             .keys
@@ -274,13 +288,17 @@ pub fn push(ws: &KetWorkspaceServer, remote: &Path) -> Result<Transfer> {
         signer: signer.actor_id,
         signature,
     };
-    replace(&path, &encode(&head)?)?;
+    write_atomic(&path, &encode(&head)?)?;
     Ok(stats)
 }
 
 /// Bootstrap an empty store or fast-forward a verified prefix. No private keys, policies,
 /// webhooks, environment configuration or working files are accepted from the remote.
 pub fn pull(ws: &mut KetWorkspaceServer, remote: &Path) -> Result<Transfer> {
+    ws.mutate(true, |ws| pull_locked(ws, remote))
+}
+
+fn pull_locked(ws: &mut KetWorkspaceServer, remote: &Path) -> Result<Transfer> {
     ready(ws)?;
     let store = Store(remote);
     let (inventory, keys) = store.read(ws)?;
@@ -328,23 +346,38 @@ pub fn pull(ws: &mut KetWorkspaceServer, remote: &Path) -> Result<Transfer> {
     if !report.ok {
         return Err(report.errors.join("\n"));
     }
-    let initial = store.download(ws, &genesis, &mut stats)?;
+    let initial = store
+        .download(ws, &genesis, &mut stats)?
+        .with_project_root(&ws.source_dir);
     let graph = store.download(ws, &latest, &mut stats)?;
     let mut repo = KetRepo::new(initial.clone(), vec![]);
-    let mut bytes = Vec::new();
-    for entry in &log.entries {
-        repo.replay_committed_patch(entry.patch.clone())?;
-        serde_json::to_writer(&mut bytes, entry).map_err(err)?;
-        bytes.push(b'\n');
+    let mut entries = log.entries.iter();
+    for index in 1..=latest.frontier_index {
+        let id = format!("F{index}");
+        let tips = inventory
+            .frontier_tips
+            .get(&id)
+            .filter(|tips| !tips.is_empty())
+            .ok_or_else(|| format!("missing remote frontier {id}"))?;
+        if index <= ws.repo.frontier_index && ws.repo.tip_patch_ids_at(&id) != *tips {
+            return Err(format!("remote rewrites frontier {id}"));
+        }
+        for patch_id in tips {
+            let entry = entries
+                .next()
+                .filter(|e| e.patch.id == *patch_id)
+                .ok_or_else(|| format!("inconsistent remote frontier {id}"))?;
+            repo.frontier_index = index - 1;
+            repo.replay_committed_patch(entry.patch.clone())?;
+        }
+        repo.frontier_tips.insert(id, tips.clone());
     }
-    if graph != repo.graph {
+    if entries.next().is_some() || graph != repo.graph {
         return Err("signed history does not reproduce checkpoint".into());
     }
-    repo.frontier_index = latest.frontier_index;
-    repo.record_current_snapshot();
     if ws.genesis_graph != initial {
         ws.object_store
-            .write_named_checkpoint("genesis", "F0", 0, 0, &initial)?;
+            .write_checkpoint_locked(Some("genesis"), "F0", 0, 0, &initial, None)?;
         ws.envs.base_graph = initial.clone();
         ws.genesis_graph = initial;
     }
@@ -355,8 +388,6 @@ pub fn pull(ws: &mut KetWorkspaceServer, remote: &Path) -> Result<Transfer> {
     for (id, key) in keys.keys {
         ws.keys.keys.entry(id).or_insert(key);
     }
-    replace(&log.path, &bytes)?;
     ws.install_synced_history(log, repo);
-    ws.persist_all()?;
     Ok(stats)
 }

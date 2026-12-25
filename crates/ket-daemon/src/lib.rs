@@ -2,16 +2,18 @@ pub mod git;
 pub mod object_store;
 pub mod remote;
 pub mod server;
+mod transaction;
 pub mod workspace;
 
+pub use ket_crypto::persistence::write_atomic;
 pub use object_store::{
     CheckpointWriteStats, ContentObjectStore, FrontierCheckpoint, NodeHeader,
 };
 pub use server::{serve_stdio, KetHttpDaemon};
 pub use workspace::{
     canonical_client_edit_payload, canonical_human_cosign_payload,
-    canonical_preview_approval_payload, export_frontier_to_git, init_ket_workspace, land_human_lens,
-    open_human_lens, sync_human_lens, HttpPreviewWebhookHook, KetWorkspaceServer,
+    canonical_preview_approval_payload, export_frontier_to_git, human_lens_status, init_ket_workspace,
+    land_human_lens, open_human_lens, sync_human_lens, HttpPreviewWebhookHook, KetWorkspaceServer,
     LocalLensManifest, McpProfile, PersistedKetConfig,
 };
 

@@ -6,9 +6,11 @@ use ket_core::{ActorId, CausalPatch, EdgeKind, NodeId, PatchId};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha512};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
+
+pub mod persistence;
+use persistence::{read_json_lines, write_atomic, WorkspaceLock};
 
 const KET_ML_DSA_CTX: &[u8] = b"ket-cnsa-2.0";
 
@@ -631,20 +633,8 @@ impl LmsReleaseKeyPair {
 
     /// Atomically persist the stateful LMS keypair (including `next_leaf_index`) to disk.
     pub fn persist_atomic(&self, state_path: &Path) -> Result<(), String> {
-        if let Some(parent) = state_path.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        let tmp_path = state_path.with_extension("json.tmp");
         let bytes = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
-        {
-            let mut f = fs::File::create(&tmp_path).map_err(|e| e.to_string())?;
-            f.write_all(&bytes).map_err(|e| e.to_string())?;
-            f.sync_all().map_err(|e| e.to_string())?;
-        }
-        if state_path.exists() {
-            fs::remove_file(state_path).map_err(|e| e.to_string())?;
-        }
-        fs::rename(&tmp_path, state_path).map_err(|e| e.to_string())
+        write_atomic(state_path, &bytes)
     }
 
     /// Atomically advance and persist `next_leaf_index` BEFORE emitting the one-time LMS signature
@@ -825,22 +815,12 @@ impl PatchLogStore {
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self, String> {
         let path = path.as_ref().to_path_buf();
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        let mut entries = Vec::new();
-        if path.exists() {
-            let content = fs::read_to_string(&path).map_err(|e| e.to_string())?;
-            for line in content.lines() {
-                let t = line.trim();
-                if t.is_empty() {
-                    continue;
-                }
-                let entry: LogEntry =
-                    serde_json::from_str(t).map_err(|e| format!("Corrupt log.jsonl entry: {e}"))?;
-                entries.push(entry);
-            }
-        }
+        let lock = WorkspaceLock::acquire(persistence::parent_dir(&path))?;
+        Self::open_locked(path, &lock)
+    }
+
+    pub fn open_locked(path: PathBuf, _lock: &WorkspaceLock) -> Result<Self, String> {
+        let entries = read_json_lines(&path)?;
         Ok(Self { path, entries })
     }
 
@@ -851,6 +831,20 @@ impl PatchLogStore {
     }
 
     pub fn append(&mut self, patch: CausalPatch) -> Result<LogEntry, String> {
+        let lock = WorkspaceLock::acquire(persistence::parent_dir(&self.path))?;
+        let mut current = Self::open_locked(self.path.clone(), &lock)?;
+        let report = current.verify_integrity(None);
+        if !report.ok {
+            return Err(report.errors.join(", "));
+        }
+        let entry = current.stage(patch);
+        write_atomic(&self.path, current.encode()?.as_bytes())?;
+        *self = current;
+        Ok(entry)
+    }
+
+    /// Build a batch in memory for atomic publication with workspace metadata.
+    pub fn stage(&mut self, patch: CausalPatch) -> LogEntry {
         let prev_hash = self.tip_hash();
         let entry_hash = Self::compute_entry_hash(&prev_hash, &patch);
         let entry = LogEntry {
@@ -859,15 +853,17 @@ impl PatchLogStore {
             entry_hash,
             patch,
         };
-        let mut f = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-            .map_err(|e| e.to_string())?;
-        let line = serde_json::to_string(&entry).map_err(|e| e.to_string())?;
-        writeln!(f, "{line}").map_err(|e| e.to_string())?;
         self.entries.push(entry.clone());
-        Ok(entry)
+        entry
+    }
+
+    pub fn encode(&self) -> Result<String, String> {
+        let mut lines = String::new();
+        for entry in &self.entries {
+            lines.push_str(&serde_json::to_string(entry).map_err(|e| e.to_string())?);
+            lines.push('\n');
+        }
+        Ok(lines)
     }
 
     pub fn sign_tip(&self, signer: &ActorKeyPair) -> Result<LogTipAttestation, String> {

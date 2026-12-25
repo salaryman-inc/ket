@@ -7,7 +7,7 @@ use ket_core::{GraphOp, SemanticGraph};
 use ket_crypto::ActorKeyPair;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha384};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use transport::Git;
@@ -70,10 +70,7 @@ impl Cursor {
 
     fn save(&self, ws: &KetWorkspaceServer, dir: &Path) -> Result<()> {
         let path = Self::path(ws, dir)?;
-        let file = tempfile::NamedTempFile::new_in(path.parent().unwrap()).map_err(io)?;
-        serde_json::to_writer(file.as_file(), self).map_err(io)?;
-        file.persist(path).map_err(io)?;
-        Ok(())
+        crate::write_atomic(&path, &serde_json::to_vec(self).map_err(io)?)
     }
 }
 
@@ -151,6 +148,7 @@ fn save_export(ws: &KetWorkspaceServer, git: &Git<'_>, sha: &str) -> Result<()> 
 
 /// Preserve the original export API and populate the checkout by fast-forward only.
 pub(crate) fn export(ws: &KetWorkspaceServer, dir: &Path) -> Result<(String, usize, bool)> {
+    let _lock = ws.lock_snapshot()?;
     verify(ws)?;
     fs::create_dir_all(dir).map_err(io)?;
     let git = Git(dir);
@@ -242,18 +240,9 @@ fn reconcile_commit(ws: &mut KetWorkspaceServer, git: &Git<'_>, sha: String) -> 
         )
         .map_err(io)?;
         let frontier = ws.repo.frontier_id();
-        let mut heads: BTreeSet<_> = ws.repo.dag.parents_by_patch.keys().cloned().collect();
-        for parents in ws.repo.dag.parents_by_patch.values() {
-            for parent in parents {
-                heads.remove(parent);
-            }
-        }
-        ws.repo
-            .frontier_tips
-            .insert(frontier.clone(), heads.into_iter().collect());
         if !delta.clean.is_empty()
             && ws
-                .land_ops_patch_with_signer(
+                .land_ops_locked(
                     &signer.actor_id,
                     &intent,
                     frontier,
@@ -263,7 +252,7 @@ fn reconcile_commit(ws: &mut KetWorkspaceServer, git: &Git<'_>, sha: String) -> 
                 )?
                 .is_none()
         {
-            ws.persist_all()?;
+            ws.publish_locked()?;
             return Err(format!(
                 "Git import held by solver or verification at {sha}"
             ));
@@ -283,7 +272,7 @@ fn reconcile_commit(ws: &mut KetWorkspaceServer, git: &Git<'_>, sha: String) -> 
             let mut ids = Vec::new();
             for op in delta.conflicts {
                 ids.push(op.target_node_id().to_string());
-                ws.land_ops_patch_with_signer(
+                ws.land_ops_locked(
                     &signer.actor_id,
                     &intent,
                     base.clone(),
@@ -292,14 +281,14 @@ fn reconcile_commit(ws: &mut KetWorkspaceServer, git: &Git<'_>, sha: String) -> 
                     Some(&signer),
                 )?;
             }
-            ws.persist_all()?;
+            ws.publish_locked()?;
             return Err(format!(
                 "Git import held as Ket superpositions at {sha}: {}",
                 ids.join(", ")
             ));
         }
     }
-    ws.persist_all()?;
+    ws.publish_locked()?;
     let next = Cursor {
         sha,
         frontier: ws.repo.frontier_id(),
@@ -317,6 +306,7 @@ pub fn import(
     branch: &str,
 ) -> Result<String> {
     let git = Git(dir);
+    let _lock = ws.lock_current()?;
     let tip = git.tip(remote, branch)?;
     Ok(reconcile_commit(ws, &git, tip)?.sha)
 }
@@ -325,6 +315,7 @@ pub fn import(
 /// A racing remote update fails the push, leaving the import cursor safe for retry.
 pub fn sync(ws: &mut KetWorkspaceServer, dir: &Path, remote: &str, branch: &str) -> Result<String> {
     let git = Git(dir);
+    let _lock = ws.lock_current()?;
     let tip = git.tip(Some(remote), branch)?;
     let base = reconcile_commit(ws, &git, tip)?;
     verify(ws)?;
