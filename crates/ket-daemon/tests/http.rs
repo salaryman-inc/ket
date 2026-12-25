@@ -129,6 +129,18 @@ fn descriptor_lifetime_auth_origin_and_webhook_rejections() {
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
     }
+    #[cfg(windows)]
+    {
+        let acl = std::process::Command::new("icacls.exe")
+            .arg(&path)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&acl.stdout);
+        assert!(
+            acl.status.success() && !text.contains("(I)") && text.contains("(F)"),
+            "{text}"
+        );
+    }
     assert!(KetHttpDaemon::start(shared.clone(), 0).is_err());
     let agent = client();
     for path in ["/events", "/api/snapshot", "/"] {

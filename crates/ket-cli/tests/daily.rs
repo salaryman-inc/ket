@@ -57,6 +57,14 @@ fn land_and_sync_use_the_active_daemon_and_fail_closed_on_bad_credentials() {
     assert!(fails(root, &["sync"]).contains("401"));
     assert!(server(root).log.entries.is_empty());
     fs::write(&path, original).unwrap();
+    assert!(!root.join(".ket/human-key.json").exists());
+    let policy = |required| {
+        ket(root, &["policy", "set", "alice", "--require-human-approval", required]);
+    };
+    policy("true");
+    assert!(fails(root, &["land"]).contains("human_approval_required"));
+    assert!(server(root).log.entries.is_empty());
+    policy("false");
     assert!(ket(root, &["land"]).contains("p_1_alice"));
     {
         let ws = shared.lock().unwrap();

@@ -1,5 +1,5 @@
-use crate::write_atomic;
 use ket_core::CausalPatch;
+use ket_crypto::persistence::write_private;
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, TryLockError};
@@ -43,9 +43,10 @@ impl Registration {
             token: token.to_owned(),
             pid: std::process::id(),
         };
-        write_atomic(
+        write_private(
             &path,
             &serde_json::to_vec_pretty(&descriptor).map_err(|e| e.to_string())?,
+            true,
         )?;
         Ok(Self { path, _lock: lock })
     }

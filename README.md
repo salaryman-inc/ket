@@ -55,7 +55,7 @@ cargo build --release -p ket-cli
 
 ### Connect to the HTTP daemon
 
-The daemon records `schemaVersion` (currently `1`), `addr`, `pid`, and a random per-session `token` in the store's `.ket/daemon.json`. Keep this directory private. On Unix, the descriptor is written with owner-only permissions. Set `KET_DAEMON_TOKEN` before startup to supply your own high-entropy bearer token. Use a different token for each workspace. Keep the service on loopback and use an authenticated TLS reverse proxy or secure tunnel for remote access. Browser requests with an Origin header must match the daemon's exact loopback origin.
+The daemon records `schemaVersion` (currently `1`), `addr`, `pid`, and a random per-session `token` in the store's `.ket/daemon.json`. Keep this directory private. The descriptor is restricted to the owner on Unix and the current user on Windows. Set `KET_DAEMON_TOKEN` before startup to supply your own high-entropy bearer token. Use a different token for each workspace. Keep the service on loopback and use an authenticated TLS reverse proxy or secure tunnel for remote access. Browser requests with an Origin header must match the daemon's exact loopback origin.
 
 From another terminal, connect with `curl` and `jq` while the sample daemon is running.
 
