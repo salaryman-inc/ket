@@ -4,7 +4,6 @@ mod transport;
 
 use crate::KetWorkspaceServer;
 use ket_core::{GraphOp, SemanticGraph};
-use ket_crypto::ActorKeyPair;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha384};
 use std::collections::BTreeMap;
@@ -234,11 +233,7 @@ fn reconcile_commit(ws: &mut KetWorkspaceServer, git: &Git<'_>, sha: String) -> 
             .any(|e| e.patch.intent == intent && e.patch.mutates.contains(op))
     });
     if !delta.clean.is_empty() || !delta.conflicts.is_empty() {
-        let signer: ActorKeyPair = serde_json::from_slice(
-            &fs::read(ws.store_root.join(".ket/human-key.json"))
-                .map_err(|e| format!("Git import requires a local signer (ket init): {e}"))?,
-        )
-        .map_err(io)?;
+        let signer = ws.local_signer()?;
         let frontier = ws.repo.frontier_id();
         if !delta.clean.is_empty()
             && ws

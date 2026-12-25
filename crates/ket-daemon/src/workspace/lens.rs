@@ -12,7 +12,7 @@ mod land;
 mod merge;
 
 use ket_lang::{asset_bytes, project_files, ProjectIgnores};
-pub use land::land_human_lens;
+pub use land::{land_human_lens, land_human_lens_with_daemon};
 
 type Hashes = BTreeMap<String, String>;
 type Files = BTreeMap<String, Vec<u8>>;

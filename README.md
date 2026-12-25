@@ -51,7 +51,29 @@ cargo build --release -p ket-cli
 
 `ket ingest` automatically detects the languages in the directory (TypeScript/TSX via `oxc_parser`, Rust, Svelte SFC, Python, plus cross-language Tauri `#[tauri::command]` ↔ `invoke()` edges) and lazily loads only the adapters needed.
 
-`ket serve-http` starts the shared multi-agent HTTP/SSE/MCP daemon at [127.0.0.1:4173](http://127.0.0.1:4173/). Press Ctrl+C to stop it.
+`ket serve-http` starts the shared multi-agent daemon on loopback at `http://127.0.0.1:4173`. Press Ctrl+C to stop it. Use `--port 0` to select an available port or `--store <root>` to use a separate store.
+
+### Connect to the HTTP daemon
+
+The daemon records `schemaVersion` (currently `1`), `addr`, `pid`, and a random per-session `token` in the store's `.ket/daemon.json`. Keep this directory private. The descriptor is restricted to the owner on Unix and the current user on Windows. Set `KET_DAEMON_TOKEN` before startup to supply your own high-entropy bearer token. Use a different token for each workspace. Keep the service on loopback and use an authenticated TLS reverse proxy or secure tunnel for remote access. Browser requests with an Origin header must match the daemon's exact loopback origin.
+
+From another terminal, connect with `curl` and `jq` while the sample daemon is running.
+
+```sh
+descriptor=sample-app/src/.ket/daemon.json
+addr=$(jq -r .addr "$descriptor")
+auth="Authorization: Bearer $(jq -r .token "$descriptor")"
+curl -fsS -H "$auth" "$addr/api/snapshot"
+curl -fsS -H "$auth" -H 'Content-Type: application/json' "$addr/rpc" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ket_status"}}'
+curl -fsSN -H "$auth" "$addr/events"
+```
+
+The dashboard, snapshot, RPC, lens and event endpoints require the bearer token. During verification, `ket_read`, `ket_status`, `ket_explore`, `ket_envs` and the dashboard use the last committed snapshot. The event stream starts with `connected` and publishes `frontier` (a Frontier ID), `superposition` and `excision` updates. The daemon retains at most 128 updates in the broadcast buffer. Fetch a fresh snapshot on reconnect or a `reset` event, which reports the number of skipped updates.
+
+`ket land` signs each lens patch locally and submits it to the running daemon for verification and commit. `ket sync` asks the daemon for the current store revision and checks it under the workspace lock before projecting files locally. Use the same store root for both commands. A stale or unauthenticated submission fails without retrying the write. Inspect `ket log` after a lost response. Without a live daemon, both commands work directly on disk. The lifetime lock on `.ket/daemon.lock` lets the CLI ignore a descriptor left by a crashed process. The daemon also checks for external commits every half second.
+
+Deployment callbacks are disabled until `KET_WEBHOOK_SECRET` is set. Configure the sender to POST the deployment JSON to `/api/preview/deployment` with `X-Hub-Signature-256: sha256=<hex>`, using HMAC-SHA256 over the exact request bytes with that secret. The bearer token alone cannot authorize this callback. The separate `--webhook-url` option selects the destination for outbound preview notifications.
 
 ### Check a project
 
@@ -120,19 +142,20 @@ Ket syncs sibling temporary files before replacing state and syncs parent direct
 - **Connect an agent.** Use `ket serve <src-dir> --profile agent` for a streamlined 5-verb MCP server (`ket_explore`, `ket_read`, `ket_check`, `ket_land`, `ket_resolve`) over stdio, or share `ket serve-http` over `POST /rpc`.
 - **Polyglot & Tauri-aware.** ket unifies TypeScript/TSX (Next.js App Router directives, `tsconfig.json` paths, opaque assets), Rust (`#[tauri::command]` + `rustc` witness runner), Svelte SFC (lossless markup & `<style>` CST), and Python into one semantic graph — catching cross-language Rust ↔ Svelte IPC breaks before `cargo tauri build`.
 - **Review changes together.** Auto-rebasing Preview Lenses (`preview:<slug>`) refresh automatically when `prod` advances, emit vendor-neutral deploy webhooks (`--webhook-url`), accept live preview URL callbacks (`POST /api/preview/deployment`), and promote cleanly from `dev` → `staging` → `prod`.
-- **Sign & verify releases offline.** `ket release sign` and `ket release verify` attest frozen Frontier snapshots using a persistent stateful hash-based **LMS** Merkle signing keypair (`.ket/lms-release-key.json`).
+- **Manage access.** [Keys and certificates](ACCESS.md) covers user-scoped private keys, actor enrollment, short-lived agent certificates, revocation and policy gates.
+- **Sign & verify releases offline.** `ket release sign` and `ket release verify` attest frozen Frontier snapshots using a persistent stateful hash-based **LMS** Merkle signing keypair. Keep the key and its reservation journal together outside the workspace.
 - **Work with Git.** `ket git-export <src-dir> <git-dir>` exports any verified Frontier into a standard Git commit.
 - **Reconcile Git or replicate Ket.** [Sync guide](SYNC.md) covers `git-import`, `git-sync`, and native `push` and `pull` with a filesystem object store.
 
-### Signing a conflict resolution
+### Signing an edit or conflict resolution
 
-Both `ket_resolve` and `ket_resolve_superposition` require a registered actor or a valid short-lived certificate. The daemon checks node scope and network/database effects before submitting the patch.
+`ket_land`, `ket_edit`, `ket_resolve` and `ket_resolve_superposition` require a registered actor or a valid short-lived certificate. The daemon checks node scope and network/database effects before submitting the patch. Public-key clients sign the complete patch so that history verification, sync and Git export can verify the same signature after restart.
 
 1. Send `actorId`, `nodeId` (or `symbol`), `code`, and `prepareOnly: true`. Include `cert` when using a certificate. Restricted effects also require `humanCoSignerId` and `humanCoSignature` over `canonical_human_cosign_payload(actor_id, module, code)`.
-2. Inspect the returned `unsignedPatch`, including the frontier and competing patch IDs. Deserialize it as a `CausalPatch` and sign it locally with `ket_crypto::sign_patch`.
+2. Inspect the returned `unsignedPatch`, including the author, base frontier, parents, operations and witnesses. Deserialize it as a `CausalPatch` and sign it locally with `ket_crypto::sign_patch`. Preparation never queues a patch or reserves its ID.
 3. Repeat the request with `prepareOnly: false` and the returned signature as `clientSignature`. If the patch changed, review and sign a fresh proposal.
 
-Pending changes and conflicts survive restarts. Withdrawing a queued patch removes it from affected previews and clears their approvals and deployment details.
+Legacy signatures over just the actor, module and code are rejected. Withdraw any such queued patches with `ket_withdraw` and resubmit using the steps above. Pending changes and conflicts survive restarts. Withdrawing a queued patch removes it from affected previews and clears their approvals and deployment details.
 
 ## Repository map
 

@@ -10,8 +10,10 @@ pub use object_store::{
     CheckpointWriteStats, ContentObjectStore, FrontierCheckpoint, NodeHeader,
 };
 pub use server::{serve_stdio, KetHttpDaemon};
+#[allow(deprecated)]
+pub use workspace::canonical_client_edit_payload;
 pub use workspace::{
-    canonical_client_edit_payload, canonical_human_cosign_payload,
+    canonical_human_cosign_payload,
     canonical_preview_approval_payload, export_frontier_to_git, human_lens_status, init_ket_workspace,
     land_human_lens, open_human_lens, sync_human_lens, HttpPreviewWebhookHook, KetWorkspaceServer,
     LocalLensManifest, McpProfile, PersistedKetConfig,
@@ -65,11 +67,19 @@ mod tests {
         }
     }
 
-    fn http_post(addr_url: &str, path: &str, body: &str) -> String {
-        let host_port = addr_url.strip_prefix("http://").unwrap();
+    fn http_post(daemon: &KetHttpDaemon, path: &str, body: &str) -> String {
+        let host_port = daemon.addr.strip_prefix("http://").unwrap();
         let mut s = TcpStream::connect(host_port).unwrap();
+        let auth = if path == "/rpc" {
+            format!("Authorization: Bearer {}", daemon.token())
+        } else {
+            use hmac::{Hmac, Mac};
+            let mut mac = Hmac::<sha2::Sha256>::new_from_slice(b"hook-key").unwrap();
+            mac.update(body.as_bytes());
+            format!("X-Hub-Signature-256: sha256={}", hex::encode(mac.finalize().into_bytes()))
+        };
         let req = format!(
-            "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "POST {path} HTTP/1.1\r\nHost: {host_port}\r\n{auth}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
         s.write_all(req.as_bytes()).unwrap();
@@ -241,10 +251,11 @@ mod tests {
         ws.add_deploy_webhook(format!("http://{hook_addr}/hook"));
 
         let shared = Arc::new(Mutex::new(ws));
-        let mut daemon = KetHttpDaemon::start(shared, 0).unwrap();
+        let mut daemon =
+            KetHttpDaemon::start_with_auth(shared, 0, None, Some("hook-key".into())).unwrap();
 
         let edit_resp: Value = serde_json::from_str(&http_post(
-            &daemon.addr,
+            &daemon,
             "/rpc",
             &json!({
                 "jsonrpc": "2.0",
@@ -270,7 +281,7 @@ mod tests {
         let pid = edit_payload["patchId"].as_str().unwrap().to_string();
 
         let _ = http_post(
-            &daemon.addr,
+            &daemon,
             "/rpc",
             &json!({
                 "jsonrpc": "2.0",
@@ -296,7 +307,7 @@ mod tests {
         assert_eq!(hooks[0]["slug"], "promo-deal");
 
         let cb_resp: Value = serde_json::from_str(&http_post(
-            &daemon.addr,
+            &daemon,
             "/api/preview/deployment",
             &json!({
                 "slug": "promo-deal",
@@ -1082,6 +1093,17 @@ mod tests {
         assert_eq!(ws.repo.frontier_id(), "F0");
     }
 
+    fn sign_edit(ws: &mut KetWorkspaceServer, key: &ActorKeyPair, mut request: Value) -> Value {
+        request["prepareOnly"] = true.into();
+        let proposal = ws.call_tool("ket_land", &request).unwrap();
+        assert_eq!(proposal["ok"], true, "{proposal}");
+        let mut patch: ket_core::CausalPatch =
+            serde_json::from_value(proposal["unsignedPatch"].clone()).unwrap();
+        request["clientSignature"] = ket_crypto::sign_patch(&mut patch, key).unwrap().into();
+        request["prepareOnly"] = false.into();
+        request
+    }
+
     #[test]
     fn daemon_enforces_zero_trust_signatures_unknown_actors_certs_cosign_and_prod_approval() {
         let src_dir = tempfile::tempdir().unwrap();
@@ -1131,21 +1153,12 @@ mod tests {
         assert_eq!(unsigned_impersonation["status"], "security_rejected");
 
         let signed_code = "export function pay(x: number): number { return x + 1; }";
-        let sig = human_kp
-            .sign_bytes(&canonical_client_edit_payload("alice-human", "m", signed_code))
-            .unwrap();
-        let signed_ok = ws
-            .call_tool(
-                "ket_land",
-                &json!({
-                    "actorId": "alice-human",
-                    "module": "m",
-                    "symbol": "pay",
-                    "code": signed_code,
-                    "clientSignature": sig,
-                }),
-            )
-            .unwrap();
+        let request = sign_edit(
+            &mut ws,
+            &human_kp,
+            json!({"actorId": "alice-human", "module": "m", "symbol": "pay", "code": signed_code}),
+        );
+        let signed_ok = ws.call_tool("ket_land", &request).unwrap();
         assert_eq!(signed_ok["ok"], true);
         assert_eq!(signed_ok["status"], "collapsed");
 
@@ -1283,10 +1296,6 @@ mod tests {
         )
         .unwrap();
         let cert_code = "export function other(x: number): number { return x + 7; }";
-        let cert_sig = cert_agent_kp
-            .sign_bytes(&canonical_client_edit_payload("cert-agent", "m", cert_code))
-            .unwrap();
-
         let expired_res = ws
             .call_tool(
                 "ket_land",
@@ -1295,7 +1304,7 @@ mod tests {
                     "module": "m",
                     "symbol": "other",
                     "code": cert_code,
-                    "clientSignature": cert_sig,
+                    "prepareOnly": true,
                     "cert": expired_cert,
                     "nowUnix": 1_500,
                 }),
@@ -1305,13 +1314,6 @@ mod tests {
         assert_eq!(expired_res["certDecision"]["kind"], "denied_expired");
 
         let out_of_scope_code = "export function pay(x: number): number { return x + 9; }";
-        let out_of_scope_sig = cert_agent_kp
-            .sign_bytes(&canonical_client_edit_payload(
-                "cert-agent",
-                "m",
-                out_of_scope_code,
-            ))
-            .unwrap();
         let oos_res = ws
             .call_tool(
                 "ket_land",
@@ -1320,7 +1322,7 @@ mod tests {
                     "module": "m",
                     "symbol": "pay",
                     "code": out_of_scope_code,
-                    "clientSignature": out_of_scope_sig,
+                    "prepareOnly": true,
                     "cert": valid_cert,
                 }),
             )
@@ -1329,19 +1331,16 @@ mod tests {
         assert_eq!(oos_res["decision"]["kind"], "denied_out_of_scope");
 
         ws.repo.withdraw_patch(&q_pid);
-        let cert_ok = ws
-            .call_tool(
-                "ket_land",
-                &json!({
-                    "actorId": "cert-agent",
-                    "module": "m",
-                    "symbol": "other",
-                    "code": cert_code,
-                    "clientSignature": cert_sig,
-                    "cert": valid_cert,
-                }),
-            )
-            .unwrap();
+        let request = sign_edit(
+            &mut ws,
+            &cert_agent_kp,
+            json!({
+                "actorId": "cert-agent", "module": "m", "symbol": "other",
+                "code": cert_code, "cert": valid_cert,
+            }),
+        );
+        let cert_ok = ws.call_tool("ket_land", &request).unwrap();
+        assert!(ws.log.verify_integrity(Some(&ws.keys)).ok);
         assert_eq!(cert_ok["ok"], true);
     }
 
@@ -1534,23 +1533,15 @@ mod tests {
         attach_oxc_fallback_if_no_tsc(&mut reopened);
 
         let stale_code = "export function f(): number { return 99; }";
-        let b_sig = b_kp
-            .sign_bytes(&canonical_client_edit_payload("b", "m", stale_code))
-            .unwrap();
-        let stale_after_restart = reopened
-            .call_tool(
-                "ket_land",
-                &json!({
-                    "actorId": "b",
-                    "module": "m",
-                    "symbol": "f",
-                    "baseFrontier": "F1",
-                    "parents": [l1["patchId"]],
-                    "code": stale_code,
-                    "clientSignature": b_sig,
-                }),
-            )
-            .unwrap();
+        let request = sign_edit(
+            &mut reopened,
+            &b_kp,
+            json!({
+                "actorId": "b", "module": "m", "symbol": "f", "baseFrontier": "F1",
+                "parents": [l1["patchId"]], "code": stale_code,
+            }),
+        );
+        let stale_after_restart = reopened.call_tool("ket_land", &request).unwrap();
         assert_eq!(stale_after_restart["status"], "superposition");
         assert!(reopened
             .repo
