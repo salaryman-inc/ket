@@ -375,6 +375,75 @@ pub(crate) fn parse_ts_with_oxc(file_name: &str, source: &str) -> ParsedTsFile {
     out
 }
 
+pub(crate) fn extract_ts_signature(kind: &NodeKind, template_body: &str) -> String {
+    if matches!(kind, NodeKind::Type) {
+        return template_body
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
+    let bytes = template_body.as_bytes();
+    let mut depth_paren = 0usize;
+    let mut depth_angle = 0usize;
+    let mut depth_bracket = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let ch = bytes[i];
+        if ch == b'@' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+            if let Some(rel) = template_body[i + 2..].find('}') {
+                i = i + 2 + rel + 1;
+                continue;
+            }
+        }
+        if ch == b'"' || ch == b'\'' || ch == b'`' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == ch {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if ch == b'(' {
+            depth_paren += 1;
+        } else if ch == b')' {
+            depth_paren = depth_paren.saturating_sub(1);
+        } else if ch == b'[' {
+            depth_bracket += 1;
+        } else if ch == b']' {
+            depth_bracket = depth_bracket.saturating_sub(1);
+        } else if ch == b'<' {
+            depth_angle += 1;
+        } else if ch == b'>' && (i == 0 || bytes[i - 1] != b'=') {
+            depth_angle = depth_angle.saturating_sub(1);
+        } else if (ch == b'{' || ch == b';')
+            && depth_paren == 0
+            && depth_angle == 0
+            && depth_bracket == 0
+        {
+            return template_body[..i]
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+        }
+        i += 1;
+    }
+    template_body
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn normalize_ts_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 pub(crate) fn bind_ts_body<F>(
     body: &str,
     self_id: &str,
@@ -590,6 +659,7 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
                 });
                 total_edges += edges.len();
 
+                let sig = extract_ts_signature(&d.kind, &template_body);
                 nodes.push(SemanticNode {
                     id: self_id,
                     module: module.clone(),
@@ -604,12 +674,7 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
                     exported: d.exported,
                     is_default_export: d.is_default_export,
                     contract: Contract {
-                        signature: template_body
-                            .lines()
-                            .next()
-                            .unwrap_or(&template_body)
-                            .trim()
-                            .to_string(),
+                        signature: sig,
                         behavior_tags: vec![],
                     },
                     body: template_body,
@@ -746,32 +811,29 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
                 }
             }
 
-            let sig = template_body
-                .lines()
-                .next()
-                .unwrap_or(&template_body)
-                .trim()
-                .to_string();
+            let sig = extract_ts_signature(&d.kind, &template_body);
 
             if let Some(ex) = existing {
-                if ex.name != d.name {
+                let renamed = ex.name != d.name;
+                if renamed {
                     ops.push(GraphOp::RenameSymbol {
                         node_id: node_id.clone(),
                         new_name: d.name.clone(),
                     });
                 }
-                let old_sig = resolve_template(&ex.contract.signature, graph, Some(ex))
+                let mut norm_old_node = ex.clone();
+                norm_old_node.name = "__ket_self__".to_string();
+                let old_sig = resolve_template(&ex.contract.signature, graph, Some(&norm_old_node))
                     .unwrap_or_else(|_| ex.contract.signature.clone());
-                let mut tmp = ex.clone();
-                tmp.name.clone_from(&d.name);
-                let new_sig = resolve_template(&sig, graph, Some(&tmp)).unwrap_or_else(|_| sig.clone());
-                if old_sig == new_sig {
-                    ops.push(GraphOp::MutateBody {
-                        node_id,
-                        new_body: template_body,
-                        new_edges: edges,
-                    });
-                } else {
+                let new_sig = resolve_template(&sig, graph, Some(&norm_old_node))
+                    .unwrap_or_else(|_| sig.clone());
+                let sig_changed = normalize_ts_ws(&old_sig) != normalize_ts_ws(&new_sig)
+                    || (!input.behavior_tags.is_empty()
+                        && ex.contract.behavior_tags != input.behavior_tags);
+                let body_changed = normalize_ts_ws(&ex.body) != normalize_ts_ws(&template_body)
+                    || ex.edges != edges;
+
+                if sig_changed {
                     ops.push(GraphOp::ChangeContract {
                         node_id,
                         new_contract: Contract {
@@ -782,6 +844,12 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
                                 input.behavior_tags.clone()
                             },
                         },
+                        new_body: template_body,
+                        new_edges: edges,
+                    });
+                } else if body_changed || !renamed {
+                    ops.push(GraphOp::MutateBody {
+                        node_id,
                         new_body: template_body,
                         new_edges: edges,
                     });

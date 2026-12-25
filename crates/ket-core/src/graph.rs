@@ -99,13 +99,13 @@ pub fn hash_contract(contract: &Contract) -> String {
     .to_string();
     let mut hasher = Sha384::new();
     hasher.update(canonical.as_bytes());
-    hex::encode(hasher.finalize())[..16].to_string()
+    hex::encode(hasher.finalize())
 }
 
 pub fn hash_body(body: &str) -> String {
     let mut hasher = Sha384::new();
     hasher.update(body.trim().as_bytes());
-    hex::encode(hasher.finalize())[..16].to_string()
+    hex::encode(hasher.finalize())
 }
 
 pub fn format_contract_summary(contract: &Contract) -> String {

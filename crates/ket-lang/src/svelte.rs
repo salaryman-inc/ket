@@ -2,7 +2,7 @@ use crate::registry::{
     BoundSymbol, LanguageAdapter, LanguageBindRequest, LanguageBindResult, LanguageIngestOutput,
 };
 use crate::tauri_bridge::extract_tauri_invoke_calls;
-use crate::ts::{bind_ts_body, parse_ts_with_oxc};
+use crate::ts::{bind_ts_body, extract_ts_signature, parse_ts_with_oxc};
 use ket_core::{
     resolve_template, Contract, Edge, EdgeKind, ExternalImport, GraphOp, ModuleName, NodeId,
     NodeKind, ProjectedModule, SemanticGraph, SemanticNode, VerificationResult, VerificationTimings,
@@ -186,6 +186,7 @@ impl LanguageAdapter for SvelteLanguageAdapter {
                     bind_ts_body(&d.text, &self_id, &d.name, |ident| local_ids.get(ident).cloned());
                 total_edges += edges.len();
 
+                let sig = extract_ts_signature(&d.kind, &template_body);
                 nodes.push(SemanticNode {
                     id: self_id,
                     module: module.clone(),
@@ -200,12 +201,7 @@ impl LanguageAdapter for SvelteLanguageAdapter {
                     exported: d.exported,
                     is_default_export: d.is_default_export,
                     contract: Contract {
-                        signature: template_body
-                            .lines()
-                            .next()
-                            .unwrap_or(&template_body)
-                            .trim()
-                            .to_string(),
+                        signature: sig,
                         behavior_tags: vec![],
                     },
                     body: template_body,
@@ -375,25 +371,41 @@ impl LanguageAdapter for SvelteLanguageAdapter {
                 }
             }
 
-            let sig = template_body
-                .lines()
-                .next()
-                .unwrap_or(&template_body)
-                .trim()
-                .to_string();
+            let sig = extract_ts_signature(&d.kind, &template_body);
 
             if let Some(ex) = existing {
-                if ex.name != d.name {
+                let renamed = ex.name != d.name;
+                if renamed {
                     ops.push(GraphOp::RenameSymbol {
                         node_id: node_id.clone(),
                         new_name: d.name.clone(),
                     });
                 }
-                ops.push(GraphOp::MutateBody {
-                    node_id,
-                    new_body: template_body,
-                    new_edges: edges,
-                });
+                let body_changed = ex.body.split_whitespace().collect::<Vec<_>>()
+                    != template_body.split_whitespace().collect::<Vec<_>>()
+                    || ex.edges != edges;
+                let sig_changed = ex.contract.signature != sig;
+                if sig_changed {
+                    ops.push(GraphOp::ChangeContract {
+                        node_id,
+                        new_contract: Contract {
+                            signature: sig,
+                            behavior_tags: if input.behavior_tags.is_empty() {
+                                ex.contract.behavior_tags.clone()
+                            } else {
+                                input.behavior_tags.clone()
+                            },
+                        },
+                        new_body: template_body,
+                        new_edges: edges,
+                    });
+                } else if body_changed || !renamed {
+                    ops.push(GraphOp::MutateBody {
+                        node_id,
+                        new_body: template_body,
+                        new_edges: edges,
+                    });
+                }
             } else {
                 let sibling = graph
                     .get_nodes_by_module(&input.module)

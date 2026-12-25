@@ -523,4 +523,37 @@ mod tests {
             .body
             .contains("return 1"));
     }
+
+    #[test]
+    fn concurrent_rename_and_body_edit_commute_through_real_ts_adapter() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        fs::write(src_dir.path().join("m.ts"), "export function f() { return 0; }\n").unwrap();
+
+        let mut ws = KetWorkspaceServer::new(
+            src_dir.path(),
+            Some(store_dir.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+        let queued = ws
+            .call_tool(
+                "ket_land",
+                &json!({ "actorId": "a", "module": "m", "symbol": "f", "solve": false, "code": "export function g() { return 0; }" }),
+            )
+            .unwrap();
+        assert_eq!(queued["status"], "queued");
+
+        let landed = ws
+            .call_tool(
+                "ket_land",
+                &json!({ "actorId": "b", "module": "m", "symbol": "f", "code": "export function f() { return 1; }" }),
+            )
+            .unwrap();
+        assert_eq!(landed["status"], "collapsed");
+        assert!(ws.repo.active_superpositions.is_empty());
+        let node = ws.repo.graph.get_node("fn_m_f").unwrap();
+        assert_eq!(node.name, "g");
+        assert!(node.body.contains("return 1"));
+    }
 }

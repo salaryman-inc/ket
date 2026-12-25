@@ -493,4 +493,49 @@ export function price(fee = 2): number { return baseTax + fee; }
         assert!(code.contains("`tax=${levy()}`"));
         assert!(code.contains("export function price(fee_1 = 2): number { return fee + fee_1; }"));
     }
+
+    #[test]
+    fn multiline_signature_change_emits_change_contract_and_flags_concurrent_caller() {
+        let dir = tempfile::tempdir().unwrap();
+        let before = "export function charge(\n  amountCents: number,\n  currency: string,\n): number {\n  return amountCents;\n}\n";
+        let after = "export function charge(\n  amountCents: number,\n  currency: string,\n  idempotencyKey: string,\n): number {\n  return amountCents;\n}\n";
+        fs::write(dir.path().join("billing.ts"), before).unwrap();
+        let adapter = TypeScriptLanguageAdapter;
+        let graph = adapter.ingest(dir.path()).unwrap().graph;
+
+        let change = adapter
+            .bind_edit(
+                &graph,
+                &LanguageBindRequest {
+                    module: "billing".to_string(),
+                    code: after.to_string(),
+                    target_node_id: Some("fn_billing_charge".to_string()),
+                    behavior_tags: vec![],
+                },
+            )
+            .unwrap();
+        assert!(matches!(change.ops[0], GraphOp::ChangeContract { .. }));
+
+        let caller = adapter
+            .bind_edit(
+                &graph,
+                &LanguageBindRequest {
+                    module: "billing".to_string(),
+                    code: "export function refund(): number { return charge(5, \"usd\"); }"
+                        .to_string(),
+                    target_node_id: None,
+                    behavior_tags: vec![],
+                },
+            )
+            .unwrap();
+        let res = apply_patch_set(
+            &graph,
+            &[
+                make_patch("p_change", "a", change.assumes, change.ops),
+                make_patch("p_caller", "b", caller.assumes, caller.ops),
+            ],
+        );
+        assert_eq!(res.causal_conflicts.len(), 1);
+        assert_eq!(res.causal_conflicts[0].patch_id, "p_caller");
+    }
 }

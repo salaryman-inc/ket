@@ -359,10 +359,15 @@ impl KetWorkspaceServer {
             return Some(symbol.to_string());
         }
         if let Some((module, name)) = symbol.split_once("::") {
+            if let Some(node) = self.repo.graph.find_by_module_and_name(module, name) {
+                return Some(node.id.clone());
+            }
             return self
                 .repo
                 .graph
-                .find_by_module_and_name(module, name)
+                .get_nodes_by_module(module)
+                .into_iter()
+                .find(|n| n.previous_names.iter().any(|prev| prev == name))
                 .map(|n| n.id.clone());
         }
         self.repo
