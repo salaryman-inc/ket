@@ -52,7 +52,12 @@ pub(super) fn work_dir(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
     }
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
     cwd.ancestors()
-        .find(|p| p.join(".ket").is_dir())
+        .find(|p| {
+            let store = p.join(".ket");
+            ["config.json", "state.json", "transaction.json"]
+                .iter()
+                .any(|marker| store.join(marker).is_file())
+        })
         .map(PathBuf::from)
         .ok_or_else(|| "No .ket workspace here or above. Run 'ket init' at the project root".into())
 }
