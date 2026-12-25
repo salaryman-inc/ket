@@ -1,6 +1,6 @@
 use super::{
-    digest, language, merge, reconcile, sync_human_lens, FrontierId, Hashes,
-    KetWorkspaceServer, LocalLensManifest, NodeKind, SemanticGraph,
+    digest, language, merge, reconcile, sync_human_lens, FrontierId, Hashes, KetWorkspaceServer,
+    LocalLensManifest, NodeKind, SemanticGraph,
 };
 use ket_core::{Assumption, GraphOp, SemanticNode};
 use ket_crypto::ActorKeyPair;
@@ -266,7 +266,17 @@ pub fn land_human_lens(
     actor_id: &str,
     intent: &str,
 ) -> Result<(Vec<String>, Vec<String>, FrontierId), String> {
-    let _lock = server.lock_current()?;
+    land_human_lens_with_daemon(work_dir, server, actor_id, intent, None)
+}
+
+pub fn land_human_lens_with_daemon(
+    work_dir: &Path,
+    server: &mut KetWorkspaceServer,
+    actor_id: &str,
+    intent: &str,
+    daemon: Option<&crate::server::DaemonClient>,
+) -> Result<(Vec<String>, Vec<String>, FrontierId), String> {
+    let mut lock = server.lock_current()?;
     let manifest = LocalLensManifest::load(work_dir)?;
     let graph = server
         .repo
@@ -309,19 +319,32 @@ pub fn land_human_lens(
         } else {
             manifest.base_frontier.clone()
         };
-        server.disk_revision.set(None);
-        let result = server.land_ops_locked(
-            actor_id,
-            intent,
-            parent,
-            edit.assumes,
-            edit.ops,
-            signer.as_ref(),
-        );
-        if result.is_ok() {
-            server.persist_metadata()?;
-            server.persist_checkpoint()?;
-        }
+        let result = if let Some(client) = daemon {
+            let signer = signer
+                .as_ref()
+                .ok_or("A local human signing key is required for daemon landing")?;
+            let mut patch = server.lens_patch(actor_id, intent, parent, edit.assumes, edit.ops);
+            ket_crypto::sign_patch(&mut patch, signer)?;
+            drop(lock);
+            let result = client.land(&patch);
+            lock = server.lock_current()?;
+            result
+        } else {
+            server.disk_revision.set(None);
+            let result = server.land_ops_locked(
+                actor_id,
+                intent,
+                parent,
+                edit.assumes,
+                edit.ops,
+                signer.as_ref(),
+            );
+            if result.is_ok() {
+                server.persist_metadata()?;
+                server.persist_checkpoint()?;
+            }
+            result
+        };
         match result {
             Ok(Some(id)) => landed.push(id),
             failure => {
