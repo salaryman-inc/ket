@@ -1,6 +1,7 @@
 use crate::registry::{
     BoundSymbol, LanguageAdapter, LanguageBindRequest, LanguageBindResult, LanguageIngestOutput,
 };
+use crate::sandbox::{run_sandboxed_witness, DEFAULT_WITNESS_TIMEOUT};
 use ket_core::{
     resolve_template, Contract, Edge, EdgeKind, ExternalImport, GraphOp, ModuleName, NodeId,
     NodeKind, ProjectedModule, SemanticGraph, SemanticNode, VerificationResult, VerificationTimings,
@@ -1116,22 +1117,27 @@ impl LanguageAdapter for RustLanguageAdapter {
                 .map_err(|e| e.to_string())?;
 
             if compile_out.status.success() {
-                let run_out = Command::new(&test_bin)
-                    .arg("--nocapture")
-                    .output()
-                    .map_err(|e| e.to_string())?;
-                let combined = format!(
-                    "{}\n{}",
-                    String::from_utf8_lossy(&run_out.stdout),
-                    String::from_utf8_lossy(&run_out.stderr)
-                );
-                let all_ok = run_out.status.success() && combined.contains("test result: ok");
+                let test_bin_str = test_bin.to_string_lossy().to_string();
+                let run_out = run_sandboxed_witness(
+                    &test_bin_str,
+                    &["--nocapture"],
+                    tmp.path(),
+                    DEFAULT_WITNESS_TIMEOUT,
+                )
+                .map_err(|e| e.to_string())?;
+                let combined = format!("{}\n{}", run_out.stdout, run_out.stderr);
+                let all_ok = run_out.success && combined.contains("test result: ok");
+                let err_msg = if run_out.timed_out {
+                    run_out.status_desc
+                } else {
+                    combined
+                };
                 for w in rs_witnesses {
                     witness_results.push(WitnessResult {
                         witness_id: w.id.clone(),
                         description: w.description.clone(),
                         passed: all_ok,
-                        error: if all_ok { None } else { Some(combined.clone()) },
+                        error: if all_ok { None } else { Some(err_msg.clone()) },
                     });
                 }
             } else {

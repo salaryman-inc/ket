@@ -1,6 +1,7 @@
 pub mod python;
 pub mod registry;
 pub mod rust_lang;
+pub mod sandbox;
 pub mod svelte;
 pub mod tauri_bridge;
 pub mod ts;
@@ -13,6 +14,7 @@ pub use registry::{
     PolyglotIngestSummary, PolyglotResourceLinkResult,
 };
 pub use rust_lang::RustLanguageAdapter;
+pub use sandbox::{run_sandboxed_witness, WitnessExecOutput, DEFAULT_WITNESS_TIMEOUT};
 pub use svelte::SvelteLanguageAdapter;
 pub use tauri_bridge::{
     extract_tauri_invoke_calls, is_rust_tauri_command_handler, link_tauri_commands,
@@ -817,5 +819,36 @@ export function benign(fetch: number) { return \"fetch('https://x')\" + fetch; }
             .edges
             .iter()
             .any(|e| e.kind == EdgeKind::EffectDb));
+    }
+
+    #[test]
+    fn sandboxed_witness_runner_scrubs_environment_and_kills_runaway_processes() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let env_check = run_sandboxed_witness(
+            "node",
+            &[
+                "-e",
+                "if (process.env.USERPROFILE || process.env.CARGO_MANIFEST_DIR || process.env.HOME) { process.exit(2); }",
+            ],
+            dir.path(),
+            DEFAULT_WITNESS_TIMEOUT,
+        )
+        .unwrap();
+        assert!(
+            env_check.success,
+            "expected scrubbed witness env without host/cargo vars: {env_check:?}"
+        );
+
+        let runaway = run_sandboxed_witness(
+            "node",
+            &["-e", "while (true) {}"],
+            dir.path(),
+            std::time::Duration::from_millis(250),
+        )
+        .unwrap();
+        assert!(!runaway.success);
+        assert!(runaway.timed_out);
+        assert!(runaway.status_desc.contains("timed out"));
     }
 }

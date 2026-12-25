@@ -1,6 +1,7 @@
 use crate::registry::{
     BoundSymbol, LanguageAdapter, LanguageBindRequest, LanguageBindResult, LanguageIngestOutput,
 };
+use crate::sandbox::{run_sandboxed_witness, DEFAULT_WITNESS_TIMEOUT};
 use ket_core::{
     resolve_template, Contract, Edge, EdgeKind, ExternalImport, GraphOp, ModuleName, NodeId,
     NodeKind, ProjectedModule, SemanticGraph, SemanticNode, VerificationResult,
@@ -1050,21 +1051,31 @@ impl LanguageAdapter for PythonLanguageAdapter {
                 fs::write(&harness, format!("{imports_header}\n{code}\n"))
                     .map_err(|e| e.to_string())?;
                 let harness_str = harness.to_string_lossy().to_string();
-                match run_python_cmd(&[&harness_str], tmp.path()) {
+                let run = run_sandboxed_witness(
+                    "python",
+                    &[&harness_str],
+                    tmp.path(),
+                    DEFAULT_WITNESS_TIMEOUT,
+                )
+                .or_else(|_| {
+                    run_sandboxed_witness(
+                        "python3",
+                        &[&harness_str],
+                        tmp.path(),
+                        DEFAULT_WITNESS_TIMEOUT,
+                    )
+                });
+                match run {
                     Ok(out) => {
-                        let passed = out.status.success();
+                        let passed = out.success;
                         let err = if passed {
                             None
                         } else {
-                            let combined = format!(
-                                "{}\n{}",
-                                String::from_utf8_lossy(&out.stdout),
-                                String::from_utf8_lossy(&out.stderr)
-                            )
-                            .trim()
-                            .to_string();
-                            Some(if combined.is_empty() {
-                                format!("Python witness exited with status {}", out.status)
+                            let combined = format!("{}\n{}", out.stdout, out.stderr)
+                                .trim()
+                                .to_string();
+                            Some(if out.timed_out || combined.is_empty() {
+                                out.status_desc
                             } else {
                                 combined
                             })

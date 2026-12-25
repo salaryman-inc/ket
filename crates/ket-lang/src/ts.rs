@@ -1,6 +1,7 @@
 use crate::registry::{
     BoundSymbol, LanguageAdapter, LanguageBindRequest, LanguageBindResult, LanguageIngestOutput,
 };
+use crate::sandbox::{run_sandboxed_witness, DEFAULT_WITNESS_TIMEOUT};
 use crate::tauri_bridge::extract_tauri_invoke_calls;
 use crate::ts_scope::{bind_ts_body_scoped, render_ts_template_capture_safe};
 use ket_core::{
@@ -1246,22 +1247,19 @@ pub(crate) fn run_ts_witnesses(
         let code = resolve_template(&w.code, graph, None)?;
         let harness = tmp_dir.join(format!("__ket_witness_{idx}.mts"));
         fs::write(&harness, format!("{imports_header}\n{code}\n")).map_err(|e| e.to_string())?;
-        let run = Command::new("node").arg(&harness).output();
+        let harness_str = harness.to_string_lossy().to_string();
+        let run = run_sandboxed_witness("node", &[&harness_str], tmp_dir, DEFAULT_WITNESS_TIMEOUT);
         match run {
             Ok(out) => {
-                let passed = out.status.success();
+                let passed = out.success;
                 let err = if passed {
                     None
                 } else {
-                    let combined = format!(
-                        "{}\n{}",
-                        String::from_utf8_lossy(&out.stdout),
-                        String::from_utf8_lossy(&out.stderr)
-                    )
-                    .trim()
-                    .to_string();
-                    Some(if combined.is_empty() {
-                        format!("Witness exited with status {}", out.status)
+                    let combined = format!("{}\n{}", out.stdout, out.stderr)
+                        .trim()
+                        .to_string();
+                    Some(if out.timed_out || combined.is_empty() {
+                        out.status_desc
                     } else {
                         combined
                     })
