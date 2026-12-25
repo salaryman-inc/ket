@@ -70,6 +70,15 @@ impl KetRepo {
         let n = patches.len();
         let mut parent: Vec<usize> = (0..n).collect();
 
+        let deleted_in_batch: BTreeSet<&str> = patches
+            .iter()
+            .flat_map(|p| p.mutates.iter())
+            .filter_map(|op| match op {
+                crate::types::GraphOp::RemoveNode { node_id } => Some(node_id.as_str()),
+                _ => None,
+            })
+            .collect();
+
         let mut node_to_patches: BTreeMap<NodeId, Vec<usize>> = BTreeMap::new();
         let mut patch_id_to_idx: BTreeMap<&str, usize> = BTreeMap::new();
         for (idx, p) in patches.iter().enumerate() {
@@ -87,6 +96,29 @@ impl KetRepo {
             }
             for op in &p.mutates {
                 touched.insert(op.target_node_id().to_string());
+                for edge in op.edges() {
+                    if deleted_in_batch.contains(edge.to.as_str()) {
+                        touched.insert(edge.to.clone());
+                    }
+                }
+                let body_opt = match op {
+                    crate::types::GraphOp::AddNode { node } => Some(node.body.as_str()),
+                    crate::types::GraphOp::MutateBody { new_body, .. }
+                    | crate::types::GraphOp::ChangeContract { new_body, .. } => {
+                        Some(new_body.as_str())
+                    }
+                    crate::types::GraphOp::ResolveSuperposition { unified_body, .. } => {
+                        Some(unified_body.as_str())
+                    }
+                    _ => None,
+                };
+                if let Some(body) = body_opt {
+                    for r in crate::graph::extract_template_refs(body) {
+                        if deleted_in_batch.contains(r.as_str()) {
+                            touched.insert(r);
+                        }
+                    }
+                }
                 match op {
                     crate::types::GraphOp::AddNode { node } => {
                         touched.insert(format!("ns:{}::{}", node.module, node.name));

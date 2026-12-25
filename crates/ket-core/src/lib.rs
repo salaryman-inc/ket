@@ -850,4 +850,39 @@ mod tests {
         assert_eq!(rep_ba.advanced_patch_ids, vec!["B"]);
         assert_eq!(rep_ba.still_pending_patch_ids, vec!["A"]);
     }
+
+    #[test]
+    fn rejects_concurrent_delete_vs_edge_caller_without_template_token() {
+        let base = SemanticGraph::new([
+            make_fn("fn_helper", "m", "helper", "export function @{self}() { return 1; }"),
+            make_fn("fn_main", "m", "main", "export function @{self}() { return 0; }"),
+        ]);
+        let mut repo = KetRepo::new(base, vec![]);
+        repo.submit_patch(make_patch(
+            "p_del",
+            "a",
+            vec![GraphOp::RemoveNode {
+                node_id: "fn_helper".to_string(),
+            }],
+        ));
+        repo.submit_patch(make_patch(
+            "p_call",
+            "b",
+            vec![GraphOp::MutateBody {
+                node_id: "fn_main".to_string(),
+                new_body: "export function @{self}() { return helper(); }".to_string(),
+                new_edges: vec![Edge {
+                    to: "fn_helper".to_string(),
+                    kind: EdgeKind::Calls,
+                }],
+            }],
+        ));
+        let report = repo.solve(None);
+        assert!(report.advanced_patch_ids.is_empty());
+        assert!(repo.graph.get_node("fn_helper").is_some());
+        assert_eq!(
+            report.components[0].outcome,
+            ComponentOutcome::StructuralConflict
+        );
+    }
 }

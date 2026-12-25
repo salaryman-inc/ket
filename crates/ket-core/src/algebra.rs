@@ -315,10 +315,20 @@ pub fn apply_patch_set(base: &SemanticGraph, patches: &[CausalPatch]) -> ApplyPa
     for deleted_id in &deleted_ids {
         for referrer_id in graph.incoming_referrers(deleted_id) {
             if let Some(ref_node) = graph.get_node(&referrer_id) {
-                if extract_template_refs(&ref_node.body)
+                let has_template_ref = extract_template_refs(&ref_node.body)
                     .iter()
-                    .any(|r| r == deleted_id)
-                {
+                    .any(|r| r == deleted_id);
+                let has_edge_ref = ref_node.edges.iter().any(|e| {
+                    e.to == *deleted_id
+                        && !matches!(
+                            e.kind,
+                            crate::types::EdgeKind::EffectNet
+                                | crate::types::EdgeKind::EffectDb
+                                | crate::types::EdgeKind::EffectFs
+                                | crate::types::EdgeKind::EffectEnv
+                        )
+                });
+                if has_template_ref || has_edge_ref {
                     structural_conflicts.push(StructuralConflict {
                         kind: StructuralConflictKind::DanglingReference,
                         node_id: (*deleted_id).to_string(),
@@ -332,15 +342,33 @@ pub fn apply_patch_set(base: &SemanticGraph, patches: &[CausalPatch]) -> ApplyPa
 
     for mod_id in &modified_ids {
         if let Some(node) = graph.get_node(mod_id) {
+            let mut dangling_targets: BTreeSet<String> = BTreeSet::new();
             for r in extract_template_refs(&node.body) {
                 if !graph.nodes.contains_key(&r) {
-                    structural_conflicts.push(StructuralConflict {
-                        kind: StructuralConflictKind::DanglingReference,
-                        node_id: r.clone(),
-                        patch_ids: active_patches.iter().map(|p| p.id.clone()).collect(),
-                        reason: format!("Node {} references deleted node {r}", node.id),
-                    });
+                    dangling_targets.insert(r);
                 }
+            }
+            for e in &node.edges {
+                if matches!(
+                    e.kind,
+                    crate::types::EdgeKind::EffectNet
+                        | crate::types::EdgeKind::EffectDb
+                        | crate::types::EdgeKind::EffectFs
+                        | crate::types::EdgeKind::EffectEnv
+                ) {
+                    continue;
+                }
+                if !graph.nodes.contains_key(&e.to) {
+                    dangling_targets.insert(e.to.clone());
+                }
+            }
+            for target in dangling_targets {
+                structural_conflicts.push(StructuralConflict {
+                    kind: StructuralConflictKind::DanglingReference,
+                    node_id: target.clone(),
+                    patch_ids: active_patches.iter().map(|p| p.id.clone()).collect(),
+                    reason: format!("Node {} references deleted node {target}", node.id),
+                });
             }
         }
     }
