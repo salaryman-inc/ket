@@ -61,7 +61,6 @@ fips204 = "0.4"
 rand_core = { version = "0.6", features = ["getrandom"] }
 thiserror = "2"
 tempfile = "3"
-tiny_http = "0.12"
 clap = { version = "4", features = ["derive"] }
 oxc_allocator = "0.72"
 oxc_ast = "0.72"

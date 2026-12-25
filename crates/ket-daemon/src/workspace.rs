@@ -1,3 +1,6 @@
+mod read;
+pub(crate) use read::ReadTracking;
+
 use crate::object_store::ContentObjectStore;
 use crate::transaction::{revision, Transaction};
 use crate::write_atomic;
@@ -199,9 +202,8 @@ pub struct KetWorkspaceServer {
     pending_certs: BTreeMap<String, (ShortLivedCert, String)>,
     disk_revision: Cell<Option<[u8; 64]>>,
     patch_counter: usize,
-    read_tracking: BTreeMap<String, BTreeMap<NodeId, FrontierId>>,
+    pub(crate) read_tracking: ReadTracking,
     custom_verifier: Option<VerifierHook>,
-    pub sse_events: Vec<String>,
 }
 
 impl KetWorkspaceServer {
@@ -282,9 +284,8 @@ impl KetWorkspaceServer {
             pending_certs: BTreeMap::new(),
             disk_revision: Cell::new(Some(revision(&ket_dir)?)),
             patch_counter: 0,
-            read_tracking: BTreeMap::new(),
+            read_tracking: ReadTracking::default(),
             custom_verifier: None,
-            sse_events: Vec::new(),
         };
 
         server.load_persisted_config()?;
@@ -375,7 +376,6 @@ impl KetWorkspaceServer {
         trigger_patch_id: Option<&str>,
         trigger_env: Option<&str>,
     ) {
-        let mut any_committed = false;
         for pid in &report.advanced_patch_ids {
             if self.log.entries.iter().any(|e| e.patch.id == *pid) {
                 continue;
@@ -389,12 +389,9 @@ impl KetWorkspaceServer {
             else {
                 continue;
             };
-            let actor_reads = self
-                .read_tracking
-                .entry(landed_patch.author.clone())
-                .or_default();
             for op in &landed_patch.mutates {
-                actor_reads.insert(
+                self.read_tracking.record(
+                    &landed_patch.author,
                     op.target_node_id().to_string(),
                     report.new_frontier.clone(),
                 );
@@ -435,11 +432,6 @@ impl KetWorkspaceServer {
                 });
             }
             self.metrics.record("edit_collapsed", None, pid);
-            any_committed = true;
-        }
-        if any_committed {
-            self.sse_events
-                .push(format!("event: frontier\ndata: {}\n\n", report.new_frontier));
         }
     }
 
@@ -482,21 +474,31 @@ impl KetWorkspaceServer {
         if mutates.is_empty() {
             return Ok(None);
         }
-        if self.access.revoked_actors.contains_key(actor_id) || self.access.active_certs.contains_key(actor_id) {
-            return Err("Actor revoked or requires a certificate".into());
+        let mut patch = self.lens_patch(actor_id, intent, base_frontier, assumes, mutates);
+        let signer = local_signer.or_else(|| self.keys.get(actor_id))
+            .ok_or_else(|| format!("Unknown actor {actor_id}: actor is not registered"))?;
+        if signer.private_key_b64.is_none() {
+            return Err(format!(
+                "Actor {actor_id} is registered public-key-only and requires a signed patch"
+            ));
         }
-        let Some(registered_kp) = self.keys.get(actor_id).cloned() else {
-            return Err(format!("Unknown actor {actor_id}: actor is not registered"));
-        };
-        let Some(pol) = self.policies.get(actor_id).cloned() else {
-            return Err(format!("No capability policy registered for actor {actor_id}"));
-        };
-        self.patch_counter += 1;
-        let patch_id = format!("p_{}_{}", self.patch_counter, actor_id);
+        sign_patch(&mut patch, signer)?;
+        self.submit_lens_patch(patch)
+    }
+
+    fn lens_patch(
+        &self,
+        actor_id: &str,
+        intent: &str,
+        base_frontier: FrontierId,
+        assumes: Vec<Assumption>,
+        mutates: Vec<GraphOp>,
+    ) -> CausalPatch {
+        let patch_id = format!("p_{}_{}", self.patch_counter + 1, actor_id);
         let parents = self.repo.tip_patch_ids_at(&base_frontier);
 
-        let mut patch = CausalPatch {
-            id: patch_id.clone(),
+        CausalPatch {
+            id: patch_id,
             author: actor_id.to_string(),
             intent: intent.to_string(),
             goal_id: None,
@@ -519,27 +521,52 @@ impl KetWorkspaceServer {
             read_deps: vec![],
             removed_witnesses: vec![],
             human_co_signed: false,
-        };
-
-        if let Some(signer) = local_signer {
-            sign_patch(&mut patch, signer)?;
-            if !verify_patch_signature(&patch, &registered_kp) {
-                return Err("Invalid ML-DSA-87 signature from local client keypair".to_string());
-            }
-        } else if registered_kp.private_key_b64.is_some() {
-            sign_patch(&mut patch, &registered_kp)?;
-        } else {
-            return Err(format!(
-                "Actor {actor_id} is registered public-key-only and requires a signed patch"
-            ));
         }
+    }
 
-        let decision = self.authorize_local(&pol, &patch);
+    /// Rebuild all server-controlled fields, including the next patch ID and
+    /// parents, before verifying a locally signed lens edit. Reject stale IDs.
+    pub(crate) fn land_signed_lens(&mut self, patch: CausalPatch) -> Result<Option<String>, String> {
+        self.mutate(true, |ws| {
+            if !ws.human_actors.contains(&patch.author) || patch.mutates.is_empty() {
+                return Err("Expected a signed human lens edit".into());
+            }
+            let mut expected = ws.lens_patch(
+                &patch.author, &patch.intent, patch.base_frontier.clone(),
+                patch.assumes.clone(), patch.mutates.clone(),
+            );
+            expected.signature.clone_from(&patch.signature);
+            if expected != patch {
+                return Err("Stale or invalid lens patch. Sync and retry.".into());
+            }
+            ws.submit_lens_patch(patch)
+        })
+    }
+
+    fn submit_lens_patch(&mut self, patch: CausalPatch) -> Result<Option<String>, String> {
+        let actor_id = &patch.author;
+        if self.access.revoked_actors.contains_key(actor_id)
+            || self.access.active_certs.contains_key(actor_id)
+        {
+            return Err("Actor revoked or requires a certificate".into());
+        }
+        let Some(key) = self.keys.get(actor_id) else {
+            return Err(format!("Unknown actor {actor_id}: actor is not registered"));
+        };
+        if !verify_patch_signature(&patch, key) {
+            return Err("Invalid ML-DSA-87 signature from local client keypair".into());
+        }
+        let Some(pol) = self.policies.get(actor_id) else {
+            return Err(format!("No capability policy registered for actor {actor_id}"));
+        };
+        let patch_id = patch.id.clone();
+        let decision = self.authorize_local(pol, &patch);
         if decision != AuthDecision::Allowed {
             self.metrics.record("security_rejected", None, &patch_id);
             return Err(format!("Security policy rejected lens patch: {decision:?}"));
         }
 
+        self.patch_counter += 1;
         self.envs.record_patch(patch.clone());
         self.repo.submit_patch(patch);
         let report = self.solve_repo()?;
@@ -687,7 +714,6 @@ impl KetWorkspaceServer {
             }
             fresh.custom_verifier = self.custom_verifier.take();
             fresh.read_tracking = std::mem::take(&mut self.read_tracking);
-            fresh.sse_events = std::mem::take(&mut self.sse_events);
             fresh.narrative = std::mem::take(&mut self.narrative);
             fresh.finality = std::mem::take(&mut self.finality);
             *self = fresh;
@@ -726,6 +752,11 @@ impl KetWorkspaceServer {
     pub fn persist_all(&self) -> Result<(), String> {
         let _lock = self.lock_snapshot()?;
         self.publish_locked()
+    }
+
+    pub fn revision_id(&self) -> Result<String, String> {
+        self.disk_revision.get().map(hex::encode)
+            .ok_or_else(|| "Uncommitted workspace state".into())
     }
 
     pub(crate) fn lock_snapshot(&self) -> Result<WorkspaceLock, String> {
@@ -895,27 +926,7 @@ impl KetWorkspaceServer {
     }
 
     pub fn resolve_symbol_alias(&self, symbol: &str) -> Option<NodeId> {
-        if self.repo.graph.get_node(symbol).is_some() {
-            return Some(symbol.to_string());
-        }
-        if let Some((module, name)) = symbol.split_once("::") {
-            if let Some(node) = self.repo.graph.find_by_module_and_name(module, name) {
-                return Some(node.id.clone());
-            }
-            return self
-                .repo
-                .graph
-                .get_nodes_by_module(module)
-                .into_iter()
-                .find(|n| n.previous_names.iter().any(|prev| prev == name))
-                .map(|n| n.id.clone());
-        }
-        self.repo
-            .graph
-            .find_by_name(symbol)
-            .into_iter()
-            .next()
-            .map(|n| n.id.clone())
+        read::resolve_symbol_alias(&self.repo.graph, symbol)
     }
 
     pub fn get_tool_definitions(&self) -> Vec<Value> {
@@ -964,7 +975,7 @@ impl KetWorkspaceServer {
         }
     }
 
-    fn call_tool_locked(&mut self, name: &str, args: &Value) -> Result<Value, String> {
+    pub(crate) fn call_tool_locked(&mut self, name: &str, args: &Value) -> Result<Value, String> {
         match name {
             "ket_status" | "ket_explore" => {
                 let integrity = self.log.verify_integrity(Some(&self.keys));
@@ -1019,38 +1030,7 @@ impl KetWorkspaceServer {
                     "nodes": nodes,
                 }))
             }
-            "ket_read" => {
-                let actor_id = args["actorId"].as_str().unwrap_or("anonymous");
-                let raw_ref = args["nodeId"]
-                    .as_str()
-                    .or_else(|| args["symbol"].as_str())
-                    .ok_or_else(|| "ket_read requires nodeId or symbol".to_string())?;
-                let node_id = self
-                    .resolve_symbol_alias(raw_ref)
-                    .ok_or_else(|| format!("Node not found: {raw_ref}"))?;
-                let node = self
-                    .repo
-                    .graph
-                    .get_node(&node_id)
-                    .ok_or_else(|| format!("Node not found: {node_id}"))?;
-                let rendered = ket_core::resolve_template(&node.body, &self.repo.graph, Some(node))?;
-                let current_frontier = self.repo.frontier_id();
-                self.read_tracking
-                    .entry(actor_id.to_string())
-                    .or_default()
-                    .insert(node_id.clone(), current_frontier.clone());
-                Ok(json!({
-                    "ok": true,
-                    "frontier": current_frontier,
-                    "baseFrontier": current_frontier,
-                    "nodeId": node.id,
-                    "symbol": format!("{}::{}", node.module, node.name),
-                    "module": node.module,
-                    "language": node.language,
-                    "code": rendered,
-                    "readTracked": true,
-                }))
-            }
+            "ket_read" => self.read_tracking.read(&self.repo.graph, &self.repo.frontier_id(), args),
             "ket_check" => {
                 let actor_id = args["actorId"].as_str().unwrap_or("agent").to_string();
                 let target_node_id = args["nodeId"]
@@ -1271,16 +1251,12 @@ impl KetWorkspaceServer {
                         |n| n.language.clone(),
                     );
 
+                let actor_reads = self.read_tracking.for_actor(&actor_id);
                 let effective_base_frontier = args["baseFrontier"]
                     .as_str()
                     .map(String::from)
                     .or_else(|| {
-                        target_node_id.as_deref().and_then(|nid| {
-                            self.read_tracking
-                                .get(&actor_id)
-                                .and_then(|reads| reads.get(nid))
-                                .cloned()
-                        })
+                        target_node_id.as_deref().and_then(|nid| actor_reads.get(nid).cloned())
                     })
                     .unwrap_or_else(|| self.repo.frontier_id());
                 let bind_graph = self
@@ -1309,11 +1285,7 @@ impl KetWorkspaceServer {
                 )?;
 
                 let patch_id = format!("p_{}_{}", self.patch_counter + 1, actor_id);
-                let read_deps: Vec<NodeId> = if let Some(m) = self.read_tracking.get(&actor_id) {
-                    m.keys().cloned().collect()
-                } else {
-                    Vec::new()
-                };
+                let read_deps: Vec<NodeId> = actor_reads.into_keys().collect();
                 let removed_witnesses: Vec<String> =
                     if let Some(arr) = args["removedWitnesses"].as_array() {
                         arr.iter()
@@ -1774,7 +1746,10 @@ mod access;
 pub use access::{AccessControl, ActorRole};
 mod identity;
 mod lens;
-pub use lens::{human_lens_status, land_human_lens, open_human_lens, sync_human_lens, LocalLensManifest};
+pub use lens::{
+    human_lens_status, land_human_lens, land_human_lens_with_daemon, open_human_lens,
+    sync_human_lens, LocalLensManifest,
+};
 
 pub fn init_ket_workspace(
     store_root: &Path,

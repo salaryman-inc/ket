@@ -10,16 +10,17 @@ use ket_core::{
 use ket_crypto::{
     verify_lms_release_attestation, LmsReleaseAttestation, LmsReleaseKeyPair, LmsReleasePublicKey,
 };
+use ket_daemon::server::DaemonClient;
+use ket_daemon::workspace::land_human_lens_with_daemon;
 use ket_daemon::{
-    export_frontier_to_git, init_ket_workspace, land_human_lens, open_human_lens, serve_stdio,
+    export_frontier_to_git, init_ket_workspace, open_human_lens, serve_stdio,
     sync_human_lens, write_atomic, KetHttpDaemon, KetWorkspaceServer, McpProfile,
 };
 use ket_lang::create_default_language_registry;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 mod watch;
 
@@ -106,6 +107,8 @@ enum Commands {
     /// Run shared multi-agent HTTP + SSE + JSON-RPC daemon
     ServeHttp {
         src_dir: PathBuf,
+        #[arg(long)]
+        store: Option<PathBuf>,
         #[arg(long, default_value_t = 4173)]
         port: u16,
         #[arg(long, default_value = "full")]
@@ -217,7 +220,10 @@ fn run(cli: Cli) -> Result<(), String> {
                 None => daily::signer(&ws)?.actor_id,
             };
             daily::prepare_land(&mut ws, &work_dir)?;
-            let (patches, files, frontier) = land_human_lens(&work_dir, &mut ws, &actor, &message)?;
+            let client = DaemonClient::discover(&ws.store_root)?;
+            let (patches, files, frontier) = land_human_lens_with_daemon(
+                &work_dir, &mut ws, &actor, &message, client.as_ref(),
+            )?;
             daily::after_land(&work_dir, &files)?;
             println!(
                 "Landed {} patch(es) from {} file(s) -> {frontier}",
@@ -235,8 +241,15 @@ fn run(cli: Cli) -> Result<(), String> {
         } => {
             let src_dir = daily::work_dir(src_dir)?;
             let work_dir = work_dir.unwrap_or_else(|| src_dir.clone());
+            let client = DaemonClient::discover(store.as_ref().unwrap_or(&src_dir))?;
+            let revision = client.as_ref().map(DaemonClient::sync).transpose()?;
             let mut ws = KetWorkspaceServer::new(&src_dir, store, McpProfile::Full)?;
             let (updated, preserved) = ws.with_snapshot(|ws| {
+                if let Some(expected) = revision {
+                    if expected != ws.revision_id()? {
+                        return Err("Workspace advanced during sync. Retry ket sync.".into());
+                    }
+                }
                 daily::ensure_lens(ws, &work_dir)?;
                 sync_human_lens(
                     &ws.registry,
@@ -381,23 +394,33 @@ fn run(cli: Cli) -> Result<(), String> {
         }
         Commands::ServeHttp {
             src_dir,
+            store,
             port,
             profile,
             webhook_url,
         } => {
-            let mut ws = KetWorkspaceServer::new(&src_dir, None, parse_profile(&profile))?;
+            let mut ws = KetWorkspaceServer::new(&src_dir, store, parse_profile(&profile))?;
             if let Some(u) = webhook_url {
                 ws.add_deploy_webhook(u);
             }
             let shared = Arc::new(Mutex::new(ws));
-            let daemon = KetHttpDaemon::start(shared, port)?;
+            let (stop, stopped) = std::sync::mpsc::sync_channel(1);
+            ctrlc::set_handler(move || {
+                let _ = stop.try_send(());
+            })
+            .map_err(|e| format!("Cannot install daemon shutdown handler: {e}"))?;
+            let daemon = KetHttpDaemon::start_with_auth(
+                shared,
+                port,
+                std::env::var("KET_DAEMON_TOKEN").ok(),
+                std::env::var("KET_WEBHOOK_SECRET").ok(),
+            )?;
             println!(
                 "ket Rust daemon listening at {} (POST /rpc, GET /, GET /api/snapshot, POST /api/preview/deployment, GET /events)",
                 daemon.addr
             );
-            loop {
-                thread::sleep(Duration::from_hours(1));
-            }
+            stopped.recv().map_err(|e| e.to_string())?;
+            drop(daemon);
         }
     }
     Ok(())
