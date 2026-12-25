@@ -25,16 +25,18 @@ pub fn classify_op_pair(op1: &GraphOp, op2: &GraphOp) -> PairRelation {
         (GraphOp::RemoveNode { .. }, GraphOp::RemoveNode { .. })
         | (
             GraphOp::RenameSymbol { .. } | GraphOp::MoveNode { .. },
-            GraphOp::MutateBody { .. } | GraphOp::ChangeContract { .. },
+            GraphOp::MutateBody { .. }
+            | GraphOp::ChangeContract { .. }
+            | GraphOp::ResolveSuperposition { .. },
         )
         | (
-            GraphOp::MutateBody { .. } | GraphOp::ChangeContract { .. },
+            GraphOp::MutateBody { .. }
+            | GraphOp::ChangeContract { .. }
+            | GraphOp::ResolveSuperposition { .. },
             GraphOp::RenameSymbol { .. } | GraphOp::MoveNode { .. },
         )
         | (GraphOp::RenameSymbol { .. }, GraphOp::MoveNode { .. })
-        | (GraphOp::MoveNode { .. }, GraphOp::RenameSymbol { .. })
-        | (GraphOp::ResolveSuperposition { .. }, _)
-        | (_, GraphOp::ResolveSuperposition { .. }) => PairRelation::Commutes,
+        | (GraphOp::MoveNode { .. }, GraphOp::RenameSymbol { .. }) => PairRelation::Commutes,
         (GraphOp::AddNode { .. } | GraphOp::RemoveNode { .. }, _)
         | (_, GraphOp::AddNode { .. } | GraphOp::RemoveNode { .. }) => {
             PairRelation::StructuralConflict
@@ -55,8 +57,12 @@ pub fn classify_op_pair(op1: &GraphOp, op2: &GraphOp) -> PairRelation {
             }
         }
         (
-            GraphOp::MutateBody { .. } | GraphOp::ChangeContract { .. },
-            GraphOp::MutateBody { .. } | GraphOp::ChangeContract { .. },
+            GraphOp::MutateBody { .. }
+            | GraphOp::ChangeContract { .. }
+            | GraphOp::ResolveSuperposition { .. },
+            GraphOp::MutateBody { .. }
+            | GraphOp::ChangeContract { .. }
+            | GraphOp::ResolveSuperposition { .. },
         ) => PairRelation::Superposition,
     }
 }
@@ -79,27 +85,49 @@ pub fn apply_patch_set(base: &SemanticGraph, patches: &[CausalPatch]) -> ApplyPa
     let mut superpositions = Vec::new();
     let mut causal_conflicts = Vec::new();
 
-    let mut superseded_ids: BTreeSet<PatchId> = BTreeSet::new();
+    let mut superseded_node_ops: BTreeSet<(PatchId, NodeId)> = BTreeSet::new();
     for p in patches {
         for op in &p.mutates {
-            if let GraphOp::ResolveSuperposition { supersedes, .. } = op {
+            if let GraphOp::ResolveSuperposition {
+                node_id,
+                supersedes,
+                ..
+            } = op
+            {
                 for sid in supersedes {
-                    superseded_ids.insert(sid.clone());
+                    superseded_node_ops.insert((sid.clone(), node_id.clone()));
                 }
             }
         }
     }
-    let active_patches: Vec<&CausalPatch> = patches
-        .iter()
-        .filter(|p| !superseded_ids.contains(&p.id))
-        .collect();
 
     let mut indexed_ops: Vec<(&CausalPatch, &GraphOp)> = Vec::new();
-    for &p in &active_patches {
+    let mut active_patch_ids: BTreeSet<&str> = BTreeSet::new();
+    for p in patches {
+        let mut kept_any = false;
         for op in &p.mutates {
+            let is_body_write = matches!(
+                op,
+                GraphOp::MutateBody { .. }
+                    | GraphOp::ChangeContract { .. }
+                    | GraphOp::ResolveSuperposition { .. }
+            );
+            if is_body_write
+                && superseded_node_ops.contains(&(p.id.clone(), op.target_node_id().to_string()))
+            {
+                continue;
+            }
             indexed_ops.push((p, op));
+            kept_any = true;
+        }
+        if kept_any || p.mutates.is_empty() {
+            active_patch_ids.insert(p.id.as_str());
         }
     }
+    let active_patches: Vec<&CausalPatch> = patches
+        .iter()
+        .filter(|p| active_patch_ids.contains(p.id.as_str()))
+        .collect();
 
     let mut superposed_nodes: BTreeSet<NodeId> = BTreeSet::new();
 
@@ -163,7 +191,9 @@ pub fn apply_patch_set(base: &SemanticGraph, patches: &[CausalPatch]) -> ApplyPa
             }
             if matches!(
                 op,
-                GraphOp::MutateBody { .. } | GraphOp::ChangeContract { .. }
+                GraphOp::MutateBody { .. }
+                    | GraphOp::ChangeContract { .. }
+                    | GraphOp::ResolveSuperposition { .. }
             ) && superposed_nodes.contains(op.target_node_id())
             {
                 continue;
@@ -231,6 +261,23 @@ pub fn apply_patch_set(base: &SemanticGraph, patches: &[CausalPatch]) -> ApplyPa
                         contract: new_contract.clone(),
                         body: new_body.clone(),
                         edges: new_edges.clone(),
+                        witnesses: p.witnesses.clone(),
+                    });
+                }
+                GraphOp::ResolveSuperposition {
+                    unified_contract,
+                    unified_body,
+                    unified_edges,
+                    ..
+                } => {
+                    variants.push(SuperpositionVariant {
+                        patch_id: p.id.clone(),
+                        author: p.author.clone(),
+                        intent: p.intent.clone(),
+                        base_frontier: Some(p.base_frontier.clone()),
+                        contract: unified_contract.clone(),
+                        body: unified_body.clone(),
+                        edges: unified_edges.clone(),
                         witnesses: p.witnesses.clone(),
                     });
                 }

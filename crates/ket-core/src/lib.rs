@@ -576,4 +576,75 @@ mod tests {
                 .collect()
         );
     }
+
+    #[test]
+    fn resolve_superposition_conflicts_with_fresh_write_and_preserves_uncontested_sibling_ops() {
+        let base = SemanticGraph::new([
+            make_fn("x", "m", "x", "0"),
+            make_fn("y", "m", "y", "0"),
+        ]);
+        let mutate_x_one = GraphOp::MutateBody {
+            node_id: "x".to_string(),
+            new_body: "1".to_string(),
+            new_edges: vec![],
+        };
+        let mutate_y_nine = GraphOp::MutateBody {
+            node_id: "y".to_string(),
+            new_body: "9".to_string(),
+            new_edges: vec![],
+        };
+        let mutate_x_two = GraphOp::MutateBody {
+            node_id: "x".to_string(),
+            new_body: "2".to_string(),
+            new_edges: vec![],
+        };
+        let resolve_x = GraphOp::ResolveSuperposition {
+            node_id: "x".to_string(),
+            unified_contract: Contract::default(),
+            unified_body: "3".to_string(),
+            unified_edges: vec![],
+            supersedes: vec!["A".to_string(), "B".to_string()],
+        };
+        let concurrent_x = GraphOp::MutateBody {
+            node_id: "x".to_string(),
+            new_body: "4".to_string(),
+            new_edges: vec![],
+        };
+
+        assert_eq!(
+            classify_op_pair(&resolve_x, &concurrent_x),
+            PairRelation::Superposition
+        );
+        assert_eq!(
+            classify_op_pair(&resolve_x, &resolve_x),
+            PairRelation::Superposition
+        );
+
+        let patch_a = make_patch("A", "a", vec![mutate_x_one, mutate_y_nine]);
+        let patch_b = make_patch("B", "b", vec![mutate_x_two]);
+        let patch_r = make_patch("R", "r", vec![resolve_x]);
+        let patch_c = make_patch("C", "c", vec![concurrent_x]);
+
+        let ab = apply_patch_set(
+            &base,
+            &[patch_a.clone(), patch_b.clone(), patch_r.clone(), patch_c.clone()],
+        );
+        let ba = apply_patch_set(
+            &base,
+            &[patch_a.clone(), patch_b.clone(), patch_c, patch_r.clone()],
+        );
+        assert_eq!(ab.superpositions.len(), 1);
+        assert_eq!(ba.superpositions.len(), 1);
+        assert_eq!(ab.graph, ba.graph);
+
+        let mut repo = KetRepo::new(base, vec![]);
+        repo.submit_patch(patch_a);
+        repo.submit_patch(patch_b);
+        assert_eq!(repo.solve(None).active_superpositions.len(), 1);
+        repo.submit_patch(patch_r);
+        let resolved = repo.solve(None);
+        assert!(resolved.active_superpositions.is_empty());
+        assert_eq!(repo.graph.get_node("x").unwrap().body, "3");
+        assert_eq!(repo.graph.get_node("y").unwrap().body, "9");
+    }
 }
