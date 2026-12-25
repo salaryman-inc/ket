@@ -63,6 +63,7 @@ fn lens_skips_ignored_additions_edits_and_deletions() {
     }
     let mut ws = KetWorkspaceServer::new(src.path(), None, McpProfile::Full).unwrap();
     let root = lens.path();
+    ws.ensure_agent("local").unwrap();
     fs::write(root.join(".ketignore"), "hidden.ts\n").unwrap();
     open_human_lens(&ws.registry, &ws.repo.graph, root, "F0").unwrap();
     assert!(!root.join("hidden.ts").exists());
@@ -71,8 +72,9 @@ fn lens_skips_ignored_additions_edits_and_deletions() {
     fs::write(root.join("new.ts"), "local").unwrap();
     fs::remove_file(root.join("deleted.ts")).unwrap();
     let (patches, files, _) = land_human_lens(root, &mut ws, "local", "edit").unwrap();
-    assert!(patches.is_empty() && files.is_empty());
-    sync_human_lens(&ws.registry, &ws.repo.graph, root, "F0").unwrap();
+    assert_eq!(patches.len(), 2);
+    assert_eq!(files, [".gitignore", ".ketignore"]);
+    sync_human_lens(&ws.registry, &ws.repo.graph, root, &ws.repo.frontier_id()).unwrap();
     assert_eq!(fs::read_to_string(root.join("edited.ts")).unwrap(), "local");
     assert!(!root.join("deleted.ts").exists());
 }
