@@ -1,3 +1,5 @@
+mod daily;
+
 use clap::{Parser, Subcommand};
 use ket_core::{
     apply_patch_set, CausalPatch, Contract, Edge, EdgeKind, GraphOp, NodeKind, SemanticGraph,
@@ -20,7 +22,11 @@ use std::time::{Duration, Instant};
 mod watch;
 
 #[derive(Parser)]
-#[command(name = "ket", version = "0.2.0", about = "ket — Semantic Version Control & Agentic Frontier Engine")]
+#[command(
+    name = "ket",
+    version = "0.2.0",
+    about = "ket — Semantic Version Control & Agentic Frontier Engine"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -32,6 +38,7 @@ enum Commands {
     Watch(watch::Watch),
     /// Initialize durable .ket/ workspace config & local ML-DSA-87 human keypair
     Init {
+        #[arg(default_value = ".")]
         src_dir: PathBuf,
         #[arg(long)]
         store: Option<PathBuf>,
@@ -47,20 +54,20 @@ enum Commands {
     },
     /// Land local IDE edits back into the Semantic Frontier
     Land {
-        work_dir: PathBuf,
+        work_dir: Option<PathBuf>,
         #[arg(long)]
         src: Option<PathBuf>,
         #[arg(long)]
         store: Option<PathBuf>,
         #[arg(short = 'm', long, default_value = "Human IDE edit")]
         message: String,
-        #[arg(long, default_value = "human-local")]
-        actor: String,
+        #[arg(long)]
+        actor: Option<String>,
     },
     /// Sync local IDE Lens with latest Frontier while preserving uncommitted edits
     Sync {
-        src_dir: PathBuf,
-        work_dir: PathBuf,
+        src_dir: Option<PathBuf>,
+        work_dir: Option<PathBuf>,
         #[arg(long)]
         store: Option<PathBuf>,
     },
@@ -98,6 +105,8 @@ enum Commands {
         #[arg(long)]
         webhook_url: Option<String>,
     },
+    #[command(flatten)]
+    Daily(daily::Command),
 }
 
 #[derive(Subcommand)]
@@ -146,8 +155,19 @@ fn run(cli: Cli) -> Result<(), String> {
             store,
             actor,
         } => {
-            let store_root = store.unwrap_or(src_dir);
-            let (cfg, key, _kp) = init_ket_workspace(&store_root, &actor)?;
+            let store_root = store.as_ref().unwrap_or(&src_dir);
+            if store_root.join(".ket/human-key.json").exists()
+                || store_root.join(".ket/config.json").exists()
+            {
+                return Err(
+                    "Workspace already initialized. Refusing to replace keys or policies".into(),
+                );
+            }
+            let (cfg, key, _kp) = init_ket_workspace(store_root, &actor)?;
+            if store.is_none() {
+                let ws = KetWorkspaceServer::new(&src_dir, None, McpProfile::Full)?;
+                daily::initialize(&ws)?;
+            }
             println!("Initialized ket workspace in {}", store_root.display());
             println!("  config:  {}", cfg.display());
             println!("  keypair: {} (ML-DSA-87 local private key)", key.display());
@@ -179,22 +199,35 @@ fn run(cli: Cli) -> Result<(), String> {
             message,
             actor,
         } => {
+            let work_dir = daily::work_dir(work_dir.or_else(|| src.clone()))?;
             let src_dir = src.unwrap_or_else(|| work_dir.clone());
             let mut ws = KetWorkspaceServer::new(&src_dir, store, McpProfile::Full)?;
+            let actor = match actor {
+                Some(id) => id,
+                None => daily::signer(&ws)?.actor_id,
+            };
+            daily::prepare_land(&mut ws, &work_dir)?;
             let (patches, files, frontier) = land_human_lens(&work_dir, &mut ws, &actor, &message)?;
             ws.persist_all()?;
+            daily::after_land(&work_dir, &files)?;
             println!(
                 "Landed {} patch(es) from {} file(s) -> {frontier}",
                 patches.len(),
                 files.len()
             );
+            for id in patches {
+                println!("  {id}");
+            }
         }
         Commands::Sync {
             src_dir,
             work_dir,
             store,
         } => {
+            let src_dir = daily::work_dir(src_dir)?;
+            let work_dir = work_dir.unwrap_or_else(|| src_dir.clone());
             let ws = KetWorkspaceServer::new(&src_dir, store, McpProfile::Full)?;
+            daily::ensure_lens(&ws, &work_dir)?;
             let (updated, preserved) = sync_human_lens(
                 &ws.registry,
                 &ws.repo.graph,
@@ -209,6 +242,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 preserved.len()
             );
         }
+        Commands::Daily(command) => return daily::run(command),
         Commands::Ingest { dir } => {
             let reg = create_default_language_registry();
             let res = reg.ingest_polyglot_repo(&dir)?;
@@ -241,7 +275,8 @@ fn run(cli: Cli) -> Result<(), String> {
             );
         }
         Commands::Metrics { store_dir } => {
-            let ws = KetWorkspaceServer::new(&store_dir, Some(store_dir.clone()), McpProfile::Full)?;
+            let ws =
+                KetWorkspaceServer::new(&store_dir, Some(store_dir.clone()), McpProfile::Full)?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&ws.metrics.summarize()).map_err(|e| e.to_string())?
@@ -299,10 +334,9 @@ fn run(cli: Cli) -> Result<(), String> {
                     &fs::read_to_string(&attestation).map_err(|e| e.to_string())?,
                 )
                 .map_err(|e| e.to_string())?;
-                let pk: LmsReleasePublicKey = serde_json::from_str(
-                    &fs::read_to_string(&pubkey).map_err(|e| e.to_string())?,
-                )
-                .map_err(|e| e.to_string())?;
+                let pk: LmsReleasePublicKey =
+                    serde_json::from_str(&fs::read_to_string(&pubkey).map_err(|e| e.to_string())?)
+                        .map_err(|e| e.to_string())?;
                 let valid = verify_lms_release_attestation(&pk, &att);
                 if valid {
                     println!(

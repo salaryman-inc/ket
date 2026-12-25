@@ -70,7 +70,7 @@ fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 impl LocalLensManifest {
-    fn load(root: &Path) -> Result<Self, String> {
+    pub fn load(root: &Path) -> Result<Self, String> {
         if root.join(".ket-lens").is_symlink() {
             return Err("Refusing to read through a .ket-lens symlink".into());
         }
@@ -78,7 +78,7 @@ impl LocalLensManifest {
         serde_json::from_slice(&raw).map_err(|e| e.to_string())
     }
 
-    fn save(&self, root: &Path) -> Result<(), String> {
+    pub fn save(&self, root: &Path) -> Result<(), String> {
         let dir = root.join(".ket-lens");
         if dir.is_symlink() {
             return Err("Refusing to write through a .ket-lens symlink".into());
@@ -93,7 +93,7 @@ impl LocalLensManifest {
         Ok(())
     }
 
-    fn changes(&self, root: &Path) -> Result<BTreeMap<String, Option<Vec<u8>>>, String> {
+    pub fn changes(&self, root: &Path) -> Result<BTreeMap<String, Option<Vec<u8>>>, String> {
         let mut paths: BTreeSet<_> = self.file_hashes.keys().cloned().collect();
         for path in project_files(root)? {
             let relative = path.strip_prefix(root).map_err(|e| e.to_string())?;

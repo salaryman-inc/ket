@@ -161,6 +161,19 @@ fn plan_file(
     })
 }
 
+impl LocalLensManifest {
+    /// Preview one file with the same language, asset and deletion handling as landing.
+    pub fn file_ops(
+        &self,
+        registry: &LanguageRegistry,
+        base: &SemanticGraph,
+        rel: &str,
+        bytes: Option<&[u8]>,
+    ) -> Result<Vec<GraphOp>, String> {
+        Ok(plan_file(registry, base, self, rel, bytes)?.ops)
+    }
+}
+
 fn same_symbol(old: &SemanticNode, new: &SemanticNode) -> bool {
     old.module != new.module
         && old.name == new.name
