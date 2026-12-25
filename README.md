@@ -124,15 +124,15 @@ Ket syncs sibling temporary files before replacing state and syncs parent direct
 - **Work with Git.** `ket git-export <src-dir> <git-dir>` exports any verified Frontier into a standard Git commit.
 - **Reconcile Git or replicate Ket.** [Sync guide](SYNC.md) covers `git-import`, `git-sync`, and native `push` and `pull` with a filesystem object store.
 
-### Signing a conflict resolution
+### Signing an edit or conflict resolution
 
-Both `ket_resolve` and `ket_resolve_superposition` require a registered actor or a valid short-lived certificate. The daemon checks node scope and network/database effects before submitting the patch.
+`ket_land`, `ket_edit`, `ket_resolve` and `ket_resolve_superposition` require a registered actor or a valid short-lived certificate. The daemon checks node scope and network/database effects before submitting the patch. Public-key clients sign the complete patch so that history verification, sync and Git export can verify the same signature after restart.
 
 1. Send `actorId`, `nodeId` (or `symbol`), `code`, and `prepareOnly: true`. Include `cert` when using a certificate. Restricted effects also require `humanCoSignerId` and `humanCoSignature` over `canonical_human_cosign_payload(actor_id, module, code)`.
-2. Inspect the returned `unsignedPatch`, including the frontier and competing patch IDs. Deserialize it as a `CausalPatch` and sign it locally with `ket_crypto::sign_patch`.
+2. Inspect the returned `unsignedPatch`, including the author, base frontier, parents, operations and witnesses. Deserialize it as a `CausalPatch` and sign it locally with `ket_crypto::sign_patch`. Preparation never queues a patch or reserves its ID.
 3. Repeat the request with `prepareOnly: false` and the returned signature as `clientSignature`. If the patch changed, review and sign a fresh proposal.
 
-Pending changes and conflicts survive restarts. Withdrawing a queued patch removes it from affected previews and clears their approvals and deployment details.
+Legacy signatures over just the actor, module and code are rejected. Withdraw any such queued patches with `ket_withdraw` and resubmit using the steps above. Pending changes and conflicts survive restarts. Withdrawing a queued patch removes it from affected previews and clears their approvals and deployment details.
 
 ## Repository map
 

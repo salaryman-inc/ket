@@ -69,6 +69,11 @@ struct WorkspaceState {
     conflicts: Vec<ket_core::CausalConflict>,
 }
 
+/// Legacy request encoding, retained only to identify old signatures.
+#[deprecated(
+    since = "0.2.0",
+    note = "Use prepareOnly and ket_crypto::sign_patch on the returned unsignedPatch"
+)]
 pub fn canonical_client_edit_payload(actor_id: &str, module: &str, code: &str) -> Vec<u8> {
     format!("ket-client-edit-v1:{actor_id}:{module}:{code}").into_bytes()
 }
@@ -333,11 +338,22 @@ impl KetWorkspaceServer {
         run_verifier(&self.registry, self.custom_verifier.as_ref(), graph, witnesses)
     }
 
-    fn solve_repo(&mut self) -> SolveReport {
+    fn solve_repo(&mut self) -> Result<SolveReport, String> {
+        for patch in &self.repo.pending_patches {
+            let actor = patch.principal.as_ref().map_or(&patch.author, |p| &p.actor_id);
+            if actor != &patch.author
+                || !self.keys.get(actor).is_some_and(|key| verify_patch_signature(patch, key))
+            {
+                return Err(format!(
+                    "Invalid pending patch signature for {}. Withdraw it with ket_withdraw and sign a fresh proposal.",
+                    patch.id
+                ));
+            }
+        }
         let registry = &self.registry;
         let custom = self.custom_verifier.as_ref();
         let verifier = |g: &SemanticGraph, w: &[Witness]| run_verifier(registry, custom, g, w);
-        self.repo.solve(Some(&verifier))
+        Ok(self.repo.solve(Some(&verifier)))
     }
 
     fn commit_advanced_patches(
@@ -508,7 +524,7 @@ impl KetWorkspaceServer {
 
         self.envs.record_patch(patch.clone());
         self.repo.submit_patch(patch);
-        let report = self.solve_repo();
+        let report = self.solve_repo()?;
         let landed = report.advanced_patch_ids.contains(&patch_id);
         self.commit_advanced_patches(&report, "dev", Some(patch_id.as_str()), Some("dev"));
         if landed {
@@ -942,7 +958,7 @@ impl KetWorkspaceServer {
                 json!({ "name": "ket_explore", "description": "Explore semantic graph nodes, Frontier status & active superpositions" }),
                 json!({ "name": "ket_read", "description": "Read a semantic node by nodeId or module::name symbol alias" }),
                 json!({ "name": "ket_check", "description": "Dry-run check a plain-code edit against typechecker & capabilities" }),
-                json!({ "name": "ket_land", "description": "Submit & collapse (or queue) a plain-code semantic edit" }),
+                json!({ "name": "ket_land", "description": "Prepare an edit with prepareOnly, then submit or queue it with a clientSignature over unsignedPatch" }),
                 json!({ "name": "ket_resolve", "description": "Resolve an A ⊕ B superposition with unified code" }),
             ];
         }
@@ -950,7 +966,7 @@ impl KetWorkspaceServer {
             json!({ "name": "ket_status", "description": "Inspect Frontier, superpositions, pending patches & SHA-512 log integrity" }),
             json!({ "name": "ket_list_nodes", "description": "List semantic nodes in the active Frontier" }),
             json!({ "name": "ket_read", "description": "Read a node by nodeId or module::name alias" }),
-            json!({ "name": "ket_edit", "description": "Submit a plain-code semantic edit" }),
+            json!({ "name": "ket_edit", "description": "Prepare an edit with prepareOnly, then submit or queue it with a clientSignature over unsignedPatch" }),
             json!({ "name": "ket_solve", "description": "Solve queued patches component-by-component" }),
             json!({ "name": "ket_resolve_superposition", "description": "Resolve an active A ⊕ B superposition" }),
             json!({ "name": "ket_withdraw", "description": "Withdraw a pending patch" }),
@@ -966,6 +982,12 @@ impl KetWorkspaceServer {
     }
 
     pub fn call_tool(&mut self, name: &str, args: &Value) -> Result<Value, String> {
+        if matches!(name, "ket_edit" | "ket_land" | "ket_resolve" | "ket_resolve_superposition")
+            && args["prepareOnly"].as_bool() == Some(true)
+        {
+            let _lock = self.lock_current()?;
+            return self.call_tool_locked(name, args);
+        }
         match name {
             "ket_status" | "ket_explore" | "ket_read" | "ket_check" | "ket_story"
             | "ket_envs" | "ket_metrics" | "ket_list_nodes" => {
@@ -1312,15 +1334,14 @@ impl KetWorkspaceServer {
                 let bound = adapter.bind_edit(
                     &bind_graph,
                     &LanguageBindRequest {
-                        module: module.clone(),
-                        code: code.clone(),
+                        module,
+                        code,
                         target_node_id,
                         behavior_tags: vec![],
                     },
                 )?;
 
-                self.patch_counter += 1;
-                let patch_id = format!("p_{}_{}", self.patch_counter, actor_id);
+                let patch_id = format!("p_{}_{}", self.patch_counter + 1, actor_id);
                 let read_deps: Vec<NodeId> = if let Some(m) = self.read_tracking.get(&actor_id) {
                     m.keys().cloned().collect()
                 } else {
@@ -1361,21 +1382,6 @@ impl KetWorkspaceServer {
                     human_co_signed,
                 };
 
-                if let Some(sig) = patch.signature.as_deref() {
-                    let req_payload = canonical_client_edit_payload(&actor_id, &module, &code);
-                    if !verify_patch_signature(&patch, &key) && !key.verify_bytes(&req_payload, sig)
-                    {
-                        return Ok(self.reject(&actor_id, "Invalid ML-DSA-87 client signature"));
-                    }
-                } else if key.private_key_b64.is_some() {
-                    sign_patch(&mut patch, &key)?;
-                } else {
-                    return Ok(self.reject(
-                        &actor_id,
-                        "Missing ML-DSA-87 clientSignature for public-key-only actor",
-                    ));
-                }
-
                 let decision = authorize_patch(&effective_policy, &patch);
                 if decision != AuthDecision::Allowed {
                     self.metrics.record("security_rejected", None, &patch_id);
@@ -1387,6 +1393,19 @@ impl KetWorkspaceServer {
                     }));
                 }
 
+                if args["prepareOnly"].as_bool() == Some(true) {
+                    patch.signature = None;
+                    return Ok(json!({"ok": true, "unsignedPatch": patch}));
+                }
+                if args["clientSignature"].is_null() && key.private_key_b64.is_some() {
+                    sign_patch(&mut patch, &key)?;
+                } else if !verify_patch_signature(&patch, &key) {
+                    return Ok(self.reject(
+                        &actor_id,
+                        "Missing or invalid ML-DSA-87 clientSignature. Retry with prepareOnly: true and sign the complete unsignedPatch using ket_crypto::sign_patch.",
+                    ));
+                }
+                self.patch_counter += 1;
                 self.remember_signer(&key);
                 self.envs.record_patch(patch.clone());
 
@@ -1402,7 +1421,7 @@ impl KetWorkspaceServer {
                 }
 
                 self.repo.submit_patch(patch);
-                let report = self.solve_repo();
+                let report = self.solve_repo()?;
                 let landed = report.advanced_patch_ids.contains(&patch_id);
                 self.commit_advanced_patches(
                     &report,
@@ -1431,7 +1450,7 @@ impl KetWorkspaceServer {
                 }))
             }
             "ket_solve" => {
-                let report = self.solve_repo();
+                let report = self.solve_repo()?;
                 self.commit_advanced_patches(&report, "dev", None, None);
                 Ok(json!({
                     "ok": true,
@@ -1555,7 +1574,7 @@ impl KetWorkspaceServer {
                 self.patch_counter += 1;
                 self.remember_signer(&key);
                 self.repo.submit_patch(synth_patch);
-                let report = self.solve_repo();
+                let report = self.solve_repo()?;
                 let ok = report.advanced_patch_ids.contains(&synth_id);
                 self.commit_advanced_patches(&report, "dev", Some(synth_id.as_str()), Some("dev"));
                 if ok {
