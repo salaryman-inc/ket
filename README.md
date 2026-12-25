@@ -122,6 +122,7 @@ Ket syncs sibling temporary files before replacing state and syncs parent direct
 - **Review changes together.** Auto-rebasing Preview Lenses (`preview:<slug>`) refresh automatically when `prod` advances, emit vendor-neutral deploy webhooks (`--webhook-url`), accept live preview URL callbacks (`POST /api/preview/deployment`), and promote cleanly from `dev` → `staging` → `prod`.
 - **Sign & verify releases offline.** `ket release sign` and `ket release verify` attest frozen Frontier snapshots using a persistent stateful hash-based **LMS** Merkle signing keypair (`.ket/lms-release-key.json`).
 - **Work with Git.** `ket git-export <src-dir> <git-dir>` exports any verified Frontier into a standard Git commit.
+- **Reconcile Git or replicate Ket.** [Sync guide](SYNC.md) covers `git-import`, `git-sync`, and native `push` and `pull` with a filesystem object store.
 
 ### Signing a conflict resolution
 

@@ -1,3 +1,4 @@
+mod bridge;
 mod daily;
 
 use clap::{Parser, Subcommand};
@@ -34,6 +35,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    #[command(flatten)]
+    Bridge(bridge::Commands),
     /// Report saved lens edits and incoming Frontiers until interrupted
     Watch(watch::Watch),
     /// Initialize durable .ket/ workspace config & local ML-DSA-87 human keypair
@@ -151,6 +154,7 @@ fn main() {
 
 fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
+        Commands::Bridge(command) => bridge::run(command)?,
         Commands::Watch(options) => return options.run(),
         Commands::Init {
             src_dir,
@@ -158,8 +162,7 @@ fn run(cli: Cli) -> Result<(), String> {
             actor,
         } => {
             let store_root = store.as_ref().unwrap_or(&src_dir);
-            if store_root.join(".ket/config.json").exists()
-            {
+            if store_root.join(".ket/config.json").exists() {
                 return Err(
                     "Workspace already initialized. Refusing to replace keys or policies".into(),
                 );
@@ -310,7 +313,8 @@ fn run(cli: Cli) -> Result<(), String> {
                 let (att, state_path) = ws.with_snapshot(|ws| {
                     let state_path =
                         key_file.unwrap_or_else(|| ws.store_root.join(".ket/lms-release-key.json"));
-                    let mut lms = LmsReleaseKeyPair::load_or_create(&state_path, "ket-release-key")?;
+                    let mut lms =
+                        LmsReleaseKeyPair::load_or_create(&state_path, "ket-release-key")?;
                     let now = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map_or(0, |d| d.as_secs());

@@ -102,6 +102,7 @@ pub(super) const fn operation(op: &GraphOp) -> &'static str {
         GraphOp::ChangeContract { .. } => "ChangeContract",
         GraphOp::RenameSymbol { .. } => "RenameSymbol",
         GraphOp::MoveNode { .. } => "MoveNode",
+        GraphOp::SetProjection { .. } => "SetProjection",
         GraphOp::ResolveSuperposition { .. } => "ResolveSuperposition",
     }
 }
@@ -230,6 +231,10 @@ fn inverse(before: &SemanticGraph, patch: &CausalPatch) -> Result<Vec<GraphOp>, 
                 node_id,
                 new_name: old.name.clone(),
             },
+            GraphOp::SetProjection { .. } => GraphOp::SetProjection {
+                node_id,
+                projection: old.projection(),
+            },
             GraphOp::MoveNode { .. } => GraphOp::MoveNode {
                 node_id,
                 target_module: old.module.clone(),
@@ -250,6 +255,7 @@ fn inverse(before: &SemanticGraph, patch: &CausalPatch) -> Result<Vec<GraphOp>, 
             GraphOp::AddNode { .. } => unreachable!(),
         });
     }
+    ops.sort_by_key(|op| matches!(op, GraphOp::SetProjection { .. }));
     Ok(ops)
 }
 

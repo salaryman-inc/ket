@@ -36,7 +36,8 @@ impl CausalDag {
                 crate::types::GraphOp::RenameSymbol { .. } => {
                     self.last_name_writer_by_node.insert(nid, patch.clone());
                 }
-                crate::types::GraphOp::MoveNode { .. } => {
+                crate::types::GraphOp::MoveNode { .. }
+                | crate::types::GraphOp::SetProjection { .. } => {
                     self.last_module_writer_by_node.insert(nid, patch.clone());
                 }
                 crate::types::GraphOp::AddNode { .. } | crate::types::GraphOp::RemoveNode { .. } => {
@@ -323,6 +324,7 @@ impl KetRepo {
                             }
                         }
                     }
+                    crate::types::GraphOp::SetProjection { .. } => {}
                     crate::types::GraphOp::RenameSymbol { node_id, new_name } => {
                         if let Some(existing) = graph.get_node(node_id) {
                             written_keys.insert(format!("ns:{}::{}", existing.module, existing.name));
@@ -645,6 +647,24 @@ impl KetRepo {
                                             "Stale rename of {node_id} from {} (now {}) to {new_name}",
                                             p.base_frontier, cur_node.name
                                         ),
+                                    });
+                                }
+                            }
+                        }
+                        crate::types::GraphOp::SetProjection { node_id, projection } => {
+                            if let Some(current) = self.graph.get_node(node_id) {
+                                let changed = base_graph
+                                    .and_then(|g| g.get_node(node_id))
+                                    .is_some_and(|n| n.projection() != current.projection());
+                                let concurrent = self.dag
+                                    .concurrent_module_writer(node_id, p, &current_frontier)
+                                    .is_some();
+                                if (changed || concurrent) && current.projection() != *projection {
+                                    stale_structural.push(StructuralConflict {
+                                        kind: StructuralConflictKind::ConcurrentMove,
+                                        node_id: node_id.clone(),
+                                        patch_ids: vec![p.id.clone()],
+                                        reason: format!("Stale source projection of {node_id}"),
                                     });
                                 }
                             }

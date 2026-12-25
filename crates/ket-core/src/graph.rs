@@ -676,6 +676,18 @@ impl SemanticGraph {
 
     pub fn apply_op(&mut self, op: &GraphOp) -> Result<(), String> {
         match op {
+            GraphOp::SetProjection { node_id, projection } => {
+                let mut node = self.get_node(node_id).cloned()
+                    .ok_or_else(|| format!("SetProjection on missing node {node_id}"))?;
+                node.file_path.clone_from(&projection.file_path);
+                node.directive.clone_from(&projection.directive);
+                node.order_rank = projection.order_rank;
+                node.leading_trivia.clone_from(&projection.leading_trivia);
+                node.exported = projection.exported;
+                node.is_default_export = projection.is_default_export;
+                node.external_imports.clone_from(&projection.external_imports);
+                self.upsert_node(node);
+            }
             GraphOp::AddNode { node } => {
                 if self.nodes.contains_key(&node.id) {
                     return Err(format!(

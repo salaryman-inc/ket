@@ -18,6 +18,11 @@ def classifyOpPair (a b : GraphOp) : PairRelation :=
   else
     match a, b with
     | .removeNode _, .removeNode _ => .commutes
+    | .setProjection _ _, .renameSymbol _ _ | .renameSymbol _ _, .setProjection _ _
+    | .setProjection _ _, .mutateBody _ _ _ | .mutateBody _ _ _, .setProjection _ _
+    | .setProjection _ _, .changeContract _ _ _ _ | .changeContract _ _ _ _, .setProjection _ _
+    | .setProjection _ _, .resolveSuperposition _ _ _ _ _
+    | .resolveSuperposition _ _ _ _ _, .setProjection _ _ => .commutes
     | .renameSymbol _ n1, .renameSymbol _ n2 =>
       if n1 = n2 then .commutes else .structuralConflict
     | .moveNode _ m1, .moveNode _ m2 =>
@@ -84,6 +89,10 @@ def applyOp (g : SemanticGraph) : GraphOp → SemanticGraph
     g.set node.id (some node)
   | .removeNode id =>
     g.set id none
+  | .setProjection id p =>
+    match g.nodes id with
+    | some node => g.set id (some { node with projection := p })
+    | none => g
   | .mutateBody id newBody newEdges =>
     match g.nodes id with
     | some node => g.set id (some { node with body := newBody, edges := newEdges })
@@ -115,6 +124,7 @@ def applyOp (g : SemanticGraph) : GraphOp → SemanticGraph
 private def opNextVal (cur : Option SemanticNode) : GraphOp → Option SemanticNode
   | .addNode node => some node
   | .removeNode _ => none
+  | .setProjection _ p => cur.map (fun node => { node with projection := p })
   | .mutateBody _ newBody newEdges =>
     cur.map (fun node => { node with body := newBody, edges := newEdges })
   | .changeContract _ newContract newBody newEdges =>
@@ -144,6 +154,11 @@ private theorem applyOp_eq_set (g : SemanticGraph) (op : GraphOp) :
   cases op with
   | addNode node => rfl
   | removeNode id => rfl
+  | setProjection id p =>
+    simp only [applyOp, opTargetNodeId, opNextVal]
+    cases h : g.nodes id with
+    | none => simp [set_same_none g id h]
+    | some node => rfl
   | mutateBody id b e =>
     simp only [applyOp, opTargetNodeId, opNextVal]
     cases h : g.nodes id with
@@ -212,6 +227,10 @@ theorem applyOp_commutes (g : SemanticGraph) (a b : GraphOp)
       cases h : g.nodes _ with
       | none => simp [h]
       | some node => simp [SemanticGraph.get_set_same, set_set_same]
+    · simp only [applyOp]
+      cases h : g.nodes _ with
+      | none => simp [h]
+      | some node => simp [SemanticGraph.get_set_same, set_set_same]
     · -- changeContract + renameSymbol
       simp only [applyOp]
       cases h : g.nodes _ with
@@ -219,6 +238,10 @@ theorem applyOp_commutes (g : SemanticGraph) (a b : GraphOp)
       | some node => simp [SemanticGraph.get_set_same, set_set_same]
     · -- changeContract + moveNode
       simp only [applyOp]
+      cases h : g.nodes _ with
+      | none => simp [h]
+      | some node => simp [SemanticGraph.get_set_same, set_set_same]
+    · simp only [applyOp]
       cases h : g.nodes _ with
       | none => simp [h]
       | some node => simp [SemanticGraph.get_set_same, set_set_same]
@@ -245,6 +268,10 @@ theorem applyOp_commutes (g : SemanticGraph) (a b : GraphOp)
       | some node => simp [SemanticGraph.get_set_same, set_set_same]
     · -- renameSymbol + resolveSuperposition
       simp only [applyOp]
+      cases h : g.nodes _ with
+      | none => simp [h]
+      | some node => simp [SemanticGraph.get_set_same, set_set_same]
+    · simp only [applyOp]
       cases h : g.nodes _ with
       | none => simp [h]
       | some node => simp [SemanticGraph.get_set_same, set_set_same]
@@ -280,6 +307,11 @@ theorem applyOp_commutes (g : SemanticGraph) (a b : GraphOp)
       | none => simp [h]
       | some node => simp [SemanticGraph.get_set_same, set_set_same]
     · -- resolveSuperposition + moveNode
+      simp only [applyOp]
+      cases h : g.nodes _ with
+      | none => simp [h]
+      | some node => simp [SemanticGraph.get_set_same, set_set_same]
+    all_goals
       simp only [applyOp]
       cases h : g.nodes _ with
       | none => simp [h]

@@ -1,0 +1,387 @@
+use ket_core::GraphOp;
+use ket_crypto::ActorKeyPair;
+use ket_daemon::{
+    export_frontier_to_git, git, init_ket_workspace, remote, KetWorkspaceServer, McpProfile,
+};
+use std::{fs, path::Path, process::Command, sync::Arc};
+use tempfile::{tempdir, TempDir};
+
+fn run(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args([
+            "-c",
+            "user.name=External",
+            "-c",
+            "user.email=test@example.org",
+        ])
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim().into()
+}
+
+fn open(dir: &Path) -> KetWorkspaceServer {
+    let mut ws = KetWorkspaceServer::new(dir, None, McpProfile::Full).unwrap();
+    ws.set_custom_verifier(Some(Arc::new(|graph, witnesses| {
+        ket_lang::verify_ts_syntax_and_witnesses(graph, witnesses).unwrap()
+    })));
+    ws
+}
+
+fn fixture() -> (TempDir, KetWorkspaceServer, ActorKeyPair) {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("lib.ts"),"export function price(): number { return 1; }\n\nexport function tax(): number { return 2; }\n").unwrap();
+    fs::write(
+        dir.path().join("app.ts"),
+        "import { price } from \"./lib\";\nexport function bill(): number { return price(); }\n",
+    )
+    .unwrap();
+    let (_, _, key) = init_ket_workspace(dir.path(), "dev").unwrap();
+    let ws = open(dir.path());
+    (dir, ws, key)
+}
+
+fn edit(ws: &mut KetWorkspaceServer, key: &ActorKeyPair, name: &str, num: usize) {
+    let id = format!("fn_lib_{name}");
+    let node = ws.repo.graph.get_node(&id).unwrap();
+    let op = GraphOp::MutateBody {
+        node_id: id,
+        new_body: format!("export function @{{self}}(): number {{ return {num}; }}"),
+        new_edges: node.edges.clone(),
+    };
+    assert!(ws
+        .land_ops_patch_with_signer(
+            "dev",
+            "local",
+            ws.repo.frontier_id(),
+            vec![],
+            vec![op],
+            Some(key)
+        )
+        .unwrap()
+        .is_some());
+    ws.persist_all().unwrap();
+}
+
+fn commit(dir: &Path) -> String {
+    run(dir, &["add", "-A"]);
+    run(dir, &["commit", "-m", "external change"]);
+    run(dir, &["rev-parse", "HEAD"])
+}
+
+#[test]
+fn git_import_tracks_identity_through_rename_move_and_restart() {
+    let (dir, mut ws, _key) = fixture();
+    let git_dir = tempdir().unwrap();
+    let repo = git_dir.path();
+    let (first, _, _) = export_frontier_to_git(&ws, repo).unwrap();
+    assert_eq!(export_frontier_to_git(&ws, repo).unwrap().0, first);
+    fs::create_dir(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("src/new.ts"),
+        "export function cost(): number { return 4; }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("lib.ts"),
+        "export function tax(): number { return 2; }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("app.ts"),
+        "import { cost } from \"./src/new\";\nexport function bill(): number { return cost(); }\n",
+    )
+    .unwrap();
+    let sha = commit(repo);
+    fs::write(repo.join("lib.ts"), "dirty tracked file").unwrap();
+    assert_eq!(git::import(&mut ws, repo, None, "HEAD").unwrap(), sha);
+    let price = ws.repo.graph.get_node("fn_lib_price").unwrap();
+    assert_eq!(price.name, "cost");
+    assert_eq!(price.file_path.as_deref(), Some("src/new.ts"));
+    assert!(price.previous_names.iter().any(|n| n == "price"));
+    assert!(price.body.contains("return 4"));
+    let caller = ws.repo.graph.get_node("fn_app_bill").unwrap();
+    assert!(caller.body.contains("@{fn_lib_price}"));
+    assert!(caller.edges.iter().any(|e| e.to == "fn_lib_price"));
+    assert!(ws.log.entries[0].patch.intent.contains(&sha));
+    drop(ws);
+    let mut ws = open(dir.path());
+    git::import(&mut ws, repo, None, "HEAD").unwrap();
+    assert_eq!(ws.log.entries.len(), 1);
+    run(repo, &["restore", "lib.ts"]);
+    fs::write(
+        repo.join("src/new.ts"),
+        "export function cost(): number { return 5; }\n",
+    )
+    .unwrap();
+    commit(repo);
+    git::import(&mut ws, repo, None, "HEAD").unwrap();
+    assert!(ws
+        .repo
+        .graph
+        .get_node("fn_lib_price")
+        .unwrap()
+        .body
+        .contains("return 5"));
+    assert_eq!(
+        ws.log.entries[1].patch.parents,
+        vec![ws.log.entries[0].patch.id.clone()]
+    );
+    assert!(ws.log.verify_integrity(Some(&ws.keys)).ok);
+}
+
+#[test]
+fn disjoint_changes_land_while_conflicts_become_resolvable_superpositions() {
+    let (dir, mut ws, key) = fixture();
+    let git_dir = tempdir().unwrap();
+    let repo = git_dir.path();
+    export_frontier_to_git(&ws, repo).unwrap();
+    edit(&mut ws, &key, "price", 42);
+    drop(ws);
+    let mut ws = open(dir.path());
+    fs::write(repo.join("lib.ts"),"export function price(): number { return 6; }\n\nexport function tax(): number { return 8; }\n").unwrap();
+    let sha = commit(repo);
+    assert!(git::import(&mut ws, repo, None, "HEAD")
+        .unwrap_err()
+        .contains("superpositions"));
+    assert!(ws
+        .repo
+        .graph
+        .get_node("fn_lib_tax")
+        .unwrap()
+        .body
+        .contains("return 8"));
+    assert!(ws
+        .repo
+        .graph
+        .get_node("fn_lib_price")
+        .unwrap()
+        .body
+        .contains("return 42"));
+    let conflict = &ws.repo.active_superpositions[0];
+    assert_eq!(conflict.node_id, "fn_lib_price");
+    assert!(conflict.base.body.contains("return 1"));
+    assert!(conflict
+        .variants
+        .iter()
+        .any(|v| v.body.contains("return 6") && v.intent.contains(&sha)));
+    assert!(git::import(&mut ws, repo, None, "HEAD").is_err());
+    assert_eq!(ws.repo.pending_patches.len(), 1);
+    drop(ws);
+    let mut ws = open(dir.path());
+    assert_eq!(ws.repo.active_superpositions.len(), 1);
+    let mut request = serde_json::json!({
+        "actorId":"dev","nodeId":"fn_lib_price","prepareOnly":true,
+        "code":"export function price(): number { return 99; }"
+    });
+    let prepared = ws.call_tool("ket_resolve_superposition", &request).unwrap();
+    let mut patch = serde_json::from_value(prepared["unsignedPatch"].clone()).unwrap();
+    request["clientSignature"] = ket_crypto::sign_patch(&mut patch, &key).unwrap().into();
+    request["prepareOnly"] = false.into();
+    let result = ws.call_tool("ket_resolve_superposition", &request).unwrap();
+    assert_eq!(result["ok"], true);
+    git::import(&mut ws, repo, None, "HEAD").unwrap();
+    assert!(ws.repo.active_superpositions.is_empty());
+    assert!(ws
+        .repo
+        .graph
+        .get_node("fn_lib_price")
+        .unwrap()
+        .body
+        .contains("return 99"));
+}
+
+#[test]
+fn roundtrip_bare_origin_uses_only_committed_files_and_never_duplicates() {
+    let (dir, mut ws, key) = fixture();
+    let clone = tempdir().unwrap();
+    let repo = clone.path();
+    let bare = tempdir().unwrap();
+    run(bare.path(), &["init", "--bare", "-b", "main"]);
+    export_frontier_to_git(&ws, repo).unwrap();
+    run(repo, &["branch", "-M", "main"]);
+    run(
+        repo,
+        &["remote", "add", "origin", bare.path().to_str().unwrap()],
+    );
+    run(repo, &["push", "origin", "main"]);
+    let peer = tempdir().unwrap();
+    run(peer.path(), &["clone", bare.path().to_str().unwrap(), "."]);
+    fs::write(peer.path().join("lib.ts"),"export function price(): number { return 1; }\n\nexport function tax(): number { return 7; }\n").unwrap();
+    fs::write(peer.path().join("image.bin"), [0, 255, 1]).unwrap();
+    let upstream = commit(peer.path());
+    run(peer.path(), &["push", "origin", "main"]);
+    fs::write(repo.join("local.txt"), "private").unwrap();
+    run(repo, &["add", "local.txt"]);
+    edit(&mut ws, &key, "price", 50);
+    run(
+        bare.path(),
+        &["config", "receive.hideRefs", "refs/heads/main"],
+    );
+    assert!(git::sync(&mut ws, repo, "origin", "main")
+        .unwrap_err()
+        .contains("push failed"));
+    assert_eq!(run(bare.path(), &["rev-parse", "main"]), upstream);
+    assert_eq!(ws.log.entries.len(), 2);
+    run(bare.path(), &["config", "--unset", "receive.hideRefs"]);
+    drop(ws);
+    let mut ws = open(dir.path());
+    let sha = git::sync(&mut ws, repo, "origin", "main").unwrap();
+    assert_eq!(run(bare.path(), &["rev-parse", "main^"]), upstream);
+    let source = run(bare.path(), &["show", "main:lib.ts"]);
+    assert!(source.contains("return 50") && source.contains("return 7"));
+    assert_eq!(
+        run(
+            bare.path(),
+            &["ls-tree", "--name-only", "main", "image.bin", "local.txt"]
+        ),
+        "image.bin"
+    );
+    assert_eq!(run(repo, &["diff", "--cached", "--name-only"]), "local.txt");
+    assert!(run(bare.path(), &["log", "-1", "--format=%B"]).contains(&ws.log.tip_hash()));
+    drop(ws);
+    let mut ws = open(dir.path());
+    assert_eq!(git::sync(&mut ws, repo, "origin", "main").unwrap(), sha);
+    assert_eq!(run(bare.path(), &["rev-list", "--count", "main"]), "3");
+    assert_eq!(ws.log.entries.len(), 2);
+    assert!(ws.log.entries[1].patch.intent.contains(&upstream));
+    run(bare.path(), &["update-ref", "refs/heads/main", &upstream]);
+    assert!(git::sync(&mut ws, repo, "origin", "main")
+        .unwrap_err()
+        .contains("diverged"));
+    assert_eq!(ws.log.entries.len(), 2);
+}
+
+#[test]
+fn native_sync_deduplicates_and_checks_signatures_history_and_blobs() {
+    let (_dir, mut ws, key) = fixture();
+    let remote = tempdir().unwrap();
+    let copy = tempdir().unwrap();
+    edit(&mut ws, &key, "price", 14);
+    let stats = remote::push(&ws, remote.path()).unwrap();
+    assert!(stats.new_objects > 3);
+    let lock = remote.path().join("LOCK");
+    fs::write(&lock, b"other writer").unwrap();
+    assert!(remote::push(&ws, remote.path())
+        .unwrap_err()
+        .contains("LOCK"));
+    fs::remove_file(lock).unwrap();
+    assert_eq!(remote::push(&ws, remote.path()).unwrap().new_objects, 0);
+    let mut target = open(copy.path());
+    assert_eq!(
+        remote::pull(&mut target, remote.path())
+            .unwrap()
+            .new_entries,
+        1
+    );
+    assert_eq!(target.repo.graph, ws.repo.graph);
+    assert!(!target.keys.has_private_key("dev"));
+    assert!(!copy.path().join(".ket/human-key.json").exists());
+    drop(target);
+    let mut target = open(copy.path());
+    assert_eq!(
+        remote::pull(&mut target, remote.path())
+            .unwrap()
+            .new_objects,
+        0
+    );
+    edit(&mut ws, &key, "tax", 20);
+    assert_eq!(remote::push(&ws, remote.path()).unwrap().new_entries, 1);
+    assert_eq!(
+        remote::pull(&mut target, remote.path())
+            .unwrap()
+            .new_entries,
+        1
+    );
+    assert_eq!(
+        target.repo.dag.parents_by_patch,
+        ws.repo.dag.parents_by_patch
+    );
+    assert!(target.log.verify_integrity(Some(&target.keys)).ok);
+    assert!(target.policies.is_empty());
+    target.ensure_agent("dev").unwrap();
+    edit(&mut target, &key, "tax", 21);
+    assert_eq!(target.log.entries.len(), 3);
+    assert!(remote::pull(&mut target, remote.path()).is_err());
+    let head = remote.path().join("HEAD");
+    let bytes = fs::read(&head).unwrap();
+    let mut doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    doc["signature"] = "tampered".into();
+    fs::write(&head, doc.to_string()).unwrap();
+    let empty = tempdir().unwrap();
+    let mut fresh = open(empty.path());
+    assert!(remote::pull(&mut fresh, remote.path())
+        .unwrap_err()
+        .contains("signature"));
+    fs::write(&head, bytes).unwrap();
+    let hash = &ws
+        .object_store
+        .load_latest_checkpoint()
+        .unwrap()
+        .unwrap()
+        .node_headers["fn_lib_tax"]
+        .blob_hash;
+    fs::write(
+        remote
+            .path()
+            .join("objects")
+            .join(&hash[..2])
+            .join(format!("{hash}.json")),
+        b"bad",
+    )
+    .unwrap();
+    assert!(remote::pull(&mut fresh, remote.path())
+        .unwrap_err()
+        .contains("corrupt"));
+    assert!(fresh.log.entries.is_empty());
+    assert!(fresh.repo.graph.nodes.is_empty());
+}
+
+#[test]
+fn native_sync_preserves_binary_blobs_and_batched_frontiers_after_restart() {
+    let src = tempdir().unwrap();
+    let remote = tempdir().unwrap();
+    let replica = tempdir().unwrap();
+    let bytes = [0xff, 0, 1, 2];
+    fs::write(src.path().join("image.bin"), bytes).unwrap();
+    fs::write(
+        src.path().join("m.ts"),
+        "export function a() { return 0; }\nexport function b() { return 0; }\n",
+    )
+    .unwrap();
+    init_ket_workspace(src.path(), "dev").unwrap();
+    let mut ws = open(src.path());
+    ws.ensure_agent("bot").unwrap();
+    for name in ["a", "b"] {
+        let response = ws
+            .call_tool(
+                "ket_land",
+                &serde_json::json!({
+                    "actorId": "bot", "symbol": name, "solve":name=="b",
+                    "code": format!("export function {name}() {{ return 1; }}"),
+                }),
+            )
+            .unwrap();
+        assert_eq!(response["ok"], true, "{response}");
+    }
+    assert_eq!(ws.repo.frontier_id(), "F1");
+    assert_eq!(ws.repo.tip_patch_ids_at("F1").len(), 2);
+    remote::push(&ws, remote.path()).unwrap();
+    assert_eq!(remote::push(&ws, remote.path()).unwrap().new_objects, 0);
+    remote::pull(&mut open(replica.path()), remote.path()).unwrap();
+    let copy = open(replica.path());
+    assert_eq!(copy.repo.graph, ws.repo.graph);
+    assert_eq!(copy.repo.frontier_tips, ws.repo.frontier_tips);
+    let asset = copy
+        .repo
+        .graph
+        .find_by_module_and_name("__assets__", "image.bin")
+        .unwrap();
+    assert_eq!(ket_lang::asset_bytes(asset).unwrap(), bytes);
+}

@@ -25,6 +25,7 @@ private def parseOp (tag nodeId arg1 arg2 : String) : Except String GraphOp :=
     .ok (.changeContract nodeId { signature := arg1, behaviorTags := [] } arg2 [])
   | "RenameSymbol" => .ok (.renameSymbol nodeId arg1)
   | "MoveNode" => .ok (.moveNode nodeId arg1)
+  | "SetProjection" => .ok (.setProjection nodeId arg1)
   | "ResolveSuperposition" =>
     .ok (.resolveSuperposition nodeId { signature := arg1, behaviorTags := [] } arg2 [] [])
   | other => .error s!"Unknown op tag: {other}"

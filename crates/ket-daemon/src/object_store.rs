@@ -88,7 +88,7 @@ impl ContentObjectStore {
         self.objects_dir.join(prefix).join(format!("{hash}.json"))
     }
 
-    fn stored_node(node: &SemanticNode) -> SemanticNode {
+    pub(crate) fn stored_node(node: &SemanticNode) -> SemanticNode {
         let mut stored = node.clone();
         if binary_asset_digest(node).is_some() {
             if let Some(index) = stored.body.rfind(':') {
@@ -120,7 +120,7 @@ impl ContentObjectStore {
         self.put_node_blob_locked(node)
     }
 
-    fn put_node_blob_locked(&self, node: &SemanticNode) -> Result<(String, bool), String> {
+    pub(crate) fn put_node_blob_locked(&self, node: &SemanticNode) -> Result<(String, bool), String> {
         if let Some(hash) = binary_asset_digest(node) {
             let bytes = asset_bytes(node)?;
             let path = self.blob_path(hash).with_extension("bin");

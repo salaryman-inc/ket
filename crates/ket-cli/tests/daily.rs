@@ -362,3 +362,59 @@ fn status_and_diff_use_the_same_assets_and_ignores_as_land() {
     );
     assert!(!diff.contains("RemoveNode"));
 }
+
+#[test]
+fn revert_git_move_restores_original_path_and_binary_asset() {
+    let tmp = workspace();
+    let root = tmp.path();
+    let repo = tempfile::tempdir().unwrap();
+    let git_dir = repo.path().to_str().unwrap();
+    ket(root, &["git-export", ".", git_dir]);
+    fs::rename(
+        repo.path().join("nested/a.py"),
+        repo.path().join("moved.py"),
+    )
+    .unwrap();
+    fs::write(repo.path().join("icon.bin"), [0, 255, 77]).unwrap();
+    for args in [vec!["add", "-A"], vec!["commit", "-m", "move price"]] {
+        assert!(std::process::Command::new("git")
+            .current_dir(repo.path())
+            .args([
+                "-c",
+                "user.name=Tester",
+                "-c",
+                "user.email=test@example.org"
+            ])
+            .args(args)
+            .output()
+            .unwrap()
+            .status
+            .success());
+    }
+    ket(root, &["git-import", ".", git_dir]);
+    let show = ket(root, &["show", "F1"]);
+    assert!(
+        show.contains("SetProjection") && show.contains("MoveNode"),
+        "{show}"
+    );
+    let ws = server(root);
+    let asset = ws
+        .repo
+        .graph
+        .find_by_module_and_name("__assets__", "icon.bin")
+        .unwrap();
+    assert_eq!(ket_lang::asset_bytes(asset).unwrap(), [0, 255, 77]);
+    let original = ws.genesis_graph.find_by_name("price")[0].clone();
+    let id = ws.log.entries[0].patch.id.clone();
+    drop(ws);
+    ket(root, &["revert", &id]);
+    let ws = server(root);
+    let restored = ws.repo.graph.get_node(&original.id).unwrap();
+    assert_eq!(restored.file_path, original.file_path);
+    assert_eq!(restored.module, original.module);
+    assert!(ws
+        .repo
+        .graph
+        .find_by_module_and_name("__assets__", "icon.bin")
+        .is_none());
+}

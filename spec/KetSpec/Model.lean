@@ -31,6 +31,7 @@ structure Contract where
 
 structure SemanticNode where
   id : NodeID
+  projection : String := ""
   moduleName : ModuleName
   name : String
   contract : Contract
@@ -97,6 +98,7 @@ inductive GraphOp where
   | moveNode (nodeId : NodeID) (targetModule : ModuleName)
   | resolveSuperposition (nodeId : NodeID) (unifiedContract : Contract) (unifiedBody : String)
       (unifiedEdges : List Edge) (supersedes : List PatchID)
+  | setProjection (nodeId : NodeID) (projection : String)
   deriving DecidableEq, Repr, BEq
 
 def opTargetNodeId : GraphOp → NodeID
@@ -107,6 +109,7 @@ def opTargetNodeId : GraphOp → NodeID
   | .renameSymbol id _ => id
   | .moveNode id _ => id
   | .resolveSuperposition id _ _ _ _ => id
+  | .setProjection id _ => id
 
 inductive PairRelation where
   | commutes

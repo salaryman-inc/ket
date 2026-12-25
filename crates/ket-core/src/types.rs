@@ -151,9 +151,41 @@ pub struct SuperpositionNode {
     pub variants: Vec<SuperpositionVariant>,
 }
 
+/// Source layout and import metadata that must survive signed patch replay.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeProjection {
+    pub file_path: Option<String>,
+    pub directive: Option<String>,
+    pub order_rank: Option<i64>,
+    pub leading_trivia: Option<String>,
+    pub exported: bool,
+    pub is_default_export: bool,
+    pub external_imports: Vec<ExternalImport>,
+}
+
+impl SemanticNode {
+    pub fn projection(&self) -> NodeProjection {
+        NodeProjection {
+            file_path: self.file_path.clone(),
+            directive: self.directive.clone(),
+            order_rank: self.order_rank,
+            leading_trivia: self.leading_trivia.clone(),
+            exported: self.exported,
+            is_default_export: self.is_default_export,
+            external_imports: self.external_imports.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind")]
 pub enum GraphOp {
+    SetProjection {
+        #[serde(rename = "nodeId")]
+        node_id: NodeId,
+        projection: NodeProjection,
+    },
     AddNode {
         node: SemanticNode,
     },
@@ -208,7 +240,8 @@ impl GraphOp {
     pub fn target_node_id(&self) -> &str {
         match self {
             Self::AddNode { node } => &node.id,
-            Self::RemoveNode { node_id }
+            Self::SetProjection { node_id, .. }
+            | Self::RemoveNode { node_id }
             | Self::MutateBody { node_id, .. }
             | Self::ChangeContract { node_id, .. }
             | Self::RenameSymbol { node_id, .. }
