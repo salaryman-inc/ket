@@ -17,6 +17,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod watch;
+
 #[derive(Parser)]
 #[command(name = "ket", version = "0.2.0", about = "ket — Semantic Version Control & Agentic Frontier Engine")]
 struct Cli {
@@ -26,6 +28,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Report saved lens edits and incoming Frontiers until interrupted
+    Watch(watch::Watch),
     /// Initialize durable .ket/ workspace config & local ML-DSA-87 human keypair
     Init {
         src_dir: PathBuf,
@@ -136,6 +140,7 @@ fn main() {
 
 fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
+        Commands::Watch(options) => return options.run(),
         Commands::Init {
             src_dir,
             store,
