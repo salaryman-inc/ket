@@ -1,0 +1,129 @@
+use serde_json::Value;
+use std::fs;
+use std::process::Command;
+
+fn run(args: &[&str]) -> (Value, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_ket"))
+        .current_dir(dir.path())
+        .args(["bench", "--out", "results", "--json"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!dir.path().join(".ket").exists());
+    assert!(!dir.path().join(".git").exists());
+    let json = fs::read_to_string(dir.path().join("results/bench.json")).unwrap();
+    let markdown = fs::read_to_string(dir.path().join("results/bench.md")).unwrap();
+    assert_eq!(json, String::from_utf8(output.stdout).unwrap().trim_end());
+    (serde_json::from_str(&json).unwrap(), markdown)
+}
+
+fn metrics<'a>(report: &'a Value, name: &str, system: &str, size: usize) -> &'a Value {
+    let row = report["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["workload"] == name && r["system"] == system && r["size"] == size)
+        .unwrap();
+    &row["metrics"]
+}
+
+#[test]
+fn scale_ceiling_projection_witnesses_and_checkpoint() {
+    let (report, md) = run(&[
+        "--track",
+        "b",
+        "--max-nodes",
+        "1001",
+        "--samples",
+        "3",
+        "--max-patches",
+        "9",
+    ]);
+    assert!(md.contains("## Track B") && !md.contains("## Track A"));
+    assert_eq!(md.matches("### Nodes\n").count(), 1);
+    assert_eq!(report["schema_version"], 1);
+    assert_eq!(report["rows"].as_array().unwrap().len(), 8);
+    for n in [1000, 1001] {
+        let solve = metrics(&report, "Nodes", "ket", n);
+        for key in ["clone", "single_solve", "multi_solve", "apply"] {
+            let p50 = solve[format!("{key}_p50_us")].as_f64().unwrap();
+            assert!(p50 >= 0.0 && p50 <= solve[format!("{key}_p99_us")].as_f64().unwrap());
+        }
+        let diff = metrics(&report, "Merkle diff and projection", "ket", n);
+        assert_eq!(diff["changed"], 5);
+        assert_eq!(diff["projected_files"], 5);
+        assert!((5..1000).contains(&diff["visited"].as_u64().unwrap()));
+        let cone = metrics(&report, "Dirty cone", "ket", n);
+        assert_eq!(cone["executed"], 5);
+        assert_eq!(cone["available"], n.div_ceil(50));
+    }
+    assert_eq!(
+        metrics(&report, "History", "ket", 9)["checkpoint_entries"],
+        9
+    );
+    assert!(
+        metrics(&report, "History", "Git", 9)["pack_bytes"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+}
+
+#[test]
+fn zero_workloads_are_invalid() {
+    for arg in ["--samples", "--max-nodes", "--max-patches"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_ket"))
+            .args(["bench", arg, "0"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+    }
+}
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "run the full comparison with cargo test --release"
+)]
+fn two_track_comparison() {
+    let (report, md) = run(&[]);
+    assert!(md.contains("## Track A") && md.contains("## Track B"));
+    assert!(md.contains("skipped (enable with --jj)"));
+    for size in [5, 20, 50] {
+        assert_eq!(
+            metrics(&report, "Concurrent agents", "ket", size)["blocked_batches"],
+            0
+        );
+        assert!(
+            metrics(&report, "Concurrent agents", "Git", size)["manual_interventions"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
+    }
+    assert_eq!(
+        metrics(&report, "Stale caller", "ket", 2)["causal_catch_pct"],
+        100
+    );
+    assert_eq!(
+        metrics(&report, "Stale caller", "Git", 2)["escape_pct"],
+        100
+    );
+    for system in ["ket", "Git"] {
+        assert_eq!(
+            metrics(&report, "Actor excision", system, 56)["preserved"],
+            50
+        );
+        assert_eq!(
+            metrics(&report, "Preview drift", system, 10)["refreshes"],
+            200
+        );
+    }
+    println!("{md}\n{}", serde_json::to_string_pretty(&report).unwrap());
+}

@@ -156,6 +156,8 @@ Pending changes and conflicts survive restarts. Withdrawing a queued patch remov
 
 ### Development checks
 
+Run `cargo run --release -p ket-cli -- bench --out target/bench` for the agent and scale comparisons. The [benchmark guide](BENCHMARKS.md) covers Git, optional jj with Mergiraf, the million-node ladder, and how to interpret the JSON and Markdown reports.
+
 Build the Lean 4 oracle first if you modify `spec/`:
 
 ```sh
