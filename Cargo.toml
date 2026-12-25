@@ -49,6 +49,7 @@ option_if_let_else = "allow"
 struct_excessive_bools = "allow"
 fn_params_excessive_bools = "allow"
 redundant_pub_crate = "allow"
+assert_is_empty = "allow"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }

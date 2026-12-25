@@ -140,7 +140,7 @@ pub fn link_tauri_commands(graph: &SemanticGraph) -> PolyglotResourceLinkResult 
         added_edges.push((
             node.id.clone(),
             Edge {
-                to: tauri_node.id.clone(),
+                to: tauri_node.id,
                 kind: EdgeKind::Implements,
             },
         ));

@@ -427,7 +427,7 @@ fn run_scale_benchmark(max_nodes: usize) {
                     parents: vec![],
                     assumes: vec![],
                     mutates: vec![GraphOp::MutateBody {
-                        node_id: target_id.clone(),
+                        node_id: target_id,
                         new_body: "export function @{self}(x: number) { return x + 2; }"
                             .to_string(),
                         new_edges: vec![],

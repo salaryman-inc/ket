@@ -209,7 +209,7 @@ fn parse_py_defs(source: &str) -> Vec<(NodeKind, String, String, Option<String>,
     items
 }
 
-fn find_header_colon(src: &str) -> usize {
+const fn find_header_colon(src: &str) -> usize {
     let bytes = src.as_bytes();
     let mut i = 0;
     let mut depth = 0usize;
@@ -236,7 +236,7 @@ fn find_header_colon(src: &str) -> usize {
     src.len()
 }
 
-fn skip_py_string(bytes: &[u8], start: usize) -> usize {
+const fn skip_py_string(bytes: &[u8], start: usize) -> usize {
     let quote = bytes[start];
     let triple = start + 2 < bytes.len() && bytes[start + 1] == quote && bytes[start + 2] == quote;
     let mut i = if triple { start + 3 } else { start + 1 };

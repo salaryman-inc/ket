@@ -211,7 +211,7 @@ fn parse_rust_item_header(item_text: &str) -> Option<(NodeKind, String, bool)> {
     None
 }
 
-fn read_string_literal(bytes: &[u8], start: usize) -> usize {
+const fn read_string_literal(bytes: &[u8], start: usize) -> usize {
     let mut p = start + 1;
     while p < bytes.len() {
         if bytes[p] == b'\\' {
@@ -226,7 +226,7 @@ fn read_string_literal(bytes: &[u8], start: usize) -> usize {
     bytes.len()
 }
 
-fn read_block_comment(bytes: &[u8], start: usize) -> usize {
+const fn read_block_comment(bytes: &[u8], start: usize) -> usize {
     let mut p = start + 2;
     let mut depth = 1usize;
     while p + 1 < bytes.len() && depth > 0 {
@@ -243,7 +243,7 @@ fn read_block_comment(bytes: &[u8], start: usize) -> usize {
     p
 }
 
-fn read_balanced(bytes: &[u8], start: usize, open: u8, close: u8) -> usize {
+const fn read_balanced(bytes: &[u8], start: usize, open: u8, close: u8) -> usize {
     let mut p = start;
     let mut depth = 0usize;
     while p < bytes.len() {
@@ -830,7 +830,7 @@ impl LanguageAdapter for RustLanguageAdapter {
 
                 if sig_changed {
                     ops.push(GraphOp::ChangeContract {
-                        node_id: node_id.clone(),
+                        node_id,
                         new_contract: Contract {
                             signature: new_sig,
                             behavior_tags: if input.behavior_tags.is_empty() {
@@ -844,7 +844,7 @@ impl LanguageAdapter for RustLanguageAdapter {
                     });
                 } else {
                     ops.push(GraphOp::MutateBody {
-                        node_id: node_id.clone(),
+                        node_id,
                         new_body: template_body,
                         new_edges: merged_edges,
                     });

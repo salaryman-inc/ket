@@ -252,11 +252,11 @@ impl LanguageAdapter for SvelteLanguageAdapter {
             if let Some(style) = sfc.style_tag {
                 nodes.push(SemanticNode {
                     id: format!("sv_style_{module}"),
-                    module: module.clone(),
+                    module,
                     kind: NodeKind::Statement,
                     name: "__svelte_style__".to_string(),
                     language: "svelte".to_string(),
-                    file_path: Some(rel.clone()),
+                    file_path: Some(rel),
                     directive: Some(sfc.script_open_tag.clone()),
                     order_rank: Some(200_000),
                     leading_trivia: None,
