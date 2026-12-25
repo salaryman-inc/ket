@@ -345,6 +345,53 @@ pub fn apply_patch_set(base: &SemanticGraph, patches: &[CausalPatch]) -> ApplyPa
         }
     }
 
+    let mut namespace_modules: BTreeSet<String> = BTreeSet::new();
+    for &(_, op) in &indexed_ops {
+        match op {
+            GraphOp::AddNode { node } => {
+                namespace_modules.insert(node.module.clone());
+            }
+            GraphOp::MoveNode { target_module, .. } => {
+                namespace_modules.insert(target_module.clone());
+            }
+            GraphOp::RenameSymbol { node_id, .. } => {
+                if let Some(n) = graph.get_node(node_id) {
+                    namespace_modules.insert(n.module.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for module in &namespace_modules {
+        let mut by_lang_name: BTreeMap<(&str, &str), Vec<&str>> = BTreeMap::new();
+        for node in graph.get_nodes_by_module(module) {
+            if matches!(
+                node.kind,
+                crate::types::NodeKind::Statement | crate::types::NodeKind::Asset
+            ) {
+                continue;
+            }
+            by_lang_name
+                .entry((node.language.as_str(), node.name.as_str()))
+                .or_default()
+                .push(node.id.as_str());
+        }
+        for ((_, name), ids) in by_lang_name {
+            if ids.len() > 1 {
+                structural_conflicts.push(StructuralConflict {
+                    kind: StructuralConflictKind::DuplicateName,
+                    node_id: ids[0].to_string(),
+                    patch_ids: active_patches.iter().map(|p| p.id.clone()).collect(),
+                    reason: format!(
+                        "Duplicate symbol {module}::{name} across nodes {}",
+                        ids.join(", ")
+                    ),
+                });
+            }
+        }
+    }
+
     let mut writers_by_node: BTreeMap<NodeId, Vec<PatchId>> = BTreeMap::new();
     for &(p, op) in &indexed_ops {
         writers_by_node

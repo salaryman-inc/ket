@@ -647,4 +647,80 @@ mod tests {
         assert_eq!(repo.graph.get_node("x").unwrap().body, "3");
         assert_eq!(repo.graph.get_node("y").unwrap().body, "9");
     }
+
+    #[test]
+    fn rejects_namespace_collisions_across_adds_renames_and_moves() {
+        let mut dup_v = make_fn("v", "m", "u", "2");
+        dup_v.name = "u".to_string();
+        let mut add_repo = KetRepo::new(SemanticGraph::default(), vec![]);
+        add_repo.submit_patch(make_patch(
+            "p_add_1",
+            "a",
+            vec![GraphOp::AddNode {
+                node: make_fn("u", "m", "u", "1"),
+            }],
+        ));
+        add_repo.submit_patch(make_patch(
+            "p_add_2",
+            "b",
+            vec![GraphOp::AddNode { node: dup_v }],
+        ));
+        let add_report = add_repo.solve(None);
+        assert!(add_report.advanced_patch_ids.is_empty());
+        assert_eq!(add_repo.graph.find_by_name("u").len(), 0);
+
+        let base = SemanticGraph::new([
+            make_fn("fn_a", "pay", "charge", "1"),
+            make_fn("fn_b", "pay", "other", "2"),
+            make_fn("fn_r", "refunds", "charge", "3"),
+        ]);
+
+        let mut ren_add = KetRepo::new(base.clone(), vec![]);
+        ren_add.submit_patch(make_patch(
+            "p_ren",
+            "a",
+            vec![GraphOp::RenameSymbol {
+                node_id: "fn_a".to_string(),
+                new_name: "refund".to_string(),
+            }],
+        ));
+        ren_add.submit_patch(make_patch(
+            "p_add",
+            "b",
+            vec![GraphOp::AddNode {
+                node: make_fn("fn_new", "pay", "refund", "4"),
+            }],
+        ));
+        assert!(ren_add.solve(None).advanced_patch_ids.is_empty());
+
+        let mut move_repo = KetRepo::new(base.clone(), vec![]);
+        move_repo.submit_patch(make_patch(
+            "p_mv",
+            "a",
+            vec![GraphOp::MoveNode {
+                node_id: "fn_a".to_string(),
+                target_module: "refunds".to_string(),
+            }],
+        ));
+        assert!(move_repo.solve(None).advanced_patch_ids.is_empty());
+
+        let mut dual_ren = KetRepo::new(base, vec![]);
+        dual_ren.submit_patch(make_patch(
+            "p1",
+            "a",
+            vec![GraphOp::RenameSymbol {
+                node_id: "fn_a".to_string(),
+                new_name: "dup".to_string(),
+            }],
+        ));
+        dual_ren.submit_patch(make_patch(
+            "p2",
+            "b",
+            vec![GraphOp::RenameSymbol {
+                node_id: "fn_b".to_string(),
+                new_name: "dup".to_string(),
+            }],
+        ));
+        assert!(dual_ren.solve(None).advanced_patch_ids.is_empty());
+    }
 }

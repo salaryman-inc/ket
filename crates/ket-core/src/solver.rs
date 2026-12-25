@@ -46,8 +46,9 @@ impl KetRepo {
         self.pending_patches.len() < before
     }
 
-    /// Partition pending patches into independent connected components by touched/assumed nodes.
-    fn partition_components(patches: &[CausalPatch]) -> Vec<Vec<CausalPatch>> {
+    /// Partition pending patches into independent connected components by touched/assumed nodes
+    /// and shared `(module, name)` namespace slots.
+    fn partition_components(graph: &SemanticGraph, patches: &[CausalPatch]) -> Vec<Vec<CausalPatch>> {
         fn find(parent: &mut [usize], mut x: usize) -> usize {
             while parent[x] != x {
                 parent[x] = parent[parent[x]];
@@ -74,8 +75,47 @@ impl KetRepo {
         for (idx, p) in patches.iter().enumerate() {
             patch_id_to_idx.insert(p.id.as_str(), idx);
             let mut touched = BTreeSet::new();
+            let mut patch_target_modules: BTreeMap<&str, &str> = BTreeMap::new();
+            for op in &p.mutates {
+                if let crate::types::GraphOp::MoveNode {
+                    node_id,
+                    target_module,
+                } = op
+                {
+                    patch_target_modules.insert(node_id.as_str(), target_module.as_str());
+                }
+            }
             for op in &p.mutates {
                 touched.insert(op.target_node_id().to_string());
+                match op {
+                    crate::types::GraphOp::AddNode { node } => {
+                        touched.insert(format!("ns:{}::{}", node.module, node.name));
+                    }
+                    crate::types::GraphOp::RenameSymbol { node_id, new_name } => {
+                        if let Some(existing) = graph.get_node(node_id) {
+                            touched.insert(format!("ns:{}::{}", existing.module, existing.name));
+                            touched.insert(format!("ns:{}::{new_name}", existing.module));
+                        }
+                        if let Some(target_mod) = patch_target_modules.get(node_id.as_str()) {
+                            touched.insert(format!("ns:{target_mod}::{new_name}"));
+                        }
+                    }
+                    crate::types::GraphOp::MoveNode {
+                        node_id,
+                        target_module,
+                    } => {
+                        if let Some(existing) = graph.get_node(node_id) {
+                            touched.insert(format!("ns:{}::{}", existing.module, existing.name));
+                            touched.insert(format!("ns:{target_module}::{}", existing.name));
+                        }
+                    }
+                    crate::types::GraphOp::RemoveNode { node_id } => {
+                        if let Some(existing) = graph.get_node(node_id) {
+                            touched.insert(format!("ns:{}::{}", existing.module, existing.name));
+                        }
+                    }
+                    _ => {}
+                }
             }
             for a in &p.assumes {
                 match a {
@@ -123,7 +163,7 @@ impl KetRepo {
     /// Clean components advance immediately even if another component has a `Superposition` or `CausalConflict`.
     pub fn solve(&mut self, verifier: Option<VerifyFn<'_>>) -> SolveReport {
         let previous_frontier = self.frontier_id();
-        let components = Self::partition_components(&self.pending_patches);
+        let components = Self::partition_components(&self.graph, &self.pending_patches);
         let mut advanced_all: Vec<PatchId> = Vec::new();
         let mut still_pending: Vec<CausalPatch> = Vec::new();
         let mut component_reports: Vec<ComponentReport> = Vec::new();
