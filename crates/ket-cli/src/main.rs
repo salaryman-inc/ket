@@ -1,3 +1,5 @@
+mod bridge;
+
 use clap::{Parser, Subcommand};
 use ket_core::{
     apply_patch_set, CausalPatch, Contract, Edge, EdgeKind, GraphOp, NodeKind, SemanticGraph,
@@ -26,6 +28,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    #[command(flatten)]
+    Bridge(bridge::Commands),
     /// Initialize durable .ket/ workspace config & local ML-DSA-87 human keypair
     Init {
         src_dir: PathBuf,
@@ -136,6 +140,7 @@ fn main() {
 
 fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
+        Commands::Bridge(command) => bridge::run(command)?,
         Commands::Init {
             src_dir,
             store,

@@ -22,7 +22,6 @@ use std::fs;
 use std::io::Write;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -730,6 +729,12 @@ impl KetWorkspaceServer {
         self.repo.active_superpositions = st.superpositions;
         self.repo.active_causal_conflicts = st.conflicts;
         Ok(())
+    }
+
+    pub(crate) fn install_synced_history(&mut self, log: PatchLogStore, repo: KetRepo) {
+        self.patch_counter = self.patch_counter.max(log.entries.len());
+        self.log = log;
+        self.repo = repo;
     }
 
     fn replay_log_from(&mut self, start_index: usize) {
@@ -2020,46 +2025,5 @@ pub fn export_frontier_to_git(
     server: &KetWorkspaceServer,
     git_dir: &Path,
 ) -> Result<(String, usize, bool), String> {
-    fs::create_dir_all(git_dir).map_err(|e| e.to_string())?;
-    if !git_dir.join(".git").exists() {
-        Command::new("git")
-            .args(["init"])
-            .current_dir(git_dir)
-            .output()
-            .map_err(|e| e.to_string())?;
-        let _ = Command::new("git")
-            .args(["config", "user.email", "ket@kethub.dev"])
-            .current_dir(git_dir)
-            .output();
-        let _ = Command::new("git")
-            .args(["config", "user.name", "ket-frontier"])
-            .current_dir(git_dir)
-            .output();
-    }
-    let written = server
-        .registry
-        .export_polyglot_graph(&server.repo.graph, git_dir)?;
-    let integrity = server.log.verify_integrity(Some(&server.keys));
-
-    Command::new("git")
-        .args(["add", "-A"])
-        .current_dir(git_dir)
-        .output()
-        .map_err(|e| e.to_string())?;
-    let msg = format!(
-        "ket frontier {} (logTip={})",
-        server.repo.frontier_id(),
-        &integrity.tip_hash[..16]
-    );
-    let _ = Command::new("git")
-        .args(["commit", "--allow-empty", "-m", &msg])
-        .current_dir(git_dir)
-        .output();
-    let sha_out = Command::new("git")
-        .args(["rev-parse", "HEAD"])
-        .current_dir(git_dir)
-        .output()
-        .map_err(|e| e.to_string())?;
-    let sha = String::from_utf8_lossy(&sha_out.stdout).trim().to_string();
-    Ok((sha, written.len(), integrity.ok))
+    crate::git::export(server, git_dir)
 }

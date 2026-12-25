@@ -1,4 +1,6 @@
+pub mod git;
 pub mod object_store;
+pub mod remote;
 pub mod server;
 pub mod workspace;
 

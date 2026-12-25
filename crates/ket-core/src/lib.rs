@@ -268,7 +268,7 @@ mod tests {
 
         for _ in 0..350 {
             let gen_op = |rng: &mut dyn FnMut() -> u64| -> (String, GraphOp) {
-                let kind = rng() % 7;
+                let kind = rng() % 8;
                 let nid = nodes[(rng() as usize) % nodes.len()];
                 let m = mods[(rng() as usize) % mods.len()];
                 let nm = names[(rng() as usize) % names.len()];
@@ -318,6 +318,16 @@ mod tests {
                         GraphOp::MoveNode {
                             node_id: nid.to_string(),
                             target_module: m.to_string(),
+                        },
+                    ),
+                    6 => (
+                        format!("SetProjection|{nid}|{nm}|_"),
+                        GraphOp::SetProjection {
+                            node_id: nid.to_string(),
+                            projection: NodeProjection {
+                                file_path: Some(nm.to_string()),
+                                ..NodeProjection::default()
+                            },
                         },
                     ),
                     _ => (

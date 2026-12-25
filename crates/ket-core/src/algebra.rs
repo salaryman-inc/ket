@@ -24,7 +24,7 @@ pub fn classify_op_pair(op1: &GraphOp, op2: &GraphOp) -> PairRelation {
     match (op1, op2) {
         (GraphOp::RemoveNode { .. }, GraphOp::RemoveNode { .. })
         | (
-            GraphOp::RenameSymbol { .. } | GraphOp::MoveNode { .. },
+            GraphOp::RenameSymbol { .. } | GraphOp::MoveNode { .. } | GraphOp::SetProjection { .. },
             GraphOp::MutateBody { .. }
             | GraphOp::ChangeContract { .. }
             | GraphOp::ResolveSuperposition { .. },
@@ -33,12 +33,14 @@ pub fn classify_op_pair(op1: &GraphOp, op2: &GraphOp) -> PairRelation {
             GraphOp::MutateBody { .. }
             | GraphOp::ChangeContract { .. }
             | GraphOp::ResolveSuperposition { .. },
-            GraphOp::RenameSymbol { .. } | GraphOp::MoveNode { .. },
+            GraphOp::RenameSymbol { .. } | GraphOp::MoveNode { .. } | GraphOp::SetProjection { .. },
         )
         | (GraphOp::RenameSymbol { .. }, GraphOp::MoveNode { .. })
+        | (GraphOp::RenameSymbol { .. }, GraphOp::SetProjection { .. })
+        | (GraphOp::SetProjection { .. }, GraphOp::RenameSymbol { .. })
         | (GraphOp::MoveNode { .. }, GraphOp::RenameSymbol { .. }) => PairRelation::Commutes,
-        (GraphOp::AddNode { .. } | GraphOp::RemoveNode { .. }, _)
-        | (_, GraphOp::AddNode { .. } | GraphOp::RemoveNode { .. }) => {
+        (GraphOp::AddNode { .. } | GraphOp::RemoveNode { .. } | GraphOp::SetProjection { .. }, _)
+        | (_, GraphOp::AddNode { .. } | GraphOp::RemoveNode { .. } | GraphOp::SetProjection { .. }) => {
             PairRelation::StructuralConflict
         }
         (GraphOp::RenameSymbol { new_name: a, .. }, GraphOp::RenameSymbol { new_name: b, .. })
@@ -216,6 +218,7 @@ pub fn apply_patch_set(base: &SemanticGraph, patches: &[CausalPatch]) -> ApplyPa
 
     apply_phase(&|op| matches!(op, GraphOp::AddNode { .. }));
     apply_phase(&|op| matches!(op, GraphOp::RenameSymbol { .. } | GraphOp::MoveNode { .. }));
+    apply_phase(&|op| matches!(op, GraphOp::SetProjection { .. }));
     apply_phase(&|op| {
         matches!(
             op,
