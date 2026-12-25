@@ -146,8 +146,6 @@ pub(super) fn run(ws: &mut KetWorkspaceServer, args: &Args) -> Result<(), String
     }
     display(ws, sup, true)?;
     let code = choose(ws, sup, args)?;
-    // Editing can take minutes. Re-read the workspace so concurrent updates
-    // are neither silently superseded nor overwritten by a stale snapshot.
     let latest = KetWorkspaceServer::new(&ws.source_dir, None, ws.profile)?;
     if latest.log.tip_hash() != ws.log.tip_hash()
         || !latest.repo.active_superpositions.contains(sup)

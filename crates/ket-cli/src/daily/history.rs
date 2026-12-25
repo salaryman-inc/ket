@@ -21,7 +21,7 @@ impl<'a> History<'a> {
             .filter(|e| !ws.excised_patch_ids.contains(&e.patch.id))
             .collect();
         let count = ws.repo.frontier_index;
-        let mut groups = vec![vec![]]; // genesis
+        let mut groups = vec![vec![]];
         let mut start = 0;
         for n in 1..=count {
             let frontier = format!("F{n}");
@@ -29,7 +29,6 @@ impl<'a> History<'a> {
             let end = if !tips.is_empty() {
                 start + tips.len()
             } else if entries.len() == count {
-                // Legacy single-patch frontiers predate persisted solver tips.
                 n
             } else if let Some(cp) = ws.object_store.load_named_checkpoint(&frontier)? {
                 entries.partition_point(|e| e.index < cp.log_entry_count)
@@ -199,7 +198,6 @@ pub(super) fn checkout(
                 }
             }
         }
-        // Exclusive creation also rules out a symlink or an existing working tree.
         fs::create_dir(dir).map_err(|e| format!("Choose a new output directory: {e}"))?;
         let files = ws.registry.export_polyglot_graph(&graph, dir)?;
         println!("Exported {} files to {}", files.len(), dir.display());
@@ -224,7 +222,6 @@ fn inverse(before: &SemanticGraph, patch: &CausalPatch) -> Result<Vec<GraphOp>, 
             .ok_or_else(|| format!("Missing preimage for {node_id}"))?;
         ops.push(match op {
             GraphOp::RemoveNode { .. } => {
-                // Removed IDs remain reserved in a full replay.
                 let mut node = old.clone();
                 node.id = before.allocate_unique_id("restored", &old.module, &old.name);
                 GraphOp::AddNode { node }
@@ -291,8 +288,6 @@ pub(super) fn revert(ws: &mut KetWorkspaceServer, id: &str) -> Result<(), String
     let before = history.graph(ws, n - 1)?;
     let ops = inverse(&before, &entry.patch)?;
     let key = signer(ws)?;
-    // A failed submission remains in the daemon's pending queue. Check the
-    // inverse without submitting it, including assumptions of later readers.
     let mut candidate = entry.patch.clone();
     candidate.mutates = ops;
     candidate.assumes.clear();

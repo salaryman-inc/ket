@@ -110,8 +110,8 @@ fn projected(ws: &KetWorkspaceServer) -> Result<LocalLensManifest, String> {
     )
 }
 
-// Generate node metadata in isolation. The source may differ from a projection
-// in trivia, import order or line endings and must never be rewritten at init.
+/// Generate node metadata in isolation. The source may differ from a projection
+/// in trivia, import order or line endings and must never be rewritten at init.
 pub(crate) fn initialize(ws: &KetWorkspaceServer) -> Result<(), String> {
     let dir = &ws.source_dir;
     let mut m = projected(ws)?;
@@ -134,8 +134,8 @@ pub(crate) fn prepare_land(ws: &mut KetWorkspaceServer, dir: &Path) -> Result<()
     Ok(())
 }
 
-// Workspaces initialized with older versions may have no in-place lens yet.
-// Use the stored frontier as the baseline so edits on disk remain visible.
+/// Workspaces initialized with older versions may have no in-place lens yet.
+/// Use the stored frontier as the baseline so edits on disk remain visible.
 pub(crate) fn ensure_lens(ws: &KetWorkspaceServer, dir: &Path) -> Result<(), String> {
     if dir == ws.source_dir && !dir.join(MANIFEST).exists() {
         save(dir, &projected(ws)?)?;
@@ -154,8 +154,6 @@ pub(crate) fn after_land(
         return Ok(());
     }
     let mut m = manifest(dir)?;
-    // Older lens implementations leave the manifest unchanged. Advance only
-    // files known to have landed, never unrelated dirty or incoming files.
     let refresh =
         m.base_frontier == base && base != ws.repo.frontier_id() && files.len() == patches.len();
     if refresh {
