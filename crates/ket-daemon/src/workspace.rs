@@ -80,6 +80,7 @@ pub struct KetWorkspaceServer {
     pub store_root: PathBuf,
     pub profile: McpProfile,
     pub registry: LanguageRegistry,
+    pub genesis_graph: SemanticGraph,
     pub repo: KetRepo,
     pub envs: EnvironmentManager,
     pub keys: KeyRegistry,
@@ -111,24 +112,31 @@ impl KetWorkspaceServer {
         let object_store = ContentObjectStore::open(&store_root)?;
         let log = PatchLogStore::open(ket_dir.join("log.jsonl"))?;
 
-        let (base_graph, init_frontier_index, replay_from) =
+        let genesis_graph = if let Some(genesis_cp) = object_store.load_named_checkpoint("genesis")?
+        {
+            object_store.hydrate_graph(&genesis_cp)?
+        } else {
+            let ingested = registry.ingest_polyglot_repo(&source_dir)?;
+            let _ = object_store.write_named_checkpoint("genesis", "F0", 0, 0, &ingested.graph)?;
+            ingested.graph
+        };
+
+        let (working_graph, init_frontier_index, replay_from) =
             if let Some(cp) = object_store.load_latest_checkpoint()? {
                 if cp.log_entry_count <= log.entries.len() {
                     let hydrated = object_store.hydrate_graph(&cp)?;
                     (hydrated, cp.frontier_index, cp.log_entry_count)
                 } else {
-                    let ingested = registry.ingest_polyglot_repo(&source_dir)?;
-                    (ingested.graph, 0, 0)
+                    (genesis_graph.clone(), 0, 0)
                 }
             } else {
-                let ingested = registry.ingest_polyglot_repo(&source_dir)?;
-                (ingested.graph, 0, 0)
+                (genesis_graph.clone(), 0, 0)
             };
 
-        let mut repo = KetRepo::new(base_graph.clone(), vec![]);
+        let mut repo = KetRepo::new(working_graph, vec![]);
         repo.frontier_index = init_frontier_index;
         repo.record_current_snapshot();
-        let mut envs = EnvironmentManager::new(base_graph);
+        let mut envs = EnvironmentManager::new(genesis_graph.clone());
         let webhook_urls = Arc::new(Mutex::new(Vec::new()));
         envs.register_deploy_hook(Box::new(HttpPreviewWebhookHook {
             urls: webhook_urls.clone(),
@@ -139,6 +147,7 @@ impl KetWorkspaceServer {
             store_root,
             profile,
             registry,
+            genesis_graph,
             repo,
             envs,
             keys: KeyRegistry::default(),

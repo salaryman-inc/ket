@@ -154,15 +154,74 @@ impl ContentObjectStore {
         })
     }
 
-    /// Read the latest [`FrontierCheckpoint`] header manifest without hydrating node bodies.
-    pub fn load_latest_checkpoint(&self) -> Result<Option<FrontierCheckpoint>, String> {
-        let path = self.checkpoints_dir.join("latest.json");
+    /// Write a named checkpoint manifest (e.g., `genesis`) without overwriting `latest.json`.
+    pub fn write_named_checkpoint(
+        &self,
+        name: &str,
+        frontier_id: &str,
+        frontier_index: usize,
+        log_entry_count: usize,
+        graph: &SemanticGraph,
+    ) -> Result<CheckpointWriteStats, String> {
+        let mut node_headers = BTreeMap::new();
+        let mut new_blobs_written = 0usize;
+        let mut deduplicated_blobs = 0usize;
+
+        for node in graph.nodes.values() {
+            let (blob_hash, is_new) = self.put_node_blob(node)?;
+            if is_new {
+                new_blobs_written += 1;
+            } else {
+                deduplicated_blobs += 1;
+            }
+            node_headers.insert(
+                node.id.clone(),
+                NodeHeader {
+                    id: node.id.clone(),
+                    module: node.module.clone(),
+                    name: node.name.clone(),
+                    kind: node.kind.clone(),
+                    language: node.language.clone(),
+                    contract_hash: hash_contract(&node.contract),
+                    blob_hash,
+                },
+            );
+        }
+
+        let merkle_root_hex = graph.merkle_root_hex();
+        let checkpoint = FrontierCheckpoint {
+            frontier_id: frontier_id.to_string(),
+            frontier_index,
+            merkle_root_hex: merkle_root_hex.clone(),
+            log_entry_count,
+            node_headers,
+        };
+        let encoded = serde_json::to_vec_pretty(&checkpoint).map_err(|e| e.to_string())?;
+        fs::write(self.checkpoints_dir.join(format!("{name}.json")), &encoded)
+            .map_err(|e| e.to_string())?;
+
+        Ok(CheckpointWriteStats {
+            total_nodes: graph.nodes.len(),
+            new_blobs_written,
+            deduplicated_blobs,
+            merkle_root_hex,
+        })
+    }
+
+    /// Read a named [`FrontierCheckpoint`] manifest without hydrating node bodies.
+    pub fn load_named_checkpoint(&self, name: &str) -> Result<Option<FrontierCheckpoint>, String> {
+        let path = self.checkpoints_dir.join(format!("{name}.json"));
         if !path.exists() {
             return Ok(None);
         }
         let raw = fs::read(&path).map_err(|e| e.to_string())?;
         let cp: FrontierCheckpoint = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
         Ok(Some(cp))
+    }
+
+    /// Read the latest [`FrontierCheckpoint`] header manifest without hydrating node bodies.
+    pub fn load_latest_checkpoint(&self) -> Result<Option<FrontierCheckpoint>, String> {
+        self.load_named_checkpoint("latest")
     }
 
     /// Hydrate a full [`SemanticGraph`] from a [`FrontierCheckpoint`] and verify its Merkle root.

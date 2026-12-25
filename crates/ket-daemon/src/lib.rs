@@ -465,4 +465,62 @@ mod tests {
             .contains("return 1"));
         assert!(reopened.resolve_symbol_alias("g").is_some());
     }
+
+    #[test]
+    fn dev_checkpoint_recovery_never_leaks_unpromoted_edits_into_prod() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        fs::write(src_dir.path().join("m.ts"), "export function f() { return 0; }\n").unwrap();
+
+        let mut ws = KetWorkspaceServer::new(
+            src_dir.path(),
+            Some(store_dir.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+        let landed = ws
+            .call_tool(
+                "ket_land",
+                &json!({ "actorId": "a", "module": "m", "symbol": "f", "code": "export function f() { return 1; }" }),
+            )
+            .unwrap();
+        assert_eq!(landed["status"], "collapsed");
+        assert!(ws.envs.environments["prod"].patch_ids.is_empty());
+        assert!(ws
+            .envs
+            .materialize_graph(&ws.envs.environments["prod"].patch_ids)
+            .unwrap()
+            .get_node("fn_m_f")
+            .unwrap()
+            .body
+            .contains("return 0"));
+        ws.persist_all().unwrap();
+        drop(ws);
+
+        let reopened = KetWorkspaceServer::new(
+            src_dir.path(),
+            Some(store_dir.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+        assert!(reopened.envs.environments["prod"].patch_ids.is_empty());
+        let prod_graph = reopened
+            .envs
+            .materialize_graph(&reopened.envs.environments["prod"].patch_ids)
+            .unwrap();
+        assert!(prod_graph
+            .get_node("fn_m_f")
+            .unwrap()
+            .body
+            .contains("return 0"));
+        let dev_graph = reopened
+            .envs
+            .materialize_graph(&reopened.envs.environments["dev"].patch_ids)
+            .unwrap();
+        assert!(dev_graph
+            .get_node("fn_m_f")
+            .unwrap()
+            .body
+            .contains("return 1"));
+    }
 }
