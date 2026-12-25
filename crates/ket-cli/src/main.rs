@@ -1,13 +1,10 @@
 mod access;
 mod agent_proxy;
+mod bench;
 mod bridge;
 mod daily;
 
 use clap::{Parser, Subcommand};
-use ket_core::{
-    apply_patch_set, CausalPatch, Contract, Edge, EdgeKind, GraphOp, NodeKind, SemanticGraph,
-    SemanticNode, Witness,
-};
 use ket_crypto::{
     verify_lms_release_attestation, LmsReleaseAttestation, LmsReleaseKeyPair, LmsReleasePublicKey,
 };
@@ -21,7 +18,6 @@ use ket_lang::create_default_language_registry;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
 mod watch;
 
@@ -89,11 +85,8 @@ enum Commands {
     GitExport { src_dir: PathBuf, git_dir: PathBuf },
     /// Print dogfood telemetry summary
     Metrics { store_dir: PathBuf },
-    /// Run Track B systems scaling ladder benchmark (1k -> 10k -> 50k -> 100k semantic nodes)
-    Bench {
-        #[arg(long, default_value_t = 100_000)]
-        max_nodes: usize,
-    },
+    /// Benchmark agent workflows and Frontier scaling in temporary repositories
+    Bench(bench::Options),
     /// Sign or offline-verify CNSA 2.0 LMS (SP 800-208) release attestations
     Release {
         #[command(subcommand)]
@@ -319,9 +312,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 serde_json::to_string_pretty(&ws.metrics.summarize()).map_err(|e| e.to_string())?
             );
         }
-        Commands::Bench { max_nodes } => {
-            run_scale_benchmark(max_nodes);
-        }
+        Commands::Bench(options) => return options.run(),
         Commands::Release { action } => match action {
             ReleaseAction::Sign {
                 src_dir,
@@ -428,130 +419,4 @@ fn run(cli: Cli) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-fn run_scale_benchmark(max_nodes: usize) {
-    let mut tiers = vec![1_000usize, 10_000usize];
-    if max_nodes >= 50_000 {
-        tiers.push(50_000);
-    }
-    if max_nodes > 50_000 {
-        tiers.push(max_nodes);
-    }
-    println!(
-        "{:<10} {:>10} {:>12} {:>12} {:>12} {:>12}",
-        "Nodes", "Build(ms)", "Clone(us)", "Apply(us)", "Diff(us)", "Cone(us)"
-    );
-    for count in tiers {
-        let mut nodes = Vec::with_capacity(count);
-        for i in 0..count {
-            let module = format!("mod_{}", i / 50);
-            let mut edges = Vec::new();
-            if i > 0 && i % 50 != 0 {
-                edges.push(Edge {
-                    to: format!("fn_{}", i - 1),
-                    kind: EdgeKind::Calls,
-                });
-            }
-            nodes.push(SemanticNode {
-                id: format!("fn_{i}"),
-                module,
-                kind: NodeKind::Function,
-                name: format!("func_{i}"),
-                language: "ts".to_string(),
-                file_path: None,
-                directive: None,
-                order_rank: None,
-                leading_trivia: None,
-                previous_names: vec![],
-                exported: true,
-                is_default_export: false,
-                contract: Contract {
-                    signature: format!("export function func_{i}()"),
-                    behavior_tags: vec![],
-                },
-                body: "export function @{self}(x: number) { return x + 1; }".to_string(),
-                edges,
-                external_imports: vec![],
-            });
-        }
-        let t_build = Instant::now();
-        let graph = SemanticGraph::new(nodes);
-        let build_ms = t_build.elapsed().as_millis();
-
-        let target_id = format!("fn_{}", count / 2);
-        let t_clone = Instant::now();
-        let cloned = graph.clone();
-        let clone_us = t_clone.elapsed().as_micros();
-        assert_eq!(cloned.merkle_root_hex(), graph.merkle_root_hex());
-
-        let t_apply = Instant::now();
-        let res = apply_patch_set(
-            &graph,
-            &[
-                CausalPatch {
-                    id: "p_b1".to_string(),
-                    author: "bench-a".to_string(),
-                    intent: "rename".to_string(),
-                    goal_id: None,
-                    base_frontier: "F0".to_string(),
-                    parents: vec![],
-                    assumes: vec![],
-                    mutates: vec![GraphOp::RenameSymbol {
-                        node_id: target_id.clone(),
-                        new_name: "bench_renamed".to_string(),
-                    }],
-                    witnesses: vec![],
-                    principal: None,
-                    signature: None,
-                    read_deps: vec![],
-                    removed_witnesses: vec![],
-                    human_co_signed: false,
-                },
-                CausalPatch {
-                    id: "p_b2".to_string(),
-                    author: "bench-b".to_string(),
-                    intent: "mutate".to_string(),
-                    goal_id: None,
-                    base_frontier: "F0".to_string(),
-                    parents: vec![],
-                    assumes: vec![],
-                    mutates: vec![GraphOp::MutateBody {
-                        node_id: target_id,
-                        new_body: "export function @{self}(x: number) { return x + 2; }"
-                            .to_string(),
-                        new_edges: vec![],
-                    }],
-                    witnesses: vec![],
-                    principal: None,
-                    signature: None,
-                    read_deps: vec![],
-                    removed_witnesses: vec![],
-                    human_co_signed: false,
-                },
-            ],
-        );
-        let apply_us = t_apply.elapsed().as_micros();
-
-        let t_diff = Instant::now();
-        let changed = graph.diff_node_ids(&res.graph);
-        let diff_us = t_diff.elapsed().as_micros();
-
-        let witnesses: Vec<Witness> = (0..(count / 50))
-            .map(|m| Witness {
-                id: format!("w_{m}"),
-                description: format!("w_{m}"),
-                code: "true".to_string(),
-                target_nodes: vec![format!("fn_{}", m * 50)],
-            })
-            .collect();
-        let t_witness = Instant::now();
-        let selected = res.graph.select_affected_witnesses(&changed, &witnesses);
-        let witness_us = t_witness.elapsed().as_micros();
-        assert_eq!(selected.len(), 1);
-
-        println!(
-            "{count:<10} {build_ms:>10} {clone_us:>12} {apply_us:>12} {diff_us:>12} {witness_us:>12}"
-        );
-    }
 }
