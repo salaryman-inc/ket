@@ -538,4 +538,109 @@ export function price(fee = 2): number { return baseTax + fee; }
         assert_eq!(res.causal_conflicts.len(), 1);
         assert_eq!(res.causal_conflicts[0].patch_id, "p_caller");
     }
+
+    #[test]
+    fn python_adapter_binds_calls_propagates_renames_and_detects_multiline_contract_conflicts() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("tax.py"),
+            "def compute_tax(\n    subtotal: int,\n    rate: int,\n) -> int:\n    return subtotal * rate // 100\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("checkout.py"),
+            "from tax import compute_tax\n\ndef quote(subtotal: int) -> int:\n    return subtotal + compute_tax(subtotal, 8)\n\ndef shadowed(compute_tax: int) -> int:\n    return compute_tax + 1\n",
+        )
+        .unwrap();
+
+        let adapter = PythonLanguageAdapter;
+        let ingested = adapter.ingest(dir.path()).unwrap();
+        assert!(ingested.edges_resolved >= 1);
+
+        let tax_node = ingested
+            .graph
+            .find_by_module_and_name("tax", "compute_tax")
+            .unwrap();
+        let quote_node = ingested
+            .graph
+            .find_by_module_and_name("checkout", "quote")
+            .unwrap();
+        let shadowed_node = ingested
+            .graph
+            .find_by_module_and_name("checkout", "shadowed")
+            .unwrap();
+
+        assert!(quote_node
+            .edges
+            .iter()
+            .any(|e| e.to == tax_node.id && e.kind == EdgeKind::Calls));
+        assert!(shadowed_node.edges.is_empty());
+        assert!(tax_node.contract.signature.contains("rate: int"));
+
+        let rename_bind = adapter
+            .bind_edit(
+                &ingested.graph,
+                &LanguageBindRequest {
+                    module: "tax".to_string(),
+                    code: "def calc_sales_tax(\n    subtotal: int,\n    rate: int,\n) -> int:\n    return subtotal * rate // 100\n"
+                        .to_string(),
+                    target_node_id: Some(tax_node.id.clone()),
+                    behavior_tags: vec![],
+                },
+            )
+            .unwrap();
+        assert_eq!(rename_bind.ops.len(), 1);
+        assert!(matches!(rename_bind.ops[0], GraphOp::RenameSymbol { .. }));
+
+        let renamed = apply_patch_set(
+            &ingested.graph,
+            &[make_patch("p_py_ren", "a", rename_bind.assumes, rename_bind.ops)],
+        );
+        let projected = adapter.project(&renamed.graph).unwrap();
+        let checkout_proj = projected
+            .iter()
+            .find(|m| m.module_name == "checkout")
+            .unwrap();
+        assert!(checkout_proj.code.contains("from tax import calc_sales_tax"));
+        assert!(checkout_proj.code.contains("calc_sales_tax(subtotal, 8)"));
+        assert!(checkout_proj.code.contains("def shadowed(compute_tax: int) -> int:"));
+
+        let break_sig = adapter
+            .bind_edit(
+                &ingested.graph,
+                &LanguageBindRequest {
+                    module: "tax".to_string(),
+                    code: "def compute_tax(\n    subtotal: int,\n    rate: int,\n    currency: str,\n) -> int:\n    return subtotal * rate // 100\n"
+                        .to_string(),
+                    target_node_id: Some(tax_node.id.clone()),
+                    behavior_tags: vec![],
+                },
+            )
+            .unwrap();
+        assert!(matches!(break_sig.ops[0], GraphOp::ChangeContract { .. }));
+
+        let caller_edit = adapter
+            .bind_edit(
+                &ingested.graph,
+                &LanguageBindRequest {
+                    module: "checkout".to_string(),
+                    code: "def quote_with_fee(subtotal: int) -> int:\n    return subtotal + compute_tax(subtotal, 10) + 5\n"
+                        .to_string(),
+                    target_node_id: None,
+                    behavior_tags: vec![],
+                },
+            )
+            .unwrap();
+        assert!(!caller_edit.assumes.is_empty());
+
+        let conflict = apply_patch_set(
+            &ingested.graph,
+            &[
+                make_patch("p_py_sig", "a", break_sig.assumes, break_sig.ops),
+                make_patch("p_py_caller", "b", caller_edit.assumes, caller_edit.ops),
+            ],
+        );
+        assert_eq!(conflict.causal_conflicts.len(), 1);
+        assert_eq!(conflict.causal_conflicts[0].patch_id, "p_py_caller");
+    }
 }
