@@ -1269,11 +1269,15 @@ impl KetWorkspaceServer {
 
                 self.patch_counter += 1;
                 let synth_id = format!("p_synth_{}", self.patch_counter);
+                let synth_actor = args["actorId"]
+                    .as_str()
+                    .unwrap_or("synthesizer")
+                    .to_string();
                 let supersedes: Vec<String> =
                     sup.variants.iter().map(|v| v.patch_id.clone()).collect();
-                let synth_patch = CausalPatch {
+                let mut synth_patch = CausalPatch {
                     id: synth_id.clone(),
-                    author: args["actorId"].as_str().unwrap_or("synthesizer").to_string(),
+                    author: synth_actor.clone(),
                     intent: args["rationale"]
                         .as_str()
                         .unwrap_or("Synthesize superposition")
@@ -1290,12 +1294,27 @@ impl KetWorkspaceServer {
                         supersedes,
                     }],
                     witnesses: vec![],
-                    principal: None,
-                    signature: None,
+                    principal: Some(Principal {
+                        actor_id: synth_actor.clone(),
+                        actor_type: ActorType::Synthesizer,
+                        delegated_by: "ket-operator".to_string(),
+                        session_id: None,
+                    }),
+                    signature: args["clientSignature"].as_str().map(String::from),
                     read_deps: vec![],
                     removed_witnesses: vec![],
                     human_co_signed: false,
                 };
+                if synth_patch.signature.is_none() {
+                    if self.keys.get(&synth_actor).is_none() {
+                        self.keys.generate_for(&synth_actor)?;
+                    }
+                    if let Some(kp) = self.keys.get(&synth_actor) {
+                        if kp.private_key_b64.is_some() {
+                            sign_patch(&mut synth_patch, kp)?;
+                        }
+                    }
+                }
 
                 self.repo.submit_patch(synth_patch);
                 let report = self.solve_repo();
