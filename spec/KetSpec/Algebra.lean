@@ -28,14 +28,23 @@ def classifyOpPair (a b : GraphOp) : PairRelation :=
     | .mutateBody _ _ _, .renameSymbol _ _ => .commutes
     | .renameSymbol _ _, .changeContract _ _ _ _ => .commutes
     | .changeContract _ _ _ _, .renameSymbol _ _ => .commutes
+    | .renameSymbol _ _, .resolveSuperposition _ _ _ _ _ => .commutes
+    | .resolveSuperposition _ _ _ _ _, .renameSymbol _ _ => .commutes
     | .moveNode _ _, .mutateBody _ _ _ => .commutes
     | .mutateBody _ _ _, .moveNode _ _ => .commutes
     | .moveNode _ _, .changeContract _ _ _ _ => .commutes
     | .changeContract _ _ _ _, .moveNode _ _ => .commutes
+    | .moveNode _ _, .resolveSuperposition _ _ _ _ _ => .commutes
+    | .resolveSuperposition _ _ _ _ _, .moveNode _ _ => .commutes
     | .mutateBody _ _ _, .mutateBody _ _ _ => .superposition
     | .mutateBody _ _ _, .changeContract _ _ _ _ => .superposition
+    | .mutateBody _ _ _, .resolveSuperposition _ _ _ _ _ => .superposition
     | .changeContract _ _ _ _, .mutateBody _ _ _ => .superposition
     | .changeContract _ _ _ _, .changeContract _ _ _ _ => .superposition
+    | .changeContract _ _ _ _, .resolveSuperposition _ _ _ _ _ => .superposition
+    | .resolveSuperposition _ _ _ _ _, .mutateBody _ _ _ => .superposition
+    | .resolveSuperposition _ _ _ _ _, .changeContract _ _ _ _ => .superposition
+    | .resolveSuperposition _ _ _ _ _, .resolveSuperposition _ _ _ _ _ => .superposition
     | _, _ => .structuralConflict
 
 /-- Theorem 1: The commutation / superposition / conflict classification is strictly symmetric. -/
@@ -92,6 +101,16 @@ def applyOp (g : SemanticGraph) : GraphOp → SemanticGraph
     match g.nodes id with
     | some node => g.set id (some { node with moduleName := targetMod })
     | none => g
+  | .resolveSuperposition id unifiedContract unifiedBody unifiedEdges _ =>
+    match g.nodes id with
+    | some node =>
+      g.set id (some {
+        node with
+        contract := unifiedContract,
+        body := unifiedBody,
+        edges := unifiedEdges
+      })
+    | none => g
 
 private def opNextVal (cur : Option SemanticNode) : GraphOp → Option SemanticNode
   | .addNode node => some node
@@ -104,6 +123,13 @@ private def opNextVal (cur : Option SemanticNode) : GraphOp → Option SemanticN
     cur.map (fun node => { node with name := newName })
   | .moveNode _ targetMod =>
     cur.map (fun node => { node with moduleName := targetMod })
+  | .resolveSuperposition _ unifiedContract unifiedBody unifiedEdges _ =>
+    cur.map (fun node => {
+      node with
+      contract := unifiedContract,
+      body := unifiedBody,
+      edges := unifiedEdges
+    })
 
 private theorem set_same_none (g : SemanticGraph) (k : NodeID) (h : g.nodes k = none) :
     g.set k none = g := by
@@ -134,6 +160,11 @@ private theorem applyOp_eq_set (g : SemanticGraph) (op : GraphOp) :
     | none => simp [set_same_none g id h]
     | some node => rfl
   | moveNode id m =>
+    simp only [applyOp, opTargetNodeId, opNextVal]
+    cases h : g.nodes id with
+    | none => simp [set_same_none g id h]
+    | some node => rfl
+  | resolveSuperposition id c b e _ =>
     simp only [applyOp, opTargetNodeId, opNextVal]
     cases h : g.nodes id with
     | none => simp [set_same_none g id h]
@@ -212,6 +243,11 @@ theorem applyOp_commutes (g : SemanticGraph) (a b : GraphOp)
       cases h : g.nodes _ with
       | none => simp [h]
       | some node => simp [SemanticGraph.get_set_same, set_set_same]
+    · -- renameSymbol + resolveSuperposition
+      simp only [applyOp]
+      cases h : g.nodes _ with
+      | none => simp [h]
+      | some node => simp [SemanticGraph.get_set_same, set_set_same]
     · -- moveNode + mutateBody
       simp only [applyOp]
       cases h : g.nodes _ with
@@ -233,6 +269,21 @@ theorem applyOp_commutes (g : SemanticGraph) (a b : GraphOp)
         subst hsame
         rfl
       · cases hcomm
+    · -- moveNode + resolveSuperposition
+      simp only [applyOp]
+      cases h : g.nodes _ with
+      | none => simp [h]
+      | some node => simp [SemanticGraph.get_set_same, set_set_same]
+    · -- resolveSuperposition + renameSymbol
+      simp only [applyOp]
+      cases h : g.nodes _ with
+      | none => simp [h]
+      | some node => simp [SemanticGraph.get_set_same, set_set_same]
+    · -- resolveSuperposition + moveNode
+      simp only [applyOp]
+      cases h : g.nodes _ with
+      | none => simp [h]
+      | some node => simp [SemanticGraph.get_set_same, set_set_same]
 
 /-- Two Superpositions represent the same unordered variant set. -/
 def sameVariantSet (s1 s2 : Superposition) : Prop :=
@@ -306,5 +357,106 @@ theorem applyOps_reverse_eq (g : SemanticGraph) (ops : List GraphOp)
     have h2 : applyOps g (a :: rest) = applyOps (applyOp g a) rest := rfl
     rw [h1, h2]
     exact (applyOps_commute_head g a rest hhead).symm
+
+-- ============================================================================
+-- Resolution Isolation & Namespace-Uniqueness Invariants
+-- ============================================================================
+
+/-- Namespace uniqueness invariant: no two distinct NodeIDs occupy the same (module, name) slot. -/
+def namespaceUnique (g : SemanticGraph) : Prop :=
+  ∀ id1 id2 n1 n2,
+    g.nodes id1 = some n1 →
+    g.nodes id2 = some n2 →
+    n1.moduleName = n2.moduleName →
+    n1.name = n2.name →
+    id1 = id2
+
+/-- Theorem 27: A same-node `resolveSuperposition` NEVER commutes with a concurrent body write. -/
+theorem resolveSuperposition_conflicts_with_mutateBody
+    (id : NodeID) (c : Contract) (b1 b2 : String) (e1 e2 : List Edge) (sup : List PatchID) :
+    classifyOpPair (.resolveSuperposition id c b1 e1 sup) (.mutateBody id b2 e2) = .superposition := by
+  simp [classifyOpPair, opTargetNodeId]
+
+/-- Theorem 28: `removeNode` always preserves `namespaceUnique`. -/
+theorem removeNode_preserves_namespaceUnique (g : SemanticGraph) (target : NodeID)
+    (huniq : namespaceUnique g) :
+    namespaceUnique (applyOp g (.removeNode target)) := by
+  intro id1 id2 n1 n2 h1 h2 hm hn
+  simp only [applyOp, SemanticGraph.set] at h1 h2
+  split at h1
+  · cases h1
+  · split at h2
+    · cases h2
+    · exact huniq id1 id2 n1 n2 h1 h2 hm hn
+
+/-- Theorem 29: `resolveSuperposition` preserves `namespaceUnique` because it never changes `(moduleName, name)`. -/
+theorem resolveSuperposition_preserves_namespaceUnique
+    (g : SemanticGraph) (target : NodeID) (c : Contract) (b : String)
+    (e : List Edge) (sup : List PatchID) (huniq : namespaceUnique g) :
+    namespaceUnique (applyOp g (.resolveSuperposition target c b e sup)) := by
+  intro id1 id2 n1 n2 h1 h2 hm hn
+  simp only [applyOp] at h1 h2
+  cases ht : g.nodes target with
+  | none =>
+    simp [ht] at h1 h2
+    exact huniq id1 id2 n1 n2 h1 h2 hm hn
+  | some orig =>
+    simp only [ht, SemanticGraph.set] at h1 h2
+    by_cases h1t : id1 = target <;> by_cases h2t : id2 = target
+    · exact h1t.trans h2t.symm
+    · simp [h1t] at h1
+      simp [h2t] at h2
+      subst h1
+      exact huniq id1 id2 orig n2 (by rwa [h1t]) h2 hm hn
+    · simp [h1t] at h1
+      simp [h2t] at h2
+      subst h2
+      exact huniq id1 id2 n1 orig h1 (by rwa [h2t]) hm hn
+    · simp [h1t] at h1
+      simp [h2t] at h2
+      exact huniq id1 id2 n1 n2 h1 h2 hm hn
+
+-- ============================================================================
+-- Causal Patch DAG Ancestry (Reachability over Committed Patch History)
+-- ============================================================================
+
+def dagParentsOf (dag : List (PatchID × List PatchID)) (pid : PatchID) : List PatchID :=
+  match dag.find? (fun entry => entry.1 == pid) with
+  | some (_, pars) => pars
+  | none => []
+
+def dagExpandStep (dag : List (PatchID × List PatchID)) (reached : List PatchID) : List PatchID :=
+  let next := (reached.flatMap (dagParentsOf dag)).filter (fun p => !reached.contains p)
+  reached ++ next
+
+def dagReachIterate (dag : List (PatchID × List PatchID)) : Nat → List PatchID → List PatchID
+  | 0, acc => acc
+  | n + 1, acc => dagReachIterate dag n (dagExpandStep dag acc)
+
+/-- Reachable causal ancestors of `start` within `dag`. -/
+def dagAncestors (dag : List (PatchID × List PatchID)) (start : PatchID) : List PatchID :=
+  dagReachIterate dag dag.length (dagParentsOf dag start)
+
+def isDagAncestor (dag : List (PatchID × List PatchID)) (ancestor start : PatchID) : Bool :=
+  (dagAncestors dag start).contains ancestor
+
+private theorem mem_dagExpandStep_of_mem (dag : List (PatchID × List PatchID))
+    (acc : List PatchID) (x : PatchID) (hx : x ∈ acc) :
+    x ∈ dagExpandStep dag acc := by
+  unfold dagExpandStep
+  exact List.mem_append_left _ hx
+
+private theorem mem_dagReachIterate_of_mem (dag : List (PatchID × List PatchID)) :
+    ∀ n acc x, x ∈ acc → x ∈ dagReachIterate dag n acc
+  | 0, _, _, hx => hx
+  | n + 1, acc, x, hx =>
+    mem_dagReachIterate_of_mem dag n (dagExpandStep dag acc) x (mem_dagExpandStep_of_mem dag acc x hx)
+
+/-- Theorem 30 (Direct Parent Reachability): Every direct parent of `start` is guaranteed to be a causal DAG ancestor. -/
+theorem dag_direct_parent_is_ancestor (dag : List (PatchID × List PatchID))
+    (start par : PatchID) (hPar : par ∈ dagParentsOf dag start) :
+    isDagAncestor dag par start = true := by
+  unfold isDagAncestor dagAncestors
+  exact List.elem_eq_true_of_mem (mem_dagReachIterate_of_mem dag dag.length _ par hPar)
 
 end KetSpec

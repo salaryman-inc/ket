@@ -22,7 +22,7 @@ pub use graph::{
 };
 pub use merkle::{MerkleNodeMap, MerkleValue, PersistentMap};
 pub use migration::{BilingualMigrationTracker, BilingualNode, MigrationStatus};
-pub use solver::KetRepo;
+pub use solver::{CausalDag, KetRepo};
 pub use types::*;
 
 #[cfg(test)]
@@ -217,6 +217,8 @@ mod tests {
             Some("https://feat-x.preview.kethub.dev")
         );
 
+        let mut p_hotfix = p_hotfix;
+        p_hotfix.human_co_signed = true;
         mgr.land_in_env("prod", p_hotfix).unwrap();
         let pv_after = mgr.previews.get("feat-x").unwrap();
         assert_eq!(pv_after.base_frontier, "prod@F1");
@@ -238,8 +240,10 @@ mod tests {
 
     #[test]
     fn matches_compiled_lean4_spec_oracle_across_500_randomized_traces() {
-        let oracle = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../spec/.lake/build/bin/spec-oracle.exe");
+        let oracle = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "../../spec/.lake/build/bin/spec-oracle{}",
+            std::env::consts::EXE_SUFFIX
+        ));
         assert!(
             oracle.exists(),
             "Compiled Lean 4 oracle missing at {}",
@@ -262,9 +266,9 @@ mod tests {
         let names = ["alpha", "beta", "gamma"];
         let bodies = ["b1", "b2", "b3"];
 
-        for _ in 0..300 {
+        for _ in 0..350 {
             let gen_op = |rng: &mut dyn FnMut() -> u64| -> (String, GraphOp) {
-                let kind = rng() % 6;
+                let kind = rng() % 7;
                 let nid = nodes[(rng() as usize) % nodes.len()];
                 let m = mods[(rng() as usize) % mods.len()];
                 let nm = names[(rng() as usize) % names.len()];
@@ -309,11 +313,24 @@ mod tests {
                             new_name: nm.to_string(),
                         },
                     ),
-                    _ => (
+                    5 => (
                         format!("MoveNode|{nid}|{m}|_"),
                         GraphOp::MoveNode {
                             node_id: nid.to_string(),
                             target_module: m.to_string(),
+                        },
+                    ),
+                    _ => (
+                        format!("ResolveSuperposition|{nid}|{nm}|{b}"),
+                        GraphOp::ResolveSuperposition {
+                            node_id: nid.to_string(),
+                            unified_contract: Contract {
+                                signature: nm.to_string(),
+                                behavior_tags: vec![],
+                            },
+                            unified_body: b.to_string(),
+                            unified_edges: vec![],
+                            supersedes: vec![],
                         },
                     ),
                 }
@@ -428,12 +445,112 @@ mod tests {
             rust_answers.push(format!("{ok}|{}", names.join(",")));
         }
 
+        for idx in 0..50 {
+            let new_name = names[(next_u64() as usize) % names.len()];
+            let new_mod = mods[(next_u64() as usize) % mods.len()];
+            let new_body = bodies[(next_u64() as usize) % bodies.len()];
+            let new_sig = format!("sig{idx}");
+            let write_tag = match next_u64() % 3 {
+                0 => "MutateBody",
+                1 => "ChangeContract",
+                _ => "ResolveSuperposition",
+            };
+            let write_op = match write_tag {
+                "MutateBody" => GraphOp::MutateBody {
+                    node_id: "n1".to_string(),
+                    new_body: new_body.to_string(),
+                    new_edges: vec![],
+                },
+                "ChangeContract" => GraphOp::ChangeContract {
+                    node_id: "n1".to_string(),
+                    new_contract: Contract {
+                        signature: new_sig.clone(),
+                        behavior_tags: vec![],
+                    },
+                    new_body: new_body.to_string(),
+                    new_edges: vec![],
+                },
+                _ => GraphOp::ResolveSuperposition {
+                    node_id: "n1".to_string(),
+                    unified_contract: Contract {
+                        signature: new_sig.clone(),
+                        behavior_tags: vec![],
+                    },
+                    unified_body: new_body.to_string(),
+                    unified_edges: vec![],
+                    supersedes: vec![],
+                },
+            };
+            let write_spec = if write_tag == "MutateBody" {
+                format!("MutateBody,n1,{new_body},_")
+            } else {
+                format!("{write_tag},n1,{new_sig},{new_body}")
+            };
+            let base_csv = "n1,m1,init1,s0,b0;n2,m2,init2,s0,b0";
+            let ops_csv = format!(
+                "RenameSymbol,n1,{new_name},_;MoveNode,n1,{new_mod},_;{write_spec};MutateBody,n2,{new_body},_"
+            );
+            batch_lines.push(format!("apply-seq|{base_csv}|{ops_csv}|n1,n2"));
+
+            let mut n1 = make_fn("n1", "m1", "init1", "b0");
+            n1.contract.signature = "s0".to_string();
+            let mut n2 = make_fn("n2", "m2", "init2", "b0");
+            n2.contract.signature = "s0".to_string();
+            let base = SemanticGraph::new([n1, n2]);
+            let patches = vec![
+                make_patch(
+                    "p_ren",
+                    "a",
+                    vec![GraphOp::RenameSymbol {
+                        node_id: "n1".to_string(),
+                        new_name: new_name.to_string(),
+                    }],
+                ),
+                make_patch(
+                    "p_mv",
+                    "b",
+                    vec![GraphOp::MoveNode {
+                        node_id: "n1".to_string(),
+                        target_module: new_mod.to_string(),
+                    }],
+                ),
+                make_patch("p_wr", "c", vec![write_op]),
+                make_patch(
+                    "p_n2",
+                    "d",
+                    vec![GraphOp::MutateBody {
+                        node_id: "n2".to_string(),
+                        new_body: new_body.to_string(),
+                        new_edges: vec![],
+                    }],
+                ),
+            ];
+            let fwd = apply_patch_set(&base, &patches);
+            let rev_patches: Vec<CausalPatch> = patches.into_iter().rev().collect();
+            let rev = apply_patch_set(&base, &rev_patches);
+            assert!(fwd.structural_conflicts.is_empty());
+            assert!(fwd.superpositions.is_empty());
+            assert_eq!(fwd.graph.merkle_root_hex(), rev.graph.merkle_root_hex());
+            let render = |g: &SemanticGraph, id: &str| match g.get_node(id) {
+                None => format!("{id}=NONE"),
+                Some(n) => format!(
+                    "{id}={}/{}/{}/{}",
+                    n.module, n.name, n.contract.signature, n.body
+                ),
+            };
+            rust_answers.push(format!(
+                "{};{}",
+                render(&fwd.graph, "n1"),
+                render(&fwd.graph, "n2")
+            ));
+        }
+
         let mut child = Command::new(&oracle)
             .arg("batch-oracle")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
-            .expect("spawn spec-oracle.exe");
+            .expect("spawn spec-oracle");
         child
             .stdin
             .as_mut()
@@ -450,7 +567,7 @@ mod tests {
             .filter(|l| !l.is_empty())
             .collect();
 
-        assert_eq!(lean_lines.len(), 500);
+        assert_eq!(lean_lines.len(), 600);
         for (i, (r, l)) in rust_answers.iter().zip(lean_lines.iter()).enumerate() {
             assert_eq!(
                 r, l,
@@ -546,5 +663,751 @@ mod tests {
         let selected = res.graph.select_affected_witnesses(&changed, &witnesses);
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0].id, "w_100");
+    }
+
+    #[test]
+    fn merkle_diff_reports_exact_changed_keys_across_leaf_and_branch_splits() {
+        let base = SemanticGraph::new([make_fn("fn_x", "m", "x", "1")]);
+        let mut with_y = base.clone();
+        with_y.upsert_node(make_fn("fn_y", "other", "y", "2"));
+
+        assert_eq!(
+            base.diff_node_ids(&with_y),
+            std::iter::once("fn_y".to_string()).collect()
+        );
+        assert_eq!(
+            base.dirty_modules(&with_y),
+            std::iter::once("other".to_string()).collect()
+        );
+        assert_eq!(
+            with_y.diff_node_ids(&base),
+            std::iter::once("fn_y".to_string()).collect()
+        );
+
+        let mut modified_both = with_y;
+        modified_both.upsert_node(make_fn("fn_x", "m", "x", "99"));
+        assert_eq!(
+            base.diff_node_ids(&modified_both),
+            ["fn_x".to_string(), "fn_y".to_string()]
+                .into_iter()
+                .collect()
+        );
+    }
+
+    #[test]
+    fn resolve_superposition_conflicts_with_fresh_write_and_preserves_uncontested_sibling_ops() {
+        let base = SemanticGraph::new([
+            make_fn("x", "m", "x", "0"),
+            make_fn("y", "m", "y", "0"),
+        ]);
+        let mutate_x_one = GraphOp::MutateBody {
+            node_id: "x".to_string(),
+            new_body: "1".to_string(),
+            new_edges: vec![],
+        };
+        let mutate_y_nine = GraphOp::MutateBody {
+            node_id: "y".to_string(),
+            new_body: "9".to_string(),
+            new_edges: vec![],
+        };
+        let mutate_x_two = GraphOp::MutateBody {
+            node_id: "x".to_string(),
+            new_body: "2".to_string(),
+            new_edges: vec![],
+        };
+        let resolve_x = GraphOp::ResolveSuperposition {
+            node_id: "x".to_string(),
+            unified_contract: Contract::default(),
+            unified_body: "3".to_string(),
+            unified_edges: vec![],
+            supersedes: vec!["A".to_string(), "B".to_string()],
+        };
+        let concurrent_x = GraphOp::MutateBody {
+            node_id: "x".to_string(),
+            new_body: "4".to_string(),
+            new_edges: vec![],
+        };
+
+        assert_eq!(
+            classify_op_pair(&resolve_x, &concurrent_x),
+            PairRelation::Superposition
+        );
+        assert_eq!(
+            classify_op_pair(&resolve_x, &resolve_x),
+            PairRelation::Superposition
+        );
+
+        let patch_a = make_patch("A", "a", vec![mutate_x_one, mutate_y_nine]);
+        let patch_b = make_patch("B", "b", vec![mutate_x_two]);
+        let patch_r = make_patch("R", "r", vec![resolve_x]);
+        let patch_c = make_patch("C", "c", vec![concurrent_x]);
+
+        let ab = apply_patch_set(
+            &base,
+            &[patch_a.clone(), patch_b.clone(), patch_r.clone(), patch_c.clone()],
+        );
+        let ba = apply_patch_set(
+            &base,
+            &[patch_a.clone(), patch_b.clone(), patch_c, patch_r.clone()],
+        );
+        assert_eq!(ab.superpositions.len(), 1);
+        assert_eq!(ba.superpositions.len(), 1);
+        assert_eq!(ab.graph, ba.graph);
+
+        let mut repo = KetRepo::new(base, vec![]);
+        repo.submit_patch(patch_a);
+        repo.submit_patch(patch_b);
+        assert_eq!(repo.solve(None).active_superpositions.len(), 1);
+        repo.submit_patch(patch_r);
+        let resolved = repo.solve(None);
+        assert!(resolved.active_superpositions.is_empty());
+        assert_eq!(repo.graph.get_node("x").unwrap().body, "3");
+        assert_eq!(repo.graph.get_node("y").unwrap().body, "9");
+    }
+
+    #[test]
+    fn rejects_namespace_collisions_across_adds_renames_and_moves() {
+        let mut dup_v = make_fn("v", "m", "u", "2");
+        dup_v.name = "u".to_string();
+        let mut add_repo = KetRepo::new(SemanticGraph::default(), vec![]);
+        add_repo.submit_patch(make_patch(
+            "p_add_1",
+            "a",
+            vec![GraphOp::AddNode {
+                node: make_fn("u", "m", "u", "1"),
+            }],
+        ));
+        add_repo.submit_patch(make_patch(
+            "p_add_2",
+            "b",
+            vec![GraphOp::AddNode { node: dup_v }],
+        ));
+        let add_report = add_repo.solve(None);
+        assert!(add_report.advanced_patch_ids.is_empty());
+        assert_eq!(add_repo.graph.find_by_name("u").len(), 0);
+
+        let base = SemanticGraph::new([
+            make_fn("fn_a", "pay", "charge", "1"),
+            make_fn("fn_b", "pay", "other", "2"),
+            make_fn("fn_r", "refunds", "charge", "3"),
+        ]);
+
+        let mut ren_add = KetRepo::new(base.clone(), vec![]);
+        ren_add.submit_patch(make_patch(
+            "p_ren",
+            "a",
+            vec![GraphOp::RenameSymbol {
+                node_id: "fn_a".to_string(),
+                new_name: "refund".to_string(),
+            }],
+        ));
+        ren_add.submit_patch(make_patch(
+            "p_add",
+            "b",
+            vec![GraphOp::AddNode {
+                node: make_fn("fn_new", "pay", "refund", "4"),
+            }],
+        ));
+        assert!(ren_add.solve(None).advanced_patch_ids.is_empty());
+
+        let mut move_repo = KetRepo::new(base.clone(), vec![]);
+        move_repo.submit_patch(make_patch(
+            "p_mv",
+            "a",
+            vec![GraphOp::MoveNode {
+                node_id: "fn_a".to_string(),
+                target_module: "refunds".to_string(),
+            }],
+        ));
+        assert!(move_repo.solve(None).advanced_patch_ids.is_empty());
+
+        let mut dual_ren = KetRepo::new(base, vec![]);
+        dual_ren.submit_patch(make_patch(
+            "p1",
+            "a",
+            vec![GraphOp::RenameSymbol {
+                node_id: "fn_a".to_string(),
+                new_name: "dup".to_string(),
+            }],
+        ));
+        dual_ren.submit_patch(make_patch(
+            "p2",
+            "b",
+            vec![GraphOp::RenameSymbol {
+                node_id: "fn_b".to_string(),
+                new_name: "dup".to_string(),
+            }],
+        ));
+        assert!(dual_ren.solve(None).advanced_patch_ids.is_empty());
+    }
+
+    #[test]
+    fn partial_advance_never_commits_dangling_references() {
+        let base = SemanticGraph::new([
+            make_fn("x", "m", "x", "1"),
+            make_fn("y", "m", "y", "@{z}()"),
+            make_fn("z", "m", "z", "2"),
+        ]);
+        let patch_a = make_patch(
+            "A",
+            "a",
+            vec![GraphOp::ChangeContract {
+                node_id: "x".to_string(),
+                new_contract: Contract {
+                    signature: "() => string".to_string(),
+                    behavior_tags: vec![],
+                },
+                new_body: "'1'".to_string(),
+                new_edges: vec![],
+            }],
+        );
+        let mut patch_b = make_patch(
+            "B",
+            "b",
+            vec![GraphOp::MutateBody {
+                node_id: "y".to_string(),
+                new_body: "3".to_string(),
+                new_edges: vec![],
+            }],
+        );
+        patch_b.assumes.push(base.assume_contract("x").unwrap());
+        let mut patch_c = make_patch(
+            "C",
+            "c",
+            vec![GraphOp::RemoveNode {
+                node_id: "z".to_string(),
+            }],
+        );
+        patch_c.assumes.push(base.assume_contract("y").unwrap());
+
+        let mut repo = KetRepo::new(base, vec![]);
+        repo.submit_patch(patch_a);
+        repo.submit_patch(patch_b);
+        repo.submit_patch(patch_c);
+        let report = repo.solve(None);
+        assert_eq!(report.advanced_patch_ids, vec!["A"]);
+        let node_y = repo.graph.get_node("y").unwrap();
+        assert!(resolve_template(&node_y.body, &repo.graph, Some(node_y)).is_ok());
+        assert!(repo.graph.get_node("z").is_some());
+
+        let dep_base = SemanticGraph::new([
+            make_fn("fn_a", "m", "a", "1"),
+            make_fn("fn_util", "m", "util", "1"),
+        ]);
+        let mut held = make_patch(
+            "p_held",
+            "a",
+            vec![
+                GraphOp::AddNode {
+                    node: make_fn("fn_x", "m", "x", "1"),
+                },
+                GraphOp::RenameSymbol {
+                    node_id: "fn_a".to_string(),
+                    new_name: "a2".to_string(),
+                },
+            ],
+        );
+        held.assumes.push(Assumption::Contract {
+            node_id: "fn_util".to_string(),
+            expected_contract_hash: "stale".to_string(),
+            expected_summary: "old".to_string(),
+        });
+        let dependent = make_patch(
+            "p_dependent",
+            "b",
+            vec![GraphOp::MutateBody {
+                node_id: "fn_a".to_string(),
+                new_body: "export function @{self}() { return @{fn_x}(); }".to_string(),
+                new_edges: vec![],
+            }],
+        );
+        let mut dep_repo = KetRepo::new(dep_base, vec![]);
+        dep_repo.submit_patch(held);
+        dep_repo.submit_patch(dependent);
+        let dep_report = dep_repo.solve(None);
+        assert!(dep_report.advanced_patch_ids.is_empty());
+        let node_a = dep_repo.graph.get_node("fn_a").unwrap();
+        assert!(resolve_template(&node_a.body, &dep_repo.graph, Some(node_a)).is_ok());
+    }
+
+    #[test]
+    fn query_assumptions_couple_with_writers_independent_of_submission_order() {
+        let base = SemanticGraph::new([make_fn("summary", "other", "summary", "0")]);
+        let mut reader = make_patch(
+            "A",
+            "a",
+            vec![GraphOp::MutateBody {
+                node_id: "summary".to_string(),
+                new_body: "empty".to_string(),
+                new_edges: vec![],
+            }],
+        );
+        reader
+            .assumes
+            .push(base.assume_query(QueryKind::ModuleNodes, "m"));
+        let writer = make_patch(
+            "B",
+            "b",
+            vec![GraphOp::AddNode {
+                node: make_fn("x", "m", "x", "1"),
+            }],
+        );
+
+        let mut ab = KetRepo::new(base.clone(), vec![]);
+        ab.submit_patch(reader.clone());
+        ab.submit_patch(writer.clone());
+        let rep_ab = ab.solve(None);
+        assert_eq!(rep_ab.advanced_patch_ids, vec!["B"]);
+        assert_eq!(rep_ab.still_pending_patch_ids, vec!["A"]);
+
+        let mut ba = KetRepo::new(base, vec![]);
+        ba.submit_patch(writer);
+        ba.submit_patch(reader);
+        let rep_ba = ba.solve(None);
+        assert_eq!(rep_ba.advanced_patch_ids, vec!["B"]);
+        assert_eq!(rep_ba.still_pending_patch_ids, vec!["A"]);
+    }
+
+    #[test]
+    fn rejects_concurrent_delete_vs_edge_caller_without_template_token() {
+        let base = SemanticGraph::new([
+            make_fn("fn_helper", "m", "helper", "export function @{self}() { return 1; }"),
+            make_fn("fn_main", "m", "main", "export function @{self}() { return 0; }"),
+        ]);
+        let mut repo = KetRepo::new(base, vec![]);
+        repo.submit_patch(make_patch(
+            "p_del",
+            "a",
+            vec![GraphOp::RemoveNode {
+                node_id: "fn_helper".to_string(),
+            }],
+        ));
+        repo.submit_patch(make_patch(
+            "p_call",
+            "b",
+            vec![GraphOp::MutateBody {
+                node_id: "fn_main".to_string(),
+                new_body: "export function @{self}() { return helper(); }".to_string(),
+                new_edges: vec![Edge {
+                    to: "fn_helper".to_string(),
+                    kind: EdgeKind::Calls,
+                }],
+            }],
+        ));
+        let report = repo.solve(None);
+        assert!(report.advanced_patch_ids.is_empty());
+        assert!(repo.graph.get_node("fn_helper").is_some());
+        assert_eq!(
+            report.components[0].outcome,
+            ComponentOutcome::StructuralConflict
+        );
+    }
+
+    #[test]
+    fn shared_read_assumptions_do_not_stall_unrelated_edits_behind_superposition() {
+        let base = SemanticGraph::new([
+            make_fn("fn_a", "m", "a", "1"),
+            make_fn("fn_b", "m", "b", "1"),
+            make_fn("fn_util", "m", "util", "1"),
+        ]);
+        let util_assumption = base.assume_contract("fn_util").unwrap();
+        let mut p1 = make_patch(
+            "p1",
+            "a",
+            vec![GraphOp::MutateBody {
+                node_id: "fn_a".to_string(),
+                new_body: "2".to_string(),
+                new_edges: vec![],
+            }],
+        );
+        p1.assumes.push(util_assumption.clone());
+        let p2 = make_patch(
+            "p2",
+            "b",
+            vec![GraphOp::MutateBody {
+                node_id: "fn_a".to_string(),
+                new_body: "3".to_string(),
+                new_edges: vec![],
+            }],
+        );
+        let mut p3 = make_patch(
+            "p3_unrelated",
+            "c",
+            vec![GraphOp::MutateBody {
+                node_id: "fn_b".to_string(),
+                new_body: "4".to_string(),
+                new_edges: vec![],
+            }],
+        );
+        p3.assumes.push(util_assumption);
+
+        let mut repo = KetRepo::new(base, vec![]);
+        repo.submit_patch(p1);
+        repo.submit_patch(p2);
+        repo.submit_patch(p3);
+        let report = repo.solve(None);
+        assert_eq!(report.advanced_patch_ids, vec!["p3_unrelated"]);
+        assert_eq!(repo.graph.get_node("fn_b").unwrap().body, "4");
+        assert_eq!(report.active_superpositions.len(), 1);
+    }
+
+    #[test]
+    fn add_node_rejects_existing_and_tombstoned_ids_and_allocates_unique_ids() {
+        let mut graph = SemanticGraph::new([make_fn("fn_a", "m", "a", "1")]);
+        let overwrite = GraphOp::AddNode {
+            node: make_fn("fn_a", "m", "hijacked", "2"),
+        };
+        assert!(graph.apply_op(&overwrite).is_err());
+        assert_eq!(graph.get_node("fn_a").unwrap().name, "a");
+
+        graph
+            .apply_op(&GraphOp::RemoveNode {
+                node_id: "fn_a".to_string(),
+            })
+            .unwrap();
+        assert!(graph.is_tombstoned("fn_a"));
+        assert!(graph
+            .apply_op(&GraphOp::AddNode {
+                node: make_fn("fn_a", "m", "resurrected", "3"),
+            })
+            .is_err());
+
+        let first = graph.allocate_unique_id("fn", "m", "g");
+        let second = graph.allocate_unique_id("fn", "m", "g");
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn stale_base_write_forms_superposition_while_deliberate_f1_write_advances() {
+        let base = SemanticGraph::new([
+            make_fn("fn_a", "m", "a", "1"),
+            make_fn("fn_b", "m", "b", "1"),
+        ]);
+        let mut repo = KetRepo::new(base, vec![]);
+        repo.submit_patch(make_patch(
+            "p_first",
+            "a",
+            vec![GraphOp::MutateBody {
+                node_id: "fn_a".to_string(),
+                new_body: "2".to_string(),
+                new_edges: vec![],
+            }],
+        ));
+        assert_eq!(repo.solve(None).new_frontier, "F1");
+
+        let stale = make_patch(
+            "p_stale_f0",
+            "b",
+            vec![GraphOp::MutateBody {
+                node_id: "fn_a".to_string(),
+                new_body: "3".to_string(),
+                new_edges: vec![],
+            }],
+        );
+        repo.submit_patch(stale);
+        let stale_report = repo.solve(None);
+        assert!(stale_report.advanced_patch_ids.is_empty());
+        assert_eq!(stale_report.active_superpositions.len(), 1);
+        assert_eq!(repo.graph.get_node("fn_a").unwrap().body, "2");
+
+        repo.withdraw_patch("p_stale_f0");
+        let mut deliberate = make_patch(
+            "p_fresh_f1",
+            "b",
+            vec![GraphOp::MutateBody {
+                node_id: "fn_a".to_string(),
+                new_body: "3".to_string(),
+                new_edges: vec![],
+            }],
+        );
+        deliberate.base_frontier = "F1".to_string();
+        repo.submit_patch(deliberate);
+        let fresh_report = repo.solve(None);
+        assert_eq!(fresh_report.advanced_patch_ids, vec!["p_fresh_f1"]);
+        assert_eq!(repo.graph.get_node("fn_a").unwrap().body, "3");
+
+        let mut contract_break = make_patch(
+            "p_break",
+            "a",
+            vec![GraphOp::ChangeContract {
+                node_id: "fn_a".to_string(),
+                new_contract: Contract {
+                    signature: "export function a(x: number)".to_string(),
+                    behavior_tags: vec![],
+                },
+                new_body: "4".to_string(),
+                new_edges: vec![],
+            }],
+        );
+        contract_break.base_frontier = "F2".to_string();
+        repo.submit_patch(contract_break);
+        assert_eq!(repo.solve(None).new_frontier, "F3");
+
+        let mut stale_reader = make_patch(
+            "p_reader_f2",
+            "c",
+            vec![GraphOp::MutateBody {
+                node_id: "fn_b".to_string(),
+                new_body: "calls a()".to_string(),
+                new_edges: vec![],
+            }],
+        );
+        stale_reader.base_frontier = "F2".to_string();
+        stale_reader.read_deps = vec!["fn_a".to_string()];
+        repo.submit_patch(stale_reader);
+        let dep_report = repo.solve(None);
+        assert!(dep_report.advanced_patch_ids.is_empty());
+        assert_eq!(dep_report.active_causal_conflicts.len(), 1);
+    }
+
+    #[test]
+    fn sequential_environment_history_materializes_promotes_and_creates_clean_previews() {
+        let base = SemanticGraph::new([make_fn("fn_a", "m", "a", "1")]);
+        let mut mgr = EnvironmentManager::new(base.clone());
+        mgr.land_in_env(
+            "dev",
+            make_patch(
+                "p1",
+                "a",
+                vec![GraphOp::MutateBody {
+                    node_id: "fn_a".to_string(),
+                    new_body: "2".to_string(),
+                    new_edges: vec![],
+                }],
+            ),
+        )
+        .unwrap();
+        mgr.land_in_env(
+            "dev",
+            make_patch(
+                "p2",
+                "b",
+                vec![GraphOp::MutateBody {
+                    node_id: "fn_a".to_string(),
+                    new_body: "3".to_string(),
+                    new_edges: vec![],
+                }],
+            ),
+        )
+        .unwrap();
+        let staging = mgr.promote_env("dev", "staging").unwrap();
+        let mat = mgr.materialize_graph(&staging.patch_ids).unwrap();
+        assert_eq!(mat.get_node("fn_a").unwrap().body, "3");
+
+        mgr.record_patch(make_patch(
+            "p_feat",
+            "c",
+            vec![GraphOp::AddNode {
+                node: make_fn("fn_feat", "m", "feat", "4"),
+            }],
+        ));
+        let pv = mgr
+            .create_preview("feat", "c", "staging", vec!["p_feat".to_string()])
+            .unwrap();
+        assert!(pv.clean);
+        assert_eq!(pv.conflict_count, 0);
+
+        let mut mgr2 = EnvironmentManager::new(base);
+        mgr2.land_in_env(
+            "dev",
+            make_patch(
+                "p_add",
+                "a",
+                vec![GraphOp::AddNode {
+                    node: make_fn("fn_new", "m", "fresh", "1"),
+                }],
+            ),
+        )
+        .unwrap();
+        mgr2.land_in_env(
+            "dev",
+            make_patch(
+                "p_edit",
+                "b",
+                vec![GraphOp::MutateBody {
+                    node_id: "fn_new".to_string(),
+                    new_body: "2".to_string(),
+                    new_edges: vec![],
+                }],
+            ),
+        )
+        .unwrap();
+        let promoted = mgr2.promote_env("dev", "staging").unwrap();
+        let mat2 = mgr2.materialize_graph(&promoted.patch_ids).unwrap();
+        assert_eq!(mat2.get_node("fn_new").unwrap().body, "2");
+    }
+
+    #[test]
+    fn select_affected_witnesses_always_includes_global_witnesses_on_change() {
+        let graph = SemanticGraph::new([make_fn("fn_a", "m", "a", "1")]);
+        let witnesses = vec![
+            Witness {
+                id: "w_global".to_string(),
+                description: "global invariant".to_string(),
+                target_nodes: vec![],
+                code: "assert(true)".to_string(),
+            },
+            Witness {
+                id: "w_other".to_string(),
+                description: "unrelated target".to_string(),
+                target_nodes: vec!["fn_other".to_string()],
+                code: "assert(true)".to_string(),
+            },
+        ];
+        let mut changed = std::collections::BTreeSet::new();
+        changed.insert("fn_a".to_string());
+        let selected = graph.select_affected_witnesses(&changed, &witnesses);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].id, "w_global");
+    }
+
+    #[test]
+    fn environments_block_unapproved_prod_land_and_preview_self_approval() {
+        let base = SemanticGraph::new([make_fn("fn_a", "m", "a", "1")]);
+        let mut mgr = EnvironmentManager::new(base);
+        let p = make_patch(
+            "p_direct",
+            "agent-1",
+            vec![GraphOp::MutateBody {
+                node_id: "fn_a".to_string(),
+                new_body: "2".to_string(),
+                new_edges: vec![],
+            }],
+        );
+        assert!(mgr.land_in_env("prod", p.clone()).is_err());
+        assert!(mgr.environments["prod"].patch_ids.is_empty());
+
+        mgr.record_patch(p);
+        let _ = mgr
+            .create_preview("pv1", "agent-1", "prod", vec!["p_direct".to_string()])
+            .unwrap();
+        assert!(mgr.approve_preview("pv1", "agent-1").is_err());
+        assert!(mgr.promote_preview("pv1", "prod", "agent-1").is_err());
+
+        mgr.approve_preview("pv1", "human-reviewer").unwrap();
+        let prod = mgr.promote_preview("pv1", "prod", "human-reviewer").unwrap();
+        assert_eq!(prod.patch_ids, vec!["p_direct"]);
+    }
+
+    #[test]
+    fn persistent_set_indexes_preserve_snapshot_isolation_on_large_single_module() {
+        let mut nodes = Vec::with_capacity(2_000);
+        nodes.push(make_fn("fn_hub", "mono", "hub", "return 0;"));
+        for i in 0..1_999 {
+            let mut n = make_fn(&format!("fn_{i}"), "mono", &format!("f_{i}"), "return @{fn_hub};");
+            n.edges.push(Edge {
+                to: "fn_hub".to_string(),
+                kind: EdgeKind::Calls,
+            });
+            nodes.push(n);
+        }
+        let base = SemanticGraph::new(nodes);
+        let mut next = base.clone();
+        next.upsert_node(make_fn("fn_new", "mono", "brand_new", "return 1;"));
+        next.remove_node("fn_0");
+
+        assert_eq!(base.get_nodes_by_module("mono").len(), 2_000);
+        assert_eq!(next.get_nodes_by_module("mono").len(), 2_000);
+        assert!(base.get_node("fn_0").is_some());
+        assert!(next.get_node("fn_0").is_none());
+        assert!(base.get_node("fn_new").is_none());
+        assert!(next.get_node("fn_new").is_some());
+        assert_eq!(base.incoming_referrers("fn_hub").len(), 1_999);
+        assert_eq!(next.incoming_referrers("fn_hub").len(), 1_998);
+    }
+
+    #[test]
+    fn causal_dag_detects_stale_branch_writes_across_cold_checkpoint_and_matches_lean_oracle() {
+        let mut dag = CausalDag::default();
+        let p1 = make_patch(
+            "p1",
+            "a",
+            vec![GraphOp::MutateBody {
+                node_id: "fn_a".to_string(),
+                new_body: "v1".to_string(),
+                new_edges: vec![],
+            }],
+        );
+        let mut p2 = make_patch(
+            "p2",
+            "b",
+            vec![GraphOp::MutateBody {
+                node_id: "fn_a".to_string(),
+                new_body: "v2".to_string(),
+                new_edges: vec![],
+            }],
+        );
+        p2.parents = vec!["p1".to_string()];
+        let mut p3_branch = make_patch(
+            "p3",
+            "c",
+            vec![GraphOp::MutateBody {
+                node_id: "fn_b".to_string(),
+                new_body: "v3".to_string(),
+                new_edges: vec![],
+            }],
+        );
+        p3_branch.parents = vec!["p1".to_string()];
+
+        dag.record_committed(&p1);
+        dag.record_committed(&p2);
+        dag.record_committed(&p3_branch);
+
+        assert!(dag.is_ancestor("p1", &["p2".to_string()]));
+        assert!(dag.is_ancestor("p1", &["p3".to_string()]));
+        assert!(!dag.is_ancestor("p2", &["p3".to_string()]));
+
+        let mut stale_on_p3 = make_patch(
+            "p4_stale",
+            "d",
+            vec![GraphOp::MutateBody {
+                node_id: "fn_a".to_string(),
+                new_body: "v4".to_string(),
+                new_edges: vec![],
+            }],
+        );
+        stale_on_p3.base_frontier = "F3".to_string();
+        stale_on_p3.parents = vec!["p3".to_string()];
+        assert!(dag
+            .concurrent_body_writer("fn_a", &stale_on_p3, "F3")
+            .is_some());
+
+        let mut descendant = stale_on_p3;
+        descendant.id = "p5_desc".to_string();
+        descendant.parents = vec!["p2".to_string(), "p3".to_string()];
+        assert!(dag
+            .concurrent_body_writer("fn_a", &descendant, "F3")
+            .is_none());
+
+        let oracle = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "../../spec/.lake/build/bin/spec-oracle{}",
+            std::env::consts::EXE_SUFFIX
+        ));
+        let lines = [
+            "dag-ancestor|p1;p2:p1;p3:p1;p4:p2,p3|p1|p4",
+            "dag-ancestor|p1;p2:p1;p3:p1;p4:p2,p3|p2|p3",
+            "dag-ancestor|p1;p2:p1;p3:p1;p4:p2,p3|p2|p4",
+        ];
+        let mut child = Command::new(&oracle)
+            .arg("batch-oracle")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(lines.join("\n").as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let lean_ans: Vec<String> = String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        assert_eq!(lean_ans, vec!["true", "false", "true"]);
     }
 }

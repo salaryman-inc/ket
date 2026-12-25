@@ -1,11 +1,13 @@
 use crate::registry::{
     BoundSymbol, LanguageAdapter, LanguageBindRequest, LanguageBindResult, LanguageIngestOutput,
 };
+use crate::sandbox::{run_sandboxed_witness, DEFAULT_WITNESS_TIMEOUT};
 use crate::tauri_bridge::extract_tauri_invoke_calls;
+use crate::ts_scope::{bind_ts_body_scoped, render_ts_template_capture_safe};
 use ket_core::{
     resolve_template, Contract, Edge, EdgeKind, ExternalImport, GraphOp, ModuleName, NodeId,
     NodeKind, ProjectedAsset, ProjectedModule, SemanticGraph, SemanticNode, VerificationResult,
-    VerificationTimings, Witness,
+    VerificationTimings, Witness, WitnessResult,
 };
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
@@ -36,18 +38,7 @@ const SKIP_DIRS: &[&str] = &[
 
 const ASSET_EXTS: &[&str] = &[
     ".css", ".scss", ".json", ".mdx", ".md", ".svg", ".sql", ".txt", ".yml", ".yaml", ".toml",
-    ".mjs", ".cjs", ".env",
-];
-
-const TS_KEYWORDS: &[&str] = &[
-    "as", "async", "await", "boolean", "break", "case", "catch", "class", "const", "continue",
-    "declare", "default", "delete", "do", "else", "enum", "export", "extends", "false", "finally",
-    "for", "from", "function", "if", "implements", "import", "in", "instanceof", "interface",
-    "let", "new", "null", "number", "object", "of", "private", "protected", "public", "readonly",
-    "return", "static", "string", "super", "switch", "this", "throw", "true", "try", "type",
-    "typeof", "undefined", "unknown", "var", "void", "while", "yield", "Promise", "Error", "Math",
-    "Array", "Record", "Set", "Map", "JSON", "Object", "String", "Number", "Boolean", "Date",
-    "console",
+    ".mjs", ".cjs", ".js", ".env",
 ];
 
 #[derive(Debug, Clone)]
@@ -238,6 +229,7 @@ pub(crate) fn parse_ts_with_oxc(file_name: &str, source: &str) -> ParsedTsFile {
         .directives
         .last()
         .map_or(0, |d| d.span.end as usize);
+    let mut pending_trivia: Vec<&str> = Vec::new();
     let mut seq = 0i64;
 
     for stmt in &program.body {
@@ -245,53 +237,61 @@ pub(crate) fn parse_ts_with_oxc(file_name: &str, source: &str) -> ParsedTsFile {
         let s_start = sp.start as usize;
         let s_end = sp.end as usize;
 
+        for &(cs, ce) in &comments {
+            if cs >= prev_stmt_end && ce <= s_start {
+                pending_trivia.push(&source[cs..ce]);
+            }
+        }
+
         if let Statement::ImportDeclaration(imp) = stmt {
             let spec = imp.source.value.as_str().to_string();
             let is_type_only = imp.import_kind.is_type();
             if let Some(ref specs) = imp.specifiers {
-                for sp_item in specs {
-                    match sp_item {
-                        ImportDeclarationSpecifier::ImportDefaultSpecifier(d) => {
-                            let local = d.local.name.as_str().to_string();
-                            out.imports.push(ParsedTsImport {
-                                specifier: spec.clone(),
-                                local_name: local.clone(),
-                                imported_name: "default".to_string(),
-                                clause: local,
-                                is_type_only,
-                            });
-                        }
-                        ImportDeclarationSpecifier::ImportNamespaceSpecifier(ns) => {
-                            let local = ns.local.name.as_str().to_string();
-                            out.imports.push(ParsedTsImport {
-                                specifier: spec.clone(),
-                                local_name: local.clone(),
-                                imported_name: "*".to_string(),
-                                clause: format!("* as {local}"),
-                                is_type_only,
-                            });
-                        }
-                        ImportDeclarationSpecifier::ImportSpecifier(named) => {
-                            let imported = named.imported.name().as_str().to_string();
-                            let local = named.local.name.as_str().to_string();
-                            let clause = if imported == local {
-                                format!("{{ {local} }}")
-                            } else {
-                                format!("{{ {imported} as {local} }}")
-                            };
-                            out.imports.push(ParsedTsImport {
-                                specifier: spec.clone(),
-                                local_name: local,
-                                imported_name: imported,
-                                clause,
-                                is_type_only: is_type_only || named.import_kind.is_type(),
-                            });
+                if !specs.is_empty() {
+                    for sp_item in specs {
+                        match sp_item {
+                            ImportDeclarationSpecifier::ImportDefaultSpecifier(d) => {
+                                let local = d.local.name.as_str().to_string();
+                                out.imports.push(ParsedTsImport {
+                                    specifier: spec.clone(),
+                                    local_name: local.clone(),
+                                    imported_name: "default".to_string(),
+                                    clause: local,
+                                    is_type_only,
+                                });
+                            }
+                            ImportDeclarationSpecifier::ImportNamespaceSpecifier(ns) => {
+                                let local = ns.local.name.as_str().to_string();
+                                out.imports.push(ParsedTsImport {
+                                    specifier: spec.clone(),
+                                    local_name: local.clone(),
+                                    imported_name: "*".to_string(),
+                                    clause: format!("* as {local}"),
+                                    is_type_only,
+                                });
+                            }
+                            ImportDeclarationSpecifier::ImportSpecifier(named) => {
+                                let imported = named.imported.name().as_str().to_string();
+                                let local = named.local.name.as_str().to_string();
+                                let clause = if imported == local {
+                                    format!("{{ {local} }}")
+                                } else {
+                                    format!("{{ {imported} as {local} }}")
+                                };
+                                out.imports.push(ParsedTsImport {
+                                    specifier: spec.clone(),
+                                    local_name: local,
+                                    imported_name: imported,
+                                    clause,
+                                    is_type_only: is_type_only || named.import_kind.is_type(),
+                                });
+                            }
                         }
                     }
+                    prev_stmt_end = s_end;
+                    continue;
                 }
             }
-            prev_stmt_end = s_end;
-            continue;
         }
 
         let extracted = match stmt {
@@ -344,32 +344,105 @@ pub(crate) fn parse_ts_with_oxc(file_name: &str, source: &str) -> ParsedTsFile {
             _ => None,
         };
 
-        if let Some((kind, name, exported, is_default_export)) = extracted {
-            seq += 1;
-            let trivia_parts: Vec<&str> = comments
-                .iter()
-                .filter(|&&(cs, ce)| cs >= prev_stmt_end && ce <= s_start)
-                .map(|&(cs, ce)| &source[cs..ce])
-                .collect();
-            let leading_trivia = if trivia_parts.is_empty() {
-                None
-            } else {
-                Some(trivia_parts.join("\n"))
-            };
-            out.decls.push(ParsedTsDecl {
-                kind,
-                name,
-                exported,
-                is_default_export,
-                text: source[s_start..s_end].to_string(),
-                leading_trivia,
-                order_rank: seq * 100,
-            });
-        }
+        seq += 1;
+        let leading_trivia = if pending_trivia.is_empty() {
+            None
+        } else {
+            let joined = pending_trivia.join("\n");
+            pending_trivia.clear();
+            Some(joined)
+        };
+        let (kind, name, exported, is_default_export) = extracted.unwrap_or_else(|| {
+            let is_exp = matches!(
+                stmt,
+                Statement::ExportNamedDeclaration(_)
+                    | Statement::ExportAllDeclaration(_)
+                    | Statement::ExportDefaultDeclaration(_)
+            );
+            (NodeKind::Statement, format!("__stmt_{seq}__"), is_exp, false)
+        });
+        out.decls.push(ParsedTsDecl {
+            kind,
+            name,
+            exported,
+            is_default_export,
+            text: source[s_start..s_end].to_string(),
+            leading_trivia,
+            order_rank: seq * 100,
+        });
         prev_stmt_end = s_end;
     }
 
     out
+}
+
+pub(crate) fn extract_ts_signature(kind: &NodeKind, template_body: &str) -> String {
+    if matches!(kind, NodeKind::Type) {
+        return template_body
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
+    let bytes = template_body.as_bytes();
+    let mut depth_paren = 0usize;
+    let mut depth_angle = 0usize;
+    let mut depth_bracket = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let ch = bytes[i];
+        if ch == b'@' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+            if let Some(rel) = template_body[i + 2..].find('}') {
+                i = i + 2 + rel + 1;
+                continue;
+            }
+        }
+        if ch == b'"' || ch == b'\'' || ch == b'`' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == ch {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if ch == b'(' {
+            depth_paren += 1;
+        } else if ch == b')' {
+            depth_paren = depth_paren.saturating_sub(1);
+        } else if ch == b'[' {
+            depth_bracket += 1;
+        } else if ch == b']' {
+            depth_bracket = depth_bracket.saturating_sub(1);
+        } else if ch == b'<' {
+            depth_angle += 1;
+        } else if ch == b'>' && (i == 0 || bytes[i - 1] != b'=') {
+            depth_angle = depth_angle.saturating_sub(1);
+        } else if (ch == b'{' || ch == b';')
+            && depth_paren == 0
+            && depth_angle == 0
+            && depth_bracket == 0
+        {
+            return template_body[..i]
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+        }
+        i += 1;
+    }
+    template_body
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn normalize_ts_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 pub(crate) fn bind_ts_body<F>(
@@ -381,118 +454,7 @@ pub(crate) fn bind_ts_body<F>(
 where
     F: Fn(&str) -> Option<(NodeId, ModuleName, NodeKind)>,
 {
-    let bytes = body.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-    let mut last_word = String::new();
-    let mut replaced_self = false;
-    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
-    let mut edges_map: BTreeMap<(NodeId, String), Edge> = BTreeMap::new();
-    let mut bound = Vec::new();
-
-    while i < len {
-        if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
-            while i < len && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(len);
-            continue;
-        }
-        if bytes[i] == b'"' || bytes[i] == b'\'' {
-            let q = bytes[i];
-            i += 1;
-            while i < len {
-                if bytes[i] == b'\\' {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == q {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            continue;
-        }
-
-        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' || bytes[i] == b'$' {
-            let start = i;
-            while i < len
-                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
-            {
-                i += 1;
-            }
-            let word = &body[start..i];
-            let prev_ws = body[..start].trim_end();
-            let prev_char = prev_ws.as_bytes().last().copied().unwrap_or(0);
-            let next_ws = body[i..].trim_start();
-            let next_char = next_ws.as_bytes().first().copied().unwrap_or(0);
-
-            if !TS_KEYWORDS.contains(&word) {
-                if !replaced_self
-                    && word == self_name
-                    && matches!(
-                        last_word.as_str(),
-                        "function" | "const" | "let" | "var" | "class" | "interface" | "type" | "enum"
-                    )
-                {
-                    replacements.push((start, i, "@{self}".to_string()));
-                    replaced_self = true;
-                } else if prev_char != b'.'
-                    && !(next_char == b':' && prev_char != b'?')
-                {
-                    if let Some((tid, tmod, tkind)) = resolve_sym(word) {
-                        if tid != self_id {
-                            let edge_kind = if next_char == b'(' {
-                                EdgeKind::Calls
-                            } else if tkind == NodeKind::Type {
-                                EdgeKind::UsesType
-                            } else {
-                                EdgeKind::Reads
-                            };
-                            replacements.push((start, i, format!("@{{{tid}}}")));
-                            edges_map.insert(
-                                (tid.clone(), format!("{edge_kind:?}")),
-                                Edge {
-                                    to: tid.clone(),
-                                    kind: edge_kind.clone(),
-                                },
-                            );
-                            bound.push(BoundSymbol {
-                                identifier: word.to_string(),
-                                resolved_node_id: tid,
-                                resolved_module: tmod,
-                                edge_kind,
-                            });
-                        }
-                    }
-                }
-            }
-            last_word = word.to_string();
-            continue;
-        }
-        i += 1;
-    }
-
-    let mut out = String::with_capacity(body.len());
-    let mut cursor = 0;
-    for (s, e, rep) in replacements {
-        if s < cursor {
-            continue;
-        }
-        out.push_str(&body[cursor..s].replace("@{", "@@{"));
-        out.push_str(&rep);
-        cursor = e;
-    }
-    out.push_str(&body[cursor..].replace("@{", "@@{"));
-    (out, edges_map.into_values().collect(), bound)
+    bind_ts_body_scoped(body, self_id, self_name, resolve_sym)
 }
 
 fn relative_import_specifier(from_file_path: &str, to_file_path: &str) -> String {
@@ -559,7 +521,11 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
                 if p.is_dir() {
                     walk(&p, ts_files, asset_files);
                 } else {
-                    if name.ends_with(".d.ts") || name.ends_with(".test.ts") || name.ends_with(".test.tsx") {
+                    if name.ends_with(".d.ts")
+                        || name.ends_with(".test.ts")
+                        || name.ends_with(".test.tsx")
+                    {
+                        asset_files.push(p);
                         continue;
                     }
                     let is_ts = p.extension().is_some_and(|e| {
@@ -636,6 +602,7 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
                     NodeKind::Type => "ty",
                     NodeKind::Const => "const",
                     NodeKind::Class => "cls",
+                    NodeKind::Statement => "stmt",
                     _ => "fn",
                 };
                 let id = format!("{prefix}_{module}_{}", d.name);
@@ -693,6 +660,7 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
                 });
                 total_edges += edges.len();
 
+                let sig = extract_ts_signature(&d.kind, &template_body);
                 nodes.push(SemanticNode {
                     id: self_id,
                     module: module.clone(),
@@ -707,12 +675,7 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
                     exported: d.exported,
                     is_default_export: d.is_default_export,
                     contract: Contract {
-                        signature: template_body
-                            .lines()
-                            .next()
-                            .unwrap_or(&template_body)
-                            .trim()
-                            .to_string(),
+                        signature: sig,
                         behavior_tags: vec![],
                     },
                     body: template_body,
@@ -787,9 +750,13 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
             let node_id = if let Some(ex) = existing {
                 ex.id.clone()
             } else {
-                let mut h = Sha384::new();
-                h.update(format!("{}::{}", input.module, d.name).as_bytes());
-                format!("fn_{}", &hex::encode(h.finalize())[..8])
+                let prefix = match d.kind {
+                    NodeKind::Type => "ty",
+                    NodeKind::Const => "const",
+                    NodeKind::Class => "cls",
+                    _ => "fn",
+                };
+                graph.allocate_unique_id(prefix, &input.module, &d.name)
             };
 
             let (template_body, mut edges, bound) =
@@ -845,32 +812,29 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
                 }
             }
 
-            let sig = template_body
-                .lines()
-                .next()
-                .unwrap_or(&template_body)
-                .trim()
-                .to_string();
+            let sig = extract_ts_signature(&d.kind, &template_body);
 
             if let Some(ex) = existing {
-                if ex.name != d.name {
+                let renamed = ex.name != d.name;
+                if renamed {
                     ops.push(GraphOp::RenameSymbol {
                         node_id: node_id.clone(),
                         new_name: d.name.clone(),
                     });
                 }
-                let old_sig = resolve_template(&ex.contract.signature, graph, Some(ex))
+                let mut norm_old_node = ex.clone();
+                norm_old_node.name = "__ket_self__".to_string();
+                let old_sig = resolve_template(&ex.contract.signature, graph, Some(&norm_old_node))
                     .unwrap_or_else(|_| ex.contract.signature.clone());
-                let mut tmp = ex.clone();
-                tmp.name.clone_from(&d.name);
-                let new_sig = resolve_template(&sig, graph, Some(&tmp)).unwrap_or_else(|_| sig.clone());
-                if old_sig == new_sig {
-                    ops.push(GraphOp::MutateBody {
-                        node_id,
-                        new_body: template_body,
-                        new_edges: edges,
-                    });
-                } else {
+                let new_sig = resolve_template(&sig, graph, Some(&norm_old_node))
+                    .unwrap_or_else(|_| sig.clone());
+                let sig_changed = normalize_ts_ws(&old_sig) != normalize_ts_ws(&new_sig)
+                    || (!input.behavior_tags.is_empty()
+                        && ex.contract.behavior_tags != input.behavior_tags);
+                let body_changed = normalize_ts_ws(&ex.body) != normalize_ts_ws(&template_body)
+                    || ex.edges != edges;
+
+                if sig_changed {
                     ops.push(GraphOp::ChangeContract {
                         node_id,
                         new_contract: Contract {
@@ -881,6 +845,12 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
                                 input.behavior_tags.clone()
                             },
                         },
+                        new_body: template_body,
+                        new_edges: edges,
+                    });
+                } else if body_changed || !renamed {
+                    ops.push(GraphOp::MutateBody {
+                        node_id,
                         new_body: template_body,
                         new_edges: edges,
                     });
@@ -937,10 +907,11 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
                 continue;
             }
             let ordered = graph.order_module_nodes(&raw_nodes);
+            let canonical_path = format!("{}.ts", module.replace("__", "/"));
             let exact_path = ordered
                 .iter()
                 .find_map(|n| n.file_path.clone())
-                .unwrap_or_else(|| format!("{module}.ts"));
+                .unwrap_or_else(|| canonical_path.clone());
             let directive = ordered.iter().find_map(|n| n.directive.clone());
 
             let mut imports_by_target: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)> =
@@ -1002,7 +973,7 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
                 sections.push(generated_imports.join("\n"));
             }
             for n in &ordered {
-                let rendered = resolve_template(&n.body, graph, Some(n))?;
+                let rendered = render_ts_template_capture_safe(&n.body, graph, n)?;
                 if let Some(trivia) = n.leading_trivia.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     sections.push(format!("{trivia}\n{}", rendered.trim()));
                 } else {
@@ -1023,21 +994,34 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
 
     fn export_to_dir(&self, graph: &SemanticGraph, out_dir: &Path) -> Result<Vec<String>, String> {
         fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
-        let mut written = Vec::new();
+        let mut planned: BTreeMap<PathBuf, (String, String)> = BTreeMap::new();
         for m in self.project(graph)? {
-            let dest = out_dir.join(m.file_path.as_deref().unwrap_or(&m.file_name));
-            if let Some(parent) = dest.parent() {
-                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            let rel = m.file_path.as_deref().unwrap_or(&m.file_name).to_string();
+            let dest = out_dir.join(&rel);
+            if let Some((other_mod, _)) = planned.get(&dest) {
+                return Err(format!(
+                    "Export path collision at {rel}: both module {other_mod} and module {} map to the same file",
+                    m.module_name
+                ));
             }
-            fs::write(&dest, m.code).map_err(|e| e.to_string())?;
-            written.push(dest.to_string_lossy().to_string());
+            planned.insert(dest, (m.module_name, m.code));
         }
         for asset in project_asset_nodes(graph) {
             let dest = out_dir.join(&asset.file_path);
+            if let Some((other_mod, _)) = planned.get(&dest) {
+                return Err(format!(
+                    "Export path collision at {}: conflicts with module {other_mod}",
+                    asset.file_path
+                ));
+            }
+            planned.insert(dest, ("__assets__".to_string(), asset.content));
+        }
+        let mut written = Vec::with_capacity(planned.len());
+        for (dest, (_, code)) in planned {
             if let Some(parent) = dest.parent() {
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
-            fs::write(&dest, asset.content).map_err(|e| e.to_string())?;
+            fs::write(&dest, code).map_err(|e| e.to_string())?;
             written.push(dest.to_string_lossy().to_string());
         }
         Ok(written)
@@ -1046,9 +1030,10 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
     fn verify(
         &self,
         graph: &SemanticGraph,
-        _witnesses: &[Witness],
+        witnesses: &[Witness],
     ) -> Result<VerificationResult, String> {
         let t0 = Instant::now();
+        let projected = self.project(graph)?;
         let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
         let written = self.export_to_dir(graph, tmp.path())?;
         let proj_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1067,6 +1052,27 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
             });
         }
 
+        let mut type_errors = check_projected_ts_syntax(&projected);
+
+        let mut node_builtins = BTreeSet::new();
+        for node in graph.nodes.values() {
+            for imp in &node.external_imports {
+                if imp.specifier.starts_with("node:") {
+                    node_builtins.insert(imp.specifier.clone());
+                }
+            }
+        }
+        if !node_builtins.is_empty() {
+            let mut shims = String::new();
+            for spec in node_builtins {
+                shims.push_str("declare module \"");
+                shims.push_str(&spec);
+                shims.push_str("\";\n");
+            }
+            fs::write(tmp.path().join("__ket_node_builtins__.d.ts"), shims)
+                .map_err(|e| e.to_string())?;
+        }
+
         fs::write(
             tmp.path().join("tsconfig.json"),
             r#"{"compilerOptions":{"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext","strict":true,"noEmit":true,"allowImportingTsExtensions":true,"skipLibCheck":true,"jsx":"preserve"}}"#,
@@ -1074,47 +1080,225 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
         .map_err(|e| e.to_string())?;
 
         let t_type = Instant::now();
-        let tsc_cmd = if cfg!(windows) { "tsc.cmd" } else { "tsc" };
-        let run = Command::new(tsc_cmd)
-            .args(["--noEmit", "-p"])
-            .arg(tmp.path().join("tsconfig.json"))
-            .output()
-            .or_else(|_| {
-                let npx = if cfg!(windows) { "npx.cmd" } else { "npx" };
-                Command::new(npx)
-                    .args(["tsc", "--noEmit", "-p"])
-                    .arg(tmp.path().join("tsconfig.json"))
-                    .output()
-            });
-
-        let mut type_errors = Vec::new();
-        if let Ok(output) = run {
-            if !output.status.success() {
-                let msg = format!(
-                    "{}\n{}",
-                    String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr)
-                )
-                .trim()
-                .to_string();
-                if !msg.is_empty() {
-                    type_errors.push(msg);
+        let run = run_tsc_no_emit(&tmp.path().join("tsconfig.json"));
+        match run {
+            Ok(output) => {
+                if !output.status.success() {
+                    let msg = format!(
+                        "{}\n{}",
+                        String::from_utf8_lossy(&output.stdout),
+                        String::from_utf8_lossy(&output.stderr)
+                    )
+                    .trim()
+                    .to_string();
+                    type_errors.push(if msg.is_empty() {
+                        format!(
+                            "TypeScript compiler exited with status {}",
+                            output.status
+                        )
+                    } else {
+                        msg
+                    });
                 }
+            }
+            Err(e) => {
+                type_errors.push(format!(
+                    "TypeScript compiler unavailable (fail-closed): {e}"
+                ));
             }
         }
         let type_ms = t_type.elapsed().as_secs_f64() * 1000.0;
+
+        let t_wit = Instant::now();
+        let witness_results = if type_errors.is_empty() {
+            run_ts_witnesses(graph, tmp.path(), &projected, witnesses, "ts")?
+        } else {
+            vec![]
+        };
+        let wit_ms = t_wit.elapsed().as_secs_f64() * 1000.0;
         let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
         Ok(VerificationResult {
-            ok: type_errors.is_empty(),
+            ok: type_errors.is_empty() && witness_results.iter().all(|r| r.passed),
             type_errors,
-            witness_results: vec![],
+            witness_results,
             timings: VerificationTimings {
                 projection_ms: proj_ms,
                 typecheck_ms: type_ms,
-                witnesses_ms: 0.0,
+                witnesses_ms: wit_ms,
                 total_ms,
             },
         })
     }
+}
+
+pub(crate) fn run_tsc_no_emit(tsconfig_path: &Path) -> std::io::Result<std::process::Output> {
+    if let Ok(custom) = std::env::var("KET_TSC_CMD") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return Command::new(trimmed)
+                .args(["--noEmit", "-p"])
+                .arg(tsconfig_path)
+                .output();
+        }
+    }
+    let tsc_cmd = if cfg!(windows) { "tsc.cmd" } else { "tsc" };
+    Command::new(tsc_cmd)
+        .args(["--noEmit", "-p"])
+        .arg(tsconfig_path)
+        .output()
+        .or_else(|_| {
+            let npx = if cfg!(windows) { "npx.cmd" } else { "npx" };
+            Command::new(npx)
+                .args(["--no-install", "tsc", "--noEmit", "-p"])
+                .arg(tsconfig_path)
+                .output()
+        })
+}
+
+fn check_projected_ts_syntax(projected: &[ProjectedModule]) -> Vec<String> {
+    let mut errors = Vec::new();
+    for m in projected {
+        let fname = m.file_path.as_deref().unwrap_or(&m.file_name);
+        let allocator = Allocator::default();
+        let source_type = SourceType::from_path(fname).unwrap_or_else(|_| SourceType::ts());
+        let parsed = Parser::new(&allocator, &m.code, source_type).parse();
+        for err in parsed.errors {
+            errors.push(format!("{fname}: {err}"));
+        }
+    }
+    errors
+}
+
+/// Fast in-process TypeScript syntax verification via `oxc_parser` plus Node.js witness execution.
+pub fn verify_ts_syntax_and_witnesses(
+    graph: &SemanticGraph,
+    witnesses: &[Witness],
+) -> Result<VerificationResult, String> {
+    let t0 = Instant::now();
+    let adapter = TypeScriptLanguageAdapter;
+    let projected = adapter.project(graph)?;
+    let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let _ = adapter.export_to_dir(graph, tmp.path())?;
+    let proj_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let t_type = Instant::now();
+    let type_errors = check_projected_ts_syntax(&projected);
+    let type_ms = t_type.elapsed().as_secs_f64() * 1000.0;
+    let t_wit = Instant::now();
+    let witness_results = if type_errors.is_empty() {
+        run_ts_witnesses(graph, tmp.path(), &projected, witnesses, "ts")?
+    } else {
+        vec![]
+    };
+    let wit_ms = t_wit.elapsed().as_secs_f64() * 1000.0;
+    Ok(VerificationResult {
+        ok: type_errors.is_empty() && witness_results.iter().all(|r| r.passed),
+        type_errors,
+        witness_results,
+        timings: VerificationTimings {
+            projection_ms: proj_ms,
+            typecheck_ms: type_ms,
+            witnesses_ms: wit_ms,
+            total_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        },
+    })
+}
+
+pub(crate) fn run_ts_witnesses(
+    graph: &SemanticGraph,
+    tmp_dir: &Path,
+    projected: &[ProjectedModule],
+    witnesses: &[Witness],
+    lang: &str,
+) -> Result<Vec<WitnessResult>, String> {
+    let matching: Vec<&Witness> = witnesses
+        .iter()
+        .filter(|w| {
+            w.target_nodes.is_empty()
+                || w.target_nodes
+                    .iter()
+                    .any(|id| graph.get_node(id).is_some_and(|n| n.language == lang))
+        })
+        .collect();
+    if matching.is_empty() {
+        return Ok(vec![]);
+    }
+
+    let mut import_lines = Vec::new();
+    let mut imported_names = BTreeSet::new();
+    for m in projected {
+        let rel_path = if lang == "svelte" {
+            format!("./{}.ts", m.module_name)
+        } else {
+            let p = m.file_path.as_deref().unwrap_or(&m.file_name);
+            if p.starts_with("./") || p.starts_with("../") {
+                p.to_string()
+            } else {
+                format!("./{p}")
+            }
+        };
+        let mut names = Vec::new();
+        for node in graph.get_nodes_by_module(&m.module_name) {
+            if node.language == lang
+                && node.exported
+                && !node.is_default_export
+                && matches!(
+                    node.kind,
+                    NodeKind::Function | NodeKind::Const | NodeKind::Class
+                )
+                && imported_names.insert(node.name.clone())
+            {
+                names.push(node.name.clone());
+            }
+        }
+        if !names.is_empty() {
+            import_lines.push(format!(
+                "import {{ {} }} from \"{}\";",
+                names.join(", "),
+                rel_path
+            ));
+        }
+    }
+
+    let imports_header = import_lines.join("\n");
+    let mut results = Vec::with_capacity(matching.len());
+    for (idx, w) in matching.iter().enumerate() {
+        let code = resolve_template(&w.code, graph, None)?;
+        let harness = tmp_dir.join(format!("__ket_witness_{idx}.mts"));
+        fs::write(&harness, format!("{imports_header}\n{code}\n")).map_err(|e| e.to_string())?;
+        let harness_str = harness.to_string_lossy().to_string();
+        let run = run_sandboxed_witness("node", &[&harness_str], tmp_dir, DEFAULT_WITNESS_TIMEOUT);
+        match run {
+            Ok(out) => {
+                let passed = out.success;
+                let err = if passed {
+                    None
+                } else {
+                    let combined = format!("{}\n{}", out.stdout, out.stderr)
+                        .trim()
+                        .to_string();
+                    Some(if out.timed_out || combined.is_empty() {
+                        out.status_desc
+                    } else {
+                        combined
+                    })
+                };
+                results.push(WitnessResult {
+                    witness_id: w.id.clone(),
+                    description: w.description.clone(),
+                    passed,
+                    error: err,
+                });
+            }
+            Err(e) => {
+                results.push(WitnessResult {
+                    witness_id: w.id.clone(),
+                    description: w.description.clone(),
+                    passed: false,
+                    error: Some(format!("Node.js runtime unavailable (fail-closed): {e}")),
+                });
+            }
+        }
+    }
+    Ok(results)
 }

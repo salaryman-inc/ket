@@ -1,13 +1,15 @@
 use crate::object_store::ContentObjectStore;
 use ket_core::{
-    ActorType, CausalPatch, EnvironmentManager, FinalityController, FrontierId, GraphOp, KetRepo,
-    MetricsTracker, NarrativeEntry, NarrativeLedger, NodeId, PersistedEnvState,
-    PreviewDeployEvent, PreviewDeployHook, PreviewDeployStatus, Principal, SemanticGraph,
+    apply_patch_set, ActorType, Assumption, CausalPatch, EnvironmentManager, FinalityController,
+    FrontierId, GraphOp, KetRepo, MetricsTracker, NarrativeEntry, NarrativeLedger, NodeId, NodeKind,
+    PersistedEnvState, PreviewDeployEvent, PreviewDeployHook, PreviewDeployStatus, Principal,
+    SemanticGraph, SolveReport, VerificationResult, VerificationTimings, Witness,
 };
 use ket_crypto::{
-    authorize_patch, partition_for_excision, sign_patch, verify_patch_signature, ActorKeyPair,
-    AuthDecision, CapabilityPolicy, KeyRegistry, LmsReleaseAttestation, LmsReleaseKeyPair,
-    PatchLogStore, ReleaseManifest,
+    authorize_patch, partition_for_excision, sign_patch, verify_patch_signature,
+    verify_signed_cert_offline, ActorKeyPair, AuthDecision, CapabilityPolicy, CertDecision,
+    KeyRegistry, LmsReleaseAttestation, LmsReleaseKeyPair, PatchLogStore, ReleaseManifest,
+    ShortLivedCert,
 };
 use ket_lang::{
     create_default_language_registry, LanguageBindRequest, LanguageRegistry,
@@ -38,7 +40,21 @@ pub struct PersistedKetConfig {
     pub policies: BTreeMap<String, CapabilityPolicy>,
     pub public_keys: BTreeMap<String, String>,
     #[serde(default)]
+    pub human_actors: BTreeSet<String>,
+    #[serde(default)]
     pub deploy_webhook_urls: Vec<String>,
+}
+
+pub fn canonical_client_edit_payload(actor_id: &str, module: &str, code: &str) -> Vec<u8> {
+    format!("ket-client-edit-v1:{actor_id}:{module}:{code}").into_bytes()
+}
+
+pub fn canonical_human_cosign_payload(actor_id: &str, module: &str, code: &str) -> Vec<u8> {
+    format!("ket-human-cosign-v1:{actor_id}:{module}:{code}").into_bytes()
+}
+
+pub fn canonical_preview_approval_payload(slug: &str, approver_id: &str) -> Vec<u8> {
+    format!("ket-preview-approve-v1:{slug}:{approver_id}").into_bytes()
 }
 
 /// Issue #9: Vendor-neutral HTTP POST Preview Deploy Webhook dispatcher.
@@ -74,25 +90,77 @@ fn post_json_best_effort(url: &str, body: &str) -> Result<(), String> {
     Ok(())
 }
 
+pub type CustomVerifierFn =
+    Arc<dyn Fn(&SemanticGraph, &[Witness]) -> VerificationResult + Send + Sync>;
+
+struct VerifierHook(CustomVerifierFn);
+
+impl std::fmt::Debug for VerifierHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("VerifierHook(..)")
+    }
+}
+
+fn run_verifier(
+    registry: &LanguageRegistry,
+    custom: Option<&VerifierHook>,
+    graph: &SemanticGraph,
+    witnesses: &[Witness],
+) -> VerificationResult {
+    if let Some(hook) = custom {
+        return (hook.0)(graph, witnesses);
+    }
+    match registry.verify_polyglot_graph(graph, witnesses) {
+        Ok(res) => res,
+        Err(err) => VerificationResult {
+            ok: false,
+            type_errors: vec![format!("Verification failed (fail-closed): {err}")],
+            witness_results: vec![],
+            timings: VerificationTimings {
+                projection_ms: 0.0,
+                typecheck_ms: 0.0,
+                witnesses_ms: 0.0,
+                total_ms: 0.0,
+            },
+        },
+    }
+}
+
+fn parse_witnesses_arg(args: &Value) -> Vec<Witness> {
+    if let Some(arr) = args["witnesses"].as_array() {
+        arr.iter()
+            .filter_map(|v| serde_json::from_value::<Witness>(v.clone()).ok())
+            .collect()
+    } else {
+        Vec::new()
+    }
+}
+
 #[derive(Debug)]
 pub struct KetWorkspaceServer {
     pub source_dir: PathBuf,
     pub store_root: PathBuf,
     pub profile: McpProfile,
     pub registry: LanguageRegistry,
+    pub genesis_graph: SemanticGraph,
     pub repo: KetRepo,
     pub envs: EnvironmentManager,
     pub keys: KeyRegistry,
     pub policies: BTreeMap<String, CapabilityPolicy>,
+    pub human_actors: BTreeSet<String>,
+    pub trusted_cas: BTreeMap<String, ActorKeyPair>,
+    pub revoked_cert_ids: Vec<String>,
     pub log: PatchLogStore,
     pub object_store: ContentObjectStore,
     pub checkpoint_replayed_from: usize,
     pub finality: FinalityController,
+    pub excised_patch_ids: BTreeSet<String>,
     pub narrative: NarrativeLedger,
     pub metrics: MetricsTracker,
     pub deploy_webhook_urls: Arc<Mutex<Vec<String>>>,
     patch_counter: usize,
-    read_tracking: BTreeMap<String, BTreeSet<NodeId>>,
+    read_tracking: BTreeMap<String, BTreeMap<NodeId, FrontierId>>,
+    custom_verifier: Option<VerifierHook>,
     pub sse_events: Vec<String>,
 }
 
@@ -111,23 +179,31 @@ impl KetWorkspaceServer {
         let object_store = ContentObjectStore::open(&store_root)?;
         let log = PatchLogStore::open(ket_dir.join("log.jsonl"))?;
 
-        let (base_graph, init_frontier_index, replay_from) =
+        let genesis_graph = if let Some(genesis_cp) = object_store.load_named_checkpoint("genesis")?
+        {
+            object_store.hydrate_graph(&genesis_cp)?
+        } else {
+            let ingested = registry.ingest_polyglot_repo(&source_dir)?;
+            let _ = object_store.write_named_checkpoint("genesis", "F0", 0, 0, &ingested.graph)?;
+            ingested.graph
+        };
+
+        let (working_graph, init_frontier_index, replay_from) =
             if let Some(cp) = object_store.load_latest_checkpoint()? {
                 if cp.log_entry_count <= log.entries.len() {
                     let hydrated = object_store.hydrate_graph(&cp)?;
                     (hydrated, cp.frontier_index, cp.log_entry_count)
                 } else {
-                    let ingested = registry.ingest_polyglot_repo(&source_dir)?;
-                    (ingested.graph, 0, 0)
+                    (genesis_graph.clone(), 0, 0)
                 }
             } else {
-                let ingested = registry.ingest_polyglot_repo(&source_dir)?;
-                (ingested.graph, 0, 0)
+                (genesis_graph.clone(), 0, 0)
             };
 
-        let mut repo = KetRepo::new(base_graph.clone(), vec![]);
+        let mut repo = KetRepo::new(working_graph, vec![]);
         repo.frontier_index = init_frontier_index;
-        let mut envs = EnvironmentManager::new(base_graph);
+        repo.record_current_snapshot();
+        let mut envs = EnvironmentManager::new(genesis_graph.clone());
         let webhook_urls = Arc::new(Mutex::new(Vec::new()));
         envs.register_deploy_hook(Box::new(HttpPreviewWebhookHook {
             urls: webhook_urls.clone(),
@@ -138,27 +214,237 @@ impl KetWorkspaceServer {
             store_root,
             profile,
             registry,
+            genesis_graph,
             repo,
             envs,
             keys: KeyRegistry::default(),
             policies: BTreeMap::new(),
+            human_actors: BTreeSet::new(),
+            trusted_cas: BTreeMap::new(),
+            revoked_cert_ids: Vec::new(),
             log,
             object_store,
             checkpoint_replayed_from: replay_from,
             finality: FinalityController::default(),
+            excised_patch_ids: BTreeSet::new(),
             narrative: NarrativeLedger::default(),
             metrics: MetricsTracker::default(),
             deploy_webhook_urls: webhook_urls,
             patch_counter: 0,
             read_tracking: BTreeMap::new(),
+            custom_verifier: None,
             sse_events: Vec::new(),
         };
 
         server.load_persisted_config()?;
         server.load_persisted_state()?;
+        server.hydrate_dag_from_log(replay_from);
         server.replay_log_from(replay_from);
 
         Ok(server)
+    }
+
+    fn hydrate_dag_from_log(&mut self, up_to: usize) {
+        let limit = up_to.min(self.log.entries.len());
+        self.repo
+            .frontier_snapshots
+            .entry("F0".to_string())
+            .or_insert_with(|| self.genesis_graph.clone());
+        for entry in &self.log.entries[..limit] {
+            if self.excised_patch_ids.contains(&entry.patch.id) {
+                continue;
+            }
+            self.repo.dag.record_committed(&entry.patch);
+            for op in &entry.patch.mutates {
+                self.repo
+                    .last_writer_by_node
+                    .insert(op.target_node_id().to_string(), entry.patch.clone());
+            }
+        }
+    }
+
+    pub fn set_custom_verifier(&mut self, verifier: Option<CustomVerifierFn>) {
+        self.custom_verifier = verifier.map(VerifierHook);
+    }
+
+    pub fn verify_graph(
+        &self,
+        graph: &SemanticGraph,
+        witnesses: &[Witness],
+    ) -> VerificationResult {
+        run_verifier(&self.registry, self.custom_verifier.as_ref(), graph, witnesses)
+    }
+
+    fn solve_repo(&mut self) -> SolveReport {
+        let registry = &self.registry;
+        let custom = self.custom_verifier.as_ref();
+        let verifier = |g: &SemanticGraph, w: &[Witness]| run_verifier(registry, custom, g, w);
+        self.repo.solve(Some(&verifier))
+    }
+
+    fn commit_advanced_patches(
+        &mut self,
+        report: &ket_core::SolveReport,
+        default_env: &str,
+        trigger_patch_id: Option<&str>,
+        trigger_env: Option<&str>,
+    ) -> Result<(), String> {
+        let mut any_committed = false;
+        for pid in &report.advanced_patch_ids {
+            if self.log.entries.iter().any(|e| e.patch.id == *pid) {
+                continue;
+            }
+            let Some(landed_patch) = self
+                .repo
+                .landed_patches
+                .iter()
+                .rfind(|lp| lp.id == *pid)
+                .cloned()
+            else {
+                continue;
+            };
+            let actor_reads = self
+                .read_tracking
+                .entry(landed_patch.author.clone())
+                .or_default();
+            for op in &landed_patch.mutates {
+                actor_reads.insert(
+                    op.target_node_id().to_string(),
+                    report.new_frontier.clone(),
+                );
+            }
+            self.log.append(landed_patch.clone())?;
+            self.finality.mark_tentative(pid);
+            let verified_ms = report.components.iter().find_map(|cr| {
+                if cr.advanced_patch_ids.contains(pid) {
+                    cr.verification
+                        .as_ref()
+                        .filter(|v| v.ok)
+                        .map(|v| v.timings.total_ms)
+                } else {
+                    None
+                }
+            });
+            if let Some(ms) = verified_ms {
+                self.finality.settle(pid);
+                self.metrics.record("verify", Some(ms), pid);
+            }
+            let env_name = if trigger_patch_id == Some(pid.as_str()) {
+                trigger_env.unwrap_or(default_env)
+            } else {
+                default_env
+            };
+            let _ = self.envs.land_in_env(env_name, landed_patch.clone());
+            if let Some(ref gid) = landed_patch.goal_id {
+                self.narrative.append(NarrativeEntry {
+                    goal_id: gid.clone(),
+                    frontier: report.new_frontier.clone(),
+                    actor_id: landed_patch.author.clone(),
+                    patch_id: pid.clone(),
+                    summary: landed_patch.intent.clone(),
+                    kind: "edit_collapsed".to_string(),
+                });
+            }
+            self.metrics.record("edit_collapsed", None, pid);
+            any_committed = true;
+        }
+        if any_committed {
+            self.sse_events
+                .push(format!("event: frontier\ndata: {}\n\n", report.new_frontier));
+        }
+        Ok(())
+    }
+
+    /// Submit and solve pre-computed semantic graph operations (used by per-node IDE lens landing).
+    pub fn land_ops_patch(
+        &mut self,
+        actor_id: &str,
+        intent: &str,
+        base_frontier: FrontierId,
+        assumes: Vec<Assumption>,
+        mutates: Vec<GraphOp>,
+    ) -> Result<Option<String>, String> {
+        self.land_ops_patch_with_signer(actor_id, intent, base_frontier, assumes, mutates, None)
+    }
+
+    /// Submit and solve pre-computed semantic graph operations signed with an optional local client keypair.
+    pub fn land_ops_patch_with_signer(
+        &mut self,
+        actor_id: &str,
+        intent: &str,
+        base_frontier: FrontierId,
+        assumes: Vec<Assumption>,
+        mutates: Vec<GraphOp>,
+        local_signer: Option<&ActorKeyPair>,
+    ) -> Result<Option<String>, String> {
+        if mutates.is_empty() {
+            return Ok(None);
+        }
+        let Some(registered_kp) = self.keys.get(actor_id).cloned() else {
+            return Err(format!("Unknown actor {actor_id}: actor is not registered"));
+        };
+        let Some(pol) = self.policies.get(actor_id).cloned() else {
+            return Err(format!("No capability policy registered for actor {actor_id}"));
+        };
+        self.patch_counter += 1;
+        let patch_id = format!("p_{}_{}", self.patch_counter, actor_id);
+        let parents = self.repo.tip_patch_ids_at(&base_frontier);
+
+        let mut patch = CausalPatch {
+            id: patch_id.clone(),
+            author: actor_id.to_string(),
+            intent: intent.to_string(),
+            goal_id: None,
+            base_frontier,
+            parents,
+            assumes,
+            mutates,
+            witnesses: vec![],
+            principal: Some(Principal {
+                actor_id: actor_id.to_string(),
+                actor_type: if self.human_actors.contains(actor_id) {
+                    ActorType::Human
+                } else {
+                    ActorType::Agent
+                },
+                delegated_by: "ket-operator".to_string(),
+                session_id: None,
+            }),
+            signature: None,
+            read_deps: vec![],
+            removed_witnesses: vec![],
+            human_co_signed: false,
+        };
+
+        if let Some(signer) = local_signer {
+            sign_patch(&mut patch, signer)?;
+            if !verify_patch_signature(&patch, &registered_kp) {
+                return Err("Invalid ML-DSA-87 signature from local client keypair".to_string());
+            }
+        } else if registered_kp.private_key_b64.is_some() {
+            sign_patch(&mut patch, &registered_kp)?;
+        } else {
+            return Err(format!(
+                "Actor {actor_id} is registered public-key-only and requires a signed patch"
+            ));
+        }
+
+        let decision = authorize_patch(&pol, &patch);
+        if decision != AuthDecision::Allowed {
+            self.metrics.record("security_rejected", None, &patch_id);
+            return Err(format!("Security policy rejected lens patch: {decision:?}"));
+        }
+
+        self.envs.record_patch(patch.clone());
+        self.repo.submit_patch(patch);
+        let report = self.solve_repo();
+        let landed = report.advanced_patch_ids.contains(&patch_id);
+        self.commit_advanced_patches(&report, "dev", Some(patch_id.as_str()), Some("dev"))?;
+        if landed {
+            Ok(Some(patch_id))
+        } else {
+            Ok(None)
+        }
     }
 
     pub fn add_deploy_webhook(&mut self, url: impl Into<String>) {
@@ -177,6 +463,63 @@ impl KetWorkspaceServer {
     ) {
         self.keys.register_public_key(actor_id, public_key_b64);
         self.policies.insert(actor_id.to_string(), policy);
+    }
+
+    pub fn register_human_public_key(
+        &mut self,
+        actor_id: &str,
+        public_key_b64: &str,
+        policy: CapabilityPolicy,
+    ) {
+        self.keys.register_public_key(actor_id, public_key_b64);
+        self.policies.insert(actor_id.to_string(), policy);
+        self.human_actors.insert(actor_id.to_string());
+    }
+
+    pub fn add_trusted_ca(&mut self, ca_public: &ActorKeyPair) {
+        self.trusted_cas
+            .insert(ca_public.actor_id.clone(), ca_public.public_only());
+    }
+
+    pub fn revoke_cert(&mut self, cert_id: impl Into<String>) {
+        let id = cert_id.into();
+        if !self.revoked_cert_ids.contains(&id) {
+            self.revoked_cert_ids.push(id);
+        }
+    }
+
+    fn verify_human_cosign_arg(
+        &self,
+        actor_id: &str,
+        module: &str,
+        code: &str,
+        args: &Value,
+    ) -> Result<bool, String> {
+        let cosigner_opt = args["humanCoSignerId"].as_str();
+        let cosig_opt = args["humanCoSignature"].as_str();
+        match (cosigner_opt, cosig_opt) {
+            (None, None) => Ok(false),
+            (Some(cosigner_id), Some(sig)) => {
+                if cosigner_id == actor_id {
+                    return Err("Actor cannot self-cosign its own patch".to_string());
+                }
+                if !self.human_actors.contains(cosigner_id) {
+                    return Err(format!(
+                        "Co-signer {cosigner_id} is not a registered human principal"
+                    ));
+                }
+                let Some(kp) = self.keys.get(cosigner_id) else {
+                    return Err(format!("No public key registered for human {cosigner_id}"));
+                };
+                let payload = canonical_human_cosign_payload(actor_id, module, code);
+                if kp.verify_bytes(&payload, sig) {
+                    Ok(true)
+                } else {
+                    Err("Invalid ML-DSA-87 human co-signature".to_string())
+                }
+            }
+            _ => Err("Human co-sign requires both humanCoSignerId and humanCoSignature".to_string()),
+        }
     }
 
     pub fn ensure_agent(&mut self, actor_id: &str) -> Result<(), String> {
@@ -207,6 +550,7 @@ impl KetWorkspaceServer {
             domain: "ket.local".to_string(),
             policies: self.policies.clone(),
             public_keys,
+            human_actors: self.human_actors.clone(),
             deploy_webhook_urls: self.deploy_webhook_urls.lock().unwrap().clone(),
         };
         fs::write(
@@ -215,7 +559,10 @@ impl KetWorkspaceServer {
         )
         .map_err(|e| e.to_string())?;
 
-        let env_state = self.envs.export_persisted_state();
+        let mut env_state = self.envs.export_persisted_state();
+        env_state
+            .excised_patch_ids
+            .clone_from(&self.excised_patch_ids);
         fs::write(
             ket_dir.join("state.json"),
             serde_json::to_string_pretty(&env_state).map_err(|e| e.to_string())?,
@@ -253,6 +600,9 @@ impl KetWorkspaceServer {
                 self.keys.register_public_key(&aid, &pk);
             }
         }
+        for ha in cfg.human_actors {
+            self.human_actors.insert(ha);
+        }
         *self.deploy_webhook_urls.lock().unwrap() = cfg.deploy_webhook_urls;
         Ok(())
     }
@@ -264,6 +614,7 @@ impl KetWorkspaceServer {
         }
         let raw = fs::read_to_string(st_path).map_err(|e| e.to_string())?;
         let st: PersistedEnvState = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        self.excised_patch_ids.clone_from(&st.excised_patch_ids);
         self.envs.restore_persisted_state(st);
         Ok(())
     }
@@ -275,12 +626,15 @@ impl KetWorkspaceServer {
         }
         let patches: Vec<CausalPatch> = self.log.entries[start_index..]
             .iter()
+            .filter(|e| !self.excised_patch_ids.contains(&e.patch.id))
             .map(|e| e.patch.clone())
             .collect();
         for p in patches {
-            self.repo.submit_patch(p);
+            if self.repo.replay_committed_patch(p.clone()).is_err() {
+                self.repo.submit_patch(p);
+                self.repo.solve(None);
+            }
         }
-        self.repo.solve(None);
     }
 
     pub fn resolve_symbol_alias(&self, symbol: &str) -> Option<NodeId> {
@@ -288,10 +642,15 @@ impl KetWorkspaceServer {
             return Some(symbol.to_string());
         }
         if let Some((module, name)) = symbol.split_once("::") {
+            if let Some(node) = self.repo.graph.find_by_module_and_name(module, name) {
+                return Some(node.id.clone());
+            }
             return self
                 .repo
                 .graph
-                .find_by_module_and_name(module, name)
+                .get_nodes_by_module(module)
+                .into_iter()
+                .find(|n| n.previous_names.iter().any(|prev| prev == name))
                 .map(|n| n.id.clone());
         }
         self.repo
@@ -401,13 +760,15 @@ impl KetWorkspaceServer {
                     .get_node(&node_id)
                     .ok_or_else(|| format!("Node not found: {node_id}"))?;
                 let rendered = ket_core::resolve_template(&node.body, &self.repo.graph, Some(node))?;
+                let current_frontier = self.repo.frontier_id();
                 self.read_tracking
                     .entry(actor_id.to_string())
                     .or_default()
-                    .insert(node_id.clone());
+                    .insert(node_id.clone(), current_frontier.clone());
                 Ok(json!({
                     "ok": true,
-                    "frontier": self.repo.frontier_id(),
+                    "frontier": current_frontier,
+                    "baseFrontier": current_frontier,
                     "nodeId": node.id,
                     "symbol": format!("{}::{}", node.module, node.name),
                     "module": node.module,
@@ -417,39 +778,195 @@ impl KetWorkspaceServer {
                 }))
             }
             "ket_check" => {
-                let module = args["module"].as_str().unwrap_or("pricing").to_string();
-                let code = args["code"]
-                    .as_str()
-                    .ok_or_else(|| "ket_check requires code".to_string())?
-                    .to_string();
+                let actor_id = args["actorId"].as_str().unwrap_or("agent").to_string();
                 let target_node_id = args["nodeId"]
                     .as_str()
                     .or_else(|| args["symbol"].as_str())
                     .and_then(|s| self.resolve_symbol_alias(s));
+                let module = args["module"]
+                    .as_str()
+                    .map(String::from)
+                    .or_else(|| {
+                        target_node_id
+                            .as_deref()
+                            .and_then(|id| self.repo.graph.get_node(id))
+                            .map(|n| n.module.clone())
+                    })
+                    .unwrap_or_else(|| "pricing".to_string());
+                let code = args["code"]
+                    .as_str()
+                    .ok_or_else(|| "ket_check requires code".to_string())?
+                    .to_string();
                 let lang = target_node_id
                     .as_deref()
                     .and_then(|id| self.repo.graph.get_node(id))
-                    .map_or_else(|| "ts".to_string(), |n| n.language.clone());
+                    .map_or_else(
+                        || args["language"].as_str().unwrap_or("ts").to_string(),
+                        |n| n.language.clone(),
+                    );
                 let adapter = self.registry.get_adapter(&lang)?;
                 let bound = adapter.bind_edit(
                     &self.repo.graph,
                     &LanguageBindRequest {
-                        module,
-                        code,
+                        module: module.clone(),
+                        code: code.clone(),
                         target_node_id,
                         behavior_tags: vec![],
                     },
                 )?;
+                let extra_witnesses = parse_witnesses_arg(args);
+                let removed_witnesses: Vec<String> =
+                    if let Some(arr) = args["removedWitnesses"].as_array() {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                let human_co_signed =
+                    match self.verify_human_cosign_arg(&actor_id, &module, &code, args) {
+                        Ok(v) => v,
+                        Err(reason) => {
+                            return Ok(json!({
+                                "ok": false,
+                                "dryRun": true,
+                                "reason": reason,
+                            }));
+                        }
+                    };
+                let dry_patch = CausalPatch {
+                    id: "__ket_check_dry_run__".to_string(),
+                    author: actor_id.clone(),
+                    intent: "dry_run_check".to_string(),
+                    goal_id: None,
+                    base_frontier: self.repo.frontier_id(),
+                    parents: self.repo.tip_patch_ids_at(&self.repo.frontier_id()),
+                    assumes: bound.assumes,
+                    mutates: bound.ops.clone(),
+                    witnesses: extra_witnesses.clone(),
+                    principal: Some(Principal {
+                        actor_id: actor_id.clone(),
+                        actor_type: if self.human_actors.contains(&actor_id) {
+                            ActorType::Human
+                        } else {
+                            ActorType::Agent
+                        },
+                        delegated_by: "ket-operator".to_string(),
+                        session_id: None,
+                    }),
+                    signature: None,
+                    read_deps: vec![],
+                    removed_witnesses,
+                    human_co_signed,
+                };
+
+                let Some(pol) = self.policies.get(&actor_id) else {
+                    return Ok(json!({
+                        "ok": false,
+                        "dryRun": true,
+                        "reason": "unknown_actor_not_registered",
+                    }));
+                };
+                let auth_decision = Some(authorize_patch(pol, &dry_patch));
+                if let Some(ref dec) = auth_decision {
+                    if *dec != AuthDecision::Allowed {
+                        return Ok(json!({
+                            "ok": false,
+                            "dryRun": true,
+                            "opCount": bound.ops.len(),
+                            "boundSymbols": bound.bound_symbols,
+                            "authDecision": dec,
+                        }));
+                    }
+                }
+
+                let dry_res = apply_patch_set(&self.repo.graph, &[dry_patch]);
+                let has_conflicts = !dry_res.structural_conflicts.is_empty()
+                    || !dry_res.superpositions.is_empty()
+                    || !dry_res.causal_conflicts.is_empty();
+                let verification = if has_conflicts {
+                    None
+                } else {
+                    let mut all_w = self.repo.registered_witnesses.clone();
+                    all_w.extend(extra_witnesses.clone());
+                    let changed_ids = self.repo.graph.diff_node_ids(&dry_res.graph);
+                    let mut targeted: Vec<Witness> = dry_res
+                        .graph
+                        .select_affected_witnesses(&changed_ids, &all_w)
+                        .into_iter()
+                        .cloned()
+                        .collect();
+                    for w in &extra_witnesses {
+                        if !targeted.iter().any(|tw| tw.id == w.id) {
+                            targeted.push(w.clone());
+                        }
+                    }
+                    Some(self.verify_graph(&dry_res.graph, &targeted))
+                };
+                let ok = !has_conflicts && verification.as_ref().is_some_and(|v| v.ok);
                 Ok(json!({
-                    "ok": true,
+                    "ok": ok,
                     "dryRun": true,
                     "opCount": bound.ops.len(),
                     "boundSymbols": bound.bound_symbols,
+                    "authDecision": auth_decision,
+                    "structuralConflicts": dry_res.structural_conflicts,
+                    "superpositions": dry_res.superpositions,
+                    "causalConflicts": dry_res.causal_conflicts,
+                    "verification": verification,
                 }))
             }
             "ket_edit" | "ket_land" => {
                 let actor_id = args["actorId"].as_str().unwrap_or("agent").to_string();
-                self.ensure_agent(&actor_id)?;
+
+                let mut cert_keypair: Option<ActorKeyPair> = None;
+                let mut cert_allowed_nodes: Option<Vec<NodeId>> = None;
+                if !args["cert"].is_null() {
+                    let cert: ShortLivedCert = serde_json::from_value(args["cert"].clone())
+                        .map_err(|e| format!("Invalid cert payload: {e}"))?;
+                    if cert.actor_id != actor_id {
+                        self.metrics.record("security_rejected", None, &actor_id);
+                        return Ok(json!({
+                            "ok": false,
+                            "status": "security_rejected",
+                            "reason": "cert_actor_mismatch",
+                        }));
+                    }
+                    let now = args["nowUnix"].as_u64().unwrap_or_else(|| {
+                        SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map_or(0, |d| d.as_secs())
+                    });
+                    let cert_dec = verify_signed_cert_offline(
+                        &self.trusted_cas,
+                        &self.revoked_cert_ids,
+                        now,
+                        &cert,
+                    );
+                    if cert_dec != CertDecision::Valid {
+                        self.metrics.record("security_rejected", None, &cert.cert_id);
+                        return Ok(json!({
+                            "ok": false,
+                            "status": "security_rejected",
+                            "certDecision": cert_dec,
+                        }));
+                    }
+                    cert_allowed_nodes = Some(cert.allowed_nodes);
+                    cert_keypair = Some(ActorKeyPair {
+                        actor_id: cert.actor_id,
+                        algorithm: "ML-DSA-87".to_string(),
+                        public_key_b64: cert.subject_public_key_b64,
+                        private_key_b64: None,
+                    });
+                } else if self.keys.get(&actor_id).is_none() || !self.policies.contains_key(&actor_id)
+                {
+                    self.metrics.record("security_rejected", None, &actor_id);
+                    return Ok(json!({
+                        "ok": false,
+                        "status": "security_rejected",
+                        "reason": "unknown_actor_not_registered",
+                    }));
+                }
 
                 let target_node_id = args["nodeId"]
                     .as_str()
@@ -484,6 +1001,37 @@ impl KetWorkspaceServer {
                     }
                 });
 
+                let human_co_signed =
+                    match self.verify_human_cosign_arg(&actor_id, &module, &code, args) {
+                        Ok(v) => v,
+                        Err(reason) => {
+                            self.metrics.record("security_rejected", None, &actor_id);
+                            return Ok(json!({
+                                "ok": false,
+                                "status": "security_rejected",
+                                "reason": reason,
+                            }));
+                        }
+                    };
+
+                let target_env = args["targetEnv"].as_str().unwrap_or("dev");
+                if self
+                    .envs
+                    .environments
+                    .get(target_env)
+                    .is_some_and(|e| e.require_human_approval)
+                    && !human_co_signed
+                {
+                    self.metrics.record("security_rejected", None, &actor_id);
+                    return Ok(json!({
+                        "ok": false,
+                        "status": "security_rejected",
+                        "reason": format!(
+                            "Direct landing into {target_env} requires human approval"
+                        ),
+                    }));
+                }
+
                 let lang = target_node_id
                     .as_deref()
                     .and_then(|id| self.repo.graph.get_node(id))
@@ -492,12 +1040,38 @@ impl KetWorkspaceServer {
                         |n| n.language.clone(),
                     );
 
+                let effective_base_frontier = args["baseFrontier"]
+                    .as_str()
+                    .map(String::from)
+                    .or_else(|| {
+                        target_node_id.as_deref().and_then(|nid| {
+                            self.read_tracking
+                                .get(&actor_id)
+                                .and_then(|reads| reads.get(nid))
+                                .cloned()
+                        })
+                    })
+                    .unwrap_or_else(|| self.repo.frontier_id());
+                let bind_graph = self
+                    .repo
+                    .graph_at_frontier(&effective_base_frontier)
+                    .unwrap_or(&self.repo.graph)
+                    .clone();
+                let parents = args["parents"].as_array().map_or_else(
+                    || self.repo.tip_patch_ids_at(&effective_base_frontier),
+                    |arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect::<Vec<_>>()
+                    },
+                );
+
                 let adapter = self.registry.get_adapter(&lang)?;
                 let bound = adapter.bind_edit(
-                    &self.repo.graph,
+                    &bind_graph,
                     &LanguageBindRequest {
-                        module,
-                        code,
+                        module: module.clone(),
+                        code: code.clone(),
                         target_node_id,
                         behavior_tags: vec![],
                     },
@@ -505,62 +1079,119 @@ impl KetWorkspaceServer {
 
                 self.patch_counter += 1;
                 let patch_id = format!("p_{}_{}", self.patch_counter, actor_id);
-                let read_deps: Vec<NodeId> = self
-                    .read_tracking
-                    .get(&actor_id)
-                    .map(|s| s.iter().cloned().collect())
-                    .unwrap_or_default();
+                let read_deps: Vec<NodeId> = if let Some(m) = self.read_tracking.get(&actor_id) {
+                    m.keys().cloned().collect()
+                } else {
+                    Vec::new()
+                };
+                let removed_witnesses: Vec<String> =
+                    if let Some(arr) = args["removedWitnesses"].as_array() {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
 
                 let mut patch = CausalPatch {
                     id: patch_id.clone(),
                     author: actor_id.clone(),
-                    intent: intent.clone(),
-                    goal_id: goal_id.clone(),
-                    base_frontier: self.repo.frontier_id(),
-                    parents: vec![],
+                    intent,
+                    goal_id,
+                    base_frontier: effective_base_frontier,
+                    parents,
                     assumes: bound.assumes,
                     mutates: bound.ops,
-                    witnesses: vec![],
+                    witnesses: parse_witnesses_arg(args),
                     principal: Some(Principal {
                         actor_id: actor_id.clone(),
-                        actor_type: ActorType::Agent,
+                        actor_type: if self.human_actors.contains(&actor_id) {
+                            ActorType::Human
+                        } else {
+                            ActorType::Agent
+                        },
                         delegated_by: "ket-operator".to_string(),
                         session_id: None,
                     }),
                     signature: args["clientSignature"].as_str().map(String::from),
                     read_deps,
-                    removed_witnesses: vec![],
-                    human_co_signed: args["humanCoSigned"].as_bool().unwrap_or(false),
+                    removed_witnesses,
+                    human_co_signed,
                 };
 
-                if patch.signature.is_none() {
-                    if let Some(kp) = self.keys.get(&actor_id) {
-                        if kp.private_key_b64.is_some() {
-                            sign_patch(&mut patch, kp)?;
+                let verifying_kp = cert_keypair
+                    .as_ref()
+                    .or_else(|| self.keys.get(&actor_id))
+                    .cloned();
+                if let Some(kp) = verifying_kp {
+                    if let Some(sig) = patch.signature.clone() {
+                        let req_payload = canonical_client_edit_payload(&actor_id, &module, &code);
+                        let valid = verify_patch_signature(&patch, &kp)
+                            || kp.verify_bytes(&req_payload, &sig);
+                        if !valid {
+                            self.metrics.record("security_rejected", None, &patch_id);
+                            return Ok(json!({
+                                "ok": false,
+                                "status": "security_rejected",
+                                "patchId": patch_id,
+                                "reason": "Invalid ML-DSA-87 client signature",
+                            }));
                         }
-                    }
-                } else if let Some(kp) = self.keys.get(&actor_id) {
-                    if !verify_patch_signature(&patch, kp) {
-                        return Ok(json!({
-                            "ok": false,
-                            "status": "security_rejected",
-                            "patchId": patch_id,
-                            "reason": "Invalid ML-DSA-87 client signature",
-                        }));
-                    }
-                }
-
-                if let Some(pol) = self.policies.get(&actor_id) {
-                    let decision = authorize_patch(pol, &patch);
-                    if decision != AuthDecision::Allowed {
+                    } else if kp.private_key_b64.is_some() {
+                        sign_patch(&mut patch, &kp)?;
+                    } else {
                         self.metrics.record("security_rejected", None, &patch_id);
                         return Ok(json!({
                             "ok": false,
                             "status": "security_rejected",
                             "patchId": patch_id,
-                            "decision": decision,
+                            "reason": "Missing ML-DSA-87 clientSignature for public-key-only actor",
                         }));
                     }
+                }
+
+                let effective_policy = match (self.policies.get(&actor_id), cert_allowed_nodes) {
+                    (Some(pol), Some(cert_nodes)) => {
+                        let mut narrowed = pol.clone();
+                        if !cert_nodes.iter().any(|n| n == "*") {
+                            narrowed.allowed_nodes = if pol.allowed_nodes.iter().any(|n| n == "*") {
+                                cert_nodes
+                            } else {
+                                pol.allowed_nodes
+                                    .iter()
+                                    .filter(|n| cert_nodes.contains(*n))
+                                    .cloned()
+                                    .collect()
+                            };
+                        }
+                        narrowed
+                    }
+                    (Some(pol), None) => pol.clone(),
+                    (None, Some(cert_nodes)) => CapabilityPolicy {
+                        allowed_nodes: cert_nodes,
+                        allow_new_network_effect: false,
+                        allow_new_db_effect: false,
+                        protected_witnesses: vec![],
+                    },
+                    (None, None) => {
+                        self.metrics.record("security_rejected", None, &patch_id);
+                        return Ok(json!({
+                            "ok": false,
+                            "status": "security_rejected",
+                            "patchId": patch_id,
+                            "reason": "unknown_actor_not_registered",
+                        }));
+                    }
+                };
+                let decision = authorize_patch(&effective_policy, &patch);
+                if decision != AuthDecision::Allowed {
+                    self.metrics.record("security_rejected", None, &patch_id);
+                    return Ok(json!({
+                        "ok": false,
+                        "status": "security_rejected",
+                        "patchId": patch_id,
+                        "decision": decision,
+                    }));
                 }
 
                 self.envs.record_patch(patch.clone());
@@ -576,30 +1207,23 @@ impl KetWorkspaceServer {
                     }));
                 }
 
-                self.repo.submit_patch(patch.clone());
-                let report = self.repo.solve(None);
+                self.repo.submit_patch(patch);
+                let report = self.solve_repo();
                 let landed = report.advanced_patch_ids.contains(&patch_id);
-                if landed {
-                    self.log.append(patch.clone())?;
-                    self.finality.mark_tentative(&patch_id);
-                    let target_env = args["targetEnv"].as_str().unwrap_or("dev");
-                    let _ = self.envs.land_in_env(target_env, patch);
-                    if let Some(gid) = goal_id {
-                        self.narrative.append(NarrativeEntry {
-                            goal_id: gid,
-                            frontier: report.new_frontier.clone(),
-                            actor_id,
-                            patch_id: patch_id.clone(),
-                            summary: intent,
-                            kind: "edit_collapsed".to_string(),
-                        });
-                    }
-                    self.metrics.record("edit_collapsed", None, &patch_id);
-                    self.sse_events
-                        .push(format!("event: frontier\ndata: {}\n\n", report.new_frontier));
-                } else if !report.active_superpositions.is_empty() {
+                self.commit_advanced_patches(
+                    &report,
+                    "dev",
+                    Some(patch_id.as_str()),
+                    Some(target_env),
+                )?;
+                if !landed && !report.active_superpositions.is_empty() {
                     self.metrics.record("superposition_created", None, &patch_id);
                 }
+                let verification = report
+                    .components
+                    .iter()
+                    .find(|cr| cr.patch_ids.contains(&patch_id))
+                    .and_then(|cr| cr.verification.clone());
 
                 Ok(json!({
                     "ok": landed,
@@ -607,18 +1231,14 @@ impl KetWorkspaceServer {
                     "patchId": patch_id,
                     "frontier": report.new_frontier,
                     "boundSymbols": bound.bound_symbols,
+                    "verification": verification,
                     "activeSuperpositions": report.active_superpositions,
                     "activeCausalConflicts": report.active_causal_conflicts,
                 }))
             }
             "ket_solve" => {
-                let report = self.repo.solve(None);
-                for pid in &report.advanced_patch_ids {
-                    if let Some(p) = self.repo.landed_patches.iter().find(|lp| &lp.id == pid) {
-                        let _ = self.log.append(p.clone());
-                        let _ = self.envs.land_in_env("dev", p.clone());
-                    }
-                }
+                let report = self.solve_repo();
+                self.commit_advanced_patches(&report, "dev", None, None)?;
                 Ok(json!({
                     "ok": true,
                     "report": report,
@@ -675,11 +1295,15 @@ impl KetWorkspaceServer {
 
                 self.patch_counter += 1;
                 let synth_id = format!("p_synth_{}", self.patch_counter);
+                let synth_actor = args["actorId"]
+                    .as_str()
+                    .unwrap_or("synthesizer")
+                    .to_string();
                 let supersedes: Vec<String> =
                     sup.variants.iter().map(|v| v.patch_id.clone()).collect();
-                let synth_patch = CausalPatch {
+                let mut synth_patch = CausalPatch {
                     id: synth_id.clone(),
-                    author: args["actorId"].as_str().unwrap_or("synthesizer").to_string(),
+                    author: synth_actor.clone(),
                     intent: args["rationale"]
                         .as_str()
                         .unwrap_or("Synthesize superposition")
@@ -696,19 +1320,33 @@ impl KetWorkspaceServer {
                         supersedes,
                     }],
                     witnesses: vec![],
-                    principal: None,
-                    signature: None,
+                    principal: Some(Principal {
+                        actor_id: synth_actor.clone(),
+                        actor_type: ActorType::Synthesizer,
+                        delegated_by: "ket-operator".to_string(),
+                        session_id: None,
+                    }),
+                    signature: args["clientSignature"].as_str().map(String::from),
                     read_deps: vec![],
                     removed_witnesses: vec![],
                     human_co_signed: false,
                 };
+                if synth_patch.signature.is_none() {
+                    if self.keys.get(&synth_actor).is_none() {
+                        self.keys.generate_for(&synth_actor)?;
+                    }
+                    if let Some(kp) = self.keys.get(&synth_actor) {
+                        if kp.private_key_b64.is_some() {
+                            sign_patch(&mut synth_patch, kp)?;
+                        }
+                    }
+                }
 
-                self.repo.submit_patch(synth_patch.clone());
-                let report = self.repo.solve(None);
+                self.repo.submit_patch(synth_patch);
+                let report = self.solve_repo();
                 let ok = report.advanced_patch_ids.contains(&synth_id);
+                self.commit_advanced_patches(&report, "dev", Some(synth_id.as_str()), Some("dev"))?;
                 if ok {
-                    self.log.append(synth_patch.clone())?;
-                    let _ = self.envs.land_in_env("dev", synth_patch);
                     self.metrics.record("superposition_resolved", None, &synth_id);
                 }
                 Ok(json!({
@@ -743,20 +1381,48 @@ impl KetWorkspaceServer {
                 let slug = args["slug"].as_str().ok_or("slug required")?;
                 let author = args["author"].as_str().unwrap_or("agent");
                 let base_env = args["baseEnv"].as_str().unwrap_or("prod");
-                let patch_ids: Vec<String> = args["patchIds"]
-                    .as_array()
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|v| v.as_str().map(String::from))
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let patch_ids: Vec<String> = if let Some(a) = args["patchIds"].as_array() {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 let pv = self.envs.create_preview(slug, author, base_env, patch_ids)?;
                 Ok(json!({ "ok": true, "preview": pv }))
             }
             "ket_preview_approve" => {
                 let slug = args["slug"].as_str().ok_or("slug required")?;
-                let approver = args["approverId"].as_str().unwrap_or("human");
+                let approver = args["approverId"].as_str().ok_or("approverId required")?;
+                if !self.human_actors.contains(approver) {
+                    self.metrics.record("security_rejected", None, approver);
+                    return Ok(json!({
+                        "ok": false,
+                        "status": "security_rejected",
+                        "reason": format!("Approver {approver} is not a registered human principal"),
+                    }));
+                }
+                if let Some(kp) = self.keys.get(approver) {
+                    if kp.private_key_b64.is_none() {
+                        let Some(sig) = args["approverSignature"].as_str() else {
+                            self.metrics.record("security_rejected", None, approver);
+                            return Ok(json!({
+                                "ok": false,
+                                "status": "security_rejected",
+                                "reason": "Missing ML-DSA-87 approverSignature for public-key-only human",
+                            }));
+                        };
+                        let payload = canonical_preview_approval_payload(slug, approver);
+                        if !kp.verify_bytes(&payload, sig) {
+                            self.metrics.record("security_rejected", None, approver);
+                            return Ok(json!({
+                                "ok": false,
+                                "status": "security_rejected",
+                                "reason": "Invalid ML-DSA-87 approverSignature",
+                            }));
+                        }
+                    }
+                }
                 let pv = self.envs.approve_preview(slug, approver)?;
                 Ok(json!({ "ok": true, "preview": pv }))
             }
@@ -797,9 +1463,46 @@ impl KetWorkspaceServer {
                     self.log.entries.iter().map(|e| e.patch.clone()).collect();
                 let part = partition_for_excision(&all_patches, bad_actor);
                 for pid in part.malicious.iter().chain(part.tainted.iter()) {
-                    self.finality.excise(pid, &format!("Excised compromised actor {bad_actor}"));
+                    self.excised_patch_ids.insert(pid.clone());
+                    self.finality
+                        .excise(pid, &format!("Excised compromised actor {bad_actor}"));
                 }
-                Ok(json!({ "ok": true, "partition": part }))
+
+                let mut rebuilt = KetRepo::new(self.genesis_graph.clone(), vec![]);
+                for entry in &self.log.entries {
+                    if self.excised_patch_ids.contains(&entry.patch.id) {
+                        continue;
+                    }
+                    rebuilt.replay_committed_patch(entry.patch.clone())?;
+                }
+                let remaining_pending: Vec<CausalPatch> = self
+                    .repo
+                    .pending_patches
+                    .iter()
+                    .filter(|p| {
+                        p.author != bad_actor
+                            && !self.excised_patch_ids.contains(&p.id)
+                            && !p
+                                .parents
+                                .iter()
+                                .any(|par| self.excised_patch_ids.contains(par))
+                    })
+                    .cloned()
+                    .collect();
+                rebuilt.pending_patches = remaining_pending;
+                self.repo = rebuilt;
+
+                self.envs.excise_patches(&self.excised_patch_ids);
+                self.read_tracking.remove(bad_actor);
+                self.persist_all()?;
+
+                Ok(json!({
+                    "ok": true,
+                    "partition": part,
+                    "excisedCount": self.excised_patch_ids.len(),
+                    "frontier": self.repo.frontier_id(),
+                    "remainingNodes": self.repo.graph.nodes.len(),
+                }))
             }
             "ket_metrics" => Ok(json!({
                 "ok": true,
@@ -842,12 +1545,68 @@ impl KetWorkspaceServer {
 pub struct LocalLensManifest {
     pub base_frontier: FrontierId,
     pub file_hashes: BTreeMap<String, String>,
+    #[serde(default)]
+    pub base_file_nodes: BTreeMap<String, BTreeMap<NodeId, String>>,
 }
 
 fn sha512_str(s: &str) -> String {
     let mut h = Sha512::new();
     h.update(s.as_bytes());
     hex::encode(h.finalize())
+}
+
+fn norm_ws_hash(s: &str) -> String {
+    let normalized = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    sha512_str(&normalized)
+}
+
+fn infer_lang_and_module(rel: &str) -> Option<(&'static str, String)> {
+    let path = Path::new(rel);
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)?;
+    let lang = match ext.as_str() {
+        "ts" | "tsx" => "ts",
+        "rs" => "rs",
+        "svelte" => "svelte",
+        "py" => "py",
+        _ => return None,
+    };
+    let stem = rel
+        .trim_end_matches(".tsx")
+        .trim_end_matches(".ts")
+        .trim_end_matches(".rs")
+        .trim_end_matches(".svelte")
+        .trim_end_matches(".py");
+    Some((lang, stem.replace('/', "__")))
+}
+
+fn collect_lens_files(root: &Path) -> Vec<String> {
+    fn walk(root: &Path, cur: &Path, out: &mut Vec<String>) {
+        let Ok(rd) = fs::read_dir(cur) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if matches!(
+                name.as_str(),
+                ".ket-lens" | ".ket" | ".git" | "node_modules" | "target"
+            ) {
+                continue;
+            }
+            let p = entry.path();
+            if p.is_dir() {
+                walk(root, &p, out);
+            } else if let Ok(rel) = p.strip_prefix(root) {
+                out.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, root, &mut out);
+    out.sort();
+    out
 }
 
 pub fn init_ket_workspace(
@@ -877,11 +1636,15 @@ pub fn init_ket_workspace(
     let mut public_keys = BTreeMap::new();
     public_keys.insert(actor_id.to_string(), kp.public_key_b64.clone());
 
+    let mut human_actors = BTreeSet::new();
+    human_actors.insert(actor_id.to_string());
+
     let cfg = PersistedKetConfig {
         version: 1,
         domain: "ket.local".to_string(),
         policies,
         public_keys,
+        human_actors,
         deploy_webhook_urls: vec![],
     };
     let config_path = ket_dir.join("config.json");
@@ -913,9 +1676,30 @@ pub fn open_human_lens(
             file_hashes.insert(rel, sha512_str(&content));
         }
     }
+    let mut base_file_nodes: BTreeMap<String, BTreeMap<NodeId, String>> = BTreeMap::new();
+    for node in graph.nodes.values() {
+        if matches!(node.kind, NodeKind::Asset | NodeKind::TauriCommand) {
+            continue;
+        }
+        let ext = match node.language.as_str() {
+            "rs" => "rs",
+            "svelte" => "svelte",
+            "py" => "py",
+            _ => "ts",
+        };
+        let rel = node
+            .file_path
+            .clone()
+            .unwrap_or_else(|| format!("{}.{ext}", node.module.replace("__", "/")));
+        base_file_nodes
+            .entry(rel)
+            .or_default()
+            .insert(node.id.clone(), norm_ws_hash(&node.body));
+    }
     let manifest = LocalLensManifest {
         base_frontier: frontier.to_string(),
         file_hashes,
+        base_file_nodes,
     };
     fs::create_dir_all(work_dir.join(".ket-lens")).map_err(|e| e.to_string())?;
     fs::write(
@@ -938,47 +1722,148 @@ pub fn land_human_lens(
     )
     .map_err(|e| e.to_string())?;
 
+    let base_graph = server
+        .repo
+        .graph_at_frontier(&manifest.base_frontier)
+        .unwrap_or(&server.repo.graph)
+        .clone();
+
+    let local_signer = fs::read_to_string(server.store_root.join(".ket/human-key.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<ActorKeyPair>(&raw).ok())
+        .filter(|kp| kp.actor_id == actor_id && kp.private_key_b64.is_some());
+
     let mut landed_patches = Vec::new();
     let mut processed_files = Vec::new();
+    let disk_files = collect_lens_files(work_dir);
 
     for (rel, old_hash) in &manifest.file_hashes {
         let abs = work_dir.join(rel);
         if !abs.exists() {
+            if let Some(node_map) = manifest.base_file_nodes.get(rel) {
+                let mut remove_ops = Vec::new();
+                for nid in node_map.keys() {
+                    if server.repo.graph.get_node(nid).is_some() {
+                        remove_ops.push(GraphOp::RemoveNode {
+                            node_id: nid.clone(),
+                        });
+                    }
+                }
+                if !remove_ops.is_empty() {
+                    processed_files.push(rel.clone());
+                    if let Some(pid) = server.land_ops_patch_with_signer(
+                        actor_id,
+                        intent,
+                        manifest.base_frontier.clone(),
+                        vec![],
+                        remove_ops,
+                        local_signer.as_ref(),
+                    )? {
+                        landed_patches.push(pid);
+                    }
+                }
+            }
             continue;
         }
         let content = fs::read_to_string(&abs).map_err(|e| e.to_string())?;
         if sha512_str(&content) == *old_hash {
             continue;
         }
-        processed_files.push(rel.clone());
-        let lang = match abs.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
-            Some("rs") => "rs",
-            Some("svelte") => "svelte",
-            Some("py") => "py",
-            _ => "ts",
+        let Some((lang, module)) = infer_lang_and_module(rel) else {
+            continue;
         };
-        let module = rel
-            .trim_end_matches(".tsx")
-            .trim_end_matches(".ts")
-            .trim_end_matches(".rs")
-            .trim_end_matches(".svelte")
-            .trim_end_matches(".py")
-            .replace('/', "__");
-
-        let res = server.call_tool(
-            "ket_edit",
-            &json!({
-                "actorId": actor_id,
-                "module": module,
-                "language": lang,
-                "intent": intent,
-                "code": content,
-            }),
+        processed_files.push(rel.clone());
+        let adapter = server.registry.get_adapter(lang)?;
+        let bound = adapter.bind_edit(
+            &base_graph,
+            &LanguageBindRequest {
+                module,
+                code: content,
+                target_node_id: None,
+                behavior_tags: vec![],
+            },
         )?;
-        if res["ok"].as_bool() == Some(true) {
-            if let Some(pid) = res["patchId"].as_str() {
-                landed_patches.push(pid.to_string());
+
+        let mut seen_ids = std::collections::BTreeSet::new();
+        let mut minimal_ops = Vec::new();
+        let base_node_hashes = manifest.base_file_nodes.get(rel);
+
+        for op in bound.ops {
+            match &op {
+                GraphOp::MutateBody {
+                    node_id, new_body, ..
+                }
+                | GraphOp::ChangeContract {
+                    node_id, new_body, ..
+                } => {
+                    seen_ids.insert(node_id.clone());
+                    let unchanged = base_node_hashes
+                        .and_then(|m| m.get(node_id))
+                        .is_some_and(|h| *h == norm_ws_hash(new_body));
+                    if !unchanged {
+                        minimal_ops.push(op);
+                    }
+                }
+                GraphOp::RenameSymbol { node_id, .. } => {
+                    seen_ids.insert(node_id.clone());
+                    minimal_ops.push(op);
+                }
+                _ => {
+                    minimal_ops.push(op);
+                }
             }
+        }
+
+        if let Some(node_map) = base_node_hashes {
+            for nid in node_map.keys() {
+                if !seen_ids.contains(nid) && server.repo.graph.get_node(nid).is_some() {
+                    minimal_ops.push(GraphOp::RemoveNode {
+                        node_id: nid.clone(),
+                    });
+                }
+            }
+        }
+
+        if let Some(pid) = server.land_ops_patch_with_signer(
+            actor_id,
+            intent,
+            manifest.base_frontier.clone(),
+            bound.assumes,
+            minimal_ops,
+            local_signer.as_ref(),
+        )? {
+            landed_patches.push(pid);
+        }
+    }
+
+    for rel in disk_files {
+        if manifest.file_hashes.contains_key(&rel) {
+            continue;
+        }
+        let Some((lang, module)) = infer_lang_and_module(&rel) else {
+            continue;
+        };
+        let content = fs::read_to_string(work_dir.join(&rel)).map_err(|e| e.to_string())?;
+        processed_files.push(rel.clone());
+        let adapter = server.registry.get_adapter(lang)?;
+        let bound = adapter.bind_edit(
+            &server.repo.graph,
+            &LanguageBindRequest {
+                module,
+                code: content,
+                target_node_id: None,
+                behavior_tags: vec![],
+            },
+        )?;
+        if let Some(pid) = server.land_ops_patch_with_signer(
+            actor_id,
+            intent,
+            server.repo.frontier_id(),
+            bound.assumes,
+            bound.ops,
+            local_signer.as_ref(),
+        )? {
+            landed_patches.push(pid);
         }
     }
 
@@ -1025,6 +1910,26 @@ pub fn sync_human_lens(
         }
         fs::write(&dest, &new_content).map_err(|e| e.to_string())?;
         manifest.file_hashes.insert(rel.clone(), sha512_str(&new_content));
+        let mut node_hashes = BTreeMap::new();
+        for node in graph.nodes.values() {
+            if matches!(node.kind, NodeKind::Asset | NodeKind::TauriCommand) {
+                continue;
+            }
+            let ext = match node.language.as_str() {
+                "rs" => "rs",
+                "svelte" => "svelte",
+                "py" => "py",
+                _ => "ts",
+            };
+            let node_rel = node
+                .file_path
+                .clone()
+                .unwrap_or_else(|| format!("{}.{ext}", node.module.replace("__", "/")));
+            if node_rel == rel {
+                node_hashes.insert(node.id.clone(), norm_ws_hash(&node.body));
+            }
+        }
+        manifest.base_file_nodes.insert(rel.clone(), node_hashes);
         updated.push(rel);
     }
 

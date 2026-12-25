@@ -25,16 +25,18 @@ pub fn classify_op_pair(op1: &GraphOp, op2: &GraphOp) -> PairRelation {
         (GraphOp::RemoveNode { .. }, GraphOp::RemoveNode { .. })
         | (
             GraphOp::RenameSymbol { .. } | GraphOp::MoveNode { .. },
-            GraphOp::MutateBody { .. } | GraphOp::ChangeContract { .. },
+            GraphOp::MutateBody { .. }
+            | GraphOp::ChangeContract { .. }
+            | GraphOp::ResolveSuperposition { .. },
         )
         | (
-            GraphOp::MutateBody { .. } | GraphOp::ChangeContract { .. },
+            GraphOp::MutateBody { .. }
+            | GraphOp::ChangeContract { .. }
+            | GraphOp::ResolveSuperposition { .. },
             GraphOp::RenameSymbol { .. } | GraphOp::MoveNode { .. },
         )
         | (GraphOp::RenameSymbol { .. }, GraphOp::MoveNode { .. })
-        | (GraphOp::MoveNode { .. }, GraphOp::RenameSymbol { .. })
-        | (GraphOp::ResolveSuperposition { .. }, _)
-        | (_, GraphOp::ResolveSuperposition { .. }) => PairRelation::Commutes,
+        | (GraphOp::MoveNode { .. }, GraphOp::RenameSymbol { .. }) => PairRelation::Commutes,
         (GraphOp::AddNode { .. } | GraphOp::RemoveNode { .. }, _)
         | (_, GraphOp::AddNode { .. } | GraphOp::RemoveNode { .. }) => {
             PairRelation::StructuralConflict
@@ -55,8 +57,12 @@ pub fn classify_op_pair(op1: &GraphOp, op2: &GraphOp) -> PairRelation {
             }
         }
         (
-            GraphOp::MutateBody { .. } | GraphOp::ChangeContract { .. },
-            GraphOp::MutateBody { .. } | GraphOp::ChangeContract { .. },
+            GraphOp::MutateBody { .. }
+            | GraphOp::ChangeContract { .. }
+            | GraphOp::ResolveSuperposition { .. },
+            GraphOp::MutateBody { .. }
+            | GraphOp::ChangeContract { .. }
+            | GraphOp::ResolveSuperposition { .. },
         ) => PairRelation::Superposition,
     }
 }
@@ -79,27 +85,49 @@ pub fn apply_patch_set(base: &SemanticGraph, patches: &[CausalPatch]) -> ApplyPa
     let mut superpositions = Vec::new();
     let mut causal_conflicts = Vec::new();
 
-    let mut superseded_ids: BTreeSet<PatchId> = BTreeSet::new();
+    let mut superseded_node_ops: BTreeSet<(PatchId, NodeId)> = BTreeSet::new();
     for p in patches {
         for op in &p.mutates {
-            if let GraphOp::ResolveSuperposition { supersedes, .. } = op {
+            if let GraphOp::ResolveSuperposition {
+                node_id,
+                supersedes,
+                ..
+            } = op
+            {
                 for sid in supersedes {
-                    superseded_ids.insert(sid.clone());
+                    superseded_node_ops.insert((sid.clone(), node_id.clone()));
                 }
             }
         }
     }
-    let active_patches: Vec<&CausalPatch> = patches
-        .iter()
-        .filter(|p| !superseded_ids.contains(&p.id))
-        .collect();
 
     let mut indexed_ops: Vec<(&CausalPatch, &GraphOp)> = Vec::new();
-    for &p in &active_patches {
+    let mut active_patch_ids: BTreeSet<&str> = BTreeSet::new();
+    for p in patches {
+        let mut kept_any = false;
         for op in &p.mutates {
+            let is_body_write = matches!(
+                op,
+                GraphOp::MutateBody { .. }
+                    | GraphOp::ChangeContract { .. }
+                    | GraphOp::ResolveSuperposition { .. }
+            );
+            if is_body_write
+                && superseded_node_ops.contains(&(p.id.clone(), op.target_node_id().to_string()))
+            {
+                continue;
+            }
             indexed_ops.push((p, op));
+            kept_any = true;
+        }
+        if kept_any || p.mutates.is_empty() {
+            active_patch_ids.insert(p.id.as_str());
         }
     }
+    let active_patches: Vec<&CausalPatch> = patches
+        .iter()
+        .filter(|p| active_patch_ids.contains(p.id.as_str()))
+        .collect();
 
     let mut superposed_nodes: BTreeSet<NodeId> = BTreeSet::new();
 
@@ -163,14 +191,21 @@ pub fn apply_patch_set(base: &SemanticGraph, patches: &[CausalPatch]) -> ApplyPa
             }
             if matches!(
                 op,
-                GraphOp::MutateBody { .. } | GraphOp::ChangeContract { .. }
+                GraphOp::MutateBody { .. }
+                    | GraphOp::ChangeContract { .. }
+                    | GraphOp::ResolveSuperposition { .. }
             ) && superposed_nodes.contains(op.target_node_id())
             {
                 continue;
             }
             if let Err(err) = graph.apply_op(op) {
+                let kind = if matches!(op, GraphOp::AddNode { .. }) {
+                    StructuralConflictKind::DuplicateName
+                } else {
+                    StructuralConflictKind::MissingNode
+                };
                 structural_conflicts.push(StructuralConflict {
-                    kind: StructuralConflictKind::MissingNode,
+                    kind,
                     node_id: op.target_node_id().to_string(),
                     patch_ids: vec![p.id.clone()],
                     reason: err,
@@ -234,6 +269,23 @@ pub fn apply_patch_set(base: &SemanticGraph, patches: &[CausalPatch]) -> ApplyPa
                         witnesses: p.witnesses.clone(),
                     });
                 }
+                GraphOp::ResolveSuperposition {
+                    unified_contract,
+                    unified_body,
+                    unified_edges,
+                    ..
+                } => {
+                    variants.push(SuperpositionVariant {
+                        patch_id: p.id.clone(),
+                        author: p.author.clone(),
+                        intent: p.intent.clone(),
+                        base_frontier: Some(p.base_frontier.clone()),
+                        contract: unified_contract.clone(),
+                        body: unified_body.clone(),
+                        edges: unified_edges.clone(),
+                        witnesses: p.witnesses.clone(),
+                    });
+                }
                 _ => {}
             }
         }
@@ -268,10 +320,20 @@ pub fn apply_patch_set(base: &SemanticGraph, patches: &[CausalPatch]) -> ApplyPa
     for deleted_id in &deleted_ids {
         for referrer_id in graph.incoming_referrers(deleted_id) {
             if let Some(ref_node) = graph.get_node(&referrer_id) {
-                if extract_template_refs(&ref_node.body)
+                let has_template_ref = extract_template_refs(&ref_node.body)
                     .iter()
-                    .any(|r| r == deleted_id)
-                {
+                    .any(|r| r == deleted_id);
+                let has_edge_ref = ref_node.edges.iter().any(|e| {
+                    e.to == *deleted_id
+                        && !matches!(
+                            e.kind,
+                            crate::types::EdgeKind::EffectNet
+                                | crate::types::EdgeKind::EffectDb
+                                | crate::types::EdgeKind::EffectFs
+                                | crate::types::EdgeKind::EffectEnv
+                        )
+                });
+                if has_template_ref || has_edge_ref {
                     structural_conflicts.push(StructuralConflict {
                         kind: StructuralConflictKind::DanglingReference,
                         node_id: (*deleted_id).to_string(),
@@ -285,15 +347,80 @@ pub fn apply_patch_set(base: &SemanticGraph, patches: &[CausalPatch]) -> ApplyPa
 
     for mod_id in &modified_ids {
         if let Some(node) = graph.get_node(mod_id) {
+            let mut dangling_targets: BTreeSet<String> = BTreeSet::new();
             for r in extract_template_refs(&node.body) {
                 if !graph.nodes.contains_key(&r) {
-                    structural_conflicts.push(StructuralConflict {
-                        kind: StructuralConflictKind::DanglingReference,
-                        node_id: r.clone(),
-                        patch_ids: active_patches.iter().map(|p| p.id.clone()).collect(),
-                        reason: format!("Node {} references deleted node {r}", node.id),
-                    });
+                    dangling_targets.insert(r);
                 }
+            }
+            for e in &node.edges {
+                if matches!(
+                    e.kind,
+                    crate::types::EdgeKind::EffectNet
+                        | crate::types::EdgeKind::EffectDb
+                        | crate::types::EdgeKind::EffectFs
+                        | crate::types::EdgeKind::EffectEnv
+                ) {
+                    continue;
+                }
+                if !graph.nodes.contains_key(&e.to) {
+                    dangling_targets.insert(e.to.clone());
+                }
+            }
+            for target in dangling_targets {
+                structural_conflicts.push(StructuralConflict {
+                    kind: StructuralConflictKind::DanglingReference,
+                    node_id: target.clone(),
+                    patch_ids: active_patches.iter().map(|p| p.id.clone()).collect(),
+                    reason: format!("Node {} references deleted node {target}", node.id),
+                });
+            }
+        }
+    }
+
+    let mut namespace_modules: BTreeSet<String> = BTreeSet::new();
+    for &(_, op) in &indexed_ops {
+        match op {
+            GraphOp::AddNode { node } => {
+                namespace_modules.insert(node.module.clone());
+            }
+            GraphOp::MoveNode { target_module, .. } => {
+                namespace_modules.insert(target_module.clone());
+            }
+            GraphOp::RenameSymbol { node_id, .. } => {
+                if let Some(n) = graph.get_node(node_id) {
+                    namespace_modules.insert(n.module.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for module in &namespace_modules {
+        let mut by_lang_name: BTreeMap<(&str, &str), Vec<&str>> = BTreeMap::new();
+        for node in graph.get_nodes_by_module(module) {
+            if matches!(
+                node.kind,
+                crate::types::NodeKind::Statement | crate::types::NodeKind::Asset
+            ) {
+                continue;
+            }
+            by_lang_name
+                .entry((node.language.as_str(), node.name.as_str()))
+                .or_default()
+                .push(node.id.as_str());
+        }
+        for ((_, name), ids) in by_lang_name {
+            if ids.len() > 1 {
+                structural_conflicts.push(StructuralConflict {
+                    kind: StructuralConflictKind::DuplicateName,
+                    node_id: ids[0].to_string(),
+                    patch_ids: active_patches.iter().map(|p| p.id.clone()).collect(),
+                    reason: format!(
+                        "Duplicate symbol {module}::{name} across nodes {}",
+                        ids.join(", ")
+                    ),
+                });
             }
         }
     }

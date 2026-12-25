@@ -1,12 +1,12 @@
 use crate::registry::{
     BoundSymbol, LanguageAdapter, LanguageBindRequest, LanguageBindResult, LanguageIngestOutput,
 };
+use crate::sandbox::{run_sandboxed_witness, DEFAULT_WITNESS_TIMEOUT};
 use ket_core::{
     resolve_template, Contract, Edge, EdgeKind, ExternalImport, GraphOp, ModuleName, NodeId,
     NodeKind, ProjectedModule, SemanticGraph, SemanticNode, VerificationResult, VerificationTimings,
     Witness, WitnessResult,
 };
-use sha2::{Digest, Sha384};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -211,7 +211,7 @@ fn parse_rust_item_header(item_text: &str) -> Option<(NodeKind, String, bool)> {
     None
 }
 
-fn read_string_literal(bytes: &[u8], start: usize) -> usize {
+const fn read_string_literal(bytes: &[u8], start: usize) -> usize {
     let mut p = start + 1;
     while p < bytes.len() {
         if bytes[p] == b'\\' {
@@ -226,7 +226,7 @@ fn read_string_literal(bytes: &[u8], start: usize) -> usize {
     bytes.len()
 }
 
-fn read_block_comment(bytes: &[u8], start: usize) -> usize {
+const fn read_block_comment(bytes: &[u8], start: usize) -> usize {
     let mut p = start + 2;
     let mut depth = 1usize;
     while p + 1 < bytes.len() && depth > 0 {
@@ -243,7 +243,7 @@ fn read_block_comment(bytes: &[u8], start: usize) -> usize {
     p
 }
 
-fn read_balanced(bytes: &[u8], start: usize, open: u8, close: u8) -> usize {
+const fn read_balanced(bytes: &[u8], start: usize, open: u8, close: u8) -> usize {
     let mut p = start;
     let mut depth = 0usize;
     while p < bytes.len() {
@@ -511,6 +511,46 @@ where
                     && (next_char != b':' || next_ws.starts_with("::"))
                     && (prev_two != "::" || next_char != b':')
                 {
+                    let rs_net = matches!(
+                        word,
+                        "reqwest"
+                            | "hyper"
+                            | "ureq"
+                            | "surf"
+                            | "TcpStream"
+                            | "TcpListener"
+                            | "UdpSocket"
+                    );
+                    let rs_db = matches!(
+                        word,
+                        "sqlx"
+                            | "diesel"
+                            | "rusqlite"
+                            | "postgres"
+                            | "tokio_postgres"
+                            | "sea_orm"
+                            | "mongodb"
+                            | "redis"
+                    );
+                    if rs_net {
+                        let target = format!("effect:net:{word}");
+                        edges_map.insert(
+                            (target.clone(), "EffectNet".to_string()),
+                            Edge {
+                                to: target,
+                                kind: EdgeKind::EffectNet,
+                            },
+                        );
+                    } else if rs_db {
+                        let target = format!("effect:db:{word}");
+                        edges_map.insert(
+                            (target.clone(), "EffectDb".to_string()),
+                            Edge {
+                                to: target,
+                                kind: EdgeKind::EffectDb,
+                            },
+                        );
+                    }
                     if let Some((tid, tmod, tkind)) = resolve_sym(word) {
                         if tid != self_id {
                             let edge_kind = if next_char == b'(' {
@@ -726,9 +766,13 @@ impl LanguageAdapter for RustLanguageAdapter {
             let node_id = if let Some(ex) = existing {
                 ex.id.clone()
             } else {
-                let mut h = Sha384::new();
-                h.update(format!("{}::{}", input.module, item.name).as_bytes());
-                format!("rs_fn_{}", &hex::encode(h.finalize())[..8])
+                let prefix = match item.kind {
+                    NodeKind::Type => "rs_ty",
+                    NodeKind::Const => "rs_const",
+                    NodeKind::Statement => "rs_impl",
+                    _ => "rs_fn",
+                };
+                graph.allocate_unique_id(prefix, &input.module, &item.name)
             };
 
             let (template_body, edges, bound) =
@@ -786,7 +830,7 @@ impl LanguageAdapter for RustLanguageAdapter {
 
                 if sig_changed {
                     ops.push(GraphOp::ChangeContract {
-                        node_id: node_id.clone(),
+                        node_id,
                         new_contract: Contract {
                             signature: new_sig,
                             behavior_tags: if input.behavior_tags.is_empty() {
@@ -800,7 +844,7 @@ impl LanguageAdapter for RustLanguageAdapter {
                     });
                 } else {
                     ops.push(GraphOp::MutateBody {
-                        node_id: node_id.clone(),
+                        node_id,
                         new_body: template_body,
                         new_edges: merged_edges,
                     });
@@ -1029,9 +1073,10 @@ impl LanguageAdapter for RustLanguageAdapter {
         let rs_witnesses: Vec<&Witness> = witnesses
             .iter()
             .filter(|w| {
-                w.target_nodes
-                    .iter()
-                    .any(|id| graph.get_node(id).is_some_and(|n| n.language == "rs"))
+                w.target_nodes.is_empty()
+                    || w.target_nodes
+                        .iter()
+                        .any(|id| graph.get_node(id).is_some_and(|n| n.language == "rs"))
             })
             .collect();
 
@@ -1072,22 +1117,27 @@ impl LanguageAdapter for RustLanguageAdapter {
                 .map_err(|e| e.to_string())?;
 
             if compile_out.status.success() {
-                let run_out = Command::new(&test_bin)
-                    .arg("--nocapture")
-                    .output()
-                    .map_err(|e| e.to_string())?;
-                let combined = format!(
-                    "{}\n{}",
-                    String::from_utf8_lossy(&run_out.stdout),
-                    String::from_utf8_lossy(&run_out.stderr)
-                );
-                let all_ok = run_out.status.success() && combined.contains("test result: ok");
+                let test_bin_str = test_bin.to_string_lossy().to_string();
+                let run_out = run_sandboxed_witness(
+                    &test_bin_str,
+                    &["--nocapture"],
+                    tmp.path(),
+                    DEFAULT_WITNESS_TIMEOUT,
+                )
+                .map_err(|e| e.to_string())?;
+                let combined = format!("{}\n{}", run_out.stdout, run_out.stderr);
+                let all_ok = run_out.success && combined.contains("test result: ok");
+                let err_msg = if run_out.timed_out {
+                    run_out.status_desc
+                } else {
+                    combined
+                };
                 for w in rs_witnesses {
                     witness_results.push(WitnessResult {
                         witness_id: w.id.clone(),
                         description: w.description.clone(),
                         passed: all_ok,
-                        error: if all_ok { None } else { Some(combined.clone()) },
+                        error: if all_ok { None } else { Some(err_msg.clone()) },
                     });
                 }
             } else {

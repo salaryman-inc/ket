@@ -255,40 +255,67 @@ fn patch_supersedes(p: &CausalPatch) -> Vec<&str> {
 }
 
 pub fn partition_for_excision(log: &[CausalPatch], bad_actor: &str) -> ExcisionPartition {
-    let mut tainted_ids: BTreeSet<PatchId> = log
+    let mut tainted_indices: BTreeSet<usize> = log
         .iter()
-        .filter(|p| patch_actor(p) == bad_actor)
-        .map(|p| p.id.clone())
+        .enumerate()
+        .filter(|(_, p)| patch_actor(p) == bad_actor)
+        .map(|(i, _)| i)
+        .collect();
+    let mut tainted_ids: BTreeSet<PatchId> = tainted_indices
+        .iter()
+        .map(|&i| log[i].id.clone())
         .collect();
 
     loop {
-        let mut bad_nodes: BTreeSet<&str> = BTreeSet::new();
-        for p in log {
-            if tainted_ids.contains(&p.id) {
-                for op in &p.mutates {
-                    bad_nodes.insert(op.target_node_id());
-                }
-            }
-        }
-
         let mut added = Vec::new();
-        for p in log {
-            if tainted_ids.contains(&p.id) {
+        for (j, p) in log.iter().enumerate() {
+            if tainted_indices.contains(&j) {
                 continue;
             }
             let dep_parent = p.parents.iter().any(|pid| tainted_ids.contains(pid));
             let dep_sup = patch_supersedes(p)
                 .iter()
                 .any(|sid| tainted_ids.contains(*sid));
-            let dep_read = p.read_deps.iter().any(|nid| bad_nodes.contains(nid.as_str()));
-            if dep_parent || dep_sup || dep_read {
-                added.push(p.id.clone());
+
+            let mut prior_bad_nodes: BTreeSet<&str> = BTreeSet::new();
+            for &i in &tainted_indices {
+                if i < j {
+                    for op in &log[i].mutates {
+                        prior_bad_nodes.insert(op.target_node_id());
+                    }
+                }
+            }
+
+            let dep_read = p
+                .read_deps
+                .iter()
+                .any(|nid| prior_bad_nodes.contains(nid.as_str()));
+            let dep_assumes = p.assumes.iter().any(|a| match a {
+                ket_core::Assumption::Contract { node_id, .. }
+                | ket_core::Assumption::BehaviorTag { node_id, .. } => {
+                    prior_bad_nodes.contains(node_id.as_str())
+                }
+                ket_core::Assumption::Query { target, .. } => {
+                    prior_bad_nodes.contains(target.as_str())
+                }
+            });
+            let dep_mutates_or_refs = p.mutates.iter().any(|op| {
+                prior_bad_nodes.contains(op.target_node_id())
+                    || op
+                        .edges()
+                        .iter()
+                        .any(|e| prior_bad_nodes.contains(e.to.as_str()))
+            });
+
+            if dep_parent || dep_sup || dep_read || dep_assumes || dep_mutates_or_refs {
+                added.push((j, p.id.clone()));
             }
         }
         if added.is_empty() {
             break;
         }
-        for id in added {
+        for (idx, id) in added {
+            tainted_indices.insert(idx);
             tainted_ids.insert(id);
         }
     }
@@ -297,10 +324,10 @@ pub fn partition_for_excision(log: &[CausalPatch], bad_actor: &str) -> ExcisionP
     let mut tainted = Vec::new();
     let mut clean = Vec::new();
 
-    for p in log {
+    for (i, p) in log.iter().enumerate() {
         if patch_actor(p) == bad_actor {
             malicious.push(p.id.clone());
-        } else if tainted_ids.contains(&p.id) {
+        } else if tainted_indices.contains(&i) {
             tainted.push(p.id.clone());
         } else {
             clean.push(p.id.clone());
@@ -581,13 +608,61 @@ impl LmsReleaseKeyPair {
         Ok(Self {
             public: LmsReleasePublicKey {
                 key_id: key_id.into(),
-                algorithm: "LMS-SHA256-M32-H4/LMOTS-W8 (SP 800-208)".to_string(),
+                algorithm: "LMS-SHA256-M32-H4/LMOTS-W8 (custom RFC 8554-style demo profile)"
+                    .to_string(),
                 height: LMS_TREE_HEIGHT,
                 root_hex: hex::encode(tree[1]),
             },
             master_seed_hex: hex::encode(seed),
             next_leaf_index: 0,
         })
+    }
+
+    /// Load an existing stateful LMS keypair from disk or generate and persist a new one.
+    pub fn load_or_create(state_path: &Path, key_id: impl Into<String>) -> Result<Self, String> {
+        if state_path.exists() {
+            let raw = fs::read_to_string(state_path).map_err(|e| e.to_string())?;
+            return serde_json::from_str(&raw).map_err(|e| e.to_string());
+        }
+        let kp = Self::generate(key_id)?;
+        kp.persist_atomic(state_path)?;
+        Ok(kp)
+    }
+
+    /// Atomically persist the stateful LMS keypair (including `next_leaf_index`) to disk.
+    pub fn persist_atomic(&self, state_path: &Path) -> Result<(), String> {
+        if let Some(parent) = state_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let tmp_path = state_path.with_extension("json.tmp");
+        let bytes = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+        {
+            let mut f = fs::File::create(&tmp_path).map_err(|e| e.to_string())?;
+            f.write_all(&bytes).map_err(|e| e.to_string())?;
+            f.sync_all().map_err(|e| e.to_string())?;
+        }
+        if state_path.exists() {
+            fs::remove_file(state_path).map_err(|e| e.to_string())?;
+        }
+        fs::rename(&tmp_path, state_path).map_err(|e| e.to_string())
+    }
+
+    /// Atomically advance and persist `next_leaf_index` BEFORE emitting the one-time LMS signature
+    /// so a crash can never cause catastrophic one-time leaf reuse.
+    pub fn sign_release_persisted(
+        &mut self,
+        state_path: &Path,
+        manifest: ReleaseManifest,
+    ) -> Result<LmsReleaseAttestation, String> {
+        let q = self.next_leaf_index;
+        if (q as usize) >= LMS_LEAF_COUNT {
+            return Err(
+                "LMS stateful release keypair exhausted; rotate to a new Merkle key".to_string(),
+            );
+        }
+        self.next_leaf_index = q + 1;
+        self.persist_atomic(state_path)?;
+        self.sign_leaf(q, manifest)
     }
 
     /// Consume the next one-time LM-OTS leaf to sign a frozen release manifest.
@@ -598,6 +673,14 @@ impl LmsReleaseKeyPair {
             return Err("LMS stateful release keypair exhausted; rotate to a new Merkle key".to_string());
         }
         self.next_leaf_index += 1;
+        self.sign_leaf(q, manifest)
+    }
+
+    fn sign_leaf(
+        &self,
+        q: u32,
+        manifest: ReleaseManifest,
+    ) -> Result<LmsReleaseAttestation, String> {
 
         let seed_vec = hex::decode(&self.master_seed_hex).map_err(|e| e.to_string())?;
         let seed: [u8; 32] = seed_vec.try_into().map_err(|_| "Bad LMS seed".to_string())?;
@@ -703,6 +786,15 @@ pub struct LogEntry {
     pub patch: CausalPatch,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogTipAttestation {
+    pub entry_count: usize,
+    pub tip_hash: String,
+    pub signer_id: ActorId,
+    pub signature: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LogIntegrityReport {
@@ -778,6 +870,27 @@ impl PatchLogStore {
         Ok(entry)
     }
 
+    pub fn sign_tip(&self, signer: &ActorKeyPair) -> Result<LogTipAttestation, String> {
+        let tip_hash = self.tip_hash();
+        let entry_count = self.entries.len();
+        let payload = format!("ket-log-tip-v1:{entry_count}:{tip_hash}");
+        let signature = signer.sign_bytes(payload.as_bytes())?;
+        Ok(LogTipAttestation {
+            entry_count,
+            tip_hash,
+            signer_id: signer.actor_id.clone(),
+            signature,
+        })
+    }
+
+    pub fn verify_tip(&self, signer_pub: &ActorKeyPair, att: &LogTipAttestation) -> bool {
+        if att.entry_count != self.entries.len() || att.tip_hash != self.tip_hash() {
+            return false;
+        }
+        let payload = format!("ket-log-tip-v1:{}:{}", att.entry_count, att.tip_hash);
+        signer_pub.verify_bytes(payload.as_bytes(), &att.signature)
+    }
+
     pub fn verify_integrity(&self, registry: Option<&KeyRegistry>) -> LogIntegrityReport {
         let mut errors = Vec::new();
         let mut expected_prev = Self::genesis_hash();
@@ -793,13 +906,21 @@ impl PatchLogStore {
                 errors.push(format!("Entry {i} SHA-512 entry_hash tampered"));
             }
             if let Some(reg) = registry {
-                if entry.patch.signature.is_some() {
-                    let actor = patch_actor(&entry.patch);
-                    if let Some(kp) = reg.get(actor) {
-                        if !verify_patch_signature(&entry.patch, kp) {
-                            errors.push(format!("Entry {i} ML-DSA-87 signature invalid for {actor}"));
-                        }
+                let actor = patch_actor(&entry.patch);
+                if entry.patch.signature.is_none() {
+                    errors.push(format!(
+                        "Entry {i} missing required ML-DSA-87 signature for {actor}"
+                    ));
+                } else if let Some(kp) = reg.get(actor) {
+                    if !verify_patch_signature(&entry.patch, kp) {
+                        errors.push(format!(
+                            "Entry {i} ML-DSA-87 signature invalid for {actor}"
+                        ));
                     }
+                } else {
+                    errors.push(format!(
+                        "Entry {i} signed by unregistered actor {actor}"
+                    ));
                 }
             }
             expected_prev.clone_from(&entry.entry_hash);
@@ -951,8 +1072,10 @@ mod tests {
 
     #[test]
     fn matches_lean4_security_oracle_on_auth_excision_and_cert_gate() {
-        let oracle = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../spec/.lake/build/bin/spec-oracle.exe");
+        let oracle = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "../../spec/.lake/build/bin/spec-oracle{}",
+            std::env::consts::EXE_SUFFIX
+        ));
         assert!(oracle.exists());
 
         let mut lines = Vec::new();
@@ -1064,5 +1187,89 @@ mod tests {
             .filter(|l| !l.is_empty())
             .collect();
         assert_eq!(lean_lines, rust_ans);
+    }
+
+    #[test]
+    fn excision_taints_subsequent_edits_on_compromised_nodes_while_keeping_prior_and_unrelated_clean() {
+        let p0_prior_clean = sample_patch("p0", "alice", "fn_a");
+        let p1_bad = sample_patch("p1", "compromised", "fn_a");
+        let p2_downstream_tainted = sample_patch("p2", "bob", "fn_a");
+        let p3_unrelated_clean = sample_patch("p3", "carol", "fn_b");
+
+        let part = partition_for_excision(
+            &[p0_prior_clean, p1_bad, p2_downstream_tainted, p3_unrelated_clean],
+            "compromised",
+        );
+        assert_eq!(part.malicious, vec!["p1"]);
+        assert_eq!(part.tainted, vec!["p2"]);
+        assert_eq!(part.clean, vec!["p0", "p3"]);
+    }
+
+    #[test]
+    fn audit_log_rejects_unsigned_and_unknown_actor_forgeries_and_verifies_signed_tip() {
+        let mut reg = KeyRegistry::default();
+        let kp = reg.generate_for("alice").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+
+        let unsigned_path = dir.path().join("unsigned.jsonl");
+        let mut unsigned_log = PatchLogStore::open(&unsigned_path).unwrap();
+        unsigned_log
+            .append(sample_patch("p_forged", "alice", "fn_a"))
+            .unwrap();
+        let rep_unsigned = unsigned_log.verify_integrity(Some(&reg));
+        assert!(!rep_unsigned.ok);
+        assert!(rep_unsigned
+            .errors
+            .iter()
+            .any(|e| e.contains("missing required ML-DSA-87 signature")));
+
+        let unknown_kp = ActorKeyPair::generate("ghost").unwrap();
+        let mut unknown_patch = sample_patch("p_ghost", "ghost", "fn_a");
+        sign_patch(&mut unknown_patch, &unknown_kp).unwrap();
+        let ghost_log_file = dir.path().join("unknown.jsonl");
+        let mut unknown_log = PatchLogStore::open(&ghost_log_file).unwrap();
+        unknown_log.append(unknown_patch).unwrap();
+        let rep_unknown = unknown_log.verify_integrity(Some(&reg));
+        assert!(!rep_unknown.ok);
+        assert!(rep_unknown
+            .errors
+            .iter()
+            .any(|e| e.contains("unregistered actor")));
+
+        let signed_path = dir.path().join("signed.jsonl");
+        let mut signed_log = PatchLogStore::open(&signed_path).unwrap();
+        let mut p = sample_patch("p_ok", "alice", "fn_a");
+        sign_patch(&mut p, &kp).unwrap();
+        signed_log.append(p).unwrap();
+        assert!(signed_log.verify_integrity(Some(&reg)).ok);
+
+        let tip_att = signed_log.sign_tip(&kp).unwrap();
+        assert!(signed_log.verify_tip(&kp.public_only(), &tip_att));
+        fs::write(&signed_path, "").unwrap();
+        let truncated = PatchLogStore::open(&signed_path).unwrap();
+        assert!(!truncated.verify_tip(&kp.public_only(), &tip_att));
+
+        let lms_state = dir.path().join("lms-key.json");
+        let mut lms1 = LmsReleaseKeyPair::load_or_create(&lms_state, "prod-key").unwrap();
+        let root1 = lms1.public.root_hex.clone();
+        let manifest = ReleaseManifest {
+            release_tag: "v1.0.0".to_string(),
+            frontier_id: "prod@F1".to_string(),
+            graph_sha512: "a".repeat(128),
+            log_tip_sha512: "b".repeat(128),
+            issued_at_unix: 1_766_650_000,
+        };
+        let a0 = lms1
+            .sign_release_persisted(&lms_state, manifest.clone())
+            .unwrap();
+        assert_eq!(a0.leaf_index, 0);
+
+        let mut lms2 = LmsReleaseKeyPair::load_or_create(&lms_state, "prod-key").unwrap();
+        assert_eq!(lms2.public.root_hex, root1);
+        assert_eq!(lms2.next_leaf_index, 1);
+        let a1 = lms2.sign_release_persisted(&lms_state, manifest).unwrap();
+        assert_eq!(a1.leaf_index, 1);
+        assert!(verify_lms_release_attestation(&lms1.public, &a0));
+        assert!(verify_lms_release_attestation(&lms1.public, &a1));
     }
 }

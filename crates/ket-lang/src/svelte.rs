@@ -2,17 +2,17 @@ use crate::registry::{
     BoundSymbol, LanguageAdapter, LanguageBindRequest, LanguageBindResult, LanguageIngestOutput,
 };
 use crate::tauri_bridge::extract_tauri_invoke_calls;
-use crate::ts::{bind_ts_body, parse_ts_with_oxc};
+use crate::ts::{
+    bind_ts_body, extract_ts_signature, parse_ts_with_oxc, run_ts_witnesses, run_tsc_no_emit,
+};
 use ket_core::{
     resolve_template, Contract, Edge, EdgeKind, ExternalImport, GraphOp, ModuleName, NodeId,
     NodeKind, ProjectedModule, SemanticGraph, SemanticNode, VerificationResult, VerificationTimings,
     Witness,
 };
-use sha2::{Digest, Sha384};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Instant;
 
 const SKIP_DIRS: &[&str] = &["node_modules", ".git", ".ket", ".svelte-kit", "dist", "target"];
@@ -187,6 +187,7 @@ impl LanguageAdapter for SvelteLanguageAdapter {
                     bind_ts_body(&d.text, &self_id, &d.name, |ident| local_ids.get(ident).cloned());
                 total_edges += edges.len();
 
+                let sig = extract_ts_signature(&d.kind, &template_body);
                 nodes.push(SemanticNode {
                     id: self_id,
                     module: module.clone(),
@@ -201,12 +202,7 @@ impl LanguageAdapter for SvelteLanguageAdapter {
                     exported: d.exported,
                     is_default_export: d.is_default_export,
                     contract: Contract {
-                        signature: template_body
-                            .lines()
-                            .next()
-                            .unwrap_or(&template_body)
-                            .trim()
-                            .to_string(),
+                        signature: sig,
                         behavior_tags: vec![],
                     },
                     body: template_body,
@@ -256,11 +252,11 @@ impl LanguageAdapter for SvelteLanguageAdapter {
             if let Some(style) = sfc.style_tag {
                 nodes.push(SemanticNode {
                     id: format!("sv_style_{module}"),
-                    module: module.clone(),
+                    module,
                     kind: NodeKind::Statement,
                     name: "__svelte_style__".to_string(),
                     language: "svelte".to_string(),
-                    file_path: Some(rel.clone()),
+                    file_path: Some(rel),
                     directive: Some(sfc.script_open_tag.clone()),
                     order_rank: Some(200_000),
                     leading_trivia: None,
@@ -313,9 +309,13 @@ impl LanguageAdapter for SvelteLanguageAdapter {
             let node_id = if let Some(ex) = existing {
                 ex.id.clone()
             } else {
-                let mut h = Sha384::new();
-                h.update(format!("{}::{}", input.module, d.name).as_bytes());
-                format!("sv_fn_{}", &hex::encode(h.finalize())[..8])
+                let prefix = match d.kind {
+                    NodeKind::Type => "sv_ty",
+                    NodeKind::Const => "sv_const",
+                    NodeKind::Class => "sv_cls",
+                    _ => "sv_fn",
+                };
+                graph.allocate_unique_id(prefix, &input.module, &d.name)
             };
 
             let (template_body, mut edges, bound) =
@@ -372,25 +372,41 @@ impl LanguageAdapter for SvelteLanguageAdapter {
                 }
             }
 
-            let sig = template_body
-                .lines()
-                .next()
-                .unwrap_or(&template_body)
-                .trim()
-                .to_string();
+            let sig = extract_ts_signature(&d.kind, &template_body);
 
             if let Some(ex) = existing {
-                if ex.name != d.name {
+                let renamed = ex.name != d.name;
+                if renamed {
                     ops.push(GraphOp::RenameSymbol {
                         node_id: node_id.clone(),
                         new_name: d.name.clone(),
                     });
                 }
-                ops.push(GraphOp::MutateBody {
-                    node_id,
-                    new_body: template_body,
-                    new_edges: edges,
-                });
+                let body_changed = ex.body.split_whitespace().collect::<Vec<_>>()
+                    != template_body.split_whitespace().collect::<Vec<_>>()
+                    || ex.edges != edges;
+                let sig_changed = ex.contract.signature != sig;
+                if sig_changed {
+                    ops.push(GraphOp::ChangeContract {
+                        node_id,
+                        new_contract: Contract {
+                            signature: sig,
+                            behavior_tags: if input.behavior_tags.is_empty() {
+                                ex.contract.behavior_tags.clone()
+                            } else {
+                                input.behavior_tags.clone()
+                            },
+                        },
+                        new_body: template_body,
+                        new_edges: edges,
+                    });
+                } else if body_changed || !renamed {
+                    ops.push(GraphOp::MutateBody {
+                        node_id,
+                        new_body: template_body,
+                        new_edges: edges,
+                    });
+                }
             } else {
                 let sibling = graph
                     .get_nodes_by_module(&input.module)
@@ -527,7 +543,7 @@ impl LanguageAdapter for SvelteLanguageAdapter {
     fn verify(
         &self,
         graph: &SemanticGraph,
-        _witnesses: &[Witness],
+        witnesses: &[Witness],
     ) -> Result<VerificationResult, String> {
         let t0 = Instant::now();
         let projected = self.project(graph)?;
@@ -568,44 +584,52 @@ impl LanguageAdapter for SvelteLanguageAdapter {
         }
         let proj_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let t_type = Instant::now();
-        let tsc_cmd = if cfg!(windows) { "tsc.cmd" } else { "tsc" };
-        let run = Command::new(tsc_cmd)
-            .args(["--noEmit", "-p"])
-            .arg(tmp.path().join("tsconfig.json"))
-            .output()
-            .or_else(|_| {
-                let npx = if cfg!(windows) { "npx.cmd" } else { "npx" };
-                Command::new(npx)
-                    .args(["tsc", "--noEmit", "-p"])
-                    .arg(tmp.path().join("tsconfig.json"))
-                    .output()
-            });
+        let run = run_tsc_no_emit(&tmp.path().join("tsconfig.json"));
 
         let mut type_errors = Vec::new();
-        if let Ok(output) = run {
-            if !output.status.success() {
-                let msg = format!(
-                    "{}\n{}",
-                    String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr)
-                )
-                .trim()
-                .to_string();
-                if !msg.is_empty() {
-                    type_errors.push(msg);
+        match run {
+            Ok(output) => {
+                if !output.status.success() {
+                    let msg = format!(
+                        "{}\n{}",
+                        String::from_utf8_lossy(&output.stdout),
+                        String::from_utf8_lossy(&output.stderr)
+                    )
+                    .trim()
+                    .to_string();
+                    type_errors.push(if msg.is_empty() {
+                        format!(
+                            "TypeScript compiler exited with status {}",
+                            output.status
+                        )
+                    } else {
+                        msg
+                    });
                 }
+            }
+            Err(e) => {
+                type_errors.push(format!(
+                    "TypeScript compiler unavailable (fail-closed): {e}"
+                ));
             }
         }
         let type_ms = t_type.elapsed().as_secs_f64() * 1000.0;
+        let t_wit = Instant::now();
+        let witness_results = if type_errors.is_empty() {
+            run_ts_witnesses(graph, tmp.path(), &projected, witnesses, "svelte")?
+        } else {
+            vec![]
+        };
+        let wit_ms = t_wit.elapsed().as_secs_f64() * 1000.0;
         let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
         Ok(VerificationResult {
-            ok: type_errors.is_empty(),
+            ok: type_errors.is_empty() && witness_results.iter().all(|r| r.passed),
             type_errors,
-            witness_results: vec![],
+            witness_results,
             timings: VerificationTimings {
                 projection_ms: proj_ms,
                 typecheck_ms: type_ms,
-                witnesses_ms: 0.0,
+                witnesses_ms: wit_ms,
                 total_ms,
             },
         })

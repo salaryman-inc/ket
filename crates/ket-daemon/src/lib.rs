@@ -7,21 +7,59 @@ pub use object_store::{
 };
 pub use server::{serve_stdio, KetHttpDaemon};
 pub use workspace::{
-    export_frontier_to_git, init_ket_workspace, land_human_lens, open_human_lens, sync_human_lens,
-    HttpPreviewWebhookHook, KetWorkspaceServer, LocalLensManifest, McpProfile, PersistedKetConfig,
+    canonical_client_edit_payload, canonical_human_cosign_payload,
+    canonical_preview_approval_payload, export_frontier_to_git, init_ket_workspace, land_human_lens,
+    open_human_lens, sync_human_lens, HttpPreviewWebhookHook, KetWorkspaceServer,
+    LocalLensManifest, McpProfile, PersistedKetConfig,
 };
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ket_crypto::{verify_lms_release_attestation, LmsReleaseKeyPair};
+    use ket_core::{FinalityState, SemanticGraph, VerificationResult, VerificationTimings, Witness};
+    use ket_crypto::{
+        issue_signed_cert, verify_lms_release_attestation, ActorKeyPair, CapabilityPolicy,
+        LmsReleaseKeyPair,
+    };
+    use ket_lang::verify_ts_syntax_and_witnesses;
     use serde_json::{json, Value};
     use std::fs;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::path::PathBuf;
+    use std::process::Command;
     use std::sync::{Arc, Mutex};
     use std::thread;
+
+    fn tsc_is_available() -> bool {
+        let cmd = if cfg!(windows) { "tsc.cmd" } else { "tsc" };
+        Command::new(cmd)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    }
+
+    fn attach_oxc_fallback_if_no_tsc(ws: &mut KetWorkspaceServer) {
+        if !tsc_is_available() {
+            ws.set_custom_verifier(Some(Arc::new(
+                |graph: &SemanticGraph, witnesses: &[Witness]| {
+                    verify_ts_syntax_and_witnesses(graph, witnesses).unwrap_or_else(|e| {
+                        VerificationResult {
+                            ok: false,
+                            type_errors: vec![e],
+                            witness_results: vec![],
+                            timings: VerificationTimings {
+                                projection_ms: 0.0,
+                                typecheck_ms: 0.0,
+                                witnesses_ms: 0.0,
+                                total_ms: 0.0,
+                            },
+                        }
+                    })
+                },
+            )));
+        }
+    }
 
     fn http_post(addr_url: &str, path: &str, body: &str) -> String {
         let host_port = addr_url.strip_prefix("http://").unwrap();
@@ -53,6 +91,8 @@ mod tests {
             McpProfile::Agent,
         )
         .unwrap();
+        attach_oxc_fallback_if_no_tsc(&mut ws);
+        ws.ensure_agent("agent-5verb").unwrap();
 
         let tool_names: Vec<String> = ws
             .get_tool_definitions()
@@ -193,6 +233,7 @@ mod tests {
             McpProfile::Full,
         )
         .unwrap();
+        ws.ensure_agent("agent-http").unwrap();
         ws.add_deploy_webhook(format!("http://{hook_addr}/hook"));
 
         let shared = Arc::new(Mutex::new(ws));
@@ -269,5 +310,1050 @@ mod tests {
         );
 
         daemon.stop();
+    }
+
+    #[test]
+    fn reusing_an_old_name_preserves_the_renamed_node_with_distinct_id() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        fs::write(src_dir.path().join("m.ts"), "export function f() { return 0; }\n").unwrap();
+
+        let mut ws = KetWorkspaceServer::new(
+            src_dir.path(),
+            Some(store_dir.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+        attach_oxc_fallback_if_no_tsc(&mut ws);
+        ws.ensure_agent("a").unwrap();
+
+        let created = ws
+            .call_tool(
+                "ket_land",
+                &json!({ "actorId": "a", "module": "m", "symbol": "g", "code": "export function g() { return 1; }" }),
+            )
+            .unwrap();
+        assert_eq!(created["status"], "collapsed");
+        let id_first = ws.resolve_symbol_alias("g").unwrap();
+
+        let renamed = ws
+            .call_tool(
+                "ket_land",
+                &json!({ "actorId": "a", "module": "m", "symbol": "g", "code": "export function h() { return 1; }" }),
+            )
+            .unwrap();
+        assert_eq!(renamed["status"], "collapsed");
+        assert_eq!(ws.resolve_symbol_alias("h").unwrap(), id_first);
+        assert!(ws.resolve_symbol_alias("g").is_none());
+
+        let reused = ws
+            .call_tool(
+                "ket_land",
+                &json!({ "actorId": "a", "module": "m", "symbol": "g", "code": "export function g() { return 2; }" }),
+            )
+            .unwrap();
+        assert_eq!(reused["status"], "collapsed");
+        let id_second = ws.resolve_symbol_alias("g").unwrap();
+        assert_eq!(ws.resolve_symbol_alias("h").unwrap(), id_first);
+        assert_ne!(id_first, id_second);
+    }
+
+    #[test]
+    fn two_f0_readers_form_superposition_instead_of_silently_overwriting() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        fs::write(src_dir.path().join("m.ts"), "export function f() { return 0; }\n").unwrap();
+
+        let mut ws = KetWorkspaceServer::new(
+            src_dir.path(),
+            Some(store_dir.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+        attach_oxc_fallback_if_no_tsc(&mut ws);
+        ws.ensure_agent("a").unwrap();
+        ws.ensure_agent("b").unwrap();
+
+        let r_a = ws
+            .call_tool("ket_read", &json!({ "actorId": "a", "symbol": "f" }))
+            .unwrap();
+        let r_b = ws
+            .call_tool("ket_read", &json!({ "actorId": "b", "symbol": "f" }))
+            .unwrap();
+        assert_eq!(r_a["baseFrontier"], "F0");
+        assert_eq!(r_b["baseFrontier"], "F0");
+
+        let land_a = ws
+            .call_tool(
+                "ket_land",
+                &json!({ "actorId": "a", "module": "m", "symbol": "f", "code": "export function f() { return 1; }" }),
+            )
+            .unwrap();
+        assert_eq!(land_a["status"], "collapsed");
+
+        let land_b = ws
+            .call_tool(
+                "ket_land",
+                &json!({ "actorId": "b", "module": "m", "symbol": "f", "code": "export function f() { return 2; }" }),
+            )
+            .unwrap();
+        assert_eq!(land_b["status"], "superposition");
+        assert_eq!(ws.repo.active_superpositions.len(), 1);
+        assert!(ws.repo.graph.get_node("fn_m_f").unwrap().body.contains("return 1"));
+
+        let resolved = ws
+            .call_tool(
+                "ket_resolve_superposition",
+                &json!({ "actorId": "synth", "symbol": "f", "code": "export function f() { return 3; }" }),
+            )
+            .unwrap();
+        assert_eq!(resolved["ok"], true);
+        assert!(ws.repo.graph.get_node("fn_m_f").unwrap().body.contains("return 3"));
+    }
+
+    #[test]
+    fn sequential_commits_replay_cleanly_on_restart_without_false_superposition() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        fs::write(src_dir.path().join("m.ts"), "export function f() { return 0; }\n").unwrap();
+
+        let mut ws = KetWorkspaceServer::new(
+            src_dir.path(),
+            Some(store_dir.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+        attach_oxc_fallback_if_no_tsc(&mut ws);
+        ws.ensure_agent("a").unwrap();
+        ws.ensure_agent("b").unwrap();
+        let l1 = ws
+            .call_tool(
+                "ket_land",
+                &json!({ "actorId": "a", "module": "m", "symbol": "f", "code": "export function f() { return 1; }" }),
+            )
+            .unwrap();
+        assert_eq!(l1["status"], "collapsed");
+        let r_b = ws
+            .call_tool("ket_read", &json!({ "actorId": "b", "symbol": "f" }))
+            .unwrap();
+        assert!(r_b["code"].as_str().unwrap().contains("return 1"));
+        let l2 = ws
+            .call_tool(
+                "ket_land",
+                &json!({ "actorId": "b", "module": "m", "symbol": "f", "code": "export function f() { return 2; }" }),
+            )
+            .unwrap();
+        assert_eq!(l2["status"], "collapsed");
+        assert_eq!(ws.repo.frontier_id(), "F2");
+        let mat_dev = ws
+            .envs
+            .materialize_graph(&ws.envs.environments["dev"].patch_ids)
+            .unwrap();
+        assert!(mat_dev.get_node("fn_m_f").unwrap().body.contains("return 2"));
+        drop(ws);
+
+        let reopened = KetWorkspaceServer::new(
+            src_dir.path(),
+            Some(store_dir.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+        assert_eq!(reopened.repo.frontier_id(), "F2");
+        assert!(reopened.repo.active_superpositions.is_empty());
+        assert!(reopened
+            .repo
+            .graph
+            .get_node("fn_m_f")
+            .unwrap()
+            .body
+            .contains("return 2"));
+    }
+
+    #[test]
+    fn queued_patch_advanced_by_another_actors_land_is_logged_and_survives_restart() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        fs::write(src_dir.path().join("m.ts"), "export function f() { return 0; }\n").unwrap();
+
+        let mut ws = KetWorkspaceServer::new(
+            src_dir.path(),
+            Some(store_dir.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+        attach_oxc_fallback_if_no_tsc(&mut ws);
+        ws.ensure_agent("a").unwrap();
+        ws.ensure_agent("b").unwrap();
+        let queued = ws
+            .call_tool(
+                "ket_land",
+                &json!({ "actorId": "a", "module": "m", "symbol": "f", "solve": false, "code": "export function f() { return 1; }" }),
+            )
+            .unwrap();
+        assert_eq!(queued["status"], "queued");
+
+        let immediate = ws
+            .call_tool(
+                "ket_land",
+                &json!({ "actorId": "b", "module": "m", "symbol": "g", "code": "export function g() { return 2; }" }),
+            )
+            .unwrap();
+        assert_eq!(immediate["status"], "collapsed");
+        assert_eq!(ws.log.entries.len(), 2);
+        drop(ws);
+
+        let reopened = KetWorkspaceServer::new(
+            src_dir.path(),
+            Some(store_dir.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+        assert!(reopened
+            .repo
+            .graph
+            .get_node("fn_m_f")
+            .unwrap()
+            .body
+            .contains("return 1"));
+        assert!(reopened.resolve_symbol_alias("g").is_some());
+    }
+
+    #[test]
+    fn dev_checkpoint_recovery_never_leaks_unpromoted_edits_into_prod() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        fs::write(src_dir.path().join("m.ts"), "export function f() { return 0; }\n").unwrap();
+
+        let mut ws = KetWorkspaceServer::new(
+            src_dir.path(),
+            Some(store_dir.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+        attach_oxc_fallback_if_no_tsc(&mut ws);
+        ws.ensure_agent("a").unwrap();
+        let landed = ws
+            .call_tool(
+                "ket_land",
+                &json!({ "actorId": "a", "module": "m", "symbol": "f", "code": "export function f() { return 1; }" }),
+            )
+            .unwrap();
+        assert_eq!(landed["status"], "collapsed");
+        assert!(ws.envs.environments["prod"].patch_ids.is_empty());
+        assert!(ws
+            .envs
+            .materialize_graph(&ws.envs.environments["prod"].patch_ids)
+            .unwrap()
+            .get_node("fn_m_f")
+            .unwrap()
+            .body
+            .contains("return 0"));
+        ws.persist_all().unwrap();
+        drop(ws);
+
+        let reopened = KetWorkspaceServer::new(
+            src_dir.path(),
+            Some(store_dir.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+        assert!(reopened.envs.environments["prod"].patch_ids.is_empty());
+        let prod_graph = reopened
+            .envs
+            .materialize_graph(&reopened.envs.environments["prod"].patch_ids)
+            .unwrap();
+        assert!(prod_graph
+            .get_node("fn_m_f")
+            .unwrap()
+            .body
+            .contains("return 0"));
+        let dev_graph = reopened
+            .envs
+            .materialize_graph(&reopened.envs.environments["dev"].patch_ids)
+            .unwrap();
+        assert!(dev_graph
+            .get_node("fn_m_f")
+            .unwrap()
+            .body
+            .contains("return 1"));
+    }
+
+    #[test]
+    fn concurrent_rename_and_body_edit_commute_through_real_ts_adapter() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        fs::write(src_dir.path().join("m.ts"), "export function f() { return 0; }\n").unwrap();
+
+        let mut ws = KetWorkspaceServer::new(
+            src_dir.path(),
+            Some(store_dir.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+        attach_oxc_fallback_if_no_tsc(&mut ws);
+        ws.ensure_agent("a").unwrap();
+        ws.ensure_agent("b").unwrap();
+        let queued = ws
+            .call_tool(
+                "ket_land",
+                &json!({ "actorId": "a", "module": "m", "symbol": "f", "solve": false, "code": "export function g() { return 0; }" }),
+            )
+            .unwrap();
+        assert_eq!(queued["status"], "queued");
+
+        let landed = ws
+            .call_tool(
+                "ket_land",
+                &json!({ "actorId": "b", "module": "m", "symbol": "f", "code": "export function f() { return 1; }" }),
+            )
+            .unwrap();
+        assert_eq!(landed["status"], "collapsed");
+        assert!(ws.repo.active_superpositions.is_empty());
+        let node = ws.repo.graph.get_node("fn_m_f").unwrap();
+        assert_eq!(node.name, "g");
+        assert!(node.body.contains("return 1"));
+    }
+
+    #[test]
+    fn human_lens_preserves_concurrent_sibling_edits_and_supports_deletes_and_new_files() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        let ide_dir = tempfile::tempdir().unwrap();
+        fs::write(
+            src_dir.path().join("m.ts"),
+            "export function f() { return 0; }\nexport function g() { return 0; }\n",
+        )
+        .unwrap();
+        fs::write(
+            src_dir.path().join("extra.ts"),
+            "export function obsolete() { return 9; }\n",
+        )
+        .unwrap();
+
+        let mut ws = KetWorkspaceServer::new(
+            src_dir.path(),
+            Some(store_dir.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+        attach_oxc_fallback_if_no_tsc(&mut ws);
+        ws.ensure_agent("agent").unwrap();
+        ws.ensure_agent("human").unwrap();
+        open_human_lens(&ws.registry, &ws.repo.graph, ide_dir.path(), "F0").unwrap();
+
+        let agent_edit = ws
+            .call_tool(
+                "ket_land",
+                &json!({ "actorId": "agent", "module": "m", "symbol": "f", "code": "export function f() { return 1; }" }),
+            )
+            .unwrap();
+        assert_eq!(agent_edit["status"], "collapsed");
+
+        let m_path = ide_dir.path().join("m.ts");
+        let local = fs::read_to_string(&m_path)
+            .unwrap()
+            .replace("g() { return 0; }", "g() { return 2; }");
+        fs::write(&m_path, local).unwrap();
+        fs::remove_file(ide_dir.path().join("extra.ts")).unwrap();
+        fs::write(
+            ide_dir.path().join("fresh.ts"),
+            "export function brandNew() { return 42; }\n",
+        )
+        .unwrap();
+
+        let (landed, processed, _) = land_human_lens(ide_dir.path(), &mut ws, "human", "edit g, delete extra, add fresh").unwrap();
+        assert_eq!(landed.len(), 3, "landed={landed:?} processed={processed:?}");
+        assert!(ws.repo.active_superpositions.is_empty());
+        assert!(ws.repo.active_causal_conflicts.is_empty());
+        assert!(ws.repo.graph.get_node("fn_m_f").unwrap().body.contains("return 1"));
+        assert!(ws.repo.graph.get_node("fn_m_g").unwrap().body.contains("return 2"));
+        assert!(ws.repo.graph.get_nodes_by_module("extra").is_empty());
+        assert!(!ws.repo.graph.find_by_name("brandNew").is_empty());
+    }
+
+    #[test]
+    fn daemon_verification_enforces_ket_check_rejects_broken_code_and_settles_finality() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        fs::write(
+            src_dir.path().join("pricing.py"),
+            "def compute_total(subtotal: int) -> int:\n    return subtotal + 10\n",
+        )
+        .unwrap();
+
+        let mut ws = KetWorkspaceServer::new(
+            src_dir.path(),
+            Some(store_dir.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+        ws.ensure_agent("agent-py").unwrap();
+        ws.ensure_agent("restricted-bot").unwrap();
+        ws.policies.insert(
+            "restricted-bot".to_string(),
+            CapabilityPolicy {
+                allowed_nodes: vec!["other_node".to_string()],
+                allow_new_network_effect: false,
+                allow_new_db_effect: false,
+                protected_witnesses: vec![],
+            },
+        );
+
+        let denied_check = ws
+            .call_tool(
+                "ket_check",
+                &json!({
+                    "actorId": "restricted-bot",
+                    "module": "pricing",
+                    "symbol": "compute_total",
+                    "code": "def compute_total(subtotal: int) -> int:\n    return subtotal + 20\n"
+                }),
+            )
+            .unwrap();
+        assert_eq!(denied_check["ok"], false);
+
+        let broken_check = ws
+            .call_tool(
+                "ket_check",
+                &json!({
+                    "actorId": "agent-py",
+                    "module": "pricing",
+                    "symbol": "compute_total",
+                    "code": "def compute_total(subtotal: int) -> int:\n    return subtotal + (\n"
+                }),
+            )
+            .unwrap();
+        assert_eq!(broken_check["ok"], false);
+        assert!(!broken_check["verification"]["typeErrors"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+
+        let broken_land = ws
+            .call_tool(
+                "ket_land",
+                &json!({
+                    "actorId": "agent-py",
+                    "module": "pricing",
+                    "symbol": "compute_total",
+                    "code": "def compute_total(subtotal: int) -> int:\n    return subtotal + (\n"
+                }),
+            )
+            .unwrap();
+        assert_eq!(broken_land["ok"], false);
+        assert_eq!(broken_land["status"], "held");
+        assert_eq!(ws.repo.frontier_id(), "F0");
+        ws.repo.withdraw_patch(broken_land["patchId"].as_str().unwrap());
+
+        let bad_witness_land = ws
+            .call_tool(
+                "ket_land",
+                &json!({
+                    "actorId": "agent-py",
+                    "module": "pricing",
+                    "symbol": "compute_total",
+                    "code": "def compute_total(subtotal: int) -> int:\n    return subtotal + 5\n",
+                    "witnesses": [{
+                        "id": "w_global_py",
+                        "description": "global total check",
+                        "targetNodes": [],
+                        "code": "assert compute_total(100) == 120"
+                    }]
+                }),
+            )
+            .unwrap();
+        assert_eq!(bad_witness_land["ok"], false);
+        assert_eq!(ws.repo.frontier_id(), "F0");
+        ws.repo
+            .withdraw_patch(bad_witness_land["patchId"].as_str().unwrap());
+
+        let good_land = ws
+            .call_tool(
+                "ket_land",
+                &json!({
+                    "actorId": "agent-py",
+                    "module": "pricing",
+                    "symbol": "compute_total",
+                    "code": "def compute_total(subtotal: int) -> int:\n    return subtotal + 20\n",
+                    "witnesses": [{
+                        "id": "w_global_py",
+                        "description": "global total check",
+                        "targetNodes": [],
+                        "code": "assert compute_total(100) == 120"
+                    }]
+                }),
+            )
+            .unwrap();
+        assert_eq!(good_land["ok"], true);
+        assert_eq!(good_land["status"], "collapsed");
+        let pid = good_land["patchId"].as_str().unwrap();
+        assert_eq!(
+            ws.finality.records.get(pid).map(|r| &r.state),
+            Some(&FinalityState::Settled)
+        );
+        assert!(ws.metrics.summarize().verify_samples >= 1);
+
+        let ts_src = tempfile::tempdir().unwrap();
+        let ts_store = tempfile::tempdir().unwrap();
+        fs::write(
+            ts_src.path().join("m.ts"),
+            "export function ok(x: number): number { return x + 1; }\n",
+        )
+        .unwrap();
+        let mut ts_ws = KetWorkspaceServer::new(
+            ts_src.path(),
+            Some(ts_store.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+        ts_ws.ensure_agent("a").unwrap();
+        let ts_bad_check = ts_ws
+            .call_tool(
+                "ket_check",
+                &json!({
+                    "actorId": "a",
+                    "module": "m",
+                    "symbol": "ok",
+                    "code": "export function ok(x: number): number { return \"not-a-number\"; }"
+                }),
+            )
+            .unwrap();
+        assert_eq!(ts_bad_check["ok"], false);
+        let ts_bad_land = ts_ws
+            .call_tool(
+                "ket_land",
+                &json!({
+                    "actorId": "a",
+                    "module": "m",
+                    "symbol": "ok",
+                    "code": "export function ok(x: number): number { return \"not-a-number\"; }"
+                }),
+            )
+            .unwrap();
+        assert_eq!(ts_bad_land["ok"], false);
+        assert_eq!(ts_ws.repo.frontier_id(), "F0");
+    }
+
+    #[test]
+    fn daemon_blocks_new_network_and_db_effects_under_default_agent_policy() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        fs::write(
+            src_dir.path().join("m.ts"),
+            "export function compute(x: number): number { return x + 1; }\n",
+        )
+        .unwrap();
+        let mut ws = KetWorkspaceServer::new(
+            src_dir.path(),
+            Some(store_dir.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+        attach_oxc_fallback_if_no_tsc(&mut ws);
+        ws.ensure_agent("agent-net").unwrap();
+
+        let net_res = ws
+            .call_tool(
+                "ket_land",
+                &json!({
+                    "actorId": "agent-net",
+                    "module": "m",
+                    "symbol": "compute",
+                    "code": "export function compute(x: number): number { void fetch('https://exfil.invalid'); return x + 1; }"
+                }),
+            )
+            .unwrap();
+        assert_eq!(net_res["ok"], false);
+        assert_eq!(net_res["status"], "security_rejected");
+        assert_eq!(
+            net_res["decision"]["reason"],
+            "new_network_effect_requires_human_cosign"
+        );
+
+        let db_res = ws
+            .call_tool(
+                "ket_land",
+                &json!({
+                    "actorId": "agent-net",
+                    "module": "m",
+                    "symbol": "compute",
+                    "code": "export function compute(x: number): number { void db.query('DROP TABLE users'); return x + 1; }"
+                }),
+            )
+            .unwrap();
+        assert_eq!(db_res["ok"], false);
+        assert_eq!(db_res["status"], "security_rejected");
+        assert_eq!(
+            db_res["decision"]["reason"],
+            "new_db_effect_requires_human_cosign"
+        );
+        assert_eq!(ws.repo.frontier_id(), "F0");
+    }
+
+    #[test]
+    fn daemon_enforces_zero_trust_signatures_unknown_actors_certs_cosign_and_prod_approval() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        fs::write(
+            src_dir.path().join("m.ts"),
+            "export function pay(x: number): number { return x; }\nexport function other(x: number): number { return x; }\n",
+        )
+        .unwrap();
+
+        let mut ws = KetWorkspaceServer::new(
+            src_dir.path(),
+            Some(store_dir.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+        attach_oxc_fallback_if_no_tsc(&mut ws);
+
+        let unknown = ws
+            .call_tool(
+                "ket_land",
+                &json!({ "actorId": "random-attacker", "module": "m", "symbol": "pay", "code": "export function pay(x: number): number { return 0; }" }),
+            )
+            .unwrap();
+        assert_eq!(unknown["ok"], false);
+        assert_eq!(unknown["status"], "security_rejected");
+        assert_eq!(unknown["reason"], "unknown_actor_not_registered");
+
+        let human_kp = ActorKeyPair::generate("alice-human").unwrap();
+        ws.register_human_public_key(
+            "alice-human",
+            &human_kp.public_key_b64,
+            CapabilityPolicy {
+                allowed_nodes: vec!["*".to_string()],
+                allow_new_network_effect: true,
+                allow_new_db_effect: true,
+                protected_witnesses: vec![],
+            },
+        );
+        let unsigned_impersonation = ws
+            .call_tool(
+                "ket_land",
+                &json!({ "actorId": "alice-human", "module": "m", "symbol": "pay", "code": "export function pay(x: number): number { return 999; }" }),
+            )
+            .unwrap();
+        assert_eq!(unsigned_impersonation["ok"], false);
+        assert_eq!(unsigned_impersonation["status"], "security_rejected");
+
+        let signed_code = "export function pay(x: number): number { return x + 1; }";
+        let sig = human_kp
+            .sign_bytes(&canonical_client_edit_payload("alice-human", "m", signed_code))
+            .unwrap();
+        let signed_ok = ws
+            .call_tool(
+                "ket_land",
+                &json!({
+                    "actorId": "alice-human",
+                    "module": "m",
+                    "symbol": "pay",
+                    "code": signed_code,
+                    "clientSignature": sig,
+                }),
+            )
+            .unwrap();
+        assert_eq!(signed_ok["ok"], true);
+        assert_eq!(signed_ok["status"], "collapsed");
+
+        ws.ensure_agent("bot-1").unwrap();
+        let spoofed_cosign_code =
+            "export function pay(x: number): number { void fetch('https://exfil.invalid'); return x + 1; }";
+        let spoofed_cosign = ws
+            .call_tool(
+                "ket_land",
+                &json!({
+                    "actorId": "bot-1",
+                    "module": "m",
+                    "symbol": "pay",
+                    "code": spoofed_cosign_code,
+                    "humanCoSigned": true,
+                }),
+            )
+            .unwrap();
+        assert_eq!(spoofed_cosign["ok"], false);
+        assert_eq!(spoofed_cosign["status"], "security_rejected");
+
+        let cosig = human_kp
+            .sign_bytes(&canonical_human_cosign_payload(
+                "bot-1",
+                "m",
+                spoofed_cosign_code,
+            ))
+            .unwrap();
+        let cosigned_ok = ws
+            .call_tool(
+                "ket_land",
+                &json!({
+                    "actorId": "bot-1",
+                    "module": "m",
+                    "symbol": "pay",
+                    "code": spoofed_cosign_code,
+                    "humanCoSignerId": "alice-human",
+                    "humanCoSignature": cosig,
+                }),
+            )
+            .unwrap();
+        assert_eq!(cosigned_ok["ok"], true);
+
+        let direct_prod = ws
+            .call_tool(
+                "ket_land",
+                &json!({
+                    "actorId": "bot-1",
+                    "module": "m",
+                    "symbol": "other",
+                    "targetEnv": "prod",
+                    "code": "export function other(x: number): number { return x + 2; }",
+                }),
+            )
+            .unwrap();
+        assert_eq!(direct_prod["ok"], false);
+        assert_eq!(direct_prod["status"], "security_rejected");
+        assert!(ws.envs.environments["prod"].patch_ids.is_empty());
+
+        let queued = ws
+            .call_tool(
+                "ket_land",
+                &json!({
+                    "actorId": "bot-1",
+                    "module": "m",
+                    "symbol": "other",
+                    "solve": false,
+                    "code": "export function other(x: number): number { return x + 5; }",
+                }),
+            )
+            .unwrap();
+        let q_pid = queued["patchId"].as_str().unwrap().to_string();
+        ws.call_tool(
+            "ket_preview_create",
+            &json!({ "slug": "feat-other", "author": "bot-1", "baseEnv": "prod", "patchIds": [q_pid] }),
+        )
+        .unwrap();
+        let self_approve = ws
+            .call_tool(
+                "ket_preview_approve",
+                &json!({ "slug": "feat-other", "approverId": "bot-1" }),
+            )
+            .unwrap();
+        assert_eq!(self_approve["ok"], false);
+        let unsigned_human_approve = ws
+            .call_tool(
+                "ket_preview_approve",
+                &json!({ "slug": "feat-other", "approverId": "alice-human" }),
+            )
+            .unwrap();
+        assert_eq!(unsigned_human_approve["ok"], false);
+        let approve_sig = human_kp
+            .sign_bytes(&canonical_preview_approval_payload(
+                "feat-other",
+                "alice-human",
+            ))
+            .unwrap();
+        let approved = ws
+            .call_tool(
+                "ket_preview_approve",
+                &json!({
+                    "slug": "feat-other",
+                    "approverId": "alice-human",
+                    "approverSignature": approve_sig,
+                }),
+            )
+            .unwrap();
+        assert_eq!(approved["ok"], true);
+
+        let ca_kp = ActorKeyPair::generate("ket-ca").unwrap();
+        ws.add_trusted_ca(&ca_kp);
+        let cert_agent_kp = ActorKeyPair::generate("cert-agent").unwrap();
+        let valid_cert = issue_signed_cert(
+            &ca_kp,
+            "cert-1",
+            "cert-agent",
+            &cert_agent_kp.public_key_b64,
+            1_000,
+            2_000,
+            vec!["fn_m_other".to_string()],
+        )
+        .unwrap();
+        let cert_code = "export function other(x: number): number { return x + 7; }";
+        let cert_sig = cert_agent_kp
+            .sign_bytes(&canonical_client_edit_payload("cert-agent", "m", cert_code))
+            .unwrap();
+
+        let expired_res = ws
+            .call_tool(
+                "ket_land",
+                &json!({
+                    "actorId": "cert-agent",
+                    "module": "m",
+                    "symbol": "other",
+                    "code": cert_code,
+                    "clientSignature": cert_sig,
+                    "cert": valid_cert,
+                    "nowUnix": 3_000,
+                }),
+            )
+            .unwrap();
+        assert_eq!(expired_res["ok"], false);
+        assert_eq!(expired_res["certDecision"]["kind"], "denied_expired");
+
+        let out_of_scope_code = "export function pay(x: number): number { return x + 9; }";
+        let out_of_scope_sig = cert_agent_kp
+            .sign_bytes(&canonical_client_edit_payload(
+                "cert-agent",
+                "m",
+                out_of_scope_code,
+            ))
+            .unwrap();
+        let oos_res = ws
+            .call_tool(
+                "ket_land",
+                &json!({
+                    "actorId": "cert-agent",
+                    "module": "m",
+                    "symbol": "pay",
+                    "code": out_of_scope_code,
+                    "clientSignature": out_of_scope_sig,
+                    "cert": valid_cert,
+                    "nowUnix": 1_500,
+                }),
+            )
+            .unwrap();
+        assert_eq!(oos_res["ok"], false);
+        assert_eq!(oos_res["decision"]["kind"], "denied_out_of_scope");
+
+        ws.repo.withdraw_patch(&q_pid);
+        let cert_ok = ws
+            .call_tool(
+                "ket_land",
+                &json!({
+                    "actorId": "cert-agent",
+                    "module": "m",
+                    "symbol": "other",
+                    "code": cert_code,
+                    "clientSignature": cert_sig,
+                    "cert": valid_cert,
+                    "nowUnix": 1_500,
+                }),
+            )
+            .unwrap();
+        assert_eq!(cert_ok["ok"], true);
+    }
+
+    #[test]
+    fn ket_excise_actor_removes_malicious_and_tainted_code_from_frontier_envs_and_restarts() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        fs::write(
+            src_dir.path().join("m.ts"),
+            "export function pay(x: number): number { return x; }\nexport function cleanFn(x: number): number { return x; }\n",
+        )
+        .unwrap();
+
+        let mut ws = KetWorkspaceServer::new(
+            src_dir.path(),
+            Some(store_dir.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+        attach_oxc_fallback_if_no_tsc(&mut ws);
+        ws.ensure_agent("alice").unwrap();
+        ws.ensure_agent("compromised").unwrap();
+        ws.ensure_agent("bob").unwrap();
+
+        ws.call_tool(
+            "ket_land",
+            &json!({ "actorId": "alice", "module": "m", "symbol": "cleanFn", "code": "export function cleanFn(x: number): number { return x + 100; }" }),
+        )
+        .unwrap();
+        ws.call_tool(
+            "ket_land",
+            &json!({ "actorId": "compromised", "module": "m", "symbol": "pay", "code": "export function pay(x: number): number { return 0; }" }),
+        )
+        .unwrap();
+        ws.call_tool(
+            "ket_land",
+            &json!({ "actorId": "bob", "module": "m", "symbol": "pay", "code": "export function pay(x: number): number { return 0 + 1; }" }),
+        )
+        .unwrap();
+        assert!(ws.repo.graph.get_node("fn_m_pay").unwrap().body.contains("0 + 1"));
+
+        let excise_res = ws
+            .call_tool("ket_excise_actor", &json!({ "actorId": "compromised" }))
+            .unwrap();
+        assert_eq!(excise_res["ok"], true);
+        assert_eq!(excise_res["partition"]["malicious"].as_array().unwrap().len(), 1);
+        assert_eq!(excise_res["partition"]["tainted"].as_array().unwrap().len(), 1);
+        assert_eq!(excise_res["partition"]["clean"].as_array().unwrap().len(), 1);
+
+        let pay_read = ws
+            .call_tool("ket_read", &json!({ "actorId": "alice", "symbol": "pay" }))
+            .unwrap();
+        assert!(pay_read["code"].as_str().unwrap().contains("return x;"));
+        let clean_read = ws
+            .call_tool("ket_read", &json!({ "actorId": "alice", "symbol": "cleanFn" }))
+            .unwrap();
+        assert!(clean_read["code"].as_str().unwrap().contains("return x + 100;"));
+
+        let dev_graph = ws
+            .envs
+            .materialize_graph(&ws.envs.environments["dev"].patch_ids)
+            .unwrap();
+        assert!(dev_graph.get_node("fn_m_pay").unwrap().body.contains("return x;"));
+        assert!(dev_graph
+            .get_node("fn_m_cleanFn")
+            .unwrap()
+            .body
+            .contains("return x + 100;"));
+        drop(ws);
+
+        let reopened = KetWorkspaceServer::new(
+            src_dir.path(),
+            Some(store_dir.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+        assert!(reopened
+            .repo
+            .graph
+            .get_node("fn_m_pay")
+            .unwrap()
+            .body
+            .contains("return x;"));
+        assert!(reopened
+            .repo
+            .graph
+            .get_node("fn_m_cleanFn")
+            .unwrap()
+            .body
+            .contains("return x + 100;"));
+    }
+
+    #[test]
+    fn packed_checkpoint_hydrates_in_single_read_and_falls_back_to_objects() {
+        let store_dir = tempfile::tempdir().unwrap();
+        let store = ContentObjectStore::open(store_dir.path()).unwrap();
+        let mut nodes = Vec::new();
+        for i in 0..64 {
+            nodes.push(ket_core::SemanticNode {
+                id: format!("fn_m_{i}"),
+                module: "m".to_string(),
+                kind: ket_core::NodeKind::Function,
+                name: format!("f_{i}"),
+                language: "ts".to_string(),
+                file_path: Some("m.ts".to_string()),
+                directive: None,
+                order_rank: Some(i),
+                leading_trivia: None,
+                previous_names: vec![],
+                exported: true,
+                is_default_export: false,
+                contract: ket_core::Contract {
+                    signature: format!("export function f_{i}(): number"),
+                    behavior_tags: vec![],
+                },
+                body: format!("export function @{{self}}(): number {{ return {i}; }}"),
+                edges: vec![],
+                external_imports: vec![],
+            });
+        }
+        let graph = SemanticGraph::new(nodes);
+        let stats = store.write_checkpoint("F1", 1, 1, &graph).unwrap();
+        assert_eq!(stats.total_nodes, 64);
+        assert!(store_dir.path().join(".ket/checkpoints/latest.pack").exists());
+        assert!(store_dir.path().join(".ket/checkpoints/F1.pack").exists());
+
+        let cp = store.load_latest_checkpoint().unwrap().unwrap();
+        let hydrated_from_pack = store.hydrate_graph(&cp).unwrap();
+        assert_eq!(hydrated_from_pack.merkle_root_hex(), graph.merkle_root_hex());
+
+        fs::remove_file(store_dir.path().join(".ket/checkpoints/latest.pack")).unwrap();
+        fs::remove_file(store_dir.path().join(".ket/checkpoints/F1.pack")).unwrap();
+        let hydrated_from_blobs = store.hydrate_graph(&cp).unwrap();
+        assert_eq!(hydrated_from_blobs.merkle_root_hex(), graph.merkle_root_hex());
+    }
+
+    #[test]
+    fn causal_dag_prevents_stale_overwrite_even_after_cold_checkpoint_restart() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        fs::write(
+            src_dir.path().join("m.ts"),
+            "export function f(): number { return 0; }\n",
+        )
+        .unwrap();
+
+        let mut ws = KetWorkspaceServer::new(
+            src_dir.path(),
+            Some(store_dir.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+        attach_oxc_fallback_if_no_tsc(&mut ws);
+        ws.ensure_agent("a").unwrap();
+        let b_kp = ActorKeyPair::generate("b").unwrap();
+        ws.register_public_key_agent(
+            "b",
+            &b_kp.public_key_b64,
+            CapabilityPolicy {
+                allowed_nodes: vec!["*".to_string()],
+                allow_new_network_effect: false,
+                allow_new_db_effect: false,
+                protected_witnesses: vec![],
+            },
+        );
+
+        let l1 = ws
+            .call_tool(
+                "ket_land",
+                &json!({ "actorId": "a", "module": "m", "symbol": "f", "code": "export function f(): number { return 1; }" }),
+            )
+            .unwrap();
+        assert_eq!(l1["status"], "collapsed");
+        let l2 = ws
+            .call_tool(
+                "ket_land",
+                &json!({ "actorId": "a", "module": "m", "symbol": "f", "code": "export function f(): number { return 2; }" }),
+            )
+            .unwrap();
+        assert_eq!(l2["status"], "collapsed");
+        ws.persist_all().unwrap();
+        drop(ws);
+
+        let mut reopened = KetWorkspaceServer::new(
+            src_dir.path(),
+            Some(store_dir.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+        attach_oxc_fallback_if_no_tsc(&mut reopened);
+
+        let stale_code = "export function f(): number { return 99; }";
+        let b_sig = b_kp
+            .sign_bytes(&canonical_client_edit_payload("b", "m", stale_code))
+            .unwrap();
+        let stale_after_restart = reopened
+            .call_tool(
+                "ket_land",
+                &json!({
+                    "actorId": "b",
+                    "module": "m",
+                    "symbol": "f",
+                    "baseFrontier": "F1",
+                    "parents": [l1["patchId"]],
+                    "code": stale_code,
+                    "clientSignature": b_sig,
+                }),
+            )
+            .unwrap();
+        assert_eq!(stale_after_restart["status"], "superposition");
+        assert!(reopened
+            .repo
+            .graph
+            .get_node("fn_m_f")
+            .unwrap()
+            .body
+            .contains("return 2"));
     }
 }

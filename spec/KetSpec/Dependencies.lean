@@ -36,7 +36,7 @@ def authorizeSubgraphPull (allowNetworkEffect : Bool) (pulled : List SemanticNod
   allowNetworkEffect || !subgraphHasEffect pulled .effect_net
 
 /--
-  Theorem 22 (Pulled Subgraph Integrity):
+  Theorem 24 (Pulled Subgraph Integrity):
   Every node pulled into the consumer graph comes strictly from `upstream` (nothing invented).
 -/
 theorem pulled_nodes_subset_upstream (upstream : List SemanticNode) (roots : List NodeID)
@@ -46,7 +46,7 @@ theorem pulled_nodes_subset_upstream (upstream : List SemanticNode) (roots : Lis
   exact (List.mem_filter.mp hIn).1
 
 /--
-  Theorem 23 (Supply-Chain Effect Gate Soundness):
+  Theorem 25 (Supply-Chain Effect Gate Soundness):
   When `allowNetworkEffect = false`, if ANY node inside the pulled closure introduces an
   `effect_net` edge, the subgraph pull is mechanically REJECTED (`false`).
 -/
@@ -66,7 +66,7 @@ theorem supply_chain_gate_blocks_network_effect (upstream : List SemanticNode)
   simp [hHas]
 
 /--
-  Theorem 24 (Unreachable Upstream Vulnerability Isolation):
+  Theorem 26 (Unreachable Upstream Vulnerability Isolation):
   If a vulnerable/malicious node `badNode` is NOT in `closureIds upstream roots`, then
   `badNode` NEVER enters `pullSubgraph upstream roots` (provable zero exposure!).
 -/

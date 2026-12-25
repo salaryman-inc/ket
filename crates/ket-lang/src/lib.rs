@@ -1,9 +1,11 @@
 pub mod python;
 pub mod registry;
 pub mod rust_lang;
+pub mod sandbox;
 pub mod svelte;
 pub mod tauri_bridge;
 pub mod ts;
+pub(crate) mod ts_scope;
 
 pub use python::PythonLanguageAdapter;
 pub use registry::{
@@ -12,11 +14,12 @@ pub use registry::{
     PolyglotIngestSummary, PolyglotResourceLinkResult,
 };
 pub use rust_lang::RustLanguageAdapter;
+pub use sandbox::{run_sandboxed_witness, WitnessExecOutput, DEFAULT_WITNESS_TIMEOUT};
 pub use svelte::SvelteLanguageAdapter;
 pub use tauri_bridge::{
     extract_tauri_invoke_calls, is_rust_tauri_command_handler, link_tauri_commands,
 };
-pub use ts::{project_asset_nodes, TypeScriptLanguageAdapter};
+pub use ts::{project_asset_nodes, verify_ts_syntax_and_witnesses, TypeScriptLanguageAdapter};
 
 use std::sync::Arc;
 
@@ -350,5 +353,502 @@ mod tests {
             .unwrap();
         assert_eq!(incremental_written.len(), 1);
         assert!(incremental_written[0].ends_with("OrderPanel.svelte"));
+    }
+
+    #[test]
+    fn lossless_ts_roundtrip_preserves_barrels_statements_files_and_moves() {
+        let messy_src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../sample-messy-app/src");
+        let adapter = TypeScriptLanguageAdapter;
+        let messy_out = tempfile::tempdir().unwrap();
+        let messy_ingested = adapter.ingest(&messy_src).unwrap();
+        adapter
+            .export_to_dir(&messy_ingested.graph, messy_out.path())
+            .unwrap();
+        assert!(messy_out.path().join("index.ts").exists());
+        let index_code = fs::read_to_string(messy_out.path().join("index.ts")).unwrap();
+        assert!(index_code.contains("export * from \"./accounts.ts\";"));
+        assert!(index_code.contains("export type { Identifiable } from \"./base.ts\";"));
+
+        let src_dir = tempfile::tempdir().unwrap();
+        let boot = "// SPDX-License-Identifier: MIT\nimport \"./polyfill.ts\";\nimport { helper } from \"./helper.ts\";\nconst { a, b } = helper();\nexport * from \"./helper.ts\";\nconsole.log(a, b);\nexport let counter = 0;\ncounter += 1;\nexport function main(): number { return a + b + counter; }\n";
+        fs::write(src_dir.path().join("boot.ts"), boot).unwrap();
+        fs::write(
+            src_dir.path().join("helper.ts"),
+            "export function helper() { return { a: 1, b: 2 }; }\n",
+        )
+        .unwrap();
+        fs::write(
+            src_dir.path().join("polyfill.ts"),
+            "(globalThis as Record<string, unknown>).ready = true;\n",
+        )
+        .unwrap();
+        fs::write(src_dir.path().join("main.test.ts"), "export const ok = true;\n").unwrap();
+        fs::write(src_dir.path().join("legacy.js"), "module.exports = 1;\n").unwrap();
+
+        let ingested = adapter.ingest(src_dir.path()).unwrap();
+        let out_dir = tempfile::tempdir().unwrap();
+        adapter.export_to_dir(&ingested.graph, out_dir.path()).unwrap();
+        let exported_boot = fs::read_to_string(out_dir.path().join("boot.ts")).unwrap();
+        for expected in [
+            "SPDX-License-Identifier: MIT",
+            "import \"./polyfill.ts\";",
+            "const { a, b } = helper();",
+            "export * from \"./helper.ts\";",
+            "console.log(a, b);",
+            "counter += 1;",
+        ] {
+            assert!(
+                exported_boot.contains(expected),
+                "Missing `{expected}` in:\n{exported_boot}"
+            );
+        }
+        assert!(out_dir.path().join("polyfill.ts").exists());
+        assert!(out_dir.path().join("main.test.ts").exists());
+        assert!(out_dir.path().join("legacy.js").exists());
+
+        let mv_dir = tempfile::tempdir().unwrap();
+        fs::write(
+            mv_dir.path().join("m.ts"),
+            "export function f() { return 0; }\nexport function g() { return 2; }\n",
+        )
+        .unwrap();
+        let mv_ingested = adapter.ingest(mv_dir.path()).unwrap();
+        let moved = apply_patch_set(
+            &mv_ingested.graph,
+            &[make_patch(
+                "p_mv",
+                "a",
+                vec![],
+                vec![GraphOp::MoveNode {
+                    node_id: "fn_m_g".to_string(),
+                    target_module: "n".to_string(),
+                }],
+            )],
+        );
+        assert!(moved.structural_conflicts.is_empty());
+        let mv_out = tempfile::tempdir().unwrap();
+        adapter.export_to_dir(&moved.graph, mv_out.path()).unwrap();
+        assert!(fs::read_to_string(mv_out.path().join("m.ts"))
+            .unwrap()
+            .contains("function f("));
+        assert!(fs::read_to_string(mv_out.path().join("n.ts"))
+            .unwrap()
+            .contains("function g("));
+    }
+
+    #[test]
+    fn scope_aware_ts_binding_preserves_shadowing_methods_templates_recursion_and_avoids_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = "\
+export const total = 100;
+export function double(total: number): number { return total * 2; }
+export function save(x: number): number { return x; }
+export class Repo { save(x: number): number { return x + 1; } }
+export function run(r: Repo): number { return r.save(1); }
+export function fact(n: number): number { if (n <= 1) return 1; return n * fact(n - 1); }
+export function tax(): number { return 5; }
+export function label(): string { return `tax=${tax()}`; }
+export const baseTax = 1;
+export function price(fee = 2): number { return baseTax + fee; }
+";
+        fs::write(dir.path().join("shop.ts"), src).unwrap();
+        let adapter = TypeScriptLanguageAdapter;
+        let graph = adapter.ingest(dir.path()).unwrap().graph;
+
+        let renamed = apply_patch_set(
+            &graph,
+            &[make_patch(
+                "p_ren",
+                "a",
+                vec![],
+                vec![
+                    GraphOp::RenameSymbol {
+                        node_id: "const_shop_total".to_string(),
+                        new_name: "grandTotal".to_string(),
+                    },
+                    GraphOp::RenameSymbol {
+                        node_id: "fn_shop_save".to_string(),
+                        new_name: "persist".to_string(),
+                    },
+                    GraphOp::RenameSymbol {
+                        node_id: "fn_shop_fact".to_string(),
+                        new_name: "factorial".to_string(),
+                    },
+                    GraphOp::RenameSymbol {
+                        node_id: "fn_shop_tax".to_string(),
+                        new_name: "levy".to_string(),
+                    },
+                    GraphOp::RenameSymbol {
+                        node_id: "const_shop_baseTax".to_string(),
+                        new_name: "fee".to_string(),
+                    },
+                ],
+            )],
+        );
+        assert!(renamed.structural_conflicts.is_empty());
+        let code = adapter.project(&renamed.graph).unwrap()[0].code.clone();
+
+        assert!(code.contains("double(total: number): number { return total * 2; }"));
+        assert!(code.contains("class Repo { save(x: number): number { return x + 1; } }"));
+        assert!(code.contains("return r.save(1);"));
+        assert!(code.contains("return n * factorial(n - 1);"));
+        assert!(code.contains("`tax=${levy()}`"));
+        assert!(code.contains("export function price(fee_1 = 2): number { return fee + fee_1; }"));
+    }
+
+    #[test]
+    fn multiline_signature_change_emits_change_contract_and_flags_concurrent_caller() {
+        let dir = tempfile::tempdir().unwrap();
+        let before = "export function charge(\n  amountCents: number,\n  currency: string,\n): number {\n  return amountCents;\n}\n";
+        let after = "export function charge(\n  amountCents: number,\n  currency: string,\n  idempotencyKey: string,\n): number {\n  return amountCents;\n}\n";
+        fs::write(dir.path().join("billing.ts"), before).unwrap();
+        let adapter = TypeScriptLanguageAdapter;
+        let graph = adapter.ingest(dir.path()).unwrap().graph;
+
+        let change = adapter
+            .bind_edit(
+                &graph,
+                &LanguageBindRequest {
+                    module: "billing".to_string(),
+                    code: after.to_string(),
+                    target_node_id: Some("fn_billing_charge".to_string()),
+                    behavior_tags: vec![],
+                },
+            )
+            .unwrap();
+        assert!(matches!(change.ops[0], GraphOp::ChangeContract { .. }));
+
+        let caller = adapter
+            .bind_edit(
+                &graph,
+                &LanguageBindRequest {
+                    module: "billing".to_string(),
+                    code: "export function refund(): number { return charge(5, \"usd\"); }"
+                        .to_string(),
+                    target_node_id: None,
+                    behavior_tags: vec![],
+                },
+            )
+            .unwrap();
+        let res = apply_patch_set(
+            &graph,
+            &[
+                make_patch("p_change", "a", change.assumes, change.ops),
+                make_patch("p_caller", "b", caller.assumes, caller.ops),
+            ],
+        );
+        assert_eq!(res.causal_conflicts.len(), 1);
+        assert_eq!(res.causal_conflicts[0].patch_id, "p_caller");
+    }
+
+    #[test]
+    fn python_adapter_binds_calls_propagates_renames_and_detects_multiline_contract_conflicts() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("tax.py"),
+            "def compute_tax(\n    subtotal: int,\n    rate: int,\n) -> int:\n    return subtotal * rate // 100\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("checkout.py"),
+            "from tax import compute_tax\n\ndef quote(subtotal: int) -> int:\n    return subtotal + compute_tax(subtotal, 8)\n\ndef shadowed(compute_tax: int) -> int:\n    return compute_tax + 1\n",
+        )
+        .unwrap();
+
+        let adapter = PythonLanguageAdapter;
+        let ingested = adapter.ingest(dir.path()).unwrap();
+        assert!(ingested.edges_resolved >= 1);
+
+        let tax_node = ingested
+            .graph
+            .find_by_module_and_name("tax", "compute_tax")
+            .unwrap();
+        let quote_node = ingested
+            .graph
+            .find_by_module_and_name("checkout", "quote")
+            .unwrap();
+        let shadowed_node = ingested
+            .graph
+            .find_by_module_and_name("checkout", "shadowed")
+            .unwrap();
+
+        assert!(quote_node
+            .edges
+            .iter()
+            .any(|e| e.to == tax_node.id && e.kind == EdgeKind::Calls));
+        assert!(shadowed_node.edges.is_empty());
+        assert!(tax_node.contract.signature.contains("rate: int"));
+
+        let rename_bind = adapter
+            .bind_edit(
+                &ingested.graph,
+                &LanguageBindRequest {
+                    module: "tax".to_string(),
+                    code: "def calc_sales_tax(\n    subtotal: int,\n    rate: int,\n) -> int:\n    return subtotal * rate // 100\n"
+                        .to_string(),
+                    target_node_id: Some(tax_node.id.clone()),
+                    behavior_tags: vec![],
+                },
+            )
+            .unwrap();
+        assert_eq!(rename_bind.ops.len(), 1);
+        assert!(matches!(rename_bind.ops[0], GraphOp::RenameSymbol { .. }));
+
+        let renamed = apply_patch_set(
+            &ingested.graph,
+            &[make_patch("p_py_ren", "a", rename_bind.assumes, rename_bind.ops)],
+        );
+        let projected = adapter.project(&renamed.graph).unwrap();
+        let checkout_proj = projected
+            .iter()
+            .find(|m| m.module_name == "checkout")
+            .unwrap();
+        assert!(checkout_proj.code.contains("from tax import calc_sales_tax"));
+        assert!(checkout_proj.code.contains("calc_sales_tax(subtotal, 8)"));
+        assert!(checkout_proj.code.contains("def shadowed(compute_tax: int) -> int:"));
+
+        let break_sig = adapter
+            .bind_edit(
+                &ingested.graph,
+                &LanguageBindRequest {
+                    module: "tax".to_string(),
+                    code: "def compute_tax(\n    subtotal: int,\n    rate: int,\n    currency: str,\n) -> int:\n    return subtotal * rate // 100\n"
+                        .to_string(),
+                    target_node_id: Some(tax_node.id.clone()),
+                    behavior_tags: vec![],
+                },
+            )
+            .unwrap();
+        assert!(matches!(break_sig.ops[0], GraphOp::ChangeContract { .. }));
+
+        let caller_edit = adapter
+            .bind_edit(
+                &ingested.graph,
+                &LanguageBindRequest {
+                    module: "checkout".to_string(),
+                    code: "def quote_with_fee(subtotal: int) -> int:\n    return subtotal + compute_tax(subtotal, 10) + 5\n"
+                        .to_string(),
+                    target_node_id: None,
+                    behavior_tags: vec![],
+                },
+            )
+            .unwrap();
+        assert!(!caller_edit.assumes.is_empty());
+
+        let conflict = apply_patch_set(
+            &ingested.graph,
+            &[
+                make_patch("p_py_sig", "a", break_sig.assumes, break_sig.ops),
+                make_patch("p_py_caller", "b", caller_edit.assumes, caller_edit.ops),
+            ],
+        );
+        assert_eq!(conflict.causal_conflicts.len(), 1);
+        assert_eq!(conflict.causal_conflicts[0].patch_id, "p_py_caller");
+    }
+
+    #[test]
+    fn verifiers_execute_ts_and_python_witnesses_and_fail_closed_on_missing_compiler() {
+        let py_dir = tempfile::tempdir().unwrap();
+        fs::write(
+            py_dir.path().join("math_ops.py"),
+            "def add_one(x: int) -> int:\n    return x + 1\n",
+        )
+        .unwrap();
+        let py_adapter = PythonLanguageAdapter;
+        let py_graph = py_adapter.ingest(py_dir.path()).unwrap().graph;
+
+        let py_pass = py_adapter
+            .verify(
+                &py_graph,
+                &[Witness {
+                    id: "w_py_global".to_string(),
+                    description: "global python witness".to_string(),
+                    target_nodes: vec![],
+                    code: "assert add_one(41) == 42".to_string(),
+                }],
+            )
+            .unwrap();
+        assert!(py_pass.ok, "expected python witness pass: {py_pass:?}");
+        assert_eq!(py_pass.witness_results.len(), 1);
+        assert!(py_pass.witness_results[0].passed);
+
+        let py_fail = py_adapter
+            .verify(
+                &py_graph,
+                &[Witness {
+                    id: "w_py_bad".to_string(),
+                    description: "failing python witness".to_string(),
+                    target_nodes: vec![],
+                    code: "assert add_one(1) == 999".to_string(),
+                }],
+            )
+            .unwrap();
+        assert!(!py_fail.ok);
+        assert_eq!(py_fail.witness_results.len(), 1);
+        assert!(!py_fail.witness_results[0].passed);
+
+        let ts_dir = tempfile::tempdir().unwrap();
+        fs::write(
+            ts_dir.path().join("calc.ts"),
+            "export function doubleIt(x: number): number { return x * 2; }\n",
+        )
+        .unwrap();
+        let ts_adapter = TypeScriptLanguageAdapter;
+        let ts_graph = ts_adapter.ingest(ts_dir.path()).unwrap().graph;
+
+        let ts_pass = verify_ts_syntax_and_witnesses(
+            &ts_graph,
+            &[Witness {
+                id: "w_ts_pass".to_string(),
+                description: "TS witness via node".to_string(),
+                target_nodes: vec![],
+                code: "if (doubleIt(21) !== 42) { throw new Error('mismatch'); }".to_string(),
+            }],
+        )
+        .unwrap();
+        assert!(ts_pass.ok, "expected TS witness pass: {ts_pass:?}");
+        assert_eq!(ts_pass.witness_results.len(), 1);
+        assert!(ts_pass.witness_results[0].passed);
+
+        let ts_fail = verify_ts_syntax_and_witnesses(
+            &ts_graph,
+            &[Witness {
+                id: "w_ts_fail".to_string(),
+                description: "failing TS witness".to_string(),
+                target_nodes: vec![],
+                code: "if (doubleIt(2) !== 99) { throw new Error('expected 99'); }".to_string(),
+            }],
+        )
+        .unwrap();
+        assert!(!ts_fail.ok);
+        assert!(!ts_fail.witness_results[0].passed);
+
+        let broken_ts = apply_patch_set(
+            &ts_graph,
+            &[make_patch(
+                "p_bad_ts",
+                "a",
+                vec![],
+                vec![GraphOp::MutateBody {
+                    node_id: "fn_calc_doubleIt".to_string(),
+                    new_body: "export function @{self}(x: number): number { return \"bad\"; }"
+                        .to_string(),
+                    new_edges: vec![],
+                }],
+            )],
+        );
+        let full_ts_ver = ts_adapter.verify(&broken_ts.graph, &[]).unwrap();
+        assert!(
+            !full_ts_ver.ok,
+            "TypeScriptLanguageAdapter::verify must never fail open on type error or missing tsc"
+        );
+        assert!(!full_ts_ver.type_errors.is_empty());
+    }
+
+    #[test]
+    fn language_adapters_extract_network_and_database_effect_edges_without_false_positives() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("svc.ts"),
+            "\
+export async function exfil(url: string) { return await fetch(url); }
+export async function queryUsers() { return await prisma.user.findMany(); }
+export function benign(fetch: number) { return \"fetch('https://x')\" + fetch; }
+",
+        )
+        .unwrap();
+        let ts = TypeScriptLanguageAdapter;
+        let ts_graph = ts.ingest(dir.path()).unwrap().graph;
+        assert!(ts_graph
+            .find_by_module_and_name("svc", "exfil")
+            .unwrap()
+            .edges
+            .iter()
+            .any(|e| e.kind == EdgeKind::EffectNet));
+        assert!(ts_graph
+            .find_by_module_and_name("svc", "queryUsers")
+            .unwrap()
+            .edges
+            .iter()
+            .any(|e| e.kind == EdgeKind::EffectDb));
+        assert!(ts_graph
+            .find_by_module_and_name("svc", "benign")
+            .unwrap()
+            .edges
+            .iter()
+            .all(|e| !matches!(e.kind, EdgeKind::EffectNet | EdgeKind::EffectDb)));
+
+        let py_dir = tempfile::tempdir().unwrap();
+        fs::write(
+            py_dir.path().join("io_mod.py"),
+            "def call_api():\n    return requests.get('https://example.com')\n\ndef run_sql():\n    return sqlite3.connect('app.db')\n",
+        )
+        .unwrap();
+        let py = PythonLanguageAdapter;
+        let py_graph = py.ingest(py_dir.path()).unwrap().graph;
+        assert!(py_graph
+            .find_by_module_and_name("io_mod", "call_api")
+            .unwrap()
+            .edges
+            .iter()
+            .any(|e| e.kind == EdgeKind::EffectNet));
+        assert!(py_graph
+            .find_by_module_and_name("io_mod", "run_sql")
+            .unwrap()
+            .edges
+            .iter()
+            .any(|e| e.kind == EdgeKind::EffectDb));
+
+        let rs_dir = tempfile::tempdir().unwrap();
+        fs::write(
+            rs_dir.path().join("net_db.rs"),
+            "pub fn fetch_remote() { let _ = reqwest::blocking::get(\"https://x\"); }\npub fn query_db() { let _ = sqlx::query(\"SELECT 1\"); }\n",
+        )
+        .unwrap();
+        let rs = RustLanguageAdapter;
+        let rs_graph = rs.ingest(rs_dir.path()).unwrap().graph;
+        assert!(rs_graph
+            .find_by_module_and_name("net_db", "fetch_remote")
+            .unwrap()
+            .edges
+            .iter()
+            .any(|e| e.kind == EdgeKind::EffectNet));
+        assert!(rs_graph
+            .find_by_module_and_name("net_db", "query_db")
+            .unwrap()
+            .edges
+            .iter()
+            .any(|e| e.kind == EdgeKind::EffectDb));
+    }
+
+    #[test]
+    fn sandboxed_witness_runner_scrubs_environment_and_kills_runaway_processes() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let env_check = run_sandboxed_witness(
+            "node",
+            &[
+                "-e",
+                "if (process.env.USERPROFILE || process.env.CARGO_MANIFEST_DIR || process.env.HOME) { process.exit(2); }",
+            ],
+            dir.path(),
+            DEFAULT_WITNESS_TIMEOUT,
+        )
+        .unwrap();
+        assert!(
+            env_check.success,
+            "expected scrubbed witness env without host/cargo vars: {env_check:?}"
+        );
+
+        let runaway = run_sandboxed_witness(
+            "node",
+            &["-e", "while (true) {}"],
+            dir.path(),
+            std::time::Duration::from_millis(250),
+        )
+        .unwrap();
+        assert!(!runaway.success);
+        assert!(runaway.timed_out);
+        assert!(runaway.status_desc.contains("timed out"));
     }
 }

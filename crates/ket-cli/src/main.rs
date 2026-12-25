@@ -98,7 +98,7 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum ReleaseAction {
-    /// Sign a frozen Frontier snapshot using stateful LMS (SP 800-208)
+    /// Sign a frozen Frontier snapshot using a persistent stateful LMS keypair
     Sign {
         src_dir: PathBuf,
         #[arg(long)]
@@ -107,6 +107,8 @@ enum ReleaseAction {
         out: PathBuf,
         #[arg(long)]
         pubkey_out: PathBuf,
+        #[arg(long)]
+        key_file: Option<PathBuf>,
     },
     /// Verify a signed LMS release attestation completely offline
     Verify {
@@ -249,10 +251,23 @@ fn run(cli: Cli) -> Result<(), String> {
                 tag,
                 out,
                 pubkey_out,
+                key_file,
             } => {
                 let ws = KetWorkspaceServer::new(&src_dir, None, McpProfile::Full)?;
-                let mut lms = LmsReleaseKeyPair::generate(format!("ket-release-{tag}"))?;
-                let att = ws.sign_release_snapshot(&mut lms, &tag)?;
+                let state_path =
+                    key_file.unwrap_or_else(|| ws.store_root.join(".ket/lms-release-key.json"));
+                let mut lms = LmsReleaseKeyPair::load_or_create(&state_path, "ket-release-key")?;
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                let manifest = ket_crypto::ReleaseManifest {
+                    release_tag: tag.clone(),
+                    frontier_id: ws.repo.frontier_id(),
+                    graph_sha512: ws.graph_sha512(),
+                    log_tip_sha512: ws.log.tip_hash(),
+                    issued_at_unix: now,
+                };
+                let att = lms.sign_release_persisted(&state_path, manifest)?;
                 fs::write(
                     &out,
                     serde_json::to_string_pretty(&att).map_err(|e| e.to_string())?,
@@ -264,8 +279,11 @@ fn run(cli: Cli) -> Result<(), String> {
                 )
                 .map_err(|e| e.to_string())?;
                 println!(
-                    "Signed release {tag} @ {} with {} (leaf #{})",
-                    att.manifest.frontier_id, att.algorithm, att.leaf_index
+                    "Signed release {tag} @ {} with {} (leaf #{}, state persisted to {})",
+                    att.manifest.frontier_id,
+                    att.algorithm,
+                    att.leaf_index,
+                    state_path.display()
                 );
             }
             ReleaseAction::Verify {
@@ -409,7 +427,7 @@ fn run_scale_benchmark(max_nodes: usize) {
                     parents: vec![],
                     assumes: vec![],
                     mutates: vec![GraphOp::MutateBody {
-                        node_id: target_id.clone(),
+                        node_id: target_id,
                         new_body: "export function @{self}(x: number) { return x + 2; }"
                             .to_string(),
                         new_edges: vec![],

@@ -86,7 +86,7 @@ def cutoverNode (n : BilingualNode) (depsCutover : Bool) : BilingualNode :=
     n
 
 /--
-  Theorem 18 (Fresh Bottom-Up Cutover Safety):
+  Theorem 20 (Fresh Bottom-Up Cutover Safety):
   No non-cutover node can transition to `.cutover` unless its target twin is freshly
   `.equivalent` to the current `sourceBodyHash` AND all dependencies are already cut over.
 -/
@@ -101,7 +101,7 @@ theorem cutover_requires_fresh_equivalence (n : BilingualNode) (depsOk : Bool)
     exact absurd hCut hNotYet
 
 /--
-  Theorem 19 (Moving-Target Invalidation):
+  Theorem 21 (Moving-Target Invalidation):
   If a node's target twin was `.equivalent` to `sourceBodyHash` and the source language
   changes (`newHash ≠ sourceBodyHash`), the twin IMMEDIATELY transitions to `.stale`.
 -/
@@ -113,14 +113,14 @@ theorem source_mutation_invalidates_equivalence (n : BilingualNode) (newHash : S
   have hBeqFalse : (newHash == n.sourceBodyHash) = false := beq_false_of_ne hDiff
   simp [hBeqFalse, hEq]
 
-/-- Theorem 20 (Stale Cutover Prevention): A stale target twin can NEVER cut over until re-verified. -/
+/-- Theorem 22 (Stale Cutover Prevention): A stale target twin can NEVER cut over until re-verified. -/
 theorem stale_node_cannot_cutover (n : BilingualNode) (depsOk : Bool) (h1 h2 : String)
     (hStale : n.status = .stale h1 h2) :
     (cutoverNode n depsOk).status ≠ .cutover := by
   unfold cutoverNode
   simp [hStale]
 
-/-- Theorem 21 (Differential Gate Soundness): Any failing cross-language witness blocks equivalence sign-off. -/
+/-- Theorem 23 (Differential Gate Soundness): Any failing cross-language witness blocks equivalence sign-off. -/
 theorem failed_witness_blocks_equivalence (n : BilingualNode) :
     (verifyEquivalence n false).status ≠ .equivalent n.sourceBodyHash := by
   simp [verifyEquivalence]
