@@ -55,6 +55,35 @@ cargo build --release -p ket-cli
 
 ### Human IDE workflow
 
+Run `ket init` once at the project root. It captures the initial graph and file hashes without overwriting your sources. Keep `.ket/` (including your private key) and `.ket-lens/` out of Git. The following commands work from any subdirectory.
+
+```sh
+ket status
+ket diff                    # semantic changes and a unified diff
+ket diff checkout.ts        # filter by file or symbol
+ket land -m "Fix checkout tax rounding"
+ket log
+ket show F1                 # or a patch ID printed by land
+ket sync
+```
+
+When agents disagree, `ket status` lists the pending patches and conflicts. Run `ket diff <symbol>` to compare variants, then `ket resolve <symbol>` to choose one interactively. You can also use `--take 2`, `--file path/to/definition` or `--editor` (set `VISUAL` or `EDITOR` to an executable). Use the node ID or `module::symbol` to disambiguate names. Ket signs the resolution locally with the enrolled human key.
+
+`ket checkout F0` inspects the initial snapshot. Add `--out ../old-snapshot` to export into a **new** directory. `ket revert <patch-id>` lands a signed inverse and refuses overlapping edits or a failed verification. Use `ket excise <actor>` only for a compromised actor. This also removes causally tainted work. After a resolution, revert or excision, run `ket sync` to bring the frontier into your working files.
+
+Use `ket env` or `ket env list` to inspect environment frontiers and previews. `ket preview` and `ket promote` are also available under `ket env`.
+
+```sh
+ket env promote dev staging
+ket preview create checkout p_1_human-local --base prod
+ket preview deploy checkout ready --url https://example.org/checkout
+# A separate enrolled reviewer signs the approval.
+ket preview approve checkout --key-file /path/to/reviewer-key.json
+ket promote preview:checkout prod
+```
+
+For a separate IDE directory, the explicit lens workflow remains available.
+
 ```sh
 ket init ./src
 ket open ./src ./my-workspace

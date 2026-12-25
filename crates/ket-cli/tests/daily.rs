@@ -1,0 +1,338 @@
+use ket_daemon::{KetWorkspaceServer, McpProfile};
+use serde_json::json;
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output};
+
+fn invoke(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_ket"))
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn ket(dir: &Path, args: &[&str]) -> String {
+    let output = invoke(dir, args);
+    assert!(output.status.success(), "{args:?}: {output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn fails(dir: &Path, args: &[&str]) -> String {
+    let output = invoke(dir, args);
+    assert!(!output.status.success(), "{args:?}: {output:?}");
+    String::from_utf8(output.stderr).unwrap()
+}
+
+fn workspace() -> tempfile::TempDir {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::create_dir_all(root.join("nested/deeper")).unwrap();
+    fs::write(root.join("nested/a.py"), "def price():\r\n    return 0\r\n").unwrap();
+    fs::write(root.join("b.py"), "def tax():\n    return 1\n").unwrap();
+    ket(root, &["init", "--actor", "alice"]);
+    tmp
+}
+
+fn server(dir: &Path) -> KetWorkspaceServer {
+    KetWorkspaceServer::new(dir, None, McpProfile::Full).unwrap()
+}
+
+#[test]
+fn discover_diff_land_sync_and_browse_from_subdirectory() {
+    let tmp = workspace();
+    let root = tmp.path();
+    let sub = root.join("nested");
+    let deep = sub.join("deeper");
+    assert!(ket(&deep, &["status"]).contains("Working tree clean"));
+    assert_eq!(
+        fs::read_to_string(sub.join("a.py")).unwrap(),
+        "def price():\r\n    return 0\r\n"
+    );
+    fs::write(sub.join("a.py"), "def price():\n    return 2\n").unwrap();
+    let status = ket(&deep, &["status"]);
+    assert!(
+        status.contains("M nested/a.py") && status.contains("MutateBody nested__a::price"),
+        "{status}"
+    );
+    let diff = ket(&sub, &["diff", "a.py"]);
+    assert!(
+        diff.contains("--- a/nested/a.py")
+            && diff.contains("-    return 0")
+            && diff.contains("+    return 2"),
+        "{diff}"
+    );
+    assert!(ket(&deep, &["land", "-m", "set price"]).contains("p_1_alice"));
+    assert!(ket(&deep, &["land"]).contains("Landed 0"));
+    assert!(ket(&deep, &["sync"]).contains("F1"));
+    assert!(ket(&deep, &["status"]).contains("Working tree clean"));
+    assert!(!sub.join(".ket").exists() && !deep.join(".ket").exists());
+    fs::write(root.join("b.py"), "def tax(rate=3):\n    return rate\n").unwrap();
+    assert!(ket(&deep, &["diff", "tax"]).contains("ChangeContract"));
+    ket(&deep, &["land"]);
+    let log = ket(&deep, &["log"]);
+    assert!(
+        log.contains("parents=[p_1_alice]")
+            && log.contains("signature=verified")
+            && log.contains("set price"),
+        "{log}"
+    );
+    assert!(ket(&deep, &["show", "F1"]).contains("p_1_alice"));
+    assert!(ket(&deep, &["show", "p_2_alice"]).contains("ChangeContract"));
+    assert!(fails(&deep, &["show", "F999"]).contains("Unknown"));
+    assert!(fails(root, &["init"]).contains("Refusing"));
+}
+
+#[test]
+fn inverse_preserves_unrelated_work_and_checkout_never_overwrites() {
+    let tmp = workspace();
+    let root = tmp.path();
+    let a = root.join("nested/a.py");
+    let b = root.join("b.py");
+    fs::write(&a, "def price():\n    return 2\n").unwrap();
+    ket(root, &["land"]);
+    fs::write(&b, "def tax():\n    return 4\n").unwrap();
+    ket(root, &["land"]);
+    fs::write(&b, "def tax():\n    return 99\n").unwrap();
+    let exported = tempfile::tempdir().unwrap();
+    let out = exported.path().join("old");
+    let path = out.to_str().unwrap();
+    ket(root, &["checkout", "F1", "--out", path]);
+    assert!(fs::read_to_string(out.join("nested/a.py"))
+        .unwrap()
+        .contains("return 2"));
+    assert!(fs::read_to_string(out.join("b.py"))
+        .unwrap()
+        .contains("return 1"));
+    fails(root, &["checkout", "F0", "--out", path]);
+    fails(root, &["checkout", "F0", "--out", "."]);
+    fails(root, &["checkout", "../genesis"]);
+    assert!(ket(root, &["checkout", "F0"]).contains("price"));
+    assert!(ket(root, &["revert", "p_1_alice"]).contains("p_3_alice"));
+    let ws = server(root);
+    assert_eq!(ws.repo.frontier_id(), "F3");
+    assert!(ws.repo.graph.find_by_name("price")[0]
+        .body
+        .contains("return 0"));
+    assert!(ws.repo.graph.find_by_name("tax")[0]
+        .body
+        .contains("return 4"));
+    assert!(ws.log.verify_integrity(Some(&ws.keys)).ok);
+    assert!(ws.excised_patch_ids.is_empty());
+    assert!(fails(root, &["revert", "p_1_alice"]).contains("overlapping"));
+    assert_eq!(server(root).log.entries.len(), 3);
+    ket(root, &["sync"]);
+    assert!(fs::read_to_string(&a).unwrap().contains("return 0"));
+    assert!(fs::read_to_string(&b).unwrap().contains("return 99"));
+}
+
+#[test]
+fn revert_refuses_to_break_a_later_contract_reader() {
+    let tmp = workspace();
+    let root = tmp.path();
+    fs::write(root.join("b.py"), "def tax(rate):\n    return rate\n").unwrap();
+    ket(root, &["land"]);
+    fs::write(
+        root.join("nested/a.py"),
+        "def price():\n    return tax(7)\n",
+    )
+    .unwrap();
+    ket(root, &["land"]);
+    let error = fails(root, &["revert", "p_1_alice"]);
+    assert!(error.contains("assumption"), "{error}");
+    let ws = server(root);
+    assert!(ws.repo.pending_patches.is_empty());
+    assert_eq!(ws.repo.frontier_id(), "F2");
+}
+
+#[test]
+fn environments_approval_and_excision_persist() {
+    let tmp = workspace();
+    let root = tmp.path();
+    fs::write(root.join("b.py"), "def tax():\n    return 7\n").unwrap();
+    ket(root, &["land"]);
+    assert!(ket(root, &["env", "list"]).contains("dev@F1"));
+    assert!(ket(root, &["env", "promote", "dev", "staging"]).contains("staging@F1"));
+    fails(root, &["preview", "create", "test", "bogus"]);
+    ket(root, &["env", "preview", "create", "test", "p_1_alice"]);
+    ket(
+        root,
+        &[
+            "preview",
+            "deploy",
+            "test",
+            "ready",
+            "--url",
+            "https://example.org",
+        ],
+    );
+    assert!(ket(root, &["env"]).contains("https://example.org"));
+    assert!(fails(root, &["promote", "preview:test", "prod"]).contains("requires human approval"));
+    assert!(fails(root, &["preview", "approve", "test"]).contains("cannot self-approve"));
+    let mut ws = server(root);
+    let reviewer = ket_crypto::ActorKeyPair::generate("reviewer").unwrap();
+    ws.register_human_public_key(
+        "reviewer",
+        &reviewer.public_key_b64,
+        ws.policies["alice"].clone(),
+    );
+    ws.persist_all().unwrap();
+    fs::write(
+        root.join(".ket/reviewer.json"),
+        serde_json::to_vec(&reviewer).unwrap(),
+    )
+    .unwrap();
+    assert!(ket(
+        root,
+        &[
+            "preview",
+            "approve",
+            "test",
+            "--key-file",
+            ".ket/reviewer.json"
+        ]
+    )
+    .contains("approved=[reviewer]"));
+    assert!(ket(root, &["promote", "preview:test", "prod"]).contains("prod@F1"));
+    assert!(ket(root, &["excise", "alice"]).contains("Excised alice"));
+    assert!(!ket(root, &["env"]).contains("p_1_alice"));
+    assert!(ket(root, &["log"]).contains("excised"));
+    assert!(server(root).repo.graph.find_by_name("tax")[0]
+        .body
+        .contains("return 1"));
+    fails(root, &["checkout", "F1"]);
+    fails(root, &["revert", "p_1_alice"]);
+}
+
+#[test]
+fn discovery_does_not_initialize_by_accident() {
+    let tmp = tempfile::tempdir().unwrap();
+    for cmd in ["status", "diff", "land", "sync"] {
+        assert!(fails(tmp.path(), &[cmd]).contains("No .ket workspace"));
+    }
+    assert!(!tmp.path().join(".ket").exists());
+}
+
+#[test]
+fn diff_identifies_moves_and_renames_without_landing() {
+    let tmp = workspace();
+    let root = tmp.path();
+    fs::rename(root.join("nested/a.py"), root.join("moved.py")).unwrap();
+    fs::write(root.join("b.py"), "def fee():\n    return 1\n").unwrap();
+    let diff = ket(root, &["diff"]);
+    assert!(
+        diff.contains("MoveNode nested__a::price -> moved"),
+        "{diff}"
+    );
+    assert!(diff.contains("RenameSymbol b::tax -> fee"), "{diff}");
+    assert!(server(root).log.entries.is_empty());
+}
+
+#[test]
+fn checkout_replays_an_intermediate_frontier_without_a_checkpoint() {
+    let tmp = workspace();
+    let root = tmp.path();
+    fs::write(root.join("nested/a.py"), "def price():\n    return 2\n").unwrap();
+    fs::write(root.join("b.py"), "def tax():\n    return 3\n").unwrap();
+    ket(root, &["land"]);
+    let ws = server(root);
+    assert_eq!(ws.repo.frontier_id(), "F2");
+    let exported = tempfile::tempdir().unwrap();
+    let out = exported.path().join("old");
+    ket(root, &["checkout", "F1", "--out", out.to_str().unwrap()]);
+    let price = fs::read_to_string(out.join("nested/a.py")).unwrap();
+    let tax = fs::read_to_string(out.join("b.py")).unwrap();
+    assert_ne!(price.contains("return 2"), tax.contains("return 3"));
+    assert_eq!(server(root).repo.frontier_id(), "F2");
+}
+
+fn conflict(root: &Path) {
+    let mut ws = server(root);
+    for (actor, value, expected) in [("a", 5, "collapsed"), ("b", 8, "superposition")] {
+        ws.ensure_agent(actor).unwrap();
+        let result = ws
+            .call_tool(
+                "ket_land",
+                &json!({
+                    "actorId": actor, "symbol": "tax", "baseFrontier": "F0",
+                    "code": format!("def tax():\n    return {value}\n")
+                }),
+            )
+            .unwrap();
+        assert_eq!(result["status"], expected, "{result}");
+    }
+    ws.persist_all().unwrap();
+}
+
+#[test]
+fn interactive_selection_lands_the_chosen_variant() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let tmp = workspace();
+    let root = tmp.path();
+    conflict(root);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ket"))
+        .current_dir(root)
+        .args(["resolve", "tax"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"2\n").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let ws = server(root);
+    assert!(ws.repo.graph.find_by_name("tax")[0]
+        .body
+        .contains("return 8"));
+    assert!(ws.log.verify_integrity(Some(&ws.keys)).ok);
+}
+
+#[test]
+fn resolve_agent_conflict_across_processes_with_enrolled_human() {
+    let tmp = workspace();
+    let root = tmp.path();
+    conflict(root);
+    let sub = root.join("nested");
+    let status = ket(&sub, &["status"]);
+    assert!(
+        status.contains("Superposition") && status.contains("Pending"),
+        "{status}"
+    );
+    let diff = ket(&sub, &["diff", "tax"]);
+    assert!(
+        diff.contains("return 5") && diff.contains("return 8") && diff.contains(" | "),
+        "{diff}"
+    );
+    fails(&sub, &["resolve", "tax", "--take", "0"]);
+    let answer = tempfile::NamedTempFile::new().unwrap();
+    fs::write(answer.path(), "def tax():\n    return 13\n").unwrap();
+    ket(
+        &sub,
+        &[
+            "resolve",
+            "b::tax",
+            "--file",
+            answer.path().to_str().unwrap(),
+        ],
+    );
+    assert!(!ket(&sub, &["status"]).contains("Superposition"));
+    let ws = server(root);
+    assert!(ws.repo.graph.find_by_name("tax")[0]
+        .body
+        .contains("return 13"));
+    let resolution = &ws.log.entries.last().unwrap().patch;
+    assert_eq!(resolution.author, "alice");
+    assert!(matches!(
+        resolution.mutates[0],
+        ket_core::GraphOp::ResolveSuperposition { .. }
+    ));
+    assert!(ws.log.verify_integrity(Some(&ws.keys)).ok);
+    assert!(ket(&sub, &["show", &resolution.id]).contains("ResolveSuperposition"));
+    ket(&sub, &["sync"]);
+    assert!(fs::read_to_string(root.join("b.py"))
+        .unwrap()
+        .contains("return 13"));
+}

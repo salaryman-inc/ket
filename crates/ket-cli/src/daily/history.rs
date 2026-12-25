@@ -1,0 +1,345 @@
+use super::signer;
+use ket_core::{apply_patch_set, CausalPatch, GraphOp, SemanticGraph};
+use ket_crypto::{verify_patch_signature, LogEntry};
+use ket_daemon::KetWorkspaceServer;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Component, Path};
+
+/// A solve can advance several signed patches together. Never present an
+/// intermediate patch inside a batch as a separately observed frontier.
+struct History<'a> {
+    groups: Vec<Vec<&'a LogEntry>>,
+}
+
+impl<'a> History<'a> {
+    fn read(ws: &'a KetWorkspaceServer) -> Result<Self, String> {
+        let entries: Vec<_> = ws
+            .log
+            .entries
+            .iter()
+            .filter(|e| !ws.excised_patch_ids.contains(&e.patch.id))
+            .collect();
+        let count = ws.repo.frontier_index;
+        let mut groups = vec![vec![]]; // genesis
+        let mut start = 0;
+        for n in 1..=count {
+            let frontier = format!("F{n}");
+            let tips = ws.repo.tip_patch_ids_at(&frontier);
+            let end = if !tips.is_empty() {
+                start + tips.len()
+            } else if entries.len() == count {
+                // Legacy single-patch frontiers predate persisted solver tips.
+                n
+            } else if let Some(cp) = ws.object_store.load_named_checkpoint(&frontier)? {
+                entries.partition_point(|e| e.index < cp.log_entry_count)
+            } else {
+                return Err(format!("Missing audit boundary for {frontier}"));
+            };
+            if end <= start
+                || end > entries.len()
+                || (n == count && end != entries.len())
+                || (!tips.is_empty() && !entries[start..end].iter().map(|e| &e.patch.id).eq(&tips))
+            {
+                return Err(format!("Cannot identify audit entries for {frontier}"));
+            }
+            groups.push(entries[start..end].to_vec());
+            start = end;
+        }
+        Ok(Self { groups })
+    }
+
+    fn index(&self, frontier: &str) -> Result<usize, String> {
+        frontier
+            .strip_prefix('F')
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|i| *i < self.groups.len() && frontier == format!("F{i}"))
+            .ok_or_else(|| format!("Unknown frontier {frontier}"))
+    }
+
+    fn graph(&self, ws: &KetWorkspaceServer, index: usize) -> Result<SemanticGraph, String> {
+        if index == 0 {
+            return Ok(ws.genesis_graph.clone());
+        }
+        if index == ws.repo.frontier_index {
+            return Ok(ws.repo.graph.clone());
+        }
+        if ws.excised_patch_ids.is_empty() {
+            if let Some(cp) = ws
+                .object_store
+                .load_named_checkpoint(&format!("F{index}"))?
+            {
+                if cp.log_entry_count == self.groups[index].last().unwrap().index + 1 {
+                    return ws.object_store.hydrate_graph(&cp);
+                }
+            }
+        }
+        let mut graph = ws.genesis_graph.clone();
+        for (n, group) in self.groups.iter().enumerate().take(index + 1).skip(1) {
+            let patches: Vec<_> = group.iter().map(|e| e.patch.clone()).collect();
+            let replay = apply_patch_set(&graph, &patches);
+            if !replay.structural_conflicts.is_empty()
+                || !replay.superpositions.is_empty()
+                || !replay.causal_conflicts.is_empty()
+            {
+                return Err(format!("Cannot replay F{n} cleanly"));
+            }
+            graph = replay.graph;
+        }
+        Ok(graph)
+    }
+}
+
+pub(super) fn graph_at(ws: &KetWorkspaceServer, frontier: &str) -> Result<SemanticGraph, String> {
+    let history = History::read(ws)?;
+    history.graph(ws, history.index(frontier)?)
+}
+
+pub(super) const fn operation(op: &GraphOp) -> &'static str {
+    match op {
+        GraphOp::AddNode { .. } => "AddNode",
+        GraphOp::RemoveNode { .. } => "RemoveNode",
+        GraphOp::MutateBody { .. } => "MutateBody",
+        GraphOp::ChangeContract { .. } => "ChangeContract",
+        GraphOp::RenameSymbol { .. } => "RenameSymbol",
+        GraphOp::MoveNode { .. } => "MoveNode",
+        GraphOp::ResolveSuperposition { .. } => "ResolveSuperposition",
+    }
+}
+
+fn verified(ws: &KetWorkspaceServer) -> Result<(), String> {
+    let report = ws.log.verify_integrity(Some(&ws.keys));
+    if !report.ok {
+        return Err(format!(
+            "Audit verification failed: {}",
+            report.errors.join(", ")
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn print(ws: &KetWorkspaceServer, revision: Option<&str>) -> Result<(), String> {
+    let history = History::read(ws)?;
+    let mut labels = BTreeMap::new();
+    for (n, group) in history.groups.iter().enumerate() {
+        for e in group {
+            labels.insert(e.index, format!("F{n}"));
+        }
+    }
+    let mut found = false;
+    for e in ws.log.entries.iter().rev() {
+        let p = &e.patch;
+        let label = labels.get(&e.index).map_or("excised", String::as_str);
+        if revision.is_some_and(|s| s != p.id && s != label) {
+            continue;
+        }
+        found = true;
+        let signature = if ws
+            .keys
+            .get(&p.author)
+            .is_some_and(|k| verify_patch_signature(p, k))
+        {
+            "verified"
+        } else {
+            "INVALID"
+        };
+        println!(
+            "{label}  {}  {}  signature={signature}  {}",
+            p.id, p.author, p.intent
+        );
+        println!(
+            "  base={} parents=[{}] witnesses={}",
+            p.base_frontier,
+            p.parents.join(", "),
+            p.witnesses.len()
+        );
+        if revision.is_some() {
+            println!("  audit #{} SHA-512 {}", e.index, e.entry_hash);
+            for op in &p.mutates {
+                println!("  {} {}", operation(op), op.target_node_id());
+            }
+        }
+    }
+    if revision.is_none_or(|s| s == "F0") {
+        println!("F0  genesis  {} nodes", ws.genesis_graph.nodes.len());
+    } else if !found {
+        return Err(format!("Unknown patch or frontier {}", revision.unwrap()));
+    }
+    verified(ws)?;
+    println!(
+        "Audit verified: {} entries, SHA-512 chain and ML-DSA-87 signatures",
+        ws.log.entries.len()
+    );
+    Ok(())
+}
+
+pub(super) fn checkout(
+    ws: &KetWorkspaceServer,
+    frontier: &str,
+    out: Option<&Path>,
+) -> Result<(), String> {
+    verified(ws)?;
+    let graph = graph_at(ws, frontier)?;
+    println!(
+        "{frontier}  {} nodes  root {}",
+        graph.nodes.len(),
+        graph.merkle_root_hex()
+    );
+    if let Some(dir) = out {
+        for node in graph.nodes.values() {
+            for path in [Some(node.module.as_str()), node.file_path.as_deref()]
+                .into_iter()
+                .flatten()
+            {
+                if Path::new(path)
+                    .components()
+                    .any(|c| !matches!(c, Component::Normal(_)))
+                {
+                    return Err(format!("Unsafe output path {path}"));
+                }
+            }
+        }
+        // Exclusive creation also rules out a symlink or an existing working tree.
+        fs::create_dir(dir).map_err(|e| format!("Choose a new output directory: {e}"))?;
+        let files = ws.registry.export_polyglot_graph(&graph, dir)?;
+        println!("Exported {} files to {}", files.len(), dir.display());
+    } else {
+        for node in graph.nodes.values() {
+            println!("  {}::{}  {}", node.module, node.name, node.id);
+        }
+    }
+    Ok(())
+}
+
+fn inverse(before: &SemanticGraph, patch: &CausalPatch) -> Result<Vec<GraphOp>, String> {
+    let mut ops = vec![];
+    for op in patch.mutates.iter().rev() {
+        let node_id = op.target_node_id().to_owned();
+        if matches!(op, GraphOp::AddNode { .. }) {
+            ops.push(GraphOp::RemoveNode { node_id });
+            continue;
+        }
+        let old = before
+            .get_node(&node_id)
+            .ok_or_else(|| format!("Missing preimage for {node_id}"))?;
+        ops.push(match op {
+            GraphOp::RemoveNode { .. } => {
+                // Removed IDs remain reserved in a full replay.
+                let mut node = old.clone();
+                node.id = before.allocate_unique_id("restored", &old.module, &old.name);
+                GraphOp::AddNode { node }
+            }
+            GraphOp::RenameSymbol { .. } => GraphOp::RenameSymbol {
+                node_id,
+                new_name: old.name.clone(),
+            },
+            GraphOp::MoveNode { .. } => GraphOp::MoveNode {
+                node_id,
+                target_module: old.module.clone(),
+            },
+            GraphOp::MutateBody { .. } => GraphOp::MutateBody {
+                node_id,
+                new_body: old.body.clone(),
+                new_edges: old.edges.clone(),
+            },
+            GraphOp::ChangeContract { .. } | GraphOp::ResolveSuperposition { .. } => {
+                GraphOp::ChangeContract {
+                    node_id,
+                    new_contract: old.contract.clone(),
+                    new_body: old.body.clone(),
+                    new_edges: old.edges.clone(),
+                }
+            }
+            GraphOp::AddNode { .. } => unreachable!(),
+        });
+    }
+    Ok(ops)
+}
+
+pub(super) fn revert(ws: &mut KetWorkspaceServer, id: &str) -> Result<(), String> {
+    verified(ws)?;
+    if !ws.repo.pending_patches.is_empty() {
+        return Err("Resolve pending patches before reverting".into());
+    }
+    let history = History::read(ws)?;
+    let (n, entry) = history
+        .groups
+        .iter()
+        .enumerate()
+        .find_map(|(n, group)| group.iter().find(|e| e.patch.id == id).map(|e| (n, *e)))
+        .ok_or_else(|| format!("Unknown or excised patch {id}"))?;
+    let touched: BTreeSet<_> = entry
+        .patch
+        .mutates
+        .iter()
+        .map(GraphOp::target_node_id)
+        .collect();
+    for other in history.groups[n..].iter().flatten() {
+        if other.patch.id != id
+            && other
+                .patch
+                .mutates
+                .iter()
+                .any(|op| touched.contains(op.target_node_id()))
+        {
+            return Err(format!(
+                "Cannot revert {id}: overlapping changes in {}",
+                other.patch.id
+            ));
+        }
+    }
+    let before = history.graph(ws, n - 1)?;
+    let ops = inverse(&before, &entry.patch)?;
+    let key = signer(ws)?;
+    // A failed submission remains in the daemon's pending queue. Check the
+    // inverse without submitting it, including assumptions of later readers.
+    let mut candidate = entry.patch.clone();
+    candidate.mutates = ops;
+    candidate.assumes.clear();
+    candidate.signature = None;
+    let trial = apply_patch_set(&ws.repo.graph, std::slice::from_ref(&candidate));
+    if !trial.structural_conflicts.is_empty()
+        || !trial.causal_conflicts.is_empty()
+        || !trial.superpositions.is_empty()
+    {
+        return Err(format!("Cannot revert {id} cleanly"));
+    }
+    for other in history.groups[n..]
+        .iter()
+        .flatten()
+        .filter(|e| e.index > entry.index)
+    {
+        for assumption in &other.patch.assumes {
+            if ws.repo.graph.check_assumption(assumption).is_ok()
+                && trial.graph.check_assumption(assumption).is_err()
+            {
+                return Err(format!(
+                    "Revert would break an assumption of {}",
+                    other.patch.id
+                ));
+            }
+        }
+    }
+    if !ws
+        .verify_graph(&trial.graph, &ws.repo.registered_witnesses)
+        .ok
+    {
+        return Err(format!("Revert of {id} failed verification"));
+    }
+    let landed = ws
+        .land_ops_patch_with_signer(
+            &key.actor_id,
+            &format!("Revert {id}: {}", entry.patch.intent),
+            ws.repo.frontier_id(),
+            vec![],
+            candidate.mutates,
+            Some(&key),
+        )?
+        .ok_or("Inverse patch failed verification or conflicts with remaining work")?;
+    ws.persist_all()?;
+    println!(
+        "Reverted {id} with {landed} -> {}. Run 'ket sync' to update files.",
+        ws.repo.frontier_id()
+    );
+    Ok(())
+}
