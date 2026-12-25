@@ -9,6 +9,7 @@ export type NodeKind =
   | "const"
   | "class"
   | "statement"
+  | "asset"
   | "db_table"
   | "db_column"
   | "db_migration"
@@ -54,6 +55,10 @@ export interface SemanticNode {
   name: string;
   /** Source language of this node (defaults to "ts"). */
   language?: "ts" | "py";
+  /** Exact relative POSIX file path (e.g., "app/orders/[id]/page.tsx", "styles/globals.css"). */
+  filePath?: string;
+  /** Top-of-file directive preserved strictly above imports (e.g., "use client", "use server"). */
+  directive?: string;
   /** Fractional ordering rank preserving original top-level declaration/statement order. */
   orderRank?: number;
   /** Preserved leading comments / JSDoc / CST trivia attached directly above this node. */
@@ -237,6 +242,8 @@ export interface VerificationResult {
 export interface ProjectedModule {
   moduleName: ModuleName;
   fileName: string;
+  /** Original exact relative path if preserved (e.g., "app/orders/[id]/page.tsx"). */
+  filePath?: string;
   generatedImports: string[];
   code: string;
 }

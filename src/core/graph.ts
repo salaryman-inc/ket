@@ -33,6 +33,8 @@ export function cloneNode(node: SemanticNode): SemanticNode {
   return {
     ...node,
     language: node.language,
+    filePath: node.filePath,
+    directive: node.directive,
     orderRank: node.orderRank,
     leadingTrivia: node.leadingTrivia,
     previousNames: node.previousNames ? [...node.previousNames] : undefined,

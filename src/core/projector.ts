@@ -50,6 +50,7 @@ function orderModuleNodes(nodes: SemanticNode[]): SemanticNode[] {
     class: 2,
     function: 3,
     statement: 4,
+    asset: 11,
     db_table: 5,
     db_column: 6,
     db_migration: 7,
@@ -144,20 +145,58 @@ export function isTypeScriptNode(node: SemanticNode): boolean {
   return TS_CODE_KINDS.has(node.kind) && (node.language ?? "ts") === "ts";
 }
 
+export function isAssetNode(node: SemanticNode): boolean {
+  return node.kind === "asset";
+}
+
+export interface ProjectedAsset {
+  nodeId: NodeID;
+  filePath: string;
+  content: string;
+}
+
+export function projectAssetNodes(graph: SemanticGraph): ProjectedAsset[] {
+  const out: ProjectedAsset[] = [];
+  for (const node of graph.nodes.values()) {
+    if (!isAssetNode(node)) continue;
+    out.push({
+      nodeId: node.id,
+      filePath: node.filePath ?? node.name,
+      content: node.body,
+    });
+  }
+  return out.sort((a, b) => a.filePath.localeCompare(b.filePath));
+}
+
+function moduleExtension(nodes: SemanticNode[]): ".ts" | ".tsx" {
+  return nodes.some((n) => n.filePath?.endsWith(".tsx")) ? ".tsx" : ".ts";
+}
+
 /**
- * Projects a SemanticGraph into disposable TypeScript source files.
+ * Projects a SemanticGraph into disposable TypeScript/TSX source files.
  * Internal imports are derived purely from graph edges (supporting named, type-only,
- * and default exports); external/stdlib imports are preserved cleanly and deduplicated.
+ * default exports, and `.tsx` modules); `"use client"` / `"use server"` directives are
+ * emitted strictly at line 1 above imports.
  */
 export function projectGraph(graph: SemanticGraph): ProjectedModule[] {
   const modules = graph.getModules();
   const projected: ProjectedModule[] = [];
+
+  // Precompute each module's extension (`.ts` vs `.tsx`) so cross-module imports match cleanly
+  const extByMod = new Map<ModuleName, ".ts" | ".tsx">();
+  for (const m of modules) {
+    extByMod.set(m, moduleExtension(graph.getNodesByModule(m).filter(isTypeScriptNode)));
+  }
 
   for (const moduleName of modules) {
     const moduleNodes = orderModuleNodes(
       graph.getNodesByModule(moduleName).filter(isTypeScriptNode),
     );
     if (moduleNodes.length === 0) continue;
+
+    const modExt = extByMod.get(moduleName) ?? ".ts";
+    const exactFilePath = moduleNodes.find((n) => n.filePath)?.filePath;
+    const directive = moduleNodes.find((n) => n.directive)?.directive;
 
     // Derive external module imports purely from edges + @{nodeId} refs
     const valueImportsByMod = new Map<ModuleName, Set<string>>();
@@ -220,20 +259,21 @@ export function projectGraph(graph: SemanticGraph): ProjectedModule[] {
     ]);
 
     for (const depMod of [...depModules].sort()) {
+      const depExt = extByMod.get(depMod) ?? ".ts";
       const defName = defaultImportsByMod.get(depMod);
       const types = [...(typeImportsByMod.get(depMod) ?? [])].sort();
       const values = [...(valueImportsByMod.get(depMod) ?? [])].sort();
       if (defName) {
-        generatedImports.push(`import ${defName} from "./${depMod}.ts";`);
+        generatedImports.push(`import ${defName} from "./${depMod}${depExt}";`);
       }
       if (types.length > 0) {
         generatedImports.push(
-          `import type { ${types.join(", ")} } from "./${depMod}.ts";`,
+          `import type { ${types.join(", ")} } from "./${depMod}${depExt}";`,
         );
       }
       if (values.length > 0) {
         generatedImports.push(
-          `import { ${values.join(", ")} } from "./${depMod}.ts";`,
+          `import { ${values.join(", ")} } from "./${depMod}${depExt}";`,
         );
       }
     }
@@ -254,9 +294,11 @@ export function projectGraph(graph: SemanticGraph): ProjectedModule[] {
         : decl;
     });
 
-    const sections: string[] = [
-      `// Projected from AgentForge SemanticGraph (module: ${moduleName})`,
-    ];
+    const sections: string[] = [];
+    if (directive) {
+      sections.push(`${JSON.stringify(directive)};`);
+    }
+    sections.push(`// Projected from AgentForge SemanticGraph (module: ${moduleName})`);
     if (generatedImports.length > 0) {
       sections.push(generatedImports.join("\n"));
     }
@@ -264,7 +306,8 @@ export function projectGraph(graph: SemanticGraph): ProjectedModule[] {
 
     projected.push({
       moduleName,
-      fileName: `${moduleName}.ts`,
+      fileName: `${moduleName}${modExt}`,
+      filePath: exactFilePath,
       generatedImports,
       code: `${sections.join("\n\n")}\n`,
     });

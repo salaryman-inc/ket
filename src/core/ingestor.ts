@@ -1,8 +1,9 @@
-import { mkdirSync, readdirSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { dirname, extname, join, relative, resolve, sep } from "node:path";
 import ts from "typescript";
 import { SemanticGraph } from "./graph.ts";
-import { projectGraph } from "./projector.ts";
+import { projectAssetNodes, projectGraph } from "./projector.ts";
 import type {
   Edge,
   ExternalImport,
@@ -15,37 +16,88 @@ import type {
 export interface IngestReport {
   sourceDir: string;
   filesIngested: number;
+  assetsIngested?: number;
   nodesExtracted: number;
   edgesResolved: number;
   externalImportsPreserved: number;
   modules: ModuleName[];
 }
 
-const INGEST_OPTIONS: ts.CompilerOptions = {
-  target: ts.ScriptTarget.ES2023,
-  module: ts.ModuleKind.NodeNext,
-  moduleResolution: ts.ModuleResolutionKind.NodeNext,
-  strict: true,
-  noEmit: true,
-  allowImportingTsExtensions: true,
-  erasableSyntaxOnly: true,
-  skipLibCheck: true,
-  typeRoots: [resolve("node_modules/@types")],
-  types: ["node"],
-};
+const ASSET_EXTENSIONS = new Set([
+  ".css",
+  ".scss",
+  ".json",
+  ".mdx",
+  ".md",
+  ".svg",
+  ".sql",
+  ".mjs",
+  ".cjs",
+  ".txt",
+]);
+
+const IGNORED_DIRS = new Set([
+  "node_modules",
+  ".ket",
+  ".git",
+  ".next",
+  "dist",
+  "build",
+  "out",
+]);
+
+function buildIngestOptions(sourceDir: string): ts.CompilerOptions {
+  const base: ts.CompilerOptions = {
+    target: ts.ScriptTarget.ES2023,
+    module: ts.ModuleKind.NodeNext,
+    moduleResolution: ts.ModuleResolutionKind.NodeNext,
+    jsx: ts.JsxEmit.Preserve,
+    strict: true,
+    noEmit: true,
+    allowImportingTsExtensions: true,
+    erasableSyntaxOnly: false,
+    skipLibCheck: true,
+    typeRoots: [resolve("node_modules/@types")],
+    types: ["node"],
+  };
+
+  for (const candidate of [
+    join(resolve(sourceDir), "tsconfig.json"),
+    join(resolve(sourceDir, ".."), "tsconfig.json"),
+  ]) {
+    if (!existsSync(candidate)) continue;
+    try {
+      const cfgDir = dirname(candidate);
+      const parsed = ts.readConfigFile(candidate, (p) => readFileSync(p, "utf8"));
+      const co = (parsed.config?.compilerOptions ?? {}) as Record<string, unknown>;
+      if (co.paths && typeof co.paths === "object") {
+        base.paths = co.paths as ts.MapLike<string[]>;
+        base.baseUrl =
+          typeof co.baseUrl === "string" ? resolve(cfgDir, co.baseUrl) : cfgDir;
+      }
+      if (typeof co.strict === "boolean") base.strict = co.strict;
+    } catch {
+      // keep defaults
+    }
+    break;
+  }
+
+  return base;
+}
 
 function collectTsFiles(dir: string): string[] {
   const out: string[] = [];
   for (const entry of readdirSync(dir)) {
-    if (entry === "node_modules" || entry === ".ket" || entry === "dist") continue;
+    if (IGNORED_DIRS.has(entry)) continue;
     const full = join(dir, entry);
     const st = statSync(full);
     if (st.isDirectory()) {
       out.push(...collectTsFiles(full));
     } else if (
-      entry.endsWith(".ts") &&
+      (entry.endsWith(".ts") || entry.endsWith(".tsx")) &&
       !entry.endsWith(".d.ts") &&
-      !entry.endsWith(".test.ts")
+      !entry.endsWith(".test.ts") &&
+      !entry.endsWith(".test.tsx")
     ) {
       out.push(full);
     }
@@ -53,9 +105,42 @@ function collectTsFiles(dir: string): string[] {
   return out.sort();
 }
 
+function collectAssetFiles(dir: string): string[] {
+  const out: string[] = [];
+  for (const entry of readdirSync(dir)) {
+    if (IGNORED_DIRS.has(entry)) continue;
+    if (entry === "tsconfig.json" || entry === "package-lock.json") continue;
+    const full = join(dir, entry);
+    const st = statSync(full);
+    if (st.isDirectory()) {
+      out.push(...collectAssetFiles(full));
+    } else if (ASSET_EXTENSIONS.has(extname(entry).toLowerCase())) {
+      out.push(full);
+    }
+  }
+  return out.sort();
+}
+
+function fileToRelPosix(sourceDir: string, filePath: string): string {
+  return relative(sourceDir, filePath).split(sep).join("/");
+}
+
 function fileToModuleName(sourceDir: string, filePath: string): ModuleName {
-  const rel = relative(sourceDir, filePath).split(sep).join("/");
-  return rel.replace(/\.ts$/, "").replace(/\//g, "__");
+  const rel = fileToRelPosix(sourceDir, filePath);
+  return rel
+    .replace(/\.tsx?$/, "")
+    .replace(/\//g, "__")
+    .replace(/[^a-zA-Z0-9_-]/g, "_");
+}
+
+function extractDirective(stmt: ts.Statement): string | null {
+  if (ts.isExpressionStatement(stmt) && ts.isStringLiteral(stmt.expression)) {
+    const val = stmt.expression.text.trim();
+    if (val === "use client" || val === "use server" || val === "use strict") {
+      return val;
+    }
+  }
+  return null;
 }
 
 function getDeclInfo(stmt: ts.Statement): {
@@ -180,19 +265,24 @@ export function ingestTypeScriptRepo(sourceDir: string): {
   report: IngestReport;
 } {
   const files = collectTsFiles(sourceDir);
-  if (files.length === 0) {
+  const assetFiles = collectAssetFiles(sourceDir);
+  if (files.length === 0 && assetFiles.length === 0) {
     throw new Error(`No TypeScript source files found in ${sourceDir}`);
   }
 
-  const program = ts.createProgram(files, INGEST_OPTIONS);
+  const ingestOptions = buildIngestOptions(sourceDir);
+  const program = ts.createProgram(files, ingestOptions);
   const checker = program.getTypeChecker();
 
   const normalizedFiles = new Set(files.map((f) => f.replace(/\\/g, "/")));
 
-  // Map normalized file path -> moduleName (used to rewrite relative `export * from "./sub.ts"`)
+  // Map normalized file path -> moduleName and exact POSIX relative filePath
   const fileToModMap = new Map<string, ModuleName>();
+  const fileToRelMap = new Map<string, string>();
   for (const f of files) {
-    fileToModMap.set(f.replace(/\\/g, "/"), fileToModuleName(sourceDir, f));
+    const norm = f.replace(/\\/g, "/");
+    fileToModMap.set(norm, fileToModuleName(sourceDir, f));
+    fileToRelMap.set(norm, fileToRelPosix(sourceDir, f));
   }
 
   const declToNodeId = new Map<string, NodeID>();
@@ -201,11 +291,13 @@ export function ingestTypeScriptRepo(sourceDir: string): {
     NodeID,
     {
       filePath: string;
+      relFilePath: string;
       moduleName: ModuleName;
       kind: NodeKind;
       name: string;
       exported: boolean;
       isDefaultExport: boolean;
+      directive?: string;
       orderRank: number;
       leadingTrivia?: string;
       stmt: ts.Statement;
@@ -223,6 +315,7 @@ export function ingestTypeScriptRepo(sourceDir: string): {
     if (!sf) continue;
     const normPath = filePath.replace(/\\/g, "/");
     const moduleName = fileToModMap.get(normPath)!;
+    const relFilePath = fileToRelMap.get(normPath)!;
 
     const extMap = new Map<string, ExternalImport>();
     fileExternalImports.set(normPath, extMap);
@@ -230,11 +323,37 @@ export function ingestTypeScriptRepo(sourceDir: string): {
     let reExportIdx = 0;
     let glueIdx = 0;
     let stmtSeq = 0;
+    let fileDirective: string | undefined;
 
     for (const stmt of sf.statements) {
+      // Detect Next.js `"use client"` / `"use server"` directives before imports!
+      if (stmtSeq === 0 && !fileDirective) {
+        const dir = extractDirective(stmt);
+        if (dir) {
+          fileDirective = dir;
+          continue;
+        }
+      }
+
       if (ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier)) {
         const spec = stmt.moduleSpecifier.text;
-        if (!spec.startsWith(".") && stmt.importClause) {
+        // Check whether a tsconfig path alias (e.g. `@/lib/format`) resolves to an INTERNAL repo file!
+        let resolvesInternal = spec.startsWith(".");
+        if (!resolvesInternal) {
+          const resolvedMod = ts.resolveModuleName(
+            spec,
+            filePath,
+            ingestOptions,
+            ts.sys,
+          ).resolvedModule;
+          if (resolvedMod) {
+            const normTarget = resolvedMod.resolvedFileName.replace(/\\/g, "/");
+            if (normalizedFiles.has(normTarget)) {
+              resolvesInternal = true;
+            }
+          }
+        }
+        if (!resolvesInternal && stmt.importClause) {
           const isTypeOnly = Boolean(stmt.importClause.isTypeOnly);
           if (stmt.importClause.name) {
             extMap.set(stmt.importClause.name.text, {
@@ -272,12 +391,16 @@ export function ingestTypeScriptRepo(sourceDir: string): {
         let rewritten = stmt.getText(sf);
         if (spec.startsWith(".")) {
           const resolvedTarget = resolve(filePath, "..", spec).replace(/\\/g, "/");
-          const targetWithTs = resolvedTarget.endsWith(".ts")
-            ? resolvedTarget
-            : `${resolvedTarget}.ts`;
-          const targetMod = fileToModMap.get(targetWithTs);
-          if (targetMod) {
-            rewritten = rewritten.replace(spec, `./${targetMod}.ts`);
+          const candidates = [
+            resolvedTarget,
+            `${resolvedTarget}.ts`,
+            `${resolvedTarget}.tsx`,
+          ];
+          const hit = candidates.find((c) => fileToModMap.has(c));
+          if (hit) {
+            const targetMod = fileToModMap.get(hit)!;
+            const targetExt = hit.endsWith(".tsx") ? ".tsx" : ".ts";
+            rewritten = rewritten.replace(spec, `./${targetMod}${targetExt}`);
           }
         }
         stmtSeq += 1;
@@ -287,6 +410,8 @@ export function ingestTypeScriptRepo(sourceDir: string): {
           kind: "statement",
           name: `reexport_${reExportIdx}`,
           language: "ts",
+          filePath: relFilePath,
+          directive: fileDirective,
           orderRank: stmtSeq * 100,
           leadingTrivia: extractLeadingTrivia(sf, stmt),
           exported: true,
@@ -305,11 +430,13 @@ export function ingestTypeScriptRepo(sourceDir: string): {
           const glueId: NodeID = `stmt_${moduleName}_glue_${glueIdx}`;
           nodeMetaById.set(glueId, {
             filePath: normPath,
+            relFilePath,
             moduleName,
             kind: "statement",
             name: `glue_${glueIdx}`,
             exported: false,
             isDefaultExport: false,
+            directive: fileDirective,
             orderRank: stmtSeq * 100,
             leadingTrivia: extractLeadingTrivia(sf, stmt),
             stmt,
@@ -334,11 +461,13 @@ export function ingestTypeScriptRepo(sourceDir: string): {
       }
       nodeMetaById.set(nodeId, {
         filePath: normPath,
+        relFilePath,
         moduleName,
         kind: info.kind,
         name: info.name,
         exported: info.exported,
         isDefaultExport: info.isDefaultExport,
+        directive: fileDirective,
         orderRank: stmtSeq * 100,
         leadingTrivia: extractLeadingTrivia(sf, stmt),
         stmt,
@@ -447,6 +576,8 @@ export function ingestTypeScriptRepo(sourceDir: string): {
       kind: meta.kind,
       name: meta.name,
       language: "ts",
+      filePath: meta.relFilePath,
+      directive: meta.directive,
       orderRank: meta.orderRank,
       leadingTrivia: meta.leadingTrivia,
       exported: meta.exported,
@@ -461,24 +592,46 @@ export function ingestTypeScriptRepo(sourceDir: string): {
     });
   }
 
+  // Pass 3: Capture non-code opaque assets (.css, .json, .mdx, .svg, .sql, configs) byte-for-byte
+  for (const assetAbs of assetFiles) {
+    const rel = fileToRelPosix(sourceDir, assetAbs);
+    const content = readFileSync(assetAbs, "utf8");
+    const digest = createHash("sha384").update(rel).digest("hex").slice(0, 8);
+    nodes.push({
+      id: `asset_${digest}`,
+      module: "__assets__",
+      kind: "asset",
+      name: rel,
+      filePath: rel,
+      exported: false,
+      contract: {
+        signature: `asset ${rel} (${content.length} bytes)`,
+        behaviorTags: ["opaque_asset"],
+      },
+      body: content,
+      edges: [],
+    });
+  }
+
   const graph = new SemanticGraph(nodes.map((n) => [n.id, n]));
   return {
     graph,
     report: {
       sourceDir,
       filesIngested: files.length,
+      assetsIngested: assetFiles.length,
       nodesExtracted: nodes.length,
       edgesResolved: totalEdges,
       externalImportsPreserved: totalExtImports,
-      modules: graph.getModules(),
+      modules: graph.getModules().filter((m) => m !== "__assets__"),
     },
   };
 }
 
 /**
- * Materialize a SemanticGraph back out to ordinary TypeScript files on disk,
- * restoring nested subdirectories (`sub__file` → `sub/file.ts`) and rewriting
- * relative import specifiers cleanly so multi-folder repos round-trip losslessly!
+ * Materialize a SemanticGraph back out to ordinary TypeScript/TSX files + opaque assets on disk,
+ * restoring exact nested paths (`app/orders/[id]/page.tsx`, `styles/globals.css`) and rewriting
+ * relative import specifiers cleanly so Next.js / multi-folder repos round-trip losslessly!
  */
 export function exportGraphToDir(
   graph: SemanticGraph,
@@ -488,7 +641,11 @@ export function exportGraphToDir(
   const projected = projectGraph(graph);
   const modToRelPath = new Map<ModuleName, string>();
   for (const mod of projected) {
-    modToRelPath.set(mod.moduleName, `${mod.moduleName.replace(/__/g, "/")}.ts`);
+    const ext = mod.fileName.endsWith(".tsx") ? ".tsx" : ".ts";
+    modToRelPath.set(
+      mod.moduleName,
+      mod.filePath ?? `${mod.moduleName.replace(/__/g, "/")}${ext}`,
+    );
   }
 
   const written: string[] = [];
@@ -497,9 +654,9 @@ export function exportGraphToDir(
     const outPath = join(outputDir, relPath);
     mkdirSync(dirname(outPath), { recursive: true });
 
-    // Rewrite flat `./targetMod.ts` imports to accurate nested relative paths
+    // Rewrite flat `./targetMod.ts(x)` imports to accurate nested relative paths
     const rewrittenCode = mod.code.replace(
-      /from "\.\/([^"]+)\.ts";/g,
+      /from "\.\/([^"]+)\.(tsx?)";/g,
       (full, targetMod: string) => {
         const targetRel = modToRelPath.get(targetMod);
         if (!targetRel) return full;
@@ -512,5 +669,14 @@ export function exportGraphToDir(
     writeFileSync(outPath, rewrittenCode, "utf8");
     written.push(outPath);
   }
+
+  // Materialize all opaque non-code assets byte-for-byte
+  for (const asset of projectAssetNodes(graph)) {
+    const outPath = join(outputDir, asset.filePath);
+    mkdirSync(dirname(outPath), { recursive: true });
+    writeFileSync(outPath, asset.content, "utf8");
+    written.push(outPath);
+  }
+
   return written;
 }

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, it } from "node:test";
 import { applyPatchSet, classifyOpPair } from "../core/algebra.ts";
@@ -32,11 +32,19 @@ import { join } from "node:path";
 import { KetZeroTrustClient } from "../core/client.ts";
 import { exportFrontierToGit, ingestHumanGitCommitToFrontier } from "../core/git-bridge.ts";
 import {
+  initKetWorkspace,
+  landHumanLens,
+  openHumanLens,
+  syncHumanLens,
+} from "../core/human-workspace.ts";
+import {
   bindPythonEdit,
   ingestPythonRepo,
   projectPythonGraph,
   verifyPythonLens,
 } from "../core/python-frontend.ts";
+import { exportGraphToDir } from "../core/ingestor.ts";
+import { runBenchmarkVsGit } from "../demos/benchmark-vs-git.ts";
 import { KetHttpDaemon } from "../mcp/ket-http-server.ts";
 import { KetWorkspaceServer } from "../mcp/ket-server.ts";
 import { AgentForgeRepo } from "../core/solver.ts";
@@ -1454,5 +1462,209 @@ describe("AgentForge Patch Algebra & Frontier Solver", () => {
       ws.dispose();
       rmSync(tempStore, { recursive: true, force: true });
     }
+  });
+
+  it("completes Phase 1 Dogfood Kit: Next.js .tsx/directives/paths/assets, durable config/state, human IDE loop, 5-verb agent MCP & Git benchmark", async () => {
+    // 1. Issues #1 & #2: Next.js App Router (.tsx, "use client", @/ paths, [id]/page.tsx, opaque .css/.json assets)
+    const nextRoot = mkdtempSync(join(tmpdir(), "ket-nextjs-"));
+    const nextExport = mkdtempSync(join(tmpdir(), "ket-nextjs-out-"));
+    try {
+      mkdirSync(join(nextRoot, "src", "lib"), { recursive: true });
+      mkdirSync(join(nextRoot, "src", "components"), { recursive: true });
+      mkdirSync(join(nextRoot, "src", "app", "orders", "[id]"), { recursive: true });
+      mkdirSync(join(nextRoot, "src", "styles"), { recursive: true });
+
+      writeFileSync(
+        join(nextRoot, "tsconfig.json"),
+        JSON.stringify({
+          compilerOptions: {
+            strict: true,
+            jsx: "preserve",
+            baseUrl: ".",
+            paths: { "@/*": ["./src/*"] },
+          },
+        }),
+        "utf8",
+      );
+      writeFileSync(
+        join(nextRoot, "src", "lib", "format.ts"),
+        `export function formatCents(cents: number): string {\n  return "$" + (cents / 100).toFixed(2);\n}\n`,
+        "utf8",
+      );
+      writeFileSync(
+        join(nextRoot, "src", "components", "PriceTag.tsx"),
+        [
+          '"use client";',
+          'import { formatCents } from "@/lib/format";',
+          "",
+          "export function PriceTag(props: { cents: number }): string {",
+          "  return formatCents(props.cents);",
+          "}",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      writeFileSync(
+        join(nextRoot, "src", "app", "orders", "[id]", "page.tsx"),
+        [
+          'import { formatCents } from "@/lib/format";',
+          'import { PriceTag } from "@/components/PriceTag";',
+          "",
+          "export function OrderPage(id: string, cents: number): string {",
+          "  return `${id}: ${PriceTag({ cents })} (${formatCents(cents)})`;",
+          "}",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      const cssBytes = "body { background: #0b0e14; color: #e6edf7; }\n";
+      const jsonBytes = JSON.stringify({ theme: "dark", radius: 8 }, null, 2);
+      writeFileSync(join(nextRoot, "src", "styles", "globals.css"), cssBytes, "utf8");
+      writeFileSync(join(nextRoot, "src", "styles", "theme.json"), jsonBytes, "utf8");
+
+      const { graph, report } = ingestTypeScriptRepo(join(nextRoot, "src"));
+      assert.equal(report.filesIngested, 3);
+      assert.equal(report.assetsIngested, 2);
+      // `@/lib/format` resolved to internal graph edges, NOT external imports!
+      assert.equal(report.externalImportsPreserved, 0);
+
+      const formatNode = [...graph.nodes.values()].find((n) => n.name === "formatCents")!;
+      assert.equal(formatNode.filePath, "lib/format.ts");
+      const priceNode = [...graph.nodes.values()].find((n) => n.name === "PriceTag")!;
+      assert.equal(priceNode.directive, "use client");
+      assert.equal(priceNode.filePath, "components/PriceTag.tsx");
+      const pageNode = [...graph.nodes.values()].find((n) => n.name === "OrderPage")!;
+      assert.equal(pageNode.filePath, "app/orders/[id]/page.tsx");
+
+      // Rename formatCents -> formatMoney and export full Next.js tree + assets!
+      const renamed = applyPatchSet(graph, [
+        {
+          id: "p_next_rename",
+          author: "agent-ui",
+          intent: "Rename formatCents -> formatMoney",
+          baseFrontier: "F0",
+          parents: [],
+          assumes: [],
+          mutates: [{ kind: "RenameSymbol", nodeId: formatNode.id, newName: "formatMoney" }],
+          witnesses: [],
+        },
+      ]);
+      exportGraphToDir(renamed.graph, nextExport);
+
+      const outTag = readFileSync(join(nextExport, "components", "PriceTag.tsx"), "utf8");
+      const outPage = readFileSync(join(nextExport, "app", "orders", "[id]", "page.tsx"), "utf8");
+      assert.ok(outTag.startsWith('"use client";'), `Expected "use client" on line 1, got:\n${outTag}`);
+      assert.ok(outTag.includes("formatMoney(props.cents)"));
+      assert.ok(outTag.includes('from "../lib/format.ts"'));
+      assert.ok(outPage.includes("formatMoney(cents)"));
+      assert.ok(outPage.includes('from "../../../components/PriceTag.tsx"'));
+      // Non-code assets preserved byte-for-byte!
+      assert.equal(readFileSync(join(nextExport, "styles", "globals.css"), "utf8"), cssBytes);
+      assert.equal(readFileSync(join(nextExport, "styles", "theme.json"), "utf8"), jsonBytes);
+    } finally {
+      rmSync(nextRoot, { recursive: true, force: true });
+      rmSync(nextExport, { recursive: true, force: true });
+    }
+
+    // 2. Issues #3 & #4: Durable .ket/config.json + .ket/state.json, human IDE loop & 5-verb agent MCP!
+    const storeRoot = mkdtempSync(join(tmpdir(), "ket-p1-store-"));
+    const ideWork = mkdtempSync(join(tmpdir(), "ket-p1-ide-"));
+    const sampleDir = resolve("sample-app/src");
+    try {
+      const initRes = initKetWorkspace(sampleDir, { storeRoot, actorId: "human-dev" });
+      assert.equal(existsSync(initRes.configPath), true);
+      assert.equal(existsSync(initRes.keyPath), true);
+
+      const ws1 = new KetWorkspaceServer(sampleDir, { storeRoot, mcpProfile: "agent" });
+      // 5-verb agent MCP profile exposes ONLY the 5 core tools!
+      assert.deepEqual(
+        ws1.getToolDefinitions().map((t) => t.name),
+        ["ket_explore", "ket_read", "ket_check", "ket_land", "ket_resolve"],
+      );
+
+      // Human opens local IDE Lens, edits pricing.ts normally, and runs `ket land`
+      openHumanLens(ws1.getFrontierGraph(), ideWork, "F0");
+      const idePricingPath = join(ideWork, "pricing.ts");
+      writeFileSync(
+        idePricingPath,
+        `${readFileSync(idePricingPath, "utf8")}\nexport function humanTip(c: MoneyCents): MoneyCents {\n  return Math.floor(c * 0.15);\n}\n`,
+        "utf8",
+      );
+      const landed = await landHumanLens(ideWork, ws1, {
+        actorId: initRes.actorId,
+        keyPair: initRes.keyPair,
+        intent: "Add humanTip helper from IDE",
+      });
+      assert.equal(landed.ok, true);
+      assert.equal(landed.patchesLanded.length, 1);
+      // Zero-trust: server holds NO private key for human-dev!
+      assert.equal(ws1.keys.hasPrivateKey("human-dev"), false);
+
+      // Agent reads & lands using `module::name` symbol alias (no opaque NodeID guessing!)
+      const agRead = await ws1.callTool("ket_read", {
+        actorId: "agent-5verb",
+        symbol: "pricing::computeTax",
+      });
+      assert.equal(agRead.nodeId, "fn_pricing_computeTax");
+
+      const agLand = await ws1.callTool("ket_land", {
+        actorId: "agent-5verb",
+        symbol: "pricing::computeTax",
+        intent: "Rename computeTax -> calculateSalesTax via 5-verb alias",
+        code: `export function calculateSalesTax(subtotalCents: MoneyCents): MoneyCents { return Math.floor(subtotalCents * 0.0825); }`,
+      });
+      assert.equal(agLand.ok, true);
+
+      // Create & persist a preview + promote dev -> staging, then cold-restart!
+      const qPv = await ws1.callTool("ket_land", {
+        actorId: "agent-5verb",
+        module: "pricing",
+        intent: "Preview helper",
+        solveMode: "queue",
+        code: `export function previewDeal(c: MoneyCents): MoneyCents { return Math.floor(c * 0.75); }`,
+      });
+      await ws1.callTool("ket_preview_create", {
+        slug: "persisted-pv",
+        author: "agent-5verb",
+        baseEnv: "prod",
+        patchIds: [qPv.patchId],
+      });
+      await ws1.callTool("ket_promote", { fromEnv: "dev", toEnv: "staging", promotedBy: "human-dev" });
+
+      // Human syncs IDE workspace: untouched files update, locally dirty file is preserved!
+      writeFileSync(join(ideWork, "customers.ts"), `${readFileSync(join(ideWork, "customers.ts"), "utf8")}\n// local wip\n`, "utf8");
+      const synced = syncHumanLens(ideWork, ws1.getFrontierGraph(), "F2");
+      assert.ok(synced.preservedLocalFiles.includes("customers.ts"));
+      assert.ok(readFileSync(join(ideWork, "orders.ts"), "utf8").includes("calculateSalesTax"));
+
+      ws1.persistConfig();
+      ws1.dispose();
+
+      // Cold-restart server: verify durable .ket/config.json, .ket/state.json & .ket/metrics.jsonl survived!
+      const ws2 = new KetWorkspaceServer(sampleDir, { storeRoot });
+      try {
+        const envs = await ws2.callTool("ket_envs", {});
+        const staging = (envs.environments as { name: string; patchCount: number }[]).find((e) => e.name === "staging")!;
+        assert.ok(staging.patchCount >= 2);
+        const previews = envs.previews as { slug: string }[];
+        assert.ok(previews.some((p) => p.slug === "persisted-pv"));
+
+        const met = await ws2.callTool("ket_metrics", {});
+        assert.ok((met.summary as { warmTscSamples: number }).warmTscSamples >= 1);
+      } finally {
+        ws2.dispose();
+      }
+    } finally {
+      rmSync(storeRoot, { recursive: true, force: true });
+      rmSync(ideWork, { recursive: true, force: true });
+    }
+
+    // 3. Issue #5: Head-to-head empirical benchmark vs. real Git worktrees!
+    const bench = await runBenchmarkVsGit(false);
+    assert.ok(bench.git.falseMergeConflicts >= 1, "Expected Git EOF false merge conflict");
+    assert.equal(bench.ket.falseMergeConflicts, 0);
+    assert.equal(bench.ket.silentBrokenBuildsMerged, 0);
+    assert.ok(bench.ket.silentRegressionsCaught >= 1);
+    assert.equal(bench.ket.unauthorizedEditsBlocked, 1);
   });
 });

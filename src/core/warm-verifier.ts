@@ -65,6 +65,7 @@ export class WarmTypecheckDaemon {
       target: ts.ScriptTarget.ES2023,
       module: ts.ModuleKind.NodeNext,
       moduleResolution: ts.ModuleResolutionKind.NodeNext,
+      jsx: ts.JsxEmit.Preserve,
       strict: targetStrict,
       ...(targetStrictNullChecks !== undefined ? { strictNullChecks: targetStrictNullChecks } : {}),
       ...(targetNoImplicitAny !== undefined ? { noImplicitAny: targetNoImplicitAny } : {}),

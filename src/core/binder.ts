@@ -96,6 +96,7 @@ const BINDER_COMPILER_OPTIONS: ts.CompilerOptions = {
   target: ts.ScriptTarget.ES2023,
   module: ts.ModuleKind.NodeNext,
   moduleResolution: ts.ModuleResolutionKind.NodeNext,
+  jsx: ts.JsxEmit.Preserve,
   strict: true,
   noEmit: true,
   allowImportingTsExtensions: true,
@@ -149,9 +150,14 @@ export function bindTypeScriptEdit(
 
     // Map (fileName, symbolName) -> NodeID so TypeChecker declarations map straight back to NodeIDs
     const declLookup = new Map<string, NodeID>();
+    const modFileNameMap = new Map<ModuleName, string>();
+    for (const mod of projected) {
+      modFileNameMap.set(mod.moduleName, mod.fileName);
+    }
     for (const node of graph.nodes.values()) {
       if (!isTypeScriptNode(node)) continue;
-      declLookup.set(`${node.module}.ts::${node.name}`, node.id);
+      const fname = modFileNameMap.get(node.module) ?? `${node.module}.ts`;
+      declLookup.set(`${fname}::${node.name}`, node.id);
     }
 
     for (const mod of projected) {
@@ -199,15 +205,21 @@ export function bindTypeScriptEdit(
     for (const mod of new Set([...byModValues.keys(), ...byModTypes.keys()])) {
       const tNames = [...new Set(byModTypes.get(mod) ?? [])].sort();
       const vNames = [...new Set(byModValues.get(mod) ?? [])].sort();
+      const modFile = modFileNameMap.get(mod) ?? `${mod}.ts`;
       if (tNames.length > 0) {
-        importLines.push(`import type { ${tNames.join(", ")} } from "./${mod}.ts";`);
+        importLines.push(`import type { ${tNames.join(", ")} } from "./${modFile}";`);
       }
       if (vNames.length > 0) {
-        importLines.push(`import { ${vNames.join(", ")} } from "./${mod}.ts";`);
+        importLines.push(`import { ${vNames.join(", ")} } from "./${modFile}";`);
       }
     }
 
-    const editFileName = "__lens_edit__.ts";
+    const existingModIsTsx = [...graph.nodes.values()].some(
+      (n) => n.module === input.module && n.filePath?.endsWith(".tsx"),
+    );
+    const editFileName = existingModIsTsx || /<[A-Za-z][A-Za-z0-9]*[\s/>]/.test(strippedCode)
+      ? "__lens_edit__.tsx"
+      : "__lens_edit__.ts";
     const header = importLines.length > 0 ? `${importLines.join("\n")}\n\n` : "";
     const fullEditSource = `${header}${strippedCode}\n`;
     const editPath = join(tempDir, editFileName);

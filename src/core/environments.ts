@@ -11,6 +11,7 @@ import type {
   Witness,
 } from "./types.ts";
 import { verifyLens } from "./verifier.ts";
+import type { PersistedEnvState } from "./workspace-config.ts";
 
 export type ReleaseEnvName = "dev" | "staging" | "prod";
 
@@ -532,6 +533,118 @@ export class EnvironmentManager {
       }),
       previews: [...this.previews.values()],
     };
+  }
+
+  /** Export durable JSON state for `.ket/state.json` (survives daemon restarts & reboots). */
+  exportPersistedState(): PersistedEnvState {
+    return {
+      version: 1,
+      updatedAt: new Date().toISOString(),
+      environments: (["dev", "staging", "prod"] as const).map((name) => {
+        const e = this.envs.get(name)!;
+        return {
+          name: e.name,
+          version: e.version,
+          patchIds: [...e.patchIds],
+          updatedAt: e.updatedAt,
+          promotedBy: e.promotedBy,
+          gatesPassed: [...e.gatesPassed],
+        };
+      }),
+      previews: [...this.previews.values()].map((p) => ({
+        slug: p.slug,
+        goalId: p.goalId,
+        author: p.author,
+        baseEnv: p.baseEnv,
+        patchIds: [...p.patchIds],
+        approvedBy: p.approvedBy,
+        promotedTo: p.promotedTo,
+        status: p.status,
+        createdAt: p.createdAt,
+        refreshedAt: p.refreshedAt,
+        autoRefreshCount: p.autoRefreshCount,
+      })),
+      patchCatalog: [...this.patchCatalog.values()],
+    };
+  }
+
+  /** Hydrate persisted environments & open previews from `.ket/state.json` on startup! */
+  restorePersistedState(state: PersistedEnvState): void {
+    for (const p of state.patchCatalog ?? []) {
+      this.patchCatalog.set(p.id, p);
+    }
+    for (const saved of state.environments) {
+      const env = this.envs.get(saved.name);
+      if (!env) continue;
+      const rebuilt = this.materializeCut(saved.patchIds);
+      env.version = saved.version;
+      env.frontierLabel = `${saved.name}@F${saved.version}`;
+      env.patchIds = [...saved.patchIds];
+      env.updatedAt = saved.updatedAt;
+      env.promotedBy = saved.promotedBy;
+      env.gatesPassed = [...saved.gatesPassed];
+      env.graph = rebuilt.graph;
+      env.witnesses = rebuilt.witnesses;
+    }
+
+    this.previews.clear();
+    for (const sp of state.previews) {
+      const base = this.envs.get(sp.baseEnv)!;
+      const candidatePatches = sp.patchIds
+        .filter((id) => !base.patchIds.includes(id))
+        .map((id) => this.patchCatalog.get(id))
+        .filter((p): p is CausalPatch => Boolean(p));
+      const applied = applyPatchSet(base.graph, candidatePatches);
+      const changes: PreviewCodeDiff[] = [];
+      const touchedIds = new Map<NodeID, string>();
+      for (const p of candidatePatches) {
+        for (const op of p.mutates) {
+          touchedIds.set(op.kind === "AddNode" ? op.node.id : op.nodeId, op.kind);
+        }
+      }
+      for (const [nid, opKind] of touchedIds) {
+        const b = base.graph.getNode(nid);
+        const a = applied.graph.getNode(nid);
+        changes.push({
+          nodeId: nid,
+          module: a?.module ?? b?.module ?? "unknown",
+          nodeName: a?.name ?? b?.name ?? nid,
+          opKind,
+          beforeCode: b ? resolveTemplate(b.body, base.graph, b) : undefined,
+          afterCode: a ? resolveTemplate(a.body, applied.graph, a) : undefined,
+        });
+      }
+
+      this.previews.set(sp.slug, {
+        slug: sp.slug,
+        url: `https://${sp.slug}.preview.ket.app`,
+        goalId: sp.goalId,
+        author: sp.author,
+        baseEnv: sp.baseEnv,
+        baseFrontierAtBuild: base.frontierLabel,
+        patchIds: [...sp.patchIds],
+        status: sp.status as PreviewStatus,
+        gates: {
+          algebraClean: applied.superpositions.length === 0 && applied.causalConflicts.length === 0,
+          typecheckOk: sp.status !== "failed",
+          witnessesOk: sp.status !== "failed",
+          humanApproved: Boolean(sp.approvedBy),
+        },
+        approvedBy: sp.approvedBy,
+        promotedTo: sp.promotedTo,
+        createdAt: sp.createdAt,
+        refreshedAt: sp.refreshedAt,
+        autoRefreshCount: sp.autoRefreshCount,
+        superpositions: applied.superpositions.map((s) => ({
+          nodeId: s.nodeId,
+          variantPatchIds: s.variants.map((v) => v.patchId),
+        })),
+        causalConflicts: applied.causalConflicts,
+        typeErrors: [],
+        witnessResults: [],
+        changes,
+      });
+    }
   }
 
   private async refreshOpenPreviews(

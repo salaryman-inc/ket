@@ -13,7 +13,14 @@ import {
   rebuildGraphWithoutPatch,
   type AutoSynthesizerCallback,
 } from "../core/live-engine.ts";
+import { DogfoodMetricsLogger } from "../core/metrics.ts";
 import { NarrativeLedger } from "../core/narrative.ts";
+import {
+  loadEnvState,
+  loadKetConfig,
+  saveEnvState,
+  saveKetConfig,
+} from "../core/workspace-config.ts";
 import { resolveTemplate } from "../core/projector.ts";
 import {
   canonicalPatchPayload,
@@ -338,6 +345,7 @@ interface JsonRpcRequest {
  */
 export class KetWorkspaceServer {
   readonly sourceDir: string;
+  readonly storeRoot: string;
   readonly ingestReport: IngestReport;
   readonly keys = new KeyRegistry();
   readonly store: PatchLogStore;
@@ -346,7 +354,9 @@ export class KetWorkspaceServer {
   readonly eventBus = new FrontierEventBus();
   readonly loop2Worker: AutonomousLoop2Worker;
   readonly envManager: EnvironmentManager;
+  readonly metrics: DogfoodMetricsLogger;
   readonly actorPolicies = new Map<string, CapabilityPolicy>();
+  readonly mcpProfile: "full" | "agent";
   private readonly defaultPolicy: CapabilityPolicy;
   private readonly sessions = new Map<string, LensSession>();
   private autoSynthesizer: AutoSynthesizerCallback | null = null;
@@ -359,18 +369,35 @@ export class KetWorkspaceServer {
       defaultAllowAll?: boolean;
       storeRoot?: string;
       enableLoop2Worker?: boolean;
+      mcpProfile?: "full" | "agent";
+      domain?: string;
     },
   ) {
     this.sourceDir = sourceDir;
-    this.store = new PatchLogStore(options?.storeRoot ?? sourceDir);
+    this.storeRoot = options?.storeRoot ?? sourceDir;
+    this.store = new PatchLogStore(this.storeRoot);
+    this.metrics = new DogfoodMetricsLogger(this.storeRoot);
     this.warmDaemon = new WarmTypecheckDaemon(sourceDir);
 
+    const savedConfig = loadKetConfig(this.storeRoot);
+    this.mcpProfile = options?.mcpProfile ?? savedConfig?.mcpProfile ?? "full";
+    const defaultAllowAll =
+      options?.defaultAllowAll ?? savedConfig?.defaultAllowAll ?? true;
+    const enableLoop2 =
+      options?.enableLoop2Worker ?? savedConfig?.enableLoop2Worker ?? false;
+
     this.defaultPolicy = {
-      allowedNodes: options?.defaultAllowAll === false ? [] : ["*"],
+      allowedNodes: defaultAllowAll === false ? [] : ["*"],
       allowNewNetworkEffect: false,
       allowNewDbEffect: false,
       protectedWitnesses: [],
     };
+
+    if (savedConfig?.policies) {
+      for (const [actorId, pol] of Object.entries(savedConfig.policies)) {
+        this.actorPolicies.set(actorId, { ...pol });
+      }
+    }
 
     // Load persisted public keys if restarting from an existing `.ket/` directory
     if (existsSync(this.store.keysPath)) {
@@ -512,7 +539,7 @@ export class KetWorkspaceServer {
         },
       },
       {
-        enabled: options?.enableLoop2Worker ?? false,
+        enabled: enableLoop2,
         initialFrontier: this.repo.frontierId,
       },
     );
@@ -521,11 +548,72 @@ export class KetWorkspaceServer {
     this.envManager = new EnvironmentManager(
       seed ? seed.graph : this.repo.getFrontierGraph(),
       seed ? seed.witnesses : [],
-      { sourceDir: this.sourceDir },
+      { sourceDir: this.sourceDir, domain: options?.domain ?? savedConfig?.domain ?? "ket.app" },
     );
     for (const p of this.store.getAdmittedPatches()) {
       this.envManager.recordDevPatch(p);
     }
+    const savedEnvState = loadEnvState(this.storeRoot);
+    if (savedEnvState) {
+      this.envManager.restorePersistedState(savedEnvState);
+    }
+
+    // Automatically record dogfood telemetry from live Frontier events
+    this.eventBus.subscribe((ev) => {
+      if (ev.kind === "decoherence") {
+        this.metrics.record("loop2_regression_excised", 1, ev.data);
+      } else if (ev.kind === "superposition_resolved") {
+        this.metrics.record("superposition_synthesized", 1, ev.data);
+      } else if (ev.kind === "preview_refreshed") {
+        this.metrics.record("preview_auto_rebased", 1, ev.data);
+      } else if (ev.kind === "hotfix_landed") {
+        this.metrics.record("hotfix_commuted", 1, ev.data);
+      }
+    });
+  }
+
+  getFrontierGraph(): SemanticGraph {
+    return this.repo.getFrontierGraph();
+  }
+
+  private persistEnvState(): void {
+    saveEnvState(this.storeRoot, this.envManager.exportPersistedState());
+  }
+
+  persistConfig(): void {
+    const policiesObj: Record<string, CapabilityPolicy> = {};
+    for (const [k, v] of this.actorPolicies) policiesObj[k] = v;
+    saveKetConfig(this.storeRoot, {
+      version: 1,
+      sourceDir: this.sourceDir,
+      defaultAllowAll: this.defaultPolicy.allowedNodes.includes("*"),
+      enableLoop2Worker: this.loop2Worker.isEnabled(),
+      domain: "ket.app",
+      mcpProfile: this.mcpProfile,
+      policies: policiesObj,
+    });
+  }
+
+  /**
+   * Resolve either an opaque `NodeID` (e.g., `fn_8f3a1c2e`), a `module::name` alias
+   * (e.g., `orders::placeOrder`), or a unique bare symbol name (`placeOrder`).
+   */
+  resolveSymbolRef(ref: string | undefined): NodeID | undefined {
+    if (!ref) return undefined;
+    const g = this.repo.getFrontierGraph();
+    if (g.nodes.has(ref)) return ref;
+    if (ref.includes("::")) {
+      const [mod, name] = ref.split("::");
+      const hit = [...g.nodes.values()].find(
+        (n) => n.module === mod && (n.name === name || n.previousNames?.includes(name ?? "")),
+      );
+      if (hit) return hit.id;
+    }
+    const bareMatches = [...g.nodes.values()].filter(
+      (n) => n.name === ref || n.previousNames?.includes(ref),
+    );
+    if (bareMatches.length === 1) return bareMatches[0]!.id;
+    return ref;
   }
 
   setAutoSynthesizer(cb: AutoSynthesizerCallback | null): void {
@@ -684,6 +772,7 @@ export class KetWorkspaceServer {
           .map((n) => ({
             id: n.id,
             module: n.module,
+            filePath: n.filePath,
             kind: n.kind,
             name: n.name,
             previousNames: n.previousNames,
@@ -693,9 +782,46 @@ export class KetWorkspaceServer {
         return { frontier: this.repo.frontierId, count: nodes.length, nodes };
       }
 
+      case "ket_explore": {
+        const g = this.repo.getFrontierGraph();
+        const moduleFilter = typeof args.module === "string" ? args.module : undefined;
+        const search = typeof args.search === "string" ? args.search.toLowerCase() : undefined;
+        const callersOf = typeof args.callersOf === "string" ? this.resolveSymbolRef(args.callersOf) : undefined;
+        const nodes = [...g.nodes.values()]
+          .filter((n) => !moduleFilter || n.module === moduleFilter)
+          .filter(
+            (n) =>
+              !search ||
+              n.name.toLowerCase().includes(search) ||
+              n.module.toLowerCase().includes(search) ||
+              (n.filePath?.toLowerCase().includes(search) ?? false),
+          )
+          .filter((n) => !callersOf || n.edges.some((e) => e.to === callersOf))
+          .sort((a, b) => a.id.localeCompare(b.id))
+          .map((n) => ({
+            symbol: `${n.module}::${n.name}`,
+            id: n.id,
+            module: n.module,
+            filePath: n.filePath,
+            kind: n.kind,
+            name: n.name,
+            previousNames: n.previousNames,
+            signature: resolveTemplate(n.contract.signature, g, n),
+            edges: n.edges,
+          }));
+        return {
+          ok: true,
+          frontier: this.repo.frontierId,
+          settledFrontier: this.loop2Worker.settledFrontier,
+          count: nodes.length,
+          nodes,
+        };
+      }
+
       case "ket_read": {
         const actorId = String(args.actorId ?? "anonymous-agent");
-        const nodeId = String(args.nodeId);
+        const rawRef = String(args.symbol ?? args.nodeId);
+        const nodeId = this.resolveSymbolRef(rawRef) ?? rawRef;
         if (args.refresh === true) {
           this.sessions.delete(actorId);
         }
@@ -707,11 +833,68 @@ export class KetWorkspaceServer {
           headFrontier: this.repo.frontierId,
           staleLens: sess.baseFrontier !== this.repo.frontierId,
           nodeId,
+          symbol: node ? `${node.module}::${node.name}` : nodeId,
+          filePath: node?.filePath,
           module: node?.module,
           name: node?.name,
           code,
           readTracked: true,
         };
+      }
+
+      case "ket_land": {
+        const target = args.target === "prod" ? "prod" : "dev";
+        const resolvedId = this.resolveSymbolRef(
+          typeof args.symbol === "string"
+            ? args.symbol
+            : typeof args.targetNodeId === "string"
+              ? args.targetNodeId
+              : undefined,
+        );
+        const resolvedNode = resolvedId
+          ? this.repo.getFrontierGraph().getNode(resolvedId)
+          : undefined;
+        const mod =
+          typeof args.module === "string"
+            ? args.module
+            : resolvedNode?.module ??
+              (typeof args.symbol === "string" && args.symbol.includes("::")
+                ? args.symbol.split("::")[0]!
+                : "");
+        if (target === "prod") {
+          return this.callTool("ket_hotfix_prod", {
+            ...args,
+            module: mod,
+            targetNodeId: resolvedId,
+          });
+        }
+        return this.callTool("ket_edit", {
+          ...args,
+          module: mod,
+          targetNodeId: resolvedId,
+        });
+      }
+
+      case "ket_resolve": {
+        const resolvedId = this.resolveSymbolRef(
+          typeof args.symbol === "string"
+            ? args.symbol
+            : typeof args.nodeId === "string"
+              ? args.nodeId
+              : undefined,
+        );
+        const resolvedNode = resolvedId
+          ? this.repo.getFrontierGraph().getNode(resolvedId)
+          : undefined;
+        return this.callTool("ket_resolve_superposition", {
+          ...args,
+          nodeId: resolvedId ?? args.nodeId,
+          module: typeof args.module === "string" ? args.module : resolvedNode?.module ?? "",
+        });
+      }
+
+      case "ket_metrics": {
+        return { ok: true, summary: this.metrics.summarize() };
       }
 
       case "ket_query": {
@@ -730,8 +913,13 @@ export class KetWorkspaceServer {
         const goalId = typeof args.goalId === "string" ? args.goalId : undefined;
         const moduleName = String(args.module);
         const code = String(args.code);
-        const targetNodeId =
-          typeof args.targetNodeId === "string" ? args.targetNodeId : undefined;
+        const targetNodeId = this.resolveSymbolRef(
+          typeof args.symbol === "string"
+            ? args.symbol
+            : typeof args.targetNodeId === "string"
+              ? args.targetNodeId
+              : undefined,
+        );
         const humanCoSigned = Boolean(args.humanCoSigned);
         const rawWitnesses = Array.isArray(args.witnesses)
           ? (args.witnesses as Partial<Witness>[])
@@ -811,6 +999,9 @@ export class KetWorkspaceServer {
           .filter((r) => r.vacuous)
           .map((r) => r.note);
 
+        if (vacuousWarnings.length > 0) {
+          this.metrics.record("vacuous_witness_caught", vacuousWarnings.length, { patchId });
+        }
         if (rejectVacuousWitnesses && vacuousWarnings.length > 0) {
           return {
             ok: false,
@@ -918,9 +1109,14 @@ export class KetWorkspaceServer {
         }
         // Refresh warm LanguageService cache on the new frontier
         const warmCheck = this.warmDaemon.typecheckLens(this.repo.getFrontierGraph());
+        this.metrics.record("warm_tsc_sample", warmCheck.timingsMs.typecheck, { patchId: signedPatch.id });
 
+        if (report.activeCausalConflicts.length > 0) {
+          this.metrics.record("causal_conflict_caught", report.activeCausalConflicts.length, { patchId: signedPatch.id });
+        }
         if (report.advancedPatchIds.includes(signedPatch.id)) {
           this.envManager.recordDevPatch(signedPatch);
+          this.persistEnvState();
           this.ledger.record({
             kind: "patch_collapsed",
             patch: signedPatch,
@@ -1011,8 +1207,13 @@ export class KetWorkspaceServer {
         const delegatedBy = String(args.delegatedBy ?? "human-operator");
         const moduleName = String(args.module);
         const code = String(args.code);
-        const targetNodeId =
-          typeof args.targetNodeId === "string" ? args.targetNodeId : undefined;
+        const targetNodeId = this.resolveSymbolRef(
+          typeof args.symbol === "string"
+            ? args.symbol
+            : typeof args.targetNodeId === "string"
+              ? args.targetNodeId
+              : undefined,
+        );
         const rawWitnesses = Array.isArray(args.witnesses)
           ? (args.witnesses as Partial<Witness>[])
           : [];
@@ -1165,8 +1366,13 @@ export class KetWorkspaceServer {
         const goalId = typeof args.goalId === "string" ? args.goalId : undefined;
         const moduleName = String(args.module);
         const code = String(args.code);
-        const targetNodeId =
-          typeof args.targetNodeId === "string" ? args.targetNodeId : undefined;
+        const targetNodeId = this.resolveSymbolRef(
+          typeof args.symbol === "string"
+            ? args.symbol
+            : typeof args.targetNodeId === "string"
+              ? args.targetNodeId
+              : undefined,
+        );
         const humanCoSigned = Boolean(args.humanCoSigned);
         const rawWitnesses = Array.isArray(args.witnesses)
           ? (args.witnesses as Partial<Witness>[])
@@ -1672,6 +1878,7 @@ export class KetWorkspaceServer {
           patchIds: preview.patchIds,
           author,
         });
+        this.persistEnvState();
         return { ok: true, preview };
       }
 
@@ -1679,6 +1886,7 @@ export class KetWorkspaceServer {
         const slug = String(args.slug ?? "");
         const approverId = String(args.approverId ?? args.actorId ?? "human-approver");
         const preview = this.envManager.approvePreview(slug, approverId);
+        this.persistEnvState();
         return { ok: true, preview };
       }
 
@@ -1716,6 +1924,7 @@ export class KetWorkspaceServer {
               baseFrontier: rf.baseFrontier,
             });
           }
+          this.persistEnvState();
           return {
             ok: true,
             preview: res.preview,
@@ -1752,6 +1961,7 @@ export class KetWorkspaceServer {
             baseFrontier: rf.baseFrontier,
           });
         }
+        this.persistEnvState();
         return {
           ok: true,
           fromEnv,
@@ -1768,8 +1978,13 @@ export class KetWorkspaceServer {
         const intent = String(args.intent ?? "prod hotfix");
         const moduleName = String(args.module);
         const code = String(args.code);
-        const targetNodeId =
-          typeof args.targetNodeId === "string" ? args.targetNodeId : undefined;
+        const targetNodeId = this.resolveSymbolRef(
+          typeof args.symbol === "string"
+            ? args.symbol
+            : typeof args.targetNodeId === "string"
+              ? args.targetNodeId
+              : undefined,
+        );
         const rawWitnesses = Array.isArray(args.witnesses)
           ? (args.witnesses as Partial<Witness>[])
           : [];
@@ -1854,6 +2069,7 @@ export class KetWorkspaceServer {
           commutedInto: res.commutedInto,
           refreshedPreviews: res.refreshedPreviews,
         });
+        this.persistEnvState();
         return {
           ok: true,
           patchId: signedHotfix.id,
@@ -1881,7 +2097,94 @@ export class KetWorkspaceServer {
     description: string;
     inputSchema: Record<string, unknown>;
   }[] {
+    const agentFiveVerbs = [
+      {
+        name: "ket_explore",
+        description: "Explore symbols by module, search term, or callers using plain TypeScript signatures (zero @{nodeId}).",
+        inputSchema: {
+          type: "object",
+          properties: {
+            module: { type: "string" },
+            search: { type: "string" },
+            callersOf: { type: "string" },
+          },
+        },
+      },
+      {
+        name: "ket_read",
+        description: "Read a symbol (by `module::name` alias or opaque NodeID) as 100% normal code while tracking read assumptions.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            actorId: { type: "string" },
+            symbol: { type: "string" },
+            nodeId: { type: "string" },
+            refresh: { type: "boolean" },
+          },
+        },
+      },
+      {
+        name: "ket_check",
+        description: "Read-only speculative dry-run: bind plain TS code & witnesses, check capabilities, run strict tsc + sandboxed witnesses + baseline falsification check without mutating state.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            actorId: { type: "string" },
+            delegatedBy: { type: "string" },
+            symbol: { type: "string" },
+            module: { type: "string" },
+            code: { type: "string" },
+            targetNodeId: { type: "string" },
+            checkFalsification: { type: "boolean" },
+            witnesses: { type: "array", items: { type: "object" } },
+          },
+          required: ["actorId", "code"],
+        },
+      },
+      {
+        name: "ket_land",
+        description: "Land plain TypeScript code + plain TypeScript witnesses (accepts `module::name` symbol alias or opaque NodeID) onto `dev` or emergency `prod`.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            actorId: { type: "string" },
+            symbol: { type: "string" },
+            module: { type: "string" },
+            code: { type: "string" },
+            intent: { type: "string" },
+            goalId: { type: "string" },
+            target: { type: "string", enum: ["dev", "prod"] },
+            solveMode: { type: "string", enum: ["queue", "component", "all"] },
+            witnesses: { type: "array", items: { type: "object" } },
+          },
+          required: ["actorId", "code"],
+        },
+      },
+      {
+        name: "ket_resolve",
+        description: "Collapse an active A ⊕ B superposition on a symbol (`module::name` or NodeID), verified against tsc + combined witnesses.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            actorId: { type: "string" },
+            symbol: { type: "string" },
+            nodeId: { type: "string" },
+            module: { type: "string" },
+            code: { type: "string" },
+            rationale: { type: "string" },
+            goalId: { type: "string" },
+          },
+          required: ["code"],
+        },
+      },
+    ];
+
+    if (this.mcpProfile === "agent") {
+      return agentFiveVerbs;
+    }
+
     return [
+      ...agentFiveVerbs,
       {
         name: "ket_status",
         description: "Get current Frontier status, active superpositions, causal conflicts, warm tsc diagnostics, and hash-chain log integrity.",

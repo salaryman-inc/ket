@@ -21,6 +21,7 @@
     "ket:ingest": "node src/cli/ket.ts ingest sample-app/src",
     "ket:serve": "node src/cli/ket.ts serve sample-app/src",
     "ket:serve-http": "node src/cli/ket.ts serve-http sample-app/src 4173",
+    "bench:git": "node src/demos/benchmark-vs-git.ts",
     "test": "node --test src/tests/engine.test.ts",
     "typecheck": "npx tsc --noEmit",
     "spec:build": "cd spec && lake build",
