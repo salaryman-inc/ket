@@ -48,9 +48,15 @@ impl AgentSigner {
     ) -> Result<Value, String> {
         if request["method"] == "tools/list" {
             let mut response = send(&request)?;
-            if let Some(tools) = response["result"]["tools"].as_array_mut() {
+            if let Some(tools) = response
+                .pointer_mut("/result/tools")
+                .and_then(Value::as_array_mut)
+            {
                 for tool in tools {
-                    if let Some(properties) = tool["inputSchema"]["properties"].as_object_mut() {
+                    if let Some(properties) = tool
+                        .pointer_mut("/inputSchema/properties")
+                        .and_then(Value::as_object_mut)
+                    {
                         properties.remove("actorId");
                     }
                     if matches!(tool["name"].as_str(), Some("ket_land" | "ket_edit")) {
@@ -100,6 +106,9 @@ impl AgentSigner {
                 return Ok(response);
             }
             let mut prepared = tool_result(&response)?;
+            if prepared["ok"] != true {
+                return Err("Expected a successful preparation".into());
+            }
             let args = &mut request["params"]["arguments"];
             let mut patch: CausalPatch = serde_json::from_value(prepared["unsignedPatch"].take())
                 .map_err(|e| format!("Invalid unsigned patch: {e}"))?;
@@ -151,8 +160,23 @@ fn validate(
     } else {
         args["intent"].as_str().unwrap_or("Semantic edit")
     };
+    let sequence = if resolve {
+        patch.id.strip_prefix("p_synth_")
+    } else {
+        patch
+            .id
+            .strip_prefix("p_")
+            .and_then(|id| id.strip_suffix(&format!("_{actor}")))
+    }
+    .and_then(|id| id.parse::<u64>().ok())
+    .filter(|n| *n > 0)
+    .ok_or("Unexpected patch ID")?;
     let mut expected = CausalPatch {
-        id: patch.id.clone(),
+        id: if resolve {
+            format!("p_synth_{sequence}")
+        } else {
+            format!("p_{sequence}_{actor}")
+        },
         author: actor.to_owned(),
         intent: intent.to_owned(),
         goal_id: None,
@@ -209,6 +233,15 @@ fn validate(
         || args["language"].as_str().unwrap_or("ts"),
         |n| n.language.as_str(),
     );
+    if args["nodeId"]
+        .as_str()
+        .is_some_and(|id| target.is_none_or(|node| node.id != id))
+        || args["language"]
+            .as_str()
+            .is_some_and(|language| language != lang)
+    {
+        return Err("Unexpected target node or language".into());
+    }
     let bound = create_default_language_registry()
         .get_adapter(lang)?
         .bind_edit(
@@ -226,9 +259,9 @@ fn validate(
         let sup: SuperpositionNode =
             serde_json::from_value(prepared["superposition"].take()).map_err(|e| e.to_string())?;
         if sup.node_id != node.id
+            || sup.base.id != node.id
             || sup.base.module != module
             || sup.base.language != lang
-            || !patch.id.starts_with("p_synth_")
         {
             return Err("Unexpected resolution target".into());
         }
@@ -251,6 +284,12 @@ fn validate(
             })
             .ok_or("Missing unified body")?;
         expected.parents = sup.variants.into_iter().map(|v| v.patch_id).collect();
+        if args
+            .get("parents")
+            .is_some_and(|parents| parents != &json!(expected.parents))
+        {
+            return Err("Unexpected resolution parents".into());
+        }
         expected.mutates = vec![GraphOp::ResolveSuperposition {
             node_id: node.id.clone(),
             unified_body,
@@ -259,9 +298,6 @@ fn validate(
             supersedes: expected.parents.clone(),
         }];
     } else {
-        if !patch.id.starts_with("p_") || !patch.id.ends_with(&format!("_{actor}")) {
-            return Err("Unexpected patch ID".into());
-        }
         expected.goal_id = args["goalId"].as_str().map(String::from);
         expected.parents = serde_json::from_value(
             args.get("parents")

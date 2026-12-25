@@ -15,7 +15,7 @@ pub(super) fn updated(uri: &str) -> Value {
     json!({"jsonrpc":"2.0","method":"notifications/resources/updated","params":{"uri":uri}})
 }
 
-pub(super) fn dispatch(
+fn dispatch(
     view: &Snapshot,
     method: &str,
     params: &Value,
@@ -89,5 +89,26 @@ pub(super) fn affected(uri: &str, event: &str) -> bool {
         "finality" | "pending" => uri == "ket://status",
         "envs" => uri == "ket://envs",
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::affected;
+
+    #[test]
+    fn finality_changes_status_and_excision_invalidates_all_views() {
+        assert!(affected("ket://status", "finality"));
+        assert!(!affected("ket://superpositions", "finality"));
+        for uri in [
+            "ket://status",
+            "ket://frontier",
+            "ket://superpositions",
+            "ket://envs",
+            "ket://node/a",
+        ] {
+            assert!(affected(uri, "excision"));
+            assert!(affected(uri, "reset"));
+        }
     }
 }

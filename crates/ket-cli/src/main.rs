@@ -1,6 +1,6 @@
 mod access;
-mod bridge;
 mod agent_proxy;
+mod bridge;
 mod daily;
 
 use clap::{Parser, Subcommand};
