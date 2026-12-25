@@ -510,6 +510,46 @@ where
                     && (next_char != b':' || next_ws.starts_with("::"))
                     && (prev_two != "::" || next_char != b':')
                 {
+                    let rs_net = matches!(
+                        word,
+                        "reqwest"
+                            | "hyper"
+                            | "ureq"
+                            | "surf"
+                            | "TcpStream"
+                            | "TcpListener"
+                            | "UdpSocket"
+                    );
+                    let rs_db = matches!(
+                        word,
+                        "sqlx"
+                            | "diesel"
+                            | "rusqlite"
+                            | "postgres"
+                            | "tokio_postgres"
+                            | "sea_orm"
+                            | "mongodb"
+                            | "redis"
+                    );
+                    if rs_net {
+                        let target = format!("effect:net:{word}");
+                        edges_map.insert(
+                            (target.clone(), "EffectNet".to_string()),
+                            Edge {
+                                to: target,
+                                kind: EdgeKind::EffectNet,
+                            },
+                        );
+                    } else if rs_db {
+                        let target = format!("effect:db:{word}");
+                        edges_map.insert(
+                            (target.clone(), "EffectDb".to_string()),
+                            Edge {
+                                to: target,
+                                kind: EdgeKind::EffectDb,
+                            },
+                        );
+                    }
                     if let Some((tid, tmod, tkind)) = resolve_sym(word) {
                         if tid != self_id {
                             let edge_kind = if next_char == b'(' {

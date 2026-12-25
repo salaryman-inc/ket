@@ -18,6 +18,103 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const SELF_TOKEN: &str = concat!("@{", "self}");
 
+const TS_NET_DIRECT_SINKS: &[&str] = &[
+    "fetch",
+    "WebSocket",
+    "XMLHttpRequest",
+    "EventSource",
+    "axios",
+    "got",
+    "ky",
+    "superagent",
+    "undici",
+];
+
+const TS_NET_MODULE_SINKS: &[&str] = &[
+    "http",
+    "https",
+    "net",
+    "tls",
+    "dgram",
+    "dns",
+    "axios",
+    "got",
+    "ky",
+    "superagent",
+    "undici",
+];
+
+const TS_DB_CLIENT_SINKS: &[&str] = &[
+    "prisma",
+    "drizzle",
+    "knex",
+    "sequelize",
+    "mongoose",
+    "typeorm",
+    "sqlite",
+    "sqlite3",
+    "betterSqlite3",
+    "pg",
+    "mysql",
+    "mysql2",
+    "mongodb",
+    "redis",
+    "ioredis",
+    "supabase",
+    "kysely",
+];
+
+const TS_DB_GENERIC_RECEIVERS: &[&str] = &["db", "pool", "client", "conn", "connection"];
+
+const TS_DB_METHODS: &[&str] = &[
+    "query",
+    "execute",
+    "exec",
+    "prepare",
+    "select",
+    "insert",
+    "update",
+    "delete",
+    "transaction",
+    "findMany",
+    "findUnique",
+    "findFirst",
+    "create",
+    "upsert",
+    "all",
+    "get",
+    "run",
+];
+
+fn extract_member_chain<'a>(expr: &'a Expression<'a>, out: &mut Vec<&'a str>) -> bool {
+    match expr {
+        Expression::Identifier(id) => {
+            out.push(id.name.as_str());
+            true
+        }
+        Expression::StaticMemberExpression(m) => {
+            if extract_member_chain(&m.object, out) {
+                out.push(m.property.name.as_str());
+                true
+            } else {
+                false
+            }
+        }
+        Expression::ChainExpression(ch) => match &ch.expression {
+            oxc_ast::ast::ChainElement::StaticMemberExpression(m)
+                if extract_member_chain(&m.object, out) =>
+            {
+                out.push(m.property.name.as_str());
+                true
+            }
+            _ => false,
+        },
+        Expression::TSNonNullExpression(nn) => extract_member_chain(&nn.expression, out),
+        Expression::ParenthesizedExpression(p) => extract_member_chain(&p.expression, out),
+        _ => false,
+    }
+}
+
 struct BindCollector<'a, F> {
     self_id: &'a str,
     self_name: &'a str,
@@ -74,6 +171,46 @@ where
         }
         if let Some(ann) = &pat.type_annotation {
             self.visit_ts_type(&ann.type_annotation);
+        }
+    }
+
+    fn record_callee_effect(&mut self, callee: &Expression<'_>) {
+        let mut chain = Vec::new();
+        if !extract_member_chain(callee, &mut chain) || chain.is_empty() {
+            return;
+        }
+        let root = chain[0];
+        if self.is_shadowed(root) {
+            return;
+        }
+        let effect = if chain.len() == 1 {
+            if TS_NET_DIRECT_SINKS.contains(&root) {
+                Some((EdgeKind::EffectNet, format!("effect:net:{root}")))
+            } else if TS_DB_CLIENT_SINKS.contains(&root) {
+                Some((EdgeKind::EffectDb, format!("effect:db:{root}")))
+            } else {
+                None
+            }
+        } else {
+            let last = *chain.last().unwrap_or(&"");
+            if (matches!(root, "globalThis" | "window") && last == "fetch")
+                || (root == "navigator" && last == "sendBeacon")
+                || TS_NET_MODULE_SINKS.contains(&root)
+            {
+                Some((EdgeKind::EffectNet, format!("effect:net:{}", chain.join("."))))
+            } else if TS_DB_CLIENT_SINKS.contains(&root)
+                || (TS_DB_GENERIC_RECEIVERS.contains(&root) && TS_DB_METHODS.contains(&last))
+            {
+                Some((EdgeKind::EffectDb, format!("effect:db:{}", chain.join("."))))
+            } else {
+                None
+            }
+        };
+        if let Some((kind, target)) = effect {
+            self.edges_map.insert(
+                (target.clone(), format!("{kind:?}")),
+                Edge { to: target, kind },
+            );
         }
     }
 
@@ -726,6 +863,7 @@ where
                 );
             }
             Expression::CallExpression(call) => {
+                self.record_callee_effect(&call.callee);
                 self.visit_expression(&call.callee, true);
                 if let Some(ta) = &call.type_arguments {
                     for t in &ta.params {
@@ -737,6 +875,7 @@ where
                 }
             }
             Expression::NewExpression(ne) => {
+                self.record_callee_effect(&ne.callee);
                 self.visit_expression(&ne.callee, true);
                 if let Some(ta) = &ne.type_arguments {
                     for t in &ta.params {
@@ -759,6 +898,7 @@ where
             }
             Expression::ChainExpression(ch) => match &ch.expression {
                 oxc_ast::ast::ChainElement::CallExpression(call) => {
+                    self.record_callee_effect(&call.callee);
                     self.visit_expression(&call.callee, true);
                     for arg in &call.arguments {
                         self.visit_argument(arg);

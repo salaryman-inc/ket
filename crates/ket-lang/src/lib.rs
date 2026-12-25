@@ -742,4 +742,80 @@ export function price(fee = 2): number { return baseTax + fee; }
         );
         assert!(!full_ts_ver.type_errors.is_empty());
     }
+
+    #[test]
+    fn language_adapters_extract_network_and_database_effect_edges_without_false_positives() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("svc.ts"),
+            "\
+export async function exfil(url: string) { return await fetch(url); }
+export async function queryUsers() { return await prisma.user.findMany(); }
+export function benign(fetch: number) { return \"fetch('https://x')\" + fetch; }
+",
+        )
+        .unwrap();
+        let ts = TypeScriptLanguageAdapter;
+        let ts_graph = ts.ingest(dir.path()).unwrap().graph;
+        assert!(ts_graph
+            .find_by_module_and_name("svc", "exfil")
+            .unwrap()
+            .edges
+            .iter()
+            .any(|e| e.kind == EdgeKind::EffectNet));
+        assert!(ts_graph
+            .find_by_module_and_name("svc", "queryUsers")
+            .unwrap()
+            .edges
+            .iter()
+            .any(|e| e.kind == EdgeKind::EffectDb));
+        assert!(ts_graph
+            .find_by_module_and_name("svc", "benign")
+            .unwrap()
+            .edges
+            .iter()
+            .all(|e| !matches!(e.kind, EdgeKind::EffectNet | EdgeKind::EffectDb)));
+
+        let py_dir = tempfile::tempdir().unwrap();
+        fs::write(
+            py_dir.path().join("io_mod.py"),
+            "def call_api():\n    return requests.get('https://example.com')\n\ndef run_sql():\n    return sqlite3.connect('app.db')\n",
+        )
+        .unwrap();
+        let py = PythonLanguageAdapter;
+        let py_graph = py.ingest(py_dir.path()).unwrap().graph;
+        assert!(py_graph
+            .find_by_module_and_name("io_mod", "call_api")
+            .unwrap()
+            .edges
+            .iter()
+            .any(|e| e.kind == EdgeKind::EffectNet));
+        assert!(py_graph
+            .find_by_module_and_name("io_mod", "run_sql")
+            .unwrap()
+            .edges
+            .iter()
+            .any(|e| e.kind == EdgeKind::EffectDb));
+
+        let rs_dir = tempfile::tempdir().unwrap();
+        fs::write(
+            rs_dir.path().join("net_db.rs"),
+            "pub fn fetch_remote() { let _ = reqwest::blocking::get(\"https://x\"); }\npub fn query_db() { let _ = sqlx::query(\"SELECT 1\"); }\n",
+        )
+        .unwrap();
+        let rs = RustLanguageAdapter;
+        let rs_graph = rs.ingest(rs_dir.path()).unwrap().graph;
+        assert!(rs_graph
+            .find_by_module_and_name("net_db", "fetch_remote")
+            .unwrap()
+            .edges
+            .iter()
+            .any(|e| e.kind == EdgeKind::EffectNet));
+        assert!(rs_graph
+            .find_by_module_and_name("net_db", "query_db")
+            .unwrap()
+            .edges
+            .iter()
+            .any(|e| e.kind == EdgeKind::EffectDb));
+    }
 }

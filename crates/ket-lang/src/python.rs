@@ -536,8 +536,53 @@ where
             }
 
             if locals.contains(ident) {
+                if matches!(ident, "cursor" | "conn" | "db")
+                    && (after.starts_with(".execute(") || after.starts_with(".executemany("))
+                {
+                    let target = format!("effect:db:{ident}.execute");
+                    if edge_seen.insert(format!("{target}:EffectDb")) {
+                        edges.push(Edge {
+                            to: target,
+                            kind: EdgeKind::EffectDb,
+                        });
+                    }
+                }
                 out.push_str(ident);
                 continue;
+            }
+
+            if matches!(
+                ident,
+                "requests" | "httpx" | "urllib" | "urlopen" | "aiohttp" | "socket"
+            ) {
+                let target = format!("effect:net:{ident}");
+                if edge_seen.insert(format!("{target}:EffectNet")) {
+                    edges.push(Edge {
+                        to: target,
+                        kind: EdgeKind::EffectNet,
+                    });
+                }
+            } else if matches!(
+                ident,
+                "sqlite3"
+                    | "psycopg"
+                    | "psycopg2"
+                    | "pymysql"
+                    | "sqlalchemy"
+                    | "pymongo"
+                    | "redis"
+                    | "asyncpg"
+                    | "aiomysql"
+            ) || (matches!(ident, "cursor" | "conn" | "db")
+                && (after.starts_with(".execute(") || after.starts_with(".executemany(")))
+            {
+                let target = format!("effect:db:{ident}");
+                if edge_seen.insert(format!("{target}:EffectDb")) {
+                    edges.push(Edge {
+                        to: target,
+                        kind: EdgeKind::EffectDb,
+                    });
+                }
             }
 
             if let Some((target_id, target_mod, _target_kind)) = resolve(ident) {
