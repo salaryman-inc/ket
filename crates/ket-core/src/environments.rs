@@ -86,6 +86,8 @@ pub struct PersistedEnvState {
     pub environments: BTreeMap<String, EnvironmentState>,
     pub previews: BTreeMap<String, PreviewEnvironment>,
     pub patch_catalog: BTreeMap<PatchId, CausalPatch>,
+    #[serde(default)]
+    pub excised_patch_ids: BTreeSet<PatchId>,
 }
 
 pub struct EnvironmentManager {
@@ -455,11 +457,26 @@ impl EnvironmentManager {
         }
     }
 
+    pub fn excise_patches(&mut self, excised: &BTreeSet<PatchId>) {
+        for env in self.environments.values_mut() {
+            let before = env.patch_ids.len();
+            env.patch_ids.retain(|pid| !excised.contains(pid));
+            if env.patch_ids.len() != before {
+                env.frontier_index += 1;
+            }
+        }
+        for pv in self.previews.values_mut() {
+            pv.patch_ids.retain(|pid| !excised.contains(pid));
+        }
+        self.refresh_all_previews();
+    }
+
     pub fn export_persisted_state(&self) -> PersistedEnvState {
         PersistedEnvState {
             environments: self.environments.clone(),
             previews: self.previews.clone(),
             patch_catalog: self.patch_catalog.clone(),
+            excised_patch_ids: BTreeSet::new(),
         }
     }
 

@@ -255,40 +255,67 @@ fn patch_supersedes(p: &CausalPatch) -> Vec<&str> {
 }
 
 pub fn partition_for_excision(log: &[CausalPatch], bad_actor: &str) -> ExcisionPartition {
-    let mut tainted_ids: BTreeSet<PatchId> = log
+    let mut tainted_indices: BTreeSet<usize> = log
         .iter()
-        .filter(|p| patch_actor(p) == bad_actor)
-        .map(|p| p.id.clone())
+        .enumerate()
+        .filter(|(_, p)| patch_actor(p) == bad_actor)
+        .map(|(i, _)| i)
+        .collect();
+    let mut tainted_ids: BTreeSet<PatchId> = tainted_indices
+        .iter()
+        .map(|&i| log[i].id.clone())
         .collect();
 
     loop {
-        let mut bad_nodes: BTreeSet<&str> = BTreeSet::new();
-        for p in log {
-            if tainted_ids.contains(&p.id) {
-                for op in &p.mutates {
-                    bad_nodes.insert(op.target_node_id());
-                }
-            }
-        }
-
         let mut added = Vec::new();
-        for p in log {
-            if tainted_ids.contains(&p.id) {
+        for (j, p) in log.iter().enumerate() {
+            if tainted_indices.contains(&j) {
                 continue;
             }
             let dep_parent = p.parents.iter().any(|pid| tainted_ids.contains(pid));
             let dep_sup = patch_supersedes(p)
                 .iter()
                 .any(|sid| tainted_ids.contains(*sid));
-            let dep_read = p.read_deps.iter().any(|nid| bad_nodes.contains(nid.as_str()));
-            if dep_parent || dep_sup || dep_read {
-                added.push(p.id.clone());
+
+            let mut prior_bad_nodes: BTreeSet<&str> = BTreeSet::new();
+            for &i in &tainted_indices {
+                if i < j {
+                    for op in &log[i].mutates {
+                        prior_bad_nodes.insert(op.target_node_id());
+                    }
+                }
+            }
+
+            let dep_read = p
+                .read_deps
+                .iter()
+                .any(|nid| prior_bad_nodes.contains(nid.as_str()));
+            let dep_assumes = p.assumes.iter().any(|a| match a {
+                ket_core::Assumption::Contract { node_id, .. }
+                | ket_core::Assumption::BehaviorTag { node_id, .. } => {
+                    prior_bad_nodes.contains(node_id.as_str())
+                }
+                ket_core::Assumption::Query { target, .. } => {
+                    prior_bad_nodes.contains(target.as_str())
+                }
+            });
+            let dep_mutates_or_refs = p.mutates.iter().any(|op| {
+                prior_bad_nodes.contains(op.target_node_id())
+                    || op
+                        .edges()
+                        .iter()
+                        .any(|e| prior_bad_nodes.contains(e.to.as_str()))
+            });
+
+            if dep_parent || dep_sup || dep_read || dep_assumes || dep_mutates_or_refs {
+                added.push((j, p.id.clone()));
             }
         }
         if added.is_empty() {
             break;
         }
-        for id in added {
+        for (idx, id) in added {
+            tainted_indices.insert(idx);
             tainted_ids.insert(id);
         }
     }
@@ -297,10 +324,10 @@ pub fn partition_for_excision(log: &[CausalPatch], bad_actor: &str) -> ExcisionP
     let mut tainted = Vec::new();
     let mut clean = Vec::new();
 
-    for p in log {
+    for (i, p) in log.iter().enumerate() {
         if patch_actor(p) == bad_actor {
             malicious.push(p.id.clone());
-        } else if tainted_ids.contains(&p.id) {
+        } else if tainted_indices.contains(&i) {
             tainted.push(p.id.clone());
         } else {
             clean.push(p.id.clone());
@@ -1064,5 +1091,21 @@ mod tests {
             .filter(|l| !l.is_empty())
             .collect();
         assert_eq!(lean_lines, rust_ans);
+    }
+
+    #[test]
+    fn excision_taints_subsequent_edits_on_compromised_nodes_while_keeping_prior_and_unrelated_clean() {
+        let p0_prior_clean = sample_patch("p0", "alice", "fn_a");
+        let p1_bad = sample_patch("p1", "compromised", "fn_a");
+        let p2_downstream_tainted = sample_patch("p2", "bob", "fn_a");
+        let p3_unrelated_clean = sample_patch("p3", "carol", "fn_b");
+
+        let part = partition_for_excision(
+            &[p0_prior_clean, p1_bad, p2_downstream_tainted, p3_unrelated_clean],
+            "compromised",
+        );
+        assert_eq!(part.malicious, vec!["p1"]);
+        assert_eq!(part.tainted, vec!["p2"]);
+        assert_eq!(part.clean, vec!["p0", "p3"]);
     }
 }

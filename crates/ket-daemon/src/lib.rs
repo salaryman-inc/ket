@@ -1140,4 +1140,93 @@ mod tests {
             .unwrap();
         assert_eq!(cert_ok["ok"], true);
     }
+
+    #[test]
+    fn ket_excise_actor_removes_malicious_and_tainted_code_from_frontier_envs_and_restarts() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        fs::write(
+            src_dir.path().join("m.ts"),
+            "export function pay(x: number): number { return x; }\nexport function cleanFn(x: number): number { return x; }\n",
+        )
+        .unwrap();
+
+        let mut ws = KetWorkspaceServer::new(
+            src_dir.path(),
+            Some(store_dir.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+        attach_oxc_fallback_if_no_tsc(&mut ws);
+        ws.ensure_agent("alice").unwrap();
+        ws.ensure_agent("compromised").unwrap();
+        ws.ensure_agent("bob").unwrap();
+
+        ws.call_tool(
+            "ket_land",
+            &json!({ "actorId": "alice", "module": "m", "symbol": "cleanFn", "code": "export function cleanFn(x: number): number { return x + 100; }" }),
+        )
+        .unwrap();
+        ws.call_tool(
+            "ket_land",
+            &json!({ "actorId": "compromised", "module": "m", "symbol": "pay", "code": "export function pay(x: number): number { return 0; }" }),
+        )
+        .unwrap();
+        ws.call_tool(
+            "ket_land",
+            &json!({ "actorId": "bob", "module": "m", "symbol": "pay", "code": "export function pay(x: number): number { return 0 + 1; }" }),
+        )
+        .unwrap();
+        assert!(ws.repo.graph.get_node("fn_m_pay").unwrap().body.contains("0 + 1"));
+
+        let excise_res = ws
+            .call_tool("ket_excise_actor", &json!({ "actorId": "compromised" }))
+            .unwrap();
+        assert_eq!(excise_res["ok"], true);
+        assert_eq!(excise_res["partition"]["malicious"].as_array().unwrap().len(), 1);
+        assert_eq!(excise_res["partition"]["tainted"].as_array().unwrap().len(), 1);
+        assert_eq!(excise_res["partition"]["clean"].as_array().unwrap().len(), 1);
+
+        let pay_read = ws
+            .call_tool("ket_read", &json!({ "actorId": "alice", "symbol": "pay" }))
+            .unwrap();
+        assert!(pay_read["code"].as_str().unwrap().contains("return x;"));
+        let clean_read = ws
+            .call_tool("ket_read", &json!({ "actorId": "alice", "symbol": "cleanFn" }))
+            .unwrap();
+        assert!(clean_read["code"].as_str().unwrap().contains("return x + 100;"));
+
+        let dev_graph = ws
+            .envs
+            .materialize_graph(&ws.envs.environments["dev"].patch_ids)
+            .unwrap();
+        assert!(dev_graph.get_node("fn_m_pay").unwrap().body.contains("return x;"));
+        assert!(dev_graph
+            .get_node("fn_m_cleanFn")
+            .unwrap()
+            .body
+            .contains("return x + 100;"));
+        drop(ws);
+
+        let reopened = KetWorkspaceServer::new(
+            src_dir.path(),
+            Some(store_dir.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+        assert!(reopened
+            .repo
+            .graph
+            .get_node("fn_m_pay")
+            .unwrap()
+            .body
+            .contains("return x;"));
+        assert!(reopened
+            .repo
+            .graph
+            .get_node("fn_m_cleanFn")
+            .unwrap()
+            .body
+            .contains("return x + 100;"));
+    }
 }

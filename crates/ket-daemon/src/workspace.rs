@@ -155,6 +155,7 @@ pub struct KetWorkspaceServer {
     pub object_store: ContentObjectStore,
     pub checkpoint_replayed_from: usize,
     pub finality: FinalityController,
+    pub excised_patch_ids: BTreeSet<String>,
     pub narrative: NarrativeLedger,
     pub metrics: MetricsTracker,
     pub deploy_webhook_urls: Arc<Mutex<Vec<String>>>,
@@ -226,6 +227,7 @@ impl KetWorkspaceServer {
             object_store,
             checkpoint_replayed_from: replay_from,
             finality: FinalityController::default(),
+            excised_patch_ids: BTreeSet::new(),
             narrative: NarrativeLedger::default(),
             metrics: MetricsTracker::default(),
             deploy_webhook_urls: webhook_urls,
@@ -538,7 +540,10 @@ impl KetWorkspaceServer {
         )
         .map_err(|e| e.to_string())?;
 
-        let env_state = self.envs.export_persisted_state();
+        let mut env_state = self.envs.export_persisted_state();
+        env_state
+            .excised_patch_ids
+            .clone_from(&self.excised_patch_ids);
         fs::write(
             ket_dir.join("state.json"),
             serde_json::to_string_pretty(&env_state).map_err(|e| e.to_string())?,
@@ -590,6 +595,7 @@ impl KetWorkspaceServer {
         }
         let raw = fs::read_to_string(st_path).map_err(|e| e.to_string())?;
         let st: PersistedEnvState = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        self.excised_patch_ids.clone_from(&st.excised_patch_ids);
         self.envs.restore_persisted_state(st);
         Ok(())
     }
@@ -601,6 +607,7 @@ impl KetWorkspaceServer {
         }
         let patches: Vec<CausalPatch> = self.log.entries[start_index..]
             .iter()
+            .filter(|e| !self.excised_patch_ids.contains(&e.patch.id))
             .map(|e| e.patch.clone())
             .collect();
         for p in patches {
@@ -1412,9 +1419,46 @@ impl KetWorkspaceServer {
                     self.log.entries.iter().map(|e| e.patch.clone()).collect();
                 let part = partition_for_excision(&all_patches, bad_actor);
                 for pid in part.malicious.iter().chain(part.tainted.iter()) {
-                    self.finality.excise(pid, &format!("Excised compromised actor {bad_actor}"));
+                    self.excised_patch_ids.insert(pid.clone());
+                    self.finality
+                        .excise(pid, &format!("Excised compromised actor {bad_actor}"));
                 }
-                Ok(json!({ "ok": true, "partition": part }))
+
+                let mut rebuilt = KetRepo::new(self.genesis_graph.clone(), vec![]);
+                for entry in &self.log.entries {
+                    if self.excised_patch_ids.contains(&entry.patch.id) {
+                        continue;
+                    }
+                    rebuilt.replay_committed_patch(entry.patch.clone())?;
+                }
+                let remaining_pending: Vec<CausalPatch> = self
+                    .repo
+                    .pending_patches
+                    .iter()
+                    .filter(|p| {
+                        p.author != bad_actor
+                            && !self.excised_patch_ids.contains(&p.id)
+                            && !p
+                                .parents
+                                .iter()
+                                .any(|par| self.excised_patch_ids.contains(par))
+                    })
+                    .cloned()
+                    .collect();
+                rebuilt.pending_patches = remaining_pending;
+                self.repo = rebuilt;
+
+                self.envs.excise_patches(&self.excised_patch_ids);
+                self.read_tracking.remove(bad_actor);
+                self.persist_all()?;
+
+                Ok(json!({
+                    "ok": true,
+                    "partition": part,
+                    "excisedCount": self.excised_patch_ids.len(),
+                    "frontier": self.repo.frontier_id(),
+                    "remainingNodes": self.repo.graph.nodes.len(),
+                }))
             }
             "ket_metrics" => Ok(json!({
                 "ok": true,
