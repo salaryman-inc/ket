@@ -79,11 +79,13 @@ impl KetRepo {
             })
             .collect();
 
-        let mut node_to_patches: BTreeMap<NodeId, Vec<usize>> = BTreeMap::new();
+        let mut writers_by_key: BTreeMap<NodeId, Vec<usize>> = BTreeMap::new();
+        let mut readers_by_key: BTreeMap<NodeId, Vec<usize>> = BTreeMap::new();
         let mut patch_id_to_idx: BTreeMap<&str, usize> = BTreeMap::new();
         for (idx, p) in patches.iter().enumerate() {
             patch_id_to_idx.insert(p.id.as_str(), idx);
-            let mut touched = BTreeSet::new();
+            let mut written_keys = BTreeSet::new();
+            let mut read_keys = BTreeSet::new();
             let mut patch_target_modules: BTreeMap<&str, &str> = BTreeMap::new();
             for op in &p.mutates {
                 if let crate::types::GraphOp::MoveNode {
@@ -95,10 +97,10 @@ impl KetRepo {
                 }
             }
             for op in &p.mutates {
-                touched.insert(op.target_node_id().to_string());
+                written_keys.insert(op.target_node_id().to_string());
                 for edge in op.edges() {
                     if deleted_in_batch.contains(edge.to.as_str()) {
-                        touched.insert(edge.to.clone());
+                        read_keys.insert(edge.to.clone());
                     }
                 }
                 let body_opt = match op {
@@ -115,21 +117,21 @@ impl KetRepo {
                 if let Some(body) = body_opt {
                     for r in crate::graph::extract_template_refs(body) {
                         if deleted_in_batch.contains(r.as_str()) {
-                            touched.insert(r);
+                            read_keys.insert(r);
                         }
                     }
                 }
                 match op {
                     crate::types::GraphOp::AddNode { node } => {
-                        touched.insert(format!("ns:{}::{}", node.module, node.name));
-                        touched.insert(format!("query_mod:{}", node.module));
+                        written_keys.insert(format!("ns:{}::{}", node.module, node.name));
+                        written_keys.insert(format!("query_mod:{}", node.module));
                         for edge in &node.edges {
                             match edge.kind {
                                 crate::types::EdgeKind::Implements => {
-                                    touched.insert(format!("query_impl:{}", edge.to));
+                                    written_keys.insert(format!("query_impl:{}", edge.to));
                                 }
                                 crate::types::EdgeKind::Calls => {
-                                    touched.insert(format!("query_callers:{}", edge.to));
+                                    written_keys.insert(format!("query_callers:{}", edge.to));
                                 }
                                 _ => {}
                             }
@@ -137,35 +139,35 @@ impl KetRepo {
                     }
                     crate::types::GraphOp::RenameSymbol { node_id, new_name } => {
                         if let Some(existing) = graph.get_node(node_id) {
-                            touched.insert(format!("ns:{}::{}", existing.module, existing.name));
-                            touched.insert(format!("ns:{}::{new_name}", existing.module));
+                            written_keys.insert(format!("ns:{}::{}", existing.module, existing.name));
+                            written_keys.insert(format!("ns:{}::{new_name}", existing.module));
                         }
                         if let Some(target_mod) = patch_target_modules.get(node_id.as_str()) {
-                            touched.insert(format!("ns:{target_mod}::{new_name}"));
+                            written_keys.insert(format!("ns:{target_mod}::{new_name}"));
                         }
                     }
                     crate::types::GraphOp::MoveNode {
                         node_id,
                         target_module,
                     } => {
-                        touched.insert(format!("query_mod:{target_module}"));
+                        written_keys.insert(format!("query_mod:{target_module}"));
                         if let Some(existing) = graph.get_node(node_id) {
-                            touched.insert(format!("ns:{}::{}", existing.module, existing.name));
-                            touched.insert(format!("ns:{target_module}::{}", existing.name));
-                            touched.insert(format!("query_mod:{}", existing.module));
+                            written_keys.insert(format!("ns:{}::{}", existing.module, existing.name));
+                            written_keys.insert(format!("ns:{target_module}::{}", existing.name));
+                            written_keys.insert(format!("query_mod:{}", existing.module));
                         }
                     }
                     crate::types::GraphOp::RemoveNode { node_id } => {
                         if let Some(existing) = graph.get_node(node_id) {
-                            touched.insert(format!("ns:{}::{}", existing.module, existing.name));
-                            touched.insert(format!("query_mod:{}", existing.module));
+                            written_keys.insert(format!("ns:{}::{}", existing.module, existing.name));
+                            written_keys.insert(format!("query_mod:{}", existing.module));
                             for edge in &existing.edges {
                                 match edge.kind {
                                     crate::types::EdgeKind::Implements => {
-                                        touched.insert(format!("query_impl:{}", edge.to));
+                                        written_keys.insert(format!("query_impl:{}", edge.to));
                                     }
                                     crate::types::EdgeKind::Calls => {
-                                        touched.insert(format!("query_callers:{}", edge.to));
+                                        written_keys.insert(format!("query_callers:{}", edge.to));
                                     }
                                     _ => {}
                                 }
@@ -186,10 +188,10 @@ impl KetRepo {
                         for edge in new_edges {
                             match edge.kind {
                                 crate::types::EdgeKind::Implements => {
-                                    touched.insert(format!("query_impl:{}", edge.to));
+                                    written_keys.insert(format!("query_impl:{}", edge.to));
                                 }
                                 crate::types::EdgeKind::Calls => {
-                                    touched.insert(format!("query_callers:{}", edge.to));
+                                    written_keys.insert(format!("query_callers:{}", edge.to));
                                 }
                                 _ => {}
                             }
@@ -198,10 +200,10 @@ impl KetRepo {
                             for edge in &existing.edges {
                                 match edge.kind {
                                     crate::types::EdgeKind::Implements => {
-                                        touched.insert(format!("query_impl:{}", edge.to));
+                                        written_keys.insert(format!("query_impl:{}", edge.to));
                                     }
                                     crate::types::EdgeKind::Calls => {
-                                        touched.insert(format!("query_callers:{}", edge.to));
+                                        written_keys.insert(format!("query_callers:{}", edge.to));
                                     }
                                     _ => {}
                                 }
@@ -214,7 +216,7 @@ impl KetRepo {
                 match a {
                     Assumption::Contract { node_id, .. }
                     | Assumption::BehaviorTag { node_id, .. } => {
-                        touched.insert(node_id.clone());
+                        read_keys.insert(node_id.clone());
                     }
                     Assumption::Query { query, target, .. } => {
                         let key = match query {
@@ -222,18 +224,30 @@ impl KetRepo {
                             crate::types::QueryKind::Implementors => format!("query_impl:{target}"),
                             crate::types::QueryKind::Callers => format!("query_callers:{target}"),
                         };
-                        touched.insert(key);
+                        read_keys.insert(key);
                     }
                 }
             }
-            for nid in touched {
-                node_to_patches.entry(nid).or_default().push(idx);
+            for key in written_keys {
+                writers_by_key.entry(key).or_default().push(idx);
+            }
+            for key in read_keys {
+                readers_by_key.entry(key).or_default().push(idx);
             }
         }
 
-        for group in node_to_patches.values() {
-            for w in group.windows(2) {
+        for writers in writers_by_key.values() {
+            for w in writers.windows(2) {
                 union(&mut parent, w[0], w[1]);
+            }
+        }
+        for (key, readers) in &readers_by_key {
+            if let Some(writers) = writers_by_key.get(key) {
+                if let Some(&first_writer) = writers.first() {
+                    for &reader in readers {
+                        union(&mut parent, first_writer, reader);
+                    }
+                }
             }
         }
 

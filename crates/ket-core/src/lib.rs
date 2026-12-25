@@ -885,4 +885,52 @@ mod tests {
             ComponentOutcome::StructuralConflict
         );
     }
+
+    #[test]
+    fn shared_read_assumptions_do_not_stall_unrelated_edits_behind_superposition() {
+        let base = SemanticGraph::new([
+            make_fn("fn_a", "m", "a", "1"),
+            make_fn("fn_b", "m", "b", "1"),
+            make_fn("fn_util", "m", "util", "1"),
+        ]);
+        let util_assumption = base.assume_contract("fn_util").unwrap();
+        let mut p1 = make_patch(
+            "p1",
+            "a",
+            vec![GraphOp::MutateBody {
+                node_id: "fn_a".to_string(),
+                new_body: "2".to_string(),
+                new_edges: vec![],
+            }],
+        );
+        p1.assumes.push(util_assumption.clone());
+        let p2 = make_patch(
+            "p2",
+            "b",
+            vec![GraphOp::MutateBody {
+                node_id: "fn_a".to_string(),
+                new_body: "3".to_string(),
+                new_edges: vec![],
+            }],
+        );
+        let mut p3 = make_patch(
+            "p3_unrelated",
+            "c",
+            vec![GraphOp::MutateBody {
+                node_id: "fn_b".to_string(),
+                new_body: "4".to_string(),
+                new_edges: vec![],
+            }],
+        );
+        p3.assumes.push(util_assumption);
+
+        let mut repo = KetRepo::new(base, vec![]);
+        repo.submit_patch(p1);
+        repo.submit_patch(p2);
+        repo.submit_patch(p3);
+        let report = repo.solve(None);
+        assert_eq!(report.advanced_patch_ids, vec!["p3_unrelated"]);
+        assert_eq!(repo.graph.get_node("fn_b").unwrap().body, "4");
+        assert_eq!(report.active_superpositions.len(), 1);
+    }
 }
