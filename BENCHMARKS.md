@@ -1,0 +1,42 @@
+# Running and interpreting ket benchmarks
+
+Use a release build, Git 2.38+ and a working Rust toolchain with a linker on PATH. Fixtures live in disposable directories. No project sources or existing branches are used.
+
+```sh
+cargo build --release --locked -p ket-cli
+target/release/ket bench --out target/bench
+target/release/ket bench --track a --jj --out target/agents
+target/release/ket bench --track b --max-nodes 1000000 --max-patches 100000 --samples 100 --out target/scale
+cargo test --release --locked -p ket-cli --test bench -- --nocapture
+```
+
+The default runs both tracks with Git, up to 100,000 nodes and 10,000 patches. The release comparison test prints both formats. For a quick systems check use `--track b --max-nodes 1000 --max-patches 10 --samples 3`. Reserve several GiB for the full ladder. Track A launches hundreds of local processes and can take several minutes.
+
+`--out DIR` writes or replaces `bench.json` and `bench.md` from the same observations. Stdout defaults to Markdown. Use `--json` for machine-readable stdout. JSON schema 1 includes options, environment, and rows keyed by track, workload, size and system. Times are wall-clock microseconds, sizes are bytes and percentages use a 0–100 scale. A dash in Markdown or a missing/null JSON metric means unavailable or inapplicable. Tool failures and invalid results fail the command. The optional `--jj` comparison requires jj with the built-in Mergiraf configuration and a separate `mergiraf` executable (tested with jj 0.48 and Mergiraf 0.20).
+
+Use the same commit, machine, power settings, tool versions and options for repeat runs. Record the git revision alongside the output and run on an idle machine. Fixtures have fixed order, identities, values and edit sets. Timings, process memory and compressed sizes can vary. Use several independent runs before drawing conclusions. The tests check results and counts without setting wall-clock thresholds.
+
+## Track A
+
+An agent is an independent edit from a common base. This models concurrency by history, without scheduling agent processes or timing an LLM. Git and jj receive the same projected Rust definitions through Git fast-import. In the swarm queue Git uses `cherry-pick --no-commit` and jj uses `rebase` to replay each one-commit sibling in agent order. The stale caller and combined previews use merge commits. jj invokes `jj resolve --tool mergiraf` on conflicts. Ket submits a batch to the in-process solver. These are whole local workflows with different process, storage and batching costs. They exclude authentication, network and deployment.
+
+| Workload | Interpretation |
+| --- | --- |
+| Concurrent agents | At each of 5, 20 and 50 agents, one batch cycles through additions, renames, helper moves and body edits in the same module. A second batch edits disjoint bodies. All operations commute. A blocked batch requires at least one manual intervention. Each unresolved incoming merge or held ket patch counts once. The harness performs those interventions using the known sequential result. |
+| Verified land | The same two batches measure mean time from generating edits through integration, resolution, comparison of all definitions, compilation, one Rust test per edited symbol and final commit or ket checkpoint. The timer includes temporary history setup and excludes teardown and human think time. Rebase amplification counts reapplications onto a changed head per submitted edit. Each incoming sibling after the first needs one integration in this serial queue. Ket counts explicit retries of held patches. |
+| Stale caller | A function gains a required argument while a new caller in another module uses the old signature. The negative control must fail with rustc E0061. An escape requires a clean merge and the same compiler failure. Ket records an explicit contract assumption. A catch requires a causal conflict for the held caller. There is one broken case, so percentages are binary. |
+| Actor excision | One compromised edit, five transitive reads and 50 independent edits. Ket partitions by actor and replays clean patches. Git reverts and jj abandons the known six-commit range. Their timers exclude finding the range. Count a manual intervention if that operation leaves conflicts, restore the known clean-only definitions if necessary, and verify all 50 edits. |
+| Preview drift | Ten disjoint previews track twenty successive production revisions. Report mean elapsed time per production update across all previews. Ket lands and refreshes, Git computes preview trees with `merge-tree --write-tree`, and jj rebases all ten bookmarks. Git and jj start with production commits already built. A separate timer measures combining all ten previews at the last revision. |
+
+These are deterministic regression cases. The conflict and escape percentages describe these fixtures only.
+
+## Track B
+
+The node ladder visits 1k, 10k, 100k and 1M up to the requested ceiling, then includes the exact ceiling if needed. Histories independently visit 10k, 100k and the requested patch ceiling. All limits must be positive.
+
+- **Nodes.** Each 50-function Rust module is a call chain. Time construction once, then take nearest-rank p50 and p99 from `--samples` measurements (default 100). Clone a shared snapshot. Apply five independent changes in separate modules, or one per available module on tiny tiers. Solve one and all changes separately with fresh repositories. Timers exclude repository setup and external verification. Compare the single and multi-agent latencies across sizes against the 1 ms goal and snapshot clones against 10 µs.
+- **Diff and projection.** Count actual nonempty trie comparisons, including pruned shared roots and nodes enumerated in one-sided subtrees. Validate the exact changed keys. Time one dirty export including filesystem writes and check the paths. Compare visit growth at fixed edit count against logarithmic growth. A finite ladder cannot prove an asymptotic bound.
+- **Dirty cone.** Put a witness on the last function of every module and edit the first. Measure selection separately. A verifier on the real solver checks each selected module's edited root and records execution IDs. The run rejects missing, duplicate or extraneous executions.
+- **Memory.** Sample resident process bytes after graph construction and timing, using Linux procfs, Windows working set or `ps` where available. This includes allocator retention and the harness. The sample does not isolate graph allocations or measure the peak.
+- **History.** Use a fixed one-function working set with a new value per revision to isolate history length. Apply each patch and stage its hash-chained entry, persist the whole workspace, drop the server and time reopening it. Check the root, frontier and checkpoint prefix. The synthetic entries are hash-chained and unsigned. This measures hash-chain validation and DAG restoration. It excludes signature verification and the separate offline integrity audit. It avoids replay from genesis but makes no attempt to evict the OS file cache.
+- **Storage.** Compare the actual ket objects, checkpoints and complete store (including log) with a matching Git history after repacking. Git pack bytes include the pack directory's indexes. Store totals sum regular file lengths below `.ket` or `.git`, excluding the working tree. The measured fixture has one final ket checkpoint and an empty genesis.
