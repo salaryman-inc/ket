@@ -1,0 +1,162 @@
+use crate::types::{ActorId, FrontierId, PatchId};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FinalityState {
+    Tentative,
+    Settled,
+    Excised,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FinalityRecord {
+    pub patch_id: PatchId,
+    pub state: FinalityState,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct FinalityController {
+    pub records: BTreeMap<PatchId, FinalityRecord>,
+}
+
+impl FinalityController {
+    pub fn mark_tentative(&mut self, patch_id: &str) {
+        self.records.insert(
+            patch_id.to_string(),
+            FinalityRecord {
+                patch_id: patch_id.to_string(),
+                state: FinalityState::Tentative,
+                reason: None,
+            },
+        );
+    }
+
+    pub fn settle(&mut self, patch_id: &str) {
+        self.records.insert(
+            patch_id.to_string(),
+            FinalityRecord {
+                patch_id: patch_id.to_string(),
+                state: FinalityState::Settled,
+                reason: Some("Loop-2 behavioral probes passed".to_string()),
+            },
+        );
+    }
+
+    pub fn excise(&mut self, patch_id: &str, reason: &str) {
+        self.records.insert(
+            patch_id.to_string(),
+            FinalityRecord {
+                patch_id: patch_id.to_string(),
+                state: FinalityState::Excised,
+                reason: Some(reason.to_string()),
+            },
+        );
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NarrativeEntry {
+    pub goal_id: String,
+    pub frontier: FrontierId,
+    pub actor_id: ActorId,
+    pub patch_id: PatchId,
+    pub summary: String,
+    pub kind: String,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct NarrativeLedger {
+    pub entries: Vec<NarrativeEntry>,
+}
+
+impl NarrativeLedger {
+    pub fn append(&mut self, entry: NarrativeEntry) {
+        self.entries.push(entry);
+    }
+
+    pub fn story_for_goal(&self, goal_id: &str) -> Vec<&NarrativeEntry> {
+        self.entries
+            .iter()
+            .filter(|e| e.goal_id == goal_id)
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MetricEvent {
+    pub kind: String,
+    pub duration_ms: Option<f64>,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MetricsSummary {
+    pub total_events: usize,
+    pub edits_collapsed: usize,
+    pub superpositions_created: usize,
+    pub superpositions_resolved: usize,
+    pub security_rejections: usize,
+    pub verify_samples: usize,
+    pub avg_verify_ms: f64,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct MetricsTracker {
+    pub events: Vec<MetricEvent>,
+}
+
+impl MetricsTracker {
+    pub fn record(&mut self, kind: &str, duration_ms: Option<f64>, detail: impl Into<String>) {
+        self.events.push(MetricEvent {
+            kind: kind.to_string(),
+            duration_ms,
+            detail: detail.into(),
+        });
+    }
+
+    pub fn summarize(&self) -> MetricsSummary {
+        let mut edits_collapsed = 0;
+        let mut superpositions_created = 0;
+        let mut superpositions_resolved = 0;
+        let mut security_rejections = 0;
+        let mut verify_sum = 0.0;
+        let mut verify_samples = 0;
+
+        for ev in &self.events {
+            match ev.kind.as_str() {
+                "edit_collapsed" => edits_collapsed += 1,
+                "superposition_created" => superpositions_created += 1,
+                "superposition_resolved" => superpositions_resolved += 1,
+                "security_rejected" => security_rejections += 1,
+                "verify" => {
+                    if let Some(ms) = ev.duration_ms {
+                        verify_sum += ms;
+                        verify_samples += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        MetricsSummary {
+            total_events: self.events.len(),
+            edits_collapsed,
+            superpositions_created,
+            superpositions_resolved,
+            security_rejections,
+            verify_samples,
+            avg_verify_ms: if verify_samples > 0 {
+                (verify_sum / verify_samples as f64 * 100.0).round() / 100.0
+            } else {
+                0.0
+            },
+        }
+    }
+}

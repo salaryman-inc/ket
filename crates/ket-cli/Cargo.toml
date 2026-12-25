@@ -1,0 +1,18 @@
+[package]
+name = "ket-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "ket"
+path = "src/main.rs"
+
+[dependencies]
+ket-core.workspace = true
+ket-crypto.workspace = true
+ket-lang.workspace = true
+ket-daemon.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+hex.workspace = true

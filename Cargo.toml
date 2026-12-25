@@ -1,0 +1,66 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ket-core",
+    "crates/ket-crypto",
+    "crates/ket-lang",
+    "crates/ket-daemon",
+    "crates/ket-cli",
+]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2021"
+authors = ["salaryman-inc"]
+description = "ket — Semantic Version Control & Agentic Frontier Engine"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+hex = "0.4"
+base64 = "0.22"
+fips204 = "0.4"
+rand_core = { version = "0.6", features = ["getrandom"] }
+thiserror = "2"
+tempfile = "3"
+tiny_http = "0.12"
+clap = { version = "4", features = ["derive"] }
+oxc_allocator = "0.72"
+oxc_ast = "0.72"
+oxc_parser = "0.72"
+oxc_span = "0.72"
+ket-core = { path = "crates/ket-core" }
+ket-crypto = { path = "crates/ket-crypto" }
+ket-lang = { path = "crates/ket-lang" }
+ket-daemon = { path = "crates/ket-daemon" }
+
+# Tuned for fast incremental iteration:
+# - Workspace crates compile unoptimized with incremental compilation & minimal line-table debuginfo
+# - Third-party crates (oxc_parser, fips204 ML-DSA-87, sha2, serde) compile once at opt-level = 2
+#   so `cargo test` runs crypto & parsing at near-release speed while workspace rebuilds stay ~1-2s!
+[profile.dev]
+opt-level = 0
+debug = "line-tables-only"
+incremental = true
+codegen-units = 256
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.test]
+opt-level = 0
+debug = "line-tables-only"
+incremental = true
+codegen-units = 256
+
+[profile.test.package."*"]
+opt-level = 2
+debug = false
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

@@ -1,0 +1,6 @@
+[build]
+incremental = true
+pipelining = true
+
+[net]
+git-fetch-with-cli = true

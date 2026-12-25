@@ -1,4 +1,5 @@
 # Dependencies & build output
+target/
 node_modules/
 dist/
 

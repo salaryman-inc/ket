@@ -1,0 +1,184 @@
+use crate::registry::PolyglotResourceLinkResult;
+use ket_core::{
+    format_contract_summary, hash_contract, resolve_template, Assumption, Contract, Edge, EdgeKind,
+    NodeId, NodeKind, SemanticGraph, SemanticNode,
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Extract all Tauri `invoke("cmd_name", ...)` or `invoke<T>("cmd_name", ...)` command names.
+pub fn extract_tauri_invoke_calls(code: &str) -> Vec<String> {
+    let mut names = BTreeSet::new();
+    let bytes = code.as_bytes();
+    let mut i = 0;
+    while i + 6 < bytes.len() {
+        if &code[i..].starts_with("invoke") == &true {
+            let prev_ok = i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            if prev_ok {
+                let mut p = i + 6;
+                while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+                    p += 1;
+                }
+                // Optional generic `<T>`
+                if p < bytes.len() && bytes[p] == b'<' {
+                    let mut depth = 1usize;
+                    p += 1;
+                    while p < bytes.len() && depth > 0 {
+                        if bytes[p] == b'<' {
+                            depth += 1;
+                        } else if bytes[p] == b'>' {
+                            depth -= 1;
+                        }
+                        p += 1;
+                    }
+                    while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+                        p += 1;
+                    }
+                }
+                if p < bytes.len() && bytes[p] == b'(' {
+                    p += 1;
+                    while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+                        p += 1;
+                    }
+                    if p < bytes.len() && matches!(bytes[p], b'"' | b'\'' | b'`') {
+                        let quote = bytes[p];
+                        p += 1;
+                        let start = p;
+                        while p < bytes.len() && bytes[p] != quote {
+                            p += 1;
+                        }
+                        if p < bytes.len() {
+                            let cmd = &code[start..p];
+                            if !cmd.is_empty()
+                                && cmd
+                                    .bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                            {
+                                names.insert(cmd.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    names.into_iter().collect()
+}
+
+pub fn is_rust_tauri_command_handler(node: &SemanticNode) -> bool {
+    if node.language != "rs" || node.kind != NodeKind::Function {
+        return false;
+    }
+    node.leading_trivia
+        .as_deref()
+        .map(|t| t.contains("tauri::command"))
+        .unwrap_or(false)
+        || node.body.contains("tauri::command")
+        || node
+            .contract
+            .behavior_tags
+            .iter()
+            .any(|t| t == "tauri_command")
+}
+
+/// Issue #7: Cross-Language Tauri `#[tauri::command]` <-> `invoke()` Polyglot Resource Linker.
+pub fn link_tauri_commands(graph: &SemanticGraph) -> PolyglotResourceLinkResult {
+    let mut added_nodes = Vec::new();
+    let mut added_edges = Vec::new();
+    let mut added_assumptions = Vec::new();
+    let mut command_by_name: BTreeMap<String, SemanticNode> = BTreeMap::new();
+
+    for node in graph.nodes.values() {
+        if node.kind == NodeKind::TauriCommand {
+            command_by_name.insert(node.name.clone(), node.clone());
+        }
+    }
+
+    for node in graph.nodes.values() {
+        if !is_rust_tauri_command_handler(node) {
+            continue;
+        }
+        let resolved_sig = resolve_template(&node.contract.signature, graph, Some(node))
+            .unwrap_or_else(|_| node.contract.signature.clone());
+        let tauri_id: NodeId = format!("tauri_cmd_{}", node.name);
+
+        let tauri_node = if let Some(existing) = graph.get_node(&tauri_id) {
+            existing.clone()
+        } else {
+            let n = SemanticNode {
+                id: tauri_id.clone(),
+                module: "__tauri__".to_string(),
+                kind: NodeKind::TauriCommand,
+                name: node.name.clone(),
+                language: "tauri".to_string(),
+                file_path: None,
+                directive: None,
+                order_rank: None,
+                leading_trivia: None,
+                previous_names: vec![],
+                exported: true,
+                is_default_export: false,
+                contract: Contract {
+                    signature: format!("tauri::command {resolved_sig}"),
+                    behavior_tags: vec![
+                        "tauri_ipc".to_string(),
+                        format!("rust_handler:{}", node.id),
+                    ],
+                },
+                body: format!(
+                    "// Tauri IPC Command Contract ({})\n// {}",
+                    node.file_path.as_deref().unwrap_or(&node.module),
+                    resolved_sig
+                ),
+                edges: vec![],
+                external_imports: vec![],
+            };
+            added_nodes.push(n.clone());
+            n
+        };
+
+        command_by_name.insert(node.name.clone(), tauri_node.clone());
+        added_edges.push((
+            node.id.clone(),
+            Edge {
+                to: tauri_node.id.clone(),
+                kind: EdgeKind::Implements,
+            },
+        ));
+    }
+
+    for node in graph.nodes.values() {
+        if (node.language != "svelte" && node.language != "ts")
+            || node.kind == NodeKind::Asset
+            || node.kind == NodeKind::TauriCommand
+        {
+            continue;
+        }
+        for cmd_name in extract_tauri_invoke_calls(&node.body) {
+            if let Some(target) = command_by_name.get(&cmd_name) {
+                added_edges.push((
+                    node.id.clone(),
+                    Edge {
+                        to: target.id.clone(),
+                        kind: EdgeKind::UsesResource,
+                    },
+                ));
+                added_assumptions.push((
+                    node.id.clone(),
+                    Assumption::Contract {
+                        node_id: target.id.clone(),
+                        expected_contract_hash: hash_contract(&target.contract),
+                        expected_summary: format_contract_summary(&target.contract),
+                    },
+                ));
+            }
+        }
+    }
+
+    PolyglotResourceLinkResult {
+        added_nodes,
+        added_edges,
+        added_assumptions,
+    }
+}

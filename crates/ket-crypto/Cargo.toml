@@ -1,0 +1,18 @@
+[package]
+name = "ket-crypto"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ket-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+base64.workspace = true
+fips204.workspace = true
+rand_core.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

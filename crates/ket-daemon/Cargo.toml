@@ -1,0 +1,16 @@
+[package]
+name = "ket-daemon"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ket-core.workspace = true
+ket-crypto.workspace = true
+ket-lang.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+tempfile.workspace = true
+tiny_http.workspace = true

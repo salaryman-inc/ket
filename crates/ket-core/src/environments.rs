@@ -1,0 +1,432 @@
+use crate::algebra::apply_patch_set;
+use crate::graph::SemanticGraph;
+use crate::types::{CausalPatch, FrontierId, PatchId};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreviewDeployStatus {
+    Pending,
+    Building,
+    Ready,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreviewDeployEventKind {
+    Created,
+    Refreshed,
+    Promoted,
+    Deleted,
+}
+
+/// Issue #9: Vendor-neutral Preview Deploy Webhook payload emitted by `ket`
+/// whenever a Preview Lens is created, algebraically refreshed onto a new `prod` Frontier,
+/// promoted, or deleted. External deployers (KetHub / Vercel / Cloudflare / CI) subscribe
+/// to this event and call back via `set_preview_deployment(...)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewDeployEvent {
+    pub kind: PreviewDeployEventKind,
+    pub slug: String,
+    pub base_env: String,
+    pub base_frontier: FrontierId,
+    pub patch_ids: Vec<PatchId>,
+    pub rebase_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_url: Option<String>,
+}
+
+pub trait PreviewDeployHook: Send + Sync {
+    fn on_preview_event(&self, event: &PreviewDeployEvent);
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvironmentState {
+    pub name: String,
+    pub frontier_index: usize,
+    pub patch_ids: Vec<PatchId>,
+    pub require_human_approval: bool,
+}
+
+impl EnvironmentState {
+    pub fn frontier_label(&self) -> String {
+        format!("{}@F{}", self.name, self.frontier_index)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewEnvironment {
+    pub slug: String,
+    pub author: String,
+    pub base_env: String,
+    pub base_frontier: FrontierId,
+    pub patch_ids: Vec<PatchId>,
+    pub rebase_count: u32,
+    pub approved_by: Vec<String>,
+    pub deploy_status: PreviewDeployStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deploy_message: Option<String>,
+    pub clean: bool,
+    pub conflict_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedEnvState {
+    pub environments: BTreeMap<String, EnvironmentState>,
+    pub previews: BTreeMap<String, PreviewEnvironment>,
+    pub patch_catalog: BTreeMap<PatchId, CausalPatch>,
+}
+
+pub struct EnvironmentManager {
+    pub base_graph: SemanticGraph,
+    pub environments: BTreeMap<String, EnvironmentState>,
+    pub previews: BTreeMap<String, PreviewEnvironment>,
+    pub patch_catalog: BTreeMap<PatchId, CausalPatch>,
+    deploy_hooks: Vec<Box<dyn PreviewDeployHook>>,
+    pub emitted_events: Vec<PreviewDeployEvent>,
+}
+
+impl EnvironmentManager {
+    pub fn new(base_graph: SemanticGraph) -> Self {
+        let mut environments = BTreeMap::new();
+        environments.insert(
+            "dev".to_string(),
+            EnvironmentState {
+                name: "dev".to_string(),
+                frontier_index: 0,
+                patch_ids: vec![],
+                require_human_approval: false,
+            },
+        );
+        environments.insert(
+            "staging".to_string(),
+            EnvironmentState {
+                name: "staging".to_string(),
+                frontier_index: 0,
+                patch_ids: vec![],
+                require_human_approval: false,
+            },
+        );
+        environments.insert(
+            "prod".to_string(),
+            EnvironmentState {
+                name: "prod".to_string(),
+                frontier_index: 0,
+                patch_ids: vec![],
+                require_human_approval: true,
+            },
+        );
+        Self {
+            base_graph,
+            environments,
+            previews: BTreeMap::new(),
+            patch_catalog: BTreeMap::new(),
+            deploy_hooks: Vec::new(),
+            emitted_events: Vec::new(),
+        }
+    }
+
+    pub fn register_deploy_hook(&mut self, hook: Box<dyn PreviewDeployHook>) {
+        self.deploy_hooks.push(hook);
+    }
+
+    fn emit_event(&mut self, event: PreviewDeployEvent) {
+        for hook in &self.deploy_hooks {
+            hook.on_preview_event(&event);
+        }
+        self.emitted_events.push(event);
+    }
+
+    pub fn record_patch(&mut self, patch: CausalPatch) {
+        self.patch_catalog.insert(patch.id.clone(), patch);
+    }
+
+    pub fn land_in_env(&mut self, env_name: &str, patch: CausalPatch) -> Result<String, String> {
+        self.record_patch(patch.clone());
+        let env = self
+            .environments
+            .get_mut(env_name)
+            .ok_or_else(|| format!("Unknown environment: {env_name}"))?;
+        if !env.patch_ids.contains(&patch.id) {
+            env.patch_ids.push(patch.id);
+            env.frontier_index += 1;
+        }
+        let label = env.frontier_label();
+        if env_name == "prod" {
+            self.refresh_all_previews();
+        }
+        Ok(label)
+    }
+
+    pub fn materialize_graph(&self, patch_ids: &[PatchId]) -> Result<SemanticGraph, String> {
+        let mut patches = Vec::new();
+        for pid in patch_ids {
+            if let Some(p) = self.patch_catalog.get(pid) {
+                patches.push(p.clone());
+            }
+        }
+        let res = apply_patch_set(&self.base_graph, &patches);
+        if !res.structural_conflicts.is_empty()
+            || !res.superpositions.is_empty()
+            || !res.causal_conflicts.is_empty()
+        {
+            return Err(format!(
+                "Cannot materialize graph cleanly: {} structural, {} superpositions, {} causal conflicts",
+                res.structural_conflicts.len(),
+                res.superpositions.len(),
+                res.causal_conflicts.len()
+            ));
+        }
+        Ok(res.graph)
+    }
+
+    pub fn create_preview(
+        &mut self,
+        slug: &str,
+        author: &str,
+        base_env: &str,
+        patch_ids: Vec<PatchId>,
+    ) -> Result<PreviewEnvironment, String> {
+        let env = self
+            .environments
+            .get(base_env)
+            .ok_or_else(|| format!("Unknown base environment: {base_env}"))?
+            .clone();
+
+        let mut combined = env.patch_ids.clone();
+        for pid in &patch_ids {
+            if !combined.contains(pid) {
+                combined.push(pid.clone());
+            }
+        }
+        let patches: Vec<CausalPatch> = combined
+            .iter()
+            .filter_map(|id| self.patch_catalog.get(id).cloned())
+            .collect();
+        let res = apply_patch_set(&self.base_graph, &patches);
+        let conflicts = res.structural_conflicts.len()
+            + res.superpositions.len()
+            + res.causal_conflicts.len();
+
+        let pv = PreviewEnvironment {
+            slug: slug.to_string(),
+            author: author.to_string(),
+            base_env: base_env.to_string(),
+            base_frontier: env.frontier_label(),
+            patch_ids: patch_ids.clone(),
+            rebase_count: 0,
+            approved_by: vec![],
+            deploy_status: PreviewDeployStatus::Pending,
+            preview_url: None,
+            deploy_message: None,
+            clean: conflicts == 0,
+            conflict_count: conflicts,
+        };
+        self.previews.insert(slug.to_string(), pv.clone());
+        self.emit_event(PreviewDeployEvent {
+            kind: PreviewDeployEventKind::Created,
+            slug: pv.slug.clone(),
+            base_env: pv.base_env.clone(),
+            base_frontier: pv.base_frontier.clone(),
+            patch_ids,
+            rebase_count: 0,
+            git_ref: Some(format!("refs/ket/previews/{slug}")),
+            preview_url: None,
+        });
+        Ok(pv)
+    }
+
+    /// Issue #9 callback: record live deployment URL and health status reported by KetHub / CI.
+    pub fn set_preview_deployment(
+        &mut self,
+        slug: &str,
+        preview_url: Option<String>,
+        status: PreviewDeployStatus,
+        message: Option<String>,
+    ) -> Result<PreviewEnvironment, String> {
+        let pv = self
+            .previews
+            .get_mut(slug)
+            .ok_or_else(|| format!("Unknown preview: {slug}"))?;
+        pv.preview_url = preview_url;
+        pv.deploy_status = status;
+        pv.deploy_message = message;
+        Ok(pv.clone())
+    }
+
+    pub fn approve_preview(&mut self, slug: &str, approver_id: &str) -> Result<PreviewEnvironment, String> {
+        let pv = self
+            .previews
+            .get_mut(slug)
+            .ok_or_else(|| format!("Unknown preview: {slug}"))?;
+        if !pv.approved_by.contains(&approver_id.to_string()) {
+            pv.approved_by.push(approver_id.to_string());
+        }
+        Ok(pv.clone())
+    }
+
+    pub fn promote_preview(
+        &mut self,
+        slug: &str,
+        to_env: &str,
+        promoted_by: &str,
+    ) -> Result<EnvironmentState, String> {
+        let pv = self
+            .previews
+            .get(slug)
+            .ok_or_else(|| format!("Unknown preview: {slug}"))?
+            .clone();
+        let target = self
+            .environments
+            .get(to_env)
+            .ok_or_else(|| format!("Unknown target environment: {to_env}"))?
+            .clone();
+
+        if target.require_human_approval && pv.approved_by.is_empty() {
+            return Err(format!(
+                "Promotion to {to_env} requires human approval on preview:{slug}"
+            ));
+        }
+
+        let mut merged_ids = target.patch_ids.clone();
+        for pid in &pv.patch_ids {
+            if !merged_ids.contains(pid) {
+                merged_ids.push(pid.clone());
+            }
+        }
+        // Verify algebraic merge cleanly before advancing
+        let _ = self.materialize_graph(&merged_ids)?;
+
+        let updated = {
+            let env = self.environments.get_mut(to_env).unwrap();
+            env.patch_ids = merged_ids;
+            env.frontier_index += 1;
+            env.clone()
+        };
+
+        let promoted_url = pv.preview_url.clone();
+        self.previews.remove(slug);
+        self.emit_event(PreviewDeployEvent {
+            kind: PreviewDeployEventKind::Promoted,
+            slug: slug.to_string(),
+            base_env: to_env.to_string(),
+            base_frontier: updated.frontier_label(),
+            patch_ids: pv.patch_ids,
+            rebase_count: pv.rebase_count,
+            git_ref: Some(format!("refs/ket/envs/{to_env}/F{}", updated.frontier_index)),
+            preview_url: promoted_url,
+        });
+
+        let _ = promoted_by;
+        if to_env == "prod" {
+            self.refresh_all_previews();
+        }
+        Ok(updated)
+    }
+
+    pub fn promote_env(&mut self, from_env: &str, to_env: &str) -> Result<EnvironmentState, String> {
+        let src = self
+            .environments
+            .get(from_env)
+            .ok_or_else(|| format!("Unknown source environment: {from_env}"))?
+            .clone();
+        let dst = self
+            .environments
+            .get(to_env)
+            .ok_or_else(|| format!("Unknown target environment: {to_env}"))?
+            .clone();
+
+        let mut merged_ids = dst.patch_ids.clone();
+        for pid in &src.patch_ids {
+            if !merged_ids.contains(pid) {
+                merged_ids.push(pid.clone());
+            }
+        }
+        let _ = self.materialize_graph(&merged_ids)?;
+
+        let updated = {
+            let env = self.environments.get_mut(to_env).unwrap();
+            env.patch_ids = merged_ids;
+            env.frontier_index += 1;
+            env.clone()
+        };
+        if to_env == "prod" {
+            self.refresh_all_previews();
+        }
+        Ok(updated)
+    }
+
+    /// Algebraically rebase all active previews onto the latest `base_env` Frontier!
+    pub fn refresh_all_previews(&mut self) {
+        let slugs: Vec<String> = self.previews.keys().cloned().collect();
+        let mut events = Vec::new();
+        for slug in slugs {
+            let Some(pv) = self.previews.get(&slug).cloned() else {
+                continue;
+            };
+            let Some(base_env) = self.environments.get(&pv.base_env).cloned() else {
+                continue;
+            };
+            if pv.base_frontier == base_env.frontier_label() {
+                continue;
+            }
+            let mut combined: BTreeSet<PatchId> = base_env.patch_ids.iter().cloned().collect();
+            for pid in &pv.patch_ids {
+                combined.insert(pid.clone());
+            }
+            let patches: Vec<CausalPatch> = combined
+                .iter()
+                .filter_map(|id| self.patch_catalog.get(id).cloned())
+                .collect();
+            let res = apply_patch_set(&self.base_graph, &patches);
+            let conflicts = res.structural_conflicts.len()
+                + res.superpositions.len()
+                + res.causal_conflicts.len();
+
+            if let Some(entry) = self.previews.get_mut(&slug) {
+                entry.base_frontier = base_env.frontier_label();
+                entry.rebase_count += 1;
+                entry.clean = conflicts == 0;
+                entry.conflict_count = conflicts;
+                entry.deploy_status = PreviewDeployStatus::Pending;
+                events.push(PreviewDeployEvent {
+                    kind: PreviewDeployEventKind::Refreshed,
+                    slug: entry.slug.clone(),
+                    base_env: entry.base_env.clone(),
+                    base_frontier: entry.base_frontier.clone(),
+                    patch_ids: entry.patch_ids.clone(),
+                    rebase_count: entry.rebase_count,
+                    git_ref: Some(format!("refs/ket/previews/{}", entry.slug)),
+                    preview_url: entry.preview_url.clone(),
+                });
+            }
+        }
+        for ev in events {
+            self.emit_event(ev);
+        }
+    }
+
+    pub fn export_persisted_state(&self) -> PersistedEnvState {
+        PersistedEnvState {
+            environments: self.environments.clone(),
+            previews: self.previews.clone(),
+            patch_catalog: self.patch_catalog.clone(),
+        }
+    }
+
+    pub fn restore_persisted_state(&mut self, state: PersistedEnvState) {
+        self.environments = state.environments;
+        self.previews = state.previews;
+        self.patch_catalog = state.patch_catalog;
+    }
+}

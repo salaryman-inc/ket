@@ -1,0 +1,452 @@
+pub mod algebra;
+pub mod environments;
+pub mod finality;
+pub mod graph;
+pub mod migration;
+pub mod solver;
+pub mod types;
+
+pub use algebra::{apply_patch_set, classify_op_pair, ApplyPatchSetResult};
+pub use environments::{
+    EnvironmentManager, EnvironmentState, PersistedEnvState, PreviewDeployEvent,
+    PreviewDeployEventKind, PreviewDeployHook, PreviewDeployStatus, PreviewEnvironment,
+};
+pub use finality::{
+    FinalityController, FinalityRecord, FinalityState, MetricEvent, MetricsSummary, MetricsTracker,
+    NarrativeEntry, NarrativeLedger,
+};
+pub use graph::{
+    extract_template_refs, format_contract_summary, hash_body, hash_contract, resolve_template,
+    SemanticGraph,
+};
+pub use migration::{BilingualMigrationTracker, BilingualNode, MigrationStatus};
+pub use solver::KetRepo;
+pub use types::*;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+    use std::sync::{Arc, Mutex};
+
+    fn make_fn(id: &str, module: &str, name: &str, body: &str) -> SemanticNode {
+        SemanticNode {
+            id: id.to_string(),
+            module: module.to_string(),
+            kind: NodeKind::Function,
+            name: name.to_string(),
+            language: "ts".to_string(),
+            file_path: None,
+            directive: None,
+            order_rank: None,
+            leading_trivia: None,
+            previous_names: vec![],
+            exported: true,
+            is_default_export: false,
+            contract: Contract {
+                signature: format!("export function {name}()"),
+                behavior_tags: vec![],
+            },
+            body: body.to_string(),
+            edges: vec![],
+            external_imports: vec![],
+        }
+    }
+
+    fn make_patch(id: &str, author: &str, mutates: Vec<GraphOp>) -> CausalPatch {
+        CausalPatch {
+            id: id.to_string(),
+            author: author.to_string(),
+            intent: id.to_string(),
+            goal_id: None,
+            base_frontier: "F0".to_string(),
+            parents: vec![],
+            assumes: vec![],
+            mutates,
+            witnesses: vec![],
+            principal: None,
+            signature: None,
+            read_deps: vec![],
+            removed_witnesses: vec![],
+            human_co_signed: false,
+        }
+    }
+
+    #[test]
+    fn commutes_rename_and_mutate_body_order_independently() {
+        let base = SemanticGraph::new([make_fn(
+            "fn_tax",
+            "pricing",
+            "computeTax",
+            "export function @{self}(x: number) { return x * 0.08; }",
+        )]);
+        let p_rename = make_patch(
+            "p_rename",
+            "a",
+            vec![GraphOp::RenameSymbol {
+                node_id: "fn_tax".to_string(),
+                new_name: "calculateSalesTax".to_string(),
+            }],
+        );
+        let p_body = make_patch(
+            "p_body",
+            "b",
+            vec![GraphOp::MutateBody {
+                node_id: "fn_tax".to_string(),
+                new_body: "export function @{self}(x: number) { return x * 0.10; }".to_string(),
+                new_edges: vec![],
+            }],
+        );
+        let ab = apply_patch_set(&base, &[p_rename.clone(), p_body.clone()]);
+        let ba = apply_patch_set(&base, &[p_body, p_rename]);
+        assert!(ab.superpositions.is_empty());
+        assert!(ab.structural_conflicts.is_empty());
+        assert_eq!(ab.graph, ba.graph);
+        let node = ab.graph.get_node("fn_tax").unwrap();
+        assert_eq!(node.name, "calculateSalesTax");
+        assert!(node.body.contains("0.10"));
+    }
+
+    #[test]
+    fn forms_superposition_and_resolves_cleanly() {
+        let base = SemanticGraph::new([make_fn(
+            "fn_tax",
+            "pricing",
+            "computeTax",
+            "export function @{self}(x: number) { return x * 0.08; }",
+        )]);
+        let mut repo = KetRepo::new(base, vec![]);
+        repo.submit_patch(make_patch(
+            "p1",
+            "a",
+            vec![GraphOp::MutateBody {
+                node_id: "fn_tax".to_string(),
+                new_body: "export function @{self}(x: number) { return x * 0.09; }".to_string(),
+                new_edges: vec![],
+            }],
+        ));
+        repo.submit_patch(make_patch(
+            "p2",
+            "b",
+            vec![GraphOp::MutateBody {
+                node_id: "fn_tax".to_string(),
+                new_body: "export function @{self}(x: number) { return x * 0.12; }".to_string(),
+                new_edges: vec![],
+            }],
+        ));
+
+        let rep1 = repo.solve(None);
+        assert_eq!(rep1.active_superpositions.len(), 1);
+        assert_eq!(rep1.new_frontier, "F0");
+
+        repo.submit_patch(make_patch(
+            "p_synth",
+            "synthesizer",
+            vec![GraphOp::ResolveSuperposition {
+                node_id: "fn_tax".to_string(),
+                unified_contract: Contract {
+                    signature: "export function computeTax()".to_string(),
+                    behavior_tags: vec!["unified".to_string()],
+                },
+                unified_body: "export function @{self}(x: number) { return x * 0.105; }".to_string(),
+                unified_edges: vec![],
+                supersedes: vec!["p1".to_string(), "p2".to_string()],
+            }],
+        ));
+        let rep2 = repo.solve(None);
+        assert!(rep2.active_superpositions.is_empty());
+        assert_eq!(rep2.new_frontier, "F1");
+        assert!(repo.graph.get_node("fn_tax").unwrap().body.contains("0.105"));
+    }
+
+    #[test]
+    fn preview_environments_auto_rebase_and_emit_vendor_neutral_deploy_hooks() {
+        struct RecordingHook(Arc<Mutex<Vec<PreviewDeployEvent>>>);
+        impl PreviewDeployHook for RecordingHook {
+            fn on_preview_event(&self, event: &PreviewDeployEvent) {
+                self.0.lock().unwrap().push(event.clone());
+            }
+        }
+
+        let base = SemanticGraph::new([make_fn(
+            "fn_a",
+            "m",
+            "a",
+            "export function @{self}() { return 1; }",
+        )]);
+        let mut mgr = EnvironmentManager::new(base);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        mgr.register_deploy_hook(Box::new(RecordingHook(log.clone())));
+
+        let p_hotfix = make_patch(
+            "p_hotfix",
+            "ops",
+            vec![GraphOp::AddNode {
+                node: make_fn("fn_hotfix", "m", "hotfix", "export function @{self}() { return 2; }"),
+            }],
+        );
+        let p_feat = make_patch(
+            "p_feat",
+            "agent",
+            vec![GraphOp::AddNode {
+                node: make_fn("fn_feat", "m", "feat", "export function @{self}() { return 3; }"),
+            }],
+        );
+        mgr.record_patch(p_feat.clone());
+
+        let pv = mgr
+            .create_preview("feat-x", "agent", "prod", vec!["p_feat".to_string()])
+            .unwrap();
+        assert!(pv.clean);
+        assert_eq!(pv.base_frontier, "prod@F0");
+
+        // Record deployment callback from external deployer (Issue #9)
+        let updated = mgr
+            .set_preview_deployment(
+                "feat-x",
+                Some("https://feat-x.preview.kethub.dev".to_string()),
+                PreviewDeployStatus::Ready,
+                Some("Deployed cleanly".to_string()),
+            )
+            .unwrap();
+        assert_eq!(
+            updated.preview_url.as_deref(),
+            Some("https://feat-x.preview.kethub.dev")
+        );
+
+        // Prod hotfix lands -> preview automatically algebraically rebases & emits Refreshed event!
+        mgr.land_in_env("prod", p_hotfix).unwrap();
+        let pv_after = mgr.previews.get("feat-x").unwrap();
+        assert_eq!(pv_after.base_frontier, "prod@F1");
+        assert_eq!(pv_after.rebase_count, 1);
+        assert!(pv_after.clean);
+
+        // Promotion requires human approval on prod
+        assert!(mgr.promote_preview("feat-x", "prod", "agent").is_err());
+        mgr.approve_preview("feat-x", "alice").unwrap();
+        let prod = mgr.promote_preview("feat-x", "prod", "alice").unwrap();
+        assert_eq!(prod.frontier_label(), "prod@F2");
+        assert_eq!(prod.patch_ids.len(), 2);
+
+        let events = log.lock().unwrap();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].kind, PreviewDeployEventKind::Created);
+        assert_eq!(events[1].kind, PreviewDeployEventKind::Refreshed);
+        assert_eq!(events[2].kind, PreviewDeployEventKind::Promoted);
+    }
+
+    #[test]
+    fn matches_compiled_lean4_spec_oracle_across_500_randomized_traces() {
+        let oracle = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../spec/.lake/build/bin/spec-oracle.exe");
+        assert!(
+            oracle.exists(),
+            "Compiled Lean 4 oracle missing at {}",
+            oracle.display()
+        );
+
+        // Deterministic PRNG (xorshift64) for 500 algebra + migration + subgraph-pull traces
+        let mut seed: u64 = 0x5EED_CAFE_1234_ABCD;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        let mut batch_lines = Vec::new();
+        let mut rust_answers = Vec::new();
+
+        let nodes = ["n1", "n2", "n3"];
+        let mods = ["m1", "m2"];
+        let names = ["alpha", "beta", "gamma"];
+        let bodies = ["b1", "b2", "b3"];
+
+        // 300 algebra classify traces
+        for _ in 0..300 {
+            let gen_op = |rng: &mut dyn FnMut() -> u64| -> (String, GraphOp) {
+                let kind = rng() % 6;
+                let nid = nodes[(rng() as usize) % nodes.len()];
+                let m = mods[(rng() as usize) % mods.len()];
+                let nm = names[(rng() as usize) % names.len()];
+                let b = bodies[(rng() as usize) % bodies.len()];
+                match kind {
+                    0 => (
+                        format!("AddNode|{nid}|{m}|{nm}"),
+                        GraphOp::AddNode {
+                            node: make_fn(nid, m, nm, ""),
+                        },
+                    ),
+                    1 => (
+                        format!("RemoveNode|{nid}|_|_"),
+                        GraphOp::RemoveNode {
+                            node_id: nid.to_string(),
+                        },
+                    ),
+                    2 => (
+                        format!("MutateBody|{nid}|{b}|_"),
+                        GraphOp::MutateBody {
+                            node_id: nid.to_string(),
+                            new_body: b.to_string(),
+                            new_edges: vec![],
+                        },
+                    ),
+                    3 => (
+                        format!("ChangeContract|{nid}|{nm}|{b}"),
+                        GraphOp::ChangeContract {
+                            node_id: nid.to_string(),
+                            new_contract: Contract {
+                                signature: nm.to_string(),
+                                behavior_tags: vec![],
+                            },
+                            new_body: b.to_string(),
+                            new_edges: vec![],
+                        },
+                    ),
+                    4 => (
+                        format!("RenameSymbol|{nid}|{nm}|_"),
+                        GraphOp::RenameSymbol {
+                            node_id: nid.to_string(),
+                            new_name: nm.to_string(),
+                        },
+                    ),
+                    _ => (
+                        format!("MoveNode|{nid}|{m}|_"),
+                        GraphOp::MoveNode {
+                            node_id: nid.to_string(),
+                            target_module: m.to_string(),
+                        },
+                    ),
+                }
+            };
+            let (s1, op1) = gen_op(&mut next_u64);
+            let (s2, op2) = gen_op(&mut next_u64);
+            batch_lines.push(format!("classify|{s1}|{s2}"));
+            rust_answers.push(classify_op_pair(&op1, &op2).as_oracle_str().to_string());
+        }
+
+        // 100 bilingual migration traces
+        let mig_events = ["verify", "mutate", "cutover"];
+        let mig_statuses = ["unmigrated", "draft", "equivalent", "stale", "cutover"];
+        for _ in 0..100 {
+            let ev = mig_events[(next_u64() as usize) % mig_events.len()];
+            let st_tag = mig_statuses[(next_u64() as usize) % mig_statuses.len()];
+            let src_h = if next_u64() % 2 == 0 { "h1" } else { "h2" };
+            let arg1 = if ev == "mutate" {
+                if next_u64() % 2 == 0 { "h1" } else { "h3" }
+            } else if next_u64() % 2 == 0 {
+                "true"
+            } else {
+                "false"
+            };
+            batch_lines.push(format!("migration|{ev}|{st_tag}|{src_h}|{arg1}|_"));
+
+            let init_status = match st_tag {
+                "unmigrated" => MigrationStatus::Unmigrated,
+                "draft" => MigrationStatus::Draft,
+                "equivalent" => MigrationStatus::Equivalent {
+                    verified_hash: src_h.to_string(),
+                },
+                "stale" => MigrationStatus::Stale {
+                    old_hash: "old".to_string(),
+                    new_hash: src_h.to_string(),
+                },
+                _ => MigrationStatus::Cutover,
+            };
+            let mut bnode = BilingualNode {
+                node_id: "n_mig".to_string(),
+                source_lang: "ts".to_string(),
+                target_lang: "py".to_string(),
+                source_body_hash: src_h.to_string(),
+                status: init_status,
+            };
+            match ev {
+                "verify" => bnode.verify_equivalence(arg1 == "true"),
+                "mutate" => bnode.on_source_mutated(arg1),
+                "cutover" => {
+                    bnode.cutover(arg1 == "true");
+                }
+                _ => {}
+            }
+            rust_answers.push(bnode.status.as_oracle_str());
+        }
+
+        // 100 subgraph dependency pull & supply-chain effect gate traces
+        for _ in 0..100 {
+            let allow_net = next_u64() % 2 == 0;
+            let b_net = next_u64() % 2 == 0;
+            let c_net = next_u64() % 2 == 0;
+            let spec_str = format!("a:b:false;b:c:{b_net};c::{c_net};unused::true");
+            batch_lines.push(format!("pull-check|{allow_net}|a|{spec_str}"));
+
+            let mut g = SemanticGraph::new([
+                make_fn("a", "upstream", "a", ""),
+                make_fn("b", "upstream", "b", ""),
+                make_fn("c", "upstream", "c", ""),
+                make_fn("unused", "upstream", "unused", ""),
+            ]);
+            g.get_node_mut("a").unwrap().edges.push(Edge {
+                to: "b".to_string(),
+                kind: EdgeKind::Calls,
+            });
+            g.get_node_mut("b").unwrap().edges.push(Edge {
+                to: "c".to_string(),
+                kind: EdgeKind::Calls,
+            });
+            if b_net {
+                g.get_node_mut("b").unwrap().edges.push(Edge {
+                    to: "ext_net".to_string(),
+                    kind: EdgeKind::EffectNet,
+                });
+            }
+            if c_net {
+                g.get_node_mut("c").unwrap().edges.push(Edge {
+                    to: "ext_net".to_string(),
+                    kind: EdgeKind::EffectNet,
+                });
+            }
+            g.get_node_mut("unused").unwrap().edges.push(Edge {
+                to: "ext_net".to_string(),
+                kind: EdgeKind::EffectNet,
+            });
+
+            let pulled = g.pull_subgraph(&["a".to_string()]);
+            let ok = SemanticGraph::authorize_subgraph_pull(allow_net, &pulled);
+            let names: Vec<String> = pulled.into_iter().map(|n| n.id).collect();
+            rust_answers.push(format!("{ok}|{}", names.join(",")));
+        }
+
+        let mut child = Command::new(&oracle)
+            .arg("batch-oracle")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn spec-oracle.exe");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(batch_lines.join("\n").as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+
+        let lean_lines: Vec<String> = String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+
+        assert_eq!(lean_lines.len(), 500);
+        for (i, (r, l)) in rust_answers.iter().zip(lean_lines.iter()).enumerate() {
+            assert_eq!(
+                r, l,
+                "Lean 4 differential mismatch at trace {i} ({}): rust={r} lean={l}",
+                batch_lines[i]
+            );
+        }
+    }
+}

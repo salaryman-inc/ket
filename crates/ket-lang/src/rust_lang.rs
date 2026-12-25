@@ -1,0 +1,1098 @@
+use crate::registry::{
+    BoundSymbol, LanguageAdapter, LanguageBindRequest, LanguageBindResult, LanguageIngestOutput,
+};
+use ket_core::{
+    resolve_template, Contract, Edge, EdgeKind, ExternalImport, GraphOp, ModuleName, NodeId,
+    NodeKind, ProjectedModule, SemanticGraph, SemanticNode, VerificationResult, VerificationTimings,
+    Witness, WitnessResult,
+};
+use sha2::{Digest, Sha384};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Instant;
+
+const SKIP_DIRS: &[&str] = &["target", "node_modules", ".git", ".ket", ".svelte-kit", "dist"];
+
+const RUST_KEYWORDS: &[&str] = &[
+    "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum",
+    "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod",
+    "move", "mut", "pub", "ref", "return", "self", "Self", "static", "struct", "super",
+    "trait", "true", "type", "unsafe", "use", "where", "while", "bool", "char", "str",
+    "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize",
+    "f32", "f64", "String", "Vec", "Option", "Result", "Some", "None", "Ok", "Err", "Box",
+];
+
+#[derive(Debug, Clone)]
+struct ParsedRustItem {
+    kind: NodeKind,
+    name: String,
+    exported: bool,
+    body: String,
+    leading_trivia: Option<String>,
+    order_rank: i64,
+}
+
+#[derive(Debug, Default)]
+struct ParsedRustFile {
+    internal_imports: BTreeMap<String, (String, String)>,
+    external_imports: Vec<ExternalImport>,
+    items: Vec<ParsedRustItem>,
+}
+
+fn collect_rust_files(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    fn walk(cur: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(rd) = fs::read_dir(cur) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if SKIP_DIRS.contains(&name.as_str()) {
+                continue;
+            }
+            let p = entry.path();
+            if p.is_dir() {
+                walk(&p, out);
+            } else if name.ends_with(".rs") {
+                out.push(p);
+            }
+        }
+    }
+    walk(dir, &mut out);
+    out.sort();
+    out
+}
+
+fn rel_posix(root: &Path, abs: &Path) -> String {
+    abs.strip_prefix(root)
+        .unwrap_or(abs)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+fn file_to_rust_mod(root: &Path, abs: &Path) -> ModuleName {
+    let rel = rel_posix(root, abs);
+    let cleaned = rel
+        .strip_prefix("src-tauri/src/")
+        .or_else(|| rel.strip_prefix("src/"))
+        .unwrap_or(&rel)
+        .strip_suffix(".rs")
+        .unwrap_or(&rel);
+    if cleaned == "lib" || cleaned == "main" {
+        return cleaned.to_string();
+    }
+    cleaned
+        .replace('/', "__")
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .collect()
+}
+
+pub fn extract_rust_signature(item_text: &str) -> String {
+    let bytes = item_text.as_bytes();
+    let mut depth_paren = 0usize;
+    let mut depth_angle = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        let ch = bytes[i];
+        // Skip @{...} template tokens
+        if ch == b'@' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+            if let Some(rel) = item_text[i + 2..].find('}') {
+                i = i + 2 + rel + 1;
+                continue;
+            }
+        }
+        if ch == b'(' {
+            depth_paren += 1;
+        } else if ch == b')' {
+            depth_paren = depth_paren.saturating_sub(1);
+        } else if ch == b'<' {
+            depth_angle += 1;
+        } else if ch == b'>' && (i == 0 || bytes[i - 1] != b'-') {
+            depth_angle = depth_angle.saturating_sub(1);
+        } else if (ch == b'{' || ch == b';') && depth_paren == 0 && depth_angle == 0 {
+            return item_text[..i]
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+        }
+        i += 1;
+    }
+    item_text
+        .lines()
+        .next()
+        .unwrap_or(item_text)
+        .trim()
+        .to_string()
+}
+
+fn strip_pub_prefix(s: &str) -> (bool, &str) {
+    let trimmed = s.trim_start();
+    if let Some(after_pub) = trimmed.strip_prefix("pub") {
+        let bytes = after_pub.as_bytes();
+        if bytes.first().map(|b| b.is_ascii_whitespace()).unwrap_or(false) {
+            return (true, after_pub.trim_start());
+        }
+        if bytes.first() == Some(&b'(') {
+            if let Some(end) = after_pub.find(')') {
+                return (true, after_pub[end + 1..].trim_start());
+            }
+        }
+    }
+    (false, trimmed)
+}
+
+fn read_ident(s: &str) -> Option<&str> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
+        return None;
+    }
+    let mut i = 1;
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+        i += 1;
+    }
+    Some(&s[..i])
+}
+
+fn parse_rust_item_header(item_text: &str) -> Option<(NodeKind, String, bool)> {
+    let (exported, mut rest) = strip_pub_prefix(item_text);
+    loop {
+        if let Some(r) = rest
+            .strip_prefix("async ")
+            .or_else(|| rest.strip_prefix("unsafe "))
+            .or_else(|| rest.strip_prefix("const "))
+        {
+            if rest.starts_with("const ") && !r.trim_start().starts_with("fn ") {
+                break;
+            }
+            rest = r.trim_start();
+        } else {
+            break;
+        }
+    }
+
+    if let Some(r) = rest.strip_prefix("fn ") {
+        let name = read_ident(r.trim_start())?;
+        return Some((NodeKind::Function, name.to_string(), exported));
+    }
+    for kw in ["struct ", "enum ", "trait ", "type "] {
+        if let Some(r) = rest.strip_prefix(kw) {
+            let name = read_ident(r.trim_start())?;
+            return Some((NodeKind::Type, name.to_string(), exported));
+        }
+    }
+    for kw in ["const ", "static "] {
+        if let Some(r) = rest.strip_prefix(kw) {
+            let r2 = r.trim_start().strip_prefix("mut ").unwrap_or(r).trim_start();
+            let name = read_ident(r2)?;
+            return Some((NodeKind::Const, name.to_string(), exported));
+        }
+    }
+    if let Some(r) = rest.strip_prefix("impl") {
+        let after = r.trim_start();
+        let after = if after.starts_with('<') {
+            after
+                .find('>')
+                .map(|idx| after[idx + 1..].trim_start())
+                .unwrap_or(after)
+        } else {
+            after
+        };
+        let target = if let Some(idx) = after.find(" for ") {
+            after[idx + 5..].trim_start()
+        } else {
+            after
+        };
+        let name = read_ident(target).unwrap_or("block");
+        return Some((NodeKind::Statement, format!("impl_{name}"), false));
+    }
+    None
+}
+
+fn read_string_literal(bytes: &[u8], start: usize) -> usize {
+    let mut p = start + 1;
+    while p < bytes.len() {
+        if bytes[p] == b'\\' {
+            p += 2;
+            continue;
+        }
+        if bytes[p] == b'"' {
+            return p + 1;
+        }
+        p += 1;
+    }
+    bytes.len()
+}
+
+fn read_block_comment(bytes: &[u8], start: usize) -> usize {
+    let mut p = start + 2;
+    let mut depth = 1usize;
+    while p + 1 < bytes.len() && depth > 0 {
+        if bytes[p] == b'/' && bytes[p + 1] == b'*' {
+            depth += 1;
+            p += 2;
+        } else if bytes[p] == b'*' && bytes[p + 1] == b'/' {
+            depth -= 1;
+            p += 2;
+        } else {
+            p += 1;
+        }
+    }
+    p
+}
+
+fn read_balanced(bytes: &[u8], start: usize, open: u8, close: u8) -> usize {
+    let mut p = start;
+    let mut depth = 0usize;
+    while p < bytes.len() {
+        if bytes[p] == b'/' && p + 1 < bytes.len() && bytes[p + 1] == b'/' {
+            while p < bytes.len() && bytes[p] != b'\n' {
+                p += 1;
+            }
+            continue;
+        }
+        if bytes[p] == b'/' && p + 1 < bytes.len() && bytes[p + 1] == b'*' {
+            p = read_block_comment(bytes, p);
+            continue;
+        }
+        if bytes[p] == b'"' {
+            p = read_string_literal(bytes, p);
+            continue;
+        }
+        if bytes[p] == open {
+            depth += 1;
+        } else if bytes[p] == close {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return p + 1;
+            }
+        }
+        p += 1;
+    }
+    bytes.len()
+}
+
+fn parse_rust_source(source: &str) -> ParsedRustFile {
+    let mut out = ParsedRustFile::default();
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut pending_trivia: Vec<String> = Vec::new();
+    let mut seq = 0i64;
+
+    while i < len {
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+
+        // Line / doc comment
+        if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            let start = i;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            let line = source[start..i].trim_end();
+            if line.starts_with("///") {
+                pending_trivia.push(line.to_string());
+            }
+            continue;
+        }
+
+        // Block comment
+        if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i = read_block_comment(bytes, i);
+            continue;
+        }
+
+        // Outer attribute `#[...]`
+        if bytes[i] == b'#' && i + 1 < len && bytes[i + 1] == b'[' {
+            let end = read_balanced(bytes, i + 1, b'[', b']');
+            pending_trivia.push(source[i..end].to_string());
+            i = end;
+            continue;
+        }
+
+        // Inner attribute `#![...]`
+        if bytes[i] == b'#' && i + 2 < len && bytes[i + 1] == b'!' && bytes[i + 2] == b'[' {
+            i = read_balanced(bytes, i + 2, b'[', b']');
+            continue;
+        }
+
+        let item_start = i;
+        let mut p = i;
+        let mut paren_depth = 0usize;
+        let mut item_end = len;
+
+        while p < len {
+            if bytes[p] == b'/' && p + 1 < len && bytes[p + 1] == b'/' {
+                while p < len && bytes[p] != b'\n' {
+                    p += 1;
+                }
+                continue;
+            }
+            if bytes[p] == b'/' && p + 1 < len && bytes[p + 1] == b'*' {
+                p = read_block_comment(bytes, p);
+                continue;
+            }
+            if bytes[p] == b'"' {
+                p = read_string_literal(bytes, p);
+                continue;
+            }
+            if bytes[p] == b'(' {
+                paren_depth += 1;
+                p += 1;
+                continue;
+            }
+            if bytes[p] == b')' {
+                paren_depth = paren_depth.saturating_sub(1);
+                p += 1;
+                continue;
+            }
+            if bytes[p] == b'{' && paren_depth == 0 {
+                let header_so_far = source[item_start..p].trim_start();
+                let block_end = read_balanced(bytes, p, b'{', b'}');
+                if header_so_far.starts_with("use ") || header_so_far.starts_with("pub use ") {
+                    p = block_end;
+                    continue;
+                }
+                item_end = block_end;
+                break;
+            }
+            if bytes[p] == b';' && paren_depth == 0 {
+                item_end = p + 1;
+                break;
+            }
+            p += 1;
+        }
+
+        let raw_item = source[item_start..item_end].trim();
+        i = item_end;
+        if raw_item.is_empty() {
+            continue;
+        }
+
+        let (_, after_pub) = strip_pub_prefix(raw_item);
+        if let Some(use_rest) = after_pub.strip_prefix("use ") {
+            pending_trivia.clear();
+            let use_body = use_rest.trim().trim_end_matches(';').trim();
+            if let Some(crate_rest) = use_body.strip_prefix("crate::") {
+                if let Some(brace_idx) = crate_rest.find("::{") {
+                    let mod_path = crate_rest[..brace_idx].replace("::", "__");
+                    let inner = crate_rest[brace_idx + 3..]
+                        .trim_end_matches('}')
+                        .trim();
+                    for part in inner.split(',') {
+                        let sym = part.trim().split(" as ").next().unwrap_or("").trim();
+                        if !sym.is_empty() && sym != "*" {
+                            out.internal_imports
+                                .insert(sym.to_string(), (mod_path.clone(), sym.to_string()));
+                        }
+                    }
+                } else {
+                    let parts: Vec<&str> = crate_rest.split("::").collect();
+                    if parts.len() >= 2 {
+                        let sym = parts[parts.len() - 1]
+                            .split(" as ")
+                            .next()
+                            .unwrap_or("")
+                            .trim();
+                        let mod_path = parts[..parts.len() - 1].join("__");
+                        if !sym.is_empty() && sym != "*" {
+                            out.internal_imports
+                                .insert(sym.to_string(), (mod_path, sym.to_string()));
+                        }
+                    }
+                }
+            } else {
+                let root_crate = use_body.split("::").next().unwrap_or(use_body).trim();
+                out.external_imports.push(ExternalImport {
+                    specifier: root_crate.to_string(),
+                    clause: raw_item.to_string(),
+                    is_type_only: false,
+                });
+            }
+            continue;
+        }
+
+        if after_pub.starts_with("mod ") && raw_item.ends_with(';') {
+            pending_trivia.clear();
+            continue;
+        }
+
+        if let Some((kind, name, exported)) = parse_rust_item_header(raw_item) {
+            seq += 1;
+            out.items.push(ParsedRustItem {
+                kind,
+                name,
+                exported,
+                body: raw_item.to_string(),
+                leading_trivia: if pending_trivia.is_empty() {
+                    None
+                } else {
+                    Some(pending_trivia.join("\n"))
+                },
+                order_rank: seq * 100,
+            });
+        }
+        pending_trivia.clear();
+    }
+
+    out
+}
+
+fn bind_rust_body<F>(
+    body: &str,
+    self_id: &str,
+    self_name: &str,
+    resolve_sym: F,
+) -> (String, Vec<Edge>, Vec<BoundSymbol>)
+where
+    F: Fn(&str) -> Option<(NodeId, ModuleName, NodeKind)>,
+{
+    let bytes = body.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut last_word = String::new();
+    let mut replaced_self = false;
+    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+    let mut edges_map: BTreeMap<(NodeId, String), Edge> = BTreeMap::new();
+    let mut bound = Vec::new();
+
+    while i < len {
+        if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i = read_block_comment(bytes, i);
+            continue;
+        }
+        if bytes[i] == b'"' {
+            i = read_string_literal(bytes, i);
+            continue;
+        }
+        if bytes[i] == b'\''
+            && i + 2 < len
+            && (bytes[i + 2] == b'\'' || (bytes[i + 1] == b'\\' && i + 3 < len && bytes[i + 3] == b'\''))
+        {
+            i += if bytes[i + 1] == b'\\' { 4 } else { 3 };
+            continue;
+        }
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &body[start..i];
+            let prev_ws = body[..start].trim_end();
+            let prev_char = prev_ws.as_bytes().last().copied().unwrap_or(0);
+            let prev_two = if prev_ws.len() >= 2 {
+                &prev_ws[prev_ws.len() - 2..]
+            } else {
+                prev_ws
+            };
+            let next_ws = body[i..].trim_start();
+            let next_char = next_ws.as_bytes().first().copied().unwrap_or(0);
+
+            if !RUST_KEYWORDS.contains(&word) {
+                if !replaced_self
+                    && word == self_name
+                    && matches!(
+                        last_word.as_str(),
+                        "fn" | "struct" | "enum" | "trait" | "type" | "const" | "static"
+                    )
+                {
+                    replacements.push((start, i, "@{self}".to_string()));
+                    replaced_self = true;
+                } else if prev_char != b'.'
+                    && !(next_char == b':' && !next_ws.starts_with("::"))
+                    && !(prev_two == "::" && next_char == b':')
+                {
+                    if let Some((tid, tmod, tkind)) = resolve_sym(word) {
+                        if tid != self_id {
+                            let edge_kind = if next_char == b'(' {
+                                EdgeKind::Calls
+                            } else if tkind == NodeKind::Type {
+                                EdgeKind::UsesType
+                            } else {
+                                EdgeKind::Reads
+                            };
+                            replacements.push((start, i, format!("@{{{tid}}}")));
+                            edges_map.insert(
+                                (tid.clone(), format!("{edge_kind:?}")),
+                                Edge {
+                                    to: tid.clone(),
+                                    kind: edge_kind.clone(),
+                                },
+                            );
+                            bound.push(BoundSymbol {
+                                identifier: word.to_string(),
+                                resolved_node_id: tid,
+                                resolved_module: tmod,
+                                edge_kind,
+                            });
+                        }
+                    }
+                }
+            }
+            last_word = word.to_string();
+            continue;
+        }
+        i += 1;
+    }
+
+    let mut out = String::with_capacity(body.len());
+    let mut cursor = 0;
+    for (s, e, rep) in replacements {
+        if s < cursor {
+            continue;
+        }
+        out.push_str(&body[cursor..s].replace("@{", "@@{"));
+        out.push_str(&rep);
+        cursor = e;
+    }
+    out.push_str(&body[cursor..].replace("@{", "@@{"));
+    (out, edges_map.into_values().collect(), bound)
+}
+
+pub struct RustLanguageAdapter;
+
+impl LanguageAdapter for RustLanguageAdapter {
+    fn id(&self) -> &'static str {
+        "rs"
+    }
+
+    fn extensions(&self) -> &'static [&'static str] {
+        &[".rs"]
+    }
+
+    fn ingest(&self, source_dir: &Path) -> Result<LanguageIngestOutput, String> {
+        let files = collect_rust_files(source_dir);
+        let mut parsed_files = Vec::new();
+        let mut global_lookup: BTreeMap<String, (NodeId, ModuleName, NodeKind)> = BTreeMap::new();
+        let mut mod_lookup: BTreeMap<String, BTreeMap<String, (NodeId, ModuleName, NodeKind)>> =
+            BTreeMap::new();
+
+        for abs in &files {
+            let rel = rel_posix(source_dir, abs);
+            let module = file_to_rust_mod(source_dir, abs);
+            let src = fs::read_to_string(abs).map_err(|e| e.to_string())?;
+            let parsed = parse_rust_source(&src);
+            for item in &parsed.items {
+                let prefix = match item.kind {
+                    NodeKind::Type => "ty",
+                    NodeKind::Const => "const",
+                    NodeKind::Statement => "impl",
+                    _ => "fn",
+                };
+                let id = format!("rs_{prefix}_{module}_{}", item.name);
+                let entry = (id, module.clone(), item.kind.clone());
+                mod_lookup
+                    .entry(module.clone())
+                    .or_default()
+                    .insert(item.name.clone(), entry.clone());
+                global_lookup.insert(format!("{module}::{}", item.name), entry);
+            }
+            parsed_files.push((rel, module, parsed));
+        }
+
+        let mut nodes = Vec::new();
+        let mut total_edges = 0;
+        let mut modules = BTreeSet::new();
+
+        for (rel, module, parsed) in parsed_files {
+            if parsed.items.is_empty() {
+                continue;
+            }
+            modules.insert(module.clone());
+            let local_map = &mod_lookup[&module];
+
+            for item in parsed.items {
+                let (self_id, _, _) = local_map[&item.name].clone();
+                let (template_body, edges, _) = bind_rust_body(&item.body, &self_id, &item.name, |ident| {
+                    if let Some(v) = local_map.get(ident) {
+                        return Some(v.clone());
+                    }
+                    if let Some((im, isym)) = parsed.internal_imports.get(ident) {
+                        return global_lookup.get(&format!("{im}::{isym}")).cloned();
+                    }
+                    None
+                });
+                total_edges += edges.len();
+                let is_tauri_cmd = item
+                    .leading_trivia
+                    .as_deref()
+                    .map(|t| t.contains("tauri::command"))
+                    .unwrap_or(false);
+
+                nodes.push(SemanticNode {
+                    id: self_id,
+                    module: module.clone(),
+                    kind: item.kind,
+                    name: item.name,
+                    language: "rs".to_string(),
+                    file_path: Some(rel.clone()),
+                    directive: None,
+                    order_rank: Some(item.order_rank),
+                    leading_trivia: item.leading_trivia,
+                    previous_names: vec![],
+                    exported: item.exported,
+                    is_default_export: false,
+                    contract: Contract {
+                        signature: extract_rust_signature(&template_body),
+                        behavior_tags: if is_tauri_cmd {
+                            vec!["tauri_command".to_string()]
+                        } else {
+                            vec![]
+                        },
+                    },
+                    body: template_body,
+                    edges,
+                    external_imports: parsed.external_imports.clone(),
+                });
+            }
+        }
+
+        let graph = SemanticGraph::new(nodes);
+        Ok(LanguageIngestOutput {
+            nodes_extracted: graph.nodes.len(),
+            graph,
+            files_ingested: files.len(),
+            assets_ingested: 0,
+            edges_resolved: total_edges,
+            modules: modules.into_iter().collect(),
+        })
+    }
+
+    fn bind_edit(
+        &self,
+        graph: &SemanticGraph,
+        input: &LanguageBindRequest,
+    ) -> Result<LanguageBindResult, String> {
+        let parsed = parse_rust_source(&input.code);
+        let mut ops = Vec::new();
+        let mut assumes = Vec::new();
+        let mut bound_symbols = Vec::new();
+
+        let mut rs_by_name: BTreeMap<String, &SemanticNode> = BTreeMap::new();
+        for n in graph.nodes.values() {
+            if n.language == "rs" {
+                if !rs_by_name.contains_key(&n.name) || n.module == input.module {
+                    rs_by_name.insert(n.name.clone(), n);
+                }
+            }
+        }
+
+        for item in parsed.items {
+            let existing = input
+                .target_node_id
+                .as_deref()
+                .and_then(|id| graph.get_node(id))
+                .or_else(|| {
+                    graph
+                        .nodes
+                        .values()
+                        .find(|n| n.language == "rs" && n.module == input.module && n.name == item.name)
+                });
+
+            let node_id = if let Some(ex) = existing {
+                ex.id.clone()
+            } else {
+                let mut h = Sha384::new();
+                h.update(format!("{}::{}", input.module, item.name).as_bytes());
+                format!("rs_fn_{}", &hex::encode(h.finalize())[..8])
+            };
+
+            let (template_body, edges, bound) =
+                bind_rust_body(&item.body, &node_id, &item.name, |ident| {
+                    rs_by_name
+                        .get(ident)
+                        .map(|t| (t.id.clone(), t.module.clone(), t.kind.clone()))
+                });
+
+            for b in bound {
+                if let Ok(a) = graph.assume_contract(&b.resolved_node_id) {
+                    assumes.push(a);
+                }
+                bound_symbols.push(b);
+            }
+
+            let new_sig = extract_rust_signature(&template_body);
+
+            if let Some(ex) = existing {
+                let preserved_res: Vec<Edge> = ex
+                    .edges
+                    .iter()
+                    .filter(|e| matches!(e.kind, EdgeKind::Implements | EdgeKind::UsesResource))
+                    .cloned()
+                    .collect();
+                let mut merged_edges = edges;
+                for pe in &preserved_res {
+                    if !merged_edges
+                        .iter()
+                        .any(|e| e.to == pe.to && e.kind == pe.kind)
+                    {
+                        merged_edges.push(pe.clone());
+                    }
+                }
+
+                let renamed = ex.name != item.name;
+                if renamed {
+                    ops.push(GraphOp::RenameSymbol {
+                        node_id: node_id.clone(),
+                        new_name: item.name.clone(),
+                    });
+                }
+
+                let old_resolved = resolve_template(&ex.contract.signature, graph, Some(ex))
+                    .unwrap_or_else(|_| ex.contract.signature.clone());
+                let mut renamed_node = ex.clone();
+                renamed_node.name = item.name.clone();
+                let new_resolved = resolve_template(&new_sig, graph, Some(&renamed_node))
+                    .unwrap_or_else(|_| new_sig.clone());
+                let sig_changed = old_resolved != new_resolved;
+
+                if sig_changed {
+                    ops.push(GraphOp::ChangeContract {
+                        node_id: node_id.clone(),
+                        new_contract: Contract {
+                            signature: new_sig,
+                            behavior_tags: if input.behavior_tags.is_empty() {
+                                ex.contract.behavior_tags.clone()
+                            } else {
+                                input.behavior_tags.clone()
+                            },
+                        },
+                        new_body: template_body,
+                        new_edges: merged_edges,
+                    });
+                } else {
+                    ops.push(GraphOp::MutateBody {
+                        node_id: node_id.clone(),
+                        new_body: template_body,
+                        new_edges: merged_edges,
+                    });
+                }
+
+                // Cross-language Tauri IPC sync!
+                if sig_changed || renamed {
+                    for edge in &preserved_res {
+                        if edge.kind != EdgeKind::Implements {
+                            continue;
+                        }
+                        if let Some(tauri_node) = graph.get_node(&edge.to) {
+                            if tauri_node.kind != NodeKind::TauriCommand {
+                                continue;
+                            }
+                            if renamed {
+                                ops.push(GraphOp::RenameSymbol {
+                                    node_id: tauri_node.id.clone(),
+                                    new_name: item.name.clone(),
+                                });
+                            }
+                            let mut tags = tauri_node.contract.behavior_tags.clone();
+                            if !tags.iter().any(|t| t == "tauri_ipc") {
+                                tags.push("tauri_ipc".to_string());
+                            }
+                            ops.push(GraphOp::ChangeContract {
+                                node_id: tauri_node.id.clone(),
+                                new_contract: Contract {
+                                    signature: format!("tauri::command {new_resolved}"),
+                                    behavior_tags: tags,
+                                },
+                                new_body: format!("// Tauri IPC Command Contract\n// {new_resolved}"),
+                                new_edges: tauri_node.edges.clone(),
+                            });
+                        }
+                    }
+                }
+            } else {
+                let sibling_fp = graph
+                    .nodes
+                    .values()
+                    .find(|n| n.language == "rs" && n.module == input.module)
+                    .and_then(|n| n.file_path.clone())
+                    .unwrap_or_else(|| format!("src/{}.rs", input.module));
+                ops.push(GraphOp::AddNode {
+                    node: SemanticNode {
+                        id: node_id,
+                        module: input.module.clone(),
+                        kind: item.kind,
+                        name: item.name,
+                        language: "rs".to_string(),
+                        file_path: Some(sibling_fp),
+                        directive: None,
+                        order_rank: None,
+                        leading_trivia: item.leading_trivia,
+                        previous_names: vec![],
+                        exported: item.exported,
+                        is_default_export: false,
+                        contract: Contract {
+                            signature: new_sig,
+                            behavior_tags: input.behavior_tags.clone(),
+                        },
+                        body: template_body,
+                        edges,
+                        external_imports: vec![],
+                    },
+                });
+            }
+        }
+
+        Ok(LanguageBindResult {
+            ops,
+            assumes,
+            bound_symbols,
+        })
+    }
+
+    fn project(&self, graph: &SemanticGraph) -> Result<Vec<ProjectedModule>, String> {
+        let mut out = Vec::new();
+        for module in graph.get_modules() {
+            let mut rs_nodes: Vec<&SemanticNode> = graph
+                .get_nodes_by_module(&module)
+                .into_iter()
+                .filter(|n| n.language == "rs")
+                .collect();
+            if rs_nodes.is_empty() {
+                continue;
+            }
+            rs_nodes.sort_by_key(|n| n.order_rank.unwrap_or(9999));
+
+            let exact_path = rs_nodes
+                .iter()
+                .find_map(|n| n.file_path.clone())
+                .unwrap_or_else(|| format!("src/{module}.rs"));
+
+            let mut generated_imports = Vec::new();
+            let mut seen = BTreeSet::new();
+            for n in &rs_nodes {
+                for e in &n.edges {
+                    if let Some(target) = graph.get_node(&e.to) {
+                        if target.language == "rs" && target.module != module {
+                            let rust_mod = target.module.replace("__", "::");
+                            let line = format!("use crate::{rust_mod}::{};", target.name);
+                            if seen.insert(line.clone()) {
+                                generated_imports.push(line);
+                            }
+                        }
+                    }
+                }
+            }
+            for n in &rs_nodes {
+                for ei in &n.external_imports {
+                    if seen.insert(ei.clause.clone()) {
+                        generated_imports.push(ei.clause.clone());
+                    }
+                }
+            }
+
+            let mut blocks = Vec::new();
+            if !generated_imports.is_empty() {
+                blocks.push(generated_imports.join("\n"));
+            }
+            for n in &rs_nodes {
+                let rendered = resolve_template(&n.body, graph, Some(n))?;
+                if let Some(trivia) = n.leading_trivia.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    blocks.push(format!("{trivia}\n{}", rendered.trim()));
+                } else {
+                    blocks.push(rendered.trim().to_string());
+                }
+            }
+
+            out.push(ProjectedModule {
+                module_name: module.clone(),
+                file_name: format!("{module}.rs"),
+                file_path: Some(exact_path),
+                generated_imports,
+                code: format!("{}\n", blocks.join("\n\n")),
+            });
+        }
+        Ok(out)
+    }
+
+    fn export_to_dir(&self, graph: &SemanticGraph, out_dir: &Path) -> Result<Vec<String>, String> {
+        fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
+        let mut written = Vec::new();
+        for m in self.project(graph)? {
+            let dest = out_dir.join(m.file_path.as_deref().unwrap_or(&m.file_name));
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            fs::write(&dest, m.code).map_err(|e| e.to_string())?;
+            written.push(dest.to_string_lossy().to_string());
+        }
+        Ok(written)
+    }
+
+    fn verify(
+        &self,
+        graph: &SemanticGraph,
+        witnesses: &[Witness],
+    ) -> Result<VerificationResult, String> {
+        let t0 = Instant::now();
+        let projected = self.project(graph)?;
+        if projected.is_empty() {
+            return Ok(VerificationResult {
+                ok: true,
+                type_errors: vec![],
+                witness_results: vec![],
+                timings: VerificationTimings {
+                    projection_ms: 0.0,
+                    typecheck_ms: 0.0,
+                    witnesses_ms: 0.0,
+                    total_ms: 0.0,
+                },
+            });
+        }
+
+        let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let src_dir = tmp.path().join("src");
+        fs::create_dir_all(&src_dir).map_err(|e| e.to_string())?;
+
+        let mut mod_decls = Vec::new();
+        for m in &projected {
+            if m.module_name == "lib" || m.module_name == "main" {
+                continue;
+            }
+            // Strip standalone `#[tauri::command]` attribute when checking with bare `rustc`
+            let standalone: String = m
+                .code
+                .lines()
+                .filter(|line| !line.trim().starts_with("#[tauri::command"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            fs::write(src_dir.join(format!("{}.rs", m.module_name)), standalone)
+                .map_err(|e| e.to_string())?;
+            mod_decls.push(format!("pub mod {};", m.module_name));
+        }
+
+        let lib_path = src_dir.join("lib.rs");
+        let lib_header = format!("#![allow(dead_code, unused_imports)]\n{}\n", mod_decls.join("\n"));
+        fs::write(&lib_path, &lib_header).map_err(|e| e.to_string())?;
+
+        let proj_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let t_type = Instant::now();
+        let rmeta_path = tmp.path().join("libket_verify.rmeta");
+        let output = Command::new("rustc")
+            .args([
+                "--crate-type",
+                "lib",
+                "--edition",
+                "2021",
+                "--emit=metadata",
+                "-o",
+            ])
+            .arg(&rmeta_path)
+            .arg(&lib_path)
+            .output()
+            .map_err(|e| format!("Failed to invoke rustc: {e}"))?;
+
+        let mut type_errors = Vec::new();
+        if !output.status.success() {
+            type_errors.push(String::from_utf8_lossy(&output.stderr).trim().to_string());
+        }
+        let type_ms = t_type.elapsed().as_secs_f64() * 1000.0;
+
+        let t_wit = Instant::now();
+        let mut witness_results = Vec::new();
+        let rs_witnesses: Vec<&Witness> = witnesses
+            .iter()
+            .filter(|w| {
+                w.target_nodes
+                    .iter()
+                    .any(|id| graph.get_node(id).map(|n| n.language == "rs").unwrap_or(false))
+            })
+            .collect();
+
+        if type_errors.is_empty() && !rs_witnesses.is_empty() {
+            let mod_uses: String = projected
+                .iter()
+                .filter(|m| m.module_name != "lib" && m.module_name != "main")
+                .map(|m| format!("  use crate::{}::*;", m.module_name))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let mut test_fns = Vec::new();
+            for (idx, w) in rs_witnesses.iter().enumerate() {
+                let code = resolve_template(&w.code, graph, None)?;
+                let safe: String = w
+                    .id
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+                    .collect();
+                test_fns.push(format!("  #[test]\n  fn ket_witness_{idx}_{safe}() {{\n{code}\n  }}"));
+            }
+            fs::write(
+                &lib_path,
+                format!(
+                    "{lib_header}\n#[cfg(test)]\nmod __ket_witnesses__ {{\n{mod_uses}\n{}\n}}\n",
+                    test_fns.join("\n\n")
+                ),
+            )
+            .map_err(|e| e.to_string())?;
+
+            let test_bin = tmp
+                .path()
+                .join(if cfg!(windows) { "ket_test.exe" } else { "ket_test" });
+            let compile_out = Command::new("rustc")
+                .args(["--test", "--edition", "2021", "-o"])
+                .arg(&test_bin)
+                .arg(&lib_path)
+                .output()
+                .map_err(|e| e.to_string())?;
+
+            if !compile_out.status.success() {
+                let err = String::from_utf8_lossy(&compile_out.stderr).trim().to_string();
+                for w in rs_witnesses {
+                    witness_results.push(WitnessResult {
+                        witness_id: w.id.clone(),
+                        description: w.description.clone(),
+                        passed: false,
+                        error: Some(format!("Rust witness compile failed: {err}")),
+                    });
+                }
+            } else {
+                let run_out = Command::new(&test_bin)
+                    .arg("--nocapture")
+                    .output()
+                    .map_err(|e| e.to_string())?;
+                let combined = format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&run_out.stdout),
+                    String::from_utf8_lossy(&run_out.stderr)
+                );
+                let all_ok = run_out.status.success() && combined.contains("test result: ok");
+                for w in rs_witnesses {
+                    witness_results.push(WitnessResult {
+                        witness_id: w.id.clone(),
+                        description: w.description.clone(),
+                        passed: all_ok,
+                        error: if all_ok { None } else { Some(combined.clone()) },
+                    });
+                }
+            }
+        }
+
+        let wit_ms = t_wit.elapsed().as_secs_f64() * 1000.0;
+        let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        Ok(VerificationResult {
+            ok: type_errors.is_empty() && witness_results.iter().all(|r| r.passed),
+            type_errors,
+            witness_results,
+            timings: VerificationTimings {
+                projection_ms: proj_ms,
+                typecheck_ms: type_ms,
+                witnesses_ms: wit_ms,
+                total_ms,
+            },
+        })
+    }
+}

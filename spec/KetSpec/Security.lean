@@ -335,4 +335,66 @@ theorem taintClosure_closed_under_deps (log : List SignedPatch) (badActor : Acto
     rw [hFix] at hInNew
     exact hInNew
 
+-- ============================================================================
+-- Issue #10: Short-Lived ML-DSA-87 Certificate TTL & Revocation Gate
+-- ============================================================================
+
+structure ShortLivedCert where
+  certId : String
+  actorId : ActorID
+  issuerId : String
+  notBefore : Nat
+  notAfter : Nat
+  deriving DecidableEq, Repr, BEq
+
+inductive CertDecision where
+  | valid
+  | deniedUntrustedIssuer (issuerId : String)
+  | deniedRevoked (certId : String)
+  | deniedNotYetValid (now : Nat) (notBefore : Nat)
+  | deniedExpired (now : Nat) (notAfter : Nat)
+  deriving DecidableEq, Repr, BEq
+
+def verifyCertGate
+    (trustedIssuers : List String)
+    (revokedCertIds : List String)
+    (now : Nat)
+    (cert : ShortLivedCert) : CertDecision :=
+  if !trustedIssuers.contains cert.issuerId then
+    .deniedUntrustedIssuer cert.issuerId
+  else if revokedCertIds.contains cert.certId then
+    .deniedRevoked cert.certId
+  else if now < cert.notBefore then
+    .deniedNotYetValid now cert.notBefore
+  else if now > cert.notAfter then
+    .deniedExpired now cert.notAfter
+  else
+    .valid
+
+/-- Theorem 18: An expired certificate (`now > cert.notAfter`) NEVER passes `verifyCertGate`. -/
+theorem cert_gate_rejects_expired
+    (trustedIssuers revokedCertIds : List String) (now : Nat) (cert : ShortLivedCert)
+    (hExp : now > cert.notAfter) :
+    verifyCertGate trustedIssuers revokedCertIds now cert ≠ .valid := by
+  intro h
+  unfold verifyCertGate at h
+  split at h
+  · cases h
+  · split at h
+    · cases h
+    · split at h
+      · cases h
+      · cases h
+
+/-- Theorem 19: A revoked certificate (`cert.certId ∈ revokedCertIds`) NEVER passes `verifyCertGate`. -/
+theorem cert_gate_rejects_revoked
+    (trustedIssuers revokedCertIds : List String) (now : Nat) (cert : ShortLivedCert)
+    (hRev : revokedCertIds.contains cert.certId = true) :
+    verifyCertGate trustedIssuers revokedCertIds now cert ≠ .valid := by
+  intro h
+  unfold verifyCertGate at h
+  split at h
+  · cases h
+  · cases h
+
 end KetSpec

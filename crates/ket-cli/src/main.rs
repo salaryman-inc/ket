@@ -1,0 +1,311 @@
+use clap::{Parser, Subcommand};
+use ket_crypto::{
+    verify_lms_release_attestation, LmsReleaseAttestation, LmsReleaseKeyPair, LmsReleasePublicKey,
+};
+use ket_daemon::{
+    export_frontier_to_git, init_ket_workspace, land_human_lens, open_human_lens, serve_stdio,
+    sync_human_lens, KetHttpDaemon, KetWorkspaceServer, McpProfile,
+};
+use ket_lang::create_default_language_registry;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+#[derive(Parser)]
+#[command(name = "ket", version = "0.2.0", about = "ket — Semantic Version Control & Agentic Frontier Engine")]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Initialize durable .ket/ workspace config & local ML-DSA-87 human keypair
+    Init {
+        src_dir: PathBuf,
+        #[arg(long)]
+        store: Option<PathBuf>,
+        #[arg(long, default_value = "human-local")]
+        actor: String,
+    },
+    /// Open a local IDE Lens workspace from the active Frontier
+    Open {
+        src_dir: PathBuf,
+        work_dir: PathBuf,
+        #[arg(long)]
+        store: Option<PathBuf>,
+    },
+    /// Land local IDE edits back into the Semantic Frontier
+    Land {
+        work_dir: PathBuf,
+        #[arg(long)]
+        src: Option<PathBuf>,
+        #[arg(long)]
+        store: Option<PathBuf>,
+        #[arg(short = 'm', long, default_value = "Human IDE edit")]
+        message: String,
+        #[arg(long, default_value = "human-local")]
+        actor: String,
+    },
+    /// Sync local IDE Lens with latest Frontier while preserving uncommitted edits
+    Sync {
+        src_dir: PathBuf,
+        work_dir: PathBuf,
+        #[arg(long)]
+        store: Option<PathBuf>,
+    },
+    /// Auto-detect languages (TS/TSX/Rust/Svelte/Python) and ingest into a SemanticGraph
+    Ingest { dir: PathBuf },
+    /// Export unified SemanticGraph to disk
+    Export { src_dir: PathBuf, out_dir: PathBuf },
+    /// Export verified Frontier to a Git commit
+    GitExport { src_dir: PathBuf, git_dir: PathBuf },
+    /// Print dogfood telemetry summary
+    Metrics { store_dir: PathBuf },
+    /// Sign or offline-verify CNSA 2.0 LMS (SP 800-208) release attestations
+    Release {
+        #[command(subcommand)]
+        action: ReleaseAction,
+    },
+    /// Run JSON-RPC 2.0 MCP server over stdio
+    Serve {
+        src_dir: PathBuf,
+        #[arg(long, default_value = "full")]
+        profile: String,
+    },
+    /// Run shared multi-agent HTTP + SSE + JSON-RPC daemon
+    ServeHttp {
+        src_dir: PathBuf,
+        #[arg(long, default_value_t = 4173)]
+        port: u16,
+        #[arg(long, default_value = "full")]
+        profile: String,
+        #[arg(long)]
+        webhook_url: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ReleaseAction {
+    /// Sign a frozen Frontier snapshot using stateful LMS (SP 800-208)
+    Sign {
+        src_dir: PathBuf,
+        #[arg(long)]
+        tag: String,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        pubkey_out: PathBuf,
+    },
+    /// Verify a signed LMS release attestation completely offline
+    Verify {
+        attestation: PathBuf,
+        #[arg(long)]
+        pubkey: PathBuf,
+    },
+}
+
+fn parse_profile(s: &str) -> McpProfile {
+    if s == "agent" {
+        McpProfile::Agent
+    } else {
+        McpProfile::Full
+    }
+}
+
+fn main() {
+    let cli = Cli::parse();
+    if let Err(err) = run(cli) {
+        eprintln!("ket error: {err}");
+        std::process::exit(1);
+    }
+}
+
+fn run(cli: Cli) -> Result<(), String> {
+    match cli.command {
+        Commands::Init {
+            src_dir,
+            store,
+            actor,
+        } => {
+            let store_root = store.unwrap_or(src_dir);
+            let (cfg, key, _kp) = init_ket_workspace(&store_root, &actor)?;
+            println!("Initialized ket workspace in {}", store_root.display());
+            println!("  config:  {}", cfg.display());
+            println!("  keypair: {} (ML-DSA-87 local private key)", key.display());
+            println!("  actorId: {actor}");
+        }
+        Commands::Open {
+            src_dir,
+            work_dir,
+            store,
+        } => {
+            let ws = KetWorkspaceServer::new(&src_dir, store, McpProfile::Full)?;
+            let manifest = open_human_lens(
+                &ws.registry,
+                &ws.repo.graph,
+                &work_dir,
+                &ws.repo.frontier_id(),
+            )?;
+            println!(
+                "Opened local Lens at {} ({} files @ {})",
+                work_dir.display(),
+                manifest.file_hashes.len(),
+                manifest.base_frontier
+            );
+        }
+        Commands::Land {
+            work_dir,
+            src,
+            store,
+            message,
+            actor,
+        } => {
+            let src_dir = src.unwrap_or_else(|| work_dir.clone());
+            let mut ws = KetWorkspaceServer::new(&src_dir, store, McpProfile::Full)?;
+            let (patches, files, frontier) = land_human_lens(&work_dir, &mut ws, &actor, &message)?;
+            ws.persist_all()?;
+            println!(
+                "Landed {} patch(es) from {} file(s) -> {frontier}",
+                patches.len(),
+                files.len()
+            );
+        }
+        Commands::Sync {
+            src_dir,
+            work_dir,
+            store,
+        } => {
+            let ws = KetWorkspaceServer::new(&src_dir, store, McpProfile::Full)?;
+            let (updated, preserved) = sync_human_lens(
+                &ws.registry,
+                &ws.repo.graph,
+                &work_dir,
+                &ws.repo.frontier_id(),
+            )?;
+            println!(
+                "Synced {} -> {} (updated={}, preservedLocal={})",
+                work_dir.display(),
+                ws.repo.frontier_id(),
+                updated.len(),
+                preserved.len()
+            );
+        }
+        Commands::Ingest { dir } => {
+            let reg = create_default_language_registry();
+            let res = reg.ingest_polyglot_repo(&dir)?;
+            println!("ket ingest summary (Rust engine):");
+            println!("  sourceDir:         {}", dir.display());
+            println!("  languagesDetected: {}", res.languages_detected.join(", "));
+            println!("  filesIngested:     {}", res.files_ingested);
+            println!("  assetsIngested:    {}", res.assets_ingested);
+            println!("  nodesExtracted:    {}", res.nodes_extracted);
+            println!("  edgesResolved:     {}", res.edges_resolved);
+            println!("  polyglotResources: {}", res.polyglot_resources_linked);
+        }
+        Commands::Export { src_dir, out_dir } => {
+            let reg = create_default_language_registry();
+            let res = reg.ingest_polyglot_repo(&src_dir)?;
+            let written = reg.export_polyglot_graph(&res.graph, &out_dir)?;
+            println!(
+                "Exported {} file(s) to {}",
+                written.len(),
+                out_dir.display()
+            );
+        }
+        Commands::GitExport { src_dir, git_dir } => {
+            let ws = KetWorkspaceServer::new(&src_dir, None, McpProfile::Full)?;
+            let (sha, files, ok) = export_frontier_to_git(&ws, &git_dir)?;
+            println!(
+                "Exported Frontier {} -> Git commit {} ({files} files, logVerified={ok})",
+                ws.repo.frontier_id(),
+                &sha[..8.min(sha.len())]
+            );
+        }
+        Commands::Metrics { store_dir } => {
+            let ws = KetWorkspaceServer::new(&store_dir, Some(store_dir.clone()), McpProfile::Full)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&ws.metrics.summarize()).map_err(|e| e.to_string())?
+            );
+        }
+        Commands::Release { action } => match action {
+            ReleaseAction::Sign {
+                src_dir,
+                tag,
+                out,
+                pubkey_out,
+            } => {
+                let ws = KetWorkspaceServer::new(&src_dir, None, McpProfile::Full)?;
+                let mut lms = LmsReleaseKeyPair::generate(format!("ket-release-{tag}"))?;
+                let att = ws.sign_release_snapshot(&mut lms, &tag)?;
+                fs::write(
+                    &out,
+                    serde_json::to_string_pretty(&att).map_err(|e| e.to_string())?,
+                )
+                .map_err(|e| e.to_string())?;
+                fs::write(
+                    &pubkey_out,
+                    serde_json::to_string_pretty(&lms.public).map_err(|e| e.to_string())?,
+                )
+                .map_err(|e| e.to_string())?;
+                println!(
+                    "Signed release {tag} @ {} with {} (leaf #{})",
+                    att.manifest.frontier_id, att.algorithm, att.leaf_index
+                );
+            }
+            ReleaseAction::Verify {
+                attestation,
+                pubkey,
+            } => {
+                let att: LmsReleaseAttestation = serde_json::from_str(
+                    &fs::read_to_string(&attestation).map_err(|e| e.to_string())?,
+                )
+                .map_err(|e| e.to_string())?;
+                let pk: LmsReleasePublicKey = serde_json::from_str(
+                    &fs::read_to_string(&pubkey).map_err(|e| e.to_string())?,
+                )
+                .map_err(|e| e.to_string())?;
+                let valid = verify_lms_release_attestation(&pk, &att);
+                if valid {
+                    println!(
+                        "VERIFIED OK: release {} @ {} (LMS root={}..., leaf #{})",
+                        att.manifest.release_tag,
+                        att.manifest.frontier_id,
+                        &pk.root_hex[..16],
+                        att.leaf_index
+                    );
+                } else {
+                    return Err("LMS release attestation verification FAILED".to_string());
+                }
+            }
+        },
+        Commands::Serve { src_dir, profile } => {
+            let mut ws = KetWorkspaceServer::new(&src_dir, None, parse_profile(&profile))?;
+            serve_stdio(&mut ws)?;
+        }
+        Commands::ServeHttp {
+            src_dir,
+            port,
+            profile,
+            webhook_url,
+        } => {
+            let mut ws = KetWorkspaceServer::new(&src_dir, None, parse_profile(&profile))?;
+            if let Some(u) = webhook_url {
+                ws.add_deploy_webhook(u);
+            }
+            let shared = Arc::new(Mutex::new(ws));
+            let daemon = KetHttpDaemon::start(shared, port)?;
+            println!(
+                "ket Rust daemon listening at {} (POST /rpc, GET /, GET /api/snapshot, POST /api/preview/deployment, GET /events)",
+                daemon.addr
+            );
+            loop {
+                thread::sleep(Duration::from_secs(3600));
+            }
+        }
+    }
+    Ok(())
+}

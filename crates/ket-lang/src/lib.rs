@@ -1,0 +1,348 @@
+pub mod python;
+pub mod registry;
+pub mod rust_lang;
+pub mod svelte;
+pub mod tauri_bridge;
+pub mod ts;
+
+pub use python::PythonLanguageAdapter;
+pub use registry::{
+    verify_external_plugin_digest, BoundSymbol, ExternalLanguagePluginPin, LanguageAdapter,
+    LanguageBindRequest, LanguageBindResult, LanguageIngestOutput, LanguageRegistry,
+    PolyglotIngestSummary, PolyglotResourceLinkResult,
+};
+pub use rust_lang::RustLanguageAdapter;
+pub use svelte::SvelteLanguageAdapter;
+pub use tauri_bridge::{
+    extract_tauri_invoke_calls, is_rust_tauri_command_handler, link_tauri_commands,
+};
+pub use ts::{project_asset_nodes, TypeScriptLanguageAdapter};
+
+use std::sync::Arc;
+
+/// Create the default lazy-loading `LanguageRegistry`:
+/// Registers Tier-1 built-in adapters (`ts`, `py`, `svelte`, `rs`) lazily so pure TS repos
+/// never instantiate Rust/Svelte/Python adapters, while polyglot repos (such as Tauri)
+/// unify all present languages into ONE `SemanticGraph` with Tauri IPC edges!
+pub fn create_default_language_registry() -> LanguageRegistry {
+    let mut registry = LanguageRegistry::new();
+    registry.register_lazy("ts", &[".ts", ".tsx"], || Arc::new(TypeScriptLanguageAdapter));
+    registry.register_lazy("py", &[".py"], || Arc::new(PythonLanguageAdapter));
+    registry.register_lazy("svelte", &[".svelte"], || Arc::new(SvelteLanguageAdapter));
+    registry.register_lazy("rs", &[".rs"], || Arc::new(RustLanguageAdapter));
+    registry.register_resource_linker(link_tauri_commands);
+    registry
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ket_core::{apply_patch_set, Assumption, CausalPatch, EdgeKind, GraphOp, NodeKind, Witness};
+    use sha2::{Digest, Sha512};
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn make_patch(
+        id: &str,
+        author: &str,
+        assumes: Vec<Assumption>,
+        mutates: Vec<GraphOp>,
+    ) -> CausalPatch {
+        CausalPatch {
+            id: id.to_string(),
+            author: author.to_string(),
+            intent: id.to_string(),
+            goal_id: None,
+            base_frontier: "F0".to_string(),
+            parents: vec![],
+            assumes,
+            mutates,
+            witnesses: vec![],
+            principal: None,
+            signature: None,
+            read_deps: vec![],
+            removed_witnesses: vec![],
+            human_co_signed: false,
+        }
+    }
+
+    #[test]
+    fn lazy_registry_loads_only_ts_and_verifies_sha512_plugin_pin() {
+        let sample_src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../sample-app/src");
+        let reg = create_default_language_registry();
+        let ingested = reg.ingest_polyglot_repo(&sample_src).unwrap();
+        assert_eq!(ingested.languages_detected, vec!["ts"]);
+        assert!(reg.is_loaded("ts"));
+        assert!(!reg.is_loaded("rs"));
+        assert!(!reg.is_loaded("svelte"));
+        assert!(!reg.is_loaded("py"));
+        assert!(ingested.nodes_extracted >= 10);
+
+        // Tier-2 SHA-512 external plugin digest verification
+        let tmp = tempfile::tempdir().unwrap();
+        let plugin_path = tmp.path().join("ket-lang-go.wasm");
+        let bytes = b"fake-wasm-plugin-binary";
+        fs::write(&plugin_path, bytes).unwrap();
+        let mut h = Sha512::new();
+        h.update(bytes);
+        let expected = hex::encode(h.finalize());
+
+        let pin = ExternalLanguagePluginPin {
+            id: "go".to_string(),
+            extensions: vec![".go".to_string()],
+            entry_path: plugin_path.to_string_lossy().to_string(),
+            expected_sha512: expected,
+        };
+        assert!(verify_external_plugin_digest(&pin).is_ok());
+
+        fs::write(&plugin_path, b"tampered-wasm").unwrap();
+        assert!(verify_external_plugin_digest(&pin).is_err());
+    }
+
+    #[test]
+    fn ingests_nextjs_app_router_directives_paths_and_opaque_assets_via_oxc() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out_dir = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+
+        fs::create_dir_all(root.join("src/lib")).unwrap();
+        fs::create_dir_all(root.join("src/components")).unwrap();
+        fs::create_dir_all(root.join("src/app/orders/[id]")).unwrap();
+        fs::create_dir_all(root.join("src/styles")).unwrap();
+
+        fs::write(
+            root.join("tsconfig.json"),
+            r#"{"compilerOptions":{"strict":true,"jsx":"preserve","baseUrl":".","paths":{"@/*":["./src/*"]}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/lib/format.ts"),
+            "export function formatCents(cents: number): string {\n  return \"$\" + (cents / 100).toFixed(2);\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/components/PriceTag.tsx"),
+            "\"use client\";\nimport { formatCents } from \"@/lib/format\";\n\nexport function PriceTag(props: { cents: number }): string {\n  return formatCents(props.cents);\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/app/orders/[id]/page.tsx"),
+            "import { formatCents } from \"@/lib/format\";\nimport { PriceTag } from \"@/components/PriceTag\";\n\nexport function OrderPage(id: string, cents: number): string {\n  return `${id}: ${PriceTag({ cents })} (${formatCents(cents)})`;\n}\n",
+        )
+        .unwrap();
+        let css = "body { background: #0b0e14; color: #e6edf7; }\n";
+        fs::write(root.join("src/styles/globals.css"), css).unwrap();
+
+        let adapter = TypeScriptLanguageAdapter;
+        let out = adapter.ingest(&root.join("src")).unwrap();
+        assert_eq!(out.files_ingested, 3);
+        assert_eq!(out.assets_ingested, 1);
+
+        let fmt = out
+            .graph
+            .nodes
+            .values()
+            .find(|n| n.name == "formatCents")
+            .unwrap();
+        let renamed = apply_patch_set(
+            &out.graph,
+            &[make_patch(
+                "p_ren",
+                "agent-ui",
+                vec![],
+                vec![GraphOp::RenameSymbol {
+                    node_id: fmt.id.clone(),
+                    new_name: "formatMoney".to_string(),
+                }],
+            )],
+        );
+        adapter.export_to_dir(&renamed.graph, out_dir.path()).unwrap();
+
+        let tag_out = fs::read_to_string(out_dir.path().join("components/PriceTag.tsx")).unwrap();
+        let page_out =
+            fs::read_to_string(out_dir.path().join("app/orders/[id]/page.tsx")).unwrap();
+        assert!(tag_out.starts_with("\"use client\";"));
+        assert!(tag_out.contains("formatMoney(props.cents)"));
+        assert!(tag_out.contains("from \"../lib/format.ts\""));
+        assert!(page_out.contains("formatMoney(cents)"));
+        assert!(page_out.contains("from \"../../../components/PriceTag.tsx\""));
+        assert_eq!(
+            fs::read_to_string(out_dir.path().join("styles/globals.css")).unwrap(),
+            css
+        );
+    }
+
+    #[test]
+    fn tauri_polyglot_rust_svelte_commutation_rustc_witness_and_cross_language_causal_conflict() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out_dir = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+
+        fs::create_dir_all(root.join("src-tauri/src")).unwrap();
+        fs::create_dir_all(root.join("src/routes")).unwrap();
+
+        fs::write(
+            root.join("src-tauri/src/pricing.rs"),
+            "/// Compute sales tax in cents.\npub fn compute_tax(subtotal: i64) -> i64 {\n    subtotal * 8 / 100\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src-tauri/src/commands.rs"),
+            "use crate::pricing::compute_tax;\n\n#[tauri::command]\npub fn quote_order(order_id: String, subtotal: i64) -> i64 {\n    let _ = order_id;\n    subtotal + compute_tax(subtotal)\n}\n",
+        )
+        .unwrap();
+        let style_block = "<style>\n  .panel { border: 1px solid #30363d; }\n</style>";
+        fs::write(
+            root.join("src/routes/OrderPanel.svelte"),
+            format!(
+                "<script lang=\"ts\">\nimport {{ invoke }} from \"@tauri-apps/api/core\";\n\nexport function formatQuote(cents: number): string {{\n  return \"$\" + (cents / 100).toFixed(2);\n}}\n\nexport async function submitOrder(orderId: string, subtotal: number): Promise<string> {{\n  const total = await invoke<number>(\"quote_order\", {{ order_id: orderId, subtotal }});\n  return formatQuote(total);\n}}\n</script>\n\n<div class=\"panel\">\n  <span>{{formatQuote(1000)}}</span>\n</div>\n\n{style_block}\n"
+            ),
+        )
+        .unwrap();
+
+        let reg = create_default_language_registry();
+        let ingested = reg.ingest_polyglot_repo(root).unwrap();
+        assert_eq!(ingested.languages_detected, vec!["rs", "svelte"]);
+        assert_eq!(ingested.polyglot_resources_linked, 1);
+
+        let base = ingested.graph;
+        let tauri_node = base.get_node("tauri_cmd_quote_order").unwrap();
+        assert_eq!(tauri_node.kind, NodeKind::TauriCommand);
+
+        let rs_cmd = base
+            .nodes
+            .values()
+            .find(|n| n.language == "rs" && n.name == "quote_order")
+            .unwrap();
+        let sv_submit = base
+            .nodes
+            .values()
+            .find(|n| n.language == "svelte" && n.name == "submitOrder")
+            .unwrap();
+        assert!(rs_cmd
+            .edges
+            .iter()
+            .any(|e| e.to == "tauri_cmd_quote_order" && e.kind == EdgeKind::Implements));
+        assert!(sv_submit
+            .edges
+            .iter()
+            .any(|e| e.to == "tauri_cmd_quote_order" && e.kind == EdgeKind::UsesResource));
+
+        let rs_adapter = reg.get_adapter("rs").unwrap();
+        let sv_adapter = reg.get_adapter("svelte").unwrap();
+
+        // 1. Rust Rename ⇄ MutateBody commutation + real `rustc` compilation & witness execution!
+        let rs_tax = base
+            .nodes
+            .values()
+            .find(|n| n.language == "rs" && n.name == "compute_tax")
+            .unwrap();
+        let rs_merged = apply_patch_set(
+            &base,
+            &[
+                make_patch(
+                    "p_rs_ren",
+                    "a",
+                    vec![],
+                    vec![GraphOp::RenameSymbol {
+                        node_id: rs_tax.id.clone(),
+                        new_name: "calculate_sales_tax".to_string(),
+                    }],
+                ),
+                make_patch(
+                    "p_rs_mut",
+                    "b",
+                    vec![],
+                    vec![GraphOp::MutateBody {
+                        node_id: rs_tax.id.clone(),
+                        new_body: "pub fn @{self}(subtotal: i64) -> i64 {\n    subtotal * 10 / 100\n}"
+                            .to_string(),
+                        new_edges: vec![],
+                    }],
+                ),
+            ],
+        );
+        assert!(rs_merged.superpositions.is_empty());
+        assert!(rs_merged.causal_conflicts.is_empty());
+
+        let rust_verify = rs_adapter
+            .verify(
+                &rs_merged.graph,
+                &[Witness {
+                    id: "w_rust_10pct".to_string(),
+                    description: "quote_order applies 10% calculate_sales_tax".to_string(),
+                    target_nodes: vec![rs_cmd.id.clone()],
+                    code: format!("assert_eq!(@{{{}}}(\"o1\".to_string(), 1000), 1100);", rs_cmd.id),
+                }],
+            )
+            .unwrap();
+        assert!(rust_verify.ok, "rustc verify failed: {:?}", rust_verify);
+        assert_eq!(rust_verify.witness_results.len(), 1);
+        assert!(rust_verify.witness_results[0].passed);
+
+        // 2. Svelte rename auto-updates template markup & preserves <style> byte-for-byte!
+        let sv_fmt = base
+            .nodes
+            .values()
+            .find(|n| n.language == "svelte" && n.name == "formatQuote")
+            .unwrap();
+        let sv_merged = apply_patch_set(
+            &rs_merged.graph,
+            &[make_patch(
+                "p_sv_ren",
+                "ui",
+                vec![],
+                vec![GraphOp::RenameSymbol {
+                    node_id: sv_fmt.id.clone(),
+                    new_name: "renderQuoteLabel".to_string(),
+                }],
+            )],
+        );
+        let sv_proj = sv_adapter.project(&sv_merged.graph).unwrap();
+        assert!(sv_proj[0].code.contains("<span>{renderQuoteLabel(1000)}</span>"));
+        assert!(sv_proj[0].code.contains(style_block));
+
+        // 3. Cross-language Rust <-> Svelte CausalConflict on Tauri IPC signature change!
+        let rust_break = rs_adapter
+            .bind_edit(
+                &base,
+                &LanguageBindRequest {
+                    module: "commands".to_string(),
+                    target_node_id: Some(rs_cmd.id.clone()),
+                    code: "#[tauri::command]\npub fn quote_order(order_id: String, subtotal: i64, currency: String) -> i64 {\n    let _ = (order_id, currency);\n    subtotal + compute_tax(subtotal)\n}".to_string(),
+                    behavior_tags: vec![],
+                },
+            )
+            .unwrap();
+        let sv_edit = sv_adapter
+            .bind_edit(
+                &base,
+                &LanguageBindRequest {
+                    module: sv_submit.module.clone(),
+                    target_node_id: Some(sv_submit.id.clone()),
+                    code: "export async function submitOrder(orderId: string, subtotal: number): Promise<string> {\n  const total = await invoke<number>(\"quote_order\", { order_id: orderId, subtotal });\n  return \"Total: \" + formatQuote(total);\n}".to_string(),
+                    behavior_tags: vec![],
+                },
+            )
+            .unwrap();
+
+        let cross = apply_patch_set(
+            &base,
+            &[
+                make_patch("p_rust_ipc", "agent-rust", rust_break.assumes, rust_break.ops),
+                make_patch("p_sv_old", "agent-svelte", sv_edit.assumes, sv_edit.ops),
+            ],
+        );
+        assert_eq!(cross.causal_conflicts.len(), 1);
+        assert_eq!(cross.causal_conflicts[0].patch_id, "p_sv_old");
+
+        // 4. Unified polyglot export
+        let written = reg
+            .export_polyglot_graph(&sv_merged.graph, out_dir.path())
+            .unwrap();
+        assert_eq!(written.len(), 3);
+        assert!(fs::read_to_string(out_dir.path().join("src-tauri/src/commands.rs"))
+            .unwrap()
+            .contains("#[tauri::command]"));
+    }
+}

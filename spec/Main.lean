@@ -144,6 +144,24 @@ private def handleBatchLine (line : String) : String :=
     let allowed := authorizeSubgraphPull (allowNet == "true") pulled
     let pulledNames := String.intercalate "," (pulled.map (·.id))
     s!"{allowed}|{pulledNames}"
+  | ["cert-check", issuersCsv, revokedCsv, nowS, certId, actorId, issuerId, nbS, naS] =>
+    let splitComma (s : String) : List String := if s == "" then [] else s.splitOn ","
+    let now := nowS.toNat?.getD 0
+    let nb := nbS.toNat?.getD 0
+    let na := naS.toNat?.getD 0
+    let cert : ShortLivedCert := {
+      certId := certId,
+      actorId := actorId,
+      issuerId := issuerId,
+      notBefore := nb,
+      notAfter := na
+    }
+    match verifyCertGate (splitComma issuersCsv) (splitComma revokedCsv) now cert with
+    | .valid => "valid"
+    | .deniedUntrustedIssuer i => s!"denied_untrusted_issuer:{i}"
+    | .deniedRevoked c => s!"denied_revoked:{c}"
+    | .deniedNotYetValid _ _ => "denied_not_yet_valid"
+    | .deniedExpired _ _ => "denied_expired"
   | _ => "ERROR:unknown_command"
 
 def main (args : List String) : IO UInt32 := do

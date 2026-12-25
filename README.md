@@ -20,7 +20,7 @@ Imagine five agents starting from the same version of a checkout app.
 
 With Git, two additions at the same spot can cause a merge conflict. Even a clean merge can leave the new fee calculation calling a function that moved.
 
-In [the payments demo](src/demos/scenario-1-commuting-swarm.ts), ket combines all five edits in one pass. Checkout calls `authorizePayment` with the new limit in place, and the payments module imports `calculateFee` from its new home.
+In [ket-core](crates/ket-core/src/algebra.rs), ket combines all five edits in one pass. Checkout calls `authorizePayment` with the new limit in place, and the payments module imports `calculateFee` from its new home.
 
 ## Why Git hurts with coding agents — and how ket solves it
 
@@ -35,72 +35,69 @@ In [the payments demo](src/demos/scenario-1-commuting-swarm.ts), ket combines al
 
 ## Quick start
 
-Use **Node.js 24.15 or later** and npm. From the repository root, install the dependencies and run the demo.
+Use **Rust 1.85+** (`cargo`). Build the single static `ket` binary and run the full test suite (including the 500-trace Lean 4 differential oracle):
 
 ```sh
-npm install
-npm run demo:1
+cargo test --workspace
+cargo build --release -p ket-cli
 ```
 
-Look for **`Advanced (5/5)`** and **`Result: PASS`**. The demo prints the updated imports and checkout call so you can inspect the result.
-
-If the demo exits silently, its entry point may have missed your file path. Run it directly with this command.
+### Explore a repository (TypeScript, Rust, Svelte, or Python)
 
 ```sh
-node --input-type=module -e "import { runScenario1 } from './src/demos/scenario-1-commuting-swarm.ts'; await runScenario1()"
+./target/release/ket ingest sample-app/src
+./target/release/ket serve-http sample-app/src --port 4173
 ```
 
-### Explore the sample app
+`ket ingest` automatically detects the languages in the directory (TypeScript/TSX via `oxc_parser`, Rust, Svelte SFC, Python, plus cross-language Tauri `#[tauri::command]` ↔ `invoke()` edges) and lazily loads only the adapters needed.
+
+`ket serve-http` starts the shared multi-agent HTTP/SSE/MCP daemon at [127.0.0.1:4173](http://127.0.0.1:4173/). Press Ctrl+C to stop it.
+
+### Human IDE workflow
 
 ```sh
-npm run ket:ingest
-npm run ket:serve-http
-```
-
-The first command reads [sample-app/src](sample-app/src), rebuilds the TypeScript from ket’s representation, and type-checks it. Look for `roundTrip tsc OK: true`.
-
-The second starts a local server. Open [127.0.0.1:4173](http://127.0.0.1:4173/) to explore the change history, diffs, and previews. Press Ctrl+C in the terminal to stop it.
-
-To check your own TypeScript source, replace `sample-app/src` with your source directory.
-
-```sh
-node src/cli/ket.ts ingest sample-app/src
+ket init ./src
+ket open ./src ./my-workspace
+# edit files normally in your IDE
+ket land ./my-workspace --src ./src -m "Fix checkout tax rounding"
+ket sync ./src ./my-workspace
 ```
 
 ## Working with ket
 
-- **Connect an agent.** Use `npm run ket:serve` for a Model Context Protocol (MCP) server over standard input and output. Multiple agents can share the HTTP server through `POST /rpc`.
-- **Check behavior.** Agents can include small TypeScript tests with an edit. ket runs them in a separate Node process with restricted permissions. Background checks can also try generated inputs and automatically remove a tentative change if they detect a regression.
-- **Review changes together.** Combine previews to see how features interact. Promote approved changes from `dev` through `staging` to `prod`. Open previews refresh automatically when production changes.
-- **Work with Git.** The [Git bridge](src/core/git-bridge.ts) can export a ket workspace as a Git commit and bring changes from a human-authored commit back into ket.
+- **Connect an agent.** Use `ket serve <src-dir> --profile agent` for a streamlined 5-verb MCP server (`ket_explore`, `ket_read`, `ket_check`, `ket_land`, `ket_resolve`) over stdio, or share `ket serve-http` over `POST /rpc`.
+- **Polyglot & Tauri-aware.** ket unifies TypeScript/TSX (Next.js App Router directives, `tsconfig.json` paths, opaque assets), Rust (`#[tauri::command]` + `rustc` witness runner), Svelte SFC (lossless markup & `<style>` CST), and Python into one semantic graph — catching cross-language Rust ↔ Svelte IPC breaks before `cargo tauri build`.
+- **Review changes together.** Auto-rebasing Preview Lenses (`preview:<slug>`) refresh automatically when `prod` advances, emit vendor-neutral deploy webhooks (`--webhook-url`), accept live preview URL callbacks (`POST /api/preview/deployment`), and promote cleanly from `dev` → `staging` → `prod`.
+- **Sign & verify releases offline.** `ket release sign` and `ket release verify` attest frozen Frontier snapshots using stateful SP 800-208 **LMS** Merkle signatures.
+- **Work with Git.** `ket git-export <src-dir> <git-dir>` exports any verified Frontier into a standard Git commit.
 
 ## Repository map
 
 | Path | What you’ll find |
 | --- | --- |
-| [src/demos/](src/demos/) | Runnable examples of concurrent edits, conflicts, and recovery |
-| [src/cli/ket.ts](src/cli/ket.ts) | Commands for reading, exporting, and serving TypeScript projects |
-| [src/core/](src/core/) | Code analysis, merging, verification, and previews |
-| [src/mcp/](src/mcp/) | Agent tools, HTTP server, and browser interface |
-| [src/tests/engine.test.ts](src/tests/engine.test.ts) | Integration tests |
-| [spec/KetSpec/](spec/KetSpec/) | Lean 4 models and proofs |
+| [crates/ket-core/](crates/ket-core/) | Semantic graph, Patch Algebra, Superpositions, Frontier Solver, Promotions/Previews & 500-trace Lean 4 oracle verifier |
+| [crates/ket-crypto/](crates/ket-crypto/) | CNSA 2.0 `ML-DSA-87` (FIPS 204), `SHA-512` hash-chained log, capability gate, taint excision, short-lived cert TTL/CRL & `LMS` (SP 800-208) release signing |
+| [crates/ket-lang/](crates/ket-lang/) | Pluggable lazy `LanguageRegistry`, `oxc_parser` TS/TSX + Next.js, Rust (`rustc`), Svelte SFC, Python & Tauri IPC bridge |
+| [crates/ket-daemon/](crates/ket-daemon/) | Shared HTTP/SSE/MCP daemon, 5-verb agent profile, preview deploy webhooks, durable `.ket/` store, IDE workspace loop & Git bridge |
+| [crates/ket-cli/](crates/ket-cli/) | Single static `ket` CLI binary |
+| [spec/KetSpec/](spec/KetSpec/) | Machine-checked Lean 4 formal specification (19 theorems) & compiled oracle |
+| [sample-app/](sample-app/) | Sample TypeScript app for quick testing |
+
+*(The earlier TypeScript prototype is preserved on the [`prototype-ts`](../../tree/prototype-ts) branch & tag.)*
 
 ## Under the hood
 
-- The [TypeScript binder](src/core/binder.ts) uses `ts.TypeChecker` to connect references to declarations. Stable IDs let ket follow them through renames and moves.
-- The separate [Python frontend](src/core/python-frontend.ts) uses Python’s `ast` module. The [migration demo](src/demos/scenario-11-cross-language-migration.ts) compares TypeScript and Python 3.14 implementations on the same inputs.
-- ket uses [ML-DSA-87 signatures](src/core/security.ts) to verify signed changes and [SHA-512 hashes](src/core/store.ts) to link consecutive log entries.
-- The Lean 4 proofs cover rules for combining edits, checking permissions, and removing failed changes. Integration tests compare the TypeScript implementation with a compiled version of the model.
+- **Zero-dependency native parsing:** TypeScript & TSX use `oxc_parser`; Rust, Svelte SFC, and Python adapters run in-process and only load when their file extensions are detected. Tier-2 external language plugins are verified by `SHA-512` digest before execution.
+- **Post-quantum security (CNSA 2.0):** Every change is signed with NIST FIPS 204 `ML-DSA-87`, chained with `SHA-512` in `.ket/log.jsonl`, gated by short-lived delegation certificates (TTL + CRL), and release-attested with stateful SP 800-208 `LMS` signatures.
+- **Formal verification:** [spec/KetSpec/](spec/KetSpec/) proves 19 theorems in Lean 4 covering Patch Algebra commutation, capability isolation, transitive taint-closure completeness, short-lived cert rejection, and subgraph dependency security. `cargo test --workspace` differentially tests the Rust implementation directly against the compiled Lean 4 oracle.
 
 ### Development checks
 
-Run `npm run typecheck` to check the TypeScript code.
-
-The full test suite also needs Git, Python available as `python`, and the Lean 4 toolchain with Lake. The tests currently expect the Windows executable at `spec/.lake/build/bin/spec-oracle.exe`. On Windows, build it before running the tests.
+Build the Lean 4 oracle first if you modify `spec/`:
 
 ```sh
-npm run spec:build
-npm test
+cd spec && lake build
+cd .. && cargo test --workspace
 ```
 
 ## License & Availability

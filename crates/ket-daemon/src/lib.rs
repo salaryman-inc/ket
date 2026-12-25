@@ -1,0 +1,250 @@
+pub mod server;
+pub mod workspace;
+
+pub use server::{serve_stdio, KetHttpDaemon};
+pub use workspace::{
+    export_frontier_to_git, init_ket_workspace, land_human_lens, open_human_lens, sync_human_lens,
+    HttpPreviewWebhookHook, KetWorkspaceServer, LocalLensManifest, McpProfile, PersistedKetConfig,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ket_crypto::{verify_lms_release_attestation, LmsReleaseKeyPair};
+    use serde_json::{json, Value};
+    use std::fs;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+
+    fn http_post(addr_url: &str, path: &str, body: &str) -> String {
+        let host_port = addr_url.strip_prefix("http://").unwrap();
+        let mut s = TcpStream::connect(host_port).unwrap();
+        let req = format!(
+            "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        out.split("\r\n\r\n").nth(1).unwrap_or("").to_string()
+    }
+
+    #[test]
+    fn full_rust_daemon_human_ide_loop_5verb_agent_persistence_git_export_and_lms_release() {
+        let sample_src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../sample-app/src");
+        let store_tmp = tempfile::tempdir().unwrap();
+        let ide_tmp = tempfile::tempdir().unwrap();
+        let git_tmp = tempfile::tempdir().unwrap();
+
+        let (cfg_path, key_path, _kp) = init_ket_workspace(store_tmp.path(), "human-dev").unwrap();
+        assert!(cfg_path.exists());
+        assert!(key_path.exists());
+
+        let mut ws = KetWorkspaceServer::new(
+            &sample_src,
+            Some(store_tmp.path().to_path_buf()),
+            McpProfile::Agent,
+        )
+        .unwrap();
+
+        // 5-verb agent profile exposes ONLY the 5 core verbs!
+        let tool_names: Vec<String> = ws
+            .get_tool_definitions()
+            .iter()
+            .filter_map(|t| t["name"].as_str().map(String::from))
+            .collect();
+        assert_eq!(
+            tool_names,
+            vec!["ket_explore", "ket_read", "ket_check", "ket_land", "ket_resolve"]
+        );
+
+        // Human opens local Lens, edits pricing.ts, and lands!
+        open_human_lens(&ws.registry, &ws.repo.graph, ide_tmp.path(), "F0").unwrap();
+        let pricing_path = ide_tmp.path().join("pricing.ts");
+        let mut p_text = fs::read_to_string(&pricing_path).unwrap();
+        p_text.push_str("\nexport function humanTip(c: MoneyCents): MoneyCents {\n  return Math.floor(c * 0.15);\n}\n");
+        fs::write(&pricing_path, p_text).unwrap();
+
+        let (landed, files, _f) =
+            land_human_lens(ide_tmp.path(), &mut ws, "human-dev", "Add humanTip from IDE").unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(landed.len(), 1);
+        // Zero-trust: server holds NO private key for human-dev!
+        assert!(!ws.keys.has_private_key("human-dev"));
+
+        // Agent reads & lands via `module::name` symbol alias!
+        let read_res = ws
+            .call_tool(
+                "ket_read",
+                &json!({ "actorId": "agent-5verb", "symbol": "pricing::computeTax" }),
+            )
+            .unwrap();
+        assert_eq!(read_res["nodeId"], "fn_pricing_computeTax");
+
+        let land_res = ws
+            .call_tool(
+                "ket_land",
+                &json!({
+                    "actorId": "agent-5verb",
+                    "symbol": "pricing::computeTax",
+                    "intent": "Rename computeTax -> calculateSalesTax",
+                    "code": "export function calculateSalesTax(subtotalCents: MoneyCents): MoneyCents { return Math.floor(subtotalCents * 0.0825); }"
+                }),
+            )
+            .unwrap();
+        assert_eq!(land_res["ok"], true);
+
+        // Sync human workspace: untouched orders.ts gets calculateSalesTax, locally dirty customers.ts is preserved!
+        let cust_path = ide_tmp.path().join("customers.ts");
+        let mut c_text = fs::read_to_string(&cust_path).unwrap();
+        c_text.push_str("\n// local wip\n");
+        fs::write(&cust_path, c_text).unwrap();
+
+        let (_updated, preserved) =
+            sync_human_lens(&ws.registry, &ws.repo.graph, ide_tmp.path(), &ws.repo.frontier_id())
+                .unwrap();
+        assert!(preserved.iter().any(|p| p == "customers.ts"));
+        assert!(fs::read_to_string(ide_tmp.path().join("orders.ts"))
+            .unwrap()
+            .contains("calculateSalesTax"));
+
+        // Issue #10: Sign & verify frozen LMS (SP 800-208) release attestation!
+        let mut lms = LmsReleaseKeyPair::generate("ket-prod-key").unwrap();
+        let att = ws.sign_release_snapshot(&mut lms, "v0.2.0").unwrap();
+        assert!(verify_lms_release_attestation(&lms.public, &att));
+
+        // Git bridge export into real Git commit!
+        let (sha, written, log_ok) = export_frontier_to_git(&ws, git_tmp.path()).unwrap();
+        assert!(sha.len() >= 40);
+        assert!(written >= 4);
+        assert!(log_ok);
+
+        // Persist & cold-restart server
+        ws.persist_all().unwrap();
+        drop(ws);
+
+        let mut ws2 = KetWorkspaceServer::new(
+            &sample_src,
+            Some(store_tmp.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+        let status = ws2.call_tool("ket_status", &json!({})).unwrap();
+        assert_eq!(status["logIntegrity"]["ok"], true);
+        assert!(status["logIntegrity"]["checkedEntries"].as_u64().unwrap() >= 2);
+    }
+
+    #[test]
+    fn http_daemon_and_vendor_neutral_preview_deploy_webhook_issue_9() {
+        let sample_src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../sample-app/src");
+        let store_tmp = tempfile::tempdir().unwrap();
+
+        // Spin up a local webhook receiver simulating KetHub / Vercel / CI
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let hook_addr = listener.local_addr().unwrap();
+        let received = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let rec_clone = received.clone();
+        let hook_thread = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                if let Ok(n) = stream.read(&mut buf) {
+                    let text = String::from_utf8_lossy(&buf[..n]);
+                    if let Some(body) = text.split("\r\n\r\n").nth(1) {
+                        if let Ok(v) = serde_json::from_str::<Value>(body) {
+                            rec_clone.lock().unwrap().push(v);
+                        }
+                    }
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+                }
+            }
+        });
+
+        let mut ws = KetWorkspaceServer::new(
+            &sample_src,
+            Some(store_tmp.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+        ws.add_deploy_webhook(format!("http://{hook_addr}/hook"));
+
+        let shared = Arc::new(Mutex::new(ws));
+        let mut daemon = KetHttpDaemon::start(shared.clone(), 0).unwrap();
+
+        // 1. Queue an edit and create a preview over HTTP JSON-RPC
+        let edit_resp: Value = serde_json::from_str(&http_post(
+            &daemon.addr,
+            "/rpc",
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "ket_edit",
+                    "arguments": {
+                        "actorId": "agent-http",
+                        "module": "pricing",
+                        "intent": "Preview promo helper",
+                        "solveMode": "queue",
+                        "code": "export function promoDeal(c: MoneyCents): MoneyCents { return Math.floor(c * 0.8); }"
+                    }
+                }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        let edit_payload: Value =
+            serde_json::from_str(edit_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        let pid = edit_payload["patchId"].as_str().unwrap().to_string();
+
+        let _ = http_post(
+            &daemon.addr,
+            "/rpc",
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "ket_preview_create",
+                    "arguments": {
+                        "slug": "promo-deal",
+                        "author": "agent-http",
+                        "baseEnv": "prod",
+                        "patchIds": [pid]
+                    }
+                }
+            })
+            .to_string(),
+        );
+
+        let _ = hook_thread.join();
+        let hooks = received.lock().unwrap();
+        assert_eq!(hooks.len(), 1, "Expected PreviewDeployWebhook to fire on preview create");
+        assert_eq!(hooks[0]["kind"], "created");
+        assert_eq!(hooks[0]["slug"], "promo-deal");
+
+        // 2. External deployer reports live HTTPS preview URL via POST /api/preview/deployment callback!
+        let cb_resp: Value = serde_json::from_str(&http_post(
+            &daemon.addr,
+            "/api/preview/deployment",
+            &json!({
+                "slug": "promo-deal",
+                "previewUrl": "https://promo-deal.preview.kethub.dev",
+                "status": "ready",
+                "message": "Built in 4.2s"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(cb_resp["ok"], true);
+        assert_eq!(
+            cb_resp["preview"]["previewUrl"],
+            "https://promo-deal.preview.kethub.dev"
+        );
+
+        daemon.stop();
+    }
+}

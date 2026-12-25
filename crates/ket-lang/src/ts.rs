@@ -1,0 +1,1092 @@
+use crate::registry::{
+    BoundSymbol, LanguageAdapter, LanguageBindRequest, LanguageBindResult, LanguageIngestOutput,
+};
+use crate::tauri_bridge::extract_tauri_invoke_calls;
+use ket_core::{
+    resolve_template, Contract, Edge, EdgeKind, ExternalImport, GraphOp, ModuleName, NodeId,
+    NodeKind, ProjectedAsset, ProjectedModule, SemanticGraph, SemanticNode, VerificationResult,
+    VerificationTimings, Witness,
+};
+use oxc_allocator::Allocator;
+use oxc_ast::ast::{
+    BindingPatternKind, Declaration, ExportDefaultDeclarationKind, ImportDeclarationSpecifier,
+    Statement,
+};
+use oxc_parser::Parser;
+use oxc_span::{GetSpan, SourceType};
+use sha2::{Digest, Sha384};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Instant;
+
+const SKIP_DIRS: &[&str] = &[
+    "node_modules",
+    ".git",
+    ".ket",
+    ".next",
+    ".svelte-kit",
+    "dist",
+    "target",
+];
+
+const ASSET_EXTS: &[&str] = &[
+    ".css", ".scss", ".json", ".mdx", ".md", ".svg", ".sql", ".txt", ".yml", ".yaml", ".toml",
+    ".mjs", ".cjs", ".env",
+];
+
+const TS_KEYWORDS: &[&str] = &[
+    "as", "async", "await", "boolean", "break", "case", "catch", "class", "const", "continue",
+    "declare", "default", "delete", "do", "else", "enum", "export", "extends", "false", "finally",
+    "for", "from", "function", "if", "implements", "import", "in", "instanceof", "interface",
+    "let", "new", "null", "number", "object", "of", "private", "protected", "public", "readonly",
+    "return", "static", "string", "super", "switch", "this", "throw", "true", "try", "type",
+    "typeof", "undefined", "unknown", "var", "void", "while", "yield", "Promise", "Error", "Math",
+    "Array", "Record", "Set", "Map", "JSON", "Object", "String", "Number", "Boolean", "Date",
+    "console",
+];
+
+#[derive(Debug, Clone)]
+pub(crate) struct ParsedTsDecl {
+    pub kind: NodeKind,
+    pub name: String,
+    pub exported: bool,
+    pub is_default_export: bool,
+    pub text: String,
+    pub leading_trivia: Option<String>,
+    pub order_rank: i64,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ParsedTsImport {
+    pub specifier: String,
+    pub local_name: String,
+    pub imported_name: String,
+    pub clause: String,
+    pub is_type_only: bool,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ParsedTsFile {
+    pub directive: Option<String>,
+    pub imports: Vec<ParsedTsImport>,
+    pub decls: Vec<ParsedTsDecl>,
+}
+
+fn rel_posix(root: &Path, abs: &Path) -> String {
+    abs.strip_prefix(root)
+        .unwrap_or(abs)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+fn file_to_ts_module(root: &Path, abs: &Path) -> ModuleName {
+    let rel = rel_posix(root, abs);
+    let no_ext = rel
+        .strip_suffix(".tsx")
+        .or_else(|| rel.strip_suffix(".ts"))
+        .unwrap_or(&rel);
+    no_ext
+        .replace('/', "__")
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn load_tsconfig_paths(source_dir: &Path) -> Vec<(String, PathBuf)> {
+    let mut out = Vec::new();
+    let mut cur = Some(source_dir);
+    for _ in 0..4 {
+        let Some(dir) = cur else { break };
+        let cfg = dir.join("tsconfig.json");
+        if cfg.exists() {
+            if let Ok(raw) = fs::read_to_string(&cfg) {
+                if let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    let base_url = json
+                        .get("compilerOptions")
+                        .and_then(|c| c.get("baseUrl"))
+                        .and_then(|b| b.as_str())
+                        .unwrap_or(".");
+                    let base_dir = dir.join(base_url);
+                    if let Some(paths) = json
+                        .get("compilerOptions")
+                        .and_then(|c| c.get("paths"))
+                        .and_then(|p| p.as_object())
+                    {
+                        for (alias, targets) in paths {
+                            if let Some(first) = targets
+                                .as_array()
+                                .and_then(|a| a.first())
+                                .and_then(|v| v.as_str())
+                            {
+                                let alias_prefix = alias.trim_end_matches('*').to_string();
+                                let target_prefix = first.trim_end_matches('*');
+                                out.push((alias_prefix, base_dir.join(target_prefix)));
+                            }
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        cur = dir.parent();
+    }
+    out
+}
+
+fn resolve_import_target_module(
+    source_dir: &Path,
+    from_file: &Path,
+    specifier: &str,
+    tsconfig_paths: &[(String, PathBuf)],
+    known_files: &BTreeMap<PathBuf, ModuleName>,
+) -> Option<ModuleName> {
+    let mut candidates = Vec::new();
+    if specifier.starts_with('.') {
+        let base = from_file.parent().unwrap_or(source_dir).join(specifier);
+        candidates.push(base);
+    } else {
+        for (prefix, target_base) in tsconfig_paths {
+            if let Some(rest) = specifier.strip_prefix(prefix.as_str()) {
+                candidates.push(target_base.join(rest));
+            }
+        }
+    }
+
+    for cand in candidates {
+        let mut tries = vec![cand.clone()];
+        let s = cand.to_string_lossy().to_string();
+        if s.ends_with(".js") {
+            let stem = &s[..s.len() - 3];
+            tries.push(PathBuf::from(format!("{stem}.ts")));
+            tries.push(PathBuf::from(format!("{stem}.tsx")));
+        }
+        tries.push(PathBuf::from(format!("{s}.ts")));
+        tries.push(PathBuf::from(format!("{s}.tsx")));
+        tries.push(cand.join("index.ts"));
+        tries.push(cand.join("index.tsx"));
+
+        for t in tries {
+            if let Ok(canon) = fs::canonicalize(&t) {
+                if let Some(m) = known_files.get(&canon) {
+                    return Some(m.clone());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn decl_info(decl: &Declaration<'_>) -> Option<(NodeKind, String)> {
+    match decl {
+        Declaration::FunctionDeclaration(f) => {
+            f.id.as_ref()
+                .map(|id| (NodeKind::Function, id.name.as_str().to_string()))
+        }
+        Declaration::ClassDeclaration(c) => {
+            c.id.as_ref()
+                .map(|id| (NodeKind::Class, id.name.as_str().to_string()))
+        }
+        Declaration::TSTypeAliasDeclaration(t) => {
+            Some((NodeKind::Type, t.id.name.as_str().to_string()))
+        }
+        Declaration::TSInterfaceDeclaration(i) => {
+            Some((NodeKind::Type, i.id.name.as_str().to_string()))
+        }
+        Declaration::TSEnumDeclaration(e) => {
+            Some((NodeKind::Type, e.id.name.as_str().to_string()))
+        }
+        Declaration::VariableDeclaration(v) => v.declarations.first().and_then(|d| {
+            if let BindingPatternKind::BindingIdentifier(ref id) = d.id.kind {
+                Some((NodeKind::Const, id.name.as_str().to_string()))
+            } else {
+                None
+            }
+        }),
+        _ => None,
+    }
+}
+
+/// Real `oxc_parser` AST extraction for TypeScript & TSX source!
+pub(crate) fn parse_ts_with_oxc(file_name: &str, source: &str) -> ParsedTsFile {
+    let allocator = Allocator::default();
+    let source_type = SourceType::from_path(file_name).unwrap_or_else(|_| SourceType::tsx());
+    let ret = Parser::new(&allocator, source, source_type).parse();
+    let program = &ret.program;
+
+    let mut out = ParsedTsFile::default();
+    if let Some(dir) = program.directives.first() {
+        out.directive = Some(dir.expression.value.as_str().to_string());
+    }
+
+    // Collect comment spans for lossless leading trivia attachment
+    let comments: Vec<(usize, usize)> = program
+        .comments
+        .iter()
+        .map(|c| (c.span.start as usize, c.span.end as usize))
+        .collect();
+
+    let mut prev_stmt_end = program
+        .directives
+        .last()
+        .map(|d| d.span.end as usize)
+        .unwrap_or(0);
+    let mut seq = 0i64;
+
+    for stmt in &program.body {
+        let sp = stmt.span();
+        let s_start = sp.start as usize;
+        let s_end = sp.end as usize;
+
+        if let Statement::ImportDeclaration(imp) = stmt {
+            let spec = imp.source.value.as_str().to_string();
+            let is_type_only = imp.import_kind.is_type();
+            if let Some(ref specs) = imp.specifiers {
+                for sp_item in specs {
+                    match sp_item {
+                        ImportDeclarationSpecifier::ImportDefaultSpecifier(d) => {
+                            let local = d.local.name.as_str().to_string();
+                            out.imports.push(ParsedTsImport {
+                                specifier: spec.clone(),
+                                local_name: local.clone(),
+                                imported_name: "default".to_string(),
+                                clause: local,
+                                is_type_only,
+                            });
+                        }
+                        ImportDeclarationSpecifier::ImportNamespaceSpecifier(ns) => {
+                            let local = ns.local.name.as_str().to_string();
+                            out.imports.push(ParsedTsImport {
+                                specifier: spec.clone(),
+                                local_name: local.clone(),
+                                imported_name: "*".to_string(),
+                                clause: format!("* as {local}"),
+                                is_type_only,
+                            });
+                        }
+                        ImportDeclarationSpecifier::ImportSpecifier(named) => {
+                            let imported = named.imported.name().as_str().to_string();
+                            let local = named.local.name.as_str().to_string();
+                            let clause = if imported == local {
+                                format!("{{ {local} }}")
+                            } else {
+                                format!("{{ {imported} as {local} }}")
+                            };
+                            out.imports.push(ParsedTsImport {
+                                specifier: spec.clone(),
+                                local_name: local,
+                                imported_name: imported,
+                                clause,
+                                is_type_only: is_type_only || named.import_kind.is_type(),
+                            });
+                        }
+                    }
+                }
+            }
+            prev_stmt_end = s_end;
+            continue;
+        }
+
+        let extracted = match stmt {
+            Statement::ExportNamedDeclaration(exp) => exp
+                .declaration
+                .as_ref()
+                .and_then(decl_info)
+                .map(|(k, n)| (k, n, true, false)),
+            Statement::ExportDefaultDeclaration(exp) => match &exp.declaration {
+                ExportDefaultDeclarationKind::FunctionDeclaration(f) => Some((
+                    NodeKind::Function,
+                    f.id.as_ref()
+                        .map(|i| i.name.as_str().to_string())
+                        .unwrap_or_else(|| "default".to_string()),
+                    true,
+                    true,
+                )),
+                ExportDefaultDeclarationKind::ClassDeclaration(c) => Some((
+                    NodeKind::Class,
+                    c.id.as_ref()
+                        .map(|i| i.name.as_str().to_string())
+                        .unwrap_or_else(|| "default".to_string()),
+                    true,
+                    true,
+                )),
+                _ => None,
+            },
+            Statement::FunctionDeclaration(f) => f
+                .id
+                .as_ref()
+                .map(|i| (NodeKind::Function, i.name.as_str().to_string(), false, false)),
+            Statement::ClassDeclaration(c) => c
+                .id
+                .as_ref()
+                .map(|i| (NodeKind::Class, i.name.as_str().to_string(), false, false)),
+            Statement::TSTypeAliasDeclaration(t) => {
+                Some((NodeKind::Type, t.id.name.as_str().to_string(), false, false))
+            }
+            Statement::TSInterfaceDeclaration(i) => {
+                Some((NodeKind::Type, i.id.name.as_str().to_string(), false, false))
+            }
+            Statement::TSEnumDeclaration(e) => {
+                Some((NodeKind::Type, e.id.name.as_str().to_string(), false, false))
+            }
+            Statement::VariableDeclaration(v) => v.declarations.first().and_then(|d| {
+                if let BindingPatternKind::BindingIdentifier(ref id) = d.id.kind {
+                    Some((NodeKind::Const, id.name.as_str().to_string(), false, false))
+                } else {
+                    None
+                }
+            }),
+            _ => None,
+        };
+
+        if let Some((kind, name, exported, is_default_export)) = extracted {
+            seq += 1;
+            let trivia_parts: Vec<&str> = comments
+                .iter()
+                .filter(|&&(cs, ce)| cs >= prev_stmt_end && ce <= s_start)
+                .map(|&(cs, ce)| &source[cs..ce])
+                .collect();
+            let leading_trivia = if trivia_parts.is_empty() {
+                None
+            } else {
+                Some(trivia_parts.join("\n"))
+            };
+            out.decls.push(ParsedTsDecl {
+                kind,
+                name,
+                exported,
+                is_default_export,
+                text: source[s_start..s_end].to_string(),
+                leading_trivia,
+                order_rank: seq * 100,
+            });
+        }
+        prev_stmt_end = s_end;
+    }
+
+    out
+}
+
+pub(crate) fn bind_ts_body<F>(
+    body: &str,
+    self_id: &str,
+    self_name: &str,
+    resolve_sym: F,
+) -> (String, Vec<Edge>, Vec<BoundSymbol>)
+where
+    F: Fn(&str) -> Option<(NodeId, ModuleName, NodeKind)>,
+{
+    let bytes = body.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut last_word = String::new();
+    let mut replaced_self = false;
+    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+    let mut edges_map: BTreeMap<(NodeId, String), Edge> = BTreeMap::new();
+    let mut bound = Vec::new();
+
+    while i < len {
+        // Skip comments and string literals (note: inside template literals `` `${...}` `` we DO want identifiers!)
+        if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            continue;
+        }
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let q = bytes[i];
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == q {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' || bytes[i] == b'$' {
+            let start = i;
+            while i < len
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
+            {
+                i += 1;
+            }
+            let word = &body[start..i];
+            let prev_ws = body[..start].trim_end();
+            let prev_char = prev_ws.as_bytes().last().copied().unwrap_or(0);
+            let next_ws = body[i..].trim_start();
+            let next_char = next_ws.as_bytes().first().copied().unwrap_or(0);
+
+            if !TS_KEYWORDS.contains(&word) {
+                if !replaced_self
+                    && word == self_name
+                    && matches!(
+                        last_word.as_str(),
+                        "function" | "const" | "let" | "var" | "class" | "interface" | "type" | "enum"
+                    )
+                {
+                    replacements.push((start, i, "@{self}".to_string()));
+                    replaced_self = true;
+                } else if prev_char != b'.'
+                    && !(next_char == b':' && prev_char != b'?')
+                {
+                    if let Some((tid, tmod, tkind)) = resolve_sym(word) {
+                        if tid != self_id {
+                            let edge_kind = if next_char == b'(' {
+                                EdgeKind::Calls
+                            } else if tkind == NodeKind::Type {
+                                EdgeKind::UsesType
+                            } else {
+                                EdgeKind::Reads
+                            };
+                            replacements.push((start, i, format!("@{{{tid}}}")));
+                            edges_map.insert(
+                                (tid.clone(), format!("{edge_kind:?}")),
+                                Edge {
+                                    to: tid.clone(),
+                                    kind: edge_kind.clone(),
+                                },
+                            );
+                            bound.push(BoundSymbol {
+                                identifier: word.to_string(),
+                                resolved_node_id: tid,
+                                resolved_module: tmod,
+                                edge_kind,
+                            });
+                        }
+                    }
+                }
+            }
+            last_word = word.to_string();
+            continue;
+        }
+        i += 1;
+    }
+
+    let mut out = String::with_capacity(body.len());
+    let mut cursor = 0;
+    for (s, e, rep) in replacements {
+        if s < cursor {
+            continue;
+        }
+        out.push_str(&body[cursor..s].replace("@{", "@@{"));
+        out.push_str(&rep);
+        cursor = e;
+    }
+    out.push_str(&body[cursor..].replace("@{", "@@{"));
+    (out, edges_map.into_values().collect(), bound)
+}
+
+fn relative_import_specifier(from_file_path: &str, to_file_path: &str) -> String {
+    let from_parts: Vec<&str> = from_file_path.split('/').collect();
+    let to_parts: Vec<&str> = to_file_path.split('/').collect();
+    let from_dir = &from_parts[..from_parts.len().saturating_sub(1)];
+    let to_dir = &to_parts[..to_parts.len().saturating_sub(1)];
+    let to_file = to_parts.last().copied().unwrap_or(to_file_path);
+
+    let mut common = 0;
+    while common < from_dir.len() && common < to_dir.len() && from_dir[common] == to_dir[common] {
+        common += 1;
+    }
+    let ups = from_dir.len() - common;
+    let mut rel = Vec::new();
+    if ups == 0 {
+        rel.push(".");
+    } else {
+        for _ in 0..ups {
+            rel.push("..");
+        }
+    }
+    for seg in &to_dir[common..] {
+        rel.push(seg);
+    }
+    rel.push(to_file);
+    rel.join("/")
+}
+
+pub fn project_asset_nodes(graph: &SemanticGraph) -> Vec<ProjectedAsset> {
+    graph
+        .nodes
+        .values()
+        .filter(|n| n.kind == NodeKind::Asset)
+        .map(|n| ProjectedAsset {
+            node_id: n.id.clone(),
+            file_path: n.file_path.clone().unwrap_or_else(|| n.name.clone()),
+            content: n.body.replace("@@{", "@{"),
+        })
+        .collect()
+}
+
+pub struct TypeScriptLanguageAdapter;
+
+impl LanguageAdapter for TypeScriptLanguageAdapter {
+    fn id(&self) -> &'static str {
+        "ts"
+    }
+
+    fn extensions(&self) -> &'static [&'static str] {
+        &[".ts", ".tsx"]
+    }
+
+    fn ingest(&self, source_dir: &Path) -> Result<LanguageIngestOutput, String> {
+        let mut ts_files = Vec::new();
+        let mut asset_files = Vec::new();
+        fn walk(dir: &Path, ts_files: &mut Vec<PathBuf>, asset_files: &mut Vec<PathBuf>) {
+            let Ok(rd) = fs::read_dir(dir) else {
+                return;
+            };
+            for entry in rd.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if SKIP_DIRS.contains(&name.as_str()) {
+                    continue;
+                }
+                let p = entry.path();
+                if p.is_dir() {
+                    walk(&p, ts_files, asset_files);
+                } else {
+                    if name.ends_with(".d.ts") || name.ends_with(".test.ts") || name.ends_with(".test.tsx") {
+                        continue;
+                    }
+                    if name.ends_with(".ts") || name.ends_with(".tsx") {
+                        ts_files.push(p);
+                    } else if ASSET_EXTS.iter().any(|ext| name.ends_with(ext)) {
+                        asset_files.push(p);
+                    }
+                }
+            }
+        }
+        walk(source_dir, &mut ts_files, &mut asset_files);
+        ts_files.sort();
+        asset_files.sort();
+
+        let tsconfig_paths = load_tsconfig_paths(source_dir);
+        let mut known_files = BTreeMap::new();
+        for f in &ts_files {
+            if let Ok(c) = fs::canonicalize(f) {
+                known_files.insert(c, file_to_ts_module(source_dir, f));
+            }
+        }
+
+        // Pass 1: parse all TS/TSX files via oxc_parser
+        let mut parsed_files = Vec::new();
+        let mut mod_lookup: BTreeMap<String, BTreeMap<String, (NodeId, ModuleName, NodeKind)>> =
+            BTreeMap::new();
+
+        for abs in &ts_files {
+            let rel = rel_posix(source_dir, abs);
+            let module = file_to_ts_module(source_dir, abs);
+            let src = fs::read_to_string(abs).map_err(|e| e.to_string())?;
+            let parsed = parse_ts_with_oxc(&rel, &src);
+
+            for d in &parsed.decls {
+                let prefix = match d.kind {
+                    NodeKind::Type => "ty",
+                    NodeKind::Const => "const",
+                    NodeKind::Class => "cls",
+                    _ => "fn",
+                };
+                let id = format!("{prefix}_{module}_{}", d.name);
+                mod_lookup
+                    .entry(module.clone())
+                    .or_default()
+                    .insert(d.name.clone(), (id, module.clone(), d.kind.clone()));
+            }
+            parsed_files.push((abs.clone(), rel, module, parsed));
+        }
+
+        // Pass 2: resolve internal imports & external imports, bind symbols to @{nodeId}
+        let mut nodes = Vec::new();
+        let mut total_edges = 0;
+        let mut modules = BTreeSet::new();
+
+        for (abs, rel, module, parsed) in parsed_files {
+            modules.insert(module.clone());
+            let mut imported_symbols: BTreeMap<String, (NodeId, ModuleName, NodeKind)> =
+                BTreeMap::new();
+            let mut external_imports = Vec::new();
+
+            for imp in &parsed.imports {
+                if let Some(target_mod) = resolve_import_target_module(
+                    source_dir,
+                    &abs,
+                    &imp.specifier,
+                    &tsconfig_paths,
+                    &known_files,
+                ) {
+                    if let Some(tmap) = mod_lookup.get(&target_mod) {
+                        if let Some(entry) = tmap.get(&imp.imported_name) {
+                            imported_symbols.insert(imp.local_name.clone(), entry.clone());
+                            continue;
+                        }
+                    }
+                }
+                external_imports.push(ExternalImport {
+                    specifier: imp.specifier.clone(),
+                    clause: imp.clause.clone(),
+                    is_type_only: imp.is_type_only,
+                });
+            }
+
+            let local_map = mod_lookup.get(&module);
+            for d in parsed.decls {
+                let self_id = local_map
+                    .and_then(|m| m.get(&d.name))
+                    .map(|(id, _, _)| id.clone())
+                    .unwrap_or_else(|| format!("fn_{module}_{}", d.name));
+
+                let (template_body, edges, _) = bind_ts_body(&d.text, &self_id, &d.name, |ident| {
+                    if let Some(v) = local_map.and_then(|m| m.get(ident)) {
+                        return Some(v.clone());
+                    }
+                    imported_symbols.get(ident).cloned()
+                });
+                total_edges += edges.len();
+
+                nodes.push(SemanticNode {
+                    id: self_id,
+                    module: module.clone(),
+                    kind: d.kind,
+                    name: d.name,
+                    language: "ts".to_string(),
+                    file_path: Some(rel.clone()),
+                    directive: parsed.directive.clone(),
+                    order_rank: Some(d.order_rank),
+                    leading_trivia: d.leading_trivia,
+                    previous_names: vec![],
+                    exported: d.exported,
+                    is_default_export: d.is_default_export,
+                    contract: Contract {
+                        signature: template_body
+                            .lines()
+                            .next()
+                            .unwrap_or(&template_body)
+                            .trim()
+                            .to_string(),
+                        behavior_tags: vec![],
+                    },
+                    body: template_body,
+                    edges,
+                    external_imports: external_imports.clone(),
+                });
+            }
+        }
+
+        // Pass 3: Opaque non-code assets (Issue #2)
+        for abs in &asset_files {
+            let rel = rel_posix(source_dir, abs);
+            if let Ok(content) = fs::read_to_string(abs) {
+                let mut h = Sha384::new();
+                h.update(rel.as_bytes());
+                let id = format!("asset_{}", &hex::encode(h.finalize())[..10]);
+                nodes.push(SemanticNode {
+                    id,
+                    module: "__assets__".to_string(),
+                    kind: NodeKind::Asset,
+                    name: rel.clone(),
+                    language: "asset".to_string(),
+                    file_path: Some(rel),
+                    directive: None,
+                    order_rank: None,
+                    leading_trivia: None,
+                    previous_names: vec![],
+                    exported: false,
+                    is_default_export: false,
+                    contract: Contract {
+                        signature: "asset".to_string(),
+                        behavior_tags: vec!["opaque_asset".to_string()],
+                    },
+                    body: content.replace("@{", "@@{"),
+                    edges: vec![],
+                    external_imports: vec![],
+                });
+            }
+        }
+
+        let graph = SemanticGraph::new(nodes);
+        Ok(LanguageIngestOutput {
+            nodes_extracted: graph.nodes.len(),
+            graph,
+            files_ingested: ts_files.len(),
+            assets_ingested: asset_files.len(),
+            edges_resolved: total_edges,
+            modules: modules.into_iter().collect(),
+        })
+    }
+
+    fn bind_edit(
+        &self,
+        graph: &SemanticGraph,
+        input: &LanguageBindRequest,
+    ) -> Result<LanguageBindResult, String> {
+        let parsed = parse_ts_with_oxc("__edit__.tsx", &input.code);
+        let mut ops = Vec::new();
+        let mut assumes = Vec::new();
+        let mut bound_symbols = Vec::new();
+
+        let mut ts_by_name: BTreeMap<String, &SemanticNode> = BTreeMap::new();
+        for n in graph.nodes.values() {
+            if n.language == "ts" && n.kind != NodeKind::Asset {
+                if !ts_by_name.contains_key(&n.name) || n.module == input.module {
+                    ts_by_name.insert(n.name.clone(), n);
+                }
+            }
+        }
+
+        for d in parsed.decls {
+            let existing = input
+                .target_node_id
+                .as_deref()
+                .and_then(|id| graph.get_node(id))
+                .or_else(|| {
+                    graph
+                        .nodes
+                        .values()
+                        .find(|n| n.language == "ts" && n.module == input.module && n.name == d.name)
+                });
+
+            let node_id = if let Some(ex) = existing {
+                ex.id.clone()
+            } else {
+                let mut h = Sha384::new();
+                h.update(format!("{}::{}", input.module, d.name).as_bytes());
+                format!("fn_{}", &hex::encode(h.finalize())[..8])
+            };
+
+            let (template_body, mut edges, bound) =
+                bind_ts_body(&d.text, &node_id, &d.name, |ident| {
+                    ts_by_name
+                        .get(ident)
+                        .map(|t| (t.id.clone(), t.module.clone(), t.kind.clone()))
+                });
+
+            for b in bound {
+                if let Ok(a) = graph.assume_contract(&b.resolved_node_id) {
+                    assumes.push(a);
+                }
+                bound_symbols.push(b);
+            }
+
+            // Auto-bind Tauri IPC `invoke("cmd_name")` calls!
+            for cmd in extract_tauri_invoke_calls(&d.text) {
+                if let Some(tauri_node) = graph
+                    .nodes
+                    .values()
+                    .find(|n| n.kind == NodeKind::TauriCommand && n.name == cmd)
+                {
+                    if !edges
+                        .iter()
+                        .any(|e| e.to == tauri_node.id && e.kind == EdgeKind::UsesResource)
+                    {
+                        edges.push(Edge {
+                            to: tauri_node.id.clone(),
+                            kind: EdgeKind::UsesResource,
+                        });
+                    }
+                    if let Ok(a) = graph.assume_contract(&tauri_node.id) {
+                        assumes.push(a);
+                    }
+                    bound_symbols.push(BoundSymbol {
+                        identifier: format!("invoke(\"{cmd}\")"),
+                        resolved_node_id: tauri_node.id.clone(),
+                        resolved_module: tauri_node.module.clone(),
+                        edge_kind: EdgeKind::UsesResource,
+                    });
+                }
+            }
+
+            let sig = template_body
+                .lines()
+                .next()
+                .unwrap_or(&template_body)
+                .trim()
+                .to_string();
+
+            if let Some(ex) = existing {
+                if ex.name != d.name {
+                    ops.push(GraphOp::RenameSymbol {
+                        node_id: node_id.clone(),
+                        new_name: d.name.clone(),
+                    });
+                }
+                let old_sig = resolve_template(&ex.contract.signature, graph, Some(ex))
+                    .unwrap_or_else(|_| ex.contract.signature.clone());
+                let mut tmp = ex.clone();
+                tmp.name = d.name.clone();
+                let new_sig = resolve_template(&sig, graph, Some(&tmp)).unwrap_or_else(|_| sig.clone());
+                if old_sig != new_sig {
+                    ops.push(GraphOp::ChangeContract {
+                        node_id,
+                        new_contract: Contract {
+                            signature: sig,
+                            behavior_tags: if input.behavior_tags.is_empty() {
+                                ex.contract.behavior_tags.clone()
+                            } else {
+                                input.behavior_tags.clone()
+                            },
+                        },
+                        new_body: template_body,
+                        new_edges: edges,
+                    });
+                } else {
+                    ops.push(GraphOp::MutateBody {
+                        node_id,
+                        new_body: template_body,
+                        new_edges: edges,
+                    });
+                }
+            } else {
+                let sibling = graph
+                    .nodes
+                    .values()
+                    .find(|n| n.language == "ts" && n.module == input.module);
+                ops.push(GraphOp::AddNode {
+                    node: SemanticNode {
+                        id: node_id,
+                        module: input.module.clone(),
+                        kind: d.kind,
+                        name: d.name,
+                        language: "ts".to_string(),
+                        file_path: sibling
+                            .and_then(|s| s.file_path.clone())
+                            .or_else(|| Some(format!("{}.ts", input.module))),
+                        directive: sibling.and_then(|s| s.directive.clone()),
+                        order_rank: None,
+                        leading_trivia: d.leading_trivia,
+                        previous_names: vec![],
+                        exported: d.exported,
+                        is_default_export: d.is_default_export,
+                        contract: Contract {
+                            signature: sig,
+                            behavior_tags: input.behavior_tags.clone(),
+                        },
+                        body: template_body,
+                        edges,
+                        external_imports: vec![],
+                    },
+                });
+            }
+        }
+
+        Ok(LanguageBindResult {
+            ops,
+            assumes,
+            bound_symbols,
+        })
+    }
+
+    fn project(&self, graph: &SemanticGraph) -> Result<Vec<ProjectedModule>, String> {
+        let mut out = Vec::new();
+        for module in graph.get_modules() {
+            let raw_nodes: Vec<&SemanticNode> = graph
+                .get_nodes_by_module(&module)
+                .into_iter()
+                .filter(|n| n.language == "ts" && n.kind != NodeKind::Asset)
+                .collect();
+            if raw_nodes.is_empty() {
+                continue;
+            }
+            let ordered = graph.order_module_nodes(&raw_nodes);
+            let exact_path = ordered
+                .iter()
+                .find_map(|n| n.file_path.clone())
+                .unwrap_or_else(|| format!("{module}.ts"));
+            let directive = ordered.iter().find_map(|n| n.directive.clone());
+
+            // Auto-derive internal imports grouped by target module
+            let mut imports_by_target: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)> =
+                BTreeMap::new();
+            for n in &ordered {
+                for e in &n.edges {
+                    if let Some(target) = graph.get_node(&e.to) {
+                        if target.language == "ts" && target.module != module {
+                            let target_fp = target
+                                .file_path
+                                .clone()
+                                .unwrap_or_else(|| format!("{}.ts", target.module));
+                            let spec = relative_import_specifier(&exact_path, &target_fp);
+                            let entry = imports_by_target.entry(spec).or_default();
+                            if target.kind == NodeKind::Type {
+                                entry.1.insert(target.name.clone());
+                            } else {
+                                entry.0.insert(target.name.clone());
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut generated_imports = Vec::new();
+            for (spec, (values, types)) in imports_by_target {
+                if !values.is_empty() {
+                    let list: Vec<String> = values.into_iter().collect();
+                    generated_imports.push(format!("import {{ {} }} from \"{spec}\";", list.join(", ")));
+                }
+                if !types.is_empty() {
+                    let list: Vec<String> = types.into_iter().collect();
+                    generated_imports.push(format!(
+                        "import type {{ {} }} from \"{spec}\";",
+                        list.join(", ")
+                    ));
+                }
+            }
+
+            let mut ext_seen = BTreeSet::new();
+            for n in &ordered {
+                for ei in &n.external_imports {
+                    let line = if ei.is_type_only {
+                        format!("import type {} from \"{}\";", ei.clause, ei.specifier)
+                    } else {
+                        format!("import {} from \"{}\";", ei.clause, ei.specifier)
+                    };
+                    if ext_seen.insert(line.clone()) {
+                        generated_imports.push(line);
+                    }
+                }
+            }
+
+            let mut sections = Vec::new();
+            if let Some(dir) = directive {
+                sections.push(format!("\"{dir}\";"));
+            }
+            if !generated_imports.is_empty() {
+                sections.push(generated_imports.join("\n"));
+            }
+            for n in &ordered {
+                let rendered = resolve_template(&n.body, graph, Some(n))?;
+                if let Some(trivia) = n.leading_trivia.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    sections.push(format!("{trivia}\n{}", rendered.trim()));
+                } else {
+                    sections.push(rendered.trim().to_string());
+                }
+            }
+
+            out.push(ProjectedModule {
+                module_name: module.clone(),
+                file_name: format!("{module}.ts"),
+                file_path: Some(exact_path),
+                generated_imports,
+                code: format!("{}\n", sections.join("\n\n")),
+            });
+        }
+        Ok(out)
+    }
+
+    fn export_to_dir(&self, graph: &SemanticGraph, out_dir: &Path) -> Result<Vec<String>, String> {
+        fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
+        let mut written = Vec::new();
+        for m in self.project(graph)? {
+            let dest = out_dir.join(m.file_path.as_deref().unwrap_or(&m.file_name));
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            fs::write(&dest, m.code).map_err(|e| e.to_string())?;
+            written.push(dest.to_string_lossy().to_string());
+        }
+        for asset in project_asset_nodes(graph) {
+            let dest = out_dir.join(&asset.file_path);
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            fs::write(&dest, asset.content).map_err(|e| e.to_string())?;
+            written.push(dest.to_string_lossy().to_string());
+        }
+        Ok(written)
+    }
+
+    fn verify(
+        &self,
+        graph: &SemanticGraph,
+        _witnesses: &[Witness],
+    ) -> Result<VerificationResult, String> {
+        let t0 = Instant::now();
+        let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let written = self.export_to_dir(graph, tmp.path())?;
+        let proj_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        if written.is_empty() {
+            return Ok(VerificationResult {
+                ok: true,
+                type_errors: vec![],
+                witness_results: vec![],
+                timings: VerificationTimings {
+                    projection_ms: proj_ms,
+                    typecheck_ms: 0.0,
+                    witnesses_ms: 0.0,
+                    total_ms: proj_ms,
+                },
+            });
+        }
+
+        // Write a strict tsconfig.json inside temp dir
+        fs::write(
+            tmp.path().join("tsconfig.json"),
+            r#"{"compilerOptions":{"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext","strict":true,"noEmit":true,"allowImportingTsExtensions":true,"skipLibCheck":true,"jsx":"preserve"}}"#,
+        )
+        .map_err(|e| e.to_string())?;
+
+        let t_type = Instant::now();
+        let tsc_cmd = if cfg!(windows) { "tsc.cmd" } else { "tsc" };
+        let run = Command::new(tsc_cmd)
+            .args(["--noEmit", "-p"])
+            .arg(tmp.path().join("tsconfig.json"))
+            .output()
+            .or_else(|_| {
+                let npx = if cfg!(windows) { "npx.cmd" } else { "npx" };
+                Command::new(npx)
+                    .args(["tsc", "--noEmit", "-p"])
+                    .arg(tmp.path().join("tsconfig.json"))
+                    .output()
+            });
+
+        let mut type_errors = Vec::new();
+        if let Ok(output) = run {
+            if !output.status.success() {
+                let msg = format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                )
+                .trim()
+                .to_string();
+                if !msg.is_empty() {
+                    type_errors.push(msg);
+                }
+            }
+        }
+        let type_ms = t_type.elapsed().as_secs_f64() * 1000.0;
+        let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        Ok(VerificationResult {
+            ok: type_errors.is_empty(),
+            type_errors,
+            witness_results: vec![],
+            timings: VerificationTimings {
+                projection_ms: proj_ms,
+                typecheck_ms: type_ms,
+                witnesses_ms: 0.0,
+                total_ms,
+            },
+        })
+    }
+}

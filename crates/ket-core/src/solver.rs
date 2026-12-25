@@ -1,0 +1,292 @@
+use crate::algebra::apply_patch_set;
+use crate::graph::SemanticGraph;
+use crate::types::{
+    Assumption, CausalConflict, CausalPatch, ComponentOutcome, ComponentReport, FrontierId,
+    NodeId, PatchId, SolveReport, SuperpositionNode, VerificationResult, Witness,
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub type VerifyFn<'a> = &'a dyn Fn(&SemanticGraph, &[Witness]) -> VerificationResult;
+
+#[derive(Debug, Clone)]
+pub struct KetRepo {
+    pub frontier_index: usize,
+    pub graph: SemanticGraph,
+    pub pending_patches: Vec<CausalPatch>,
+    pub landed_patches: Vec<CausalPatch>,
+    pub active_superpositions: Vec<SuperpositionNode>,
+    pub active_causal_conflicts: Vec<CausalConflict>,
+    pub registered_witnesses: Vec<Witness>,
+}
+
+impl KetRepo {
+    pub fn new(initial_graph: SemanticGraph, baseline_witnesses: Vec<Witness>) -> Self {
+        Self {
+            frontier_index: 0,
+            graph: initial_graph,
+            pending_patches: Vec::new(),
+            landed_patches: Vec::new(),
+            active_superpositions: Vec::new(),
+            active_causal_conflicts: Vec::new(),
+            registered_witnesses: baseline_witnesses,
+        }
+    }
+
+    pub fn frontier_id(&self) -> FrontierId {
+        format!("F{}", self.frontier_index)
+    }
+
+    pub fn submit_patch(&mut self, patch: CausalPatch) {
+        self.pending_patches.push(patch);
+    }
+
+    pub fn withdraw_patch(&mut self, patch_id: &str) -> bool {
+        let before = self.pending_patches.len();
+        self.pending_patches.retain(|p| p.id != patch_id);
+        self.pending_patches.len() < before
+    }
+
+    /// Partition pending patches into independent connected components by touched/assumed nodes.
+    fn partition_components(patches: &[CausalPatch]) -> Vec<Vec<CausalPatch>> {
+        if patches.is_empty() {
+            return Vec::new();
+        }
+        let n = patches.len();
+        let mut parent: Vec<usize> = (0..n).collect();
+        fn find(parent: &mut [usize], mut x: usize) -> usize {
+            while parent[x] != x {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            x
+        }
+        fn union(parent: &mut [usize], a: usize, b: usize) {
+            let ra = find(parent, a);
+            let rb = find(parent, b);
+            if ra != rb {
+                parent[rb] = ra;
+            }
+        }
+
+        let mut node_to_patches: BTreeMap<NodeId, Vec<usize>> = BTreeMap::new();
+        let mut patch_id_to_idx: BTreeMap<&str, usize> = BTreeMap::new();
+        for (idx, p) in patches.iter().enumerate() {
+            patch_id_to_idx.insert(p.id.as_str(), idx);
+            let mut touched = BTreeSet::new();
+            for op in &p.mutates {
+                touched.insert(op.target_node_id().to_string());
+            }
+            for a in &p.assumes {
+                match a {
+                    Assumption::Contract { node_id, .. }
+                    | Assumption::BehaviorTag { node_id, .. } => {
+                        touched.insert(node_id.clone());
+                    }
+                    Assumption::Query { target, .. } => {
+                        touched.insert(format!("query:{target}"));
+                    }
+                }
+            }
+            for nid in touched {
+                node_to_patches.entry(nid).or_default().push(idx);
+            }
+        }
+
+        for group in node_to_patches.values() {
+            for w in group.windows(2) {
+                union(&mut parent, w[0], w[1]);
+            }
+        }
+
+        // Union superseding ResolveSuperposition patches with their superseded patches
+        for (idx, p) in patches.iter().enumerate() {
+            for op in &p.mutates {
+                if let crate::types::GraphOp::ResolveSuperposition { supersedes, .. } = op {
+                    for sid in supersedes {
+                        if let Some(&other_idx) = patch_id_to_idx.get(sid.as_str()) {
+                            union(&mut parent, idx, other_idx);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut groups: BTreeMap<usize, Vec<CausalPatch>> = BTreeMap::new();
+        for (idx, p) in patches.iter().enumerate() {
+            let root = find(&mut parent, idx);
+            groups.entry(root).or_default().push(p.clone());
+        }
+        groups.into_values().collect()
+    }
+
+    /// Solve all queued pending patches component-by-component.
+    /// Clean components advance immediately even if another component has a Superposition or CausalConflict!
+    pub fn solve(&mut self, verifier: Option<VerifyFn<'_>>) -> SolveReport {
+        let previous_frontier = self.frontier_id();
+        let components = Self::partition_components(&self.pending_patches);
+        let mut advanced_all: Vec<PatchId> = Vec::new();
+        let mut still_pending: Vec<CausalPatch> = Vec::new();
+        let mut component_reports: Vec<ComponentReport> = Vec::new();
+        let mut next_superpositions: Vec<SuperpositionNode> = Vec::new();
+        let mut next_causal_conflicts: Vec<CausalConflict> = Vec::new();
+
+        for comp in components {
+            let comp_ids: Vec<PatchId> = comp.iter().map(|p| p.id.clone()).collect();
+            let res = apply_patch_set(&self.graph, &comp);
+
+            if !res.structural_conflicts.is_empty() {
+                still_pending.extend(comp);
+                component_reports.push(ComponentReport {
+                    patch_ids: comp_ids.clone(),
+                    outcome: ComponentOutcome::StructuralConflict,
+                    advanced_patch_ids: vec![],
+                    held_patch_ids: comp_ids,
+                    superpositions: vec![],
+                    causal_conflicts: vec![],
+                    structural_conflicts: res.structural_conflicts,
+                    verification: None,
+                    notes: vec!["Held due to structural conflict".to_string()],
+                });
+                continue;
+            }
+
+            if !res.superpositions.is_empty() {
+                next_superpositions.extend(res.superpositions.clone());
+                still_pending.extend(comp);
+                component_reports.push(ComponentReport {
+                    patch_ids: comp_ids.clone(),
+                    outcome: ComponentOutcome::Superposition,
+                    advanced_patch_ids: vec![],
+                    held_patch_ids: comp_ids,
+                    superpositions: res.superpositions,
+                    causal_conflicts: res.causal_conflicts,
+                    structural_conflicts: vec![],
+                    verification: None,
+                    notes: vec!["Formed explicit A ⊕ B superposition awaiting resolution".to_string()],
+                });
+                continue;
+            }
+
+            if !res.causal_conflicts.is_empty() {
+                // Partial advancement: advance patches NOT implicated as conflicted, hold conflicted ones!
+                let conflicted_ids: BTreeSet<PatchId> =
+                    res.causal_conflicts.iter().map(|c| c.patch_id.clone()).collect();
+                let clean_subset: Vec<CausalPatch> = comp
+                    .iter()
+                    .filter(|p| !conflicted_ids.contains(&p.id))
+                    .cloned()
+                    .collect();
+                let held_subset: Vec<CausalPatch> = comp
+                    .iter()
+                    .filter(|p| conflicted_ids.contains(&p.id))
+                    .cloned()
+                    .collect();
+
+                if !clean_subset.is_empty() {
+                    let clean_res = apply_patch_set(&self.graph, &clean_subset);
+                    let mut combined_w = self.registered_witnesses.clone();
+                    for p in &clean_subset {
+                        combined_w.extend(p.witnesses.clone());
+                    }
+                    let ver = verifier.map(|v| v(&clean_res.graph, &combined_w));
+                    if ver.as_ref().map(|v| v.ok).unwrap_or(true) {
+                        self.graph = clean_res.graph;
+                        for p in &clean_subset {
+                            self.registered_witnesses.extend(p.witnesses.clone());
+                            self.landed_patches.push(p.clone());
+                            advanced_all.push(p.id.clone());
+                        }
+                        still_pending.extend(held_subset.clone());
+                        next_causal_conflicts.extend(res.causal_conflicts.clone());
+                        component_reports.push(ComponentReport {
+                            patch_ids: comp_ids,
+                            outcome: ComponentOutcome::PartialAdvanced,
+                            advanced_patch_ids: clean_subset.iter().map(|p| p.id.clone()).collect(),
+                            held_patch_ids: held_subset.iter().map(|p| p.id.clone()).collect(),
+                            superpositions: vec![],
+                            causal_conflicts: res.causal_conflicts,
+                            structural_conflicts: vec![],
+                            verification: ver,
+                            notes: vec!["Clean patches advanced; conflicted patches held".to_string()],
+                        });
+                        continue;
+                    }
+                }
+
+                next_causal_conflicts.extend(res.causal_conflicts.clone());
+                still_pending.extend(comp);
+                component_reports.push(ComponentReport {
+                    patch_ids: comp_ids.clone(),
+                    outcome: ComponentOutcome::CausalConflict,
+                    advanced_patch_ids: vec![],
+                    held_patch_ids: comp_ids,
+                    superpositions: vec![],
+                    causal_conflicts: res.causal_conflicts,
+                    structural_conflicts: vec![],
+                    verification: None,
+                    notes: vec!["Held due to causal assumption conflict".to_string()],
+                });
+                continue;
+            }
+
+            // Clean component: run optional verifier + combined witnesses
+            let mut combined_witnesses = self.registered_witnesses.clone();
+            for p in &comp {
+                combined_witnesses.extend(p.witnesses.clone());
+            }
+            let ver = verifier.map(|v| v(&res.graph, &combined_witnesses));
+            if let Some(ref vr) = ver {
+                if !vr.ok {
+                    still_pending.extend(comp);
+                    component_reports.push(ComponentReport {
+                        patch_ids: comp_ids.clone(),
+                        outcome: ComponentOutcome::VerificationFailed,
+                        advanced_patch_ids: vec![],
+                        held_patch_ids: comp_ids,
+                        superpositions: vec![],
+                        causal_conflicts: vec![],
+                        structural_conflicts: vec![],
+                        verification: ver,
+                        notes: vec!["Held: typecheck or behavioral witness failed".to_string()],
+                    });
+                    continue;
+                }
+            }
+
+            self.graph = res.graph;
+            for p in &comp {
+                self.registered_witnesses.extend(p.witnesses.clone());
+                self.landed_patches.push(p.clone());
+                advanced_all.push(p.id.clone());
+            }
+            component_reports.push(ComponentReport {
+                patch_ids: comp_ids.clone(),
+                outcome: ComponentOutcome::Advanced,
+                advanced_patch_ids: comp_ids,
+                held_patch_ids: vec![],
+                superpositions: vec![],
+                causal_conflicts: vec![],
+                structural_conflicts: vec![],
+                verification: ver,
+                notes: vec!["Collapsed cleanly into Frontier".to_string()],
+            });
+        }
+
+        if !advanced_all.is_empty() {
+            self.frontier_index += 1;
+        }
+        self.pending_patches = still_pending;
+        self.active_superpositions = next_superpositions.clone();
+        self.active_causal_conflicts = next_causal_conflicts.clone();
+
+        SolveReport {
+            previous_frontier,
+            new_frontier: self.frontier_id(),
+            advanced_patch_ids: advanced_all,
+            still_pending_patch_ids: self.pending_patches.iter().map(|p| p.id.clone()).collect(),
+            components: component_reports,
+            active_superpositions: next_superpositions,
+            active_causal_conflicts: next_causal_conflicts,
+        }
+    }
+}

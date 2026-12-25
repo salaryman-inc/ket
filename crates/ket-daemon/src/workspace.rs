@@ -1,0 +1,1068 @@
+use ket_core::{
+    ActorType, CausalPatch, EnvironmentManager, FinalityController, FrontierId, GraphOp, KetRepo,
+    MetricsTracker, NarrativeEntry, NarrativeLedger, NodeId, PersistedEnvState,
+    PreviewDeployEvent, PreviewDeployHook, PreviewDeployStatus, Principal, SemanticGraph,
+};
+use ket_crypto::{
+    authorize_patch, partition_for_excision, sign_patch, verify_patch_signature, ActorKeyPair,
+    AuthDecision, CapabilityPolicy, KeyRegistry, LmsReleaseAttestation, LmsReleaseKeyPair,
+    PatchLogStore, ReleaseManifest,
+};
+use ket_lang::{
+    create_default_language_registry, LanguageBindRequest, LanguageRegistry,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha512};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::Write;
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpProfile {
+    Full,
+    Agent,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedKetConfig {
+    pub version: u32,
+    pub domain: String,
+    pub policies: BTreeMap<String, CapabilityPolicy>,
+    pub public_keys: BTreeMap<String, String>,
+    #[serde(default)]
+    pub deploy_webhook_urls: Vec<String>,
+}
+
+/// Issue #9: Vendor-neutral HTTP POST Preview Deploy Webhook dispatcher.
+pub struct HttpPreviewWebhookHook {
+    pub urls: Arc<Mutex<Vec<String>>>,
+}
+
+impl PreviewDeployHook for HttpPreviewWebhookHook {
+    fn on_preview_event(&self, event: &PreviewDeployEvent) {
+        let urls = self.urls.lock().unwrap().clone();
+        let body = serde_json::to_string(event).unwrap_or_default();
+        for url in urls {
+            let _ = post_json_best_effort(&url, &body);
+        }
+    }
+}
+
+fn post_json_best_effort(url: &str, body: &str) -> Result<(), String> {
+    let stripped = url
+        .strip_prefix("http://")
+        .ok_or_else(|| "Only http:// supported for built-in webhook POST".to_string())?;
+    let (host_port, path) = match stripped.find('/') {
+        Some(idx) => (&stripped[..idx], &stripped[idx..]),
+        None => (stripped, "/"),
+    };
+    let mut stream = TcpStream::connect(host_port).map_err(|e| e.to_string())?;
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub struct KetWorkspaceServer {
+    pub source_dir: PathBuf,
+    pub store_root: PathBuf,
+    pub profile: McpProfile,
+    pub registry: LanguageRegistry,
+    pub repo: KetRepo,
+    pub envs: EnvironmentManager,
+    pub keys: KeyRegistry,
+    pub policies: BTreeMap<String, CapabilityPolicy>,
+    pub log: PatchLogStore,
+    pub finality: FinalityController,
+    pub narrative: NarrativeLedger,
+    pub metrics: MetricsTracker,
+    pub deploy_webhook_urls: Arc<Mutex<Vec<String>>>,
+    patch_counter: usize,
+    read_tracking: BTreeMap<String, BTreeSet<NodeId>>,
+    pub sse_events: Vec<String>,
+}
+
+impl KetWorkspaceServer {
+    pub fn new(
+        source_dir: impl AsRef<Path>,
+        store_root: Option<PathBuf>,
+        profile: McpProfile,
+    ) -> Result<Self, String> {
+        let source_dir = source_dir.as_ref().to_path_buf();
+        let store_root = store_root.unwrap_or_else(|| source_dir.clone());
+        let ket_dir = store_root.join(".ket");
+        fs::create_dir_all(&ket_dir).map_err(|e| e.to_string())?;
+
+        let registry = create_default_language_registry();
+        let ingested = registry.ingest_polyglot_repo(&source_dir)?;
+        let base_graph = ingested.graph.clone();
+
+        let repo = KetRepo::new(base_graph.clone(), vec![]);
+        let mut envs = EnvironmentManager::new(base_graph);
+        let webhook_urls = Arc::new(Mutex::new(Vec::new()));
+        envs.register_deploy_hook(Box::new(HttpPreviewWebhookHook {
+            urls: webhook_urls.clone(),
+        }));
+
+        let log = PatchLogStore::open(ket_dir.join("log.jsonl"))?;
+
+        let mut server = Self {
+            source_dir,
+            store_root,
+            profile,
+            registry,
+            repo,
+            envs,
+            keys: KeyRegistry::default(),
+            policies: BTreeMap::new(),
+            log,
+            finality: FinalityController::default(),
+            narrative: NarrativeLedger::default(),
+            metrics: MetricsTracker::default(),
+            deploy_webhook_urls: webhook_urls,
+            patch_counter: 0,
+            read_tracking: BTreeMap::new(),
+            sse_events: Vec::new(),
+        };
+
+        // Restore durable config & state if present
+        server.load_persisted_config()?;
+        server.load_persisted_state()?;
+        server.replay_log_if_needed();
+
+        Ok(server)
+    }
+
+    pub fn add_deploy_webhook(&mut self, url: impl Into<String>) {
+        let u = url.into();
+        let mut list = self.deploy_webhook_urls.lock().unwrap();
+        if !list.contains(&u) {
+            list.push(u);
+        }
+    }
+
+    pub fn register_public_key_agent(
+        &mut self,
+        actor_id: &str,
+        public_key_b64: &str,
+        policy: CapabilityPolicy,
+    ) {
+        self.keys.register_public_key(actor_id, public_key_b64);
+        self.policies.insert(actor_id.to_string(), policy);
+    }
+
+    pub fn ensure_agent(&mut self, actor_id: &str) -> Result<(), String> {
+        if self.keys.get(actor_id).is_none() {
+            self.keys.generate_for(actor_id)?;
+        }
+        self.policies
+            .entry(actor_id.to_string())
+            .or_insert_with(|| CapabilityPolicy {
+                allowed_nodes: vec!["*".to_string()],
+                allow_new_network_effect: false,
+                allow_new_db_effect: false,
+                protected_witnesses: vec![],
+            });
+        Ok(())
+    }
+
+    pub fn persist_all(&self) -> Result<(), String> {
+        let ket_dir = self.store_root.join(".ket");
+        fs::create_dir_all(&ket_dir).map_err(|e| e.to_string())?;
+
+        let mut public_keys = BTreeMap::new();
+        for (aid, kp) in &self.keys.keys {
+            public_keys.insert(aid.clone(), kp.public_key_b64.clone());
+        }
+        let cfg = PersistedKetConfig {
+            version: 1,
+            domain: "ket.local".to_string(),
+            policies: self.policies.clone(),
+            public_keys,
+            deploy_webhook_urls: self.deploy_webhook_urls.lock().unwrap().clone(),
+        };
+        fs::write(
+            ket_dir.join("config.json"),
+            serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+
+        let env_state = self.envs.export_persisted_state();
+        fs::write(
+            ket_dir.join("state.json"),
+            serde_json::to_string_pretty(&env_state).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+
+        // Append metrics snapshot
+        let metrics_path = ket_dir.join("metrics.jsonl");
+        let mut lines = String::new();
+        for ev in &self.metrics.events {
+            lines.push_str(&serde_json::to_string(ev).unwrap_or_default());
+            lines.push('\n');
+        }
+        fs::write(metrics_path, lines).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn load_persisted_config(&mut self) -> Result<(), String> {
+        let cfg_path = self.store_root.join(".ket/config.json");
+        if !cfg_path.exists() {
+            return Ok(());
+        }
+        let raw = fs::read_to_string(cfg_path).map_err(|e| e.to_string())?;
+        let cfg: PersistedKetConfig = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        for (aid, pol) in cfg.policies {
+            self.policies.insert(aid, pol);
+        }
+        for (aid, pk) in cfg.public_keys {
+            if self.keys.get(&aid).is_none() {
+                self.keys.register_public_key(&aid, &pk);
+            }
+        }
+        *self.deploy_webhook_urls.lock().unwrap() = cfg.deploy_webhook_urls;
+        Ok(())
+    }
+
+    fn load_persisted_state(&mut self) -> Result<(), String> {
+        let st_path = self.store_root.join(".ket/state.json");
+        if !st_path.exists() {
+            return Ok(());
+        }
+        let raw = fs::read_to_string(st_path).map_err(|e| e.to_string())?;
+        let st: PersistedEnvState = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        self.envs.restore_persisted_state(st);
+        Ok(())
+    }
+
+    fn replay_log_if_needed(&mut self) {
+        if self.log.entries.is_empty() {
+            return;
+        }
+        let patches: Vec<CausalPatch> = self.log.entries.iter().map(|e| e.patch.clone()).collect();
+        self.patch_counter = patches.len();
+        for p in patches {
+            self.repo.submit_patch(p);
+        }
+        self.repo.solve(None);
+    }
+
+    pub fn resolve_symbol_alias(&self, symbol: &str) -> Option<NodeId> {
+        if self.repo.graph.get_node(symbol).is_some() {
+            return Some(symbol.to_string());
+        }
+        if let Some((module, name)) = symbol.split_once("::") {
+            return self
+                .repo
+                .graph
+                .find_by_module_and_name(module, name)
+                .map(|n| n.id.clone());
+        }
+        self.repo
+            .graph
+            .nodes
+            .values()
+            .find(|n| n.name == symbol)
+            .map(|n| n.id.clone())
+    }
+
+    pub fn get_tool_definitions(&self) -> Vec<Value> {
+        if self.profile == McpProfile::Agent {
+            return vec![
+                json!({ "name": "ket_explore", "description": "Explore semantic graph nodes, Frontier status & active superpositions" }),
+                json!({ "name": "ket_read", "description": "Read a semantic node by nodeId or module::name symbol alias" }),
+                json!({ "name": "ket_check", "description": "Dry-run check a plain-code edit against typechecker & capabilities" }),
+                json!({ "name": "ket_land", "description": "Submit & collapse (or queue) a plain-code semantic edit" }),
+                json!({ "name": "ket_resolve", "description": "Resolve an A ⊕ B superposition with unified code" }),
+            ];
+        }
+        vec![
+            json!({ "name": "ket_status", "description": "Inspect Frontier, superpositions, pending patches & SHA-512 log integrity" }),
+            json!({ "name": "ket_list_nodes", "description": "List semantic nodes in the active Frontier" }),
+            json!({ "name": "ket_read", "description": "Read a node by nodeId or module::name alias" }),
+            json!({ "name": "ket_edit", "description": "Submit a plain-code semantic edit" }),
+            json!({ "name": "ket_solve", "description": "Solve queued patches component-by-component" }),
+            json!({ "name": "ket_resolve_superposition", "description": "Resolve an active A ⊕ B superposition" }),
+            json!({ "name": "ket_withdraw", "description": "Withdraw a pending patch" }),
+            json!({ "name": "ket_story", "description": "Read intent-grouped narrative entries for a goalId" }),
+            json!({ "name": "ket_envs", "description": "List dev/staging/prod environments and active preview Lenses" }),
+            json!({ "name": "ket_preview_create", "description": "Create an auto-rebasing Preview Lens" }),
+            json!({ "name": "ket_preview_approve", "description": "Record human approval on a Preview Lens" }),
+            json!({ "name": "ket_preview_set_deployment", "description": "Callback to record live preview URL & deployment status (Issue #9)" }),
+            json!({ "name": "ket_promote", "description": "Promote an environment or approved preview to staging/prod" }),
+            json!({ "name": "ket_excise_actor", "description": "Excise a compromised actor via transitive causal taint tracing" }),
+            json!({ "name": "ket_metrics", "description": "Return dogfood telemetry summary" }),
+        ]
+    }
+
+    pub fn call_tool(&mut self, name: &str, args: &Value) -> Result<Value, String> {
+        match name {
+            "ket_status" | "ket_explore" => {
+                let integrity = self.log.verify_integrity(Some(&self.keys));
+                let nodes: Vec<Value> = self
+                    .repo
+                    .graph
+                    .nodes
+                    .values()
+                    .map(|n| {
+                        json!({
+                            "id": n.id,
+                            "symbol": format!("{}::{}", n.module, n.name),
+                            "module": n.module,
+                            "name": n.name,
+                            "kind": n.kind,
+                            "language": n.language,
+                            "signature": n.contract.signature,
+                        })
+                    })
+                    .collect();
+                Ok(json!({
+                    "ok": true,
+                    "frontier": self.repo.frontier_id(),
+                    "nodeCount": self.repo.graph.nodes.len(),
+                    "nodes": nodes,
+                    "pendingPatches": self.repo.pending_patches.iter().map(|p| &p.id).collect::<Vec<_>>(),
+                    "activeSuperpositions": self.repo.active_superpositions,
+                    "activeCausalConflicts": self.repo.active_causal_conflicts,
+                    "logIntegrity": integrity,
+                }))
+            }
+            "ket_list_nodes" => {
+                let nodes: Vec<Value> = self
+                    .repo
+                    .graph
+                    .nodes
+                    .values()
+                    .map(|n| {
+                        json!({
+                            "id": n.id,
+                            "module": n.module,
+                            "name": n.name,
+                            "kind": n.kind,
+                            "language": n.language,
+                            "signature": n.contract.signature,
+                        })
+                    })
+                    .collect();
+                Ok(json!({
+                    "ok": true,
+                    "frontier": self.repo.frontier_id(),
+                    "nodes": nodes,
+                }))
+            }
+            "ket_read" => {
+                let actor_id = args["actorId"].as_str().unwrap_or("anonymous");
+                let raw_ref = args["nodeId"]
+                    .as_str()
+                    .or_else(|| args["symbol"].as_str())
+                    .ok_or_else(|| "ket_read requires nodeId or symbol".to_string())?;
+                let node_id = self
+                    .resolve_symbol_alias(raw_ref)
+                    .ok_or_else(|| format!("Node not found: {raw_ref}"))?;
+                let node = self
+                    .repo
+                    .graph
+                    .get_node(&node_id)
+                    .ok_or_else(|| format!("Node not found: {node_id}"))?;
+                let rendered = ket_core::resolve_template(&node.body, &self.repo.graph, Some(node))?;
+                self.read_tracking
+                    .entry(actor_id.to_string())
+                    .or_default()
+                    .insert(node_id.clone());
+                Ok(json!({
+                    "ok": true,
+                    "frontier": self.repo.frontier_id(),
+                    "nodeId": node.id,
+                    "symbol": format!("{}::{}", node.module, node.name),
+                    "module": node.module,
+                    "language": node.language,
+                    "code": rendered,
+                    "readTracked": true,
+                }))
+            }
+            "ket_check" => {
+                let module = args["module"].as_str().unwrap_or("pricing").to_string();
+                let code = args["code"]
+                    .as_str()
+                    .ok_or_else(|| "ket_check requires code".to_string())?
+                    .to_string();
+                let target_node_id = args["nodeId"]
+                    .as_str()
+                    .or_else(|| args["symbol"].as_str())
+                    .and_then(|s| self.resolve_symbol_alias(s));
+                let lang = target_node_id
+                    .as_deref()
+                    .and_then(|id| self.repo.graph.get_node(id))
+                    .map(|n| n.language.clone())
+                    .unwrap_or_else(|| "ts".to_string());
+                let adapter = self.registry.get_adapter(&lang)?;
+                let bound = adapter.bind_edit(
+                    &self.repo.graph,
+                    &LanguageBindRequest {
+                        module,
+                        code,
+                        target_node_id,
+                        behavior_tags: vec![],
+                    },
+                )?;
+                Ok(json!({
+                    "ok": true,
+                    "dryRun": true,
+                    "opCount": bound.ops.len(),
+                    "boundSymbols": bound.bound_symbols,
+                }))
+            }
+            "ket_edit" | "ket_land" => {
+                let actor_id = args["actorId"].as_str().unwrap_or("agent").to_string();
+                self.ensure_agent(&actor_id)?;
+
+                let target_node_id = args["nodeId"]
+                    .as_str()
+                    .or_else(|| args["symbol"].as_str())
+                    .and_then(|s| self.resolve_symbol_alias(s));
+
+                let module = args["module"]
+                    .as_str()
+                    .map(String::from)
+                    .or_else(|| {
+                        target_node_id
+                            .as_deref()
+                            .and_then(|id| self.repo.graph.get_node(id))
+                            .map(|n| n.module.clone())
+                    })
+                    .ok_or_else(|| "ket_edit requires module or existing symbol/nodeId".to_string())?;
+
+                let code = args["code"]
+                    .as_str()
+                    .ok_or_else(|| "ket_edit requires code".to_string())?
+                    .to_string();
+                let intent = args["intent"]
+                    .as_str()
+                    .unwrap_or("Semantic edit")
+                    .to_string();
+                let goal_id = args["goalId"].as_str().map(String::from);
+                let solve_mode = args["solveMode"].as_str().unwrap_or_else(|| {
+                    if args["solve"].as_bool() == Some(false) {
+                        "queue"
+                    } else {
+                        "immediate"
+                    }
+                });
+
+                let lang = target_node_id
+                    .as_deref()
+                    .and_then(|id| self.repo.graph.get_node(id))
+                    .map(|n| n.language.clone())
+                    .unwrap_or_else(|| {
+                        args["language"].as_str().unwrap_or("ts").to_string()
+                    });
+
+                let adapter = self.registry.get_adapter(&lang)?;
+                let bound = adapter.bind_edit(
+                    &self.repo.graph,
+                    &LanguageBindRequest {
+                        module: module.clone(),
+                        code,
+                        target_node_id,
+                        behavior_tags: vec![],
+                    },
+                )?;
+
+                self.patch_counter += 1;
+                let patch_id = format!("p_{}_{}", self.patch_counter, actor_id);
+                let read_deps: Vec<NodeId> = self
+                    .read_tracking
+                    .get(&actor_id)
+                    .map(|s| s.iter().cloned().collect())
+                    .unwrap_or_default();
+
+                let mut patch = CausalPatch {
+                    id: patch_id.clone(),
+                    author: actor_id.clone(),
+                    intent: intent.clone(),
+                    goal_id: goal_id.clone(),
+                    base_frontier: self.repo.frontier_id(),
+                    parents: vec![],
+                    assumes: bound.assumes,
+                    mutates: bound.ops,
+                    witnesses: vec![],
+                    principal: Some(Principal {
+                        actor_id: actor_id.clone(),
+                        actor_type: ActorType::Agent,
+                        delegated_by: "ket-operator".to_string(),
+                        session_id: None,
+                    }),
+                    signature: args["clientSignature"].as_str().map(String::from),
+                    read_deps,
+                    removed_witnesses: vec![],
+                    human_co_signed: args["humanCoSigned"].as_bool().unwrap_or(false),
+                };
+
+                // Sign if server holds key; otherwise verify client-supplied zero-trust signature!
+                if patch.signature.is_none() {
+                    if let Some(kp) = self.keys.get(&actor_id) {
+                        if kp.private_key_b64.is_some() {
+                            sign_patch(&mut patch, kp)?;
+                        }
+                    }
+                } else if let Some(kp) = self.keys.get(&actor_id) {
+                    if !verify_patch_signature(&patch, kp) {
+                        return Ok(json!({
+                            "ok": false,
+                            "status": "security_rejected",
+                            "patchId": patch_id,
+                            "reason": "Invalid ML-DSA-87 client signature",
+                        }));
+                    }
+                }
+
+                // Deterministic Capability Gate (matches Lean 4 Theorems 5-7)
+                if let Some(pol) = self.policies.get(&actor_id) {
+                    let decision = authorize_patch(pol, &patch);
+                    if decision != AuthDecision::Allowed {
+                        self.metrics.record("security_rejected", None, &patch_id);
+                        return Ok(json!({
+                            "ok": false,
+                            "status": "security_rejected",
+                            "patchId": patch_id,
+                            "decision": decision,
+                        }));
+                    }
+                }
+
+                self.envs.record_patch(patch.clone());
+
+                if solve_mode == "queue" {
+                    self.repo.submit_patch(patch);
+                    return Ok(json!({
+                        "ok": true,
+                        "status": "queued",
+                        "patchId": patch_id,
+                        "frontier": self.repo.frontier_id(),
+                        "boundSymbols": bound.bound_symbols,
+                    }));
+                }
+
+                self.repo.submit_patch(patch.clone());
+                let report = self.repo.solve(None);
+                let landed = report.advanced_patch_ids.contains(&patch_id);
+                if landed {
+                    self.log.append(patch.clone())?;
+                    self.finality.mark_tentative(&patch_id);
+                    let target_env = args["targetEnv"].as_str().unwrap_or("dev");
+                    let _ = self.envs.land_in_env(target_env, patch);
+                    if let Some(gid) = goal_id {
+                        self.narrative.append(NarrativeEntry {
+                            goal_id: gid,
+                            frontier: report.new_frontier.clone(),
+                            actor_id,
+                            patch_id: patch_id.clone(),
+                            summary: intent,
+                            kind: "edit_collapsed".to_string(),
+                        });
+                    }
+                    self.metrics.record("edit_collapsed", None, &patch_id);
+                    self.sse_events
+                        .push(format!("event: frontier\ndata: {}\n\n", report.new_frontier));
+                } else if !report.active_superpositions.is_empty() {
+                    self.metrics.record("superposition_created", None, &patch_id);
+                }
+
+                Ok(json!({
+                    "ok": landed,
+                    "status": if landed { "collapsed" } else if !report.active_superpositions.is_empty() { "superposition" } else { "held" },
+                    "patchId": patch_id,
+                    "frontier": report.new_frontier,
+                    "boundSymbols": bound.bound_symbols,
+                    "activeSuperpositions": report.active_superpositions,
+                    "activeCausalConflicts": report.active_causal_conflicts,
+                }))
+            }
+            "ket_solve" => {
+                let report = self.repo.solve(None);
+                for pid in &report.advanced_patch_ids {
+                    if let Some(p) = self.repo.landed_patches.iter().find(|lp| &lp.id == pid) {
+                        let _ = self.log.append(p.clone());
+                        let _ = self.envs.land_in_env("dev", p.clone());
+                    }
+                }
+                Ok(json!({
+                    "ok": true,
+                    "report": report,
+                }))
+            }
+            "ket_resolve_superposition" | "ket_resolve" => {
+                let node_id = args["nodeId"]
+                    .as_str()
+                    .or_else(|| args["symbol"].as_str())
+                    .and_then(|s| self.resolve_symbol_alias(s))
+                    .ok_or_else(|| "ket_resolve requires nodeId or symbol".to_string())?;
+                let code = args["code"]
+                    .as_str()
+                    .ok_or_else(|| "ket_resolve requires code".to_string())?
+                    .to_string();
+                let sup = self
+                    .repo
+                    .active_superpositions
+                    .iter()
+                    .find(|s| s.node_id == node_id)
+                    .cloned()
+                    .ok_or_else(|| format!("No active superposition on {node_id}"))?;
+
+                let lang = sup.base.language.clone();
+                let adapter = self.registry.get_adapter(&lang)?;
+                let bound = adapter.bind_edit(
+                    &self.repo.graph,
+                    &LanguageBindRequest {
+                        module: sup.base.module.clone(),
+                        code,
+                        target_node_id: Some(node_id.clone()),
+                        behavior_tags: vec![],
+                    },
+                )?;
+
+                let (unified_body, unified_edges, unified_contract) = bound
+                    .ops
+                    .iter()
+                    .find_map(|op| match op {
+                        GraphOp::MutateBody {
+                            new_body,
+                            new_edges,
+                            ..
+                        } => Some((new_body.clone(), new_edges.clone(), sup.base.contract.clone())),
+                        GraphOp::ChangeContract {
+                            new_contract,
+                            new_body,
+                            new_edges,
+                            ..
+                        } => Some((new_body.clone(), new_edges.clone(), new_contract.clone())),
+                        _ => None,
+                    })
+                    .ok_or_else(|| "Could not extract unified body for resolution".to_string())?;
+
+                self.patch_counter += 1;
+                let synth_id = format!("p_synth_{}", self.patch_counter);
+                let supersedes: Vec<String> =
+                    sup.variants.iter().map(|v| v.patch_id.clone()).collect();
+                let synth_patch = CausalPatch {
+                    id: synth_id.clone(),
+                    author: args["actorId"].as_str().unwrap_or("synthesizer").to_string(),
+                    intent: args["rationale"]
+                        .as_str()
+                        .unwrap_or("Synthesize superposition")
+                        .to_string(),
+                    goal_id: None,
+                    base_frontier: self.repo.frontier_id(),
+                    parents: supersedes.clone(),
+                    assumes: bound.assumes,
+                    mutates: vec![GraphOp::ResolveSuperposition {
+                        node_id: node_id.clone(),
+                        unified_contract,
+                        unified_body,
+                        unified_edges,
+                        supersedes,
+                    }],
+                    witnesses: vec![],
+                    principal: None,
+                    signature: None,
+                    read_deps: vec![],
+                    removed_witnesses: vec![],
+                    human_co_signed: false,
+                };
+
+                self.repo.submit_patch(synth_patch.clone());
+                let report = self.repo.solve(None);
+                let ok = report.advanced_patch_ids.contains(&synth_id);
+                if ok {
+                    self.log.append(synth_patch.clone())?;
+                    let _ = self.envs.land_in_env("dev", synth_patch);
+                    self.metrics.record("superposition_resolved", None, &synth_id);
+                }
+                Ok(json!({
+                    "ok": ok,
+                    "resolutionPatchId": synth_id,
+                    "resolvedNodeId": if ok { Some(node_id) } else { None },
+                    "frontier": report.new_frontier,
+                    "remainingSuperpositions": report.active_superpositions.len(),
+                }))
+            }
+            "ket_withdraw" => {
+                let pid = args["patchId"]
+                    .as_str()
+                    .ok_or_else(|| "ket_withdraw requires patchId".to_string())?;
+                let removed = self.repo.withdraw_patch(pid);
+                Ok(json!({ "ok": removed, "patchId": pid }))
+            }
+            "ket_story" => {
+                let gid = args["goalId"]
+                    .as_str()
+                    .ok_or_else(|| "ket_story requires goalId".to_string())?;
+                let entries = self.narrative.story_for_goal(gid);
+                Ok(json!({ "ok": true, "goalId": gid, "entries": entries }))
+            }
+            "ket_envs" => Ok(json!({
+                "ok": true,
+                "environments": self.envs.environments.values().collect::<Vec<_>>(),
+                "previews": self.envs.previews.values().collect::<Vec<_>>(),
+                "emittedEvents": self.envs.emitted_events,
+            })),
+            "ket_preview_create" => {
+                let slug = args["slug"].as_str().ok_or("slug required")?;
+                let author = args["author"].as_str().unwrap_or("agent");
+                let base_env = args["baseEnv"].as_str().unwrap_or("prod");
+                let patch_ids: Vec<String> = args["patchIds"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let pv = self.envs.create_preview(slug, author, base_env, patch_ids)?;
+                Ok(json!({ "ok": true, "preview": pv }))
+            }
+            "ket_preview_approve" => {
+                let slug = args["slug"].as_str().ok_or("slug required")?;
+                let approver = args["approverId"].as_str().unwrap_or("human");
+                let pv = self.envs.approve_preview(slug, approver)?;
+                Ok(json!({ "ok": true, "preview": pv }))
+            }
+            "ket_preview_set_deployment" => {
+                let slug = args["slug"].as_str().ok_or("slug required")?;
+                let url = args["previewUrl"].as_str().map(String::from);
+                let status = match args["status"].as_str().unwrap_or("ready") {
+                    "pending" => PreviewDeployStatus::Pending,
+                    "building" => PreviewDeployStatus::Building,
+                    "failed" => PreviewDeployStatus::Failed,
+                    _ => PreviewDeployStatus::Ready,
+                };
+                let msg = args["message"].as_str().map(String::from);
+                let pv = self.envs.set_preview_deployment(slug, url, status, msg)?;
+                Ok(json!({ "ok": true, "preview": pv }))
+            }
+            "ket_promote" => {
+                let to_env = args["toEnv"].as_str().unwrap_or("prod");
+                let by = args["promotedBy"].as_str().unwrap_or("human");
+                let env_state = if let Some(slug) = args["previewSlug"].as_str() {
+                    self.envs.promote_preview(slug, to_env, by)?
+                } else {
+                    let from_env = args["fromEnv"].as_str().unwrap_or("dev");
+                    self.envs.promote_env(from_env, to_env)?
+                };
+                Ok(json!({
+                    "ok": true,
+                    "target": {
+                        "name": env_state.name,
+                        "frontierLabel": env_state.frontier_label(),
+                        "patchIds": env_state.patch_ids,
+                    }
+                }))
+            }
+            "ket_excise_actor" => {
+                let bad_actor = args["actorId"].as_str().ok_or("actorId required")?;
+                let all_patches: Vec<CausalPatch> =
+                    self.log.entries.iter().map(|e| e.patch.clone()).collect();
+                let part = partition_for_excision(&all_patches, bad_actor);
+                for pid in part.malicious.iter().chain(part.tainted.iter()) {
+                    self.finality.excise(pid, &format!("Excised compromised actor {bad_actor}"));
+                }
+                Ok(json!({ "ok": true, "partition": part }))
+            }
+            "ket_metrics" => Ok(json!({
+                "ok": true,
+                "summary": self.metrics.summarize(),
+            })),
+            other => Err(format!("Unknown ket tool: {other}")),
+        }
+    }
+
+    pub fn graph_sha512(&self) -> String {
+        let mut h = Sha512::new();
+        h.update(serde_json::to_vec(&self.repo.graph).unwrap_or_default());
+        hex::encode(h.finalize())
+    }
+
+    /// Issue #10: Sign a frozen `prod`/Frontier release snapshot with stateful LMS (SP 800-208).
+    pub fn sign_release_snapshot(
+        &self,
+        lms_keys: &mut LmsReleaseKeyPair,
+        release_tag: &str,
+    ) -> Result<LmsReleaseAttestation, String> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let manifest = ReleaseManifest {
+            release_tag: release_tag.to_string(),
+            frontier_id: self.repo.frontier_id(),
+            graph_sha512: self.graph_sha512(),
+            log_tip_sha512: self.log.tip_hash(),
+            issued_at_unix: now,
+        };
+        lms_keys.sign_release(manifest)
+    }
+}
+
+// ============================================================================
+// Human IDE Workspace Loop (`ket init`, `open`, `land`, `sync`) & Git Bridge
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalLensManifest {
+    pub base_frontier: FrontierId,
+    pub file_hashes: BTreeMap<String, String>,
+}
+
+fn sha512_str(s: &str) -> String {
+    let mut h = Sha512::new();
+    h.update(s.as_bytes());
+    hex::encode(h.finalize())
+}
+
+pub fn init_ket_workspace(
+    store_root: &Path,
+    actor_id: &str,
+) -> Result<(PathBuf, PathBuf, ActorKeyPair), String> {
+    let ket_dir = store_root.join(".ket");
+    fs::create_dir_all(&ket_dir).map_err(|e| e.to_string())?;
+    let kp = ActorKeyPair::generate(actor_id)?;
+    let key_path = ket_dir.join("human-key.json");
+    fs::write(
+        &key_path,
+        serde_json::to_string_pretty(&kp).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let mut policies = BTreeMap::new();
+    policies.insert(
+        actor_id.to_string(),
+        CapabilityPolicy {
+            allowed_nodes: vec!["*".to_string()],
+            allow_new_network_effect: true,
+            allow_new_db_effect: true,
+            protected_witnesses: vec![],
+        },
+    );
+    let mut public_keys = BTreeMap::new();
+    public_keys.insert(actor_id.to_string(), kp.public_key_b64.clone());
+
+    let cfg = PersistedKetConfig {
+        version: 1,
+        domain: "ket.local".to_string(),
+        policies,
+        public_keys,
+        deploy_webhook_urls: vec![],
+    };
+    let config_path = ket_dir.join("config.json");
+    fs::write(
+        &config_path,
+        serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+
+    Ok((config_path, key_path, kp))
+}
+
+pub fn open_human_lens(
+    registry: &LanguageRegistry,
+    graph: &SemanticGraph,
+    work_dir: &Path,
+    frontier: &str,
+) -> Result<LocalLensManifest, String> {
+    let written = registry.export_polyglot_graph(graph, work_dir)?;
+    let mut file_hashes = BTreeMap::new();
+    for abs_str in written {
+        let abs = PathBuf::from(&abs_str);
+        let rel = abs
+            .strip_prefix(work_dir)
+            .unwrap_or(&abs)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if let Ok(content) = fs::read_to_string(&abs) {
+            file_hashes.insert(rel, sha512_str(&content));
+        }
+    }
+    let manifest = LocalLensManifest {
+        base_frontier: frontier.to_string(),
+        file_hashes,
+    };
+    fs::create_dir_all(work_dir.join(".ket-lens")).map_err(|e| e.to_string())?;
+    fs::write(
+        work_dir.join(".ket-lens/manifest.json"),
+        serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(manifest)
+}
+
+pub fn land_human_lens(
+    work_dir: &Path,
+    server: &mut KetWorkspaceServer,
+    actor_id: &str,
+    intent: &str,
+) -> Result<(Vec<String>, Vec<String>, FrontierId), String> {
+    let manifest_path = work_dir.join(".ket-lens/manifest.json");
+    let manifest: LocalLensManifest = serde_json::from_str(
+        &fs::read_to_string(&manifest_path).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let mut landed_patches = Vec::new();
+    let mut processed_files = Vec::new();
+
+    for (rel, old_hash) in &manifest.file_hashes {
+        let abs = work_dir.join(rel);
+        if !abs.exists() {
+            continue;
+        }
+        let content = fs::read_to_string(&abs).map_err(|e| e.to_string())?;
+        if sha512_str(&content) == *old_hash {
+            continue;
+        }
+        processed_files.push(rel.clone());
+        let lang = if rel.ends_with(".rs") {
+            "rs"
+        } else if rel.ends_with(".svelte") {
+            "svelte"
+        } else if rel.ends_with(".py") {
+            "py"
+        } else {
+            "ts"
+        };
+        let module = rel
+            .trim_end_matches(".tsx")
+            .trim_end_matches(".ts")
+            .trim_end_matches(".rs")
+            .trim_end_matches(".svelte")
+            .trim_end_matches(".py")
+            .replace('/', "__");
+
+        let res = server.call_tool(
+            "ket_edit",
+            &json!({
+                "actorId": actor_id,
+                "module": module,
+                "language": lang,
+                "intent": intent,
+                "code": content,
+            }),
+        )?;
+        if res["ok"].as_bool() == Some(true) {
+            if let Some(pid) = res["patchId"].as_str() {
+                landed_patches.push(pid.to_string());
+            }
+        }
+    }
+
+    Ok((landed_patches, processed_files, server.repo.frontier_id()))
+}
+
+pub fn sync_human_lens(
+    registry: &LanguageRegistry,
+    graph: &SemanticGraph,
+    work_dir: &Path,
+    frontier: &str,
+) -> Result<(Vec<String>, Vec<String>), String> {
+    let manifest_path = work_dir.join(".ket-lens/manifest.json");
+    let mut manifest: LocalLensManifest = serde_json::from_str(
+        &fs::read_to_string(&manifest_path).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let exported = registry.export_polyglot_graph(graph, tmp.path())?;
+    let mut updated = Vec::new();
+    let mut preserved = Vec::new();
+
+    for abs_str in exported {
+        let abs = PathBuf::from(&abs_str);
+        let rel = abs
+            .strip_prefix(tmp.path())
+            .unwrap_or(&abs)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let new_content = fs::read_to_string(&abs).map_err(|e| e.to_string())?;
+        let dest = work_dir.join(&rel);
+        if dest.exists() {
+            let local_content = fs::read_to_string(&dest).map_err(|e| e.to_string())?;
+            if let Some(base_hash) = manifest.file_hashes.get(&rel) {
+                if sha512_str(&local_content) != *base_hash {
+                    preserved.push(rel);
+                    continue;
+                }
+            }
+        }
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        fs::write(&dest, &new_content).map_err(|e| e.to_string())?;
+        manifest.file_hashes.insert(rel.clone(), sha512_str(&new_content));
+        updated.push(rel);
+    }
+
+    manifest.base_frontier = frontier.to_string();
+    fs::write(
+        &manifest_path,
+        serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok((updated, preserved))
+}
+
+pub fn export_frontier_to_git(
+    server: &KetWorkspaceServer,
+    git_dir: &Path,
+) -> Result<(String, usize, bool), String> {
+    fs::create_dir_all(git_dir).map_err(|e| e.to_string())?;
+    if !git_dir.join(".git").exists() {
+        Command::new("git")
+            .args(["init"])
+            .current_dir(git_dir)
+            .output()
+            .map_err(|e| e.to_string())?;
+        let _ = Command::new("git")
+            .args(["config", "user.email", "ket@kethub.dev"])
+            .current_dir(git_dir)
+            .output();
+        let _ = Command::new("git")
+            .args(["config", "user.name", "ket-frontier"])
+            .current_dir(git_dir)
+            .output();
+    }
+    let written = server
+        .registry
+        .export_polyglot_graph(&server.repo.graph, git_dir)?;
+    let integrity = server.log.verify_integrity(Some(&server.keys));
+
+    Command::new("git")
+        .args(["add", "-A"])
+        .current_dir(git_dir)
+        .output()
+        .map_err(|e| e.to_string())?;
+    let msg = format!(
+        "ket frontier {} (logTip={})",
+        server.repo.frontier_id(),
+        &integrity.tip_hash[..16]
+    );
+    let _ = Command::new("git")
+        .args(["commit", "--allow-empty", "-m", &msg])
+        .current_dir(git_dir)
+        .output();
+    let sha_out = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(git_dir)
+        .output()
+        .map_err(|e| e.to_string())?;
+    let sha = String::from_utf8_lossy(&sha_out.stdout).trim().to_string();
+    Ok((sha, written.len(), integrity.ok))
+}
