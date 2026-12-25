@@ -1,138 +1,94 @@
-# `ket` (`|ket⟩`)
+# ket
 
-**A semantic-graph, patch-algebra version control & preview engine built for autonomous coding agents.**
+**Version control for coding agents working on the same code at the same time.**
 
-> **Status:** Active prototype & dogfooding build (17/17 passing test suites, 24 zero-`sorry` Lean 4 theorems, verified against live multi-model agent swarms and external OSS TypeScript repos).
+ket tracks functions, types, and the code that uses them. One agent can rename a function while another fixes a bug inside it. ket can combine both edits, update callers, and run checks on the result.
 
----
+When two edits disagree, ket keeps both versions side by side for review. Unrelated changes can still go through.
 
-## Why `ket`?
+> **Active prototype.** We’re using ket on its own codebase. Start with the included examples.
 
-Git was designed in 2005 for humans exchanging line-based text patches. Under dense multi-agent concurrency, four foundational Git assumptions break down:
+## Five agents, one payments module
 
-| Git Assumption | Why It Breaks Under Agent Swarms | `ket` Paradigm |
-|---|---|---|
-| **Code is text files** | Imports, formatting, adjacent declarations, and moves trigger constant false conflicts | **Semantic Graph + Lossless CST:** Code lives as opaque-ID nodes and typed edges; imports derive from edges; comments & top-level glue keep exact order |
-| **Merging is 3-way line diffing** | Cannot tell `Rename + MutateBody` from a collision; halts rebases with `<<<<<<<` markers | **Algebraic Patch DAG & First-Class Superpositions (`A ⊕ B`):** Commuting edits merge mathematically; true collisions isolate into typed `A ⊕ B` variants without blocking peers |
-| **Branches & serial merge queues** | 50 agents maintain 50 stale copies of reality and queue single-file onto `main` | **Lenses, Continuous Frontier Solver & Multi-Preview Cuts:** Connected components collapse in parallel; `dev → staging → prod` promotions & Vercel-style preview Lenses auto-rebase on every prod update |
-| **VCS is blind to semantics & identity** | Write-read breaks merge silently; spoofable commit authors & coarse branch perms fail for agents | **Causal Triples `(assumes, mutates, witnesses)` + CNSA 2.0 Security:** Plain-TS witnesses, vacuous-test falsification, Loop-2 auto-fuzz excision, zero-trust `ML-DSA-87` signing, and causal taint excision |
+Imagine five agents starting from the same version of a checkout app.
 
----
+- One renames `processPayment` to `authorizePayment`. Another adds a $10,000 limit inside that function.
+- A third moves `calculateFee` into the pricing module. A fourth adds `estimateTotal`, which calls it.
+- The fifth adds `refundPayment` at the end of the same file.
 
-## Key Capabilities
+With Git, two additions at the same spot can cause a merge conflict. Even a clean merge can leave the new fee calculation calling a function that moved.
 
-- **Semantic Graph & Plain-Language Authoring (TS + Python 3.14):**
-  - Agents write **100% normal TypeScript or Python** (zero `@{nodeId}` tokens, zero manual imports).
-  - Real `ts.TypeChecker` binder (`src/core/binder.ts`) and Python 3.14 `ast` frontend (`src/core/python-frontend.ts`) resolve symbols to opaque stable `NodeID`s (`fn_8f3a1c2e`), tracking rename provenance (`previousNames`, `affectedCallerIds`) and preserving leading comments/JSDoc and top-level startup glue order (`orderRank`, `leadingTrivia`).
-  - Self-hosts its own `src/core` codebase and cleanly ingests unmodified external OSS TypeScript libraries (verified on `supermacro/neverthrow` with 0 `tsc` errors).
-- **Witness-Guided Superposition Collapse & Baseline Falsification:**
-  - Plain-TS witnesses are typechecked at queue time and executed inside isolated Node 24 `--permission` sandboxes (`src/core/verifier.ts`) alongside a warm in-memory `ts.LanguageService` (~2.2ms cached incremental checks, `src/core/warm-verifier.ts`).
-  - **Baseline Falsification Check:** New witnesses are executed against the *pre-edit* Frontier to catch vacuous tests (e.g., overly broad `catch` blocks) before they land.
-- **Autonomous Loop-2 Finality, Decoherence & Live Frontier Visualizer:**
-  - Two-stage finality (`F_tentative → F_settled`): an autonomous background Loop-2 worker (`src/core/live-engine.ts`) runs type-directed auto-fuzzing (`src/core/fuzzer.ts`) and differential side-effect probes (`src/core/effects.ts`, including zero-instrumentation `fetch()`/`Date.now()` interception) — automatically excising silent behavioral regressions and broadcasting live `decoherence` events over SSE (`GET /events`).
-  - Built-in dark-mode **Semantic Frontier Visualizer** served live at `http://127.0.0.1:4173/` (`src/mcp/visualizer-ui.ts`) featuring an environment promotion rail, preview cards, interactive metro change timeline, line-level diff viewer tied to timeline steps & entities, and click-to-expand provenance/audit drawers.
-- **Multi-Environment Promotions & Composable Preview Lenses (`src/core/environments.ts`):**
-  - Independent `dev → staging → prod` Frontier cuts with approval gates, emergency `ket_hotfix_prod` commutation (patches `prod` without shipping unpromoted `staging` work, while commuting the same `PatchID` into `staging` & `dev`), and many concurrent Vercel-style `preview:<slug>` Lenses that **auto-rebase** whenever `prod` updates — plus **multi-preview composition** (`composeFrom: ["feat-a", "feat-b"]`).
-- **Centralized Zero-Trust Frontier Hub + Offline Lenses + Bi-Directional Git Bridge:**
-  - Pure **NSA CNSA 2.0** cryptography (`src/core/security.ts`): client-side `ML-DSA-87` (FIPS 204, Category 5) signing via `KetZeroTrustClient` (`src/core/client.ts`) so the Frontier server holds **zero actor private keys**, backed by a `SHA-512` hash-chained `.ket/log.jsonl` (`src/core/store.ts`), graph-native capability scoping (`module:pricing/*`, effect-escalation gates), and algebraic post-compromise taint excision.
-  - Disconnected `OfflineKetLens` push/pull and bi-directional **Git Bridge** (`src/core/git-bridge.ts`) materializing signed-trailer Git commits and lifting human `git commit`s back into the live Frontier.
-- **Formal Lean 4 Source-of-Truth Spec (`spec/KetSpec/`):**
-  - **24 machine-checked, zero-`sorry` Lean 4 theorems** covering algebraic confluence (`Algebra.lean`), capability authorization & fixed-point taint-closure completeness (`Security.lean`), two-stage finality (`Finality.lean`), bilingual migration safety (`Migration.lean`), and minimal subgraph dependency pulling + supply-chain effect gates (`Dependencies.lean`).
-  - Compiled to a native executable oracle (`spec-oracle`) differentially fuzzed against the TypeScript runtime across **500 randomized traces** with 0 mismatches.
+In [the payments demo](src/demos/scenario-1-commuting-swarm.ts), ket combines all five edits in one pass. Checkout calls `authorizePayment` with the new limit in place, and the payments module imports `calculateFee` from its new home.
 
----
+## Quick start
 
-## Quick Start
+Use **Node.js 24.15 or later** and npm. From the repository root, install the dependencies and run the demo.
 
-### Prerequisites
-- **Node.js 24+** (uses native TypeScript execution, built-in `ML-DSA-87` via OpenSSL 3.5+, and `--permission` sandboxing)
-- **Python 3.12+** (optional — required for Python AST frontend & bilingual migration tests)
-- **Lean 4 / Lake** (optional — required only if rebuilding `spec/` theorems & native `spec-oracle`)
-
-### Install & Verify
-
-```bash
+```sh
 npm install
-npm run typecheck      # Strict tsc check across the repo
-npm test               # Runs all 17 end-to-end test suites
+npm run demo:1
 ```
 
-### Run the Live Multi-Agent HTTP Daemon & Visualizer UI
+Look for **`Advanced (5/5)`** and **`Result: PASS`**. The demo prints the updated imports and checkout call so you can inspect the result.
 
-```bash
+If the demo exits silently, its entry point may have missed your file path. Run it directly with this command.
+
+```sh
+node --input-type=module -e "import { runScenario1 } from './src/demos/scenario-1-commuting-swarm.ts'; await runScenario1()"
+```
+
+### Explore the sample app
+
+```sh
+npm run ket:ingest
 npm run ket:serve-http
-# Listening at http://127.0.0.1:4173
-#   GET  /            -> Live Semantic Frontier Visualizer UI
-#   GET  /events      -> Real-time SSE event stream
-#   GET  /api/graph   -> Live Frontier, environments, previews, timeline & nodes
-#   POST /rpc         -> JSON-RPC 2.0 MCP endpoint for coding agents
-#   POST /api/action  -> Live UI actions (approve / promote previews & envs)
 ```
 
-### CLI Commands
+The first command reads [sample-app/src](sample-app/src), rebuilds the TypeScript from ket’s representation, and type-checks it. Look for `roundTrip tsc OK: true`.
 
-```bash
-node src/cli/ket.ts ingest <ts-src-dir>            # Ingest TS repo & verify warm tsc round-trip
-node src/cli/ket.ts export <ts-src-dir> <out-dir>  # Project SemanticGraph back to disk
-node src/cli/ket.ts git-export <src-dir> <git-dir> # Materialize Frontier into a Git commit with SHA-512/ML-DSA-87 trailers
-node src/cli/ket.ts serve <ts-src-dir>             # Run stdio JSON-RPC 2.0 MCP server
-node src/cli/ket.ts serve-http <ts-src-dir> [port] # Run shared HTTP multi-agent daemon + Visualizer UI
+The second starts a local server. Open [127.0.0.1:4173](http://127.0.0.1:4173/) to explore the change history, diffs, and previews. Press Ctrl+C in the terminal to stop it.
+
+To check your own TypeScript source, replace `sample-app/src` with your source directory.
+
+```sh
+node src/cli/ket.ts ingest sample-app/src
 ```
 
-### Build the Lean 4 Formal Spec (Optional)
+## Working with ket
 
-```bash
-npm run spec:build     # Builds all 24 theorems + native spec-oracle binary
+- **Connect an agent.** Use `npm run ket:serve` for a Model Context Protocol (MCP) server over standard input and output. Multiple agents can share the HTTP server through `POST /rpc`.
+- **Check behavior.** Agents can include small TypeScript tests with an edit. ket runs them in a separate Node process with restricted permissions. Background checks can also try generated inputs and automatically remove a tentative change if they detect a regression.
+- **Review changes together.** Combine previews to see how features interact. Promote approved changes from `dev` through `staging` to `prod`. Open previews refresh automatically when production changes.
+- **Work with Git.** The [Git bridge](src/core/git-bridge.ts) can export a ket workspace as a Git commit and bring changes from a human-authored commit back into ket.
+
+## Repository map
+
+| Path | What you’ll find |
+| --- | --- |
+| [src/demos/](src/demos/) | Runnable examples of concurrent edits, conflicts, and recovery |
+| [src/cli/ket.ts](src/cli/ket.ts) | Commands for reading, exporting, and serving TypeScript projects |
+| [src/core/](src/core/) | Code analysis, merging, verification, and previews |
+| [src/mcp/](src/mcp/) | Agent tools, HTTP server, and browser interface |
+| [src/tests/engine.test.ts](src/tests/engine.test.ts) | Integration tests |
+| [spec/KetSpec/](spec/KetSpec/) | Lean 4 models and proofs |
+
+## Under the hood
+
+- The [TypeScript binder](src/core/binder.ts) uses `ts.TypeChecker` to connect references to declarations. Stable IDs let ket follow them through renames and moves.
+- The separate [Python frontend](src/core/python-frontend.ts) uses Python’s `ast` module. The [migration demo](src/demos/scenario-11-cross-language-migration.ts) compares TypeScript and Python 3.14 implementations on the same inputs.
+- ket uses [ML-DSA-87 signatures](src/core/security.ts) to verify signed changes and [SHA-512 hashes](src/core/store.ts) to link consecutive log entries.
+- The Lean 4 proofs cover rules for combining edits, checking permissions, and removing failed changes. Integration tests compare the TypeScript implementation with a compiled version of the model.
+
+### Development checks
+
+Run `npm run typecheck` to check the TypeScript code.
+
+The full test suite also needs Git, Python available as `python`, and the Lean 4 toolchain with Lake. The tests currently expect the Windows executable at `spec/.lake/build/bin/spec-oracle.exe`. On Windows, build it before running the tests.
+
+```sh
+npm run spec:build
+npm test
 ```
-
----
-
-## Repository Structure
-
-```txt
-├── spec/KetSpec/            # Lean 4 formal specification (24 zero-sorry theorems + spec-oracle)
-│   ├── Model.lean
-│   ├── Algebra.lean         # Commutation, confluence & superposition symmetry
-│   ├── Security.lean        # Capabilities, effect gates & fixed-point taint excision
-│   ├── Finality.lean        # Two-stage finality & decoherence guarantees
-│   ├── Migration.lean       # Bilingual cutover safety & stale invalidation
-│   └── Dependencies.lean    # Minimal Closure(used) pulling & supply-chain effect gate
-├── src/
-│   ├── core/                # Self-hosting semantic graph VCS kernel
-│   │   ├── graph.ts         # SemanticGraph, SHA-384 contract/body hashes, queries
-│   │   ├── algebra.ts       # Patch commutation, Superpositions (A ⊕ B), causal checks
-│   │   ├── solver.ts        # Continuous Frontier Solver (connected-component integration)
-│   │   ├── binder.ts        # Plain-TS code & witness binder (real ts.TypeChecker) + opaque IDs
-│   │   ├── ingestor.ts      # Real TS repo ingestor (lossless CST trivia & top-level glue)
-│   │   ├── projector.ts     # Auto-import & CST-ordered projection back to source files
-│   │   ├── verifier.ts      # Sandboxed Node --permission witnesses & vacuous-test falsification
-│   │   ├── warm-verifier.ts # Persistent in-memory ts.LanguageService (~2.2ms incremental)
-│   │   ├── python-frontend.ts # Real Python 3.14 AST ingestor, binder, projector & verifier
-│   │   ├── environments.ts  # dev/staging/prod promotions, multi-preview Lenses & prod hotfixes
-│   │   ├── live-engine.ts   # FrontierEventBus, Autonomous Loop-2 worker & auto-synthesizer
-│   │   ├── security.ts      # NSA CNSA 2.0 ML-DSA-87 signing, capabilities & taint excision
-│   │   ├── client.ts        # Zero-trust client SDK & disconnected OfflineKetLens
-│   │   ├── git-bridge.ts    # Bi-directional Frontier <-> Git commit bridge
-│   │   ├── store.ts         # SHA-512 hash-chained append-only .ket/log.jsonl
-│   │   ├── effects.ts       # Purity analysis, Effect Cassettes & auto fetch() interception
-│   │   ├── fuzzer.ts        # Type-directed zero-config fuzz input generator
-│   │   ├── finality.ts      # Two-stage finality controller & DecoherenceEvent subscriptions
-│   │   ├── migration.ts     # Bilingual TS -> Python 3.14 differential migration tracker
-│   │   ├── dependencies.ts  # Subgraph dependency pulling & Tier-2 ToolchainPins
-│   │   ├── polyglot.ts      # Cross-boundary DB/HTTP resource nodes & atomic migration sequencing
-│   │   └── narrative.ts     # Intent-grouped Synthetic PR projector
-│   ├── mcp/
-│   │   ├── ket-server.ts    # Stateful MCP engine (21 tools, cold-restart replay)
-│   │   ├── ket-http-server.ts # Shared HTTP daemon, SSE stream & action API
-│   │   └── visualizer-ui.ts # Real-time Semantic Frontier Visualizer UI
-│   ├── cli/ket.ts           # CLI entrypoint
-│   ├── demos/               # 12 runnable scenario demos + live multi-agent daemon launcher
-│   └── tests/engine.test.ts # 17 end-to-end automated test suites
-├── sample-app/              # Clean multi-file TypeScript sample repo
-└── sample-messy-app/        # Torture-test TS repo (barrels, defaults, classes, closures, generics)
-```
-
----
 
 ## License & Availability
 
