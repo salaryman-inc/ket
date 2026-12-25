@@ -53,7 +53,46 @@ cargo build --release -p ket-cli
 
 `ket serve-http` starts the shared multi-agent HTTP/SSE/MCP daemon at [127.0.0.1:4173](http://127.0.0.1:4173/). Press Ctrl+C to stop it.
 
+### Check a project
+
+Run `ket check <project-dir>` from a trusted checkout after installing its dependencies. The command checks a fresh projection of the directory. The daemon uses the same verifiers for proposed changes in `ket_check` and `ket_land`. Project build scripts and toolchains can execute code with your permissions.
+
+- TypeScript and Svelte scripts use the project's `tsconfig.json` and linked `node_modules`. ket prefers the installed TypeScript compiler. Set `KET_TSC_CMD` to override it.
+- Rust projects run `cargo check --workspace` with `--locked` when a lockfile exists. Standalone Rust fixtures still use `rustc`.
+- Python checks use the project's `.venv` for compilation, top-level package discovery and witnesses. Use `KET_PYTHON_CMD` for an interpreter managed elsewhere.
+
+Nested `.gitignore` and `.ketignore` files use Git-style patterns. Within each directory ket reads `.ketignore` last. It always skips `.git`, `.ket`, `.ket-lens`, `node_modules`, `target`, `.venv`, common generated directories and symlinks. Other files, including lockfiles and images, pass through as assets. Checkpoints deduplicate binary files and assets of at least 1 MiB by SHA-384 digest.
+
 ### Human IDE workflow
+
+Run `ket init` once at the project root. It captures the initial graph and file hashes without overwriting your sources. Keep `.ket/` (including your private key) and `.ket-lens/` out of Git. The following commands work from any subdirectory.
+
+```sh
+ket status
+ket diff                    # semantic changes and a unified diff
+ket diff checkout.ts        # filter by file or symbol
+ket land -m "Fix checkout tax rounding"
+ket log
+ket show F1                 # or a patch ID printed by land
+ket sync
+```
+
+When agents disagree, `ket status` lists the pending patches and conflicts. Run `ket diff <symbol>` to compare variants, then `ket resolve <symbol>` to choose one interactively. You can also use `--take 2`, `--file path/to/definition` or `--editor` (set `VISUAL` or `EDITOR` to an executable). Use the node ID or `module::symbol` to disambiguate names. Ket signs the resolution locally with the enrolled human key.
+
+`ket checkout F0` inspects the initial snapshot. Add `--out ../old-snapshot` to export into a **new** directory. `ket revert <patch-id>` lands a signed inverse and refuses overlapping edits or a failed verification. Use `ket excise <actor>` only for a compromised actor. This also removes causally tainted work. After a resolution, revert or excision, run `ket sync` to bring the frontier into your working files.
+
+Use `ket env` or `ket env list` to inspect environment frontiers and previews. `ket preview` and `ket promote` are also available under `ket env`.
+
+```sh
+ket env promote dev staging
+ket preview create checkout p_1_human-local --base prod
+ket preview deploy checkout ready --url https://example.org/checkout
+# A separate enrolled reviewer signs the approval.
+ket preview approve checkout --key-file /path/to/reviewer-key.json
+ket promote preview:checkout prod
+```
+
+For a separate IDE directory, the explicit lens workflow remains available.
 
 ```sh
 ket init ./src
@@ -61,7 +100,14 @@ ket open ./src ./my-workspace
 # edit files normally in your IDE
 ket land ./my-workspace --src ./src -m "Fix checkout tax rounding"
 ket sync ./src ./my-workspace
+ket watch ./src ./my-workspace --sync
 ```
+
+Each successful land refreshes the lens baseline. Config files, stylesheets, and binary assets travel with your code. When you move a function between modules, ket keeps its identity and caller edges if it finds a unique match by name and body or signature.
+
+Sync updates clean symbols in a locally edited file and leaves overlapping edits on disk. It removes files deleted upstream only when their local copies are clean. A partially merged file counts as both updated and preserved.
+
+`ket watch` reports local saves and incoming Frontiers once per second. Add `--sync` to apply incoming changes automatically, `--interval-ms 2000` to change the polling interval, or `--once` for a single check. Watching never lands your edits.
 
 ### Workspace durability
 

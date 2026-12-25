@@ -1,3 +1,7 @@
+mod assets;
+mod files;
+pub use assets::{asset_bytes, asset_node, binary_asset_digest};
+pub use files::{project_files, ProjectIgnores};
 pub mod python;
 pub mod registry;
 pub mod rust_lang;
@@ -6,6 +10,7 @@ pub mod svelte;
 pub mod tauri_bridge;
 pub mod ts;
 pub(crate) mod ts_scope;
+mod verification;
 
 pub use python::PythonLanguageAdapter;
 pub use registry::{

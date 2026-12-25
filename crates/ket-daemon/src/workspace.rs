@@ -3,7 +3,7 @@ use crate::transaction::{revision, Transaction};
 use crate::write_atomic;
 use ket_core::{
     apply_patch_set, ActorType, Assumption, CausalPatch, EnvironmentManager, FinalityController,
-    FrontierId, GraphOp, KetRepo, MetricsTracker, NarrativeEntry, NarrativeLedger, NodeId, NodeKind,
+    FrontierId, GraphOp, KetRepo, MetricsTracker, NarrativeEntry, NarrativeLedger, NodeId,
     PersistedEnvState, PreviewDeployEvent, PreviewDeployHook, PreviewDeployStatus, Principal,
     SemanticGraph, SolveReport, VerificationResult, VerificationTimings, Witness,
 };
@@ -225,7 +225,9 @@ impl KetWorkspaceServer {
 
         let genesis_graph = if let Some(genesis_cp) = object_store.load_named_checkpoint("genesis")?
         {
-            object_store.hydrate_graph(&genesis_cp)?
+            object_store
+                .hydrate_graph(&genesis_cp)?
+                .with_project_root(&source_dir)
         } else {
             let ingested = registry.ingest_polyglot_repo(&source_dir)?;
             object_store.write_checkpoint_locked(
@@ -277,7 +279,7 @@ impl KetWorkspaceServer {
                 return Err("Checkpoint is ahead of log.jsonl: possible audit log truncation".into());
             }
             if cp.history_hash.as_ref() == Some(&server.history_hash(cp.log_entry_count)) {
-                server.repo.graph = server.object_store.hydrate_graph(&cp)?;
+                server.repo.graph = server.object_store.hydrate_graph(&cp)?.with_project_root(&server.source_dir);
                 server.repo.frontier_index = cp.frontier_index;
                 server.repo.record_current_snapshot();
                 server.checkpoint_replayed_from = cp.log_entry_count;
@@ -1764,74 +1766,8 @@ impl KetWorkspaceServer {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LocalLensManifest {
-    pub base_frontier: FrontierId,
-    pub file_hashes: BTreeMap<String, String>,
-    #[serde(default)]
-    pub base_file_nodes: BTreeMap<String, BTreeMap<NodeId, String>>,
-}
-
-fn sha512_str(s: &str) -> String {
-    let mut h = Sha512::new();
-    h.update(s.as_bytes());
-    hex::encode(h.finalize())
-}
-
-fn norm_ws_hash(s: &str) -> String {
-    let normalized = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    sha512_str(&normalized)
-}
-
-fn infer_lang_and_module(rel: &str) -> Option<(&'static str, String)> {
-    let path = Path::new(rel);
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)?;
-    let lang = match ext.as_str() {
-        "ts" | "tsx" => "ts",
-        "rs" => "rs",
-        "svelte" => "svelte",
-        "py" => "py",
-        _ => return None,
-    };
-    let stem = rel
-        .trim_end_matches(".tsx")
-        .trim_end_matches(".ts")
-        .trim_end_matches(".rs")
-        .trim_end_matches(".svelte")
-        .trim_end_matches(".py");
-    Some((lang, stem.replace('/', "__")))
-}
-
-fn collect_lens_files(root: &Path) -> Vec<String> {
-    fn walk(root: &Path, cur: &Path, out: &mut Vec<String>) {
-        let Ok(rd) = fs::read_dir(cur) else {
-            return;
-        };
-        for entry in rd.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if matches!(
-                name.as_str(),
-                ".ket-lens" | ".ket" | ".git" | "node_modules" | "target"
-            ) {
-                continue;
-            }
-            let p = entry.path();
-            if p.is_dir() {
-                walk(root, &p, out);
-            } else if let Ok(rel) = p.strip_prefix(root) {
-                out.push(rel.to_string_lossy().replace('\\', "/"));
-            }
-        }
-    }
-    let mut out = Vec::new();
-    walk(root, root, &mut out);
-    out.sort();
-    out
-}
+mod lens;
+pub use lens::{human_lens_status, land_human_lens, open_human_lens, sync_human_lens, LocalLensManifest};
 
 pub fn init_ket_workspace(
     store_root: &Path,
@@ -1894,298 +1830,6 @@ pub fn init_ket_workspace(
     )?;
 
     Ok((config_path, key_path, kp))
-}
-
-pub fn open_human_lens(
-    registry: &LanguageRegistry,
-    graph: &SemanticGraph,
-    work_dir: &Path,
-    frontier: &str,
-) -> Result<LocalLensManifest, String> {
-    let written = registry.export_polyglot_graph(graph, work_dir)?;
-    let mut file_hashes = BTreeMap::new();
-    for abs_str in written {
-        let abs = PathBuf::from(&abs_str);
-        let rel = abs
-            .strip_prefix(work_dir)
-            .unwrap_or(&abs)
-            .to_string_lossy()
-            .replace('\\', "/");
-        if let Ok(content) = fs::read_to_string(&abs) {
-            file_hashes.insert(rel, sha512_str(&content));
-        }
-    }
-    let mut base_file_nodes: BTreeMap<String, BTreeMap<NodeId, String>> = BTreeMap::new();
-    for node in graph.nodes.values() {
-        if matches!(node.kind, NodeKind::Asset | NodeKind::TauriCommand) {
-            continue;
-        }
-        let ext = match node.language.as_str() {
-            "rs" => "rs",
-            "svelte" => "svelte",
-            "py" => "py",
-            _ => "ts",
-        };
-        let rel = node
-            .file_path
-            .clone()
-            .unwrap_or_else(|| format!("{}.{ext}", node.module.replace("__", "/")));
-        base_file_nodes
-            .entry(rel)
-            .or_default()
-            .insert(node.id.clone(), norm_ws_hash(&node.body));
-    }
-    let manifest = LocalLensManifest {
-        base_frontier: frontier.to_string(),
-        file_hashes,
-        base_file_nodes,
-    };
-    fs::create_dir_all(work_dir.join(".ket-lens")).map_err(|e| e.to_string())?;
-    write_atomic(
-        &work_dir.join(".ket-lens/manifest.json"),
-        &serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?,
-    )?;
-    Ok(manifest)
-}
-
-pub fn land_human_lens(
-    work_dir: &Path,
-    server: &mut KetWorkspaceServer,
-    actor_id: &str,
-    intent: &str,
-) -> Result<(Vec<String>, Vec<String>, FrontierId), String> {
-    server.mutate(true, |ws| land_human_lens_locked(work_dir, ws, actor_id, intent))
-}
-
-fn land_human_lens_locked(
-    work_dir: &Path,
-    server: &mut KetWorkspaceServer,
-    actor_id: &str,
-    intent: &str,
-) -> Result<(Vec<String>, Vec<String>, FrontierId), String> {
-    let manifest_path = work_dir.join(".ket-lens/manifest.json");
-    let manifest: LocalLensManifest = serde_json::from_str(
-        &fs::read_to_string(&manifest_path).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
-
-    let base_graph = server
-        .repo
-        .graph_at_frontier(&manifest.base_frontier)
-        .unwrap_or(&server.repo.graph)
-        .clone();
-
-    let local_signer = fs::read_to_string(server.store_root.join(".ket/human-key.json"))
-        .ok()
-        .and_then(|raw| serde_json::from_str::<ActorKeyPair>(&raw).ok())
-        .filter(|kp| kp.actor_id == actor_id && kp.private_key_b64.is_some());
-
-    let mut landed_patches = Vec::new();
-    let mut processed_files = Vec::new();
-    let disk_files = collect_lens_files(work_dir);
-
-    for (rel, old_hash) in &manifest.file_hashes {
-        let abs = work_dir.join(rel);
-        if !abs.exists() {
-            if let Some(node_map) = manifest.base_file_nodes.get(rel) {
-                let mut remove_ops = Vec::new();
-                for nid in node_map.keys() {
-                    if server.repo.graph.get_node(nid).is_some() {
-                        remove_ops.push(GraphOp::RemoveNode {
-                            node_id: nid.clone(),
-                        });
-                    }
-                }
-                if !remove_ops.is_empty() {
-                    processed_files.push(rel.clone());
-                    if let Some(pid) = server.land_ops_locked(
-                        actor_id,
-                        intent,
-                        manifest.base_frontier.clone(),
-                        vec![],
-                        remove_ops,
-                        local_signer.as_ref(),
-                    )? {
-                        landed_patches.push(pid);
-                    }
-                }
-            }
-            continue;
-        }
-        let content = fs::read_to_string(&abs).map_err(|e| e.to_string())?;
-        if sha512_str(&content) == *old_hash {
-            continue;
-        }
-        let Some((lang, module)) = infer_lang_and_module(rel) else {
-            continue;
-        };
-        processed_files.push(rel.clone());
-        let adapter = server.registry.get_adapter(lang)?;
-        let bound = adapter.bind_edit(
-            &base_graph,
-            &LanguageBindRequest {
-                module,
-                code: content,
-                target_node_id: None,
-                behavior_tags: vec![],
-            },
-        )?;
-
-        let mut seen_ids = std::collections::BTreeSet::new();
-        let mut minimal_ops = Vec::new();
-        let base_node_hashes = manifest.base_file_nodes.get(rel);
-
-        for op in bound.ops {
-            match &op {
-                GraphOp::MutateBody {
-                    node_id, new_body, ..
-                }
-                | GraphOp::ChangeContract {
-                    node_id, new_body, ..
-                } => {
-                    seen_ids.insert(node_id.clone());
-                    let unchanged = base_node_hashes
-                        .and_then(|m| m.get(node_id))
-                        .is_some_and(|h| *h == norm_ws_hash(new_body));
-                    if !unchanged {
-                        minimal_ops.push(op);
-                    }
-                }
-                GraphOp::RenameSymbol { node_id, .. } => {
-                    seen_ids.insert(node_id.clone());
-                    minimal_ops.push(op);
-                }
-                _ => {
-                    minimal_ops.push(op);
-                }
-            }
-        }
-
-        if let Some(node_map) = base_node_hashes {
-            for nid in node_map.keys() {
-                if !seen_ids.contains(nid) && server.repo.graph.get_node(nid).is_some() {
-                    minimal_ops.push(GraphOp::RemoveNode {
-                        node_id: nid.clone(),
-                    });
-                }
-            }
-        }
-
-        if let Some(pid) = server.land_ops_locked(
-            actor_id,
-            intent,
-            manifest.base_frontier.clone(),
-            bound.assumes,
-            minimal_ops,
-            local_signer.as_ref(),
-        )? {
-            landed_patches.push(pid);
-        }
-    }
-
-    for rel in disk_files {
-        if manifest.file_hashes.contains_key(&rel) {
-            continue;
-        }
-        let Some((lang, module)) = infer_lang_and_module(&rel) else {
-            continue;
-        };
-        let content = fs::read_to_string(work_dir.join(&rel)).map_err(|e| e.to_string())?;
-        processed_files.push(rel.clone());
-        let adapter = server.registry.get_adapter(lang)?;
-        let bound = adapter.bind_edit(
-            &server.repo.graph,
-            &LanguageBindRequest {
-                module,
-                code: content,
-                target_node_id: None,
-                behavior_tags: vec![],
-            },
-        )?;
-        if let Some(pid) = server.land_ops_locked(
-            actor_id,
-            intent,
-            server.repo.frontier_id(),
-            bound.assumes,
-            bound.ops,
-            local_signer.as_ref(),
-        )? {
-            landed_patches.push(pid);
-        }
-    }
-
-    Ok((landed_patches, processed_files, server.repo.frontier_id()))
-}
-
-pub fn sync_human_lens(
-    registry: &LanguageRegistry,
-    graph: &SemanticGraph,
-    work_dir: &Path,
-    frontier: &str,
-) -> Result<(Vec<String>, Vec<String>), String> {
-    let manifest_path = work_dir.join(".ket-lens/manifest.json");
-    let mut manifest: LocalLensManifest = serde_json::from_str(
-        &fs::read_to_string(&manifest_path).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
-
-    let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
-    let exported = registry.export_polyglot_graph(graph, tmp.path())?;
-    let mut updated = Vec::new();
-    let mut preserved = Vec::new();
-
-    for abs_str in exported {
-        let abs = PathBuf::from(&abs_str);
-        let rel = abs
-            .strip_prefix(tmp.path())
-            .unwrap_or(&abs)
-            .to_string_lossy()
-            .replace('\\', "/");
-        let new_content = fs::read_to_string(&abs).map_err(|e| e.to_string())?;
-        let dest = work_dir.join(&rel);
-        if dest.exists() {
-            let local_content = fs::read_to_string(&dest).map_err(|e| e.to_string())?;
-            if let Some(base_hash) = manifest.file_hashes.get(&rel) {
-                if sha512_str(&local_content) != *base_hash {
-                    preserved.push(rel);
-                    continue;
-                }
-            }
-        }
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        fs::write(&dest, &new_content).map_err(|e| e.to_string())?;
-        manifest.file_hashes.insert(rel.clone(), sha512_str(&new_content));
-        let mut node_hashes = BTreeMap::new();
-        for node in graph.nodes.values() {
-            if matches!(node.kind, NodeKind::Asset | NodeKind::TauriCommand) {
-                continue;
-            }
-            let ext = match node.language.as_str() {
-                "rs" => "rs",
-                "svelte" => "svelte",
-                "py" => "py",
-                _ => "ts",
-            };
-            let node_rel = node
-                .file_path
-                .clone()
-                .unwrap_or_else(|| format!("{}.{ext}", node.module.replace("__", "/")));
-            if node_rel == rel {
-                node_hashes.insert(node.id.clone(), norm_ws_hash(&node.body));
-            }
-        }
-        manifest.base_file_nodes.insert(rel.clone(), node_hashes);
-        updated.push(rel);
-    }
-
-    manifest.base_frontier = frontier.to_string();
-    write_atomic(
-        &manifest_path,
-        &serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?,
-    )?;
-    Ok((updated, preserved))
 }
 
 pub fn export_frontier_to_git(

@@ -8,6 +8,7 @@
 
 use ket_core::{hash_contract, ModuleName, NodeId, NodeKind, SemanticGraph, SemanticNode};
 use ket_crypto::persistence::{ensure_directory, write_atomic, WorkspaceLock};
+use ket_lang::{asset_bytes, asset_node, binary_asset_digest};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha384};
 use std::collections::BTreeMap;
@@ -87,6 +88,32 @@ impl ContentObjectStore {
         self.objects_dir.join(prefix).join(format!("{hash}.json"))
     }
 
+    fn stored_node(node: &SemanticNode) -> SemanticNode {
+        let mut stored = node.clone();
+        if binary_asset_digest(node).is_some() {
+            if let Some(index) = stored.body.rfind(':') {
+                stored.body.truncate(index);
+            }
+        }
+        stored
+    }
+
+    fn hydrate_asset(&self, mut node: SemanticNode) -> Result<SemanticNode, String> {
+        if let Some(hash) = binary_asset_digest(&node) {
+            if hash.len() != 96 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(format!("Invalid binary digest for {}", node.name));
+            }
+            let path = self.blob_path(hash).with_extension("bin");
+            let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let hydrated = asset_node(&node.name, &bytes);
+            if binary_asset_digest(&hydrated) != Some(hash) {
+                return Err(format!("Corrupt binary asset {}", node.name));
+            }
+            node.body = hydrated.body;
+        }
+        Ok(node)
+    }
+
     /// Persist a single `SemanticNode` blob if not already stored, returning `(blob_hash, was_new)`.
     pub fn put_node_blob(&self, node: &SemanticNode) -> Result<(String, bool), String> {
         let _lock = WorkspaceLock::acquire(&self.root)?;
@@ -94,7 +121,14 @@ impl ContentObjectStore {
     }
 
     fn put_node_blob_locked(&self, node: &SemanticNode) -> Result<(String, bool), String> {
-        let bytes = serde_json::to_vec(node).map_err(|e| e.to_string())?;
+        if let Some(hash) = binary_asset_digest(node) {
+            let bytes = asset_bytes(node)?;
+            let path = self.blob_path(hash).with_extension("bin");
+            if !path.exists() {
+                write_atomic(&path, &bytes)?;
+            }
+        }
+        let bytes = serde_json::to_vec(&Self::stored_node(node)).map_err(|e| e.to_string())?;
         let mut h = Sha384::new();
         h.update(&bytes);
         let hash = hex::encode(h.finalize());
@@ -111,7 +145,9 @@ impl ContentObjectStore {
         let path = self.blob_path(hash);
         let raw = fs::read(&path)
             .map_err(|e| format!("Missing object blob {hash} at {}: {e}", path.display()))?;
-        serde_json::from_slice(&raw).map_err(|e| format!("Corrupt object blob {hash}: {e}"))
+        let node =
+            serde_json::from_slice(&raw).map_err(|e| format!("Corrupt object blob {hash}: {e}"))?;
+        self.hydrate_asset(node)
     }
 
     fn try_read_pack(
@@ -218,7 +254,7 @@ impl ContentObjectStore {
         let encoded = serde_json::to_vec_pretty(&checkpoint).map_err(|e| e.to_string())?;
         let pack = serde_json::to_vec(&CheckpointPack {
             merkle_root_hex: merkle_root_hex.clone(),
-            nodes: graph.nodes.values().cloned().collect(),
+            nodes: graph.nodes.values().map(Self::stored_node).collect(),
         })
         .map_err(|e| e.to_string())?;
         let publish = |label: &str| -> Result<(), String> {
@@ -266,7 +302,9 @@ impl ContentObjectStore {
             .or_else(|| self.try_read_pack("latest", &checkpoint.merkle_root_hex))
             .or_else(|| self.try_read_pack("genesis", &checkpoint.merkle_root_hex));
         let nodes = if let Some(ns) = packed_nodes {
-            ns
+            ns.into_iter()
+                .map(|n| self.hydrate_asset(n))
+                .collect::<Result<Vec<_>, _>>()?
         } else {
             let mut loaded = Vec::with_capacity(checkpoint.node_headers.len());
             for header in checkpoint.node_headers.values() {
