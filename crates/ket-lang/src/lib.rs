@@ -343,5 +343,12 @@ mod tests {
         assert!(fs::read_to_string(out_dir.path().join("src-tauri/src/commands.rs"))
             .unwrap()
             .contains("#[tauri::command]"));
+
+        let dirty_out = tempfile::tempdir().unwrap();
+        let incremental_written = reg
+            .export_dirty_modules(&rs_merged.graph, &sv_merged.graph, dirty_out.path())
+            .unwrap();
+        assert_eq!(incremental_written.len(), 1);
+        assert!(incremental_written[0].ends_with("OrderPanel.svelte"));
     }
 }

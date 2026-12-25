@@ -674,14 +674,6 @@ impl LanguageAdapter for RustLanguageAdapter {
         let mut assumes = Vec::new();
         let mut bound_symbols = Vec::new();
 
-        let mut rs_by_name: BTreeMap<String, &SemanticNode> = BTreeMap::new();
-        for n in graph.nodes.values() {
-            if n.language == "rs" && (!rs_by_name.contains_key(&n.name) || n.module == input.module)
-            {
-                rs_by_name.insert(n.name.clone(), n);
-            }
-        }
-
         for item in parsed.items {
             let existing = input
                 .target_node_id
@@ -689,9 +681,8 @@ impl LanguageAdapter for RustLanguageAdapter {
                 .and_then(|id| graph.get_node(id))
                 .or_else(|| {
                     graph
-                        .nodes
-                        .values()
-                        .find(|n| n.language == "rs" && n.module == input.module && n.name == item.name)
+                        .find_by_module_and_name(&input.module, &item.name)
+                        .filter(|n| n.language == "rs")
                 });
 
             let node_id = if let Some(ex) = existing {
@@ -704,9 +695,13 @@ impl LanguageAdapter for RustLanguageAdapter {
 
             let (template_body, edges, bound) =
                 bind_rust_body(&item.body, &node_id, &item.name, |ident| {
-                    rs_by_name
-                        .get(ident)
-                        .map(|t| (t.id.clone(), t.module.clone(), t.kind.clone()))
+                    let candidates = graph.find_by_name(ident);
+                    let chosen = candidates
+                        .iter()
+                        .copied()
+                        .find(|n| n.language == "rs" && n.module == input.module)
+                        .or_else(|| candidates.into_iter().find(|n| n.language == "rs"));
+                    chosen.map(|t| (t.id.clone(), t.module.clone(), t.kind.clone()))
                 });
 
             for b in bound {
@@ -806,9 +801,9 @@ impl LanguageAdapter for RustLanguageAdapter {
                 }
             } else {
                 let sibling_fp = graph
-                    .nodes
-                    .values()
-                    .find(|n| n.language == "rs" && n.module == input.module)
+                    .get_nodes_by_module(&input.module)
+                    .into_iter()
+                    .find(|n| n.language == "rs")
                     .and_then(|n| n.file_path.clone())
                     .unwrap_or_else(|| format!("src/{}.rs", input.module));
                 ops.push(GraphOp::AddNode {

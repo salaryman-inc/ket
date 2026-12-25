@@ -737,16 +737,6 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
         let mut assumes = Vec::new();
         let mut bound_symbols = Vec::new();
 
-        let mut ts_by_name: BTreeMap<String, &SemanticNode> = BTreeMap::new();
-        for n in graph.nodes.values() {
-            if n.language == "ts"
-                && n.kind != NodeKind::Asset
-                && (!ts_by_name.contains_key(&n.name) || n.module == input.module)
-            {
-                ts_by_name.insert(n.name.clone(), n);
-            }
-        }
-
         for d in parsed.decls {
             let existing = input
                 .target_node_id
@@ -754,9 +744,8 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
                 .and_then(|id| graph.get_node(id))
                 .or_else(|| {
                     graph
-                        .nodes
-                        .values()
-                        .find(|n| n.language == "ts" && n.module == input.module && n.name == d.name)
+                        .find_by_module_and_name(&input.module, &d.name)
+                        .filter(|n| n.language == "ts")
                 });
 
             let node_id = if let Some(ex) = existing {
@@ -769,9 +758,21 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
 
             let (template_body, mut edges, bound) =
                 bind_ts_body(&d.text, &node_id, &d.name, |ident| {
-                    ts_by_name
-                        .get(ident)
-                        .map(|t| (t.id.clone(), t.module.clone(), t.kind.clone()))
+                    let candidates = graph.find_by_name(ident);
+                    let chosen = candidates
+                        .iter()
+                        .copied()
+                        .find(|n| {
+                            n.language == "ts"
+                                && n.kind != NodeKind::Asset
+                                && n.module == input.module
+                        })
+                        .or_else(|| {
+                            candidates
+                                .into_iter()
+                                .find(|n| n.language == "ts" && n.kind != NodeKind::Asset)
+                        });
+                    chosen.map(|t| (t.id.clone(), t.module.clone(), t.kind.clone()))
                 });
 
             for b in bound {
@@ -783,9 +784,9 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
 
             for cmd in extract_tauri_invoke_calls(&d.text) {
                 if let Some(tauri_node) = graph
-                    .nodes
-                    .values()
-                    .find(|n| n.kind == NodeKind::TauriCommand && n.name == cmd)
+                    .find_by_name(&cmd)
+                    .into_iter()
+                    .find(|n| n.kind == NodeKind::TauriCommand)
                 {
                     if !edges
                         .iter()
@@ -850,9 +851,9 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
                 }
             } else {
                 let sibling = graph
-                    .nodes
-                    .values()
-                    .find(|n| n.language == "ts" && n.module == input.module);
+                    .get_nodes_by_module(&input.module)
+                    .into_iter()
+                    .find(|n| n.language == "ts");
                 ops.push(GraphOp::AddNode {
                     node: SemanticNode {
                         id: node_id,

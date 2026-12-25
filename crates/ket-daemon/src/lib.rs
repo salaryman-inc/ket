@@ -1,6 +1,10 @@
+pub mod object_store;
 pub mod server;
 pub mod workspace;
 
+pub use object_store::{
+    CheckpointWriteStats, ContentObjectStore, FrontierCheckpoint, NodeHeader,
+};
 pub use server::{serve_stdio, KetHttpDaemon};
 pub use workspace::{
     export_frontier_to_git, init_ket_workspace, land_human_lens, open_human_lens, sync_human_lens,
@@ -124,9 +128,39 @@ mod tests {
             McpProfile::Full,
         )
         .unwrap();
+        assert!(ws2.checkpoint_replayed_from >= 2);
         let status = ws2.call_tool("ket_status", &json!({})).unwrap();
         assert_eq!(status["logIntegrity"]["ok"], true);
         assert!(status["logIntegrity"]["checkedEntries"].as_u64().unwrap() >= 2);
+
+        let cp = ws2
+            .object_store
+            .load_latest_checkpoint()
+            .unwrap()
+            .expect("expected persisted checkpoint");
+        let subset = ws2
+            .object_store
+            .hydrate_subset(&cp, &["fn_pricing_computeTax".to_string()])
+            .unwrap();
+        assert_eq!(subset.nodes.len(), 1);
+        assert_eq!(
+            subset.get_node("fn_pricing_computeTax").unwrap().name,
+            "calculateSalesTax"
+        );
+        let checkpoint_report = ws2
+            .object_store
+            .write_checkpoint(
+                &ws2.repo.frontier_id(),
+                ws2.repo.frontier_index,
+                ws2.log.entries.len(),
+                &ws2.repo.graph,
+            )
+            .unwrap();
+        assert_eq!(checkpoint_report.new_blobs_written, 0);
+        assert_eq!(
+            checkpoint_report.deduplicated_blobs,
+            ws2.repo.graph.nodes.len()
+        );
     }
 
     #[test]

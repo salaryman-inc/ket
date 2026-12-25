@@ -246,15 +246,54 @@ pub fn apply_patch_set(base: &SemanticGraph, patches: &[CausalPatch]) -> ApplyPa
         }
     }
 
-    for node in graph.nodes.values() {
-        for r in extract_template_refs(&node.body) {
-            if !graph.nodes.contains_key(&r) {
-                structural_conflicts.push(StructuralConflict {
-                    kind: StructuralConflictKind::DanglingReference,
-                    node_id: r.clone(),
-                    patch_ids: active_patches.iter().map(|p| p.id.clone()).collect(),
-                    reason: format!("Node {} references deleted node {}", node.id, r),
-                });
+    let mut deleted_ids: BTreeSet<&str> = BTreeSet::new();
+    let mut modified_ids: BTreeSet<&str> = BTreeSet::new();
+    for &(_, op) in &indexed_ops {
+        match op {
+            GraphOp::RemoveNode { node_id } => {
+                deleted_ids.insert(node_id.as_str());
+            }
+            GraphOp::AddNode { node } => {
+                modified_ids.insert(node.id.as_str());
+            }
+            GraphOp::MutateBody { node_id, .. }
+            | GraphOp::ChangeContract { node_id, .. }
+            | GraphOp::ResolveSuperposition { node_id, .. } => {
+                modified_ids.insert(node_id.as_str());
+            }
+            _ => {}
+        }
+    }
+
+    for deleted_id in &deleted_ids {
+        for referrer_id in graph.incoming_referrers(deleted_id) {
+            if let Some(ref_node) = graph.get_node(&referrer_id) {
+                if extract_template_refs(&ref_node.body)
+                    .iter()
+                    .any(|r| r == deleted_id)
+                {
+                    structural_conflicts.push(StructuralConflict {
+                        kind: StructuralConflictKind::DanglingReference,
+                        node_id: (*deleted_id).to_string(),
+                        patch_ids: active_patches.iter().map(|p| p.id.clone()).collect(),
+                        reason: format!("Node {} references deleted node {deleted_id}", ref_node.id),
+                    });
+                }
+            }
+        }
+    }
+
+    for mod_id in &modified_ids {
+        if let Some(node) = graph.get_node(mod_id) {
+            for r in extract_template_refs(&node.body) {
+                if !graph.nodes.contains_key(&r) {
+                    structural_conflicts.push(StructuralConflict {
+                        kind: StructuralConflictKind::DanglingReference,
+                        node_id: r.clone(),
+                        patch_ids: active_patches.iter().map(|p| p.id.clone()).collect(),
+                        reason: format!("Node {} references deleted node {r}", node.id),
+                    });
+                }
             }
         }
     }

@@ -228,11 +228,24 @@ impl KetRepo {
                 continue;
             }
 
-            let mut combined_witnesses = self.registered_witnesses.clone();
+            let mut all_witnesses = self.registered_witnesses.clone();
             for p in &comp {
-                combined_witnesses.extend(p.witnesses.clone());
+                all_witnesses.extend(p.witnesses.clone());
             }
-            let ver = verifier.map(|v| v(&res.graph, &combined_witnesses));
+            let changed_ids = self.graph.diff_node_ids(&res.graph);
+            let targeted_refs = res
+                .graph
+                .select_affected_witnesses(&changed_ids, &all_witnesses);
+            let mut targeted_witnesses: Vec<Witness> =
+                targeted_refs.into_iter().cloned().collect();
+            for p in &comp {
+                for w in &p.witnesses {
+                    if !targeted_witnesses.iter().any(|tw| tw.id == w.id) {
+                        targeted_witnesses.push(w.clone());
+                    }
+                }
+            }
+            let ver = verifier.map(|v| v(&res.graph, &targeted_witnesses));
             if let Some(ref vr) = ver {
                 if !vr.ok {
                     still_pending.extend(comp);

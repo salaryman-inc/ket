@@ -244,21 +244,18 @@ impl LanguageRegistry {
             edges_resolved: &mut usize,
         ) {
             for n in res.added_nodes {
-                graph.nodes.insert(n.id.clone(), n);
+                graph.upsert_node(n);
                 *polyglot_resources_linked += 1;
             }
             for (from, edge) in res.added_edges {
-                if let Some(src) = graph.get_node_mut(&from) {
-                    if !src.edges.iter().any(|e| e.to == edge.to && e.kind == edge.kind) {
-                        src.edges.push(edge);
-                        *edges_resolved += 1;
-                    }
+                if graph.add_edge(&from, edge) {
+                    *edges_resolved += 1;
                 }
             }
         }
 
         let languages_detected = self.detect_languages_in_dir(root_dir);
-        let mut merged_nodes: BTreeMap<NodeId, SemanticNode> = BTreeMap::new();
+        let mut graph = SemanticGraph::default();
         let mut files_ingested = 0;
         let mut assets_ingested = 0;
         let mut edges_resolved = 0;
@@ -271,23 +268,30 @@ impl LanguageRegistry {
             files_ingested += out.files_ingested;
             assets_ingested += out.assets_ingested;
             edges_resolved += out.edges_resolved;
-            for (id, node) in out.graph.nodes {
-                merged_nodes.insert(id, node);
+            for node in out.graph.nodes.values() {
+                graph.upsert_node(node.clone());
             }
         }
 
-        let mut graph = SemanticGraph {
-            nodes: merged_nodes,
-        };
         let mut polyglot_resources_linked = 0;
 
         for adapter in &loaded_adapters {
             let res = adapter.extract_resources(&graph);
-            apply_link(&mut graph, res, &mut polyglot_resources_linked, &mut edges_resolved);
+            apply_link(
+                &mut graph,
+                res,
+                &mut polyglot_resources_linked,
+                &mut edges_resolved,
+            );
         }
         for linker in &self.resource_linkers {
             let res = linker(&graph);
-            apply_link(&mut graph, res, &mut polyglot_resources_linked, &mut edges_resolved);
+            apply_link(
+                &mut graph,
+                res,
+                &mut polyglot_resources_linked,
+                &mut edges_resolved,
+            );
         }
 
         Ok(PolyglotIngestSummary {
@@ -325,5 +329,59 @@ impl LanguageRegistry {
             }
         }
         Ok(written.into_iter().collect())
+    }
+
+    /// Incrementally export ONLY files belonging to modules whose nodes changed between `prev`
+    /// and `next` (computed via `O(k log N)` Merkle diff), avoiding full-repo disk writes!
+    pub fn export_dirty_modules(
+        &self,
+        prev: &SemanticGraph,
+        next: &SemanticGraph,
+        out_dir: &Path,
+    ) -> Result<Vec<String>, String> {
+        let dirty_mods = prev.dirty_modules(next);
+        if dirty_mods.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut dirty_sub = SemanticGraph::default();
+        let mut touched_langs = BTreeSet::new();
+        for module in &dirty_mods {
+            for node in next.get_nodes_by_module(module) {
+                if node.kind == NodeKind::Asset {
+                    touched_langs.insert("ts".to_string());
+                } else if node.kind != NodeKind::TauriCommand {
+                    touched_langs.insert(node.language.clone());
+                }
+                dirty_sub.upsert_node(node.clone());
+                for edge in &node.edges {
+                    if let Some(target) = next.get_node(&edge.to) {
+                        if !dirty_sub.nodes.contains_key(&target.id) {
+                            dirty_sub.upsert_node(target.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
+        let mut written = Vec::new();
+        for lang in touched_langs {
+            if !self.factories.contains_key(&lang) {
+                continue;
+            }
+            let adapter = self.get_adapter(&lang)?;
+            for m in adapter.project(&dirty_sub)? {
+                if !dirty_mods.contains(&m.module_name) {
+                    continue;
+                }
+                let dest = out_dir.join(m.file_path.as_deref().unwrap_or(&m.file_name));
+                if let Some(parent) = dest.parent() {
+                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                fs::write(&dest, m.code).map_err(|e| e.to_string())?;
+                written.push(dest.to_string_lossy().to_string());
+            }
+        }
+        Ok(written)
     }
 }

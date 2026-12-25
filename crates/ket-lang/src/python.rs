@@ -180,9 +180,8 @@ impl LanguageAdapter for PythonLanguageAdapter {
                 .and_then(|id| graph.get_node(id))
                 .or_else(|| {
                     graph
-                        .nodes
-                        .values()
-                        .find(|n| n.language == "py" && n.module == input.module && n.name == name)
+                        .find_by_module_and_name(&input.module, &name)
+                        .filter(|n| n.language == "py")
                 });
             let node_id = if let Some(ex) = existing {
                 ex.id.clone()

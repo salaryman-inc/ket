@@ -1,3 +1,4 @@
+use crate::object_store::ContentObjectStore;
 use ket_core::{
     ActorType, CausalPatch, EnvironmentManager, FinalityController, FrontierId, GraphOp, KetRepo,
     MetricsTracker, NarrativeEntry, NarrativeLedger, NodeId, PersistedEnvState,
@@ -84,6 +85,8 @@ pub struct KetWorkspaceServer {
     pub keys: KeyRegistry,
     pub policies: BTreeMap<String, CapabilityPolicy>,
     pub log: PatchLogStore,
+    pub object_store: ContentObjectStore,
+    pub checkpoint_replayed_from: usize,
     pub finality: FinalityController,
     pub narrative: NarrativeLedger,
     pub metrics: MetricsTracker,
@@ -105,17 +108,30 @@ impl KetWorkspaceServer {
         fs::create_dir_all(&ket_dir).map_err(|e| e.to_string())?;
 
         let registry = create_default_language_registry();
-        let ingested = registry.ingest_polyglot_repo(&source_dir)?;
-        let base_graph = ingested.graph;
+        let object_store = ContentObjectStore::open(&store_root)?;
+        let log = PatchLogStore::open(ket_dir.join("log.jsonl"))?;
 
-        let repo = KetRepo::new(base_graph.clone(), vec![]);
+        let (base_graph, init_frontier_index, replay_from) =
+            if let Some(cp) = object_store.load_latest_checkpoint()? {
+                if cp.log_entry_count <= log.entries.len() {
+                    let hydrated = object_store.hydrate_graph(&cp)?;
+                    (hydrated, cp.frontier_index, cp.log_entry_count)
+                } else {
+                    let ingested = registry.ingest_polyglot_repo(&source_dir)?;
+                    (ingested.graph, 0, 0)
+                }
+            } else {
+                let ingested = registry.ingest_polyglot_repo(&source_dir)?;
+                (ingested.graph, 0, 0)
+            };
+
+        let mut repo = KetRepo::new(base_graph.clone(), vec![]);
+        repo.frontier_index = init_frontier_index;
         let mut envs = EnvironmentManager::new(base_graph);
         let webhook_urls = Arc::new(Mutex::new(Vec::new()));
         envs.register_deploy_hook(Box::new(HttpPreviewWebhookHook {
             urls: webhook_urls.clone(),
         }));
-
-        let log = PatchLogStore::open(ket_dir.join("log.jsonl"))?;
 
         let mut server = Self {
             source_dir,
@@ -127,6 +143,8 @@ impl KetWorkspaceServer {
             keys: KeyRegistry::default(),
             policies: BTreeMap::new(),
             log,
+            object_store,
+            checkpoint_replayed_from: replay_from,
             finality: FinalityController::default(),
             narrative: NarrativeLedger::default(),
             metrics: MetricsTracker::default(),
@@ -138,7 +156,7 @@ impl KetWorkspaceServer {
 
         server.load_persisted_config()?;
         server.load_persisted_state()?;
-        server.replay_log_if_needed();
+        server.replay_log_from(replay_from);
 
         Ok(server)
     }
@@ -211,6 +229,12 @@ impl KetWorkspaceServer {
             lines.push('\n');
         }
         fs::write(metrics_path, lines).map_err(|e| e.to_string())?;
+        self.object_store.write_checkpoint(
+            &self.repo.frontier_id(),
+            self.repo.frontier_index,
+            self.log.entries.len(),
+            &self.repo.graph,
+        )?;
         Ok(())
     }
 
@@ -244,12 +268,15 @@ impl KetWorkspaceServer {
         Ok(())
     }
 
-    fn replay_log_if_needed(&mut self) {
-        if self.log.entries.is_empty() {
+    fn replay_log_from(&mut self, start_index: usize) {
+        self.patch_counter = self.log.entries.len();
+        if start_index >= self.log.entries.len() {
             return;
         }
-        let patches: Vec<CausalPatch> = self.log.entries.iter().map(|e| e.patch.clone()).collect();
-        self.patch_counter = patches.len();
+        let patches: Vec<CausalPatch> = self.log.entries[start_index..]
+            .iter()
+            .map(|e| e.patch.clone())
+            .collect();
         for p in patches {
             self.repo.submit_patch(p);
         }
@@ -269,9 +296,9 @@ impl KetWorkspaceServer {
         }
         self.repo
             .graph
-            .nodes
-            .values()
-            .find(|n| n.name == symbol)
+            .find_by_name(symbol)
+            .into_iter()
+            .next()
             .map(|n| n.id.clone())
     }
 
@@ -782,9 +809,11 @@ impl KetWorkspaceServer {
         }
     }
 
+    /// Compute the `O(1)` `SHA-512` digest of the Frontier from its Merkle root hash.
     pub fn graph_sha512(&self) -> String {
         let mut h = Sha512::new();
-        h.update(serde_json::to_vec(&self.repo.graph).unwrap_or_default());
+        h.update(b"ket-merkle-frontier-v1:");
+        h.update(self.repo.graph.merkle_root_hex().as_bytes());
         hex::encode(h.finalize())
     }
 

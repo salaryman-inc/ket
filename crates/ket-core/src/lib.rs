@@ -2,6 +2,7 @@ pub mod algebra;
 pub mod environments;
 pub mod finality;
 pub mod graph;
+pub mod merkle;
 pub mod migration;
 pub mod solver;
 pub mod types;
@@ -19,6 +20,7 @@ pub use graph::{
     extract_template_refs, format_contract_summary, hash_body, hash_contract, resolve_template,
     SemanticGraph,
 };
+pub use merkle::{MerkleNodeMap, MerkleValue};
 pub use migration::{BilingualMigrationTracker, BilingualNode, MigrationStatus};
 pub use solver::KetRepo;
 pub use types::*;
@@ -380,30 +382,45 @@ mod tests {
                 make_fn("c", "upstream", "c", ""),
                 make_fn("unused", "upstream", "unused", ""),
             ]);
-            g.get_node_mut("a").unwrap().edges.push(Edge {
-                to: "b".to_string(),
-                kind: EdgeKind::Calls,
-            });
-            g.get_node_mut("b").unwrap().edges.push(Edge {
-                to: "c".to_string(),
-                kind: EdgeKind::Calls,
-            });
+            g.add_edge(
+                "a",
+                Edge {
+                    to: "b".to_string(),
+                    kind: EdgeKind::Calls,
+                },
+            );
+            g.add_edge(
+                "b",
+                Edge {
+                    to: "c".to_string(),
+                    kind: EdgeKind::Calls,
+                },
+            );
             if b_net {
-                g.get_node_mut("b").unwrap().edges.push(Edge {
-                    to: "ext_net".to_string(),
-                    kind: EdgeKind::EffectNet,
-                });
+                g.add_edge(
+                    "b",
+                    Edge {
+                        to: "ext_net".to_string(),
+                        kind: EdgeKind::EffectNet,
+                    },
+                );
             }
             if c_net {
-                g.get_node_mut("c").unwrap().edges.push(Edge {
+                g.add_edge(
+                    "c",
+                    Edge {
+                        to: "ext_net".to_string(),
+                        kind: EdgeKind::EffectNet,
+                    },
+                );
+            }
+            g.add_edge(
+                "unused",
+                Edge {
                     to: "ext_net".to_string(),
                     kind: EdgeKind::EffectNet,
-                });
-            }
-            g.get_node_mut("unused").unwrap().edges.push(Edge {
-                to: "ext_net".to_string(),
-                kind: EdgeKind::EffectNet,
-            });
+                },
+            );
 
             let pulled = g.pull_subgraph(&["a".to_string()]);
             let ok = SemanticGraph::authorize_subgraph_pull(allow_net, &pulled);
@@ -441,5 +458,85 @@ mod tests {
                 batch_lines[i]
             );
         }
+    }
+
+    #[test]
+    fn scales_to_ten_thousand_nodes_with_o1_clone_merkle_diff_and_dirty_cone_witnesses() {
+        use std::time::Instant;
+
+        let total_nodes = 10_000usize;
+        let mut graph = SemanticGraph::default();
+        for i in 0..total_nodes {
+            let module = format!("mod_{}", i / 50);
+            let mut node = make_fn(
+                &format!("fn_{i}"),
+                &module,
+                &format!("func_{i}"),
+                "export function @{self}(x: number) { return x + 1; }",
+            );
+            if i > 0 && i % 50 != 0 {
+                node.edges.push(Edge {
+                    to: format!("fn_{}", i - 1),
+                    kind: EdgeKind::Calls,
+                });
+            }
+            graph.upsert_node(node);
+        }
+        assert_eq!(graph.nodes.len(), total_nodes);
+
+        let t_clone = Instant::now();
+        let snapshot = graph.clone();
+        let clone_us = t_clone.elapsed().as_micros();
+        assert!(clone_us < 10_000, "Expected O(1) structural clone, got {clone_us}us");
+        assert_eq!(graph.merkle_root_hex(), snapshot.merkle_root_hex());
+
+        let t_apply = Instant::now();
+        let res = apply_patch_set(
+            &graph,
+            &[
+                make_patch(
+                    "p_scale_ren",
+                    "agent-a",
+                    vec![GraphOp::RenameSymbol {
+                        node_id: "fn_5000".to_string(),
+                        new_name: "func_5000_renamed".to_string(),
+                    }],
+                ),
+                make_patch(
+                    "p_scale_mut",
+                    "agent-b",
+                    vec![GraphOp::MutateBody {
+                        node_id: "fn_5000".to_string(),
+                        new_body: "export function @{self}(x: number) { return x + 2; }".to_string(),
+                        new_edges: vec![],
+                    }],
+                ),
+            ],
+        );
+        let apply_ms = t_apply.elapsed().as_millis();
+        assert!(res.superpositions.is_empty());
+        assert!(res.structural_conflicts.is_empty());
+        assert!(apply_ms < 500, "Expected fast O(log N) patch apply, got {apply_ms}ms");
+
+        let changed = graph.diff_node_ids(&res.graph);
+        assert_eq!(changed.len(), 1);
+        assert!(changed.contains("fn_5000"));
+        let dirty_mods = graph.dirty_modules(&res.graph);
+        assert_eq!(dirty_mods.len(), 1);
+        assert!(dirty_mods.contains("mod_100"));
+
+        let mut witnesses = Vec::new();
+        for i in 0..200 {
+            let target = format!("fn_{}", i * 50);
+            witnesses.push(Witness {
+                id: format!("w_{i}"),
+                description: format!("witness for {target}"),
+                code: "true".to_string(),
+                target_nodes: vec![target],
+            });
+        }
+        let selected = res.graph.select_affected_witnesses(&changed, &witnesses);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].id, "w_100");
     }
 }
