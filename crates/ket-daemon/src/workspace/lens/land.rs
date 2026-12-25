@@ -1,0 +1,335 @@
+use super::{
+    compat::asset_node, digest, language, merge, reconcile, sync_human_lens, FrontierId, Hashes,
+    KetWorkspaceServer, LocalLensManifest, NodeKind, SemanticGraph,
+};
+use ket_core::{Assumption, GraphOp, SemanticNode};
+use ket_crypto::ActorKeyPair;
+use ket_lang::{LanguageBindRequest, LanguageRegistry};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
+
+#[derive(Default)]
+struct Edit {
+    ops: Vec<GraphOp>,
+    assumes: Vec<Assumption>,
+}
+
+fn module_name(rel: &str, lang: &str) -> String {
+    let stem = rel.rsplit_once('.').map_or(rel, |(stem, _)| stem);
+    let stem = if lang == "rs" {
+        stem.strip_prefix("src-tauri/src/")
+            .or_else(|| stem.strip_prefix("src/"))
+            .unwrap_or(stem)
+    } else {
+        stem
+    };
+    let mut module = stem.replace('/', "__");
+    if lang != "py" {
+        module = module.replace(
+            |c: char| !(c.is_ascii_alphanumeric() || c == '_' || (c == '-' && lang != "rs")),
+            "_",
+        );
+    }
+    if lang == "svelte" {
+        format!("svelte__{module}")
+    } else {
+        module
+    }
+}
+
+fn asset_edit(
+    graph: &SemanticGraph,
+    rel: &str,
+    bytes: &[u8],
+    existing: Option<&SemanticNode>,
+) -> Edit {
+    let mut node = asset_node(rel, bytes);
+    let op = if let Some(old) = existing {
+        if node.body == old.body {
+            return Edit::default();
+        }
+        GraphOp::MutateBody {
+            node_id: old.id.clone(),
+            new_body: node.body,
+            new_edges: vec![],
+        }
+    } else {
+        if graph.is_tombstoned(&node.id) || graph.get_node(&node.id).is_some() {
+            node.id = graph.allocate_unique_id("asset", &node.module, rel);
+        }
+        GraphOp::AddNode { node }
+    };
+    Edit {
+        ops: vec![op],
+        assumes: vec![],
+    }
+}
+
+fn plan_file(
+    registry: &LanguageRegistry,
+    graph: &SemanticGraph,
+    manifest: &LocalLensManifest,
+    rel: &str,
+    bytes: Option<&[u8]>,
+) -> Result<Edit, String> {
+    let empty = Hashes::new();
+    let nodes = manifest.base_file_nodes.get(rel).unwrap_or(&empty);
+    let first = nodes.keys().find_map(|id| graph.get_node(id)).or_else(|| {
+        manifest
+            .file_hashes
+            .contains_key(rel)
+            .then(|| graph.find_by_module_and_name("__assets__", rel))
+            .flatten()
+    });
+    let Some(bytes) = bytes else {
+        let mut ids: BTreeSet<_> = nodes.keys().cloned().collect();
+        if let Some(node) = first {
+            ids.insert(node.id.clone());
+        }
+        return Ok(Edit {
+            ops: ids
+                .into_iter()
+                .filter(|id| graph.get_node(id).is_some())
+                .map(|node_id| GraphOp::RemoveNode { node_id })
+                .collect(),
+            assumes: vec![],
+        });
+    };
+    let Some(lang) = language(rel).filter(|_| {
+        first.map_or_else(
+            || !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok(),
+            |n| n.kind != NodeKind::Asset,
+        )
+    }) else {
+        return Ok(asset_edit(graph, rel, bytes, first));
+    };
+    let source = std::str::from_utf8(bytes).map_err(|e| format!("{rel}: {e}"))?;
+    let script = merge::script(lang, source).ok_or_else(|| format!("Missing script in {rel}"))?;
+    let module = first.map_or_else(|| module_name(rel, lang), |n| n.module.clone());
+    let bound = registry.get_adapter(lang)?.bind_edit(
+        graph,
+        &LanguageBindRequest {
+            module,
+            code: source[script].to_owned(),
+            target_node_id: None,
+            behavior_tags: vec![],
+        },
+    )?;
+    let previous = manifest.base_declarations.get(rel);
+    let local = merge::hashes(registry, lang, source);
+    let mut seen = BTreeSet::new();
+    let mut ops = vec![];
+    for mut op in bound.ops {
+        seen.insert(op.target_node_id().to_owned());
+        match &mut op {
+            GraphOp::MutateBody {
+                node_id, new_body, ..
+            }
+            | GraphOp::ChangeContract {
+                node_id, new_body, ..
+            } => {
+                let unchanged = graph.get_node(node_id).is_some_and(|n| {
+                    n.body == *new_body
+                        || previous.and_then(|p| p.get(&n.name)).is_some_and(|hash| {
+                            local.as_ref().and_then(|map| map.get(&n.name)) == Some(hash)
+                        })
+                });
+                if unchanged || nodes.get(node_id) == Some(&digest(new_body)) {
+                    continue;
+                }
+            }
+            GraphOp::AddNode { node } => node.file_path = Some(rel.to_owned()),
+            _ => {}
+        }
+        ops.push(op);
+    }
+    for id in nodes.keys() {
+        if !seen.contains(id)
+            && graph.get_node(id).is_some_and(|node| {
+                !matches!(node.name.as_str(), "__svelte_markup__" | "__svelte_style__")
+            })
+        {
+            ops.push(GraphOp::RemoveNode {
+                node_id: id.clone(),
+            });
+        }
+    }
+    Ok(Edit {
+        ops,
+        assumes: bound.assumes,
+    })
+}
+
+fn same_symbol(old: &SemanticNode, new: &SemanticNode) -> bool {
+    old.module != new.module
+        && old.name == new.name
+        && old.kind == new.kind
+        && old.language == new.language
+        && matches!(
+            old.kind,
+            NodeKind::Function | NodeKind::Class | NodeKind::Const | NodeKind::Type
+        )
+        && (old.body.split_whitespace().eq(new.body.split_whitespace())
+            || old
+                .contract
+                .signature
+                .split_whitespace()
+                .eq(new.contract.signature.split_whitespace()))
+}
+
+/// Only pair unique matches in both directions. Submit moves and their accompanying
+/// edits together so no intermediate graph can have a dangling caller.
+fn detect_moves(edits: &mut Vec<Edit>, graph: &SemanticGraph) {
+    let ops = edits.iter().flat_map(|e| &e.ops);
+    let removed: Vec<_> = ops
+        .clone()
+        .filter_map(|op| match op {
+            GraphOp::RemoveNode { node_id } => graph.get_node(node_id),
+            _ => None,
+        })
+        .collect();
+    let added: Vec<_> = ops
+        .filter_map(|op| match op {
+            GraphOp::AddNode { node } => Some(node),
+            _ => None,
+        })
+        .collect();
+    let mut moves = BTreeMap::new();
+    let mut retained_ids = BTreeSet::new();
+    for new in &added {
+        let mut candidates = removed.iter().filter(|old| same_symbol(old, new));
+        let Some(old) = candidates.next() else {
+            continue;
+        };
+        if candidates.next().is_none() && added.iter().filter(|n| same_symbol(old, n)).count() == 1
+        {
+            moves.insert(new.id.clone(), *old);
+            retained_ids.insert(old.id.clone());
+        }
+    }
+    if moves.is_empty() {
+        return;
+    }
+    let mut batch = Edit::default();
+    for edit in edits.drain(..) {
+        batch.assumes.extend(edit.assumes);
+        for op in edit.ops {
+            match op {
+                GraphOp::RemoveNode { node_id } if retained_ids.contains(&node_id) => {}
+                GraphOp::AddNode { node } if moves.contains_key(&node.id) => {
+                    let old = moves[&node.id];
+                    batch.ops.push(GraphOp::MoveNode {
+                        node_id: old.id.clone(),
+                        target_module: node.module,
+                    });
+                    if old.contract.signature != node.contract.signature {
+                        let mut new_contract = old.contract.clone();
+                        new_contract.signature = node.contract.signature;
+                        batch.ops.push(GraphOp::ChangeContract {
+                            node_id: old.id.clone(),
+                            new_contract,
+                            new_body: node.body,
+                            new_edges: node.edges,
+                        });
+                    } else if old.body != node.body || old.edges != node.edges {
+                        batch.ops.push(GraphOp::MutateBody {
+                            node_id: old.id.clone(),
+                            new_body: node.body,
+                            new_edges: node.edges,
+                        });
+                    }
+                }
+                other => batch.ops.push(other),
+            }
+        }
+    }
+    edits.push(batch);
+}
+
+pub fn land_human_lens(
+    work_dir: &Path,
+    server: &mut KetWorkspaceServer,
+    actor_id: &str,
+    intent: &str,
+) -> Result<(Vec<String>, Vec<String>, FrontierId), String> {
+    let manifest = LocalLensManifest::load(work_dir)?;
+    let graph = server
+        .repo
+        .graph_at_frontier(&manifest.base_frontier)
+        .unwrap_or(&server.repo.graph);
+    let mut edits = Vec::new();
+    let mut processed = Vec::new();
+    let mut accepted = Hashes::new();
+    let current = manifest.base_frontier == server.repo.frontier_id();
+    for (rel, bytes) in manifest.changes(work_dir)? {
+        let edit = plan_file(&server.registry, graph, &manifest, &rel, bytes.as_deref())?;
+        if !edit.ops.is_empty() {
+            if current {
+                if let Some(bytes) = bytes {
+                    accepted.insert(rel.clone(), digest(bytes));
+                }
+            }
+            processed.push(rel);
+            edits.push(edit);
+        }
+    }
+    detect_moves(&mut edits, graph);
+    let signer = fs::read(server.store_root.join(".ket/human-key.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<ActorKeyPair>(&raw).ok())
+        .filter(|kp| kp.actor_id == actor_id && kp.private_key_b64.is_some());
+    let mut landed = Vec::new();
+    for edit in edits {
+        let targets_unchanged = server
+            .repo
+            .graph_at_frontier(&manifest.base_frontier)
+            .is_some_and(|base| {
+                edit.ops.iter().all(|op| {
+                    let id = op.target_node_id();
+                    base.get_node(id) == server.repo.graph.get_node(id)
+                })
+            });
+        let parent = if targets_unchanged {
+            server.repo.frontier_id()
+        } else {
+            manifest.base_frontier.clone()
+        };
+        let result = server.land_ops_patch_with_signer(
+            actor_id,
+            intent,
+            parent,
+            edit.assumes,
+            edit.ops,
+            signer.as_ref(),
+        );
+        match result {
+            Ok(Some(id)) => landed.push(id),
+            failure => {
+                if !landed.is_empty() {
+                    sync_human_lens(
+                        &server.registry,
+                        &server.repo.graph,
+                        work_dir,
+                        &server.repo.frontier_id(),
+                    )?;
+                }
+                return Err(failure
+                    .err()
+                    .unwrap_or_else(|| "Lens patch did not advance the Frontier".into()));
+            }
+        }
+    }
+    let frontier = server.repo.frontier_id();
+    if !landed.is_empty() || !current {
+        reconcile(
+            &server.registry,
+            &server.repo.graph,
+            work_dir,
+            &frontier,
+            &manifest,
+            &accepted,
+        )?;
+    }
+    Ok((landed, processed, frontier))
+}
