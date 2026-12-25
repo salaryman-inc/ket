@@ -364,4 +364,59 @@ mod tests {
         assert_eq!(resolved["ok"], true);
         assert!(ws.repo.graph.get_node("fn_m_f").unwrap().body.contains("return 3"));
     }
+
+    #[test]
+    fn sequential_commits_replay_cleanly_on_restart_without_false_superposition() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        fs::write(src_dir.path().join("m.ts"), "export function f() { return 0; }\n").unwrap();
+
+        let mut ws = KetWorkspaceServer::new(
+            src_dir.path(),
+            Some(store_dir.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+        let l1 = ws
+            .call_tool(
+                "ket_land",
+                &json!({ "actorId": "a", "module": "m", "symbol": "f", "code": "export function f() { return 1; }" }),
+            )
+            .unwrap();
+        assert_eq!(l1["status"], "collapsed");
+        let r_b = ws
+            .call_tool("ket_read", &json!({ "actorId": "b", "symbol": "f" }))
+            .unwrap();
+        assert!(r_b["code"].as_str().unwrap().contains("return 1"));
+        let l2 = ws
+            .call_tool(
+                "ket_land",
+                &json!({ "actorId": "b", "module": "m", "symbol": "f", "code": "export function f() { return 2; }" }),
+            )
+            .unwrap();
+        assert_eq!(l2["status"], "collapsed");
+        assert_eq!(ws.repo.frontier_id(), "F2");
+        let mat_dev = ws
+            .envs
+            .materialize_graph(&ws.envs.environments["dev"].patch_ids)
+            .unwrap();
+        assert!(mat_dev.get_node("fn_m_f").unwrap().body.contains("return 2"));
+        drop(ws);
+
+        let reopened = KetWorkspaceServer::new(
+            src_dir.path(),
+            Some(store_dir.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+        assert_eq!(reopened.repo.frontier_id(), "F2");
+        assert!(reopened.repo.active_superpositions.is_empty());
+        assert!(reopened
+            .repo
+            .graph
+            .get_node("fn_m_f")
+            .unwrap()
+            .body
+            .contains("return 2"));
+    }
 }

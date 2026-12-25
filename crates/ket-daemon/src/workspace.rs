@@ -279,9 +279,11 @@ impl KetWorkspaceServer {
             .map(|e| e.patch.clone())
             .collect();
         for p in patches {
-            self.repo.submit_patch(p);
+            if self.repo.replay_committed_patch(p.clone()).is_err() {
+                self.repo.submit_patch(p);
+                self.repo.solve(None);
+            }
         }
-        self.repo.solve(None);
     }
 
     pub fn resolve_symbol_alias(&self, symbol: &str) -> Option<NodeId> {

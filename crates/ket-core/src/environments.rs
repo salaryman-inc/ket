@@ -163,42 +163,58 @@ impl EnvironmentManager {
     }
 
     pub fn land_in_env(&mut self, env_name: &str, patch: CausalPatch) -> Result<String, String> {
-        self.record_patch(patch.clone());
-        let env = self
+        let patch_id = patch.id.clone();
+        self.record_patch(patch);
+        let existing_ids = self
             .environments
-            .get_mut(env_name)
-            .ok_or_else(|| format!("Unknown environment: {env_name}"))?;
-        if !env.patch_ids.contains(&patch.id) {
-            env.patch_ids.push(patch.id);
+            .get(env_name)
+            .ok_or_else(|| format!("Unknown environment: {env_name}"))?
+            .patch_ids
+            .clone();
+        if !existing_ids.contains(&patch_id) {
+            let mut candidate_ids = existing_ids;
+            candidate_ids.push(patch_id);
+            let _ = self.materialize_graph(&candidate_ids)?;
+            let env = self
+                .environments
+                .get_mut(env_name)
+                .ok_or_else(|| format!("Unknown environment: {env_name}"))?;
+            env.patch_ids = candidate_ids;
             env.frontier_index += 1;
         }
-        let label = env.frontier_label();
+        let label = self
+            .environments
+            .get(env_name)
+            .ok_or_else(|| format!("Unknown environment: {env_name}"))?
+            .frontier_label();
         if env_name == "prod" {
             self.refresh_all_previews();
         }
         Ok(label)
     }
 
+    /// Materialize an environment graph by applying its ordered patch history sequentially.
     pub fn materialize_graph(&self, patch_ids: &[PatchId]) -> Result<SemanticGraph, String> {
-        let mut patches = Vec::new();
+        let mut graph = self.base_graph.clone();
         for pid in patch_ids {
-            if let Some(p) = self.patch_catalog.get(pid) {
-                patches.push(p.clone());
+            let Some(p) = self.patch_catalog.get(pid) else {
+                continue;
+            };
+            let res = apply_patch_set(&graph, std::slice::from_ref(p));
+            if !res.structural_conflicts.is_empty()
+                || !res.superpositions.is_empty()
+                || !res.causal_conflicts.is_empty()
+            {
+                return Err(format!(
+                    "Cannot materialize graph cleanly at patch {pid}: {} structural, {} superpositions, {} causal conflicts",
+                    res.structural_conflicts.len(),
+                    res.superpositions.len(),
+                    res.causal_conflicts.len()
+                ));
             }
+            graph = res.graph;
         }
-        let res = apply_patch_set(&self.base_graph, &patches);
-        if !res.structural_conflicts.is_empty()
-            || !res.superpositions.is_empty()
-            || !res.causal_conflicts.is_empty()
-        {
-            return Err(format!(
-                "Cannot materialize graph cleanly: {} structural, {} superpositions, {} causal conflicts",
-                res.structural_conflicts.len(),
-                res.superpositions.len(),
-                res.causal_conflicts.len()
-            ));
-        }
-        Ok(res.graph)
+        Ok(graph)
     }
 
     pub fn create_preview(
@@ -214,17 +230,14 @@ impl EnvironmentManager {
             .ok_or_else(|| format!("Unknown base environment: {base_env}"))?
             .clone();
 
-        let mut combined = env.patch_ids.clone();
-        for pid in &patch_ids {
-            if !combined.contains(pid) {
-                combined.push(pid.clone());
-            }
-        }
-        let patches: Vec<CausalPatch> = combined
+        let base_env_graph = self.materialize_graph(&env.patch_ids)?;
+        let base_set: BTreeSet<&str> = env.patch_ids.iter().map(String::as_str).collect();
+        let preview_patches: Vec<CausalPatch> = patch_ids
             .iter()
+            .filter(|id| !base_set.contains(id.as_str()))
             .filter_map(|id| self.patch_catalog.get(id).cloned())
             .collect();
-        let res = apply_patch_set(&self.base_graph, &patches);
+        let res = apply_patch_set(&base_env_graph, &preview_patches);
         let conflicts = res.structural_conflicts.len()
             + res.superpositions.len()
             + res.causal_conflicts.len();
@@ -390,15 +403,17 @@ impl EnvironmentManager {
             if pv.base_frontier == base_env.frontier_label() {
                 continue;
             }
-            let mut combined: BTreeSet<PatchId> = base_env.patch_ids.iter().cloned().collect();
-            for pid in &pv.patch_ids {
-                combined.insert(pid.clone());
-            }
-            let patches: Vec<CausalPatch> = combined
+            let Ok(base_env_graph) = self.materialize_graph(&base_env.patch_ids) else {
+                continue;
+            };
+            let base_set: BTreeSet<&str> = base_env.patch_ids.iter().map(String::as_str).collect();
+            let preview_patches: Vec<CausalPatch> = pv
+                .patch_ids
                 .iter()
+                .filter(|id| !base_set.contains(id.as_str()))
                 .filter_map(|id| self.patch_catalog.get(id).cloned())
                 .collect();
-            let res = apply_patch_set(&self.base_graph, &patches);
+            let res = apply_patch_set(&base_env_graph, &preview_patches);
             let conflicts = res.structural_conflicts.len()
                 + res.superpositions.len()
                 + res.causal_conflicts.len();

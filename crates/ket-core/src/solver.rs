@@ -74,6 +74,37 @@ impl KetRepo {
         self.pending_patches.len() < before
     }
 
+    /// Replay a single previously committed patch sequentially onto the current frontier.
+    pub fn replay_committed_patch(&mut self, patch: CausalPatch) -> Result<(), String> {
+        let res = apply_patch_set(&self.graph, std::slice::from_ref(&patch));
+        if !res.structural_conflicts.is_empty()
+            || !res.superpositions.is_empty()
+            || !res.causal_conflicts.is_empty()
+        {
+            return Err(format!(
+                "Failed to replay committed patch {}: {} structural, {} superpositions, {} causal conflicts",
+                patch.id,
+                res.structural_conflicts.len(),
+                res.superpositions.len(),
+                res.causal_conflicts.len()
+            ));
+        }
+        self.graph = res.graph;
+        for op in &patch.mutates {
+            self.last_writer_by_node
+                .insert(op.target_node_id().to_string(), patch.clone());
+        }
+        self.registered_witnesses.extend(patch.witnesses.clone());
+        let pid = patch.id.clone();
+        self.landed_patches.push(patch);
+        self.frontier_index += 1;
+        let new_fid = self.frontier_id();
+        self.frontier_snapshots
+            .insert(new_fid.clone(), self.graph.clone());
+        self.frontier_tips.insert(new_fid, vec![pid]);
+        Ok(())
+    }
+
     /// Partition pending patches into independent connected components by touched/assumed nodes
     /// and shared `(module, name)` namespace slots.
     fn partition_components(graph: &SemanticGraph, patches: &[CausalPatch]) -> Vec<Vec<CausalPatch>> {

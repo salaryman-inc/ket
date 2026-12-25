@@ -1042,4 +1042,81 @@ mod tests {
         assert!(dep_report.advanced_patch_ids.is_empty());
         assert_eq!(dep_report.active_causal_conflicts.len(), 1);
     }
+
+    #[test]
+    fn sequential_environment_history_materializes_promotes_and_creates_clean_previews() {
+        let base = SemanticGraph::new([make_fn("fn_a", "m", "a", "1")]);
+        let mut mgr = EnvironmentManager::new(base.clone());
+        mgr.land_in_env(
+            "dev",
+            make_patch(
+                "p1",
+                "a",
+                vec![GraphOp::MutateBody {
+                    node_id: "fn_a".to_string(),
+                    new_body: "2".to_string(),
+                    new_edges: vec![],
+                }],
+            ),
+        )
+        .unwrap();
+        mgr.land_in_env(
+            "dev",
+            make_patch(
+                "p2",
+                "b",
+                vec![GraphOp::MutateBody {
+                    node_id: "fn_a".to_string(),
+                    new_body: "3".to_string(),
+                    new_edges: vec![],
+                }],
+            ),
+        )
+        .unwrap();
+        let staging = mgr.promote_env("dev", "staging").unwrap();
+        let mat = mgr.materialize_graph(&staging.patch_ids).unwrap();
+        assert_eq!(mat.get_node("fn_a").unwrap().body, "3");
+
+        mgr.record_patch(make_patch(
+            "p_feat",
+            "c",
+            vec![GraphOp::AddNode {
+                node: make_fn("fn_feat", "m", "feat", "4"),
+            }],
+        ));
+        let pv = mgr
+            .create_preview("feat", "c", "staging", vec!["p_feat".to_string()])
+            .unwrap();
+        assert!(pv.clean);
+        assert_eq!(pv.conflict_count, 0);
+
+        let mut mgr2 = EnvironmentManager::new(base);
+        mgr2.land_in_env(
+            "dev",
+            make_patch(
+                "p_add",
+                "a",
+                vec![GraphOp::AddNode {
+                    node: make_fn("fn_new", "m", "fresh", "1"),
+                }],
+            ),
+        )
+        .unwrap();
+        mgr2.land_in_env(
+            "dev",
+            make_patch(
+                "p_edit",
+                "b",
+                vec![GraphOp::MutateBody {
+                    node_id: "fn_new".to_string(),
+                    new_body: "2".to_string(),
+                    new_edges: vec![],
+                }],
+            ),
+        )
+        .unwrap();
+        let promoted = mgr2.promote_env("dev", "staging").unwrap();
+        let mat2 = mgr2.materialize_graph(&promoted.patch_ids).unwrap();
+        assert_eq!(mat2.get_node("fn_new").unwrap().body, "2");
+    }
 }
