@@ -52,6 +52,33 @@ def authorizePatch (pol : CapabilityPolicy) (p : SignedPatch) : AuthDecision :=
   else
     .allowed
 
+/-- The verifier is the same full-patch predicate used when auditing stored entries. -/
+def submitClientPatch (verify : SignedPatch -> Bool) (pol : CapabilityPolicy)
+    (prepareOnly : Bool) (pending : List SignedPatch) (p : SignedPatch) : List SignedPatch :=
+  if prepareOnly then pending
+  else if authorizePatch pol p = .allowed then
+    if verify p then pending ++ [p] else pending
+  else pending
+
+theorem preparation_preserves_queue (verify : SignedPatch -> Bool)
+    (pol : CapabilityPolicy) (pending : List SignedPatch) (p : SignedPatch) :
+    submitClientPatch verify pol true pending p = pending := by
+  simp [submitClientPatch]
+
+theorem submit_preserves_verifiable_queue (verify : SignedPatch -> Bool)
+    (pol : CapabilityPolicy) (prepareOnly : Bool) (pending : List SignedPatch)
+    (p : SignedPatch) (h : pending.all verify = true) :
+    (submitClientPatch verify pol prepareOnly pending p).all verify = true := by
+  unfold submitClientPatch
+  split
+  · exact h
+  split
+  · split
+    · rename_i valid
+      simp [List.all_append, h, valid]
+    · exact h
+  · exact h
+
 /-- Theorem 5: An authorized patch NEVER mutates a NodeID outside the policy's allowed scope. -/
 theorem admit_implies_node_authorized (pol : CapabilityPolicy) (p : SignedPatch)
     (h : authorizePatch pol p = .allowed) :
