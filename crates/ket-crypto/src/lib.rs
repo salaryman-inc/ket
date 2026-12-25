@@ -1072,8 +1072,10 @@ mod tests {
 
     #[test]
     fn matches_lean4_security_oracle_on_auth_excision_and_cert_gate() {
-        let oracle = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../spec/.lake/build/bin/spec-oracle.exe");
+        let oracle = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "../../spec/.lake/build/bin/spec-oracle{}",
+            std::env::consts::EXE_SUFFIX
+        ));
         assert!(oracle.exists());
 
         let mut lines = Vec::new();

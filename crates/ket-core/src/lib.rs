@@ -240,8 +240,10 @@ mod tests {
 
     #[test]
     fn matches_compiled_lean4_spec_oracle_across_500_randomized_traces() {
-        let oracle = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../spec/.lake/build/bin/spec-oracle.exe");
+        let oracle = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "../../spec/.lake/build/bin/spec-oracle{}",
+            std::env::consts::EXE_SUFFIX
+        ));
         assert!(
             oracle.exists(),
             "Compiled Lean 4 oracle missing at {}",
@@ -548,7 +550,7 @@ mod tests {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
-            .expect("spawn spec-oracle.exe");
+            .expect("spawn spec-oracle");
         child
             .stdin
             .as_mut()
@@ -1377,8 +1379,10 @@ mod tests {
             .concurrent_body_writer("fn_a", &descendant, "F3")
             .is_none());
 
-        let oracle = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../spec/.lake/build/bin/spec-oracle.exe");
+        let oracle = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "../../spec/.lake/build/bin/spec-oracle{}",
+            std::env::consts::EXE_SUFFIX
+        ));
         let lines = [
             "dag-ancestor|p1;p2:p1;p3:p1;p4:p2,p3|p1|p4",
             "dag-ancestor|p1;p2:p1;p3:p1;p4:p2,p3|p2|p3",

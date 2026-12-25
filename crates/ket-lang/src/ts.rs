@@ -1054,6 +1054,25 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
 
         let mut type_errors = check_projected_ts_syntax(&projected);
 
+        let mut node_builtins = BTreeSet::new();
+        for node in graph.nodes.values() {
+            for imp in &node.external_imports {
+                if imp.specifier.starts_with("node:") {
+                    node_builtins.insert(imp.specifier.clone());
+                }
+            }
+        }
+        if !node_builtins.is_empty() {
+            let mut shims = String::new();
+            for spec in node_builtins {
+                shims.push_str("declare module \"");
+                shims.push_str(&spec);
+                shims.push_str("\";\n");
+            }
+            fs::write(tmp.path().join("__ket_node_builtins__.d.ts"), shims)
+                .map_err(|e| e.to_string())?;
+        }
+
         fs::write(
             tmp.path().join("tsconfig.json"),
             r#"{"compilerOptions":{"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext","strict":true,"noEmit":true,"allowImportingTsExtensions":true,"skipLibCheck":true,"jsx":"preserve"}}"#,

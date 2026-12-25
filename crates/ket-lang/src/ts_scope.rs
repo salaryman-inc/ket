@@ -441,9 +441,10 @@ where
             if is_top && idx == 0 && self.allow_self_bind {
                 if let BindingPatternKind::BindingIdentifier(ref id) = d.id.kind {
                     if id.name.as_str() == self.self_name {
+                        let s = id.span.start as usize;
                         self.replacements.push((
-                            id.span.start as usize,
-                            id.span.end as usize,
+                            s,
+                            s + id.name.len(),
                             SELF_TOKEN.to_string(),
                         ));
                     }
@@ -1311,11 +1312,8 @@ impl CaptureChecker<'_> {
     fn collect_pattern(&mut self, pat: &BindingPattern<'_>) {
         match &pat.kind {
             BindingPatternKind::BindingIdentifier(id) => {
-                self.define_local(
-                    id.name.as_str(),
-                    id.span.start as usize,
-                    id.span.end as usize,
-                );
+                let s = id.span.start as usize;
+                self.define_local(id.name.as_str(), s, s + id.name.len());
             }
             BindingPatternKind::ObjectPattern(obj) => {
                 for prop in &obj.properties {
