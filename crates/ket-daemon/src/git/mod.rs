@@ -32,7 +32,7 @@ fn check_path(path: &str) -> Result<()> {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-struct Cursor {
+pub(crate) struct Cursor {
     sha: String,
     frontier: String,
     graph: SemanticGraph,
@@ -58,7 +58,7 @@ impl Cursor {
                 graph: ws.genesis_graph.clone(),
             });
         }
-        let cursor: Self = serde_json::from_slice(&fs::read(path).map_err(io)?).map_err(io)?;
+        let cursor: Self = ket_crypto::schema::read(&path)?;
         if !matches!(cursor.sha.len(), 40 | 64)
             || !cursor.sha.bytes().all(|b| b.is_ascii_hexdigit())
         {
@@ -69,7 +69,7 @@ impl Cursor {
 
     fn save(&self, ws: &KetWorkspaceServer, dir: &Path) -> Result<()> {
         let path = Self::path(ws, dir)?;
-        crate::write_atomic(&path, &serde_json::to_vec(self).map_err(io)?)
+        crate::write_atomic(&path, ket_crypto::schema::encode(self)?.as_bytes())
     }
 }
 

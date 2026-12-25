@@ -22,8 +22,10 @@ pub(crate) struct Transaction {
 
 impl Transaction {
     pub(crate) fn commit(&self, dir: &Path) -> Result<(), String> {
-        let bytes = serde_json::to_vec(self).map_err(|e| e.to_string())?;
-        write_atomic(&dir.join(JOURNAL), &bytes)?;
+        write_atomic(
+            &dir.join(JOURNAL),
+            ket_crypto::schema::encode(self)?.as_bytes(),
+        )?;
         self.publish(dir)
     }
 
@@ -33,8 +35,37 @@ impl Transaction {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(format!("Read workspace transaction: {e}")),
         };
-        let tx: Self = serde_json::from_slice(&bytes)
+        let tx: Self = ket_crypto::schema::decode(&bytes)
             .map_err(|e| format!("Corrupt workspace transaction: {e}"))?;
+        let config: crate::PersistedKetConfig = ket_crypto::schema::decode(tx.config.as_bytes())?;
+        config.validate_version()?;
+        ket_crypto::schema::current(tx.state.as_bytes()).map_err(|e| e.to_string())?;
+        for line in tx
+            .log
+            .lines()
+            .chain(tx.metrics.lines())
+            .filter(|line| !line.trim().is_empty())
+        {
+            ket_crypto::schema::current(line.as_bytes()).map_err(|e| e.to_string())?;
+        }
+        for name in ["config.json", "state.json", "log.jsonl", "metrics.jsonl"] {
+            let contents = match fs::read_to_string(dir.join(name)) {
+                Ok(data) => data,
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("Read {name} before recovery: {e}")),
+            };
+            if name == "config.json" {
+                let previous: crate::PersistedKetConfig =
+                    ket_crypto::schema::decode(contents.as_bytes())?;
+                previous.validate_version()?;
+            } else if name == "state.json" {
+                ket_crypto::schema::current(contents.as_bytes()).map_err(|e| e.to_string())?;
+            } else {
+                for line in contents.lines().filter(|line| !line.trim().is_empty()) {
+                    ket_crypto::schema::current(line.as_bytes()).map_err(|e| e.to_string())?;
+                }
+            }
+        }
         tx.publish(dir)
     }
 

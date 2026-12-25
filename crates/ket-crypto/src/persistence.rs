@@ -225,7 +225,7 @@ pub fn read_json_lines<T: DeserializeOwned>(path: &Path) -> Result<Vec<T>, Strin
     let mut valid = 0;
     for (i, line) in data.split_inclusive(|b| *b == b'\n').enumerate() {
         if !line.iter().all(u8::is_ascii_whitespace) {
-            match serde_json::from_slice(line) {
+            match crate::schema::current(line).and_then(|_| serde_json::from_slice(line)) {
                 Ok(entry) => records.push(entry),
                 Err(e) if e.is_eof() && !line.ends_with(b"\n") => break,
                 Err(e) => return Err(format!("Corrupt {} line {}: {e}", path.display(), i + 1)),

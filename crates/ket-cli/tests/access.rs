@@ -57,6 +57,7 @@ fn persistence_init_private_key_is_external_and_still_signs() {
         .unwrap()
         .path()
         .join("human-key.json");
+    assert_eq!(read(&key)["schemaVersion"], 1);
     assert!(read(&key)["privateKeyB64"].is_string());
     assert!(!root.join(".ket/human-key.json").exists());
     let cfg = fs::read_to_string(root.join(".ket/config.json")).unwrap();
@@ -76,6 +77,12 @@ fn persistence_init_private_key_is_external_and_still_signs() {
         );
     }
     fs::write(root.join("m.py"), "def pay():\n    return 4\n").unwrap();
+    let original = fs::read(&key).unwrap();
+    let mut future = read(&key);
+    future["schemaVersion"] = 99.into();
+    fs::write(&key, future.to_string()).unwrap();
+    assert!(run(&root, &["land"], false).contains("Unsupported schemaVersion"));
+    fs::write(&key, original).unwrap();
     assert!(ket(&root, &["land"]).contains("p_1_alice"));
     ket(&root, &["actor", "revoke", "alice"]);
     assert!(ket(&root, &["log"]).contains("signature=verified"));
@@ -333,6 +340,7 @@ fn persistence_lms_serializes_independent_workspaces_and_burns_failed_output() {
     assert_eq!(leaves, [0, 1]);
     assert_eq!(read(&root.join("pub.json")), read(&other.join("pub.json")));
     run(&root, &[&sign[..], &["."]].concat(), false);
+    assert_eq!(read(&tmp.path().join("shared.json"))["schemaVersion"], 1);
     assert_eq!(read(&tmp.path().join("shared.json"))["nextLeafIndex"], 3);
     ket(&root, &[&sign[..], &["last.json"]].concat());
     assert_eq!(read(&root.join("last.json"))["leafIndex"], 3);
