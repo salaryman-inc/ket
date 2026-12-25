@@ -2,7 +2,9 @@ use crate::registry::{
     BoundSymbol, LanguageAdapter, LanguageBindRequest, LanguageBindResult, LanguageIngestOutput,
 };
 use crate::tauri_bridge::extract_tauri_invoke_calls;
-use crate::ts::{bind_ts_body, extract_ts_signature, parse_ts_with_oxc};
+use crate::ts::{
+    bind_ts_body, extract_ts_signature, parse_ts_with_oxc, run_ts_witnesses, run_tsc_no_emit,
+};
 use ket_core::{
     resolve_template, Contract, Edge, EdgeKind, ExternalImport, GraphOp, ModuleName, NodeId,
     NodeKind, ProjectedModule, SemanticGraph, SemanticNode, VerificationResult, VerificationTimings,
@@ -11,7 +13,6 @@ use ket_core::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Instant;
 
 const SKIP_DIRS: &[&str] = &["node_modules", ".git", ".ket", ".svelte-kit", "dist", "target"];
@@ -542,7 +543,7 @@ impl LanguageAdapter for SvelteLanguageAdapter {
     fn verify(
         &self,
         graph: &SemanticGraph,
-        _witnesses: &[Witness],
+        witnesses: &[Witness],
     ) -> Result<VerificationResult, String> {
         let t0 = Instant::now();
         let projected = self.project(graph)?;
@@ -583,44 +584,52 @@ impl LanguageAdapter for SvelteLanguageAdapter {
         }
         let proj_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let t_type = Instant::now();
-        let tsc_cmd = if cfg!(windows) { "tsc.cmd" } else { "tsc" };
-        let run = Command::new(tsc_cmd)
-            .args(["--noEmit", "-p"])
-            .arg(tmp.path().join("tsconfig.json"))
-            .output()
-            .or_else(|_| {
-                let npx = if cfg!(windows) { "npx.cmd" } else { "npx" };
-                Command::new(npx)
-                    .args(["tsc", "--noEmit", "-p"])
-                    .arg(tmp.path().join("tsconfig.json"))
-                    .output()
-            });
+        let run = run_tsc_no_emit(&tmp.path().join("tsconfig.json"));
 
         let mut type_errors = Vec::new();
-        if let Ok(output) = run {
-            if !output.status.success() {
-                let msg = format!(
-                    "{}\n{}",
-                    String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr)
-                )
-                .trim()
-                .to_string();
-                if !msg.is_empty() {
-                    type_errors.push(msg);
+        match run {
+            Ok(output) => {
+                if !output.status.success() {
+                    let msg = format!(
+                        "{}\n{}",
+                        String::from_utf8_lossy(&output.stdout),
+                        String::from_utf8_lossy(&output.stderr)
+                    )
+                    .trim()
+                    .to_string();
+                    type_errors.push(if msg.is_empty() {
+                        format!(
+                            "TypeScript compiler exited with status {}",
+                            output.status
+                        )
+                    } else {
+                        msg
+                    });
                 }
+            }
+            Err(e) => {
+                type_errors.push(format!(
+                    "TypeScript compiler unavailable (fail-closed): {e}"
+                ));
             }
         }
         let type_ms = t_type.elapsed().as_secs_f64() * 1000.0;
+        let t_wit = Instant::now();
+        let witness_results = if type_errors.is_empty() {
+            run_ts_witnesses(graph, tmp.path(), &projected, witnesses, "svelte")?
+        } else {
+            vec![]
+        };
+        let wit_ms = t_wit.elapsed().as_secs_f64() * 1000.0;
         let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
         Ok(VerificationResult {
-            ok: type_errors.is_empty(),
+            ok: type_errors.is_empty() && witness_results.iter().all(|r| r.passed),
             type_errors,
-            witness_results: vec![],
+            witness_results,
             timings: VerificationTimings {
                 projection_ms: proj_ms,
                 typecheck_ms: type_ms,
-                witnesses_ms: 0.0,
+                witnesses_ms: wit_ms,
                 total_ms,
             },
         })

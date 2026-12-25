@@ -6,7 +6,7 @@ use crate::ts_scope::{bind_ts_body_scoped, render_ts_template_capture_safe};
 use ket_core::{
     resolve_template, Contract, Edge, EdgeKind, ExternalImport, GraphOp, ModuleName, NodeId,
     NodeKind, ProjectedAsset, ProjectedModule, SemanticGraph, SemanticNode, VerificationResult,
-    VerificationTimings, Witness,
+    VerificationTimings, Witness, WitnessResult,
 };
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
@@ -1029,9 +1029,10 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
     fn verify(
         &self,
         graph: &SemanticGraph,
-        _witnesses: &[Witness],
+        witnesses: &[Witness],
     ) -> Result<VerificationResult, String> {
         let t0 = Instant::now();
+        let projected = self.project(graph)?;
         let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
         let written = self.export_to_dir(graph, tmp.path())?;
         let proj_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1050,6 +1051,8 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
             });
         }
 
+        let mut type_errors = check_projected_ts_syntax(&projected);
+
         fs::write(
             tmp.path().join("tsconfig.json"),
             r#"{"compilerOptions":{"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext","strict":true,"noEmit":true,"allowImportingTsExtensions":true,"skipLibCheck":true,"jsx":"preserve"}}"#,
@@ -1057,47 +1060,228 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
         .map_err(|e| e.to_string())?;
 
         let t_type = Instant::now();
-        let tsc_cmd = if cfg!(windows) { "tsc.cmd" } else { "tsc" };
-        let run = Command::new(tsc_cmd)
-            .args(["--noEmit", "-p"])
-            .arg(tmp.path().join("tsconfig.json"))
-            .output()
-            .or_else(|_| {
-                let npx = if cfg!(windows) { "npx.cmd" } else { "npx" };
-                Command::new(npx)
-                    .args(["tsc", "--noEmit", "-p"])
-                    .arg(tmp.path().join("tsconfig.json"))
-                    .output()
-            });
-
-        let mut type_errors = Vec::new();
-        if let Ok(output) = run {
-            if !output.status.success() {
-                let msg = format!(
-                    "{}\n{}",
-                    String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr)
-                )
-                .trim()
-                .to_string();
-                if !msg.is_empty() {
-                    type_errors.push(msg);
+        let run = run_tsc_no_emit(&tmp.path().join("tsconfig.json"));
+        match run {
+            Ok(output) => {
+                if !output.status.success() {
+                    let msg = format!(
+                        "{}\n{}",
+                        String::from_utf8_lossy(&output.stdout),
+                        String::from_utf8_lossy(&output.stderr)
+                    )
+                    .trim()
+                    .to_string();
+                    type_errors.push(if msg.is_empty() {
+                        format!(
+                            "TypeScript compiler exited with status {}",
+                            output.status
+                        )
+                    } else {
+                        msg
+                    });
                 }
+            }
+            Err(e) => {
+                type_errors.push(format!(
+                    "TypeScript compiler unavailable (fail-closed): {e}"
+                ));
             }
         }
         let type_ms = t_type.elapsed().as_secs_f64() * 1000.0;
+
+        let t_wit = Instant::now();
+        let witness_results = if type_errors.is_empty() {
+            run_ts_witnesses(graph, tmp.path(), &projected, witnesses, "ts")?
+        } else {
+            vec![]
+        };
+        let wit_ms = t_wit.elapsed().as_secs_f64() * 1000.0;
         let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
         Ok(VerificationResult {
-            ok: type_errors.is_empty(),
+            ok: type_errors.is_empty() && witness_results.iter().all(|r| r.passed),
             type_errors,
-            witness_results: vec![],
+            witness_results,
             timings: VerificationTimings {
                 projection_ms: proj_ms,
                 typecheck_ms: type_ms,
-                witnesses_ms: 0.0,
+                witnesses_ms: wit_ms,
                 total_ms,
             },
         })
     }
+}
+
+pub(crate) fn run_tsc_no_emit(tsconfig_path: &Path) -> std::io::Result<std::process::Output> {
+    if let Ok(custom) = std::env::var("KET_TSC_CMD") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return Command::new(trimmed)
+                .args(["--noEmit", "-p"])
+                .arg(tsconfig_path)
+                .output();
+        }
+    }
+    let tsc_cmd = if cfg!(windows) { "tsc.cmd" } else { "tsc" };
+    Command::new(tsc_cmd)
+        .args(["--noEmit", "-p"])
+        .arg(tsconfig_path)
+        .output()
+        .or_else(|_| {
+            let npx = if cfg!(windows) { "npx.cmd" } else { "npx" };
+            Command::new(npx)
+                .args(["--no-install", "tsc", "--noEmit", "-p"])
+                .arg(tsconfig_path)
+                .output()
+        })
+}
+
+fn check_projected_ts_syntax(projected: &[ProjectedModule]) -> Vec<String> {
+    let mut errors = Vec::new();
+    for m in projected {
+        let fname = m.file_path.as_deref().unwrap_or(&m.file_name);
+        let allocator = Allocator::default();
+        let source_type = SourceType::from_path(fname).unwrap_or_else(|_| SourceType::ts());
+        let parsed = Parser::new(&allocator, &m.code, source_type).parse();
+        for err in parsed.errors {
+            errors.push(format!("{fname}: {err}"));
+        }
+    }
+    errors
+}
+
+/// Fast in-process TypeScript syntax verification via `oxc_parser` plus Node.js witness execution.
+pub fn verify_ts_syntax_and_witnesses(
+    graph: &SemanticGraph,
+    witnesses: &[Witness],
+) -> Result<VerificationResult, String> {
+    let t0 = Instant::now();
+    let adapter = TypeScriptLanguageAdapter;
+    let projected = adapter.project(graph)?;
+    let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let _ = adapter.export_to_dir(graph, tmp.path())?;
+    let proj_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let t_type = Instant::now();
+    let type_errors = check_projected_ts_syntax(&projected);
+    let type_ms = t_type.elapsed().as_secs_f64() * 1000.0;
+    let t_wit = Instant::now();
+    let witness_results = if type_errors.is_empty() {
+        run_ts_witnesses(graph, tmp.path(), &projected, witnesses, "ts")?
+    } else {
+        vec![]
+    };
+    let wit_ms = t_wit.elapsed().as_secs_f64() * 1000.0;
+    Ok(VerificationResult {
+        ok: type_errors.is_empty() && witness_results.iter().all(|r| r.passed),
+        type_errors,
+        witness_results,
+        timings: VerificationTimings {
+            projection_ms: proj_ms,
+            typecheck_ms: type_ms,
+            witnesses_ms: wit_ms,
+            total_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        },
+    })
+}
+
+pub(crate) fn run_ts_witnesses(
+    graph: &SemanticGraph,
+    tmp_dir: &Path,
+    projected: &[ProjectedModule],
+    witnesses: &[Witness],
+    lang: &str,
+) -> Result<Vec<WitnessResult>, String> {
+    let matching: Vec<&Witness> = witnesses
+        .iter()
+        .filter(|w| {
+            w.target_nodes.is_empty()
+                || w.target_nodes
+                    .iter()
+                    .any(|id| graph.get_node(id).is_some_and(|n| n.language == lang))
+        })
+        .collect();
+    if matching.is_empty() {
+        return Ok(vec![]);
+    }
+
+    let mut import_lines = Vec::new();
+    let mut imported_names = BTreeSet::new();
+    for m in projected {
+        let rel_path = if lang == "svelte" {
+            format!("./{}.ts", m.module_name)
+        } else {
+            let p = m.file_path.as_deref().unwrap_or(&m.file_name);
+            if p.starts_with("./") || p.starts_with("../") {
+                p.to_string()
+            } else {
+                format!("./{p}")
+            }
+        };
+        let mut names = Vec::new();
+        for node in graph.get_nodes_by_module(&m.module_name) {
+            if node.language == lang
+                && node.exported
+                && !node.is_default_export
+                && matches!(
+                    node.kind,
+                    NodeKind::Function | NodeKind::Const | NodeKind::Class
+                )
+                && imported_names.insert(node.name.clone())
+            {
+                names.push(node.name.clone());
+            }
+        }
+        if !names.is_empty() {
+            import_lines.push(format!(
+                "import {{ {} }} from \"{}\";",
+                names.join(", "),
+                rel_path
+            ));
+        }
+    }
+
+    let imports_header = import_lines.join("\n");
+    let mut results = Vec::with_capacity(matching.len());
+    for (idx, w) in matching.iter().enumerate() {
+        let code = resolve_template(&w.code, graph, None)?;
+        let harness = tmp_dir.join(format!("__ket_witness_{idx}.mts"));
+        fs::write(&harness, format!("{imports_header}\n{code}\n")).map_err(|e| e.to_string())?;
+        let run = Command::new("node").arg(&harness).output();
+        match run {
+            Ok(out) => {
+                let passed = out.status.success();
+                let err = if passed {
+                    None
+                } else {
+                    let combined = format!(
+                        "{}\n{}",
+                        String::from_utf8_lossy(&out.stdout),
+                        String::from_utf8_lossy(&out.stderr)
+                    )
+                    .trim()
+                    .to_string();
+                    Some(if combined.is_empty() {
+                        format!("Witness exited with status {}", out.status)
+                    } else {
+                        combined
+                    })
+                };
+                results.push(WitnessResult {
+                    witness_id: w.id.clone(),
+                    description: w.description.clone(),
+                    passed,
+                    error: err,
+                });
+            }
+            Err(e) => {
+                results.push(WitnessResult {
+                    witness_id: w.id.clone(),
+                    description: w.description.clone(),
+                    passed: false,
+                    error: Some(format!("Node.js runtime unavailable (fail-closed): {e}")),
+                });
+            }
+        }
+    }
+    Ok(results)
 }

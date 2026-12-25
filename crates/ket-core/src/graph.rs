@@ -514,7 +514,8 @@ impl SemanticGraph {
         cone
     }
 
-    /// Select ONLY witnesses whose `target_nodes` intersect the dirty reverse-dependency cone.
+    /// Select witnesses whose `target_nodes` intersect the dirty reverse-dependency cone,
+    /// plus global witnesses (`target_nodes.is_empty()`).
     pub fn select_affected_witnesses<'a>(
         &self,
         changed_ids: &BTreeSet<NodeId>,
@@ -526,7 +527,9 @@ impl SemanticGraph {
         let cone = self.dirty_cone(changed_ids);
         witnesses
             .iter()
-            .filter(|w| w.target_nodes.iter().any(|t| cone.contains(t)))
+            .filter(|w| {
+                w.target_nodes.is_empty() || w.target_nodes.iter().any(|t| cone.contains(t))
+            })
             .collect()
     }
 

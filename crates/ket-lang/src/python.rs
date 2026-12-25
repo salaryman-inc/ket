@@ -4,7 +4,7 @@ use crate::registry::{
 use ket_core::{
     resolve_template, Contract, Edge, EdgeKind, ExternalImport, GraphOp, ModuleName, NodeId,
     NodeKind, ProjectedModule, SemanticGraph, SemanticNode, VerificationResult,
-    VerificationTimings, Witness,
+    VerificationTimings, Witness, WitnessResult,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -928,32 +928,147 @@ impl LanguageAdapter for PythonLanguageAdapter {
     fn verify(
         &self,
         graph: &SemanticGraph,
-        _witnesses: &[Witness],
+        witnesses: &[Witness],
     ) -> Result<VerificationResult, String> {
         let t0 = Instant::now();
+        let projected = self.project(graph)?;
         let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
         let written = self.export_to_dir(graph, tmp.path())?;
         let proj_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if written.is_empty() {
+            return Ok(VerificationResult {
+                ok: true,
+                type_errors: vec![],
+                witness_results: vec![],
+                timings: VerificationTimings {
+                    projection_ms: proj_ms,
+                    typecheck_ms: 0.0,
+                    witnesses_ms: 0.0,
+                    total_ms: proj_ms,
+                },
+            });
+        }
+
         let t_type = Instant::now();
         let mut type_errors = Vec::new();
         for file in &written {
-            if let Ok(out) = Command::new("python").args(["-m", "py_compile", file]).output() {
-                if !out.status.success() {
-                    type_errors.push(String::from_utf8_lossy(&out.stderr).trim().to_string());
+            let run = run_python_cmd(&["-m", "py_compile", file], tmp.path());
+            match run {
+                Ok(out) => {
+                    if !out.status.success() {
+                        let msg = format!(
+                            "{}\n{}",
+                            String::from_utf8_lossy(&out.stdout),
+                            String::from_utf8_lossy(&out.stderr)
+                        )
+                        .trim()
+                        .to_string();
+                        type_errors.push(if msg.is_empty() {
+                            format!("py_compile failed with status {}", out.status)
+                        } else {
+                            msg
+                        });
+                    }
+                }
+                Err(e) => {
+                    type_errors.push(format!(
+                        "Python interpreter unavailable (fail-closed): {e}"
+                    ));
+                    break;
                 }
             }
         }
         let type_ms = t_type.elapsed().as_secs_f64() * 1000.0;
+
+        let t_wit = Instant::now();
+        let mut witness_results = Vec::new();
+        let py_witnesses: Vec<&Witness> = witnesses
+            .iter()
+            .filter(|w| {
+                w.target_nodes.is_empty()
+                    || w.target_nodes
+                        .iter()
+                        .any(|id| graph.get_node(id).is_some_and(|n| n.language == "py"))
+            })
+            .collect();
+
+        if type_errors.is_empty() && !py_witnesses.is_empty() {
+            let mut import_lines = Vec::new();
+            for m in &projected {
+                let py_mod = m.module_name.replace("__", ".");
+                import_lines.push(format!("from {py_mod} import *"));
+            }
+            let imports_header = import_lines.join("\n");
+            for (idx, w) in py_witnesses.iter().enumerate() {
+                let code = resolve_template(&w.code, graph, None)?;
+                let harness = tmp.path().join(format!("_ket_witness_{idx}.py"));
+                fs::write(&harness, format!("{imports_header}\n{code}\n"))
+                    .map_err(|e| e.to_string())?;
+                let harness_str = harness.to_string_lossy().to_string();
+                match run_python_cmd(&[&harness_str], tmp.path()) {
+                    Ok(out) => {
+                        let passed = out.status.success();
+                        let err = if passed {
+                            None
+                        } else {
+                            let combined = format!(
+                                "{}\n{}",
+                                String::from_utf8_lossy(&out.stdout),
+                                String::from_utf8_lossy(&out.stderr)
+                            )
+                            .trim()
+                            .to_string();
+                            Some(if combined.is_empty() {
+                                format!("Python witness exited with status {}", out.status)
+                            } else {
+                                combined
+                            })
+                        };
+                        witness_results.push(WitnessResult {
+                            witness_id: w.id.clone(),
+                            description: w.description.clone(),
+                            passed,
+                            error: err,
+                        });
+                    }
+                    Err(e) => {
+                        witness_results.push(WitnessResult {
+                            witness_id: w.id.clone(),
+                            description: w.description.clone(),
+                            passed: false,
+                            error: Some(format!(
+                                "Python interpreter unavailable (fail-closed): {e}"
+                            )),
+                        });
+                    }
+                }
+            }
+        }
+        let wit_ms = t_wit.elapsed().as_secs_f64() * 1000.0;
         Ok(VerificationResult {
-            ok: type_errors.is_empty(),
+            ok: type_errors.is_empty() && witness_results.iter().all(|r| r.passed),
             type_errors,
-            witness_results: vec![],
+            witness_results,
             timings: VerificationTimings {
                 projection_ms: proj_ms,
                 typecheck_ms: type_ms,
-                witnesses_ms: 0.0,
+                witnesses_ms: wit_ms,
                 total_ms: t0.elapsed().as_secs_f64() * 1000.0,
             },
         })
     }
+}
+
+fn run_python_cmd(args: &[&str], cwd: &Path) -> std::io::Result<std::process::Output> {
+    if let Ok(custom) = std::env::var("KET_PYTHON_CMD") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return Command::new(trimmed).args(args).current_dir(cwd).output();
+        }
+    }
+    Command::new("python")
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .or_else(|_| Command::new("python3").args(args).current_dir(cwd).output())
 }

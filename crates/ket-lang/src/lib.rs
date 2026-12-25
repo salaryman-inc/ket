@@ -17,7 +17,7 @@ pub use svelte::SvelteLanguageAdapter;
 pub use tauri_bridge::{
     extract_tauri_invoke_calls, is_rust_tauri_command_handler, link_tauri_commands,
 };
-pub use ts::{project_asset_nodes, TypeScriptLanguageAdapter};
+pub use ts::{project_asset_nodes, verify_ts_syntax_and_witnesses, TypeScriptLanguageAdapter};
 
 use std::sync::Arc;
 
@@ -642,5 +642,104 @@ export function price(fee = 2): number { return baseTax + fee; }
         );
         assert_eq!(conflict.causal_conflicts.len(), 1);
         assert_eq!(conflict.causal_conflicts[0].patch_id, "p_py_caller");
+    }
+
+    #[test]
+    fn verifiers_execute_ts_and_python_witnesses_and_fail_closed_on_missing_compiler() {
+        let py_dir = tempfile::tempdir().unwrap();
+        fs::write(
+            py_dir.path().join("math_ops.py"),
+            "def add_one(x: int) -> int:\n    return x + 1\n",
+        )
+        .unwrap();
+        let py_adapter = PythonLanguageAdapter;
+        let py_graph = py_adapter.ingest(py_dir.path()).unwrap().graph;
+
+        let py_pass = py_adapter
+            .verify(
+                &py_graph,
+                &[Witness {
+                    id: "w_py_global".to_string(),
+                    description: "global python witness".to_string(),
+                    target_nodes: vec![],
+                    code: "assert add_one(41) == 42".to_string(),
+                }],
+            )
+            .unwrap();
+        assert!(py_pass.ok, "expected python witness pass: {py_pass:?}");
+        assert_eq!(py_pass.witness_results.len(), 1);
+        assert!(py_pass.witness_results[0].passed);
+
+        let py_fail = py_adapter
+            .verify(
+                &py_graph,
+                &[Witness {
+                    id: "w_py_bad".to_string(),
+                    description: "failing python witness".to_string(),
+                    target_nodes: vec![],
+                    code: "assert add_one(1) == 999".to_string(),
+                }],
+            )
+            .unwrap();
+        assert!(!py_fail.ok);
+        assert_eq!(py_fail.witness_results.len(), 1);
+        assert!(!py_fail.witness_results[0].passed);
+
+        let ts_dir = tempfile::tempdir().unwrap();
+        fs::write(
+            ts_dir.path().join("calc.ts"),
+            "export function doubleIt(x: number): number { return x * 2; }\n",
+        )
+        .unwrap();
+        let ts_adapter = TypeScriptLanguageAdapter;
+        let ts_graph = ts_adapter.ingest(ts_dir.path()).unwrap().graph;
+
+        let ts_pass = verify_ts_syntax_and_witnesses(
+            &ts_graph,
+            &[Witness {
+                id: "w_ts_pass".to_string(),
+                description: "TS witness via node".to_string(),
+                target_nodes: vec![],
+                code: "if (doubleIt(21) !== 42) { throw new Error('mismatch'); }".to_string(),
+            }],
+        )
+        .unwrap();
+        assert!(ts_pass.ok, "expected TS witness pass: {ts_pass:?}");
+        assert_eq!(ts_pass.witness_results.len(), 1);
+        assert!(ts_pass.witness_results[0].passed);
+
+        let ts_fail = verify_ts_syntax_and_witnesses(
+            &ts_graph,
+            &[Witness {
+                id: "w_ts_fail".to_string(),
+                description: "failing TS witness".to_string(),
+                target_nodes: vec![],
+                code: "if (doubleIt(2) !== 99) { throw new Error('expected 99'); }".to_string(),
+            }],
+        )
+        .unwrap();
+        assert!(!ts_fail.ok);
+        assert!(!ts_fail.witness_results[0].passed);
+
+        let broken_ts = apply_patch_set(
+            &ts_graph,
+            &[make_patch(
+                "p_bad_ts",
+                "a",
+                vec![],
+                vec![GraphOp::MutateBody {
+                    node_id: "fn_calc_doubleIt".to_string(),
+                    new_body: "export function @{self}(x: number): number { return \"bad\"; }"
+                        .to_string(),
+                    new_edges: vec![],
+                }],
+            )],
+        );
+        let full_ts_ver = ts_adapter.verify(&broken_ts.graph, &[]).unwrap();
+        assert!(
+            !full_ts_ver.ok,
+            "TypeScriptLanguageAdapter::verify must never fail open on type error or missing tsc"
+        );
+        assert!(!full_ts_ver.type_errors.is_empty());
     }
 }

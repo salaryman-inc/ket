@@ -385,4 +385,51 @@ impl LanguageRegistry {
         }
         Ok(written)
     }
+
+    /// Run language verifiers across all languages present in `graph` and aggregate errors/witnesses.
+    pub fn verify_polyglot_graph(
+        &self,
+        graph: &SemanticGraph,
+        witnesses: &[Witness],
+    ) -> Result<VerificationResult, String> {
+        let mut present_langs = BTreeSet::new();
+        for node in graph.nodes.values() {
+            if !matches!(node.kind, NodeKind::Asset | NodeKind::TauriCommand) {
+                present_langs.insert(node.language.clone());
+            }
+        }
+        let mut type_errors = Vec::new();
+        let mut witness_results = Vec::new();
+        let mut proj_ms = 0.0;
+        let mut type_ms = 0.0;
+        let mut wit_ms = 0.0;
+        let mut total_ms = 0.0;
+
+        for lang in present_langs {
+            if !self.factories.contains_key(&lang) {
+                continue;
+            }
+            let adapter = self.get_adapter(&lang)?;
+            let res = adapter.verify(graph, witnesses)?;
+            type_errors.extend(res.type_errors);
+            witness_results.extend(res.witness_results);
+            proj_ms += res.timings.projection_ms;
+            type_ms += res.timings.typecheck_ms;
+            wit_ms += res.timings.witnesses_ms;
+            total_ms += res.timings.total_ms;
+        }
+
+        let ok = type_errors.is_empty() && witness_results.iter().all(|w| w.passed);
+        Ok(VerificationResult {
+            ok,
+            type_errors,
+            witness_results,
+            timings: ket_core::VerificationTimings {
+                projection_ms: proj_ms,
+                typecheck_ms: type_ms,
+                witnesses_ms: wit_ms,
+                total_ms,
+            },
+        })
+    }
 }

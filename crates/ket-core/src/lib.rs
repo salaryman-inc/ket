@@ -1119,4 +1119,28 @@ mod tests {
         let mat2 = mgr2.materialize_graph(&promoted.patch_ids).unwrap();
         assert_eq!(mat2.get_node("fn_new").unwrap().body, "2");
     }
+
+    #[test]
+    fn select_affected_witnesses_always_includes_global_witnesses_on_change() {
+        let graph = SemanticGraph::new([make_fn("fn_a", "m", "a", "1")]);
+        let witnesses = vec![
+            Witness {
+                id: "w_global".to_string(),
+                description: "global invariant".to_string(),
+                target_nodes: vec![],
+                code: "assert(true)".to_string(),
+            },
+            Witness {
+                id: "w_other".to_string(),
+                description: "unrelated target".to_string(),
+                target_nodes: vec!["fn_other".to_string()],
+                code: "assert(true)".to_string(),
+            },
+        ];
+        let mut changed = std::collections::BTreeSet::new();
+        changed.insert("fn_a".to_string());
+        let selected = graph.select_affected_witnesses(&changed, &witnesses);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].id, "w_global");
+    }
 }

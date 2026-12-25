@@ -1032,9 +1032,10 @@ impl LanguageAdapter for RustLanguageAdapter {
         let rs_witnesses: Vec<&Witness> = witnesses
             .iter()
             .filter(|w| {
-                w.target_nodes
-                    .iter()
-                    .any(|id| graph.get_node(id).is_some_and(|n| n.language == "rs"))
+                w.target_nodes.is_empty()
+                    || w.target_nodes
+                        .iter()
+                        .any(|id| graph.get_node(id).is_some_and(|n| n.language == "rs"))
             })
             .collect();
 
