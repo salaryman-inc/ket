@@ -102,6 +102,7 @@ async fn land(
 ) -> Json<Result<Option<String>, String>> {
     Json(state.write(move |ws| ws.land_signed_lens(patch)).await)
 }
+
 async fn sync(State(state): State<Shared>) -> Json<Result<Option<String>, String>> {
     Json(
         state
@@ -109,13 +110,28 @@ async fn sync(State(state): State<Shared>) -> Json<Result<Option<String>, String
             .await,
     )
 }
+
 async fn snapshot(State(state): State<Shared>) -> Json<Value> {
     let view = state.snapshot();
     Json(json!({"status":view.status,"envs":view.envs}))
 }
+
 async fn dashboard(State(state): State<Shared>) -> Html<String> {
     let view = state.snapshot();
-    Html(format!("<!doctype html><html><head><meta charset=\"utf-8\"><title>ket daemon</title></head><body style=\"font-family:system-ui;background:#0b0e14;color:#e6edf7;padding:24px\"><h1>ket Frontier Daemon</h1><p>Frontier: <strong>{}</strong> | Nodes: <strong>{}</strong> | Previews: <strong>{}</strong></p><p>Endpoints: <code>POST /rpc</code>, <code>GET /api/snapshot</code>, <code>POST /api/preview/deployment</code>, <code>GET /events</code></p></body></html>",view.frontier,view.status["nodeCount"],view.envs["previews"].as_array().map_or(0,Vec::len)))
+    let frontier = &view.frontier;
+    let nodes = &view.status["nodeCount"];
+    let previews = view.envs["previews"].as_array().map_or(0, Vec::len);
+    Html(format!(
+        r#"<!doctype html><html><head><meta charset="utf-8">
+        <title>ket daemon</title></head>
+        <body style="font-family:system-ui;background:#0b0e14;color:#e6edf7;padding:24px">
+        <h1>ket Frontier Daemon</h1>
+        <p>Frontier: <strong>{frontier}</strong> | Nodes: <strong>{nodes}</strong> |
+        Previews: <strong>{previews}</strong></p>
+        <p>Endpoints: <code>POST /rpc</code>, <code>GET /api/snapshot</code>,
+        <code>POST /api/preview/deployment</code>, <code>GET /events</code></p>
+        </body></html>"#
+    ))
 }
 
 async fn events(State(state): State<Shared>) -> impl IntoResponse {
@@ -156,12 +172,23 @@ fn router(state: Shared, access: Arc<Access>) -> Router {
         .with_state(state)
 }
 
+async fn refresh_external_commits(state: Shared) {
+    loop {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        if let Err(err) = state.write(|_| Ok(())).await {
+            eprintln!("Daemon refresh failed: {err}");
+        }
+    }
+}
+
+/// Loopback HTTP daemon with per-workspace discovery and authenticated live updates.
 pub struct KetHttpDaemon {
     pub addr: String,
     token: String,
     stop: Option<oneshot::Sender<()>>,
     handle: Option<JoinHandle<()>>,
 }
+
 impl std::fmt::Debug for KetHttpDaemon {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("KetHttpDaemon")
@@ -169,6 +196,7 @@ impl std::fmt::Debug for KetHttpDaemon {
             .finish_non_exhaustive()
     }
 }
+
 impl KetHttpDaemon {
     pub fn start(workspace: Arc<Mutex<KetWorkspaceServer>>, port: u16) -> Result<Self, String> {
         Self::start_with_auth(workspace, port, None, None)
@@ -218,24 +246,24 @@ impl KetHttpDaemon {
         };
         let registration = Registration::publish(&root, &addr, &token)?;
         let (stop, stopped) = oneshot::channel();
-        let handle=thread::Builder::new().name("ket-http".into()).spawn(move||{
-            runtime.block_on(async move{
-                tokio::spawn(async move{
-                    loop{
-                        tokio::time::sleep(Duration::from_millis(500)).await;
-                        if let Err(err)=state.write(|_|Ok(())).await{
-                            eprintln!("Daemon refresh failed: {err}");
+        let handle = thread::Builder::new()
+            .name("ket-http".into())
+            .spawn(move || {
+                runtime.block_on(async move {
+                    tokio::spawn(refresh_external_commits(state));
+                    tokio::select! {
+                        _ = stopped => {},
+                        result = axum::serve(listener, app) => {
+                            if let Err(err) = result {
+                                eprintln!("HTTP server: {err}");
+                            }
                         }
                     }
                 });
-                tokio::select!{
-                    _=stopped=>{},
-                    result=axum::serve(listener,app)=>if let Err(e)=result{eprintln!("HTTP server: {e}");},
-                }
-            });
-            drop(runtime);
-            drop(registration);
-        }).map_err(|e|e.to_string())?;
+                drop(runtime);
+                drop(registration);
+            })
+            .map_err(|e| e.to_string())?;
         Ok(Self {
             addr,
             token,
@@ -256,6 +284,7 @@ impl KetHttpDaemon {
         }
     }
 }
+
 impl Drop for KetHttpDaemon {
     fn drop(&mut self) {
         self.stop();

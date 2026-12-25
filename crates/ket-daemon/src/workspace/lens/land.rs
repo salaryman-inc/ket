@@ -278,10 +278,11 @@ pub fn land_human_lens_with_daemon(
 ) -> Result<(Vec<String>, Vec<String>, FrontierId), String> {
     let mut lock = server.lock_current()?;
     let manifest = LocalLensManifest::load(work_dir)?;
-    let graph = server
+    let base = server
         .repo
         .graph_at_frontier(&manifest.base_frontier)
-        .unwrap_or(&server.repo.graph);
+        .cloned();
+    let graph = base.as_ref().unwrap_or(&server.repo.graph);
     let mut edits = Vec::new();
     let mut processed = Vec::new();
     let mut accepted = Hashes::new();
@@ -305,15 +306,12 @@ pub fn land_human_lens_with_daemon(
         .filter(|kp| kp.actor_id == actor_id && kp.private_key_b64.is_some());
     let mut landed = Vec::new();
     for edit in edits {
-        let targets_unchanged = server
-            .repo
-            .graph_at_frontier(&manifest.base_frontier)
-            .is_some_and(|base| {
-                edit.ops.iter().all(|op| {
-                    let id = op.target_node_id();
-                    base.get_node(id) == server.repo.graph.get_node(id)
-                })
-            });
+        let targets_unchanged = base.as_ref().is_some_and(|base| {
+            edit.ops.iter().all(|op| {
+                let id = op.target_node_id();
+                base.get_node(id) == server.repo.graph.get_node(id)
+            })
+        });
         let parent = if targets_unchanged {
             server.repo.frontier_id()
         } else {

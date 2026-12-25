@@ -51,7 +51,29 @@ cargo build --release -p ket-cli
 
 `ket ingest` automatically detects the languages in the directory (TypeScript/TSX via `oxc_parser`, Rust, Svelte SFC, Python, plus cross-language Tauri `#[tauri::command]` ↔ `invoke()` edges) and lazily loads only the adapters needed.
 
-`ket serve-http` starts the shared multi-agent HTTP/SSE/MCP daemon at [127.0.0.1:4173](http://127.0.0.1:4173/). Press Ctrl+C to stop it.
+`ket serve-http` starts the shared multi-agent daemon on loopback at `http://127.0.0.1:4173`. Press Ctrl+C to stop it. Use `--port 0` to select an available port or `--store <root>` to use a separate store.
+
+### Connect to the HTTP daemon
+
+The daemon records `schemaVersion` (currently `1`), `addr`, `pid`, and a random per-session `token` in the store's `.ket/daemon.json`. Keep this directory private. On Unix, the descriptor is written with owner-only permissions. Set `KET_DAEMON_TOKEN` before startup to supply your own high-entropy bearer token. Use a different token for each workspace. Keep the service on loopback and use an authenticated TLS reverse proxy or secure tunnel for remote access. Browser requests with an Origin header must match the daemon's exact loopback origin.
+
+From another terminal, connect with `curl` and `jq` while the sample daemon is running.
+
+```sh
+descriptor=sample-app/src/.ket/daemon.json
+addr=$(jq -r .addr "$descriptor")
+auth="Authorization: Bearer $(jq -r .token "$descriptor")"
+curl -fsS -H "$auth" "$addr/api/snapshot"
+curl -fsS -H "$auth" -H 'Content-Type: application/json' "$addr/rpc" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ket_status"}}'
+curl -fsSN -H "$auth" "$addr/events"
+```
+
+The dashboard, snapshot, RPC, lens and event endpoints require the bearer token. During verification, `ket_read`, `ket_status`, `ket_explore`, `ket_envs` and the dashboard use the last committed snapshot. The event stream starts with `connected` and publishes `frontier` (a Frontier ID), `superposition` and `excision` updates. The daemon retains at most 128 updates in the broadcast buffer. Fetch a fresh snapshot on reconnect or a `reset` event, which reports the number of skipped updates.
+
+`ket land` signs each lens patch locally and submits it to the running daemon for verification and commit. `ket sync` asks the daemon for the current store revision and checks it under the workspace lock before projecting files locally. Use the same store root for both commands. A stale or unauthenticated submission fails without retrying the write. Inspect `ket log` after a lost response. Without a live daemon, both commands work directly on disk. The lifetime lock on `.ket/daemon.lock` lets the CLI ignore a descriptor left by a crashed process. The daemon also checks for external commits every half second.
+
+Deployment callbacks are disabled until `KET_WEBHOOK_SECRET` is set. Configure the sender to POST the deployment JSON to `/api/preview/deployment` with `X-Hub-Signature-256: sha256=<hex>`, using HMAC-SHA256 over the exact request bytes with that secret. The bearer token alone cannot authorize this callback. The separate `--webhook-url` option selects the destination for outbound preview notifications.
 
 ### Check a project
 

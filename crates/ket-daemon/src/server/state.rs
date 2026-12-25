@@ -40,7 +40,11 @@ impl Snapshot {
         if self.status["activeSuperpositions"] != previous.status["activeSuperpositions"]
             || self.status["activeCausalConflicts"] != previous.status["activeCausalConflicts"]
         {
-            let _=events.send(("superposition",json!({"frontier":self.frontier,"count":self.status["activeSuperpositions"].as_array().map_or(0,Vec::len)}).to_string()));
+            let count = self.status["activeSuperpositions"]
+                .as_array()
+                .map_or(0, Vec::len);
+            let data = json!({"frontier": self.frontier, "count": count});
+            let _ = events.send(("superposition", data.to_string()));
         }
         if self.excised != previous.excised {
             let _ = events.send((
@@ -128,5 +132,23 @@ impl Dispatcher {
             }))
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slow_consumer_lags_instead_of_retaining_history() {
+        let (tx, mut rx) = broadcast::channel::<Update>(EVENT_CAPACITY);
+        for i in 0..=EVENT_CAPACITY {
+            tx.send(("frontier", format!("F{i}"))).unwrap();
+        }
+        assert_eq!(tx.len(), EVENT_CAPACITY);
+        assert!(matches!(
+            rx.try_recv(),
+            Err(broadcast::error::TryRecvError::Lagged(1))
+        ));
     }
 }
