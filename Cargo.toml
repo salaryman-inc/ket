@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/ket-agent",
     "crates/ket-core",
     "crates/ket-crypto",
     "crates/ket-lang",
@@ -61,13 +62,13 @@ fips204 = "0.4"
 rand_core = { version = "0.6", features = ["getrandom"] }
 thiserror = "2"
 tempfile = "3"
-tiny_http = "0.12"
 clap = { version = "4", features = ["derive"] }
 oxc_allocator = "0.72"
 oxc_ast = "0.72"
 oxc_parser = "0.72"
 oxc_span = "0.72"
 ket-core = { path = "crates/ket-core" }
+ket-agent = { path = "crates/ket-agent" }
 ket-crypto = { path = "crates/ket-crypto" }
 ket-lang = { path = "crates/ket-lang" }
 ket-daemon = { path = "crates/ket-daemon" }

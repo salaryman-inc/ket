@@ -39,6 +39,49 @@ fn server(dir: &Path) -> KetWorkspaceServer {
 }
 
 #[test]
+fn land_and_sync_use_the_active_daemon_and_fail_closed_on_bad_credentials() {
+    use ket_daemon::KetHttpDaemon;
+    use std::sync::{Arc, Mutex};
+
+    let tmp = workspace();
+    let root = tmp.path();
+    let shared = Arc::new(Mutex::new(server(root)));
+    let mut daemon = KetHttpDaemon::start(shared.clone(), 0).unwrap();
+    let path = root.join(".ket/daemon.json");
+    let original = fs::read(&path).unwrap();
+    let mut descriptor: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    descriptor["token"] = json!("wrong");
+    fs::write(&path, descriptor.to_string()).unwrap();
+    fs::write(root.join("b.py"), "def tax():\n    return 7\n").unwrap();
+    assert!(fails(root, &["land"]).contains("401"));
+    assert!(fails(root, &["sync"]).contains("401"));
+    assert!(server(root).log.entries.is_empty());
+    fs::write(&path, original).unwrap();
+    assert!(!root.join(".ket/human-key.json").exists());
+    let policy = |required| {
+        ket(root, &["policy", "set", "alice", "--require-human-approval", required]);
+    };
+    policy("true");
+    assert!(fails(root, &["land"]).contains("human_approval_required"));
+    assert!(server(root).log.entries.is_empty());
+    policy("false");
+    assert!(ket(root, &["land"]).contains("p_1_alice"));
+    {
+        let ws = shared.lock().unwrap();
+        assert_eq!(ws.repo.frontier_id(), "F1");
+        assert!(!ws.keys.has_private_key("alice"));
+        assert!(ws.log.verify_integrity(Some(&ws.keys)).ok);
+    }
+    ket(root, &["revert", "p_1_alice"]);
+    assert!(ket(root, &["sync"]).contains("F2"));
+    assert_eq!(shared.lock().unwrap().repo.frontier_id(), "F2");
+    assert!(fs::read_to_string(root.join("b.py")).unwrap().contains("return 1"));
+    daemon.stop();
+    assert!(!path.exists());
+    assert!(ket(root, &["sync"]).contains("F2"));
+}
+
+#[test]
 fn discover_diff_land_sync_and_browse_from_subdirectory() {
     let tmp = workspace();
     let root = tmp.path();
@@ -202,6 +245,24 @@ fn environments_approval_and_excision_persist() {
         .contains("return 1"));
     fails(root, &["checkout", "F1"]);
     fails(root, &["revert", "p_1_alice"]);
+}
+
+#[test]
+fn discovery_ignores_a_user_key_directory_and_recognizes_recovery() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let dir = home.join(".ket");
+    let child = home.join("unrelated");
+    fs::create_dir_all(dir.join("keys")).unwrap();
+    fs::create_dir(&child).unwrap();
+    for cmd in ["status", "diff", "land", "sync"] {
+        assert!(fails(&child, &[cmd]).contains("No .ket workspace"));
+    }
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    fs::write(dir.join("transaction.json"), "invalid recovery journal").unwrap();
+    let err = fails(&child, &["status"]);
+    assert!(!err.contains("No .ket workspace"), "{err}");
+    assert!(dir.join("transaction.json").exists());
 }
 
 #[test]

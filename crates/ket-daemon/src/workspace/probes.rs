@@ -18,12 +18,12 @@ pub fn use_probe_process() -> Result<(), String> {
 pub fn finality_events(
     previous: &FinalityController,
     current: &FinalityController,
-) -> Vec<(String, String)> {
+) -> Vec<(&'static str, String)> {
     current
         .records
         .iter()
         .filter(|(id, record)| previous.records.get(*id) != Some(*record))
-        .map(|(_, record)| ("finality".into(), serde_json::json!(record).to_string()))
+        .map(|(_, record)| ("finality", serde_json::json!(record).to_string()))
         .collect()
 }
 

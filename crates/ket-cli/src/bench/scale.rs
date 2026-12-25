@@ -1,0 +1,405 @@
+use super::vcs::{bytes, History, Repo};
+use super::{body, micros, node, patch, Report, Result, Track};
+use ket_core::{
+    apply_patch_set, CausalPatch, Edge, EdgeKind, GraphOp, KetRepo, SemanticGraph,
+    VerificationResult, VerificationTimings, Witness, WitnessResult,
+};
+use ket_daemon::{KetWorkspaceServer, McpProfile};
+use ket_lang::create_default_language_registry;
+use serde_json::json;
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+use std::fs;
+use std::process::Command;
+use std::time::Instant;
+
+const WIDTH: usize = 50;
+
+fn tiers(ceiling: usize, ladder: &[usize]) -> Vec<usize> {
+    ladder
+        .iter()
+        .copied()
+        .filter(|n| *n < ceiling)
+        .chain([ceiling])
+        .collect()
+}
+
+pub(super) fn run(report: &mut Report<'_>) -> Result<()> {
+    for size in tiers(
+        report.options.max_nodes.get(),
+        &[1_000, 10_000, 100_000, 1_000_000],
+    ) {
+        nodes(report, size)?;
+    }
+    for count in tiers(report.options.max_patches.get(), &[10_000, 100_000]) {
+        history(report, count)?;
+    }
+    Ok(())
+}
+
+fn percentiles(mut samples: Vec<f64>) -> [f64; 2] {
+    samples.sort_by(f64::total_cmp);
+    [50, 99].map(|p| samples[(samples.len() * p).div_ceil(100) - 1])
+}
+
+fn solve(graph: &SemanticGraph, patches: &[CausalPatch]) -> Result<(f64, SemanticGraph)> {
+    let mut repo = KetRepo::new(graph.clone(), vec![]);
+    repo.pending_patches = patches.to_vec();
+    let start = Instant::now();
+    let result = repo.solve(None);
+    let us = micros(start);
+    if result.advanced_patch_ids.len() != patches.len() {
+        return Err("scale solver held independent patches".into());
+    }
+    Ok((us, repo.graph))
+}
+
+fn nodes(report: &mut Report<'_>, size: usize) -> Result<()> {
+    let start = Instant::now();
+    let graph = SemanticGraph::new((0..size).map(|i| {
+        let mut n = node(i, &format!("m{}", i / WIDTH));
+        if !i.is_multiple_of(WIDTH) {
+            n.edges.push(Edge {
+                to: format!("f{}", i - 1),
+                kind: EdgeKind::Calls,
+            });
+            n.body = format!("pub fn @{{self}}() -> usize {{ @{{f{}}}() + 1 }}", i - 1);
+        }
+        n
+    }));
+    let build_us = micros(start);
+    let modules = size.div_ceil(WIDTH);
+    let agents = modules.min(5);
+    let edits = (0..agents)
+        .map(|i| {
+            let index = (modules * i / agents) * WIDTH;
+            patch(
+                i,
+                GraphOp::MutateBody {
+                    node_id: format!("f{index}"),
+                    new_body: body(index + 1),
+                    new_edges: vec![],
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+    let expected = edits
+        .iter()
+        .map(|p| p.mutates[0].target_node_id().to_owned())
+        .collect::<BTreeSet<_>>();
+    let mut clones = vec![];
+    let mut apply_times = vec![];
+    let mut single = vec![];
+    let mut multi = vec![];
+    let mut diffs = vec![];
+    let mut visits = 0;
+    let mut next = SemanticGraph::default();
+    for _ in 0..report.options.samples.get() {
+        let start = Instant::now();
+        let snap = std::hint::black_box(graph.clone());
+        clones.push(micros(start));
+        if snap != graph {
+            return Err("snapshot differs from base".into());
+        }
+        let start = Instant::now();
+        let applied = apply_patch_set(&graph, &edits);
+        apply_times.push(micros(start));
+        let (one_us, one) = solve(&graph, &edits[..1])?;
+        single.push(one_us);
+        let (many_us, solved) = solve(&graph, &edits)?;
+        multi.push(many_us);
+        visits = 0;
+        let start = Instant::now();
+        let changed = graph
+            .nodes
+            .diff_keys_with_visitor(&solved.nodes, || visits += 1);
+        diffs.push(micros(start));
+        if changed != expected
+            || solved.merkle_root_hex() != applied.graph.merkle_root_hex()
+            || one.diff_node_ids(&graph).len() != 1
+        {
+            return Err("apply, solve or Merkle diff disagreed with fixture".into());
+        }
+        next = solved;
+    }
+    let [clone_p50, clone_p99] = percentiles(clones);
+    let [apply_p50, apply_p99] = percentiles(apply_times);
+    let [single_p50, single_p99] = percentiles(single);
+    let [multi_p50, multi_p99] = percentiles(multi);
+    let [diff_p50, diff_p99] = percentiles(diffs);
+    report.row(
+        Track::B,
+        "Nodes",
+        size,
+        "ket",
+        json!({
+            "build_us": build_us,
+            "process_rss_bytes": rss(),
+            "clone_p50_us": clone_p50,
+            "clone_p99_us": clone_p99,
+            "agents": agents,
+            "apply_p50_us": apply_p50,
+            "apply_p99_us": apply_p99,
+            "single_solve_p50_us": single_p50,
+            "single_solve_p99_us": single_p99,
+            "multi_solve_p50_us": multi_p50,
+            "multi_solve_p99_us": multi_p99
+        }),
+    );
+    let registry = create_default_language_registry();
+    let dir = tempfile::tempdir()?;
+    let start = Instant::now();
+    let files = registry.export_dirty_modules(&graph, &next, dir.path())?;
+    let projection_us = micros(start);
+    let expected_files = (0..agents)
+        .map(|i| dir.path().join(format!("src/m{}.rs", modules * i / agents)))
+        .collect::<BTreeSet<_>>();
+    if files
+        .iter()
+        .map(std::path::PathBuf::from)
+        .collect::<BTreeSet<_>>()
+        != expected_files
+        || !expected_files.iter().all(|p| p.is_file())
+    {
+        return Err("incremental projection wrote unexpected files".into());
+    }
+    report.row(
+        Track::B,
+        "Merkle diff and projection",
+        size,
+        "ket",
+        json!({
+            "changed": expected.len(),
+            "visited": visits,
+            "diff_p50_us": diff_p50,
+            "diff_p99_us": diff_p99,
+            "projected_files": files.len(),
+            "projection_us": projection_us
+        }),
+    );
+    let witnesses = (0..modules)
+        .map(|m| Witness {
+            id: format!("w{m}"),
+            description: "check edited root".into(),
+            code: body(m * WIDTH + 1),
+            target_nodes: vec![format!("f{}", ((m + 1) * WIDTH).min(size) - 1)],
+        })
+        .collect::<Vec<_>>();
+    let mut selections = vec![];
+    let expected_ids = (0..agents)
+        .map(|i| format!("w{}", modules * i / agents))
+        .collect::<BTreeSet<_>>();
+    for _ in 0..report.options.samples.get() {
+        let start = Instant::now();
+        let selected = next.select_affected_witnesses(&expected, &witnesses);
+        selections.push(micros(start));
+        if selected
+            .iter()
+            .map(|w| w.id.clone())
+            .collect::<BTreeSet<_>>()
+            != expected_ids
+        {
+            return Err("witness selection missed reverse dependencies".into());
+        }
+    }
+    let executed = RefCell::new(Vec::new());
+    let verifier = |candidate: &SemanticGraph, batch: &[Witness]| {
+        let start = Instant::now();
+        let results = batch
+            .iter()
+            .map(|w| {
+                executed.borrow_mut().push(w.id.clone());
+                let index = w.id[1..].parse::<usize>().unwrap() * WIDTH;
+                let passed = candidate
+                    .get_node(&format!("f{index}"))
+                    .is_some_and(|n| n.body == w.code);
+                WitnessResult {
+                    witness_id: w.id.clone(),
+                    description: w.description.clone(),
+                    passed,
+                    error: None,
+                }
+            })
+            .collect::<Vec<_>>();
+        let ms = start.elapsed().as_secs_f64() * 1000.0;
+        VerificationResult {
+            ok: results.iter().all(|r| r.passed),
+            type_errors: vec![],
+            witness_results: results,
+            timings: VerificationTimings {
+                projection_ms: 0.0,
+                typecheck_ms: 0.0,
+                witnesses_ms: ms,
+                total_ms: ms,
+            },
+        }
+    };
+    let mut repo = KetRepo::new(graph, witnesses);
+    repo.pending_patches = edits;
+    let solved = repo.solve(Some(&verifier));
+    let ids = executed.into_inner();
+    if solved.advanced_patch_ids.len() != agents
+        || ids.len() != agents
+        || ids.iter().cloned().collect::<BTreeSet<_>>() != expected_ids
+    {
+        return Err("merge did not execute exactly the expected witnesses".into());
+    }
+    let [p50, p99] = percentiles(selections);
+    report.row(
+        Track::B,
+        "Dirty cone",
+        size,
+        "ket",
+        json!({
+            "available": modules,
+            "executed": ids.len(),
+            "selection_p50_us": p50,
+            "selection_p99_us": p99
+        }),
+    );
+    Ok(())
+}
+
+fn rss() -> Option<u64> {
+    if cfg!(target_os = "linux") {
+        return fs::read_to_string("/proc/self/status")
+            .ok()?
+            .lines()
+            .find(|l| l.starts_with("VmRSS:"))?
+            .split_whitespace()
+            .nth(1)?
+            .parse::<u64>()
+            .ok()?
+            .checked_mul(1024);
+    }
+    let pid = std::process::id().to_string();
+    let (output, unit) = if cfg!(windows) {
+        (
+            Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-Command",
+                    &format!("(Get-Process -Id {pid}).WorkingSet64"),
+                ])
+                .output()
+                .ok()?,
+            1,
+        )
+    } else {
+        (
+            Command::new("ps")
+                .args(["-o", "rss=", "-p", &pid])
+                .output()
+                .ok()?,
+            1024,
+        )
+    };
+    String::from_utf8(output.stdout)
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(unit)
+}
+
+fn history(report: &mut Report<'_>, count: usize) -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut ws = KetWorkspaceServer::new(dir.path(), None, McpProfile::Full)?;
+    let mut git = History::default();
+    for i in 0..count {
+        let op = if i == 0 {
+            GraphOp::AddNode { node: node(0, "m") }
+        } else {
+            GraphOp::MutateBody {
+                node_id: "f0".into(),
+                new_body: body(i),
+                new_edges: vec![],
+            }
+        };
+        let mut p = patch(i, op);
+        p.base_frontier = ws.repo.frontier_id();
+        if i > 0 {
+            p.parents.push(format!("p{}", i - 1));
+        }
+        ws.repo.replay_committed_patch(p.clone())?;
+        ws.repo.frontier_snapshots.clear();
+        ws.log.stage(p);
+        git.commit(
+            "history",
+            i + 1,
+            (i > 0).then_some(i),
+            &[(
+                "src/m.rs",
+                &format!("{}\n", body(i).replace("@{self}", "f0")),
+            )],
+        );
+    }
+    ws.persist_all()?;
+    let root = ws.repo.graph.merkle_root_hex();
+    drop(ws);
+    let start = Instant::now();
+    let loaded = KetWorkspaceServer::new(dir.path(), None, McpProfile::Full)?;
+    let recovery_us = micros(start);
+    if loaded.checkpoint_replayed_from != count
+        || loaded.repo.graph.merkle_root_hex() != root
+        || loaded.repo.frontier_index != count
+    {
+        return Err("checkpoint recovery mismatch or unexpected replay".into());
+    }
+    let store = dir.path().join(".ket");
+    let objects = bytes(&store.join("objects"))?;
+    let checkpoints = bytes(&store.join("checkpoints"))?;
+    report.row(
+        Track::B,
+        "History",
+        count,
+        "ket",
+        json!({
+            "recovery_us": recovery_us,
+            "checkpoint_entries": loaded.checkpoint_replayed_from,
+            "objects_bytes": objects,
+            "checkpoints_bytes": checkpoints,
+            "store_bytes": bytes(&store)?
+        }),
+    );
+    let repo = Repo::new(&git, "history", false)?;
+    repo.git(&["repack", "-ad"])?;
+    let git_dir = repo.path().join(".git");
+    let packs = bytes(&git_dir.join("objects/pack"))?;
+    if packs == 0
+        || repo
+            .git(&["rev-list", "--count", "HEAD"])?
+            .trim()
+            .parse::<usize>()?
+            != count
+    {
+        return Err("incomplete Git pack history".into());
+    }
+    report.row(
+        Track::B,
+        "History",
+        count,
+        "Git",
+        json!({
+            "pack_bytes": packs,
+            "store_bytes": bytes(&git_dir)?
+        }),
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_ceiling_and_nearest_rank() {
+        assert_eq!(tiers(8, &[10, 100]), [8]);
+        assert_eq!(tiers(100, &[10, 100]), [10, 100]);
+        assert_eq!(tiers(101, &[10, 100]), [10, 100, 101]);
+        assert_eq!(
+            percentiles((1..=100).rev().map(f64::from).collect()),
+            [50.0, 99.0]
+        );
+    }
+}

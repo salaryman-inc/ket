@@ -1,0 +1,18 @@
+{
+  "name": "@ket/agent",
+  "version": "0.2.0",
+  "description": "Node client for Ket's local signing proxy",
+  "type": "module",
+  "exports": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": ["dist"],
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "build": "tsc --strict --module nodenext --target es2022 --declaration --outDir dist index.ts",
+    "test": "npm run build && node --test test.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "24.10.1",
+    "typescript": "5.9.3"
+  }
+}

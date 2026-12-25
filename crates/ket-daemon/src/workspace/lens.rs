@@ -12,7 +12,7 @@ mod land;
 mod merge;
 
 use ket_lang::{asset_bytes, project_files, ProjectIgnores};
-pub use land::land_human_lens;
+pub use land::{land_human_lens, land_human_lens_with_daemon};
 
 type Hashes = BTreeMap<String, String>;
 type Files = BTreeMap<String, Vec<u8>>;
@@ -70,8 +70,7 @@ impl LocalLensManifest {
         if root.join(".ket-lens").is_symlink() {
             return Err("Refusing to read through a .ket-lens symlink".into());
         }
-        let raw = fs::read(root.join(".ket-lens/manifest.json")).map_err(|e| e.to_string())?;
-        serde_json::from_slice(&raw).map_err(|e| e.to_string())
+        ket_crypto::schema::read(&root.join(".ket-lens/manifest.json"))
     }
 
     pub fn save(&self, root: &Path) -> Result<(), String> {
@@ -79,9 +78,14 @@ impl LocalLensManifest {
         if dir.is_symlink() {
             return Err("Refusing to write through a .ket-lens symlink".into());
         }
+        let path = dir.join("manifest.json");
+        if path.try_exists().map_err(|e| e.to_string())? {
+            ket_crypto::schema::current(&fs::read(&path).map_err(|e| e.to_string())?)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+        }
         crate::write_atomic(
-            &dir.join("manifest.json"),
-            &serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?,
+            &path,
+            ket_crypto::schema::encode(self)?.as_bytes(),
         )
     }
 
@@ -192,6 +196,9 @@ pub fn open_human_lens(
     work_dir: &Path,
     frontier: &str,
 ) -> Result<LocalLensManifest, String> {
+    if work_dir.join(".ket-lens/manifest.json").try_exists().map_err(|e| e.to_string())? {
+        LocalLensManifest::load(work_dir)?;
+    }
     let (manifest, files) = project(registry, graph, work_dir, frontier)?;
     for (rel, bytes) in files {
         write_file(&work_dir.join(rel), &bytes)?;

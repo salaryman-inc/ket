@@ -8,6 +8,7 @@
 
 use ket_core::{hash_contract, ModuleName, NodeId, NodeKind, SemanticGraph, SemanticNode};
 use ket_crypto::persistence::{ensure_directory, write_atomic, WorkspaceLock};
+use ket_crypto::schema;
 use ket_lang::{asset_bytes, asset_node, binary_asset_digest};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha384};
@@ -46,9 +47,9 @@ pub struct FrontierCheckpoint {
 /// Compact single-file sequential snapshot pack avoiding `O(N)` per-blob file opens on hydration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct CheckpointPack {
-    merkle_root_hex: String,
-    nodes: Vec<SemanticNode>,
+pub(crate) struct CheckpointPack {
+    pub(crate) merkle_root_hex: String,
+    pub(crate) nodes: Vec<SemanticNode>,
 }
 
 /// Statistics returned after writing an incremental Frontier checkpoint.
@@ -74,7 +75,14 @@ impl ContentObjectStore {
         let ket_dir = store_root.as_ref().join(".ket");
         let objects_dir = ket_dir.join("objects");
         let checkpoints_dir = ket_dir.join("checkpoints");
+        let new_store = !objects_dir.try_exists().map_err(|e| e.to_string())?;
         ensure_directory(&objects_dir)?;
+        let schema_path = objects_dir.join("schema.json");
+        if new_store {
+            write_atomic(&schema_path, Self::object_schema()?.as_bytes())?;
+        } else if schema_path.try_exists().map_err(|e| e.to_string())? {
+            schema::read::<serde_json::Value>(&schema_path)?;
+        }
         ensure_directory(&checkpoints_dir)?;
         Ok(Self {
             root: ket_dir,
@@ -83,7 +91,13 @@ impl ContentObjectStore {
         })
     }
 
-    fn blob_path(&self, hash: &str) -> PathBuf {
+    /// Both native sync and the checkpoint index use the SHA-384 of the exact raw
+    /// bytes. Version the namespace so neither node nor binary addresses change.
+    pub(crate) fn object_schema() -> Result<String, String> {
+        schema::encode(&serde_json::json!({"algorithm":"SHA-384","formats":["json","bin"]}))
+    }
+
+    pub(crate) fn blob_path(&self, hash: &str) -> PathBuf {
         let prefix = &hash[..2.min(hash.len())];
         self.objects_dir.join(prefix).join(format!("{hash}.json"))
     }
@@ -120,7 +134,10 @@ impl ContentObjectStore {
         self.put_node_blob_locked(node)
     }
 
-    pub(crate) fn put_node_blob_locked(&self, node: &SemanticNode) -> Result<(String, bool), String> {
+    pub(crate) fn put_node_blob_locked(
+        &self,
+        node: &SemanticNode,
+    ) -> Result<(String, bool), String> {
         if let Some(hash) = binary_asset_digest(node) {
             let bytes = asset_bytes(node)?;
             let path = self.blob_path(hash).with_extension("bin");
@@ -142,11 +159,16 @@ impl ContentObjectStore {
 
     /// Demand-driven read of a single `SemanticNode` blob by its `SHA-384` content hash.
     pub fn get_node_blob(&self, hash: &str) -> Result<SemanticNode, String> {
+        if hash.len() != 96 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("Invalid SHA-384 object address {hash}"));
+        }
         let path = self.blob_path(hash);
         let raw = fs::read(&path)
             .map_err(|e| format!("Missing object blob {hash} at {}: {e}", path.display()))?;
-        let node =
-            serde_json::from_slice(&raw).map_err(|e| format!("Corrupt object blob {hash}: {e}"))?;
+        if hex::encode(Sha384::digest(&raw)) != hash {
+            return Err(format!("SHA-384 mismatch for object {hash}"));
+        }
+        let node = schema::decode(&raw).map_err(|e| format!("Corrupt object blob {hash}: {e}"))?;
         self.hydrate_asset(node)
     }
 
@@ -154,15 +176,19 @@ impl ContentObjectStore {
         &self,
         pack_name: &str,
         expected_merkle_root: &str,
-    ) -> Option<Vec<SemanticNode>> {
-        let path = self.checkpoints_dir.join(format!("{pack_name}.pack"));
-        let raw = fs::read(&path).ok()?;
-        let pack: CheckpointPack = serde_json::from_slice(&raw).ok()?;
-        if pack.merkle_root_hex == expected_merkle_root {
-            Some(pack.nodes)
-        } else {
-            None
+    ) -> Result<Option<Vec<SemanticNode>>, String> {
+        if !pack_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err("Invalid checkpoint name".into());
         }
+        let path = self.checkpoints_dir.join(format!("{pack_name}.pack"));
+        if !path.try_exists().map_err(|e| e.to_string())? {
+            return Ok(None);
+        }
+        let pack: CheckpointPack = schema::read(&path)?;
+        Ok((pack.merkle_root_hex == expected_merkle_root).then_some(pack.nodes))
     }
 
     /// Write an incremental Frontier checkpoint, deduplicating unchanged blobs and writing a
@@ -251,18 +277,22 @@ impl ContentObjectStore {
             node_headers,
             history_hash,
         };
-        let encoded = serde_json::to_vec_pretty(&checkpoint).map_err(|e| e.to_string())?;
-        let pack = serde_json::to_vec(&CheckpointPack {
+        let encoded = schema::encode(&checkpoint)?;
+        let pack = schema::encode(&CheckpointPack {
             merkle_root_hex: merkle_root_hex.clone(),
             nodes: graph.nodes.values().map(Self::stored_node).collect(),
-        })
-        .map_err(|e| e.to_string())?;
+        })?;
         let publish = |label: &str| -> Result<(), String> {
-            write_atomic(&self.checkpoints_dir.join(format!("{label}.pack")), &pack)?;
-            write_atomic(
-                &self.checkpoints_dir.join(format!("{label}.json")),
-                &encoded,
-            )
+            let manifest = self.checkpoints_dir.join(format!("{label}.json"));
+            let archive = self.checkpoints_dir.join(format!("{label}.pack"));
+            for path in [&manifest, &archive] {
+                if path.try_exists().map_err(|e| e.to_string())? {
+                    let raw = fs::read(path).map_err(|e| e.to_string())?;
+                    schema::current(&raw).map_err(|e| format!("{}: {e}", path.display()))?;
+                }
+            }
+            write_atomic(&archive, pack.as_bytes())?;
+            write_atomic(&manifest, encoded.as_bytes())
         };
         publish(name.unwrap_or(frontier_id))?;
         if name.is_none() {
@@ -283,9 +313,7 @@ impl ContentObjectStore {
         if !path.exists() {
             return Ok(None);
         }
-        let raw = fs::read(&path).map_err(|e| e.to_string())?;
-        let cp: FrontierCheckpoint = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
-        Ok(Some(cp))
+        schema::read(&path).map(Some)
     }
 
     /// Read the latest [`FrontierCheckpoint`] header manifest without hydrating node bodies.
@@ -297,10 +325,13 @@ impl ContentObjectStore {
     /// sequential pack when available (falling back to `.ket/objects/` blobs) and verify its
     /// Merkle root.
     pub fn hydrate_graph(&self, checkpoint: &FrontierCheckpoint) -> Result<SemanticGraph, String> {
-        let packed_nodes = self
-            .try_read_pack(&checkpoint.frontier_id, &checkpoint.merkle_root_hex)
-            .or_else(|| self.try_read_pack("latest", &checkpoint.merkle_root_hex))
-            .or_else(|| self.try_read_pack("genesis", &checkpoint.merkle_root_hex));
+        let mut packed_nodes = None;
+        for label in [&*checkpoint.frontier_id, "latest", "genesis"] {
+            packed_nodes = self.try_read_pack(label, &checkpoint.merkle_root_hex)?;
+            if packed_nodes.is_some() {
+                break;
+            }
+        }
         let nodes = if let Some(ns) = packed_nodes {
             ns.into_iter()
                 .map(|n| self.hydrate_asset(n))

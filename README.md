@@ -51,7 +51,29 @@ cargo build --release -p ket-cli
 
 `ket ingest` automatically detects the languages in the directory (TypeScript/TSX via `oxc_parser`, Rust, Svelte SFC, Python, plus cross-language Tauri `#[tauri::command]` ↔ `invoke()` edges) and lazily loads only the adapters needed.
 
-`ket serve-http` starts the shared multi-agent HTTP/SSE/MCP daemon at [127.0.0.1:4173](http://127.0.0.1:4173/). Press Ctrl+C to stop it.
+`ket serve-http` starts the shared multi-agent daemon on loopback at `http://127.0.0.1:4173`. Press Ctrl+C to stop it. Use `--port 0` to select an available port or `--store <root>` to use a separate store.
+
+### Connect to the HTTP daemon
+
+The daemon records `schemaVersion` (currently `1`), `addr`, `pid`, and a random per-session `token` in the store's `.ket/daemon.json`. Keep this directory private. The descriptor is restricted to the owner on Unix and the current user on Windows. Set `KET_DAEMON_TOKEN` before startup to supply your own high-entropy bearer token. Use a different token for each workspace. Keep the service on loopback and use an authenticated TLS reverse proxy or secure tunnel for remote access. Browser requests with an Origin header must match the daemon's exact loopback origin.
+
+From another terminal, connect with `curl` and `jq` while the sample daemon is running.
+
+```sh
+descriptor=sample-app/src/.ket/daemon.json
+addr=$(jq -r .addr "$descriptor")
+auth="Authorization: Bearer $(jq -r .token "$descriptor")"
+curl -fsS -H "$auth" "$addr/api/snapshot"
+curl -fsS -H "$auth" -H 'Content-Type: application/json' "$addr/rpc" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ket_status"}}'
+curl -fsSN -H "$auth" "$addr/events"
+```
+
+The dashboard, snapshot, RPC, lens and event endpoints require the bearer token. During verification, `ket_read`, `ket_status`, `ket_explore`, `ket_envs` and the dashboard use the last committed snapshot. The event stream starts with `connected` and publishes `frontier` (a Frontier ID), `superposition` and `excision` updates. The daemon retains at most 128 updates in the broadcast buffer. Fetch a fresh snapshot on reconnect or a `reset` event, which reports the number of skipped updates.
+
+`ket land` signs each lens patch locally and submits it to the running daemon for verification and commit. `ket sync` asks the daemon for the current store revision and checks it under the workspace lock before projecting files locally. Use the same store root for both commands. A stale or unauthenticated submission fails without retrying the write. Inspect `ket log` after a lost response. Without a live daemon, both commands work directly on disk. The lifetime lock on `.ket/daemon.lock` lets the CLI ignore a descriptor left by a crashed process. The daemon also checks for external commits every half second.
+
+Deployment callbacks are disabled until `KET_WEBHOOK_SECRET` is set. Configure the sender to POST the deployment JSON to `/api/preview/deployment` with `X-Hub-Signature-256: sha256=<hex>`, using HMAC-SHA256 over the exact request bytes with that secret. The bearer token alone cannot authorize this callback. The separate `--webhook-url` option selects the destination for outbound preview notifications.
 
 ### Check a project
 
@@ -62,6 +84,19 @@ Run `ket check <project-dir>` from a trusted checkout after installing its depen
 - Python checks use the project's `.venv` for compilation, top-level package discovery and witnesses. Use `KET_PYTHON_CMD` for an interpreter managed elsewhere.
 
 Nested `.gitignore` and `.ketignore` files use Git-style patterns. Within each directory ket reads `.ketignore` last. It always skips `.git`, `.ket`, `.ket-lens`, `node_modules`, `target`, `.venv`, common generated directories and symlinks. Other files, including lockfiles and images, pass through as assets. Checkpoints deduplicate binary files and assets of at least 1 MiB by SHA-384 digest.
+
+### Check or upgrade a workspace
+
+Run these commands from any subdirectory, or pass the directory containing `.ket/` as an argument.
+
+```sh
+ket doctor
+ket fsck
+ket fsck --repair
+ket migrate
+```
+
+`ket fsck` checks the complete store before any repair. It exits with an error on corrupt objects, invalid signatures, or inconsistent history. Use `--repair` only for damaged or missing checkpoint packs. See [Storage and recovery](STORAGE.md) for signed tip verification, migration backups and recovery limits.
 
 ### Human IDE workflow
 
@@ -130,7 +165,7 @@ Project commands are disabled by default. After `ket init`, add a `tests` object
 }
 ```
 
-For Jest use `"jest": ["node", "node_modules/jest/bin/jest.js", "--runInBand", "--runTestsByPath"]` in place of Vitest. Ket appends one selected file path or Cargo test filter to each runner invocation. Use Cargo's normal test output so Ket can confirm a test ran. Probe commands receive no extra arguments. The timeout defaults to 60 seconds per invocation and is bounded to 1?3600 seconds.
+For Jest use `"jest": ["node", "node_modules/jest/bin/jest.js", "--runInBand", "--runTestsByPath"]` in place of Vitest. Ket appends one selected file path or Cargo test filter to each runner invocation. Use Cargo's normal test output so Ket can confirm a test ran. Probe commands receive no extra arguments. The timeout defaults to 60 seconds per invocation and is bounded to 1 to 3600 seconds.
 
 **Only trust reviewed projects, commands and contributors.** Set `KET_TRUST_PROJECT_RUNNERS=1` in the process running `ket check .`, `ket land`, `ket serve` or `ket serve-http`. Configured commands require this separate opt-in. A runner receives a temporary projection of the graph, linked installed JS dependencies, a scrubbed environment and a timeout. It still has the host user's filesystem and network privileges. Use an isolated container or VM for untrusted changes. Install dependencies first and use an absolute interpreter path if the required Python environment is outside `PATH`.
 
@@ -147,10 +182,11 @@ Ket syncs sibling temporary files before replacing state and syncs parent direct
 
 ## Working with ket
 
-- **Connect an agent.** Use `ket serve <src-dir> --profile agent` for a streamlined 5-verb MCP server (`ket_explore`, `ket_read`, `ket_check`, `ket_land`, `ket_resolve`) over stdio, or share `ket serve-http` over `POST /rpc`.
+- **Connect an agent.** Use `ket serve <src-dir> --profile agent` over stdio or connect to `ket serve-http` at `/mcp` with Streamable HTTP. [The agent guide](AGENTS-MCP.md) covers resource subscriptions, local signing with `ket agent-proxy`, and the Rust and TypeScript clients. The agent profile lists `ket_explore`, `ket_read`, `ket_check`, `ket_land`, and `ket_resolve`.
 - **Polyglot & Tauri-aware.** ket unifies TypeScript/TSX (Next.js App Router directives, `tsconfig.json` paths, opaque assets), Rust (`#[tauri::command]` + `rustc` witness runner), Svelte SFC (lossless markup & `<style>` CST), and Python into one semantic graph — catching cross-language Rust ↔ Svelte IPC breaks before `cargo tauri build`.
 - **Review changes together.** Auto-rebasing Preview Lenses (`preview:<slug>`) refresh automatically when `prod` advances, emit vendor-neutral deploy webhooks (`--webhook-url`), accept live preview URL callbacks (`POST /api/preview/deployment`), and promote cleanly from `dev` → `staging` → `prod`.
-- **Sign & verify releases offline.** `ket release sign` and `ket release verify` attest frozen Frontier snapshots using a persistent stateful hash-based **LMS** Merkle signing keypair (`.ket/lms-release-key.json`).
+- **Manage access.** [Keys and certificates](ACCESS.md) covers user-scoped private keys, actor enrollment, short-lived agent certificates, revocation and policy gates.
+- **Sign & verify releases offline.** `ket release sign` and `ket release verify` attest frozen Frontier snapshots using a persistent stateful hash-based **LMS** Merkle signing keypair. Keep the key and its reservation journal together outside the workspace.
 - **Work with Git.** `ket git-export <src-dir> <git-dir>` exports any verified Frontier into a standard Git commit.
 - **Reconcile Git or replicate Ket.** [Sync guide](SYNC.md) covers `git-import`, `git-sync`, and native `push` and `pull` with a filesystem object store.
 
@@ -185,6 +221,8 @@ Legacy signatures over just the actor, module and code are rejected. Withdraw an
 - **Formal verification:** [spec/KetSpec/](spec/KetSpec/) includes Lean 4 proofs covering stale probe results, preservation of settled patches, Patch Algebra commutation (including `ResolveSuperposition`), causal DAG ancestry, namespace-uniqueness preservation, capability isolation, transitive taint-closure completeness, short-lived cert rejection, and subgraph dependency security. `cargo test --workspace` differentially tests the Rust implementation directly against the compiled Lean 4 oracle across 600+ traces.
 
 ### Development checks
+
+Run `cargo run --release -p ket-cli -- bench --out target/bench` for the agent and scale comparisons. The [benchmark guide](BENCHMARKS.md) covers Git, optional jj with Mergiraf, the million-node ladder, and how to interpret the JSON and Markdown reports.
 
 Build the Lean 4 oracle first if you modify `spec/`:
 

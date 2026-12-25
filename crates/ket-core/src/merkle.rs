@@ -160,7 +160,8 @@ impl<V> TrieNode<V> {
         }
     }
 
-    fn collect_keys(&self, out: &mut BTreeSet<String>) {
+    fn collect_keys(&self, out: &mut BTreeSet<String>, visit: &mut impl FnMut()) {
+        visit();
         match self {
             Self::Leaf { entries, .. } => {
                 for (k, _) in entries {
@@ -169,7 +170,7 @@ impl<V> TrieNode<V> {
             }
             Self::Branch { children, .. } => {
                 for child in children.iter().flatten() {
-                    child.collect_keys(out);
+                    child.collect_keys(out, visit);
                 }
             }
         }
@@ -363,28 +364,30 @@ impl<V: MerkleValue> TrieNode<V> {
         b: Option<&Arc<Self>>,
         depth: usize,
         out: &mut BTreeSet<String>,
+        visit: &mut impl FnMut(),
     ) {
         match (a, b) {
             (None, None) => {}
-            (Some(na), None) => na.collect_keys(out),
-            (None, Some(nb)) => nb.collect_keys(out),
+            (Some(na), None) => na.collect_keys(out, visit),
+            (None, Some(nb)) => nb.collect_keys(out, visit),
             (Some(na), Some(nb)) => {
+                visit();
                 if Arc::ptr_eq(na, nb) || na.content_hash() == nb.content_hash() {
                     return;
                 }
                 match (na.as_ref(), nb.as_ref()) {
                     (Self::Branch { children: ca, .. }, Self::Branch { children: cb, .. }) => {
                         for idx in 0..16 {
-                            Self::diff_nodes(ca[idx].as_ref(), cb[idx].as_ref(), depth + 1, out);
+                            Self::diff_nodes(ca[idx].as_ref(), cb[idx].as_ref(), depth + 1, out, visit);
                         }
                     }
                     (Self::Leaf { key_hash: kha, .. }, Self::Branch { children: cb, .. }) => {
                         let slot = nibble_at_bytes(kha, depth);
                         for (idx, child) in cb.iter().enumerate() {
                             if idx == slot {
-                                Self::diff_nodes(Some(na), child.as_ref(), depth + 1, out);
+                                Self::diff_nodes(Some(na), child.as_ref(), depth + 1, out, visit);
                             } else if let Some(c) = child.as_ref() {
-                                c.collect_keys(out);
+                                c.collect_keys(out, visit);
                             }
                         }
                     }
@@ -392,9 +395,9 @@ impl<V: MerkleValue> TrieNode<V> {
                         let slot = nibble_at_bytes(khb, depth);
                         for (idx, child) in ca.iter().enumerate() {
                             if idx == slot {
-                                Self::diff_nodes(child.as_ref(), Some(nb), depth + 1, out);
+                                Self::diff_nodes(child.as_ref(), Some(nb), depth + 1, out, visit);
                             } else if let Some(c) = child.as_ref() {
-                                c.collect_keys(out);
+                                c.collect_keys(out, visit);
                             }
                         }
                     }
@@ -427,8 +430,8 @@ impl<V: MerkleValue> TrieNode<V> {
                                 }
                             }
                         } else {
-                            na.collect_keys(out);
-                            nb.collect_keys(out);
+                            na.collect_keys(out, visit);
+                            nb.collect_keys(out, visit);
                         }
                     }
                 }
@@ -579,7 +582,7 @@ impl<V> MerkleNodeMap<V> {
     pub fn keys_sorted(&self) -> BTreeSet<String> {
         let mut out = BTreeSet::new();
         if let Some(ref r) = self.root {
-            r.collect_keys(&mut out);
+            r.collect_keys(&mut out, &mut || {});
         }
         out
     }
@@ -680,8 +683,14 @@ impl<V: MerkleValue> MerkleNodeMap<V> {
     /// Compute the exact set of keys added, removed, or modified between `self` and `other`
     /// in `O(k log N)`, skipping every unchanged subtree in `O(1)` via `Arc::ptr_eq` and Merkle hashes.
     pub fn diff_keys(&self, other: &Self) -> BTreeSet<String> {
+        self.diff_keys_with_visitor(other, || {})
+    }
+
+    /// Calls `visit` once per nonempty trie comparison or subtree node enumerated,
+    /// including shared roots pruned before descending into their children.
+    pub fn diff_keys_with_visitor(&self, other: &Self, mut visit: impl FnMut()) -> BTreeSet<String> {
         let mut out = BTreeSet::new();
-        TrieNode::diff_nodes(self.root.as_ref(), other.root.as_ref(), 0, &mut out);
+        TrieNode::diff_nodes(self.root.as_ref(), other.root.as_ref(), 0, &mut out, &mut visit);
         out
     }
 }
