@@ -119,6 +119,14 @@ jobs:
         shell: bash
         run: cargo test --workspace --locked
 
+      - name: Test TypeScript signing SDK against the CLI
+        working-directory: sdk/typescript
+        env:
+          KET_BIN: ../../target/debug/ket
+        run: |
+          npm ci --ignore-scripts
+          npm test
+
   windows-persistence:
     name: Windows workspace persistence
     runs-on: windows-latest

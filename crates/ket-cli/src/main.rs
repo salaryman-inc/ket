@@ -1,4 +1,5 @@
 mod access;
+mod agent_proxy;
 mod bench;
 mod bridge;
 mod maintenance;
@@ -100,6 +101,8 @@ enum Commands {
         #[arg(long, default_value = "full")]
         profile: String,
     },
+    /// Connect a stdio MCP host to a loopback daemon and sign edits locally
+    AgentProxy(agent_proxy::Options),
     /// Run shared multi-agent HTTP + SSE + JSON-RPC daemon
     ServeHttp {
         src_dir: PathBuf,
@@ -160,6 +163,7 @@ fn run(cli: Cli) -> Result<(), String> {
         Commands::Bridge(command) => bridge::run(command)?,
         Commands::Maintenance(command) => return maintenance::run(command),
         Commands::Watch(options) => return options.run(),
+        Commands::AgentProxy(options) => return options.run(),
         Commands::Init {
             src_dir,
             store,
@@ -411,7 +415,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 std::env::var("KET_WEBHOOK_SECRET").ok(),
             )?;
             println!(
-                "ket Rust daemon listening at {} (POST /rpc, GET /, GET /api/snapshot, POST /api/preview/deployment, GET /events)",
+                "ket Rust daemon listening at {} (MCP /mcp, POST /rpc, GET /, GET /api/snapshot, POST /api/preview/deployment, GET /events)",
                 daemon.addr
             );
             stopped.recv().map_err(|e| e.to_string())?;

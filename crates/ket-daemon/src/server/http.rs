@@ -159,6 +159,7 @@ async fn events(State(state): State<Shared>) -> impl IntoResponse {
 
 fn router(state: Shared, access: Arc<Access>) -> Router {
     Router::new()
+        .merge(super::mcp::routes())
         .route("/rpc", post(rpc))
         .route("/api/preview/deployment", post(webhook))
         .route("/api/lens/land", post(land))

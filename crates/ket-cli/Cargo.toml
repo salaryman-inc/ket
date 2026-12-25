@@ -8,6 +8,7 @@ name = "ket"
 path = "src/main.rs"
 
 [dependencies]
+ket-agent.workspace = true
 ket-core.workspace = true
 ket-crypto.workspace = true
 ket-lang.workspace = true

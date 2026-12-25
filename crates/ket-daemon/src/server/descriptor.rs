@@ -80,6 +80,11 @@ impl std::fmt::Debug for DaemonClient {
 }
 
 impl DaemonClient {
+    /// Return the bearer token only for the exact live loopback origin.
+    pub fn token_for(&self, origin: &str) -> Option<&str> {
+        (origin == self.0.addr).then_some(&self.0.token)
+    }
+
     pub fn discover(root: &Path) -> Result<Option<Self>, String> {
         let dir = root.join(".ket");
         if !dir

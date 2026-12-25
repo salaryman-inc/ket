@@ -1,5 +1,7 @@
 mod descriptor;
 mod http;
+mod mcp;
+mod resources;
 mod state;
 
 pub use descriptor::DaemonClient;
@@ -7,7 +9,39 @@ pub use http::KetHttpDaemon;
 
 use crate::workspace::KetWorkspaceServer;
 use serde_json::{json, Value};
+use state::Snapshot;
 use std::io::{self, BufRead, Write};
+use std::sync::mpsc;
+use std::time::Duration;
+
+const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+
+fn tool_schema(mut tool: Value) -> Value {
+    let mut schema = json!({"type":"object","properties":{}});
+    if matches!(
+        tool["name"].as_str(),
+        Some(
+            "ket_read"
+                | "ket_check"
+                | "ket_edit"
+                | "ket_land"
+                | "ket_resolve"
+                | "ket_resolve_superposition"
+        )
+    ) {
+        schema["properties"] = json!({
+            "nodeId":{"type":"string"}, "symbol":{"type":"string"}, "actorId":{"type":"string"},
+            "module":{"type":"string"}, "language":{"type":"string"},
+            "code":{"type":"string"}, "intent":{"type":"string"}, "rationale":{"type":"string"},
+            "baseFrontier":{"type":"string"}, "goalId":{"type":"string"}
+        });
+        if tool["name"] != "ket_read" {
+            schema["required"] = json!(["code"]);
+        }
+    }
+    tool["inputSchema"] = schema;
+    tool
+}
 
 fn handle_json_rpc(
     req: &Value,
@@ -19,19 +53,20 @@ fn handle_json_rpc(
     let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
 
     match method {
+        "ping" => json!({"jsonrpc":"2.0","id":id,"result":{}}),
         "initialize" => json!({
             "jsonrpc": "2.0",
             "id": id,
             "result": {
-                "protocolVersion": "2024-11-05",
+                "protocolVersion": params["protocolVersion"].as_str().filter(|v| VERSIONS.contains(v)).unwrap_or(VERSIONS[0]),
                 "serverInfo": { "name": "ket-rust", "version": "0.2.0" },
-                "capabilities": { "tools": {} }
+                "capabilities": { "tools": {}, "resources": {"subscribe":true} }
             }
         }),
         "tools/list" => json!({
             "jsonrpc": "2.0",
             "id": id,
-            "result": { "tools": tools }
+            "result": { "tools": tools.iter().cloned().map(tool_schema).collect::<Vec<_>>() }
         }),
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or("");
@@ -65,26 +100,84 @@ fn handle_json_rpc(
 
 /// Line-delimited JSON-RPC 2.0 MCP server over stdin/stdout.
 pub fn serve_stdio(server: &mut KetWorkspaceServer) -> Result<(), String> {
-    let stdin = io::stdin();
-    let mut stdout = io::stdout();
-    for line in stdin.lock().lines() {
-        let line = line.map_err(|e| e.to_string())?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+    let (sender, receiver) = mpsc::sync_channel(16);
+    std::thread::spawn(move || {
+        for line in io::stdin().lock().lines() {
+            if sender.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let mut subscriptions = resources::Subscriptions::new();
+    let (events, mut changes) = tokio::sync::broadcast::channel(state::EVENT_CAPACITY);
+    let mut previous = None;
+    let mut stdout = io::stdout().lock();
+    let mut emit = |value: &Value| {
+        writeln!(stdout, "{value}")
+            .and_then(|()| stdout.flush())
+            .map_err(|e| e.to_string())
+    };
+    loop {
+        match receiver.recv_timeout(Duration::from_millis(500)) {
+            Ok(line) => {
+                let line = line.map_err(|e| e.to_string())?;
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let Ok(req) = serde_json::from_str::<Value>(&line) else {
+                    emit(
+                        &json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}),
+                    )?;
+                    continue;
+                };
+                if req.get("id").is_none() {
+                    continue;
+                }
+                let result = if req["method"]
+                    .as_str()
+                    .is_some_and(|m| m.starts_with("resources/"))
+                {
+                    let _lock = server.lock_current()?;
+                    let view = Snapshot::capture(server)?;
+                    let result = resources::rpc(&view, &req, &mut subscriptions);
+                    if previous.is_none() && !subscriptions.is_empty() {
+                        previous = Some(view);
+                    }
+                    result
+                } else {
+                    handle_json_rpc(&req, &server.get_tool_definitions(), |name, args| {
+                        server.call_tool(name, args)
+                    })
+                };
+                emit(&result)?;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => (),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+        }
+        if subscriptions.is_empty() {
+            previous = None;
             continue;
         }
-        let req: Value = serde_json::from_str(trimmed)
-            .unwrap_or_else(|_| json!({ "jsonrpc": "2.0", "id": null, "method": "" }));
-        let resp = handle_json_rpc(&req, &server.get_tool_definitions(), |name, args| {
-            server.call_tool(name, args)
-        });
-        writeln!(
-            stdout,
-            "{}",
-            serde_json::to_string(&resp).unwrap_or_default()
-        )
-        .map_err(|e| e.to_string())?;
-        stdout.flush().map_err(|e| e.to_string())?;
+        if let Some(view) = &mut previous {
+            {
+                let _lock = server.lock_current()?;
+                if view.revision != server.revision_id()? {
+                    let next = Snapshot::capture(server)?;
+                    next.changes(view, &events);
+                    *view = next;
+                }
+            }
+            let mut pending = std::collections::BTreeSet::new();
+            while let Ok((event, _)) = changes.try_recv() {
+                pending.extend(
+                    subscriptions
+                        .iter()
+                        .filter(|uri| resources::affected(uri, event)),
+                );
+            }
+            for uri in pending {
+                emit(&resources::updated(uri))?;
+            }
+        }
     }
-    Ok(())
 }

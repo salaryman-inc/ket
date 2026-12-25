@@ -6,3 +6,4 @@ import KetSpec.Migration
 import KetSpec.Disk
 import KetSpec.Dependencies
 import KetSpec.Access
+import KetSpec.Agent

@@ -15,25 +15,27 @@ pub(super) struct Snapshot {
     pub(super) status: Value,
     pub(super) envs: Value,
     pub(super) frontier: String,
-    graph: SemanticGraph,
+    pub(super) graph: SemanticGraph,
+    pub(super) tips: Vec<String>,
     tracking: ReadTracking,
     excised: BTreeSet<String>,
-    revision: String,
+    pub(super) revision: String,
 }
 
 impl Snapshot {
-    fn capture(ws: &mut KetWorkspaceServer) -> Result<Self, String> {
+    pub(super) fn capture(ws: &mut KetWorkspaceServer) -> Result<Self, String> {
         Ok(Self {
             status: ws.call_tool_locked("ket_status", &Value::Null)?,
             envs: ws.call_tool_locked("ket_envs", &Value::Null)?,
             frontier: ws.repo.frontier_id(),
             graph: ws.repo.graph.clone(),
+            tips: ws.repo.tip_patch_ids_at(&ws.repo.frontier_id()),
             tracking: ws.read_tracking.clone(),
             excised: ws.excised_patch_ids.clone(),
             revision: ws.revision_id()?,
         })
     }
-    fn changes(&self, previous: &Self, events: &broadcast::Sender<Update>) {
+    pub(super) fn changes(&self, previous: &Self, events: &broadcast::Sender<Update>) {
         if self.frontier != previous.frontier {
             let _ = events.send(("frontier", self.frontier.clone()));
         }
@@ -45,6 +47,14 @@ impl Snapshot {
                 .map_or(0, Vec::len);
             let data = json!({"frontier": self.frontier, "count": count});
             let _ = events.send(("superposition", data.to_string()));
+        }
+        if self.frontier == previous.frontier {
+            if self.status["pendingPatches"] != previous.status["pendingPatches"] {
+                let _ = events.send(("pending", self.frontier.clone()));
+            }
+            if self.envs != previous.envs {
+                let _ = events.send(("envs", self.frontier.clone()));
+            }
         }
         if self.excised != previous.excised {
             let _ = events.send((
@@ -116,6 +126,16 @@ impl Dispatcher {
     }
 
     pub(super) async fn rpc(self: &Arc<Self>, req: Value) -> Result<Value, String> {
+        if matches!(
+            req["method"].as_str(),
+            Some("resources/list" | "resources/templates/list" | "resources/read")
+        ) {
+            return Ok(super::resources::rpc(
+                &self.snapshot(),
+                &req,
+                &mut BTreeSet::new(),
+            ));
+        }
         let name = req["params"]["name"].as_str().unwrap_or_default();
         if req["method"] != "tools/call"
             || matches!(name, "ket_read" | "ket_status" | "ket_explore" | "ket_envs")

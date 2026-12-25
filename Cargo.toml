@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/ket-agent",
     "crates/ket-core",
     "crates/ket-crypto",
     "crates/ket-lang",
@@ -67,6 +68,7 @@ oxc_ast = "0.72"
 oxc_parser = "0.72"
 oxc_span = "0.72"
 ket-core = { path = "crates/ket-core" }
+ket-agent = { path = "crates/ket-agent" }
 ket-crypto = { path = "crates/ket-crypto" }
 ket-lang = { path = "crates/ket-lang" }
 ket-daemon = { path = "crates/ket-daemon" }
