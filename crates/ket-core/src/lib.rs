@@ -547,4 +547,33 @@ mod tests {
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0].id, "w_100");
     }
+
+    #[test]
+    fn merkle_diff_reports_exact_changed_keys_across_leaf_and_branch_splits() {
+        let base = SemanticGraph::new([make_fn("fn_x", "m", "x", "1")]);
+        let mut with_y = base.clone();
+        with_y.upsert_node(make_fn("fn_y", "other", "y", "2"));
+
+        assert_eq!(
+            base.diff_node_ids(&with_y),
+            std::iter::once("fn_y".to_string()).collect()
+        );
+        assert_eq!(
+            base.dirty_modules(&with_y),
+            std::iter::once("other".to_string()).collect()
+        );
+        assert_eq!(
+            with_y.diff_node_ids(&base),
+            std::iter::once("fn_y".to_string()).collect()
+        );
+
+        let mut modified_both = with_y;
+        modified_both.upsert_node(make_fn("fn_x", "m", "x", "99"));
+        assert_eq!(
+            base.diff_node_ids(&modified_both),
+            ["fn_x".to_string(), "fn_y".to_string()]
+                .into_iter()
+                .collect()
+        );
+    }
 }
