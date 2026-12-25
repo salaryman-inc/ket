@@ -556,4 +556,58 @@ mod tests {
         assert_eq!(node.name, "g");
         assert!(node.body.contains("return 1"));
     }
+
+    #[test]
+    fn human_lens_preserves_concurrent_sibling_edits_and_supports_deletes_and_new_files() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        let ide_dir = tempfile::tempdir().unwrap();
+        fs::write(
+            src_dir.path().join("m.ts"),
+            "export function f() { return 0; }\nexport function g() { return 0; }\n",
+        )
+        .unwrap();
+        fs::write(
+            src_dir.path().join("extra.ts"),
+            "export function obsolete() { return 9; }\n",
+        )
+        .unwrap();
+
+        let mut ws = KetWorkspaceServer::new(
+            src_dir.path(),
+            Some(store_dir.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+        open_human_lens(&ws.registry, &ws.repo.graph, ide_dir.path(), "F0").unwrap();
+
+        let agent_edit = ws
+            .call_tool(
+                "ket_land",
+                &json!({ "actorId": "agent", "module": "m", "symbol": "f", "code": "export function f() { return 1; }" }),
+            )
+            .unwrap();
+        assert_eq!(agent_edit["status"], "collapsed");
+
+        let m_path = ide_dir.path().join("m.ts");
+        let local = fs::read_to_string(&m_path)
+            .unwrap()
+            .replace("g() { return 0; }", "g() { return 2; }");
+        fs::write(&m_path, local).unwrap();
+        fs::remove_file(ide_dir.path().join("extra.ts")).unwrap();
+        fs::write(
+            ide_dir.path().join("fresh.ts"),
+            "export function brandNew() { return 42; }\n",
+        )
+        .unwrap();
+
+        let (landed, processed, _) = land_human_lens(ide_dir.path(), &mut ws, "human", "edit g, delete extra, add fresh").unwrap();
+        assert_eq!(landed.len(), 3, "landed={landed:?} processed={processed:?}");
+        assert!(ws.repo.active_superpositions.is_empty());
+        assert!(ws.repo.active_causal_conflicts.is_empty());
+        assert!(ws.repo.graph.get_node("fn_m_f").unwrap().body.contains("return 1"));
+        assert!(ws.repo.graph.get_node("fn_m_g").unwrap().body.contains("return 2"));
+        assert!(ws.repo.graph.get_nodes_by_module("extra").is_empty());
+        assert!(!ws.repo.graph.find_by_name("brandNew").is_empty());
+    }
 }

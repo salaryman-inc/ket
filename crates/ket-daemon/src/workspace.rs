@@ -1,7 +1,7 @@
 use crate::object_store::ContentObjectStore;
 use ket_core::{
-    ActorType, CausalPatch, EnvironmentManager, FinalityController, FrontierId, GraphOp, KetRepo,
-    MetricsTracker, NarrativeEntry, NarrativeLedger, NodeId, PersistedEnvState,
+    ActorType, Assumption, CausalPatch, EnvironmentManager, FinalityController, FrontierId, GraphOp,
+    KetRepo, MetricsTracker, NarrativeEntry, NarrativeLedger, NodeId, NodeKind, PersistedEnvState,
     PreviewDeployEvent, PreviewDeployHook, PreviewDeployStatus, Principal, SemanticGraph,
 };
 use ket_crypto::{
@@ -228,6 +228,70 @@ impl KetWorkspaceServer {
                 .push(format!("event: frontier\ndata: {}\n\n", report.new_frontier));
         }
         Ok(())
+    }
+
+    /// Submit and solve pre-computed semantic graph operations (used by per-node IDE lens landing).
+    pub fn land_ops_patch(
+        &mut self,
+        actor_id: &str,
+        intent: &str,
+        base_frontier: FrontierId,
+        assumes: Vec<Assumption>,
+        mutates: Vec<GraphOp>,
+    ) -> Result<Option<String>, String> {
+        if mutates.is_empty() {
+            return Ok(None);
+        }
+        self.ensure_agent(actor_id)?;
+        self.patch_counter += 1;
+        let patch_id = format!("p_{}_{}", self.patch_counter, actor_id);
+        let parents = self.repo.tip_patch_ids_at(&base_frontier);
+
+        let mut patch = CausalPatch {
+            id: patch_id.clone(),
+            author: actor_id.to_string(),
+            intent: intent.to_string(),
+            goal_id: None,
+            base_frontier,
+            parents,
+            assumes,
+            mutates,
+            witnesses: vec![],
+            principal: Some(Principal {
+                actor_id: actor_id.to_string(),
+                actor_type: ActorType::Human,
+                delegated_by: "ket-operator".to_string(),
+                session_id: None,
+            }),
+            signature: None,
+            read_deps: vec![],
+            removed_witnesses: vec![],
+            human_co_signed: false,
+        };
+
+        if let Some(kp) = self.keys.get(actor_id) {
+            if kp.private_key_b64.is_some() {
+                sign_patch(&mut patch, kp)?;
+            }
+        }
+        if let Some(pol) = self.policies.get(actor_id) {
+            let decision = authorize_patch(pol, &patch);
+            if decision != AuthDecision::Allowed {
+                self.metrics.record("security_rejected", None, &patch_id);
+                return Err(format!("Security policy rejected lens patch: {decision:?}"));
+            }
+        }
+
+        self.envs.record_patch(patch.clone());
+        self.repo.submit_patch(patch);
+        let report = self.repo.solve(None);
+        let landed = report.advanced_patch_ids.contains(&patch_id);
+        self.commit_advanced_patches(&report, "dev", Some(patch_id.as_str()), Some("dev"))?;
+        if landed {
+            Ok(Some(patch_id))
+        } else {
+            Ok(None)
+        }
     }
 
     pub fn add_deploy_webhook(&mut self, url: impl Into<String>) {
@@ -922,12 +986,68 @@ impl KetWorkspaceServer {
 pub struct LocalLensManifest {
     pub base_frontier: FrontierId,
     pub file_hashes: BTreeMap<String, String>,
+    #[serde(default)]
+    pub base_file_nodes: BTreeMap<String, BTreeMap<NodeId, String>>,
 }
 
 fn sha512_str(s: &str) -> String {
     let mut h = Sha512::new();
     h.update(s.as_bytes());
     hex::encode(h.finalize())
+}
+
+fn norm_ws_hash(s: &str) -> String {
+    let normalized = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    sha512_str(&normalized)
+}
+
+fn infer_lang_and_module(rel: &str) -> Option<(&'static str, String)> {
+    let path = Path::new(rel);
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)?;
+    let lang = match ext.as_str() {
+        "ts" | "tsx" => "ts",
+        "rs" => "rs",
+        "svelte" => "svelte",
+        "py" => "py",
+        _ => return None,
+    };
+    let stem = rel
+        .trim_end_matches(".tsx")
+        .trim_end_matches(".ts")
+        .trim_end_matches(".rs")
+        .trim_end_matches(".svelte")
+        .trim_end_matches(".py");
+    Some((lang, stem.replace('/', "__")))
+}
+
+fn collect_lens_files(root: &Path) -> Vec<String> {
+    fn walk(root: &Path, cur: &Path, out: &mut Vec<String>) {
+        let Ok(rd) = fs::read_dir(cur) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if matches!(
+                name.as_str(),
+                ".ket-lens" | ".ket" | ".git" | "node_modules" | "target"
+            ) {
+                continue;
+            }
+            let p = entry.path();
+            if p.is_dir() {
+                walk(root, &p, out);
+            } else if let Ok(rel) = p.strip_prefix(root) {
+                out.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, root, &mut out);
+    out.sort();
+    out
 }
 
 pub fn init_ket_workspace(
@@ -993,9 +1113,30 @@ pub fn open_human_lens(
             file_hashes.insert(rel, sha512_str(&content));
         }
     }
+    let mut base_file_nodes: BTreeMap<String, BTreeMap<NodeId, String>> = BTreeMap::new();
+    for node in graph.nodes.values() {
+        if matches!(node.kind, NodeKind::Asset | NodeKind::TauriCommand) {
+            continue;
+        }
+        let ext = match node.language.as_str() {
+            "rs" => "rs",
+            "svelte" => "svelte",
+            "py" => "py",
+            _ => "ts",
+        };
+        let rel = node
+            .file_path
+            .clone()
+            .unwrap_or_else(|| format!("{}.{ext}", node.module.replace("__", "/")));
+        base_file_nodes
+            .entry(rel)
+            .or_default()
+            .insert(node.id.clone(), norm_ws_hash(&node.body));
+    }
     let manifest = LocalLensManifest {
         base_frontier: frontier.to_string(),
         file_hashes,
+        base_file_nodes,
     };
     fs::create_dir_all(work_dir.join(".ket-lens")).map_err(|e| e.to_string())?;
     fs::write(
@@ -1018,47 +1159,140 @@ pub fn land_human_lens(
     )
     .map_err(|e| e.to_string())?;
 
+    let base_graph = server
+        .repo
+        .graph_at_frontier(&manifest.base_frontier)
+        .unwrap_or(&server.repo.graph)
+        .clone();
+
     let mut landed_patches = Vec::new();
     let mut processed_files = Vec::new();
+    let disk_files = collect_lens_files(work_dir);
 
     for (rel, old_hash) in &manifest.file_hashes {
         let abs = work_dir.join(rel);
         if !abs.exists() {
+            if let Some(node_map) = manifest.base_file_nodes.get(rel) {
+                let mut remove_ops = Vec::new();
+                for nid in node_map.keys() {
+                    if server.repo.graph.get_node(nid).is_some() {
+                        remove_ops.push(GraphOp::RemoveNode {
+                            node_id: nid.clone(),
+                        });
+                    }
+                }
+                if !remove_ops.is_empty() {
+                    processed_files.push(rel.clone());
+                    if let Some(pid) = server.land_ops_patch(
+                        actor_id,
+                        intent,
+                        manifest.base_frontier.clone(),
+                        vec![],
+                        remove_ops,
+                    )? {
+                        landed_patches.push(pid);
+                    }
+                }
+            }
             continue;
         }
         let content = fs::read_to_string(&abs).map_err(|e| e.to_string())?;
         if sha512_str(&content) == *old_hash {
             continue;
         }
-        processed_files.push(rel.clone());
-        let lang = match abs.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
-            Some("rs") => "rs",
-            Some("svelte") => "svelte",
-            Some("py") => "py",
-            _ => "ts",
+        let Some((lang, module)) = infer_lang_and_module(rel) else {
+            continue;
         };
-        let module = rel
-            .trim_end_matches(".tsx")
-            .trim_end_matches(".ts")
-            .trim_end_matches(".rs")
-            .trim_end_matches(".svelte")
-            .trim_end_matches(".py")
-            .replace('/', "__");
-
-        let res = server.call_tool(
-            "ket_edit",
-            &json!({
-                "actorId": actor_id,
-                "module": module,
-                "language": lang,
-                "intent": intent,
-                "code": content,
-            }),
+        processed_files.push(rel.clone());
+        let adapter = server.registry.get_adapter(lang)?;
+        let bound = adapter.bind_edit(
+            &base_graph,
+            &LanguageBindRequest {
+                module,
+                code: content,
+                target_node_id: None,
+                behavior_tags: vec![],
+            },
         )?;
-        if res["ok"].as_bool() == Some(true) {
-            if let Some(pid) = res["patchId"].as_str() {
-                landed_patches.push(pid.to_string());
+
+        let mut seen_ids = std::collections::BTreeSet::new();
+        let mut minimal_ops = Vec::new();
+        let base_node_hashes = manifest.base_file_nodes.get(rel);
+
+        for op in bound.ops {
+            match &op {
+                GraphOp::MutateBody {
+                    node_id, new_body, ..
+                }
+                | GraphOp::ChangeContract {
+                    node_id, new_body, ..
+                } => {
+                    seen_ids.insert(node_id.clone());
+                    let unchanged = base_node_hashes
+                        .and_then(|m| m.get(node_id))
+                        .is_some_and(|h| *h == norm_ws_hash(new_body));
+                    if !unchanged {
+                        minimal_ops.push(op);
+                    }
+                }
+                GraphOp::RenameSymbol { node_id, .. } => {
+                    seen_ids.insert(node_id.clone());
+                    minimal_ops.push(op);
+                }
+                _ => {
+                    minimal_ops.push(op);
+                }
             }
+        }
+
+        if let Some(node_map) = base_node_hashes {
+            for nid in node_map.keys() {
+                if !seen_ids.contains(nid) && server.repo.graph.get_node(nid).is_some() {
+                    minimal_ops.push(GraphOp::RemoveNode {
+                        node_id: nid.clone(),
+                    });
+                }
+            }
+        }
+
+        if let Some(pid) = server.land_ops_patch(
+            actor_id,
+            intent,
+            manifest.base_frontier.clone(),
+            bound.assumes,
+            minimal_ops,
+        )? {
+            landed_patches.push(pid);
+        }
+    }
+
+    for rel in disk_files {
+        if manifest.file_hashes.contains_key(&rel) {
+            continue;
+        }
+        let Some((lang, module)) = infer_lang_and_module(&rel) else {
+            continue;
+        };
+        let content = fs::read_to_string(work_dir.join(&rel)).map_err(|e| e.to_string())?;
+        processed_files.push(rel.clone());
+        let adapter = server.registry.get_adapter(lang)?;
+        let bound = adapter.bind_edit(
+            &server.repo.graph,
+            &LanguageBindRequest {
+                module,
+                code: content,
+                target_node_id: None,
+                behavior_tags: vec![],
+            },
+        )?;
+        if let Some(pid) = server.land_ops_patch(
+            actor_id,
+            intent,
+            server.repo.frontier_id(),
+            bound.assumes,
+            bound.ops,
+        )? {
+            landed_patches.push(pid);
         }
     }
 
@@ -1105,6 +1339,26 @@ pub fn sync_human_lens(
         }
         fs::write(&dest, &new_content).map_err(|e| e.to_string())?;
         manifest.file_hashes.insert(rel.clone(), sha512_str(&new_content));
+        let mut node_hashes = BTreeMap::new();
+        for node in graph.nodes.values() {
+            if matches!(node.kind, NodeKind::Asset | NodeKind::TauriCommand) {
+                continue;
+            }
+            let ext = match node.language.as_str() {
+                "rs" => "rs",
+                "svelte" => "svelte",
+                "py" => "py",
+                _ => "ts",
+            };
+            let node_rel = node
+                .file_path
+                .clone()
+                .unwrap_or_else(|| format!("{}.{ext}", node.module.replace("__", "/")));
+            if node_rel == rel {
+                node_hashes.insert(node.id.clone(), norm_ws_hash(&node.body));
+            }
+        }
+        manifest.base_file_nodes.insert(rel.clone(), node_hashes);
         updated.push(rel);
     }
 
