@@ -6,6 +6,8 @@ ket tracks functions, types, and the code that uses them. One agent can rename a
 
 When two edits disagree, ket keeps both versions side by side for review. Unrelated changes can still go through.
 
+**Why "ket"?** In quantum physics, a *ket* (`|ψ⟩`) describes a state that can hold multiple possibilities at once until you measure it. In the same way, ket lets competing edits coexist safely until tests and review collapse them into one verified version.
+
 > **Active prototype.** We’re using ket on its own codebase. Start with the included examples.
 
 ## Five agents, one payments module
@@ -19,6 +21,17 @@ Imagine five agents starting from the same version of a checkout app.
 With Git, two additions at the same spot can cause a merge conflict. Even a clean merge can leave the new fee calculation calling a function that moved.
 
 In [the payments demo](src/demos/scenario-1-commuting-swarm.ts), ket combines all five edits in one pass. Checkout calls `authorizePayment` with the new limit in place, and the payments module imports `calculateFee` from its new home.
+
+## Why Git hurts with coding agents — and how ket solves it
+
+| Git pain point with coding agents | How ket handles it |
+| --- | --- |
+| **False conflicts on lines and imports** — Two agents adding functions or imports to the same file collide even when their work is unrelated. | **Function-level tracking.** Code is stored by stable function/type ID rather than line numbers, and imports are generated automatically from references. |
+| **Silent broken merges** — Agent A changes a function's contract while Agent B writes a new caller against the old version; Git merges both files cleanly and breaks the build. | **Assumption tracking.** Every edit records the signatures and behavior it relied on, flagging contract breaks automatically before bad code lands. |
+| **Conflicts stall the queue** — `<<<<<<<` markers halt rebases and force a serial merge queue while dozens of agents wait. | **Side-by-side conflicts.** True same-function collisions stay isolated for review while all unrelated edits keep landing; merged fixes are verified against both sides' tests. |
+| **Silent logic regressions** — An edit compiles and passes a weak test, but subtly breaks edge-case behavior. | **Sandboxed tests + background fuzzing.** New tests are checked to ensure they fail before the edit, and background probes auto-rollback tentative edits that introduce unexpected behavior drift. |
+| **Stale branches and preview deploys** — Open PRs and preview URLs drift out of date every time `main` moves, and testing two PRs together requires a throwaway branch. | **Live auto-rebasing previews.** Previews re-evaluate automatically whenever production changes, can be combined to test features together, and promote straight to `prod`. |
+| **Coarse agent permissions and messy reverts** — Git guards whole repos/branches and spoofs author names easily; reverting one compromised agent causes conflict cascades. | **Scoped agent keys + surgical removal.** Every change is signed client-side, checked against module/effect permissions, and a bad actor's changes (and anything tainted by them) can be excised cleanly without disturbing unrelated work. |
 
 ## Quick start
 
