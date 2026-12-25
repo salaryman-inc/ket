@@ -163,14 +163,18 @@ impl EnvironmentManager {
     }
 
     pub fn land_in_env(&mut self, env_name: &str, patch: CausalPatch) -> Result<String, String> {
-        let patch_id = patch.id.clone();
-        self.record_patch(patch);
-        let existing_ids = self
+        let env_ref = self
             .environments
             .get(env_name)
-            .ok_or_else(|| format!("Unknown environment: {env_name}"))?
-            .patch_ids
-            .clone();
+            .ok_or_else(|| format!("Unknown environment: {env_name}"))?;
+        if env_ref.require_human_approval && !patch.human_co_signed {
+            return Err(format!(
+                "Direct landing into {env_name} requires human approval; use preview promotion or verified human co-signature"
+            ));
+        }
+        let existing_ids = env_ref.patch_ids.clone();
+        let patch_id = patch.id.clone();
+        self.record_patch(patch);
         if !existing_ids.contains(&patch_id) {
             let mut candidate_ids = existing_ids;
             candidate_ids.push(patch_id);
@@ -293,6 +297,11 @@ impl EnvironmentManager {
             .previews
             .get_mut(slug)
             .ok_or_else(|| format!("Unknown preview: {slug}"))?;
+        if pv.author == approver_id {
+            return Err(format!(
+                "Preview author {approver_id} cannot self-approve preview:{slug}"
+            ));
+        }
         if !pv.approved_by.contains(&approver_id.to_string()) {
             pv.approved_by.push(approver_id.to_string());
         }
@@ -368,6 +377,11 @@ impl EnvironmentManager {
             .get(to_env)
             .ok_or_else(|| format!("Unknown target environment: {to_env}"))?
             .clone();
+        if dst.require_human_approval {
+            return Err(format!(
+                "Promoting {from_env} -> {to_env} requires human approval; use approved preview promotion"
+            ));
+        }
 
         let mut merged_ids = dst.patch_ids;
         for pid in &src.patch_ids {

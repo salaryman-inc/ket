@@ -217,6 +217,8 @@ mod tests {
             Some("https://feat-x.preview.kethub.dev")
         );
 
+        let mut p_hotfix = p_hotfix;
+        p_hotfix.human_co_signed = true;
         mgr.land_in_env("prod", p_hotfix).unwrap();
         let pv_after = mgr.previews.get("feat-x").unwrap();
         assert_eq!(pv_after.base_frontier, "prod@F1");
@@ -1142,5 +1144,33 @@ mod tests {
         let selected = graph.select_affected_witnesses(&changed, &witnesses);
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0].id, "w_global");
+    }
+
+    #[test]
+    fn environments_block_unapproved_prod_land_and_preview_self_approval() {
+        let base = SemanticGraph::new([make_fn("fn_a", "m", "a", "1")]);
+        let mut mgr = EnvironmentManager::new(base);
+        let p = make_patch(
+            "p_direct",
+            "agent-1",
+            vec![GraphOp::MutateBody {
+                node_id: "fn_a".to_string(),
+                new_body: "2".to_string(),
+                new_edges: vec![],
+            }],
+        );
+        assert!(mgr.land_in_env("prod", p.clone()).is_err());
+        assert!(mgr.environments["prod"].patch_ids.is_empty());
+
+        mgr.record_patch(p);
+        let _ = mgr
+            .create_preview("pv1", "agent-1", "prod", vec!["p_direct".to_string()])
+            .unwrap();
+        assert!(mgr.approve_preview("pv1", "agent-1").is_err());
+        assert!(mgr.promote_preview("pv1", "prod", "agent-1").is_err());
+
+        mgr.approve_preview("pv1", "human-reviewer").unwrap();
+        let prod = mgr.promote_preview("pv1", "prod", "human-reviewer").unwrap();
+        assert_eq!(prod.patch_ids, vec!["p_direct"]);
     }
 }

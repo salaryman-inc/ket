@@ -6,9 +6,10 @@ use ket_core::{
     SemanticGraph, SolveReport, VerificationResult, VerificationTimings, Witness,
 };
 use ket_crypto::{
-    authorize_patch, partition_for_excision, sign_patch, verify_patch_signature, ActorKeyPair,
-    AuthDecision, CapabilityPolicy, KeyRegistry, LmsReleaseAttestation, LmsReleaseKeyPair,
-    PatchLogStore, ReleaseManifest,
+    authorize_patch, partition_for_excision, sign_patch, verify_patch_signature,
+    verify_signed_cert_offline, ActorKeyPair, AuthDecision, CapabilityPolicy, CertDecision,
+    KeyRegistry, LmsReleaseAttestation, LmsReleaseKeyPair, PatchLogStore, ReleaseManifest,
+    ShortLivedCert,
 };
 use ket_lang::{
     create_default_language_registry, LanguageBindRequest, LanguageRegistry,
@@ -16,7 +17,7 @@ use ket_lang::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha512};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::net::TcpStream;
@@ -39,7 +40,21 @@ pub struct PersistedKetConfig {
     pub policies: BTreeMap<String, CapabilityPolicy>,
     pub public_keys: BTreeMap<String, String>,
     #[serde(default)]
+    pub human_actors: BTreeSet<String>,
+    #[serde(default)]
     pub deploy_webhook_urls: Vec<String>,
+}
+
+pub fn canonical_client_edit_payload(actor_id: &str, module: &str, code: &str) -> Vec<u8> {
+    format!("ket-client-edit-v1:{actor_id}:{module}:{code}").into_bytes()
+}
+
+pub fn canonical_human_cosign_payload(actor_id: &str, module: &str, code: &str) -> Vec<u8> {
+    format!("ket-human-cosign-v1:{actor_id}:{module}:{code}").into_bytes()
+}
+
+pub fn canonical_preview_approval_payload(slug: &str, approver_id: &str) -> Vec<u8> {
+    format!("ket-preview-approve-v1:{slug}:{approver_id}").into_bytes()
 }
 
 /// Issue #9: Vendor-neutral HTTP POST Preview Deploy Webhook dispatcher.
@@ -133,6 +148,9 @@ pub struct KetWorkspaceServer {
     pub envs: EnvironmentManager,
     pub keys: KeyRegistry,
     pub policies: BTreeMap<String, CapabilityPolicy>,
+    pub human_actors: BTreeSet<String>,
+    pub trusted_cas: BTreeMap<String, ActorKeyPair>,
+    pub revoked_cert_ids: Vec<String>,
     pub log: PatchLogStore,
     pub object_store: ContentObjectStore,
     pub checkpoint_replayed_from: usize,
@@ -201,6 +219,9 @@ impl KetWorkspaceServer {
             envs,
             keys: KeyRegistry::default(),
             policies: BTreeMap::new(),
+            human_actors: BTreeSet::new(),
+            trusted_cas: BTreeMap::new(),
+            revoked_cert_ids: Vec::new(),
             log,
             object_store,
             checkpoint_replayed_from: replay_from,
@@ -322,10 +343,28 @@ impl KetWorkspaceServer {
         assumes: Vec<Assumption>,
         mutates: Vec<GraphOp>,
     ) -> Result<Option<String>, String> {
+        self.land_ops_patch_with_signer(actor_id, intent, base_frontier, assumes, mutates, None)
+    }
+
+    /// Submit and solve pre-computed semantic graph operations signed with an optional local client keypair.
+    pub fn land_ops_patch_with_signer(
+        &mut self,
+        actor_id: &str,
+        intent: &str,
+        base_frontier: FrontierId,
+        assumes: Vec<Assumption>,
+        mutates: Vec<GraphOp>,
+        local_signer: Option<&ActorKeyPair>,
+    ) -> Result<Option<String>, String> {
         if mutates.is_empty() {
             return Ok(None);
         }
-        self.ensure_agent(actor_id)?;
+        let Some(registered_kp) = self.keys.get(actor_id).cloned() else {
+            return Err(format!("Unknown actor {actor_id}: actor is not registered"));
+        };
+        let Some(pol) = self.policies.get(actor_id).cloned() else {
+            return Err(format!("No capability policy registered for actor {actor_id}"));
+        };
         self.patch_counter += 1;
         let patch_id = format!("p_{}_{}", self.patch_counter, actor_id);
         let parents = self.repo.tip_patch_ids_at(&base_frontier);
@@ -342,7 +381,11 @@ impl KetWorkspaceServer {
             witnesses: vec![],
             principal: Some(Principal {
                 actor_id: actor_id.to_string(),
-                actor_type: ActorType::Human,
+                actor_type: if self.human_actors.contains(actor_id) {
+                    ActorType::Human
+                } else {
+                    ActorType::Agent
+                },
                 delegated_by: "ket-operator".to_string(),
                 session_id: None,
             }),
@@ -352,17 +395,23 @@ impl KetWorkspaceServer {
             human_co_signed: false,
         };
 
-        if let Some(kp) = self.keys.get(actor_id) {
-            if kp.private_key_b64.is_some() {
-                sign_patch(&mut patch, kp)?;
+        if let Some(signer) = local_signer {
+            sign_patch(&mut patch, signer)?;
+            if !verify_patch_signature(&patch, &registered_kp) {
+                return Err("Invalid ML-DSA-87 signature from local client keypair".to_string());
             }
+        } else if registered_kp.private_key_b64.is_some() {
+            sign_patch(&mut patch, &registered_kp)?;
+        } else {
+            return Err(format!(
+                "Actor {actor_id} is registered public-key-only and requires a signed patch"
+            ));
         }
-        if let Some(pol) = self.policies.get(actor_id) {
-            let decision = authorize_patch(pol, &patch);
-            if decision != AuthDecision::Allowed {
-                self.metrics.record("security_rejected", None, &patch_id);
-                return Err(format!("Security policy rejected lens patch: {decision:?}"));
-            }
+
+        let decision = authorize_patch(&pol, &patch);
+        if decision != AuthDecision::Allowed {
+            self.metrics.record("security_rejected", None, &patch_id);
+            return Err(format!("Security policy rejected lens patch: {decision:?}"));
         }
 
         self.envs.record_patch(patch.clone());
@@ -395,6 +444,63 @@ impl KetWorkspaceServer {
         self.policies.insert(actor_id.to_string(), policy);
     }
 
+    pub fn register_human_public_key(
+        &mut self,
+        actor_id: &str,
+        public_key_b64: &str,
+        policy: CapabilityPolicy,
+    ) {
+        self.keys.register_public_key(actor_id, public_key_b64);
+        self.policies.insert(actor_id.to_string(), policy);
+        self.human_actors.insert(actor_id.to_string());
+    }
+
+    pub fn add_trusted_ca(&mut self, ca_public: &ActorKeyPair) {
+        self.trusted_cas
+            .insert(ca_public.actor_id.clone(), ca_public.public_only());
+    }
+
+    pub fn revoke_cert(&mut self, cert_id: impl Into<String>) {
+        let id = cert_id.into();
+        if !self.revoked_cert_ids.contains(&id) {
+            self.revoked_cert_ids.push(id);
+        }
+    }
+
+    fn verify_human_cosign_arg(
+        &self,
+        actor_id: &str,
+        module: &str,
+        code: &str,
+        args: &Value,
+    ) -> Result<bool, String> {
+        let cosigner_opt = args["humanCoSignerId"].as_str();
+        let cosig_opt = args["humanCoSignature"].as_str();
+        match (cosigner_opt, cosig_opt) {
+            (None, None) => Ok(false),
+            (Some(cosigner_id), Some(sig)) => {
+                if cosigner_id == actor_id {
+                    return Err("Actor cannot self-cosign its own patch".to_string());
+                }
+                if !self.human_actors.contains(cosigner_id) {
+                    return Err(format!(
+                        "Co-signer {cosigner_id} is not a registered human principal"
+                    ));
+                }
+                let Some(kp) = self.keys.get(cosigner_id) else {
+                    return Err(format!("No public key registered for human {cosigner_id}"));
+                };
+                let payload = canonical_human_cosign_payload(actor_id, module, code);
+                if kp.verify_bytes(&payload, sig) {
+                    Ok(true)
+                } else {
+                    Err("Invalid ML-DSA-87 human co-signature".to_string())
+                }
+            }
+            _ => Err("Human co-sign requires both humanCoSignerId and humanCoSignature".to_string()),
+        }
+    }
+
     pub fn ensure_agent(&mut self, actor_id: &str) -> Result<(), String> {
         if self.keys.get(actor_id).is_none() {
             self.keys.generate_for(actor_id)?;
@@ -423,6 +529,7 @@ impl KetWorkspaceServer {
             domain: "ket.local".to_string(),
             policies: self.policies.clone(),
             public_keys,
+            human_actors: self.human_actors.clone(),
             deploy_webhook_urls: self.deploy_webhook_urls.lock().unwrap().clone(),
         };
         fs::write(
@@ -468,6 +575,9 @@ impl KetWorkspaceServer {
             if self.keys.get(&aid).is_none() {
                 self.keys.register_public_key(&aid, &pk);
             }
+        }
+        for ha in cfg.human_actors {
+            self.human_actors.insert(ha);
         }
         *self.deploy_webhook_urls.lock().unwrap() = cfg.deploy_webhook_urls;
         Ok(())
@@ -672,8 +782,8 @@ impl KetWorkspaceServer {
                 let bound = adapter.bind_edit(
                     &self.repo.graph,
                     &LanguageBindRequest {
-                        module,
-                        code,
+                        module: module.clone(),
+                        code: code.clone(),
                         target_node_id,
                         behavior_tags: vec![],
                     },
@@ -687,6 +797,17 @@ impl KetWorkspaceServer {
                             .collect()
                     })
                     .unwrap_or_default();
+                let human_co_signed =
+                    match self.verify_human_cosign_arg(&actor_id, &module, &code, args) {
+                        Ok(v) => v,
+                        Err(reason) => {
+                            return Ok(json!({
+                                "ok": false,
+                                "dryRun": true,
+                                "reason": reason,
+                            }));
+                        }
+                    };
                 let dry_patch = CausalPatch {
                     id: "__ket_check_dry_run__".to_string(),
                     author: actor_id.clone(),
@@ -699,20 +820,28 @@ impl KetWorkspaceServer {
                     witnesses: extra_witnesses.clone(),
                     principal: Some(Principal {
                         actor_id: actor_id.clone(),
-                        actor_type: ActorType::Agent,
+                        actor_type: if self.human_actors.contains(&actor_id) {
+                            ActorType::Human
+                        } else {
+                            ActorType::Agent
+                        },
                         delegated_by: "ket-operator".to_string(),
                         session_id: None,
                     }),
                     signature: None,
                     read_deps: vec![],
                     removed_witnesses,
-                    human_co_signed: args["humanCoSigned"].as_bool().unwrap_or(false),
+                    human_co_signed,
                 };
 
-                let auth_decision = self
-                    .policies
-                    .get(&actor_id)
-                    .map(|pol| authorize_patch(pol, &dry_patch));
+                let Some(pol) = self.policies.get(&actor_id) else {
+                    return Ok(json!({
+                        "ok": false,
+                        "dryRun": true,
+                        "reason": "unknown_actor_not_registered",
+                    }));
+                };
+                let auth_decision = Some(authorize_patch(pol, &dry_patch));
                 if let Some(ref dec) = auth_decision {
                     if *dec != AuthDecision::Allowed {
                         return Ok(json!({
@@ -763,7 +892,55 @@ impl KetWorkspaceServer {
             }
             "ket_edit" | "ket_land" => {
                 let actor_id = args["actorId"].as_str().unwrap_or("agent").to_string();
-                self.ensure_agent(&actor_id)?;
+
+                let mut cert_keypair: Option<ActorKeyPair> = None;
+                let mut cert_allowed_nodes: Option<Vec<NodeId>> = None;
+                if !args["cert"].is_null() {
+                    let cert: ShortLivedCert = serde_json::from_value(args["cert"].clone())
+                        .map_err(|e| format!("Invalid cert payload: {e}"))?;
+                    if cert.actor_id != actor_id {
+                        self.metrics.record("security_rejected", None, &actor_id);
+                        return Ok(json!({
+                            "ok": false,
+                            "status": "security_rejected",
+                            "reason": "cert_actor_mismatch",
+                        }));
+                    }
+                    let now = args["nowUnix"].as_u64().unwrap_or_else(|| {
+                        SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map_or(0, |d| d.as_secs())
+                    });
+                    let cert_dec = verify_signed_cert_offline(
+                        &self.trusted_cas,
+                        &self.revoked_cert_ids,
+                        now,
+                        &cert,
+                    );
+                    if cert_dec != CertDecision::Valid {
+                        self.metrics.record("security_rejected", None, &cert.cert_id);
+                        return Ok(json!({
+                            "ok": false,
+                            "status": "security_rejected",
+                            "certDecision": cert_dec,
+                        }));
+                    }
+                    cert_allowed_nodes = Some(cert.allowed_nodes);
+                    cert_keypair = Some(ActorKeyPair {
+                        actor_id: cert.actor_id,
+                        algorithm: "ML-DSA-87".to_string(),
+                        public_key_b64: cert.subject_public_key_b64,
+                        private_key_b64: None,
+                    });
+                } else if self.keys.get(&actor_id).is_none() || !self.policies.contains_key(&actor_id)
+                {
+                    self.metrics.record("security_rejected", None, &actor_id);
+                    return Ok(json!({
+                        "ok": false,
+                        "status": "security_rejected",
+                        "reason": "unknown_actor_not_registered",
+                    }));
+                }
 
                 let target_node_id = args["nodeId"]
                     .as_str()
@@ -798,6 +975,37 @@ impl KetWorkspaceServer {
                     }
                 });
 
+                let human_co_signed =
+                    match self.verify_human_cosign_arg(&actor_id, &module, &code, args) {
+                        Ok(v) => v,
+                        Err(reason) => {
+                            self.metrics.record("security_rejected", None, &actor_id);
+                            return Ok(json!({
+                                "ok": false,
+                                "status": "security_rejected",
+                                "reason": reason,
+                            }));
+                        }
+                    };
+
+                let target_env = args["targetEnv"].as_str().unwrap_or("dev");
+                if self
+                    .envs
+                    .environments
+                    .get(target_env)
+                    .is_some_and(|e| e.require_human_approval)
+                    && !human_co_signed
+                {
+                    self.metrics.record("security_rejected", None, &actor_id);
+                    return Ok(json!({
+                        "ok": false,
+                        "status": "security_rejected",
+                        "reason": format!(
+                            "Direct landing into {target_env} requires human approval"
+                        ),
+                    }));
+                }
+
                 let lang = target_node_id
                     .as_deref()
                     .and_then(|id| self.repo.graph.get_node(id))
@@ -829,8 +1037,8 @@ impl KetWorkspaceServer {
                 let bound = adapter.bind_edit(
                     &bind_graph,
                     &LanguageBindRequest {
-                        module,
-                        code,
+                        module: module.clone(),
+                        code: code.clone(),
                         target_node_id,
                         behavior_tags: vec![],
                     },
@@ -842,6 +1050,14 @@ impl KetWorkspaceServer {
                     .read_tracking
                     .get(&actor_id)
                     .map(|m| m.keys().cloned().collect())
+                    .unwrap_or_default();
+                let removed_witnesses: Vec<String> = args["removedWitnesses"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect()
+                    })
                     .unwrap_or_default();
 
                 let mut patch = CausalPatch {
@@ -856,44 +1072,93 @@ impl KetWorkspaceServer {
                     witnesses: parse_witnesses_arg(args),
                     principal: Some(Principal {
                         actor_id: actor_id.clone(),
-                        actor_type: ActorType::Agent,
+                        actor_type: if self.human_actors.contains(&actor_id) {
+                            ActorType::Human
+                        } else {
+                            ActorType::Agent
+                        },
                         delegated_by: "ket-operator".to_string(),
                         session_id: None,
                     }),
                     signature: args["clientSignature"].as_str().map(String::from),
                     read_deps,
-                    removed_witnesses: vec![],
-                    human_co_signed: args["humanCoSigned"].as_bool().unwrap_or(false),
+                    removed_witnesses,
+                    human_co_signed,
                 };
 
-                if patch.signature.is_none() {
-                    if let Some(kp) = self.keys.get(&actor_id) {
-                        if kp.private_key_b64.is_some() {
-                            sign_patch(&mut patch, kp)?;
+                let verifying_kp = cert_keypair
+                    .as_ref()
+                    .or_else(|| self.keys.get(&actor_id))
+                    .cloned();
+                if let Some(kp) = verifying_kp {
+                    if let Some(sig) = patch.signature.clone() {
+                        let req_payload = canonical_client_edit_payload(&actor_id, &module, &code);
+                        let valid = verify_patch_signature(&patch, &kp)
+                            || kp.verify_bytes(&req_payload, &sig);
+                        if !valid {
+                            self.metrics.record("security_rejected", None, &patch_id);
+                            return Ok(json!({
+                                "ok": false,
+                                "status": "security_rejected",
+                                "patchId": patch_id,
+                                "reason": "Invalid ML-DSA-87 client signature",
+                            }));
                         }
-                    }
-                } else if let Some(kp) = self.keys.get(&actor_id) {
-                    if !verify_patch_signature(&patch, kp) {
-                        return Ok(json!({
-                            "ok": false,
-                            "status": "security_rejected",
-                            "patchId": patch_id,
-                            "reason": "Invalid ML-DSA-87 client signature",
-                        }));
-                    }
-                }
-
-                if let Some(pol) = self.policies.get(&actor_id) {
-                    let decision = authorize_patch(pol, &patch);
-                    if decision != AuthDecision::Allowed {
+                    } else if kp.private_key_b64.is_some() {
+                        sign_patch(&mut patch, &kp)?;
+                    } else {
                         self.metrics.record("security_rejected", None, &patch_id);
                         return Ok(json!({
                             "ok": false,
                             "status": "security_rejected",
                             "patchId": patch_id,
-                            "decision": decision,
+                            "reason": "Missing ML-DSA-87 clientSignature for public-key-only actor",
                         }));
                     }
+                }
+
+                let effective_policy = match (self.policies.get(&actor_id), cert_allowed_nodes) {
+                    (Some(pol), Some(cert_nodes)) => {
+                        let mut narrowed = pol.clone();
+                        if !cert_nodes.iter().any(|n| n == "*") {
+                            narrowed.allowed_nodes = if pol.allowed_nodes.iter().any(|n| n == "*") {
+                                cert_nodes
+                            } else {
+                                pol.allowed_nodes
+                                    .iter()
+                                    .filter(|n| cert_nodes.contains(*n))
+                                    .cloned()
+                                    .collect()
+                            };
+                        }
+                        narrowed
+                    }
+                    (Some(pol), None) => pol.clone(),
+                    (None, Some(cert_nodes)) => CapabilityPolicy {
+                        allowed_nodes: cert_nodes,
+                        allow_new_network_effect: false,
+                        allow_new_db_effect: false,
+                        protected_witnesses: vec![],
+                    },
+                    (None, None) => {
+                        self.metrics.record("security_rejected", None, &patch_id);
+                        return Ok(json!({
+                            "ok": false,
+                            "status": "security_rejected",
+                            "patchId": patch_id,
+                            "reason": "unknown_actor_not_registered",
+                        }));
+                    }
+                };
+                let decision = authorize_patch(&effective_policy, &patch);
+                if decision != AuthDecision::Allowed {
+                    self.metrics.record("security_rejected", None, &patch_id);
+                    return Ok(json!({
+                        "ok": false,
+                        "status": "security_rejected",
+                        "patchId": patch_id,
+                        "decision": decision,
+                    }));
                 }
 
                 self.envs.record_patch(patch.clone());
@@ -912,7 +1177,6 @@ impl KetWorkspaceServer {
                 self.repo.submit_patch(patch);
                 let report = self.solve_repo();
                 let landed = report.advanced_patch_ids.contains(&patch_id);
-                let target_env = args["targetEnv"].as_str().unwrap_or("dev");
                 self.commit_advanced_patches(
                     &report,
                     "dev",
@@ -1078,7 +1342,36 @@ impl KetWorkspaceServer {
             }
             "ket_preview_approve" => {
                 let slug = args["slug"].as_str().ok_or("slug required")?;
-                let approver = args["approverId"].as_str().unwrap_or("human");
+                let approver = args["approverId"].as_str().ok_or("approverId required")?;
+                if !self.human_actors.contains(approver) {
+                    self.metrics.record("security_rejected", None, approver);
+                    return Ok(json!({
+                        "ok": false,
+                        "status": "security_rejected",
+                        "reason": format!("Approver {approver} is not a registered human principal"),
+                    }));
+                }
+                if let Some(kp) = self.keys.get(approver) {
+                    if kp.private_key_b64.is_none() {
+                        let Some(sig) = args["approverSignature"].as_str() else {
+                            self.metrics.record("security_rejected", None, approver);
+                            return Ok(json!({
+                                "ok": false,
+                                "status": "security_rejected",
+                                "reason": "Missing ML-DSA-87 approverSignature for public-key-only human",
+                            }));
+                        };
+                        let payload = canonical_preview_approval_payload(slug, approver);
+                        if !kp.verify_bytes(&payload, sig) {
+                            self.metrics.record("security_rejected", None, approver);
+                            return Ok(json!({
+                                "ok": false,
+                                "status": "security_rejected",
+                                "reason": "Invalid ML-DSA-87 approverSignature",
+                            }));
+                        }
+                    }
+                }
                 let pv = self.envs.approve_preview(slug, approver)?;
                 Ok(json!({ "ok": true, "preview": pv }))
             }
@@ -1255,11 +1548,15 @@ pub fn init_ket_workspace(
     let mut public_keys = BTreeMap::new();
     public_keys.insert(actor_id.to_string(), kp.public_key_b64.clone());
 
+    let mut human_actors = BTreeSet::new();
+    human_actors.insert(actor_id.to_string());
+
     let cfg = PersistedKetConfig {
         version: 1,
         domain: "ket.local".to_string(),
         policies,
         public_keys,
+        human_actors,
         deploy_webhook_urls: vec![],
     };
     let config_path = ket_dir.join("config.json");
@@ -1343,6 +1640,11 @@ pub fn land_human_lens(
         .unwrap_or(&server.repo.graph)
         .clone();
 
+    let local_signer = fs::read_to_string(server.store_root.join(".ket/human-key.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<ActorKeyPair>(&raw).ok())
+        .filter(|kp| kp.actor_id == actor_id && kp.private_key_b64.is_some());
+
     let mut landed_patches = Vec::new();
     let mut processed_files = Vec::new();
     let disk_files = collect_lens_files(work_dir);
@@ -1361,12 +1663,13 @@ pub fn land_human_lens(
                 }
                 if !remove_ops.is_empty() {
                     processed_files.push(rel.clone());
-                    if let Some(pid) = server.land_ops_patch(
+                    if let Some(pid) = server.land_ops_patch_with_signer(
                         actor_id,
                         intent,
                         manifest.base_frontier.clone(),
                         vec![],
                         remove_ops,
+                        local_signer.as_ref(),
                     )? {
                         landed_patches.push(pid);
                     }
@@ -1433,12 +1736,13 @@ pub fn land_human_lens(
             }
         }
 
-        if let Some(pid) = server.land_ops_patch(
+        if let Some(pid) = server.land_ops_patch_with_signer(
             actor_id,
             intent,
             manifest.base_frontier.clone(),
             bound.assumes,
             minimal_ops,
+            local_signer.as_ref(),
         )? {
             landed_patches.push(pid);
         }
@@ -1463,12 +1767,13 @@ pub fn land_human_lens(
                 behavior_tags: vec![],
             },
         )?;
-        if let Some(pid) = server.land_ops_patch(
+        if let Some(pid) = server.land_ops_patch_with_signer(
             actor_id,
             intent,
             server.repo.frontier_id(),
             bound.assumes,
             bound.ops,
+            local_signer.as_ref(),
         )? {
             landed_patches.push(pid);
         }
