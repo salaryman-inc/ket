@@ -35,7 +35,7 @@ In [ket-core](crates/ket-core/src/algebra.rs), ket combines all five edits in on
 
 ## Quick start
 
-Use **Rust 1.85+** (`cargo`). Build the single static `ket` binary and run the full test suite (including the 500-trace Lean 4 differential oracle):
+Use **stable Rust** (`cargo`). Build the single static `ket` binary and run the full test suite (including the 500-trace Lean 4 differential oracle):
 
 ```sh
 cargo test --workspace
@@ -62,6 +62,12 @@ ket open ./src ./my-workspace
 ket land ./my-workspace --src ./src -m "Fix checkout tax rounding"
 ket sync ./src ./my-workspace
 ```
+
+### Workspace durability
+
+CLI and daemon operations share an advisory lock at `.ket/lock`. The lock is held through verification and publication and released between requests. A busy workspace reports a timeout after 30 seconds. Retry the command after the current writer finishes. Leave the lock file in place, even after a crash. The operating system releases the lock when a process exits.
+
+Ket syncs sibling temporary files before replacing state and syncs parent directories on Unix. On startup it finishes any committed `.ket/transaction.json` publication, checks the audit hash chain, and replays entries after the last matching checkpoint. It repairs an incomplete final JSON record in the audit or metrics log. Malformed complete records and broken chains stop startup. Preserve the store for inspection if an integrity check fails.
 
 ## Working with ket
 

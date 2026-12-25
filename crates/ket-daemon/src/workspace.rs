@@ -1,10 +1,13 @@
 use crate::object_store::ContentObjectStore;
+use crate::transaction::{revision, Transaction};
+use crate::write_atomic;
 use ket_core::{
     apply_patch_set, ActorType, Assumption, CausalPatch, EnvironmentManager, FinalityController,
     FrontierId, GraphOp, KetRepo, MetricsTracker, NarrativeEntry, NarrativeLedger, NodeId, NodeKind,
     PersistedEnvState, PreviewDeployEvent, PreviewDeployHook, PreviewDeployStatus, Principal,
     SemanticGraph, SolveReport, VerificationResult, VerificationTimings, Witness,
 };
+use ket_crypto::persistence::{read_json_lines, WorkspaceLock};
 use ket_crypto::{
     authorize_patch, partition_for_excision, sign_patch, verify_patch_signature,
     verify_signed_cert_offline, ActorKeyPair, AuthDecision, CapabilityPolicy, CertDecision,
@@ -17,6 +20,7 @@ use ket_lang::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha512};
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
@@ -52,6 +56,10 @@ struct WorkspaceState {
     env: PersistedEnvState,
     #[serde(default)]
     patch_counter: usize,
+    #[serde(default)]
+    log_entry_count: usize,
+    #[serde(default)]
+    log_tip: Option<String>,
     #[serde(default)]
     frontier_tips: BTreeMap<FrontierId, Vec<String>>,
     #[serde(default)]
@@ -175,6 +183,8 @@ pub struct KetWorkspaceServer {
     pub narrative: NarrativeLedger,
     pub metrics: MetricsTracker,
     pub deploy_webhook_urls: Arc<Mutex<Vec<String>>>,
+    persisted_actors: RefCell<BTreeSet<String>>,
+    disk_revision: Cell<Option<[u8; 64]>>,
     patch_counter: usize,
     read_tracking: BTreeMap<String, BTreeMap<NodeId, FrontierId>>,
     custom_verifier: Option<VerifierHook>,
@@ -190,36 +200,41 @@ impl KetWorkspaceServer {
         let source_dir = source_dir.as_ref().to_path_buf();
         let store_root = store_root.unwrap_or_else(|| source_dir.clone());
         let ket_dir = store_root.join(".ket");
-        fs::create_dir_all(&ket_dir).map_err(|e| e.to_string())?;
+        let lock = WorkspaceLock::acquire(&ket_dir)?;
+        Transaction::recover(&ket_dir)?;
+        Self::load_locked(source_dir, store_root, profile, &lock)
+    }
 
+    fn load_locked(
+        source_dir: PathBuf,
+        store_root: PathBuf,
+        profile: McpProfile,
+        lock: &WorkspaceLock,
+    ) -> Result<Self, String> {
+        let ket_dir = store_root.join(".ket");
         let registry = create_default_language_registry();
         let object_store = ContentObjectStore::open(&store_root)?;
-        let log = PatchLogStore::open(ket_dir.join("log.jsonl"))?;
+        let log = PatchLogStore::open_locked(ket_dir.join("log.jsonl"), lock)?;
+        let integrity = log.verify_integrity(None);
+        if !integrity.ok {
+            return Err(format!("Corrupt log.jsonl: {}", integrity.errors.join(", ")));
+        }
+        let metrics = MetricsTracker {
+            events: read_json_lines(&ket_dir.join("metrics.jsonl"))?,
+        };
 
         let genesis_graph = if let Some(genesis_cp) = object_store.load_named_checkpoint("genesis")?
         {
             object_store.hydrate_graph(&genesis_cp)?
         } else {
             let ingested = registry.ingest_polyglot_repo(&source_dir)?;
-            let _ = object_store.write_named_checkpoint("genesis", "F0", 0, 0, &ingested.graph)?;
+            object_store.write_checkpoint_locked(
+                Some("genesis"), "F0", 0, 0, &ingested.graph, None,
+            )?;
             ingested.graph
         };
 
-        let (working_graph, init_frontier_index, replay_from) =
-            if let Some(cp) = object_store.load_latest_checkpoint()? {
-                if cp.log_entry_count <= log.entries.len() {
-                    let hydrated = object_store.hydrate_graph(&cp)?;
-                    (hydrated, cp.frontier_index, cp.log_entry_count)
-                } else {
-                    (genesis_graph.clone(), 0, 0)
-                }
-            } else {
-                (genesis_graph.clone(), 0, 0)
-            };
-
-        let mut repo = KetRepo::new(working_graph, vec![]);
-        repo.frontier_index = init_frontier_index;
-        repo.record_current_snapshot();
+        let repo = KetRepo::new(genesis_graph.clone(), vec![]);
         let mut envs = EnvironmentManager::new(genesis_graph.clone());
         let webhook_urls = Arc::new(Mutex::new(Vec::new()));
         envs.register_deploy_hook(Box::new(HttpPreviewWebhookHook {
@@ -241,12 +256,14 @@ impl KetWorkspaceServer {
             revoked_cert_ids: Vec::new(),
             log,
             object_store,
-            checkpoint_replayed_from: replay_from,
+            checkpoint_replayed_from: 0,
             finality: FinalityController::default(),
             excised_patch_ids: BTreeSet::new(),
             narrative: NarrativeLedger::default(),
-            metrics: MetricsTracker::default(),
+            metrics,
             deploy_webhook_urls: webhook_urls,
+            persisted_actors: RefCell::default(),
+            disk_revision: Cell::new(Some(revision(&ket_dir)?)),
             patch_counter: 0,
             read_tracking: BTreeMap::new(),
             custom_verifier: None,
@@ -255,10 +272,33 @@ impl KetWorkspaceServer {
 
         server.load_persisted_config()?;
         server.load_persisted_state()?;
-        server.hydrate_dag_from_log(replay_from);
-        server.replay_log_from(replay_from);
+        if let Some(cp) = server.object_store.load_latest_checkpoint()? {
+            if cp.log_entry_count > server.log.entries.len() {
+                return Err("Checkpoint is ahead of log.jsonl: possible audit log truncation".into());
+            }
+            if cp.history_hash.as_ref() == Some(&server.history_hash(cp.log_entry_count)) {
+                server.repo.graph = server.object_store.hydrate_graph(&cp)?;
+                server.repo.frontier_index = cp.frontier_index;
+                server.repo.record_current_snapshot();
+                server.checkpoint_replayed_from = cp.log_entry_count;
+                server.hydrate_dag_from_log(cp.log_entry_count);
+            }
+        }
+        server.replay_log_from(server.checkpoint_replayed_from)?;
 
         Ok(server)
+    }
+
+    fn history_hash(&self, count: usize) -> String {
+        let mut hash = Sha512::new();
+        if let Some(last) = self.log.entries[..count].last() {
+            hash.update(last.entry_hash.as_bytes());
+        }
+        for id in &self.excised_patch_ids {
+            hash.update([0]);
+            hash.update(id.as_bytes());
+        }
+        hex::encode(hash.finalize())
     }
 
     fn hydrate_dag_from_log(&mut self, up_to: usize) {
@@ -305,7 +345,7 @@ impl KetWorkspaceServer {
         default_env: &str,
         trigger_patch_id: Option<&str>,
         trigger_env: Option<&str>,
-    ) -> Result<(), String> {
+    ) {
         let mut any_committed = false;
         for pid in &report.advanced_patch_ids {
             if self.log.entries.iter().any(|e| e.patch.id == *pid) {
@@ -330,7 +370,7 @@ impl KetWorkspaceServer {
                     report.new_frontier.clone(),
                 );
             }
-            self.log.append(landed_patch.clone())?;
+            self.log.stage(landed_patch.clone());
             self.finality.mark_tentative(pid);
             let verified_ms = report.components.iter().find_map(|cr| {
                 if cr.advanced_patch_ids.contains(pid) {
@@ -369,11 +409,6 @@ impl KetWorkspaceServer {
             self.sse_events
                 .push(format!("event: frontier\ndata: {}\n\n", report.new_frontier));
         }
-        if report.advanced_patch_ids.len() > 1 {
-            self.persist_all()
-        } else {
-            self.persist_metadata()
-        }
     }
 
     /// Submit and solve pre-computed semantic graph operations (used by per-node IDE lens landing).
@@ -390,6 +425,20 @@ impl KetWorkspaceServer {
 
     /// Submit and solve pre-computed semantic graph operations signed with an optional local client keypair.
     pub fn land_ops_patch_with_signer(
+        &mut self,
+        actor_id: &str,
+        intent: &str,
+        base_frontier: FrontierId,
+        assumes: Vec<Assumption>,
+        mutates: Vec<GraphOp>,
+        local_signer: Option<&ActorKeyPair>,
+    ) -> Result<Option<String>, String> {
+        self.mutate(false, |ws| {
+            ws.land_ops_locked(actor_id, intent, base_frontier, assumes, mutates, local_signer)
+        })
+    }
+
+    fn land_ops_locked(
         &mut self,
         actor_id: &str,
         intent: &str,
@@ -460,7 +509,7 @@ impl KetWorkspaceServer {
         self.repo.submit_patch(patch);
         let report = self.solve_repo();
         let landed = report.advanced_patch_ids.contains(&patch_id);
-        self.commit_advanced_patches(&report, "dev", Some(patch_id.as_str()), Some("dev"))?;
+        self.commit_advanced_patches(&report, "dev", Some(patch_id.as_str()), Some("dev"));
         if landed {
             Ok(Some(patch_id))
         } else {
@@ -633,10 +682,89 @@ impl KetWorkspaceServer {
         Ok(())
     }
 
+    /// Refresh only after locking. A long-lived daemon must never solve a new
+    /// edit on a snapshot taken before a concurrent CLI writer committed.
+    fn lock_current(&mut self) -> Result<WorkspaceLock, String> {
+        let dir = self.store_root.join(".ket");
+        let lock = WorkspaceLock::acquire(&dir)?;
+        Transaction::recover(&dir)?;
+        if self.disk_revision.get() != Some(revision(&dir)?) {
+            let mut fresh = Self::load_locked(
+                self.source_dir.clone(), self.store_root.clone(), self.profile, &lock,
+            )?;
+            for (id, key) in &self.keys.keys {
+                if let Some(public) = fresh.keys.keys.get_mut(id) {
+                    if key.public_key_b64 == public.public_key_b64 {
+                        public.private_key_b64.clone_from(&key.private_key_b64);
+                    } else if key.private_key_b64.is_some() {
+                        return Err(format!("Actor {id} key changed in another process"));
+                    }
+                } else if !self.persisted_actors.borrow().contains(id) {
+                    fresh.keys.keys.insert(id.clone(), key.clone());
+                    if let Some(policy) = self.policies.get(id) {
+                        fresh.policies.insert(id.clone(), policy.clone());
+                    }
+                    if self.human_actors.contains(id) {
+                        fresh.human_actors.insert(id.clone());
+                    }
+                }
+            }
+            for url in self.deploy_webhook_urls.lock().unwrap().iter() {
+                fresh.add_deploy_webhook(url);
+            }
+            fresh.custom_verifier = self.custom_verifier.take();
+            fresh.trusted_cas = std::mem::take(&mut self.trusted_cas);
+            fresh.revoked_cert_ids = std::mem::take(&mut self.revoked_cert_ids);
+            fresh.read_tracking = std::mem::take(&mut self.read_tracking);
+            fresh.sse_events = std::mem::take(&mut self.sse_events);
+            fresh.narrative = std::mem::take(&mut self.narrative);
+            fresh.finality = std::mem::take(&mut self.finality);
+            *self = fresh;
+        }
+        Ok(lock)
+    }
+
+    /// Hold the workspace lock across an operation on a current immutable
+    /// snapshot, including CLI projection or stateful release signing.
+    pub fn with_snapshot<T>(
+        &mut self,
+        operation: impl FnOnce(&Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let _lock = self.lock_current()?;
+        operation(self)
+    }
+
+    /// Invalidate the cached revision until publication finishes. On any error
+    /// the next request reloads the last durable state.
+    fn mutate<T>(
+        &mut self,
+        checkpoint: bool,
+        operation: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let _lock = self.lock_current()?;
+        let before = self.log.entries.len();
+        self.disk_revision.set(None);
+        let value = operation(self)?;
+        self.persist_metadata()?;
+        if checkpoint || self.log.entries.len() > before + 1 {
+            self.persist_checkpoint()?;
+        }
+        Ok(value)
+    }
+
+    pub fn persist_all(&self) -> Result<(), String> {
+        let dir = self.store_root.join(".ket");
+        let _lock = WorkspaceLock::acquire(&dir)?;
+        Transaction::recover(&dir)?;
+        if self.disk_revision.get() != Some(revision(&dir)?) {
+            return Err("Stale workspace: refusing to persist over newer changes. Reopen and retry.".into());
+        }
+        self.persist_metadata()?;
+        self.persist_checkpoint()
+    }
+
     fn persist_metadata(&self) -> Result<(), String> {
         let ket_dir = self.store_root.join(".ket");
-        fs::create_dir_all(&ket_dir).map_err(|e| e.to_string())?;
-
         let mut public_keys = BTreeMap::new();
         for (aid, kp) in &self.keys.keys {
             public_keys.insert(aid.clone(), kp.public_key_b64.clone());
@@ -649,12 +777,6 @@ impl KetWorkspaceServer {
             human_actors: self.human_actors.clone(),
             deploy_webhook_urls: self.deploy_webhook_urls.lock().unwrap().clone(),
         };
-        fs::write(
-            ket_dir.join("config.json"),
-            serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| e.to_string())?;
-
         let mut env_state = self.envs.export_persisted_state();
         env_state
             .excised_patch_ids
@@ -662,33 +784,38 @@ impl KetWorkspaceServer {
         let state = WorkspaceState {
             env: env_state,
             patch_counter: self.patch_counter,
+            log_entry_count: self.log.entries.len(),
+            log_tip: Some(self.log.tip_hash()),
             frontier_tips: self.repo.frontier_tips.clone(),
             pending: self.repo.pending_patches.clone(),
             superpositions: self.repo.active_superpositions.clone(),
             conflicts: self.repo.active_causal_conflicts.clone(),
         };
-        fs::write(
-            ket_dir.join("state.json"),
-            serde_json::to_vec(&state).map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| e.to_string())
+        let mut metrics = String::new();
+        for ev in &self.metrics.events {
+            metrics.push_str(&serde_json::to_string(ev).map_err(|e| e.to_string())?);
+            metrics.push('\n');
+        }
+        let tx = Transaction {
+            config: serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?,
+            state: serde_json::to_string(&state).map_err(|e| e.to_string())?,
+            log: self.log.encode()?,
+            metrics,
+        };
+        tx.commit(&ket_dir)?;
+        self.disk_revision.set(Some(revision(&ket_dir)?));
+        self.persisted_actors.replace(cfg.public_keys.into_keys().collect());
+        Ok(())
     }
 
-    pub fn persist_all(&self) -> Result<(), String> {
-        self.persist_metadata()?;
-        let ket_dir = self.store_root.join(".ket");
-        let metrics_path = ket_dir.join("metrics.jsonl");
-        let mut lines = String::new();
-        for ev in &self.metrics.events {
-            lines.push_str(&serde_json::to_string(ev).unwrap_or_default());
-            lines.push('\n');
-        }
-        fs::write(metrics_path, lines).map_err(|e| e.to_string())?;
-        self.object_store.write_checkpoint(
+    fn persist_checkpoint(&self) -> Result<(), String> {
+        self.object_store.write_checkpoint_locked(
+            None,
             &self.repo.frontier_id(),
             self.repo.frontier_index,
             self.log.entries.len(),
             &self.repo.graph,
+            Some(self.history_hash(self.log.entries.len())),
         )?;
         Ok(())
     }
@@ -700,6 +827,7 @@ impl KetWorkspaceServer {
         }
         let raw = fs::read_to_string(cfg_path).map_err(|e| e.to_string())?;
         let cfg: PersistedKetConfig = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        self.persisted_actors.replace(cfg.public_keys.keys().cloned().collect());
         for (aid, pol) in cfg.policies {
             self.policies.insert(aid, pol);
         }
@@ -722,6 +850,15 @@ impl KetWorkspaceServer {
         }
         let raw = fs::read_to_string(st_path).map_err(|e| e.to_string())?;
         let st: WorkspaceState = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        if let Some(tip) = st.log_tip {
+            let Some(prefix) = self.log.entries.get(..st.log_entry_count) else {
+                return Err("Workspace state is ahead of log.jsonl: possible audit log truncation".into());
+            };
+            let actual = prefix.last().map_or_else(PatchLogStore::genesis_hash, |e| e.entry_hash.clone());
+            if actual != tip {
+                return Err("Workspace state and log.jsonl history disagree".into());
+            }
+        }
         self.excised_patch_ids.clone_from(&st.env.excised_patch_ids);
         self.envs.restore_persisted_state(st.env);
         self.patch_counter = st.patch_counter;
@@ -732,22 +869,31 @@ impl KetWorkspaceServer {
         Ok(())
     }
 
-    fn replay_log_from(&mut self, start_index: usize) {
+    /// Reconstruct each solver advance as a single frontier even if it contains
+    /// several patches and the process died before publishing its checkpoint.
+    fn replay_log_from(&mut self, start_index: usize) -> Result<(), String> {
         self.patch_counter = self.patch_counter.max(self.log.entries.len());
-        if start_index >= self.log.entries.len() {
-            return;
-        }
-        let patches: Vec<CausalPatch> = self.log.entries[start_index..]
+        let mut patches = self.log.entries[start_index..]
             .iter()
-            .filter(|e| !self.excised_patch_ids.contains(&e.patch.id))
-            .map(|e| e.patch.clone())
-            .collect();
-        for p in patches {
-            if self.repo.replay_committed_patch(p.clone()).is_err() {
-                self.repo.submit_patch(p);
-                self.repo.solve(None);
+            .map(|entry| &entry.patch)
+            .filter(|patch| !self.excised_patch_ids.contains(&patch.id))
+            .peekable();
+        while let Some(first) = patches.peek() {
+            let base = self.repo.frontier_index;
+            let next = format!("F{}", base + 1);
+            let mut tips = self.repo.tip_patch_ids_at(&next);
+            if tips.is_empty() {
+                tips.push(first.id.clone());
             }
+            for id in &tips {
+                let patch = patches.next().filter(|patch| &patch.id == id)
+                    .ok_or_else(|| format!("Mismatched log batch at {next}"))?;
+                self.repo.frontier_index = base;
+                self.repo.replay_committed_patch(patch.clone())?;
+            }
+            self.repo.frontier_tips.insert(next, tips);
         }
+        Ok(())
     }
 
     pub fn resolve_symbol_alias(&self, symbol: &str) -> Option<NodeId> {
@@ -804,6 +950,17 @@ impl KetWorkspaceServer {
     }
 
     pub fn call_tool(&mut self, name: &str, args: &Value) -> Result<Value, String> {
+        match name {
+            "ket_status" | "ket_explore" | "ket_read" | "ket_check" | "ket_story"
+            | "ket_envs" | "ket_metrics" | "ket_list_nodes" => {
+                let _lock = self.lock_current()?;
+                self.call_tool_locked(name, args)
+            }
+            _ => self.mutate(name == "ket_excise_actor", |ws| ws.call_tool_locked(name, args)),
+        }
+    }
+
+    fn call_tool_locked(&mut self, name: &str, args: &Value) -> Result<Value, String> {
         match name {
             "ket_status" | "ket_explore" => {
                 let integrity = self.log.verify_integrity(Some(&self.keys));
@@ -1219,7 +1376,6 @@ impl KetWorkspaceServer {
 
                 if solve_mode == "queue" {
                     self.repo.submit_patch(patch);
-                    self.persist_metadata()?;
                     return Ok(json!({
                         "ok": true,
                         "status": "queued",
@@ -1237,7 +1393,7 @@ impl KetWorkspaceServer {
                     "dev",
                     Some(patch_id.as_str()),
                     Some(target_env),
-                )?;
+                );
                 if !landed && !report.active_superpositions.is_empty() {
                     self.metrics.record("superposition_created", None, &patch_id);
                 }
@@ -1260,7 +1416,7 @@ impl KetWorkspaceServer {
             }
             "ket_solve" => {
                 let report = self.solve_repo();
-                self.commit_advanced_patches(&report, "dev", None, None)?;
+                self.commit_advanced_patches(&report, "dev", None, None);
                 Ok(json!({
                     "ok": true,
                     "report": report,
@@ -1385,7 +1541,7 @@ impl KetWorkspaceServer {
                 self.repo.submit_patch(synth_patch);
                 let report = self.solve_repo();
                 let ok = report.advanced_patch_ids.contains(&synth_id);
-                self.commit_advanced_patches(&report, "dev", Some(synth_id.as_str()), Some("dev"))?;
+                self.commit_advanced_patches(&report, "dev", Some(synth_id.as_str()), Some("dev"));
                 if ok {
                     self.metrics.record("superposition_resolved", None, &synth_id);
                 }
@@ -1430,7 +1586,6 @@ impl KetWorkspaceServer {
                     }
                     self.envs.refresh_all_previews();
                     self.envs.patch_catalog.remove(pid);
-                    self.persist_metadata()?;
                 }
                 Ok(json!({ "ok": removed, "patchId": pid }))
             }
@@ -1459,7 +1614,6 @@ impl KetWorkspaceServer {
                     Vec::new()
                 };
                 let pv = self.envs.create_preview(slug, author, base_env, patch_ids)?;
-                self.persist_metadata()?;
                 Ok(json!({ "ok": true, "preview": pv }))
             }
             "ket_preview_approve" => {
@@ -1495,7 +1649,6 @@ impl KetWorkspaceServer {
                     }
                 }
                 let pv = self.envs.approve_preview(slug, approver)?;
-                self.persist_metadata()?;
                 Ok(json!({ "ok": true, "preview": pv }))
             }
             "ket_preview_set_deployment" => {
@@ -1509,7 +1662,6 @@ impl KetWorkspaceServer {
                 };
                 let msg = args["message"].as_str().map(String::from);
                 let pv = self.envs.set_preview_deployment(slug, url, status, msg)?;
-                self.persist_metadata()?;
                 Ok(json!({ "ok": true, "preview": pv }))
             }
             "ket_promote" => {
@@ -1521,7 +1673,6 @@ impl KetWorkspaceServer {
                     let from_env = args["fromEnv"].as_str().unwrap_or("dev");
                     self.envs.promote_env(from_env, to_env)?
                 };
-                self.persist_metadata()?;
                 Ok(json!({
                     "ok": true,
                     "target": {
@@ -1568,7 +1719,6 @@ impl KetWorkspaceServer {
 
                 self.envs.excise_patches(&self.excised_patch_ids);
                 self.read_tracking.remove(bad_actor);
-                self.persist_all()?;
 
                 Ok(json!({
                     "ok": true,
@@ -1688,14 +1838,31 @@ pub fn init_ket_workspace(
     actor_id: &str,
 ) -> Result<(PathBuf, PathBuf, ActorKeyPair), String> {
     let ket_dir = store_root.join(".ket");
-    fs::create_dir_all(&ket_dir).map_err(|e| e.to_string())?;
-    let kp = ActorKeyPair::generate(actor_id)?;
+    let _lock = WorkspaceLock::acquire(&ket_dir)?;
+    Transaction::recover(&ket_dir)?;
+    let config_path = ket_dir.join("config.json");
     let key_path = ket_dir.join("human-key.json");
-    fs::write(
-        &key_path,
-        serde_json::to_string_pretty(&kp).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
+    if config_path.try_exists().map_err(|e| e.to_string())? {
+        return Err("Workspace already initialized. Refusing to replace existing keys.".into());
+    }
+    let kp = match fs::read(&key_path) {
+        Ok(bytes) => {
+            let existing: ActorKeyPair = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+            if existing.actor_id != actor_id || existing.private_key_b64.is_none() {
+                return Err("Refusing to replace an existing human key".into());
+            }
+            existing
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let key = ActorKeyPair::generate(actor_id)?;
+            write_atomic(
+                &key_path,
+                &serde_json::to_vec_pretty(&key).map_err(|e| e.to_string())?,
+            )?;
+            key
+        }
+        Err(e) => return Err(e.to_string()),
+    };
 
     let mut policies = BTreeMap::new();
     policies.insert(
@@ -1721,12 +1888,10 @@ pub fn init_ket_workspace(
         human_actors,
         deploy_webhook_urls: vec![],
     };
-    let config_path = ket_dir.join("config.json");
-    fs::write(
+    write_atomic(
         &config_path,
-        serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
+        &serde_json::to_vec_pretty(&cfg).map_err(|e| e.to_string())?,
+    )?;
 
     Ok((config_path, key_path, kp))
 }
@@ -1776,15 +1941,23 @@ pub fn open_human_lens(
         base_file_nodes,
     };
     fs::create_dir_all(work_dir.join(".ket-lens")).map_err(|e| e.to_string())?;
-    fs::write(
-        work_dir.join(".ket-lens/manifest.json"),
-        serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
+    write_atomic(
+        &work_dir.join(".ket-lens/manifest.json"),
+        &serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?,
+    )?;
     Ok(manifest)
 }
 
 pub fn land_human_lens(
+    work_dir: &Path,
+    server: &mut KetWorkspaceServer,
+    actor_id: &str,
+    intent: &str,
+) -> Result<(Vec<String>, Vec<String>, FrontierId), String> {
+    server.mutate(true, |ws| land_human_lens_locked(work_dir, ws, actor_id, intent))
+}
+
+fn land_human_lens_locked(
     work_dir: &Path,
     server: &mut KetWorkspaceServer,
     actor_id: &str,
@@ -1825,7 +1998,7 @@ pub fn land_human_lens(
                 }
                 if !remove_ops.is_empty() {
                     processed_files.push(rel.clone());
-                    if let Some(pid) = server.land_ops_patch_with_signer(
+                    if let Some(pid) = server.land_ops_locked(
                         actor_id,
                         intent,
                         manifest.base_frontier.clone(),
@@ -1898,7 +2071,7 @@ pub fn land_human_lens(
             }
         }
 
-        if let Some(pid) = server.land_ops_patch_with_signer(
+        if let Some(pid) = server.land_ops_locked(
             actor_id,
             intent,
             manifest.base_frontier.clone(),
@@ -1929,7 +2102,7 @@ pub fn land_human_lens(
                 behavior_tags: vec![],
             },
         )?;
-        if let Some(pid) = server.land_ops_patch_with_signer(
+        if let Some(pid) = server.land_ops_locked(
             actor_id,
             intent,
             server.repo.frontier_id(),
@@ -2008,11 +2181,10 @@ pub fn sync_human_lens(
     }
 
     manifest.base_frontier = frontier.to_string();
-    fs::write(
+    write_atomic(
         &manifest_path,
-        serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
+        &serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?,
+    )?;
     Ok((updated, preserved))
 }
 

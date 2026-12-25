@@ -435,6 +435,7 @@ dependencies = [
  "ket-lang",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
