@@ -9,18 +9,9 @@ use ket_core::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::time::Instant;
-
-const SKIP_DIRS: &[&str] = &[
-    "__pycache__",
-    ".venv",
-    ".git",
-    ".ket",
-    "node_modules",
-    "target",
-];
 
 const SELF_TOKEN: &str = concat!("@{", "self}");
 
@@ -43,33 +34,6 @@ fn normalize_py_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn collect_py_files(dir: &Path) -> Vec<PathBuf> {
-    fn walk(cur: &Path, out: &mut Vec<PathBuf>) {
-        let Ok(rd) = fs::read_dir(cur) else {
-            return;
-        };
-        for entry in rd.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if SKIP_DIRS.contains(&name.as_str()) {
-                continue;
-            }
-            let p = entry.path();
-            if p.is_dir() {
-                walk(&p, out);
-            } else if p
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("py"))
-            {
-                out.push(p);
-            }
-        }
-    }
-    let mut out = Vec::new();
-    walk(dir, &mut out);
-    out.sort();
-    out
-}
-
 fn parse_py_imports(source: &str) -> (BTreeMap<String, (String, String)>, Vec<ExternalImport>) {
     let mut imported_symbols = BTreeMap::new();
     let mut raw_imports = Vec::new();
@@ -77,7 +41,7 @@ fn parse_py_imports(source: &str) -> (BTreeMap<String, (String, String)>, Vec<Ex
     let mut i = 0;
 
     while i < lines.len() {
-        let trimmed = lines[i].trim();
+        let trimmed = lines[i].trim_end();
         if let Some(rest) = trimmed.strip_prefix("from ") {
             let mut stmt = rest.to_string();
             while stmt.contains('(') && !stmt.contains(')') && i + 1 < lines.len() {
@@ -639,13 +603,20 @@ impl LanguageAdapter for PythonLanguageAdapter {
     }
 
     fn ingest(&self, source_dir: &Path) -> Result<LanguageIngestOutput, String> {
-        let files = collect_py_files(source_dir);
+        crate::registry::ingest_adapter(self, source_dir)
+    }
+
+    fn ingest_files(
+        &self,
+        source_dir: &Path,
+        files: &[std::path::PathBuf],
+    ) -> Result<LanguageIngestOutput, String> {
         let mut parsed_files = Vec::new();
         let mut mod_lookup: BTreeMap<ModuleName, BTreeMap<String, (NodeId, ModuleName, NodeKind)>> =
             BTreeMap::new();
         let mut modules = BTreeSet::new();
 
-        for abs in &files {
+        for abs in files {
             let rel = abs
                 .strip_prefix(source_dir)
                 .unwrap_or(abs)
@@ -730,7 +701,7 @@ impl LanguageAdapter for PythonLanguageAdapter {
             }
         }
 
-        let graph = SemanticGraph::new(nodes);
+        let graph = SemanticGraph::new(nodes).with_project_root(source_dir);
         Ok(LanguageIngestOutput {
             nodes_extracted: graph.nodes.len(),
             graph,
@@ -961,7 +932,8 @@ impl LanguageAdapter for PythonLanguageAdapter {
         fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
         let mut written = Vec::new();
         for m in self.project(graph)? {
-            let dest = out_dir.join(m.file_path.as_deref().unwrap_or(&m.file_name));
+            let dest =
+                crate::files::output_path(out_dir, m.file_path.as_deref().unwrap_or(&m.file_name))?;
             if let Some(parent) = dest.parent() {
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
@@ -978,8 +950,8 @@ impl LanguageAdapter for PythonLanguageAdapter {
     ) -> Result<VerificationResult, String> {
         let t0 = Instant::now();
         let projected = self.project(graph)?;
-        let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
-        let written = self.export_to_dir(graph, tmp.path())?;
+        let workspace = crate::verification::Workspace::new(graph, &["pyproject.toml", ".venv"])?;
+        let written = workspace.write(&projected)?;
         let proj_ms = t0.elapsed().as_secs_f64() * 1000.0;
         if written.is_empty() {
             return Ok(VerificationResult {
@@ -998,7 +970,20 @@ impl LanguageAdapter for PythonLanguageAdapter {
         let t_type = Instant::now();
         let mut type_errors = Vec::new();
         for file in &written {
-            let run = run_python_cmd(&["-m", "py_compile", file], tmp.path());
+            let interpreter = python_interpreter(&workspace, file);
+            let mut command = Command::new(&interpreter);
+            let project = workspace
+                .ancestors(file)
+                .find(|dir| dir.join("pyproject.toml").is_file());
+            if project.is_some() || Path::new(&interpreter).is_absolute() {
+                command.args(["-c", CHECK_PROJECT_IMPORTS]);
+            } else {
+                command.args(["-m", "py_compile"]);
+            }
+            let run = command
+                .arg(file)
+                .current_dir(project.unwrap_or(&workspace.root))
+                .output();
             match run {
                 Ok(out) => {
                     if !out.status.success() {
@@ -1044,27 +1029,30 @@ impl LanguageAdapter for PythonLanguageAdapter {
                 let py_mod = m.module_name.replace("__", ".");
                 import_lines.push(format!("from {py_mod} import *"));
             }
-            let imports_header = import_lines.join("\n");
+            let imports_header = format!(
+                "import sys, os\nsys.path.insert(0, os.path.join(os.getcwd(), 'src'))\n{}",
+                import_lines.join("\n")
+            );
             for (idx, w) in py_witnesses.iter().enumerate() {
                 let code = resolve_template(&w.code, graph, None)?;
-                let harness = tmp.path().join(format!("_ket_witness_{idx}.py"));
+                let harness = workspace.sources.join(format!("_ket_witness_{idx}.py"));
                 fs::write(&harness, format!("{imports_header}\n{code}\n"))
                     .map_err(|e| e.to_string())?;
                 let harness_str = harness.to_string_lossy().to_string();
+                let target = w
+                    .target_nodes
+                    .iter()
+                    .filter_map(|id| graph.get_node(id))
+                    .find(|n| n.language == "py")
+                    .and_then(|n| n.file_path.as_ref())
+                    .map_or_else(|| written[0].clone(), |rel| workspace.sources.join(rel));
+                let interpreter = python_interpreter(&workspace, &target);
                 let run = run_sandboxed_witness(
-                    "python",
+                    &interpreter,
                     &[&harness_str],
-                    tmp.path(),
+                    &workspace.root,
                     DEFAULT_WITNESS_TIMEOUT,
-                )
-                .or_else(|_| {
-                    run_sandboxed_witness(
-                        "python3",
-                        &[&harness_str],
-                        tmp.path(),
-                        DEFAULT_WITNESS_TIMEOUT,
-                    )
-                });
+                );
                 match run {
                     Ok(out) => {
                         let passed = out.success;
@@ -1115,16 +1103,52 @@ impl LanguageAdapter for PythonLanguageAdapter {
     }
 }
 
-fn run_python_cmd(args: &[&str], cwd: &Path) -> std::io::Result<std::process::Output> {
+const CHECK_PROJECT_IMPORTS: &str = r"
+import ast, importlib.util, os, py_compile, sys, tokenize
+path = sys.argv[1]
+py_compile.compile(path, doraise=True)
+sys.path[:0] = [os.path.dirname(path), os.path.join(os.getcwd(), 'src')]
+with tokenize.open(path) as source:
+    tree = ast.parse(source.read(), filename=path)
+for stmt in tree.body:
+    if isinstance(stmt, ast.Import):
+        names = [alias.name for alias in stmt.names]
+    elif isinstance(stmt, ast.ImportFrom) and not stmt.level:
+        names = [stmt.module]
+    else:
+        continue
+    for name in names:
+        package = name.partition('.')[0]
+        if importlib.util.find_spec(package) is None:
+            raise ModuleNotFoundError(package)
+";
+
+fn python_interpreter(workspace: &crate::verification::Workspace, file: &Path) -> String {
     if let Ok(custom) = std::env::var("KET_PYTHON_CMD") {
-        let trimmed = custom.trim();
-        if !trimmed.is_empty() {
-            return Command::new(trimmed).args(args).current_dir(cwd).output();
+        if !custom.trim().is_empty() {
+            return custom.trim().to_owned();
         }
     }
-    Command::new("python")
-        .args(args)
-        .current_dir(cwd)
-        .output()
-        .or_else(|_| Command::new("python3").args(args).current_dir(cwd).output())
+    if let Some(root) = &workspace.original {
+        for dir in workspace.ancestors(file) {
+            let Ok(relative) = dir.strip_prefix(&workspace.root) else {
+                continue;
+            };
+            let venv = root.join(relative).join(".venv");
+            if venv.is_dir() {
+                for executable in ["Scripts/python.exe", "bin/python", "bin/python3"] {
+                    let path = venv.join(executable);
+                    if path.is_file() {
+                        return path.to_string_lossy().into_owned();
+                    }
+                }
+                return venv.join("bin/python").to_string_lossy().into_owned();
+            }
+        }
+    }
+    if cfg!(windows) || Command::new("python").arg("--version").output().is_ok() {
+        "python".into()
+    } else {
+        "python3".into()
+    }
 }

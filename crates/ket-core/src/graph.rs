@@ -231,6 +231,7 @@ pub struct SemanticGraph {
     by_name: PersistentMap<PersistentNodeSet>,
     reverse_edges: PersistentMap<PersistentNodeSet>,
     tombstones: PersistentMap<bool>,
+    project_root: Option<Arc<std::path::Path>>,
 }
 
 impl PartialEq for SemanticGraph {
@@ -264,6 +265,16 @@ impl<'de> Deserialize<'de> for SemanticGraph {
 }
 
 impl SemanticGraph {
+    /// Local dependency discovery context. Excluded from hashes, equality and serialized graphs.
+    pub fn with_project_root(mut self, root: &std::path::Path) -> Self {
+        self.project_root = Some(Arc::from(root));
+        self
+    }
+
+    pub fn project_root(&self) -> Option<&std::path::Path> {
+        self.project_root.as_deref()
+    }
+
     /// Bulk-construct a `SemanticGraph` with in-place index building and a single
     /// bottom-up SHA-256 Merkle hash pass over `nodes`.
     ///
@@ -338,6 +349,7 @@ impl SemanticGraph {
             by_name,
             reverse_edges,
             tombstones: PersistentMap::new(),
+            project_root: None,
         }
     }
 

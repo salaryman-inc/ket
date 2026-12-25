@@ -16,8 +16,8 @@ use oxc_ast::ast::{
 };
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType};
-use sha2::{Digest, Sha384};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -25,21 +25,6 @@ use std::thread;
 use std::time::Instant;
 
 const PARALLEL_FILE_THRESHOLD: usize = 16;
-
-const SKIP_DIRS: &[&str] = &[
-    "node_modules",
-    ".git",
-    ".ket",
-    ".next",
-    ".svelte-kit",
-    "dist",
-    "target",
-];
-
-const ASSET_EXTS: &[&str] = &[
-    ".css", ".scss", ".json", ".mdx", ".md", ".svg", ".sql", ".txt", ".yml", ".yaml", ".toml",
-    ".mjs", ".cjs", ".js", ".env",
-];
 
 #[derive(Debug, Clone)]
 pub(crate) struct ParsedTsDecl {
@@ -486,7 +471,7 @@ pub fn project_asset_nodes(graph: &SemanticGraph) -> Vec<ProjectedAsset> {
     graph
         .nodes
         .values()
-        .filter(|n| n.kind == NodeKind::Asset)
+        .filter(|n| n.kind == NodeKind::Asset && crate::binary_asset_digest(n).is_none())
         .map(|n| ProjectedAsset {
             node_id: n.id.clone(),
             file_path: n.file_path.clone().unwrap_or_else(|| n.name.clone()),
@@ -508,46 +493,17 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
     }
 
     fn ingest(&self, source_dir: &Path) -> Result<LanguageIngestOutput, String> {
-        fn walk(dir: &Path, ts_files: &mut Vec<PathBuf>, asset_files: &mut Vec<PathBuf>) {
-            let Ok(rd) = fs::read_dir(dir) else {
-                return;
-            };
-            for entry in rd.flatten() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if SKIP_DIRS.contains(&name.as_str()) {
-                    continue;
-                }
-                let p = entry.path();
-                if p.is_dir() {
-                    walk(&p, ts_files, asset_files);
-                } else {
-                    if name.ends_with(".d.ts")
-                        || name.ends_with(".test.ts")
-                        || name.ends_with(".test.tsx")
-                    {
-                        asset_files.push(p);
-                        continue;
-                    }
-                    let is_ts = p.extension().is_some_and(|e| {
-                        e.eq_ignore_ascii_case("ts") || e.eq_ignore_ascii_case("tsx")
-                    });
-                    if is_ts {
-                        ts_files.push(p);
-                    } else if ASSET_EXTS.iter().any(|ext| name.ends_with(ext)) {
-                        asset_files.push(p);
-                    }
-                }
-            }
-        }
-        let mut ts_files = Vec::new();
-        let mut asset_files = Vec::new();
-        walk(source_dir, &mut ts_files, &mut asset_files);
-        ts_files.sort();
-        asset_files.sort();
+        crate::registry::ingest_adapter(self, source_dir)
+    }
 
+    fn ingest_files(
+        &self,
+        source_dir: &Path,
+        ts_files: &[PathBuf],
+    ) -> Result<LanguageIngestOutput, String> {
         let tsconfig_paths = load_tsconfig_paths(source_dir);
         let mut known_files = BTreeMap::new();
-        for f in &ts_files {
+        for f in ts_files {
             if let Ok(c) = fs::canonicalize(f) {
                 known_files.insert(c, file_to_ts_module(source_dir, f));
             }
@@ -685,42 +641,12 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
             }
         }
 
-        for abs in &asset_files {
-            let rel = rel_posix(source_dir, abs);
-            if let Ok(content) = fs::read_to_string(abs) {
-                let mut h = Sha384::new();
-                h.update(rel.as_bytes());
-                let id = format!("asset_{}", &hex::encode(h.finalize())[..10]);
-                nodes.push(SemanticNode {
-                    id,
-                    module: "__assets__".to_string(),
-                    kind: NodeKind::Asset,
-                    name: rel.clone(),
-                    language: "asset".to_string(),
-                    file_path: Some(rel),
-                    directive: None,
-                    order_rank: None,
-                    leading_trivia: None,
-                    previous_names: vec![],
-                    exported: false,
-                    is_default_export: false,
-                    contract: Contract {
-                        signature: "asset".to_string(),
-                        behavior_tags: vec!["opaque_asset".to_string()],
-                    },
-                    body: content.replace("@{", "@@{"),
-                    edges: vec![],
-                    external_imports: vec![],
-                });
-            }
-        }
-
-        let graph = SemanticGraph::new(nodes);
+        let graph = SemanticGraph::new(nodes).with_project_root(source_dir);
         Ok(LanguageIngestOutput {
             nodes_extracted: graph.nodes.len(),
             graph,
             files_ingested: ts_files.len(),
-            assets_ingested: asset_files.len(),
+            assets_ingested: 0,
             edges_resolved: total_edges,
             modules: modules.into_iter().collect(),
         })
@@ -761,6 +687,17 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
 
             let (template_body, mut edges, bound) =
                 bind_ts_body(&d.text, &node_id, &d.name, |ident| {
+                    if existing.is_some_and(|node| {
+                        node.external_imports.iter().any(|imp| {
+                            imp.clause
+                                .trim_end_matches('}')
+                                .split_whitespace()
+                                .next_back()
+                                == Some(ident)
+                        })
+                    }) {
+                        return None;
+                    }
                     let candidates = graph.find_by_name(ident);
                     let chosen = candidates
                         .iter()
@@ -994,27 +931,27 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
 
     fn export_to_dir(&self, graph: &SemanticGraph, out_dir: &Path) -> Result<Vec<String>, String> {
         fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
-        let mut planned: BTreeMap<PathBuf, (String, String)> = BTreeMap::new();
+        let mut planned: BTreeMap<PathBuf, (String, Vec<u8>)> = BTreeMap::new();
         for m in self.project(graph)? {
             let rel = m.file_path.as_deref().unwrap_or(&m.file_name).to_string();
-            let dest = out_dir.join(&rel);
+            let dest = crate::files::output_path(out_dir, &rel)?;
             if let Some((other_mod, _)) = planned.get(&dest) {
                 return Err(format!(
                     "Export path collision at {rel}: both module {other_mod} and module {} map to the same file",
                     m.module_name
                 ));
             }
-            planned.insert(dest, (m.module_name, m.code));
+            planned.insert(dest, (m.module_name, m.code.into_bytes()));
         }
-        for asset in project_asset_nodes(graph) {
-            let dest = out_dir.join(&asset.file_path);
+        for asset in graph.nodes.values().filter(|n| n.kind == NodeKind::Asset) {
+            let rel = asset.file_path.as_deref().unwrap_or(&asset.name);
+            let dest = crate::files::output_path(out_dir, rel)?;
             if let Some((other_mod, _)) = planned.get(&dest) {
                 return Err(format!(
-                    "Export path collision at {}: conflicts with module {other_mod}",
-                    asset.file_path
+                    "Export path collision at {rel}: conflicts with module {other_mod}"
                 ));
             }
-            planned.insert(dest, ("__assets__".to_string(), asset.content));
+            planned.insert(dest, ("__assets__".to_string(), crate::asset_bytes(asset)?));
         }
         let mut written = Vec::with_capacity(planned.len());
         for (dest, (_, code)) in planned {
@@ -1034,84 +971,18 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
     ) -> Result<VerificationResult, String> {
         let t0 = Instant::now();
         let projected = self.project(graph)?;
-        let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
-        let written = self.export_to_dir(graph, tmp.path())?;
+        let workspace = ts_workspace(graph, &projected)?;
         let proj_ms = t0.elapsed().as_secs_f64() * 1000.0;
-
-        if written.is_empty() {
-            return Ok(VerificationResult {
-                ok: true,
-                type_errors: vec![],
-                witness_results: vec![],
-                timings: VerificationTimings {
-                    projection_ms: proj_ms,
-                    typecheck_ms: 0.0,
-                    witnesses_ms: 0.0,
-                    total_ms: proj_ms,
-                },
-            });
-        }
-
-        let mut type_errors = check_projected_ts_syntax(&projected);
-
-        let mut node_builtins = BTreeSet::new();
-        for node in graph.nodes.values() {
-            for imp in &node.external_imports {
-                if imp.specifier.starts_with("node:") {
-                    node_builtins.insert(imp.specifier.clone());
-                }
-            }
-        }
-        if !node_builtins.is_empty() {
-            let mut shims = String::new();
-            for spec in node_builtins {
-                shims.push_str("declare module \"");
-                shims.push_str(&spec);
-                shims.push_str("\";\n");
-            }
-            fs::write(tmp.path().join("__ket_node_builtins__.d.ts"), shims)
-                .map_err(|e| e.to_string())?;
-        }
-
-        fs::write(
-            tmp.path().join("tsconfig.json"),
-            r#"{"compilerOptions":{"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext","strict":true,"noEmit":true,"allowImportingTsExtensions":true,"skipLibCheck":true,"jsx":"preserve"}}"#,
-        )
-        .map_err(|e| e.to_string())?;
-
         let t_type = Instant::now();
-        let run = run_tsc_no_emit(&tmp.path().join("tsconfig.json"));
-        match run {
-            Ok(output) => {
-                if !output.status.success() {
-                    let msg = format!(
-                        "{}\n{}",
-                        String::from_utf8_lossy(&output.stdout),
-                        String::from_utf8_lossy(&output.stderr)
-                    )
-                    .trim()
-                    .to_string();
-                    type_errors.push(if msg.is_empty() {
-                        format!(
-                            "TypeScript compiler exited with status {}",
-                            output.status
-                        )
-                    } else {
-                        msg
-                    });
-                }
-            }
-            Err(e) => {
-                type_errors.push(format!(
-                    "TypeScript compiler unavailable (fail-closed): {e}"
-                ));
-            }
+        let mut type_errors = check_projected_ts_syntax(&projected);
+        if !projected.is_empty() {
+            type_errors.extend(check_typescript(graph, &workspace, &projected, false)?);
         }
         let type_ms = t_type.elapsed().as_secs_f64() * 1000.0;
 
         let t_wit = Instant::now();
         let witness_results = if type_errors.is_empty() {
-            run_ts_witnesses(graph, tmp.path(), &projected, witnesses, "ts")?
+            run_ts_witnesses(graph, &workspace.sources, &projected, witnesses, "ts")?
         } else {
             vec![]
         };
@@ -1132,28 +1003,114 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
     }
 }
 
-pub(crate) fn run_tsc_no_emit(tsconfig_path: &Path) -> std::io::Result<std::process::Output> {
-    if let Ok(custom) = std::env::var("KET_TSC_CMD") {
-        let trimmed = custom.trim();
-        if !trimmed.is_empty() {
-            return Command::new(trimmed)
-                .args(["--noEmit", "-p"])
-                .arg(tsconfig_path)
-                .output();
+pub(crate) fn ts_workspace(
+    graph: &SemanticGraph,
+    projected: &[ProjectedModule],
+) -> Result<crate::verification::Workspace, String> {
+    let workspace = crate::verification::Workspace::new(
+        graph,
+        &["tsconfig.json", "package.json", "node_modules"],
+    )?;
+    let files = workspace.write(projected)?;
+    workspace.link_dependencies(&files)?;
+    Ok(workspace)
+}
+
+pub(crate) fn check_typescript(
+    graph: &SemanticGraph,
+    workspace: &crate::verification::Workspace,
+    projected: &[ProjectedModule],
+    svelte: bool,
+) -> Result<Vec<String>, String> {
+    let files: Vec<_> = projected
+        .iter()
+        .map(|m| {
+            workspace
+                .sources
+                .join(m.file_path.as_deref().unwrap_or(&m.file_name))
+        })
+        .collect();
+    let mut configs = workspace.configs(&files, "tsconfig.json");
+    if configs.is_empty() {
+        let standalone = !workspace.root.join("package.json").exists()
+            && !workspace.root.join("node_modules").exists();
+        if standalone {
+            let mut shims = String::new();
+            if svelte {
+                shims.push_str("declare module \"@tauri-apps/api/core\" {\n  export function invoke<T = unknown>(cmd: string, args?: Record<string, unknown>): Promise<T>;\n}\n");
+            }
+            let builtins: BTreeSet<_> = graph
+                .nodes
+                .values()
+                .flat_map(|n| &n.external_imports)
+                .filter(|imp| imp.specifier.starts_with("node:"))
+                .map(|imp| &imp.specifier)
+                .collect();
+            for spec in builtins {
+                let _ = writeln!(shims, "declare module \"{spec}\";");
+            }
+            if !shims.is_empty() {
+                fs::write(workspace.root.join("__ket_shims__.d.ts"), shims)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        let config = workspace.root.join("tsconfig.json");
+        fs::write(&config, r#"{"compilerOptions":{"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext","strict":true,"noEmit":true,"allowImportingTsExtensions":true,"skipLibCheck":true,"jsx":"preserve"}}"#)
+            .map_err(|e| e.to_string())?;
+        configs.insert(config);
+    }
+
+    let mut errors = Vec::new();
+    for config in configs {
+        let dir = config.parent().ok_or("No project directory")?;
+        let local = workspace
+            .ancestors(&config)
+            .map(|base| base.join("node_modules/typescript/bin/tsc"))
+            .find(|file| file.is_file());
+        let custom = std::env::var("KET_TSC_CMD")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
+        let mut cmd = if let Some(path) = custom {
+            Command::new(path.trim())
+        } else if let Some(tsc) = local {
+            let mut node = Command::new("node");
+            node.arg(tsc);
+            node
+        } else {
+            Command::new(if cfg!(windows) { "tsc.cmd" } else { "tsc" })
+        };
+        let args = ["--noEmit", "--allowImportingTsExtensions", "-p"];
+        let result = cmd
+            .current_dir(dir)
+            .args(args)
+            .arg(&config)
+            .output()
+            .or_else(|e| {
+                if std::env::var("KET_TSC_CMD").is_ok() || e.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(e);
+                }
+                Command::new(if cfg!(windows) { "npx.cmd" } else { "npx" })
+                    .current_dir(dir)
+                    .args(["--no-install", "tsc"])
+                    .args(args)
+                    .arg(&config)
+                    .output()
+            });
+        match result {
+            Ok(out) if out.status.success() => {}
+            Ok(out) => errors.push(format!(
+                "TypeScript compiler exited with status {}:\n{}{}",
+                out.status,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )),
+            Err(e) => errors.push(format!(
+                "TypeScript compiler unavailable (fail-closed): {e}"
+            )),
         }
     }
-    let tsc_cmd = if cfg!(windows) { "tsc.cmd" } else { "tsc" };
-    Command::new(tsc_cmd)
-        .args(["--noEmit", "-p"])
-        .arg(tsconfig_path)
-        .output()
-        .or_else(|_| {
-            let npx = if cfg!(windows) { "npx.cmd" } else { "npx" };
-            Command::new(npx)
-                .args(["--no-install", "tsc", "--noEmit", "-p"])
-                .arg(tsconfig_path)
-                .output()
-        })
+    Ok(errors)
 }
 
 fn check_projected_ts_syntax(projected: &[ProjectedModule]) -> Vec<String> {
@@ -1178,15 +1135,14 @@ pub fn verify_ts_syntax_and_witnesses(
     let t0 = Instant::now();
     let adapter = TypeScriptLanguageAdapter;
     let projected = adapter.project(graph)?;
-    let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
-    let _ = adapter.export_to_dir(graph, tmp.path())?;
+    let workspace = ts_workspace(graph, &projected)?;
     let proj_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let t_type = Instant::now();
     let type_errors = check_projected_ts_syntax(&projected);
     let type_ms = t_type.elapsed().as_secs_f64() * 1000.0;
     let t_wit = Instant::now();
     let witness_results = if type_errors.is_empty() {
-        run_ts_witnesses(graph, tmp.path(), &projected, witnesses, "ts")?
+        run_ts_witnesses(graph, &workspace.sources, &projected, witnesses, "ts")?
     } else {
         vec![]
     };
@@ -1227,16 +1183,8 @@ pub(crate) fn run_ts_witnesses(
     let mut import_lines = Vec::new();
     let mut imported_names = BTreeSet::new();
     for m in projected {
-        let rel_path = if lang == "svelte" {
-            format!("./{}.ts", m.module_name)
-        } else {
-            let p = m.file_path.as_deref().unwrap_or(&m.file_name);
-            if p.starts_with("./") || p.starts_with("../") {
-                p.to_string()
-            } else {
-                format!("./{p}")
-            }
-        };
+        let p = m.file_path.as_deref().unwrap_or(&m.file_name);
+        let rel_path = format!("./{p}");
         let mut names = Vec::new();
         for node in graph.get_nodes_by_module(&m.module_name) {
             if node.language == lang

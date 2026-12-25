@@ -198,7 +198,9 @@ impl KetWorkspaceServer {
 
         let genesis_graph = if let Some(genesis_cp) = object_store.load_named_checkpoint("genesis")?
         {
-            object_store.hydrate_graph(&genesis_cp)?
+            object_store
+                .hydrate_graph(&genesis_cp)?
+                .with_project_root(&source_dir)
         } else {
             let ingested = registry.ingest_polyglot_repo(&source_dir)?;
             let _ = object_store.write_named_checkpoint("genesis", "F0", 0, 0, &ingested.graph)?;
@@ -208,7 +210,9 @@ impl KetWorkspaceServer {
         let (working_graph, init_frontier_index, replay_from) =
             if let Some(cp) = object_store.load_latest_checkpoint()? {
                 if cp.log_entry_count <= log.entries.len() {
-                    let hydrated = object_store.hydrate_graph(&cp)?;
+                    let hydrated = object_store
+                        .hydrate_graph(&cp)?
+                        .with_project_root(&source_dir);
                     (hydrated, cp.frontier_index, cp.log_entry_count)
                 } else {
                     (genesis_graph.clone(), 0, 0)
@@ -1656,33 +1660,6 @@ fn infer_lang_and_module(rel: &str) -> Option<(&'static str, String)> {
     Some((lang, stem.replace('/', "__")))
 }
 
-fn collect_lens_files(root: &Path) -> Vec<String> {
-    fn walk(root: &Path, cur: &Path, out: &mut Vec<String>) {
-        let Ok(rd) = fs::read_dir(cur) else {
-            return;
-        };
-        for entry in rd.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if matches!(
-                name.as_str(),
-                ".ket-lens" | ".ket" | ".git" | "node_modules" | "target"
-            ) {
-                continue;
-            }
-            let p = entry.path();
-            if p.is_dir() {
-                walk(root, &p, out);
-            } else if let Ok(rel) = p.strip_prefix(root) {
-                out.push(rel.to_string_lossy().replace('\\', "/"));
-            }
-        }
-    }
-    let mut out = Vec::new();
-    walk(root, root, &mut out);
-    out.sort();
-    out
-}
-
 pub fn init_ket_workspace(
     store_root: &Path,
     actor_id: &str,
@@ -1737,15 +1714,25 @@ pub fn open_human_lens(
     work_dir: &Path,
     frontier: &str,
 ) -> Result<LocalLensManifest, String> {
-    let written = registry.export_polyglot_graph(graph, work_dir)?;
+    let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let written = registry.export_polyglot_graph(graph, tmp.path())?;
+    let mut ignores = ket_lang::ProjectIgnores::new(work_dir);
     let mut file_hashes = BTreeMap::new();
     for abs_str in written {
         let abs = PathBuf::from(&abs_str);
         let rel = abs
-            .strip_prefix(work_dir)
+            .strip_prefix(tmp.path())
             .unwrap_or(&abs)
             .to_string_lossy()
             .replace('\\', "/");
+        if ignores.ignored(Path::new(&rel), false)? {
+            continue;
+        }
+        let dest = work_dir.join(&rel);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        fs::copy(&abs, dest).map_err(|e| e.to_string())?;
         if let Ok(content) = fs::read_to_string(&abs) {
             file_hashes.insert(rel, sha512_str(&content));
         }
@@ -1765,6 +1752,9 @@ pub fn open_human_lens(
             .file_path
             .clone()
             .unwrap_or_else(|| format!("{}.{ext}", node.module.replace("__", "/")));
+        if ignores.ignored(Path::new(&rel), false)? {
+            continue;
+        }
         base_file_nodes
             .entry(rel)
             .or_default()
@@ -1809,9 +1799,13 @@ pub fn land_human_lens(
 
     let mut landed_patches = Vec::new();
     let mut processed_files = Vec::new();
-    let disk_files = collect_lens_files(work_dir);
+    let mut ignores = ket_lang::ProjectIgnores::new(work_dir);
+    let disk_files = ket_lang::project_files(work_dir)?;
 
     for (rel, old_hash) in &manifest.file_hashes {
+        if ignores.ignored(Path::new(rel), false)? {
+            continue;
+        }
         let abs = work_dir.join(rel);
         if !abs.exists() {
             if let Some(node_map) = manifest.base_file_nodes.get(rel) {
@@ -1910,7 +1904,12 @@ pub fn land_human_lens(
         }
     }
 
-    for rel in disk_files {
+    for path in disk_files {
+        let rel = path
+            .strip_prefix(work_dir)
+            .map_err(|e| e.to_string())?
+            .to_string_lossy()
+            .replace('\\', "/");
         if manifest.file_hashes.contains_key(&rel) {
             continue;
         }
@@ -1961,6 +1960,7 @@ pub fn sync_human_lens(
     let mut updated = Vec::new();
     let mut preserved = Vec::new();
 
+    let mut ignores = ket_lang::ProjectIgnores::new(work_dir);
     for abs_str in exported {
         let abs = PathBuf::from(&abs_str);
         let rel = abs
@@ -1968,6 +1968,9 @@ pub fn sync_human_lens(
             .unwrap_or(&abs)
             .to_string_lossy()
             .replace('\\', "/");
+        if ignores.ignored(Path::new(&rel), false)? {
+            continue;
+        }
         let new_content = fs::read_to_string(&abs).map_err(|e| e.to_string())?;
         let dest = work_dir.join(&rel);
         if dest.exists() {
