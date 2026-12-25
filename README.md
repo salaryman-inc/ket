@@ -35,7 +35,7 @@ In [ket-core](crates/ket-core/src/algebra.rs), ket combines all five edits in on
 
 ## Quick start
 
-Use **Rust 1.85+** (`cargo`). Build the single static `ket` binary and run the full test suite (including the 500-trace Lean 4 differential oracle):
+Use **stable Rust** (`cargo`). Build the single static `ket` binary and run the full test suite (including the 500-trace Lean 4 differential oracle):
 
 ```sh
 cargo test --workspace
@@ -108,6 +108,12 @@ Each successful land refreshes the lens baseline. Config files, stylesheets, and
 Sync updates clean symbols in a locally edited file and leaves overlapping edits on disk. It removes files deleted upstream only when their local copies are clean. A partially merged file counts as both updated and preserved.
 
 `ket watch` reports local saves and incoming Frontiers once per second. Add `--sync` to apply incoming changes automatically, `--interval-ms 2000` to change the polling interval, or `--once` for a single check. Watching never lands your edits.
+
+### Workspace durability
+
+CLI and daemon operations share an advisory lock at `.ket/lock`. The lock is held through verification and publication and released between requests. A busy workspace reports a timeout after 30 seconds. Retry the command after the current writer finishes. Leave the lock file in place, even after a crash. The operating system releases the lock when a process exits.
+
+Ket syncs sibling temporary files before replacing state and syncs parent directories on Unix. On startup it finishes any committed `.ket/transaction.json` publication, checks the audit hash chain, and replays entries after the last matching checkpoint. It repairs an incomplete final JSON record in the audit or metrics log. Malformed complete records and broken chains stop startup. Preserve the store for inspection if an integrity check fails.
 
 ## Working with ket
 

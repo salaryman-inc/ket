@@ -177,7 +177,6 @@ pub(super) fn run(ws: &mut KetWorkspaceServer, args: &Args) -> Result<(), String
     if result["ok"] != true {
         return Err(format!("Resolution rejected: {result}"));
     }
-    ws.persist_all()?;
     println!(
         "Resolved with {} -> {}. Run 'ket sync' to update files.",
         patch.id,

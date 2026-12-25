@@ -331,7 +331,6 @@ pub(super) fn revert(ws: &mut KetWorkspaceServer, id: &str) -> Result<(), String
             Some(&key),
         )?
         .ok_or("Inverse patch failed verification or conflicts with remaining work")?;
-    ws.persist_all()?;
     println!(
         "Reverted {id} with {landed} -> {}. Run 'ket sync' to update files.",
         ws.repo.frontier_id()

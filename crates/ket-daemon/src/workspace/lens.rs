@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha512};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{ErrorKind, Write};
+use std::io::ErrorKind;
 use std::path::Path;
 
 mod land;
@@ -82,14 +82,10 @@ impl LocalLensManifest {
         if dir.is_symlink() {
             return Err("Refusing to write through a .ket-lens symlink".into());
         }
-        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let mut file = tempfile::NamedTempFile::new_in(&dir).map_err(|e| e.to_string())?;
-        serde_json::to_writer_pretty(&mut file, self).map_err(|e| e.to_string())?;
-        file.flush().map_err(|e| e.to_string())?;
-        file.as_file().sync_all().map_err(|e| e.to_string())?;
-        file.persist(dir.join("manifest.json"))
-            .map_err(|e| e.to_string())?;
-        Ok(())
+        crate::write_atomic(
+            &dir.join("manifest.json"),
+            &serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?,
+        )
     }
 
     pub fn changes(&self, root: &Path) -> Result<BTreeMap<String, Option<Vec<u8>>>, String> {

@@ -1,7 +1,9 @@
 pub mod object_store;
 pub mod server;
+mod transaction;
 pub mod workspace;
 
+pub use ket_crypto::persistence::write_atomic;
 pub use object_store::{
     CheckpointWriteStats, ContentObjectStore, FrontierCheckpoint, NodeHeader,
 };

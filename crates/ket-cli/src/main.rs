@@ -10,7 +10,7 @@ use ket_crypto::{
 };
 use ket_daemon::{
     export_frontier_to_git, init_ket_workspace, land_human_lens, open_human_lens, serve_stdio,
-    sync_human_lens, KetHttpDaemon, KetWorkspaceServer, McpProfile,
+    sync_human_lens, write_atomic, KetHttpDaemon, KetWorkspaceServer, McpProfile,
 };
 use ket_lang::create_default_language_registry;
 use std::fs;
@@ -158,8 +158,7 @@ fn run(cli: Cli) -> Result<(), String> {
             actor,
         } => {
             let store_root = store.as_ref().unwrap_or(&src_dir);
-            if store_root.join(".ket/human-key.json").exists()
-                || store_root.join(".ket/config.json").exists()
+            if store_root.join(".ket/config.json").exists()
             {
                 return Err(
                     "Workspace already initialized. Refusing to replace keys or policies".into(),
@@ -167,8 +166,8 @@ fn run(cli: Cli) -> Result<(), String> {
             }
             let (cfg, key, _kp) = init_ket_workspace(store_root, &actor)?;
             if store.is_none() {
-                let ws = KetWorkspaceServer::new(&src_dir, None, McpProfile::Full)?;
-                daily::initialize(&ws)?;
+                let mut ws = KetWorkspaceServer::new(&src_dir, None, McpProfile::Full)?;
+                ws.with_snapshot(daily::initialize)?;
             }
             println!("Initialized ket workspace in {}", store_root.display());
             println!("  config:  {}", cfg.display());
@@ -180,13 +179,15 @@ fn run(cli: Cli) -> Result<(), String> {
             work_dir,
             store,
         } => {
-            let ws = KetWorkspaceServer::new(&src_dir, store, McpProfile::Full)?;
-            let manifest = open_human_lens(
-                &ws.registry,
-                &ws.repo.graph,
-                &work_dir,
-                &ws.repo.frontier_id(),
-            )?;
+            let mut ws = KetWorkspaceServer::new(&src_dir, store, McpProfile::Full)?;
+            let manifest = ws.with_snapshot(|ws| {
+                open_human_lens(
+                    &ws.registry,
+                    &ws.repo.graph,
+                    &work_dir,
+                    &ws.repo.frontier_id(),
+                )
+            })?;
             println!(
                 "Opened local Lens at {} ({} files @ {})",
                 work_dir.display(),
@@ -210,7 +211,6 @@ fn run(cli: Cli) -> Result<(), String> {
             };
             daily::prepare_land(&mut ws, &work_dir)?;
             let (patches, files, frontier) = land_human_lens(&work_dir, &mut ws, &actor, &message)?;
-            ws.persist_all()?;
             daily::after_land(&work_dir, &files)?;
             println!(
                 "Landed {} patch(es) from {} file(s) -> {frontier}",
@@ -228,14 +228,16 @@ fn run(cli: Cli) -> Result<(), String> {
         } => {
             let src_dir = daily::work_dir(src_dir)?;
             let work_dir = work_dir.unwrap_or_else(|| src_dir.clone());
-            let ws = KetWorkspaceServer::new(&src_dir, store, McpProfile::Full)?;
-            daily::ensure_lens(&ws, &work_dir)?;
-            let (updated, preserved) = sync_human_lens(
-                &ws.registry,
-                &ws.repo.graph,
-                &work_dir,
-                &ws.repo.frontier_id(),
-            )?;
+            let mut ws = KetWorkspaceServer::new(&src_dir, store, McpProfile::Full)?;
+            let (updated, preserved) = ws.with_snapshot(|ws| {
+                daily::ensure_lens(ws, &work_dir)?;
+                sync_human_lens(
+                    &ws.registry,
+                    &ws.repo.graph,
+                    &work_dir,
+                    &ws.repo.frontier_id(),
+                )
+            })?;
             println!(
                 "Synced {} -> {} (updated={}, preservedLocal={})",
                 work_dir.display(),
@@ -304,31 +306,32 @@ fn run(cli: Cli) -> Result<(), String> {
                 pubkey_out,
                 key_file,
             } => {
-                let ws = KetWorkspaceServer::new(&src_dir, None, McpProfile::Full)?;
-                let state_path =
-                    key_file.unwrap_or_else(|| ws.store_root.join(".ket/lms-release-key.json"));
-                let mut lms = LmsReleaseKeyPair::load_or_create(&state_path, "ket-release-key")?;
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_secs());
-                let manifest = ket_crypto::ReleaseManifest {
-                    release_tag: tag.clone(),
-                    frontier_id: ws.repo.frontier_id(),
-                    graph_sha512: ws.graph_sha512(),
-                    log_tip_sha512: ws.log.tip_hash(),
-                    issued_at_unix: now,
-                };
-                let att = lms.sign_release_persisted(&state_path, manifest)?;
-                fs::write(
-                    &out,
-                    serde_json::to_string_pretty(&att).map_err(|e| e.to_string())?,
-                )
-                .map_err(|e| e.to_string())?;
-                fs::write(
-                    &pubkey_out,
-                    serde_json::to_string_pretty(&lms.public).map_err(|e| e.to_string())?,
-                )
-                .map_err(|e| e.to_string())?;
+                let mut ws = KetWorkspaceServer::new(&src_dir, None, McpProfile::Full)?;
+                let (att, state_path) = ws.with_snapshot(|ws| {
+                    let state_path =
+                        key_file.unwrap_or_else(|| ws.store_root.join(".ket/lms-release-key.json"));
+                    let mut lms = LmsReleaseKeyPair::load_or_create(&state_path, "ket-release-key")?;
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs());
+                    let manifest = ket_crypto::ReleaseManifest {
+                        release_tag: tag.clone(),
+                        frontier_id: ws.repo.frontier_id(),
+                        graph_sha512: ws.graph_sha512(),
+                        log_tip_sha512: ws.log.tip_hash(),
+                        issued_at_unix: now,
+                    };
+                    let att = lms.sign_release_persisted(&state_path, manifest)?;
+                    write_atomic(
+                        &out,
+                        &serde_json::to_vec_pretty(&att).map_err(|e| e.to_string())?,
+                    )?;
+                    write_atomic(
+                        &pubkey_out,
+                        &serde_json::to_vec_pretty(&lms.public).map_err(|e| e.to_string())?,
+                    )?;
+                    Ok((att, state_path))
+                })?;
                 println!(
                     "Signed release {tag} @ {} with {} (leaf #{}, state persisted to {})",
                     att.manifest.frontier_id,

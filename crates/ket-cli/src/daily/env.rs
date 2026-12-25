@@ -150,7 +150,6 @@ pub(super) fn run(ws: &mut KetWorkspaceServer, action: Action) -> Result<(), Str
             .unwrap_or("Environment update rejected")
             .into());
     }
-    ws.persist_all()?;
     list(ws);
     Ok(())
 }

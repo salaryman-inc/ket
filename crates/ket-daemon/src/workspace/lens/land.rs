@@ -266,6 +266,7 @@ pub fn land_human_lens(
     actor_id: &str,
     intent: &str,
 ) -> Result<(Vec<String>, Vec<String>, FrontierId), String> {
+    let _lock = server.lock_current()?;
     let manifest = LocalLensManifest::load(work_dir)?;
     let graph = server
         .repo
@@ -308,7 +309,8 @@ pub fn land_human_lens(
         } else {
             manifest.base_frontier.clone()
         };
-        let result = server.land_ops_patch_with_signer(
+        server.disk_revision.set(None);
+        let result = server.land_ops_locked(
             actor_id,
             intent,
             parent,
@@ -316,6 +318,10 @@ pub fn land_human_lens(
             edit.ops,
             signer.as_ref(),
         );
+        if result.is_ok() {
+            server.persist_metadata()?;
+            server.persist_checkpoint()?;
+        }
         match result {
             Ok(Some(id)) => landed.push(id),
             failure => {

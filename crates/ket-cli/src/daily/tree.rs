@@ -22,10 +22,7 @@ fn remember(dir: &Path, bytes: &[u8]) -> Result<String, String> {
     fs::create_dir_all(&cache).map_err(|e| e.to_string())?;
     let path = cache.join(&digest);
     if !path.exists() {
-        use std::io::Write;
-        fs::File::create_new(path)
-            .and_then(|mut f| f.write_all(bytes))
-            .map_err(|e| e.to_string())?;
+        ket_daemon::write_atomic(&path, bytes)?;
     }
     Ok(digest)
 }
