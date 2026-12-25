@@ -55,7 +55,7 @@ pub(super) fn init_signer(root: &Path, actor_id: &str) -> Result<(PathBuf, Actor
     let path = key_dir(root)?.join("human-key.json");
     write_private(
         &path,
-        &serde_json::to_vec_pretty(&key).map_err(|e| e.to_string())?,
+        ket_crypto::schema::encode(&key)?.as_bytes(),
         false,
     )?;
     Ok((path, key))
@@ -79,7 +79,7 @@ impl KetWorkspaceServer {
     pub fn signer_at(&self, path: &Path) -> Result<ActorKeyPair, String> {
         let raw = fs::read(path)
             .map_err(|e| format!("Cannot read local human key. Set KET_SIGNING_KEY: {e}"))?;
-        let key: ActorKeyPair = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+        let key: ActorKeyPair = ket_crypto::schema::decode(&raw)?;
         if !self.human_actors.contains(&key.actor_id)
             || key.private_key_b64.is_none()
             || self

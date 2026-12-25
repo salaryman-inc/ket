@@ -10,6 +10,7 @@ use ket_core::{
     PersistedEnvState, PreviewDeployEvent, PreviewDeployHook, PreviewDeployStatus, Principal,
     SemanticGraph, SolveReport, VerificationResult, VerificationTimings, Witness,
 };
+use ket_crypto::schema;
 use ket_crypto::persistence::{read_json_lines, WorkspaceLock};
 use ket_crypto::{
     partition_for_excision, sign_patch, verify_patch_signature,
@@ -24,7 +25,6 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha512};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::io::Write;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -56,6 +56,15 @@ pub struct PersistedKetConfig {
     pub revoked_cert_ids: Vec<String>,
 }
 
+impl PersistedKetConfig {
+    pub(crate) fn validate_version(&self) -> Result<(), String> {
+        if self.version != 1 {
+            return Err(format!("Unsupported config.json version {}. Upgrade ket.", self.version));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct WorkspaceState {
@@ -69,6 +78,8 @@ struct WorkspaceState {
     log_tip: Option<String>,
     #[serde(default)]
     frontier_tips: BTreeMap<FrontierId, Vec<String>>,
+    #[serde(default)]
+    finality: FinalityController,
     #[serde(default)]
     pending: Vec<CausalPatch>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -308,11 +319,15 @@ impl KetWorkspaceServer {
     }
 
     fn history_hash(&self, count: usize) -> String {
+        Self::prefix_hash(&self.log, count, &self.excised_patch_ids)
+    }
+
+    fn prefix_hash(log: &PatchLogStore, count: usize, excised: &BTreeSet<String>) -> String {
         let mut hash = Sha512::new();
-        if let Some(last) = self.log.entries[..count].last() {
+        if let Some(last) = log.entries[..count].last() {
             hash.update(last.entry_hash.as_bytes());
         }
-        for id in &self.excised_patch_ids {
+        for id in excised {
             hash.update([0]);
             hash.update(id.as_bytes());
         }
@@ -715,7 +730,6 @@ impl KetWorkspaceServer {
             fresh.custom_verifier = self.custom_verifier.take();
             fresh.read_tracking = std::mem::take(&mut self.read_tracking);
             fresh.narrative = std::mem::take(&mut self.narrative);
-            fresh.finality = std::mem::take(&mut self.finality);
             *self = fresh;
         }
         Ok(lock)
@@ -801,6 +815,7 @@ impl KetWorkspaceServer {
             log_entry_count: self.log.entries.len(),
             log_tip: Some(self.log.tip_hash()),
             frontier_tips: self.repo.frontier_tips.clone(),
+            finality: self.finality.clone(),
             pending: self.repo.pending_patches.clone(),
             pending_certs: self.pending_certs.clone(),
             superpositions: self.repo.active_superpositions.clone(),
@@ -808,12 +823,12 @@ impl KetWorkspaceServer {
         };
         let mut metrics = String::new();
         for ev in &self.metrics.events {
-            metrics.push_str(&serde_json::to_string(ev).map_err(|e| e.to_string())?);
+            metrics.push_str(&schema::encode(ev)?);
             metrics.push('\n');
         }
         let tx = Transaction {
-            config: serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?,
-            state: serde_json::to_string(&state).map_err(|e| e.to_string())?,
+            config: schema::encode(&cfg)?,
+            state: schema::encode(&state)?,
             log: self.log.encode()?,
             metrics,
         };
@@ -840,8 +855,8 @@ impl KetWorkspaceServer {
         if !cfg_path.exists() {
             return Ok(());
         }
-        let raw = fs::read_to_string(cfg_path).map_err(|e| e.to_string())?;
-        let cfg: PersistedKetConfig = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        let cfg: PersistedKetConfig = schema::read(&cfg_path)?;
+        cfg.validate_version()?;
         self.persisted_actors.replace(cfg.public_keys.keys().cloned().collect());
         self.access = cfg.access;
         self.revoked_cert_ids = cfg.revoked_cert_ids;
@@ -870,8 +885,7 @@ impl KetWorkspaceServer {
         if !st_path.exists() {
             return Ok(());
         }
-        let raw = fs::read_to_string(st_path).map_err(|e| e.to_string())?;
-        let st: WorkspaceState = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        let st: WorkspaceState = schema::read(&st_path)?;
         if let Some(tip) = st.log_tip {
             let Some(prefix) = self.log.entries.get(..st.log_entry_count) else {
                 return Err("Workspace state is ahead of log.jsonl: possible audit log truncation".into());
@@ -883,6 +897,7 @@ impl KetWorkspaceServer {
         }
         self.excised_patch_ids.clone_from(&st.env.excised_patch_ids);
         self.envs.restore_persisted_state(st.env);
+        self.finality = st.finality;
         self.patch_counter = st.patch_counter;
         self.repo.frontier_tips.extend(st.frontier_tips);
         self.repo.pending_patches = st.pending;
@@ -1760,6 +1775,7 @@ impl KetWorkspaceServer {
     }
 }
 
+pub mod maintenance;
 mod access;
 pub use access::{AccessControl, ActorRole};
 mod identity;
@@ -1811,7 +1827,7 @@ pub fn init_ket_workspace(
     };
     write_atomic(
         &config_path,
-        &serde_json::to_vec_pretty(&cfg).map_err(|e| e.to_string())?,
+        schema::encode(&cfg)?.as_bytes(),
     )?;
 
     Ok((config_path, key_path, kp))

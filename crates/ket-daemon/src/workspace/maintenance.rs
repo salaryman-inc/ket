@@ -1,0 +1,304 @@
+//! Offline maintenance. Never open a live server here: startup can replay a
+//! transaction, recover torn JSONL tails, or create genesis from working files.
+mod history;
+mod objects;
+
+use super::{KetWorkspaceServer, LocalLensManifest, PersistedKetConfig, WorkspaceState};
+use crate::{write_atomic, ContentObjectStore};
+use ket_core::MetricEvent;
+use ket_crypto::{
+    persistence::WorkspaceLock, schema, ActorKeyPair, KeyRegistry, LmsReleaseKeyPair,
+    LogTipAttestation, PatchLogStore,
+};
+use serde::de::DeserializeOwned;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+type Result<T> = std::result::Result<T, String>;
+
+fn io(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
+fn exists(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_symlink() => Err(format!("Refusing symlink {}", path.display())),
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+fn children(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut paths = fs::read_dir(dir)
+        .map_err(|e| format!("{}: {e}", dir.display()))?
+        .map(|item| item.map(|entry| entry.path()).map_err(io))
+        .collect::<Result<Vec<_>>>()?;
+    paths.sort();
+    Ok(paths)
+}
+
+fn read(path: &Path) -> Result<Vec<u8>> {
+    if !exists(path)? || !path.is_file() {
+        return Err(format!("Missing regular file {}", path.display()));
+    }
+    fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+struct Change {
+    path: PathBuf,
+    original: Option<Vec<u8>>,
+    replacement: Vec<u8>,
+}
+
+#[derive(Default)]
+struct Plan {
+    migrate: bool,
+    repair: bool,
+    changes: Vec<Change>,
+}
+
+impl Plan {
+    fn replace(&mut self, path: &Path, original: Option<Vec<u8>>, replacement: Vec<u8>) {
+        self.changes.push(Change {
+            path: path.to_owned(),
+            original,
+            replacement,
+        });
+    }
+
+    fn record<T: DeserializeOwned>(&mut self, path: &Path) -> Result<T> {
+        let bytes = read(path)?;
+        let value = schema::decode(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        if self.migrate && !schema::current(&bytes).map_err(io)? {
+            let replacement = schema::upgrade(std::str::from_utf8(&bytes).map_err(io)?)?;
+            self.replace(path, Some(bytes), replacement.into_bytes());
+        }
+        Ok(value)
+    }
+
+    fn lines<T: DeserializeOwned>(&mut self, path: &Path) -> Result<Vec<T>> {
+        if !exists(path)? {
+            return Ok(vec![]);
+        }
+        let bytes = read(path)?;
+        let mut records = Vec::new();
+        let mut updated = String::new();
+        for (i, line) in std::str::from_utf8(&bytes)
+            .map_err(io)?
+            .split_inclusive('\n')
+            .enumerate()
+        {
+            if line.trim().is_empty() {
+                if self.migrate {
+                    updated.push_str(line);
+                }
+                continue;
+            }
+            records.push(
+                schema::decode(line.as_bytes())
+                    .map_err(|e| format!("{} line {}: {e}", path.display(), i + 1))?,
+            );
+            if self.migrate {
+                updated.push_str(&schema::upgrade(line)?);
+            }
+        }
+        if self.migrate && updated.as_bytes() != bytes {
+            self.replace(path, Some(bytes), updated.into_bytes());
+        }
+        Ok(records)
+    }
+
+    /// Only metadata being replaced needs backup. Secret files are never staged.
+    fn publish(&self, root: &Path) -> Result<String> {
+        if self.changes.is_empty() {
+            return Ok("No changes needed".into());
+        }
+        let mut message = format!("Updated {} file(s)", self.changes.len());
+        if self.migrate {
+            let backup = tempfile::Builder::new()
+                .prefix("migration-backup-")
+                .tempdir_in(root.join(".ket"))
+                .map_err(io)?;
+            for change in &self.changes {
+                if let Some(original) = &change.original {
+                    let rel = change.path.strip_prefix(root).map_err(io)?;
+                    write_atomic(&backup.path().join(rel), original)?;
+                }
+            }
+            message = format!("{message}. Backup at {}", backup.keep().display());
+        }
+        for (i, change) in self.changes.iter().enumerate() {
+            if let Err(e) = write_atomic(&change.path, &change.replacement) {
+                let mut failures = Vec::new();
+                for old in self.changes[..=i].iter().rev() {
+                    let result = if let Some(data) = &old.original {
+                        write_atomic(&old.path, data)
+                    } else if old.path.exists() {
+                        fs::remove_file(&old.path).map_err(io)
+                    } else {
+                        Ok(())
+                    };
+                    if let Err(error) = result {
+                        failures.push(error);
+                    }
+                }
+                if !failures.is_empty() {
+                    return Err(format!(
+                        "{e}. Rollback incomplete: {}. {message}",
+                        failures.join(", ")
+                    ));
+                }
+                return Err(format!("{e}. Changes rolled back"));
+            }
+        }
+        Ok(message)
+    }
+}
+
+/// Audit an existing store without startup recovery. Repairs only rebuild packs.
+pub fn fsck(root: &Path, repair: bool, tip: Option<&Path>) -> Result<String> {
+    inspect(
+        root,
+        Plan {
+            repair,
+            ..Plan::default()
+        },
+        tip,
+    )
+}
+
+/// Upgrade legacy disk envelopes only after verifying the complete store.
+pub fn migrate(root: &Path) -> Result<String> {
+    inspect(
+        root,
+        Plan {
+            migrate: true,
+            ..Plan::default()
+        },
+        None,
+    )
+}
+
+fn inspect(root: &Path, mut plan: Plan, tip: Option<&Path>) -> Result<String> {
+    let dir = root.join(".ket");
+    if !exists(&dir)? || !dir.is_dir() {
+        return Err("Missing .ket store. Run ket init or specify the workspace root.".into());
+    }
+    exists(&dir.join("lock"))?;
+    let _lock = WorkspaceLock::acquire(&dir)?;
+    if exists(&dir.join("transaction.json"))? {
+        let _: crate::transaction::Transaction = schema::read(&dir.join("transaction.json"))?;
+        return Err("Pending transaction. Back up the store, run ket status to finish recovery, then retry.".into());
+    }
+    let config: PersistedKetConfig = plan.record(&dir.join("config.json"))?;
+    config.validate_version()?;
+    let mut keys = KeyRegistry::default();
+    for (actor, key) in config.public_keys {
+        keys.register_public_key(&actor, &key);
+    }
+    let log_path = dir.join("log.jsonl");
+    let log = PatchLogStore {
+        entries: plan.lines(&log_path)?,
+        path: log_path,
+    };
+    let integrity = log.verify_integrity(Some(&keys));
+    if !integrity.ok {
+        return Err(format!("log.jsonl: {}", integrity.errors.join(", ")));
+    }
+    let default_tip = dir.join("log-tip.json");
+    let has_local_tip = exists(&default_tip)?;
+    let attested = has_local_tip || tip.is_some();
+    if has_local_tip {
+        verify_tip(&log, &keys, &plan.record(&default_tip)?)?;
+    }
+    if let Some(path) = tip {
+        verify_tip(&log, &keys, &schema::read(path)?)?;
+    }
+    let state_path = dir.join("state.json");
+    let state: Option<WorkspaceState> = if exists(&state_path)? {
+        if !exists(&log.path)? {
+            return Err("Missing log.jsonl for state.json".into());
+        }
+        Some(plan.record(&state_path)?)
+    } else if !log.entries.is_empty() {
+        return Err("Missing state.json for signed history".into());
+    } else {
+        None
+    };
+    plan.lines::<MetricEvent>(&dir.join("metrics.jsonl"))?;
+    for path in children(&dir)? {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        match name.as_ref() {
+            "human-key.json" => {
+                schema::decode::<ActorKeyPair>(&read(&path)?)?;
+            }
+            "lms-release-key.json" => {
+                schema::decode::<LmsReleaseKeyPair>(&read(&path)?)?;
+            }
+            "daemon.json" => {
+                schema::current(&read(&path)?).map_err(io)?;
+            }
+            n if n.starts_with("git-") && path.extension().is_some_and(|ext| ext == "json") => {
+                plan.record::<crate::git::Cursor>(&path)?;
+            }
+            _ => {}
+        }
+    }
+    let lens = root.join(".ket-lens");
+    if exists(&lens)? && exists(&lens.join("manifest.json"))? {
+        plan.record::<LocalLensManifest>(&lens.join("manifest.json"))?;
+    }
+    if exists(&lens.join("base"))? {
+        use sha2::{Digest, Sha512};
+        for path in children(&lens.join("base"))? {
+            let hash = hex::encode(Sha512::digest(read(&path)?));
+            if path.file_name().is_none_or(|name| name != hash.as_str()) {
+                return Err(format!("Lens base SHA-512 mismatch at {}", path.display()));
+            }
+        }
+    }
+    let (objects, checkpoints) = objects::inspect(root, &mut plan, &log, state.as_ref(), &keys)?;
+    let result = plan.publish(root)?;
+    let tip_status = if attested { "verified" } else { "not supplied" };
+    Ok(format!(
+        "OK. Objects {objects}, checkpoints {checkpoints}, signed entries {}. Tip attestation {tip_status}. {result}",
+        log.entries.len()
+    ))
+}
+
+fn verify_tip(log: &PatchLogStore, keys: &KeyRegistry, tip: &LogTipAttestation) -> Result<()> {
+    if !keys
+        .get(&tip.signer_id)
+        .is_some_and(|key| log.verify_tip(key, tip))
+    {
+        return Err("Invalid or untrusted log tip attestation".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persistence_failed_migration_rolls_back_all_prior_replacements() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let dir = root.join(".ket");
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("config.json");
+        fs::write(&path, b"legacy").unwrap();
+        let mut plan = Plan {
+            migrate: true,
+            ..Plan::default()
+        };
+        plan.replace(&path, Some(b"legacy".to_vec()), b"v1".to_vec());
+        let added = dir.join("new.json");
+        plan.replace(&added, None, b"v1".to_vec());
+        plan.replace(&path.join("blocked.json"), None, b"blocked".to_vec());
+        assert!(plan.publish(root).unwrap_err().contains("rolled back"));
+        assert_eq!(read(&path).unwrap(), b"legacy");
+        assert!(!added.exists());
+    }
+}

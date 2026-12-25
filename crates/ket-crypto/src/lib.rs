@@ -6,10 +6,10 @@ use ket_core::{ActorId, CausalPatch, EdgeKind, NodeId, PatchId};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha512};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 pub mod persistence;
+pub mod schema;
 use persistence::{read_json_lines, write_atomic, WorkspaceLock};
 
 const KET_ML_DSA_CTX: &[u8] = b"ket-cnsa-2.0";
@@ -674,12 +674,11 @@ impl LmsReleaseKeyPair {
     }
 
     fn read_state(path: &Path) -> Result<Self, String> {
-        serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+        schema::read(path)
     }
 
     fn write_state(&self, path: &Path, replace: bool) -> Result<(), String> {
-        let bytes = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
-        persistence::write_private(path, &bytes, replace)
+        persistence::write_private(path, schema::encode(self)?.as_bytes(), replace)
     }
 
     fn check_identity(&self, other: &Self) -> Result<(), String> {
@@ -932,7 +931,7 @@ impl PatchLogStore {
     pub fn encode(&self) -> Result<String, String> {
         let mut lines = String::new();
         for entry in &self.entries {
-            lines.push_str(&serde_json::to_string(entry).map_err(|e| e.to_string())?);
+            lines.push_str(&schema::encode(entry)?);
             lines.push('\n');
         }
         Ok(lines)
@@ -1004,6 +1003,7 @@ impl PatchLogStore {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use super::*;
     use ket_core::{ActorType, Edge, GraphOp, Principal};
     use std::io::Write;

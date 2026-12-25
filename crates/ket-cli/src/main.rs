@@ -2,6 +2,7 @@ mod access;
 mod agent_proxy;
 mod bench;
 mod bridge;
+mod maintenance;
 mod daily;
 
 use clap::{Parser, Subcommand};
@@ -38,6 +39,8 @@ enum Commands {
     Bridge(bridge::Commands),
     #[command(flatten)]
     Access(access::Commands),
+    #[command(flatten)]
+    Maintenance(maintenance::Commands),
     /// Report saved lens edits and incoming Frontiers until interrupted
     Watch(watch::Watch),
     /// Initialize durable .ket/ workspace config & local ML-DSA-87 human keypair
@@ -158,6 +161,7 @@ fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
         Commands::Access(command) => access::run(command)?,
         Commands::Bridge(command) => bridge::run(command)?,
+        Commands::Maintenance(command) => return maintenance::run(command),
         Commands::Watch(options) => return options.run(),
         Commands::AgentProxy(options) => return options.run(),
         Commands::Init {
