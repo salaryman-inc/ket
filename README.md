@@ -63,6 +63,19 @@ Run `ket check <project-dir>` from a trusted checkout after installing its depen
 
 Nested `.gitignore` and `.ketignore` files use Git-style patterns. Within each directory ket reads `.ketignore` last. It always skips `.git`, `.ket`, `.ket-lens`, `node_modules`, `target`, `.venv`, common generated directories and symlinks. Other files, including lockfiles and images, pass through as assets. Checkpoints deduplicate binary files and assets of at least 1 MiB by SHA-384 digest.
 
+### Check or upgrade a workspace
+
+Run these commands from any subdirectory, or pass the directory containing `.ket/` as an argument.
+
+```sh
+ket doctor
+ket fsck
+ket fsck --repair
+ket migrate
+```
+
+`ket fsck` checks the complete store before any repair. It exits with an error on corrupt objects, invalid signatures, or inconsistent history. Use `--repair` only for damaged or missing checkpoint packs. See [Storage and recovery](STORAGE.md) for signed tip verification, migration backups and recovery limits.
+
 ### Human IDE workflow
 
 Run `ket init` once at the project root. It captures the initial graph and file hashes without overwriting your sources. Keep `.ket/` (including your private key) and `.ket-lens/` out of Git. The following commands work from any subdirectory.

@@ -64,7 +64,7 @@ pub(super) fn signer(ws: &KetWorkspaceServer) -> Result<ActorKeyPair, String> {
 
 fn signer_at(ws: &KetWorkspaceServer, path: &std::path::Path) -> Result<ActorKeyPair, String> {
     let raw = fs::read(path).map_err(|e| format!("Cannot read local human key: {e}"))?;
-    let key: ActorKeyPair = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+    let key: ActorKeyPair = ket_crypto::schema::decode(&raw)?;
     if !ws.human_actors.contains(&key.actor_id)
         || key.private_key_b64.is_none()
         || ws

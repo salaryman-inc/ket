@@ -1,0 +1,298 @@
+use ket_crypto::schema;
+use sha2::{Digest, Sha256};
+use std::fs::{self, File, TryLockError};
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+pub(super) fn run(root: &Path) {
+    for (name, package) in [
+        ("tsc", "TypeScript"),
+        ("cargo", "Rust via rustup"),
+        ("python3", "Python 3"),
+        ("git", "Git"),
+    ] {
+        if let Some(path) = tool(root, name) {
+            println!("OK {name} found at {}", path.display());
+        } else {
+            println!("WARN {name} missing. Install {package} and add it to PATH.");
+        }
+    }
+    println!("Witness sandbox uses a scrubbed environment and a timeout. Run untrusted projects in an isolated VM.");
+    isolation();
+    let dir = root.join(".ket");
+    if !dir.is_dir() {
+        println!("No .ket store. Run ket init at the project root.");
+        return;
+    }
+    println!("Workspace lock: {}", lock_status(&dir.join("lock")));
+    for name in ["human-key.json", "lms-release-key.json"] {
+        let path = key_path(root, name);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => println!("{name}: {}", key_permissions(&path, &meta)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => println!(
+                "{name}: no local key. Check your signing key configuration before signing."
+            ),
+            _ => println!(
+                "WARN {name}: cannot inspect regular file. Check access and remove any symlink."
+            ),
+        }
+    }
+    match daemon(&dir.join("daemon.json")) {
+        Ok(message) => println!("Daemon: {message}"),
+        Err(e) => {
+            println!("WARN daemon: {e}. Check ket serve-http and refresh stale daemon metadata.");
+        }
+    }
+}
+
+fn key_path(root: &Path, name: &str) -> PathBuf {
+    if name == "human-key.json" {
+        if let Some(path) = std::env::var_os("KET_SIGNING_KEY") {
+            return path.into();
+        }
+    }
+    let home = std::env::var_os("KET_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::home_dir().map(|p| p.join(".ket")));
+    if let (Some(home), Ok(path)) = (home, root.canonicalize()) {
+        let id = hex::encode(Sha256::digest(path.as_os_str().as_encoded_bytes()));
+        let key = home.join("keys").join(id).join(name);
+        if key.exists() {
+            return key;
+        }
+    }
+    root.join(".ket").join(name)
+}
+
+fn tool(root: &Path, name: &str) -> Option<PathBuf> {
+    let setting = match name {
+        "tsc" => "KET_TSC_CMD",
+        "python3" => "KET_PYTHON_CMD",
+        _ => return executable(name),
+    };
+    if let Ok(command) = std::env::var(setting) {
+        let command = command.trim();
+        if !command.is_empty() {
+            let path = Path::new(command);
+            return if path.components().count() > 1 {
+                path.is_file().then(|| path.to_owned())
+            } else {
+                executable(command)
+            };
+        }
+    }
+    if name == "tsc" {
+        let compiler = root.join("node_modules/typescript/bin/tsc");
+        if compiler.is_file() && executable("node").is_some() {
+            return Some(compiler);
+        }
+    } else {
+        for rel in [
+            ".venv/Scripts/python.exe",
+            ".venv/bin/python",
+            ".venv/bin/python3",
+        ] {
+            let interpreter = root.join(rel);
+            if interpreter.is_file() {
+                return Some(interpreter);
+            }
+        }
+    }
+    #[cfg(windows)]
+    if name == "python3" {
+        return executable(name).or_else(|| executable("python"));
+    }
+    executable(name)
+}
+
+fn executable(name: &str) -> Option<PathBuf> {
+    let extensions: &[&str] = if cfg!(windows) {
+        &[".exe", ".cmd", ".bat"]
+    } else {
+        &[""]
+    };
+    for dir in std::env::split_paths(&std::env::var_os("PATH")?) {
+        for ext in extensions {
+            let path = dir.join(format!("{name}{ext}"));
+            if let Ok(metadata) = path.metadata() {
+                #[cfg(windows)]
+                if metadata.len() == 0 && dir.ends_with("Microsoft/WindowsApps") {
+                    continue;
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if metadata.permissions().mode() & 0o111 == 0 {
+                        continue;
+                    }
+                }
+                if metadata.is_file() {
+                    return Some(path);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn isolation() {
+    #[cfg(target_os = "linux")]
+    if executable("bwrap").is_some() {
+        println!("bubblewrap found. Verify user namespace policy before relying on OS isolation.");
+    } else {
+        println!("OS sandbox helper bwrap missing. Install bubblewrap for manual isolation.");
+    }
+    #[cfg(target_os = "macos")]
+    println!(
+        "OS sandbox-exec present: {}. Check macOS sandbox policy.",
+        Path::new("/usr/bin/sandbox-exec").is_file()
+    );
+    #[cfg(windows)]
+    println!(
+        "Windows Sandbox launcher present: {}. Check Windows optional features.",
+        executable("WindowsSandbox").is_some()
+    );
+}
+
+fn lock_status(path: &Path) -> String {
+    if path.is_symlink() {
+        return "WARN symlink. Check the workspace path.".into();
+    }
+    let file = match File::options().read(true).write(true).open(path) {
+        Ok(file) => file,
+        Err(e) => return format!("WARN {e}. Check .ket/lock and workspace permissions."),
+    };
+    match file.try_lock() {
+        Ok(()) => "available (the persistent lock file is normal)".into(),
+        Err(TryLockError::WouldBlock) => {
+            "busy. Wait for the active writer. Do not delete .ket/lock.".into()
+        }
+        Err(TryLockError::Error(e)) => format!("WARN {e}. Check filesystem lock support."),
+    }
+}
+
+#[cfg(unix)]
+fn key_permissions(path: &Path, meta: &fs::Metadata) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = meta.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 {
+        format!(
+            "WARN mode {mode:o} allows group/other access. Run chmod 600 on {}",
+            path.display()
+        )
+    } else {
+        format!("owner only (mode {mode:o})")
+    }
+}
+
+#[cfg(windows)]
+fn key_permissions(path: &Path, _meta: &fs::Metadata) -> String {
+    let Some(system) = std::env::var_os("SystemRoot") else {
+        return "WARN inspect ACL manually".into();
+    };
+    let ps = Path::new(&system).join("System32/WindowsPowerShell/v1.0/powershell.exe");
+    let script = r"
+        $ErrorActionPreference='Stop'
+        $me=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        $acl=Get-Acl -LiteralPath $env:KET_DOCTOR_KEY_PATH
+        $rules=$acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])
+        foreach ($r in $rules) {
+            if ($r.AccessControlType -eq 'Allow' -and $r.IdentityReference.Value -notin @($me,'S-1-5-18','S-1-5-32-544')) {exit 2}
+        }
+        exit 0";
+    match std::process::Command::new(ps)
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("KET_DOCTOR_KEY_PATH", path)
+        .output()
+        .ok()
+        .and_then(|o| o.status.code())
+    {
+        Some(0) => "ACL restricted to current user, administrators and SYSTEM".into(),
+        Some(2) => "WARN broad ACL. Restrict key access in Properties > Security.".into(),
+        _ => "WARN unable to inspect ACL. Check Properties > Security.".into(),
+    }
+}
+
+fn daemon(path: &Path) -> Result<String, String> {
+    let advertised = path.try_exists().map_err(|e| e.to_string())?;
+    let lock = path.with_file_name("daemon.lock");
+    if lock.try_exists().map_err(|e| e.to_string())? {
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .open(lock)
+            .map_err(|e| e.to_string())?;
+        match file.try_lock() {
+            Ok(()) if advertised => {
+                return Err("stale daemon registration, daemon.lock is free".into())
+            }
+            Ok(()) => return Ok("no active registration. Start ket serve-http if needed.".into()),
+            Err(TryLockError::WouldBlock) if !advertised => {
+                return Err("daemon.lock is busy but daemon.json is missing".into())
+            }
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Error(e)) => return Err(e.to_string()),
+        }
+    }
+    let addr = if advertised {
+        let info: serde_json::Value = schema::read(path)?;
+        let url = ["addr", "url", "address", "baseUrl"]
+            .iter()
+            .find_map(|k| info[*k].as_str());
+        if let Some(url) = url {
+            url.trim_start_matches("http://")
+                .trim_end_matches('/')
+                .parse::<SocketAddr>()
+                .map_err(|_| "invalid daemon address")?
+        } else {
+            let port = info["port"]
+                .as_u64()
+                .and_then(|n| u16::try_from(n).ok())
+                .ok_or("missing daemon address")?;
+            SocketAddr::from(([127, 0, 0, 1], port))
+        }
+    } else {
+        SocketAddr::from(([127, 0, 0, 1], 4173))
+    };
+    if !addr.ip().is_loopback() {
+        return Err("refusing non-loopback address".into());
+    }
+    let limit = Duration::from_millis(500);
+    let mut stream =
+        match TcpStream::connect_timeout(&addr, limit) {
+            Ok(stream) => stream,
+            Err(_) if !advertised => return Ok(
+                "no registration or listener on default port 4173. Start ket serve-http if needed."
+                    .into(),
+            ),
+            Err(e) => {
+                return Err(format!(
+                    "stale registration or unreachable listener at {addr}: {e}"
+                ))
+            }
+        };
+    stream
+        .set_read_timeout(Some(limit))
+        .map_err(|e| e.to_string())?;
+    stream
+        .set_write_timeout(Some(limit))
+        .map_err(|e| e.to_string())?;
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#;
+    write!(stream,"POST /rpc HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).map_err(|e|e.to_string())?;
+    let mut response = String::new();
+    stream
+        .take(16384)
+        .read_to_string(&mut response)
+        .map_err(|e| e.to_string())?;
+    if response.contains("\"ket-rust\"") {
+        Ok(format!("Ket responding at {addr}"))
+    } else if response.starts_with("HTTP/1.1 401") || response.starts_with("HTTP/1.1 403") {
+        Ok(format!(
+            "listener at {addr} requires authentication. Check daemon credentials."
+        ))
+    } else {
+        Err(format!("unrecognized response at {addr}"))
+    }
+}

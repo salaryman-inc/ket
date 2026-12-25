@@ -1,4 +1,5 @@
 mod bridge;
+mod maintenance;
 mod daily;
 
 use clap::{Parser, Subcommand};
@@ -37,6 +38,8 @@ struct Cli {
 enum Commands {
     #[command(flatten)]
     Bridge(bridge::Commands),
+    #[command(flatten)]
+    Maintenance(maintenance::Commands),
     /// Report saved lens edits and incoming Frontiers until interrupted
     Watch(watch::Watch),
     /// Initialize durable .ket/ workspace config & local ML-DSA-87 human keypair
@@ -155,6 +158,7 @@ fn main() {
 fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
         Commands::Bridge(command) => bridge::run(command)?,
+        Commands::Maintenance(command) => return maintenance::run(command),
         Commands::Watch(options) => return options.run(),
         Commands::Init {
             src_dir,

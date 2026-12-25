@@ -205,7 +205,7 @@ pub fn push(ws: &KetWorkspaceServer, remote: &Path) -> Result<Transfer> {
     let _lock = ws.lock_snapshot()?;
     ready(ws)?;
     let signer: ActorKeyPair =
-        serde_json::from_slice(&fs::read(ws.store_root.join(".ket/human-key.json")).map_err(err)?)
+        ket_crypto::schema::decode(&fs::read(ws.store_root.join(".ket/human-key.json")).map_err(err)?)
             .map_err(err)?;
     if ws
         .keys

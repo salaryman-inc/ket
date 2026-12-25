@@ -10,6 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub mod persistence;
+pub mod schema;
 use persistence::{read_json_lines, write_atomic, WorkspaceLock};
 
 const KET_ML_DSA_CTX: &[u8] = b"ket-cnsa-2.0";
@@ -624,7 +625,7 @@ impl LmsReleaseKeyPair {
     pub fn load_or_create(state_path: &Path, key_id: impl Into<String>) -> Result<Self, String> {
         if state_path.exists() {
             let raw = fs::read_to_string(state_path).map_err(|e| e.to_string())?;
-            return serde_json::from_str(&raw).map_err(|e| e.to_string());
+            return schema::decode(raw.as_bytes());
         }
         let kp = Self::generate(key_id)?;
         kp.persist_atomic(state_path)?;
@@ -633,8 +634,7 @@ impl LmsReleaseKeyPair {
 
     /// Atomically persist the stateful LMS keypair (including `next_leaf_index`) to disk.
     pub fn persist_atomic(&self, state_path: &Path) -> Result<(), String> {
-        let bytes = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
-        write_atomic(state_path, &bytes)
+        write_atomic(state_path, schema::encode(self)?.as_bytes())
     }
 
     /// Atomically advance and persist `next_leaf_index` BEFORE emitting the one-time LMS signature
@@ -860,7 +860,7 @@ impl PatchLogStore {
     pub fn encode(&self) -> Result<String, String> {
         let mut lines = String::new();
         for entry in &self.entries {
-            lines.push_str(&serde_json::to_string(entry).map_err(|e| e.to_string())?);
+            lines.push_str(&schema::encode(entry)?);
             lines.push('\n');
         }
         Ok(lines)

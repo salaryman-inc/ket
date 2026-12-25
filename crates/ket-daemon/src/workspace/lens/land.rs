@@ -291,7 +291,8 @@ pub fn land_human_lens(
     detect_moves(&mut edits, graph);
     let signer = fs::read(server.store_root.join(".ket/human-key.json"))
         .ok()
-        .and_then(|raw| serde_json::from_slice::<ActorKeyPair>(&raw).ok())
+        .map(|raw| ket_crypto::schema::decode::<ActorKeyPair>(&raw))
+        .transpose()?
         .filter(|kp| kp.actor_id == actor_id && kp.private_key_b64.is_some());
     let mut landed = Vec::new();
     for edit in edits {

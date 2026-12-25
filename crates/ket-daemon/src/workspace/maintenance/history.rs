@@ -1,0 +1,215 @@
+use super::{KetWorkspaceServer, KeyRegistry, PatchLogStore, Result, WorkspaceState};
+use crate::FrontierCheckpoint;
+use ket_core::{
+    apply_patch_set, CausalPatch, EnvironmentManager, FinalityState, GraphOp, SemanticGraph,
+};
+use ket_crypto::verify_patch_signature;
+use std::collections::{BTreeMap, BTreeSet};
+
+pub(super) fn check(
+    log: &PatchLogStore,
+    state: Option<&WorkspaceState>,
+    keys: &KeyRegistry,
+    genesis: SemanticGraph,
+    manifests: &[(String, FrontierCheckpoint)],
+) -> Result<()> {
+    let mut roots = BTreeMap::from([(0, (0, genesis.merkle_root_hex()))]);
+    let mut committed = BTreeSet::new();
+    for entry in &log.entries {
+        let patch = &entry.patch;
+        if patch
+            .principal
+            .as_ref()
+            .is_some_and(|p| p.actor_id != patch.author)
+        {
+            return Err(format!("Signer and author disagree for {}", patch.id));
+        }
+        let mut unique = BTreeSet::new();
+        for parent in &patch.parents {
+            let superseded = patch.mutates.iter().any(|op| {
+                matches!(op,
+                GraphOp::ResolveSuperposition{supersedes,..} if supersedes.contains(parent))
+            }) && state.is_some_and(|s| s.env.patch_catalog.contains_key(parent));
+            if parent == &patch.id
+                || !unique.insert(parent)
+                || (!committed.contains(parent) && !superseded)
+            {
+                return Err(format!("Invalid causal parent {parent} of {}", patch.id));
+            }
+        }
+        if patch.id.is_empty() || !committed.insert(patch.id.clone()) {
+            return Err(format!("Duplicate or empty patch ID {}", patch.id));
+        }
+    }
+    let empty = BTreeSet::new();
+    let excised = state.map_or(&empty, |s| &s.env.excised_patch_ids);
+    if let Some(s) = state {
+        if s.log_tip
+            .as_ref()
+            .is_some_and(|tip| tip != &log.tip_hash() || s.log_entry_count != log.entries.len())
+            || (s.log_tip.is_none() && s.log_entry_count != 0)
+        {
+            return Err("state.json log tip or entry count mismatch".into());
+        }
+        check_state(s, log, keys, &committed, &genesis)?;
+        let mut graph = genesis;
+        let mut batch = Vec::new();
+        let mut index = 0;
+        for entry in &log.entries {
+            if !excised.contains(&entry.patch.id) {
+                batch.push(entry.patch.clone());
+                let next = format!("F{}", index + 1);
+                if !s.frontier_tips.is_empty() {
+                    let tips = s
+                        .frontier_tips
+                        .get(&next)
+                        .ok_or_else(|| format!("Missing frontier {next}"))?;
+                    if tips.get(batch.len() - 1) != Some(&entry.patch.id) {
+                        return Err(format!("Inconsistent frontier tips at {next}"));
+                    }
+                    if batch.len() < tips.len() {
+                        continue;
+                    }
+                }
+                let result = apply_patch_set(&graph, &batch);
+                if !result.structural_conflicts.is_empty()
+                    || !result.superpositions.is_empty()
+                    || !result.causal_conflicts.is_empty()
+                {
+                    return Err(format!("Cannot replay signed frontier {next}"));
+                }
+                graph = result.graph;
+                batch.clear();
+                index += 1;
+            }
+            roots.insert(entry.index + 1, (index, graph.merkle_root_hex()));
+        }
+        if !batch.is_empty()
+            || (!s.frontier_tips.is_empty()
+                && (s.frontier_tips.len() != index + 1
+                    || !s.frontier_tips.get("F0").is_some_and(Vec::is_empty)))
+        {
+            return Err("Inconsistent state.json frontier boundaries".into());
+        }
+    }
+    for (name, cp) in manifests {
+        let hash = KetWorkspaceServer::prefix_hash(log, cp.log_entry_count, excised);
+        if cp
+            .history_hash
+            .as_ref()
+            .is_some_and(|actual| actual != &hash)
+        {
+            if name != "latest" && name != "genesis" && !excised.is_empty() {
+                continue;
+            }
+            return Err(format!("Checkpoint {name} history hash mismatch"));
+        }
+        if !roots
+            .get(&cp.log_entry_count)
+            .is_some_and(|(index, root)| *index == cp.frontier_index && *root == cp.merkle_root_hex)
+        {
+            return Err(format!("Checkpoint {name} disagrees with signed replay"));
+        }
+    }
+    Ok(())
+}
+
+fn verify_catalog_patch(patch: &CausalPatch, keys: &KeyRegistry) -> Result<()> {
+    let actor = patch
+        .principal
+        .as_ref()
+        .map_or(&patch.author, |p| &p.actor_id);
+    if actor != &patch.author
+        || !keys
+            .get(actor)
+            .is_some_and(|key| verify_patch_signature(patch, key))
+    {
+        return Err(format!("Invalid catalog signature for {}", patch.id));
+    }
+    Ok(())
+}
+
+fn check_state(
+    s: &WorkspaceState,
+    log: &PatchLogStore,
+    keys: &KeyRegistry,
+    committed: &BTreeSet<String>,
+    genesis: &SemanticGraph,
+) -> Result<()> {
+    let env = &s.env;
+    let excised = &env.excised_patch_ids;
+    if !excised.is_subset(committed) {
+        return Err("Unknown excised patch in state.json".into());
+    }
+    let finality = &s.finality;
+    if !finality.records.is_empty() {
+        for (id, record) in &finality.records {
+            if id != &record.patch_id
+                || !committed.contains(id)
+                || (record.state == FinalityState::Excised) != excised.contains(id)
+            {
+                return Err(format!("Inconsistent finality for {id}"));
+            }
+        }
+        if excised.iter().any(|id| !finality.records.contains_key(id)) {
+            return Err("Missing excision finality record".into());
+        }
+    }
+    for entry in &log.entries {
+        if env.patch_catalog.get(&entry.patch.id) != Some(&entry.patch) {
+            return Err(format!(
+                "Patch catalog disagrees with log for {}",
+                entry.patch.id
+            ));
+        }
+    }
+    for (id, patch) in &env.patch_catalog {
+        if id != &patch.id {
+            return Err(format!("Invalid catalog ID {id}"));
+        }
+        if !committed.contains(id) {
+            verify_catalog_patch(patch, keys)?;
+        }
+    }
+    let mut pending = BTreeSet::new();
+    for patch in &s.pending {
+        if !pending.insert(&patch.id)
+            || committed.contains(&patch.id)
+            || env.patch_catalog.get(&patch.id) != Some(patch)
+        {
+            return Err(format!("Inconsistent pending patch {}", patch.id));
+        }
+    }
+    if !["dev", "staging", "prod"]
+        .iter()
+        .all(|name| env.environments.contains_key(*name))
+        || !env.environments["prod"].require_human_approval
+    {
+        return Err("Invalid environment configuration or missing prod approval gate".into());
+    }
+    let mut manager = EnvironmentManager::new(genesis.clone());
+    manager.restore_persisted_state(env.clone());
+    let valid_ids = |ids: &[String]| {
+        let mut seen = BTreeSet::new();
+        ids.iter().all(|id| {
+            env.patch_catalog.contains_key(id) && !excised.contains(id) && seen.insert(id)
+        })
+    };
+    for (name, environment) in &env.environments {
+        if name != &environment.name || !valid_ids(&environment.patch_ids) {
+            return Err(format!("Inconsistent environment {name}"));
+        }
+        manager.materialize_graph(&environment.patch_ids)?;
+    }
+    for (name, preview) in &env.previews {
+        if name != &preview.slug
+            || !env.environments.contains_key(&preview.base_env)
+            || !valid_ids(&preview.patch_ids)
+            || preview.approved_by.contains(&preview.author)
+            || preview.clean != (preview.conflict_count == 0)
+        {
+            return Err(format!("Inconsistent preview {name}"));
+        }
+    }
+    Ok(())
+}
