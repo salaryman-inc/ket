@@ -8,6 +8,9 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256, Sha384};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
+use std::thread;
+
+const PARALLEL_GRAPH_BUILD_THRESHOLD: usize = 4_096;
 
 fn feed_str(h: &mut Sha256, s: &str) {
     h.update((s.len() as u64).to_be_bytes());
@@ -258,17 +261,78 @@ impl<'de> Deserialize<'de> for SemanticGraph {
 impl SemanticGraph {
     /// Bulk-construct a `SemanticGraph` with in-place index building and a single
     /// bottom-up SHA-256 Merkle hash pass over `nodes`.
+    ///
+    /// Above `PARALLEL_GRAPH_BUILD_THRESHOLD`, constructs the primary Merkle trie and
+    /// all three derived secondary indexes concurrently via `std::thread::scope`.
     pub fn new(nodes: impl IntoIterator<Item = SemanticNode>) -> Self {
-        let mut graph = Self::default();
-        for node in nodes {
-            if let Some(old) = graph.nodes.get(&node.id).cloned() {
-                graph.unindex_node(&old);
+        let list: Vec<SemanticNode> = nodes.into_iter().collect();
+        if list.len() < PARALLEL_GRAPH_BUILD_THRESHOLD {
+            let mut graph = Self::default();
+            for node in list {
+                if let Some(old) = graph.nodes.get(&node.id).cloned() {
+                    graph.unindex_node(&old);
+                }
+                graph.index_node(&node);
+                graph.nodes.insert_deferred(node.id.clone(), node);
             }
-            graph.index_node(&node);
-            graph.nodes.insert_deferred(node.id.clone(), node);
+            graph.nodes.finalize_hashes();
+            return graph;
         }
-        graph.nodes.finalize_hashes();
-        graph
+
+        let mut deduped: BTreeMap<NodeId, Arc<SemanticNode>> = BTreeMap::new();
+        for node in list {
+            deduped.insert(node.id.clone(), Arc::new(node));
+        }
+        let unique_nodes: Vec<Arc<SemanticNode>> = deduped.into_values().collect();
+        let slice = unique_nodes.as_slice();
+
+        let (mut primary, by_module, by_name, reverse_edges) = thread::scope(|scope| {
+            let h_mod = scope.spawn(|| {
+                let mut map = PersistentMap::new();
+                for n in slice {
+                    set_insert(&mut map, &n.module, &n.id);
+                }
+                map
+            });
+            let h_name = scope.spawn(|| {
+                let mut map = PersistentMap::new();
+                for n in slice {
+                    set_insert(&mut map, &n.name, &n.id);
+                }
+                map
+            });
+            let h_rev = scope.spawn(|| {
+                let mut map = PersistentMap::new();
+                for n in slice {
+                    for e in &n.edges {
+                        set_insert(&mut map, &e.to, &n.id);
+                    }
+                    for r in extract_template_refs(&n.body) {
+                        set_insert(&mut map, &r, &n.id);
+                    }
+                }
+                map
+            });
+            let mut primary = MerkleNodeMap::new();
+            for n in slice {
+                primary.insert_deferred_arc(n.id.clone(), Arc::clone(n));
+            }
+            (
+                primary,
+                h_mod.join().expect("by_module builder thread"),
+                h_name.join().expect("by_name builder thread"),
+                h_rev.join().expect("reverse_edges builder thread"),
+            )
+        });
+
+        primary.finalize_hashes();
+
+        Self {
+            nodes: primary,
+            by_module,
+            by_name,
+            reverse_edges,
+        }
     }
 
     /// Return the `O(1)` SHA-256 Merkle root hash of the entire semantic graph.

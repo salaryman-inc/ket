@@ -465,7 +465,7 @@ mod tests {
         use std::time::Instant;
 
         let total_nodes = 10_000usize;
-        let mut graph = SemanticGraph::default();
+        let mut batch = Vec::with_capacity(total_nodes);
         for i in 0..total_nodes {
             let module = format!("mod_{}", i / 50);
             let mut node = make_fn(
@@ -480,8 +480,16 @@ mod tests {
                     kind: EdgeKind::Calls,
                 });
             }
-            graph.upsert_node(node);
+            batch.push(node);
         }
+        let mut seq_graph = SemanticGraph::default();
+        for node in batch.iter().take(500) {
+            seq_graph.upsert_node(node.clone());
+        }
+        let bulk_500 = SemanticGraph::new(batch.iter().take(500).cloned());
+        assert_eq!(seq_graph.merkle_root_hex(), bulk_500.merkle_root_hex());
+
+        let graph = SemanticGraph::new(batch);
         assert_eq!(graph.nodes.len(), total_nodes);
 
         let t_clone = Instant::now();

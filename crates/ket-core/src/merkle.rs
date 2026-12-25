@@ -10,6 +10,9 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
+use std::thread;
+
+const PARALLEL_MERKLE_THRESHOLD: usize = 4_096;
 
 /// Deterministic 32-byte digest for values stored in a [`MerkleNodeMap`].
 pub trait MerkleValue {
@@ -542,15 +545,64 @@ impl<V: MerkleValue> MerkleNodeMap<V> {
         TrieNode::insert_in_place(&mut self.root, key, kh, Arc::new(value), 0, false);
     }
 
+    /// Insert an `Arc<V>` without recomputing Merkle hashes yet.
+    pub fn insert_deferred_arc(&mut self, key: String, value: Arc<V>) {
+        let kh = hash_key_merkle(&key);
+        TrieNode::insert_in_place(&mut self.root, key, kh, value, 0, false);
+    }
+
     /// Compute every leaf and branch SHA-256 Merkle hash in a single bottom-up pass.
-    pub fn finalize_hashes(&mut self) {
-        if let Some(ref mut root) = self.root {
+    /// Above `PARALLEL_MERKLE_THRESHOLD`, hashes the 16 disjoint top-level subtrees in parallel
+    /// with `std::thread::scope` (zero locks, deterministic output).
+    pub fn finalize_hashes(&mut self)
+    where
+        V: Send + Sync,
+    {
+        let Some(ref mut root) = self.root else {
+            return;
+        };
+        if root.len() < PARALLEL_MERKLE_THRESHOLD {
+            TrieNode::finalize_hashes(root);
+            return;
+        }
+        let root_mut = Arc::make_mut(root);
+        if let TrieNode::Branch {
+            children,
+            len,
+            content_hash,
+        } = root_mut
+        {
+            let workers = thread::available_parallelism()
+                .map_or(1, std::num::NonZeroUsize::get)
+                .min(16);
+            if workers <= 1 {
+                for child in children.iter_mut().flatten() {
+                    TrieNode::finalize_hashes(child);
+                }
+            } else {
+                let chunk_size = 16usize.div_ceil(workers);
+                thread::scope(|scope| {
+                    for chunk in children.chunks_mut(chunk_size) {
+                        scope.spawn(move || {
+                            for child in chunk.iter_mut().flatten() {
+                                TrieNode::finalize_hashes(child);
+                            }
+                        });
+                    }
+                });
+            }
+            *len = children.iter().flatten().map(|c| c.len()).sum();
+            *content_hash = compute_branch_hash(children);
+        } else {
             TrieNode::finalize_hashes(root);
         }
     }
 
     /// Bulk-construct a `MerkleNodeMap` in a single bottom-up hash pass.
-    pub fn from_entries(entries: impl IntoIterator<Item = (String, V)>) -> Self {
+    pub fn from_entries(entries: impl IntoIterator<Item = (String, V)>) -> Self
+    where
+        V: Send + Sync,
+    {
         let mut map = Self::new();
         for (k, v) in entries {
             map.insert_deferred(k, v);

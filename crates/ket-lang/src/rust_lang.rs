@@ -11,7 +11,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::thread;
 use std::time::Instant;
+
+const PARALLEL_FILE_THRESHOLD: usize = 16;
 
 const SKIP_DIRS: &[&str] = &["target", "node_modules", ".git", ".ket", ".svelte-kit", "dist"];
 
@@ -569,16 +572,52 @@ impl LanguageAdapter for RustLanguageAdapter {
 
     fn ingest(&self, source_dir: &Path) -> Result<LanguageIngestOutput, String> {
         let files = collect_rust_files(source_dir);
-        let mut parsed_files = Vec::new();
-        let mut global_lookup: BTreeMap<String, (NodeId, ModuleName, NodeKind)> = BTreeMap::new();
-        let mut mod_lookup: BTreeMap<String, BTreeMap<String, (NodeId, ModuleName, NodeKind)>> =
-            BTreeMap::new();
-
-        for abs in &files {
+        let parse_one = |abs: &Path| -> Result<(String, ModuleName, ParsedRustFile), String> {
             let rel = rel_posix(source_dir, abs);
             let module = file_to_rust_mod(source_dir, abs);
             let src = fs::read_to_string(abs).map_err(|e| e.to_string())?;
             let parsed = parse_rust_source(&src);
+            Ok((rel, module, parsed))
+        };
+
+        let parsed_files: Vec<(String, ModuleName, ParsedRustFile)> =
+            if files.len() >= PARALLEL_FILE_THRESHOLD {
+                let workers = thread::available_parallelism()
+                    .map_or(1, std::num::NonZeroUsize::get)
+                    .min(files.len());
+                let chunk_size = files.len().div_ceil(workers);
+                let chunk_results: Vec<Result<Vec<_>, String>> = thread::scope(|scope| {
+                    let mut handles = Vec::new();
+                    for chunk in files.chunks(chunk_size) {
+                        handles.push(scope.spawn(move || {
+                            chunk
+                                .iter()
+                                .map(|p| parse_one(p))
+                                .collect::<Result<Vec<_>, String>>()
+                        }));
+                    }
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().expect("rust parse worker"))
+                        .collect()
+                });
+                let mut combined = Vec::with_capacity(files.len());
+                for res in chunk_results {
+                    combined.extend(res?);
+                }
+                combined
+            } else {
+                files
+                    .iter()
+                    .map(|p| parse_one(p))
+                    .collect::<Result<Vec<_>, String>>()?
+            };
+
+        let mut global_lookup: BTreeMap<String, (NodeId, ModuleName, NodeKind)> = BTreeMap::new();
+        let mut mod_lookup: BTreeMap<String, BTreeMap<String, (NodeId, ModuleName, NodeKind)>> =
+            BTreeMap::new();
+
+        for (_, module, parsed) in &parsed_files {
             for item in &parsed.items {
                 let prefix = match item.kind {
                     NodeKind::Type => "ty",
@@ -594,7 +633,6 @@ impl LanguageAdapter for RustLanguageAdapter {
                     .insert(item.name.clone(), entry.clone());
                 global_lookup.insert(format!("{module}::{}", item.name), entry);
             }
-            parsed_files.push((rel, module, parsed));
         }
 
         let mut nodes = Vec::new();

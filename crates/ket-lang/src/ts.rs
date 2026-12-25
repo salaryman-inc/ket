@@ -19,7 +19,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::thread;
 use std::time::Instant;
+
+const PARALLEL_FILE_THRESHOLD: usize = 16;
 
 const SKIP_DIRS: &[&str] = &[
     "node_modules",
@@ -584,16 +587,50 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
             }
         }
 
-        let mut parsed_files = Vec::new();
-        let mut mod_lookup: BTreeMap<String, BTreeMap<String, (NodeId, ModuleName, NodeKind)>> =
-            BTreeMap::new();
-
-        for abs in &ts_files {
+        let parse_one = |abs: &Path| -> Result<(PathBuf, String, ModuleName, ParsedTsFile), String> {
             let rel = rel_posix(source_dir, abs);
             let module = file_to_ts_module(source_dir, abs);
             let src = fs::read_to_string(abs).map_err(|e| e.to_string())?;
             let parsed = parse_ts_with_oxc(&rel, &src);
+            Ok((abs.to_path_buf(), rel, module, parsed))
+        };
 
+        let parsed_files: Vec<(PathBuf, String, ModuleName, ParsedTsFile)> =
+            if ts_files.len() >= PARALLEL_FILE_THRESHOLD {
+                let workers = thread::available_parallelism()
+                    .map_or(1, std::num::NonZeroUsize::get)
+                    .min(ts_files.len());
+                let chunk_size = ts_files.len().div_ceil(workers);
+                let chunk_results: Vec<Result<Vec<_>, String>> = thread::scope(|scope| {
+                    let mut handles = Vec::new();
+                    for chunk in ts_files.chunks(chunk_size) {
+                        handles.push(scope.spawn(move || {
+                            chunk
+                                .iter()
+                                .map(|p| parse_one(p))
+                                .collect::<Result<Vec<_>, String>>()
+                        }));
+                    }
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().expect("ts parse worker"))
+                        .collect()
+                });
+                let mut combined = Vec::with_capacity(ts_files.len());
+                for res in chunk_results {
+                    combined.extend(res?);
+                }
+                combined
+            } else {
+                ts_files
+                    .iter()
+                    .map(|p| parse_one(p))
+                    .collect::<Result<Vec<_>, String>>()?
+            };
+
+        let mut mod_lookup: BTreeMap<String, BTreeMap<String, (NodeId, ModuleName, NodeKind)>> =
+            BTreeMap::new();
+        for (_, _, module, parsed) in &parsed_files {
             for d in &parsed.decls {
                 let prefix = match d.kind {
                     NodeKind::Type => "ty",
@@ -607,7 +644,6 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
                     .or_default()
                     .insert(d.name.clone(), (id, module.clone(), d.kind.clone()));
             }
-            parsed_files.push((abs.clone(), rel, module, parsed));
         }
 
         let mut nodes = Vec::new();
