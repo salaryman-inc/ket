@@ -1,0 +1,5 @@
+# Require maintainer review for CI workflows, formal spec, and dependency lockfiles.
+/.github/ @SalarymanDev
+/spec/ @SalarymanDev
+/Cargo.toml @SalarymanDev
+/Cargo.lock @SalarymanDev
