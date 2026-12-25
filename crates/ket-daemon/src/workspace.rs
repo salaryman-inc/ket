@@ -162,6 +162,65 @@ impl KetWorkspaceServer {
         Ok(server)
     }
 
+    fn commit_advanced_patches(
+        &mut self,
+        report: &ket_core::SolveReport,
+        default_env: &str,
+        trigger_patch_id: Option<&str>,
+        trigger_env: Option<&str>,
+    ) -> Result<(), String> {
+        let mut any_committed = false;
+        for pid in &report.advanced_patch_ids {
+            if self.log.entries.iter().any(|e| e.patch.id == *pid) {
+                continue;
+            }
+            let Some(landed_patch) = self
+                .repo
+                .landed_patches
+                .iter()
+                .rfind(|lp| lp.id == *pid)
+                .cloned()
+            else {
+                continue;
+            };
+            let actor_reads = self
+                .read_tracking
+                .entry(landed_patch.author.clone())
+                .or_default();
+            for op in &landed_patch.mutates {
+                actor_reads.insert(
+                    op.target_node_id().to_string(),
+                    report.new_frontier.clone(),
+                );
+            }
+            self.log.append(landed_patch.clone())?;
+            self.finality.mark_tentative(pid);
+            let env_name = if trigger_patch_id == Some(pid.as_str()) {
+                trigger_env.unwrap_or(default_env)
+            } else {
+                default_env
+            };
+            let _ = self.envs.land_in_env(env_name, landed_patch.clone());
+            if let Some(ref gid) = landed_patch.goal_id {
+                self.narrative.append(NarrativeEntry {
+                    goal_id: gid.clone(),
+                    frontier: report.new_frontier.clone(),
+                    actor_id: landed_patch.author.clone(),
+                    patch_id: pid.clone(),
+                    summary: landed_patch.intent.clone(),
+                    kind: "edit_collapsed".to_string(),
+                });
+            }
+            self.metrics.record("edit_collapsed", None, pid);
+            any_committed = true;
+        }
+        if any_committed {
+            self.sse_events
+                .push(format!("event: frontier\ndata: {}\n\n", report.new_frontier));
+        }
+        Ok(())
+    }
+
     pub fn add_deploy_webhook(&mut self, url: impl Into<String>) {
         let u = url.into();
         let mut list = self.deploy_webhook_urls.lock().unwrap();
@@ -538,8 +597,8 @@ impl KetWorkspaceServer {
                 let mut patch = CausalPatch {
                     id: patch_id.clone(),
                     author: actor_id.clone(),
-                    intent: intent.clone(),
-                    goal_id: goal_id.clone(),
+                    intent,
+                    goal_id,
                     base_frontier: effective_base_frontier,
                     parents,
                     assumes: bound.assumes,
@@ -600,35 +659,17 @@ impl KetWorkspaceServer {
                     }));
                 }
 
-                self.repo.submit_patch(patch.clone());
+                self.repo.submit_patch(patch);
                 let report = self.repo.solve(None);
                 let landed = report.advanced_patch_ids.contains(&patch_id);
-                if landed {
-                    let actor_reads = self.read_tracking.entry(actor_id.clone()).or_default();
-                    for op in &patch.mutates {
-                        actor_reads.insert(
-                            op.target_node_id().to_string(),
-                            report.new_frontier.clone(),
-                        );
-                    }
-                    self.log.append(patch.clone())?;
-                    self.finality.mark_tentative(&patch_id);
-                    let target_env = args["targetEnv"].as_str().unwrap_or("dev");
-                    let _ = self.envs.land_in_env(target_env, patch);
-                    if let Some(gid) = goal_id {
-                        self.narrative.append(NarrativeEntry {
-                            goal_id: gid,
-                            frontier: report.new_frontier.clone(),
-                            actor_id,
-                            patch_id: patch_id.clone(),
-                            summary: intent,
-                            kind: "edit_collapsed".to_string(),
-                        });
-                    }
-                    self.metrics.record("edit_collapsed", None, &patch_id);
-                    self.sse_events
-                        .push(format!("event: frontier\ndata: {}\n\n", report.new_frontier));
-                } else if !report.active_superpositions.is_empty() {
+                let target_env = args["targetEnv"].as_str().unwrap_or("dev");
+                self.commit_advanced_patches(
+                    &report,
+                    "dev",
+                    Some(patch_id.as_str()),
+                    Some(target_env),
+                )?;
+                if !landed && !report.active_superpositions.is_empty() {
                     self.metrics.record("superposition_created", None, &patch_id);
                 }
 
@@ -644,12 +685,7 @@ impl KetWorkspaceServer {
             }
             "ket_solve" => {
                 let report = self.repo.solve(None);
-                for pid in &report.advanced_patch_ids {
-                    if let Some(p) = self.repo.landed_patches.iter().find(|lp| &lp.id == pid) {
-                        let _ = self.log.append(p.clone());
-                        let _ = self.envs.land_in_env("dev", p.clone());
-                    }
-                }
+                self.commit_advanced_patches(&report, "dev", None, None)?;
                 Ok(json!({
                     "ok": true,
                     "report": report,
@@ -734,12 +770,11 @@ impl KetWorkspaceServer {
                     human_co_signed: false,
                 };
 
-                self.repo.submit_patch(synth_patch.clone());
+                self.repo.submit_patch(synth_patch);
                 let report = self.repo.solve(None);
                 let ok = report.advanced_patch_ids.contains(&synth_id);
+                self.commit_advanced_patches(&report, "dev", Some(synth_id.as_str()), Some("dev"))?;
                 if ok {
-                    self.log.append(synth_patch.clone())?;
-                    let _ = self.envs.land_in_env("dev", synth_patch);
                     self.metrics.record("superposition_resolved", None, &synth_id);
                 }
                 Ok(json!({

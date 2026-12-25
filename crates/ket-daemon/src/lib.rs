@@ -419,4 +419,50 @@ mod tests {
             .body
             .contains("return 2"));
     }
+
+    #[test]
+    fn queued_patch_advanced_by_another_actors_land_is_logged_and_survives_restart() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        fs::write(src_dir.path().join("m.ts"), "export function f() { return 0; }\n").unwrap();
+
+        let mut ws = KetWorkspaceServer::new(
+            src_dir.path(),
+            Some(store_dir.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+        let queued = ws
+            .call_tool(
+                "ket_land",
+                &json!({ "actorId": "a", "module": "m", "symbol": "f", "solve": false, "code": "export function f() { return 1; }" }),
+            )
+            .unwrap();
+        assert_eq!(queued["status"], "queued");
+
+        let immediate = ws
+            .call_tool(
+                "ket_land",
+                &json!({ "actorId": "b", "module": "m", "symbol": "g", "code": "export function g() { return 2; }" }),
+            )
+            .unwrap();
+        assert_eq!(immediate["status"], "collapsed");
+        assert_eq!(ws.log.entries.len(), 2);
+        drop(ws);
+
+        let reopened = KetWorkspaceServer::new(
+            src_dir.path(),
+            Some(store_dir.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+        assert!(reopened
+            .repo
+            .graph
+            .get_node("fn_m_f")
+            .unwrap()
+            .body
+            .contains("return 1"));
+        assert!(reopened.resolve_symbol_alias("g").is_some());
+    }
 }
