@@ -787,9 +787,13 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
             let node_id = if let Some(ex) = existing {
                 ex.id.clone()
             } else {
-                let mut h = Sha384::new();
-                h.update(format!("{}::{}", input.module, d.name).as_bytes());
-                format!("fn_{}", &hex::encode(h.finalize())[..8])
+                let prefix = match d.kind {
+                    NodeKind::Type => "ty",
+                    NodeKind::Const => "const",
+                    NodeKind::Class => "cls",
+                    _ => "fn",
+                };
+                graph.allocate_unique_id(prefix, &input.module, &d.name)
             };
 
             let (template_body, mut edges, bound) =

@@ -270,4 +270,48 @@ mod tests {
 
         daemon.stop();
     }
+
+    #[test]
+    fn reusing_an_old_name_preserves_the_renamed_node_with_distinct_id() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        fs::write(src_dir.path().join("m.ts"), "export function f() { return 0; }\n").unwrap();
+
+        let mut ws = KetWorkspaceServer::new(
+            src_dir.path(),
+            Some(store_dir.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+
+        let created = ws
+            .call_tool(
+                "ket_land",
+                &json!({ "actorId": "a", "module": "m", "symbol": "g", "code": "export function g() { return 1; }" }),
+            )
+            .unwrap();
+        assert_eq!(created["status"], "collapsed");
+        let id_first = ws.resolve_symbol_alias("g").unwrap();
+
+        let renamed = ws
+            .call_tool(
+                "ket_land",
+                &json!({ "actorId": "a", "module": "m", "symbol": "g", "code": "export function h() { return 1; }" }),
+            )
+            .unwrap();
+        assert_eq!(renamed["status"], "collapsed");
+        assert_eq!(ws.resolve_symbol_alias("h").unwrap(), id_first);
+        assert!(ws.resolve_symbol_alias("g").is_none());
+
+        let reused = ws
+            .call_tool(
+                "ket_land",
+                &json!({ "actorId": "a", "module": "m", "symbol": "g", "code": "export function g() { return 2; }" }),
+            )
+            .unwrap();
+        assert_eq!(reused["status"], "collapsed");
+        let id_second = ws.resolve_symbol_alias("g").unwrap();
+        assert_eq!(ws.resolve_symbol_alias("h").unwrap(), id_first);
+        assert_ne!(id_first, id_second);
+    }
 }

@@ -5,7 +5,6 @@ use ket_core::{
     resolve_template, Contract, GraphOp, NodeKind, ProjectedModule, SemanticGraph, SemanticNode,
     VerificationResult, VerificationTimings, Witness,
 };
-use sha2::{Digest, Sha384};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -186,9 +185,11 @@ impl LanguageAdapter for PythonLanguageAdapter {
             let node_id = if let Some(ex) = existing {
                 ex.id.clone()
             } else {
-                let mut h = Sha384::new();
-                h.update(format!("{}::{}", input.module, name).as_bytes());
-                format!("py_fn_{}", &hex::encode(h.finalize())[..8])
+                let prefix = match kind {
+                    NodeKind::Class => "py_cls",
+                    _ => "py_fn",
+                };
+                graph.allocate_unique_id(prefix, &input.module, &name)
             };
             let template = body.replacen(&format!(" {name}("), concat!(" @{", "self}("), 1);
             if let Some(ex) = existing {

@@ -6,7 +6,6 @@ use ket_core::{
     NodeKind, ProjectedModule, SemanticGraph, SemanticNode, VerificationResult, VerificationTimings,
     Witness, WitnessResult,
 };
-use sha2::{Digest, Sha384};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -726,9 +725,13 @@ impl LanguageAdapter for RustLanguageAdapter {
             let node_id = if let Some(ex) = existing {
                 ex.id.clone()
             } else {
-                let mut h = Sha384::new();
-                h.update(format!("{}::{}", input.module, item.name).as_bytes());
-                format!("rs_fn_{}", &hex::encode(h.finalize())[..8])
+                let prefix = match item.kind {
+                    NodeKind::Type => "rs_ty",
+                    NodeKind::Const => "rs_const",
+                    NodeKind::Statement => "rs_impl",
+                    _ => "rs_fn",
+                };
+                graph.allocate_unique_id(prefix, &input.module, &item.name)
             };
 
             let (template_body, edges, bound) =

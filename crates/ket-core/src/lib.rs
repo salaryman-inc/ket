@@ -933,4 +933,30 @@ mod tests {
         assert_eq!(repo.graph.get_node("fn_b").unwrap().body, "4");
         assert_eq!(report.active_superpositions.len(), 1);
     }
+
+    #[test]
+    fn add_node_rejects_existing_and_tombstoned_ids_and_allocates_unique_ids() {
+        let mut graph = SemanticGraph::new([make_fn("fn_a", "m", "a", "1")]);
+        let overwrite = GraphOp::AddNode {
+            node: make_fn("fn_a", "m", "hijacked", "2"),
+        };
+        assert!(graph.apply_op(&overwrite).is_err());
+        assert_eq!(graph.get_node("fn_a").unwrap().name, "a");
+
+        graph
+            .apply_op(&GraphOp::RemoveNode {
+                node_id: "fn_a".to_string(),
+            })
+            .unwrap();
+        assert!(graph.is_tombstoned("fn_a"));
+        assert!(graph
+            .apply_op(&GraphOp::AddNode {
+                node: make_fn("fn_a", "m", "resurrected", "3"),
+            })
+            .is_err());
+
+        let first = graph.allocate_unique_id("fn", "m", "g");
+        let second = graph.allocate_unique_id("fn", "m", "g");
+        assert_ne!(first, second);
+    }
 }

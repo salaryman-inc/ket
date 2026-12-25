@@ -7,10 +7,12 @@ use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256, Sha384};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 
 const PARALLEL_GRAPH_BUILD_THRESHOLD: usize = 4_096;
+static NEXT_NODE_UID: AtomicU64 = AtomicU64::new(1);
 
 fn feed_str(h: &mut Sha256, s: &str) {
     h.update((s.len() as u64).to_be_bytes());
@@ -226,6 +228,7 @@ pub struct SemanticGraph {
     by_module: PersistentMap<BTreeSet<NodeId>>,
     by_name: PersistentMap<BTreeSet<NodeId>>,
     reverse_edges: PersistentMap<BTreeSet<NodeId>>,
+    tombstones: PersistentMap<bool>,
 }
 
 impl PartialEq for SemanticGraph {
@@ -332,6 +335,7 @@ impl SemanticGraph {
             by_module,
             by_name,
             reverse_edges,
+            tombstones: PersistentMap::new(),
         }
     }
 
@@ -350,13 +354,41 @@ impl SemanticGraph {
         self.nodes.insert(node.id.clone(), node);
     }
 
-    /// Remove a node by ID while updating all persistent indexes in `O(deg(v) log_16 N)`.
+    /// Remove a node by ID while updating all persistent indexes and reserving its ID tombstone.
     pub fn remove_node(&mut self, id: &str) -> bool {
         let Some(old) = self.nodes.get(id).cloned() else {
             return false;
         };
         self.unindex_node(&old);
+        self.tombstones.mutate_entry(id, |slot| {
+            *slot = Some(Arc::new(true));
+        });
         self.nodes.remove(id)
+    }
+
+    /// Returns `true` if `id` was previously removed and reserved as a tombstone.
+    pub fn is_tombstoned(&self, id: &str) -> bool {
+        self.tombstones.get(id).copied().unwrap_or(false)
+    }
+
+    /// Allocate a fresh, unique opaque `NodeId` that collides with neither live nodes nor tombstones.
+    pub fn allocate_unique_id(&self, prefix: &str, module: &str, name: &str) -> NodeId {
+        loop {
+            let seq = NEXT_NODE_UID.fetch_add(1, Ordering::Relaxed);
+            let mut hasher = Sha384::new();
+            hasher.update(prefix.as_bytes());
+            hasher.update(b"::");
+            hasher.update(module.as_bytes());
+            hasher.update(b"::");
+            hasher.update(name.as_bytes());
+            hasher.update(b"::");
+            hasher.update(seq.to_be_bytes());
+            let digest = hex::encode(hasher.finalize());
+            let candidate = format!("{prefix}_{}", &digest[..12]);
+            if !self.nodes.contains_key(&candidate) && !self.is_tombstoned(&candidate) {
+                return candidate;
+            }
+        }
     }
 
     /// Append a typed edge to `from` and update the reverse-edge index incrementally.
@@ -621,6 +653,18 @@ impl SemanticGraph {
     pub fn apply_op(&mut self, op: &GraphOp) -> Result<(), String> {
         match op {
             GraphOp::AddNode { node } => {
+                if self.nodes.contains_key(&node.id) {
+                    return Err(format!(
+                        "AddNode collision: node {} already exists",
+                        node.id
+                    ));
+                }
+                if self.is_tombstoned(&node.id) {
+                    return Err(format!(
+                        "AddNode rejected: node {} was previously removed",
+                        node.id
+                    ));
+                }
                 self.upsert_node(node.clone());
                 Ok(())
             }

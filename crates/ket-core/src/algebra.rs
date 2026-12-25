@@ -199,8 +199,13 @@ pub fn apply_patch_set(base: &SemanticGraph, patches: &[CausalPatch]) -> ApplyPa
                 continue;
             }
             if let Err(err) = graph.apply_op(op) {
+                let kind = if matches!(op, GraphOp::AddNode { .. }) {
+                    StructuralConflictKind::DuplicateName
+                } else {
+                    StructuralConflictKind::MissingNode
+                };
                 structural_conflicts.push(StructuralConflict {
-                    kind: StructuralConflictKind::MissingNode,
+                    kind,
                     node_id: op.target_node_id().to_string(),
                     patch_ids: vec![p.id.clone()],
                     reason: err,
