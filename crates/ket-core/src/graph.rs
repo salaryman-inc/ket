@@ -192,23 +192,25 @@ pub fn resolve_template(
     Ok(out)
 }
 
-fn set_insert(map: &mut PersistentMap<BTreeSet<NodeId>>, key: &str, value: &str) {
+type PersistentNodeSet = PersistentMap<()>;
+
+fn set_insert(map: &mut PersistentMap<PersistentNodeSet>, key: &str, value: &str) {
     map.mutate_entry(key, |slot| {
         if let Some(arc) = slot {
-            Arc::make_mut(arc).insert(value.to_string());
+            Arc::make_mut(arc).insert_key(value);
         } else {
-            let mut set = BTreeSet::new();
-            set.insert(value.to_string());
+            let mut set = PersistentMap::new();
+            set.insert_key(value);
             *slot = Some(Arc::new(set));
         }
     });
 }
 
-fn set_remove(map: &mut PersistentMap<BTreeSet<NodeId>>, key: &str, value: &str) {
+fn set_remove(map: &mut PersistentMap<PersistentNodeSet>, key: &str, value: &str) {
     map.mutate_entry(key, |slot| {
         if let Some(arc) = slot {
             let set = Arc::make_mut(arc);
-            set.remove(value);
+            set.remove_key(value);
             if set.is_empty() {
                 *slot = None;
             }
@@ -217,17 +219,17 @@ fn set_remove(map: &mut PersistentMap<BTreeSet<NodeId>>, key: &str, value: &str)
 }
 
 /// Persistent, content-addressed `SemanticGraph` backed by a 16-way Merkle trie for `nodes`
-/// and fast non-hashed `Arc`-shared persistent tries for derived secondary indexes.
+/// and nested persistent `Arc`-shared set tries for derived secondary indexes.
 ///
-/// Cloning is `O(1)` (structural sharing), point updates are `O(deg(v) log_16 N)`,
-/// bulk construction hashes each Merkle node once bottom-up, Frontier hashing is `O(1)`,
-/// and diffing two Frontiers is `O(k log N)`.
+/// Cloning is `O(1)` (structural sharing), point updates are `O(deg(v) log_16 N)` even on
+/// shared snapshots (no full bucket clones), bulk construction hashes each Merkle node once
+/// bottom-up, Frontier hashing is `O(1)`, and diffing two Frontiers is `O(k log N)`.
 #[derive(Debug, Clone, Default)]
 pub struct SemanticGraph {
     pub nodes: MerkleNodeMap<SemanticNode>,
-    by_module: PersistentMap<BTreeSet<NodeId>>,
-    by_name: PersistentMap<BTreeSet<NodeId>>,
-    reverse_edges: PersistentMap<BTreeSet<NodeId>>,
+    by_module: PersistentMap<PersistentNodeSet>,
+    by_name: PersistentMap<PersistentNodeSet>,
+    reverse_edges: PersistentMap<PersistentNodeSet>,
     tombstones: PersistentMap<bool>,
 }
 
@@ -440,36 +442,42 @@ impl SemanticGraph {
         self.by_module.keys_sorted().into_iter().collect()
     }
 
-    /// Return all nodes belonging to `module` in `O(|module| log_16 N)` without scanning the repo.
+    /// Return all nodes belonging to `module` in deterministic sorted order.
     pub fn get_nodes_by_module(&self, module: &str) -> Vec<&SemanticNode> {
         let Some(ids) = self.by_module.get(module) else {
             return Vec::new();
         };
-        ids.iter().filter_map(|id| self.nodes.get(id)).collect()
+        ids.keys_sorted()
+            .into_iter()
+            .filter_map(|id| self.nodes.get(&id))
+            .collect()
     }
 
-    /// Lookup all nodes with symbol `name` in `O(log_16 N)` via the symbol index.
+    /// Lookup all nodes with symbol `name` in deterministic sorted order via the symbol index.
     pub fn find_by_name(&self, name: &str) -> Vec<&SemanticNode> {
         let Some(ids) = self.by_name.get(name) else {
             return Vec::new();
         };
-        ids.iter().filter_map(|id| self.nodes.get(id)).collect()
+        ids.keys_sorted()
+            .into_iter()
+            .filter_map(|id| self.nodes.get(&id))
+            .collect()
     }
 
-    /// Lookup a node by `(module, name)` in `O(log_16 N)` via the symbol index.
+    /// Lookup a node by `(module, name)` via the symbol index.
     pub fn find_by_module_and_name(&self, module: &str, name: &str) -> Option<&SemanticNode> {
-        self.by_name
-            .get(name)?
-            .iter()
-            .filter_map(|id| self.nodes.get(id))
+        let ids = self.by_name.get(name)?;
+        ids.keys_sorted()
+            .into_iter()
+            .filter_map(|id| self.nodes.get(&id))
             .find(|n| n.module == module)
     }
 
-    /// Return all node IDs referencing `target_id` via edges or `@{target_id}` templates in `O(log_16 N)`.
+    /// Return all node IDs referencing `target_id` via edges or `@{target_id}` templates.
     pub fn incoming_referrers(&self, target_id: &str) -> BTreeSet<NodeId> {
         self.reverse_edges
             .get(target_id)
-            .cloned()
+            .map(PersistentMap::keys_sorted)
             .unwrap_or_default()
     }
 
@@ -504,11 +512,11 @@ impl SemanticGraph {
         }
         while let Some(cur) = queue.pop_front() {
             if let Some(referrers) = self.reverse_edges.get(&cur) {
-                for r in referrers {
-                    if cone.insert(r.clone()) {
-                        queue.push_back(r.clone());
+                referrers.visit_keys(|r| {
+                    if cone.insert(r.to_string()) {
+                        queue.push_back(r.to_string());
                     }
-                }
+                });
             }
         }
         cone
@@ -549,7 +557,7 @@ impl SemanticGraph {
             QueryKind::ModuleNodes => self
                 .by_module
                 .get(target)
-                .map(|s| s.iter().cloned().collect())
+                .map(|s| s.keys_sorted().into_iter().collect())
                 .unwrap_or_default(),
             QueryKind::Implementors => self
                 .incoming_referrers(target)

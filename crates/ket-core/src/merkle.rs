@@ -737,6 +737,21 @@ impl<V> FastTrieNode<V> {
             }
         }
     }
+
+    fn visit_keys<'a>(&'a self, f: &mut impl FnMut(&'a str)) {
+        match self {
+            Self::Leaf { entries, .. } => {
+                for (k, _) in entries {
+                    f(k.as_str());
+                }
+            }
+            Self::Branch { children, .. } => {
+                for child in children.iter().flatten() {
+                    child.visit_keys(f);
+                }
+            }
+        }
+    }
 }
 
 impl<V: Clone> FastTrieNode<V> {
@@ -884,6 +899,31 @@ impl<V> PersistentMap<V> {
             r.collect_keys(&mut out);
         }
         out
+    }
+
+    /// Visit every stored key without allocating a temporary collection.
+    pub fn visit_keys<'a>(&'a self, mut f: impl FnMut(&'a str)) {
+        if let Some(ref r) = self.root {
+            r.visit_keys(&mut f);
+        }
+    }
+}
+
+impl PersistentMap<()> {
+    /// Insert a key into a persistent set in `O(log_16 N)` with structural sharing.
+    pub fn insert_key(&mut self, key: &str) {
+        self.mutate_entry(key, |slot| {
+            if slot.is_none() {
+                *slot = Some(Arc::new(()));
+            }
+        });
+    }
+
+    /// Remove a key from a persistent set in `O(log_16 N)` with structural sharing.
+    pub fn remove_key(&mut self, key: &str) {
+        self.mutate_entry(key, |slot| {
+            *slot = None;
+        });
     }
 }
 

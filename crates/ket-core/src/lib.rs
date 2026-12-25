@@ -1286,4 +1286,31 @@ mod tests {
         let prod = mgr.promote_preview("pv1", "prod", "human-reviewer").unwrap();
         assert_eq!(prod.patch_ids, vec!["p_direct"]);
     }
+
+    #[test]
+    fn persistent_set_indexes_preserve_snapshot_isolation_on_large_single_module() {
+        let mut nodes = Vec::with_capacity(2_000);
+        nodes.push(make_fn("fn_hub", "mono", "hub", "return 0;"));
+        for i in 0..1_999 {
+            let mut n = make_fn(&format!("fn_{i}"), "mono", &format!("f_{i}"), "return @{fn_hub};");
+            n.edges.push(Edge {
+                to: "fn_hub".to_string(),
+                kind: EdgeKind::Calls,
+            });
+            nodes.push(n);
+        }
+        let base = SemanticGraph::new(nodes);
+        let mut next = base.clone();
+        next.upsert_node(make_fn("fn_new", "mono", "brand_new", "return 1;"));
+        next.remove_node("fn_0");
+
+        assert_eq!(base.get_nodes_by_module("mono").len(), 2_000);
+        assert_eq!(next.get_nodes_by_module("mono").len(), 2_000);
+        assert!(base.get_node("fn_0").is_some());
+        assert!(next.get_node("fn_0").is_none());
+        assert!(base.get_node("fn_new").is_none());
+        assert!(next.get_node("fn_new").is_some());
+        assert_eq!(base.incoming_referrers("fn_hub").len(), 1_999);
+        assert_eq!(next.incoming_referrers("fn_hub").len(), 1_998);
+    }
 }

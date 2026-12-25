@@ -1229,4 +1229,48 @@ mod tests {
             .body
             .contains("return x + 100;"));
     }
+
+    #[test]
+    fn packed_checkpoint_hydrates_in_single_read_and_falls_back_to_objects() {
+        let store_dir = tempfile::tempdir().unwrap();
+        let store = ContentObjectStore::open(store_dir.path()).unwrap();
+        let mut nodes = Vec::new();
+        for i in 0..64 {
+            nodes.push(ket_core::SemanticNode {
+                id: format!("fn_m_{i}"),
+                module: "m".to_string(),
+                kind: ket_core::NodeKind::Function,
+                name: format!("f_{i}"),
+                language: "ts".to_string(),
+                file_path: Some("m.ts".to_string()),
+                directive: None,
+                order_rank: Some(i),
+                leading_trivia: None,
+                previous_names: vec![],
+                exported: true,
+                is_default_export: false,
+                contract: ket_core::Contract {
+                    signature: format!("export function f_{i}(): number"),
+                    behavior_tags: vec![],
+                },
+                body: format!("export function @{{self}}(): number {{ return {i}; }}"),
+                edges: vec![],
+                external_imports: vec![],
+            });
+        }
+        let graph = SemanticGraph::new(nodes);
+        let stats = store.write_checkpoint("F1", 1, 1, &graph).unwrap();
+        assert_eq!(stats.total_nodes, 64);
+        assert!(store_dir.path().join(".ket/checkpoints/latest.pack").exists());
+        assert!(store_dir.path().join(".ket/checkpoints/F1.pack").exists());
+
+        let cp = store.load_latest_checkpoint().unwrap().unwrap();
+        let hydrated_from_pack = store.hydrate_graph(&cp).unwrap();
+        assert_eq!(hydrated_from_pack.merkle_root_hex(), graph.merkle_root_hex());
+
+        fs::remove_file(store_dir.path().join(".ket/checkpoints/latest.pack")).unwrap();
+        fs::remove_file(store_dir.path().join(".ket/checkpoints/F1.pack")).unwrap();
+        let hydrated_from_blobs = store.hydrate_graph(&cp).unwrap();
+        assert_eq!(hydrated_from_blobs.merkle_root_hex(), graph.merkle_root_hex());
+    }
 }

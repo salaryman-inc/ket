@@ -1,8 +1,10 @@
-//! Content-addressed on-disk object store and Frontier checkpoints.
+//! Content-addressed on-disk object store and packed Frontier checkpoints.
 //!
 //! Deduplicates `SemanticNode` blobs by `SHA-384` under `.ket/objects/`, writes compact
-//! `FrontierCheckpoint` manifests under `.ket/checkpoints/latest.json`, supports demand-driven
-//! single-node blob reads, and enables `O(1)` cold startup without replaying from genesis.
+//! `FrontierCheckpoint` manifests plus single-file sequential `.pack` snapshots under
+//! `.ket/checkpoints/`, supports demand-driven `O(k)` single-node blob reads via
+//! `hydrate_subset`, and hydrates full checkpoints in one sequential read (`O(1)` file opens)
+//! without replaying the audit log from genesis.
 
 use ket_core::{hash_contract, ModuleName, NodeId, NodeKind, SemanticGraph, SemanticNode};
 use serde::{Deserialize, Serialize};
@@ -34,6 +36,14 @@ pub struct FrontierCheckpoint {
     pub merkle_root_hex: String,
     pub log_entry_count: usize,
     pub node_headers: BTreeMap<NodeId, NodeHeader>,
+}
+
+/// Compact single-file sequential snapshot pack avoiding `O(N)` per-blob file opens on hydration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CheckpointPack {
+    merkle_root_hex: String,
+    nodes: Vec<SemanticNode>,
 }
 
 /// Statistics returned after writing an incremental Frontier checkpoint.
@@ -96,7 +106,38 @@ impl ContentObjectStore {
         serde_json::from_slice(&raw).map_err(|e| format!("Corrupt object blob {hash}: {e}"))
     }
 
-    /// Write an incremental Frontier checkpoint, deduplicating all unchanged node blobs.
+    fn write_pack_file(
+        &self,
+        pack_name: &str,
+        merkle_root_hex: &str,
+        graph: &SemanticGraph,
+    ) -> Result<(), String> {
+        let pack = CheckpointPack {
+            merkle_root_hex: merkle_root_hex.to_string(),
+            nodes: graph.nodes.values().cloned().collect(),
+        };
+        let encoded = serde_json::to_vec(&pack).map_err(|e| e.to_string())?;
+        fs::write(self.checkpoints_dir.join(format!("{pack_name}.pack")), encoded)
+            .map_err(|e| e.to_string())
+    }
+
+    fn try_read_pack(
+        &self,
+        pack_name: &str,
+        expected_merkle_root: &str,
+    ) -> Option<Vec<SemanticNode>> {
+        let path = self.checkpoints_dir.join(format!("{pack_name}.pack"));
+        let raw = fs::read(&path).ok()?;
+        let pack: CheckpointPack = serde_json::from_slice(&raw).ok()?;
+        if pack.merkle_root_hex == expected_merkle_root {
+            Some(pack.nodes)
+        } else {
+            None
+        }
+    }
+
+    /// Write an incremental Frontier checkpoint, deduplicating unchanged blobs and writing a
+    /// single-file sequential pack for `O(1)`-file-open cold hydration.
     pub fn write_checkpoint(
         &self,
         frontier_id: &str,
@@ -145,6 +186,8 @@ impl ContentObjectStore {
             &encoded,
         )
         .map_err(|e| e.to_string())?;
+        self.write_pack_file("latest", &merkle_root_hex, graph)?;
+        self.write_pack_file(frontier_id, &merkle_root_hex, graph)?;
 
         Ok(CheckpointWriteStats {
             total_nodes: graph.nodes.len(),
@@ -154,7 +197,8 @@ impl ContentObjectStore {
         })
     }
 
-    /// Write a named checkpoint manifest (e.g., `genesis`) without overwriting `latest.json`.
+    /// Write a named checkpoint manifest (e.g., `genesis`) plus its sequential packfile without
+    /// overwriting `latest.json`.
     pub fn write_named_checkpoint(
         &self,
         name: &str,
@@ -199,6 +243,7 @@ impl ContentObjectStore {
         let encoded = serde_json::to_vec_pretty(&checkpoint).map_err(|e| e.to_string())?;
         fs::write(self.checkpoints_dir.join(format!("{name}.json")), &encoded)
             .map_err(|e| e.to_string())?;
+        self.write_pack_file(name, &merkle_root_hex, graph)?;
 
         Ok(CheckpointWriteStats {
             total_nodes: graph.nodes.len(),
@@ -224,12 +269,23 @@ impl ContentObjectStore {
         self.load_named_checkpoint("latest")
     }
 
-    /// Hydrate a full [`SemanticGraph`] from a [`FrontierCheckpoint`] and verify its Merkle root.
+    /// Hydrate a full [`SemanticGraph`] from a [`FrontierCheckpoint`] using a single-file
+    /// sequential pack when available (falling back to `.ket/objects/` blobs) and verify its
+    /// Merkle root.
     pub fn hydrate_graph(&self, checkpoint: &FrontierCheckpoint) -> Result<SemanticGraph, String> {
-        let mut nodes = Vec::with_capacity(checkpoint.node_headers.len());
-        for header in checkpoint.node_headers.values() {
-            nodes.push(self.get_node_blob(&header.blob_hash)?);
-        }
+        let packed_nodes = self
+            .try_read_pack(&checkpoint.frontier_id, &checkpoint.merkle_root_hex)
+            .or_else(|| self.try_read_pack("latest", &checkpoint.merkle_root_hex))
+            .or_else(|| self.try_read_pack("genesis", &checkpoint.merkle_root_hex));
+        let nodes = if let Some(ns) = packed_nodes {
+            ns
+        } else {
+            let mut loaded = Vec::with_capacity(checkpoint.node_headers.len());
+            for header in checkpoint.node_headers.values() {
+                loaded.push(self.get_node_blob(&header.blob_hash)?);
+            }
+            loaded
+        };
         let graph = SemanticGraph::new(nodes);
         if graph.merkle_root_hex() != checkpoint.merkle_root_hex {
             return Err(format!(
