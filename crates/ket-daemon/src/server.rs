@@ -156,7 +156,8 @@ impl KetHttpDaemon {
                     }
                     (Method::Get, "/events") => {
                         let sse = {
-                            let ws = workspace.lock().unwrap();
+                            let mut ws = workspace.lock().unwrap();
+                            let _ = ws.with_snapshot(|_| Ok(()));
                             format!(
                                 "event: connected\ndata: {{\"frontier\":\"{}\"}}\n\n{}",
                                 ws.repo.frontier_id(),

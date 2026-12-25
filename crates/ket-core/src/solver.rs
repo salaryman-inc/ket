@@ -9,6 +9,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub type VerifyFn<'a> = &'a dyn Fn(&SemanticGraph, &[Witness]) -> VerificationResult;
 
+/// Verification with the exact pre-component graph and incoming signed patches.
+pub type ComponentVerifier<'a> = &'a dyn Fn(&KetRepo, &SemanticGraph, &[Witness], &[CausalPatch]) -> VerificationResult;
+
 /// First-class causal patch DAG tracking parent ancestry and per-dimension head writers.
 ///
 /// Tracks body/contract, symbol name, and module writers so concurrency detection works across
@@ -462,6 +465,13 @@ impl KetRepo {
     /// Solve all queued pending patches component-by-component.
     /// Clean components advance immediately even if another component has a `Superposition` or `CausalConflict`.
     pub fn solve(&mut self, verifier: Option<VerifyFn<'_>>) -> SolveReport {
+        match verifier {
+            Some(check) => self.solve_with_context(Some(&|_, graph, witnesses, _| check(graph, witnesses))),
+            None => self.solve_with_context(None),
+        }
+    }
+
+    pub fn solve_with_context(&mut self, verifier: Option<ComponentVerifier<'_>>) -> SolveReport {
         let previous_frontier = self.frontier_id();
         let components = Self::partition_components(&self.graph, &self.pending_patches);
         let mut advanced_all: Vec<PatchId> = Vec::new();
@@ -889,7 +899,7 @@ impl KetRepo {
                     for p in &clean_subset {
                         combined_w.extend(p.witnesses.clone());
                     }
-                    let ver = verifier.map(|v| v(&clean_res.graph, &combined_w));
+                    let ver = verifier.map(|v| v(self, &clean_res.graph, &combined_w, &clean_subset));
                     if ver.as_ref().is_none_or(|v| v.ok) {
                         self.graph = clean_res.graph;
                         for p in &clean_subset {
@@ -955,7 +965,7 @@ impl KetRepo {
                     }
                 }
             }
-            let ver = verifier.map(|v| v(&res.graph, &targeted_witnesses));
+            let ver = verifier.map(|v| v(self, &res.graph, &targeted_witnesses, &comp));
             if let Some(ref vr) = ver {
                 if !vr.ok {
                     still_pending.extend(comp);

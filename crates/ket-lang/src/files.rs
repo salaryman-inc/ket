@@ -101,10 +101,8 @@ pub fn project_files(root: &Path) -> Result<Vec<PathBuf>, String> {
 
 pub(crate) fn source_extension(path: &Path) -> Option<String> {
     let name = path.file_name()?.to_str()?;
-    if [".d.ts", ".test.ts", ".test.tsx"]
-        .iter()
-        .any(|suffix| name.ends_with(suffix))
-    {
+    // Standalone test files stay byte-exact, including fixture imports and registration calls.
+    if name.ends_with(".d.ts") || crate::suites::standalone_test(name) {
         return None;
     }
     Some(path.extension()?.to_str()?.to_ascii_lowercase())

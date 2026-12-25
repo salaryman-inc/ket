@@ -11,6 +11,7 @@ pub mod tauri_bridge;
 pub mod ts;
 pub(crate) mod ts_scope;
 mod verification;
+pub mod suites;
 
 pub use python::PythonLanguageAdapter;
 pub use registry::{

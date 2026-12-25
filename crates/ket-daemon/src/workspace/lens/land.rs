@@ -289,6 +289,15 @@ pub fn land_human_lens(
         }
     }
     detect_moves(&mut edits, graph);
+    // Keep tests and the implementation they exercise in one signed candidate.
+    if !server.tests.runners.is_empty() && edits.len() > 1 {
+        let mut candidate = Edit::default();
+        for edit in edits.drain(..) {
+            candidate.assumes.extend(edit.assumes);
+            candidate.ops.extend(edit.ops);
+        }
+        edits.push(candidate);
+    }
     let signer = fs::read(server.store_root.join(".ket/human-key.json"))
         .ok()
         .and_then(|raw| serde_json::from_slice::<ActorKeyPair>(&raw).ok())

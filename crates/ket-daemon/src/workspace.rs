@@ -1,3 +1,6 @@
+mod probes;
+pub use probes::{finality_events, run_probe_worker, use_probe_process};
+use ket_lang::suites::TestPolicy;
 use crate::object_store::ContentObjectStore;
 use crate::transaction::{revision, Transaction};
 use crate::write_atomic;
@@ -46,6 +49,8 @@ pub struct PersistedKetConfig {
     pub human_actors: BTreeSet<String>,
     #[serde(default)]
     pub deploy_webhook_urls: Vec<String>,
+    #[serde(default)]
+    pub tests: TestPolicy,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -61,6 +66,8 @@ struct WorkspaceState {
     log_tip: Option<String>,
     #[serde(default)]
     frontier_tips: BTreeMap<FrontierId, Vec<String>>,
+    #[serde(default)]
+    finality: FinalityController,
     #[serde(default)]
     pending: Vec<CausalPatch>,
     #[serde(default)]
@@ -155,6 +162,60 @@ fn run_verifier(
     }
 }
 
+struct Checks<'a> {
+    registry: &'a LanguageRegistry,
+    custom: Option<&'a VerifierHook>,
+    tests: &'a TestPolicy,
+}
+
+impl Checks<'_> {
+    fn verify(&self, repo: &KetRepo, graph: &SemanticGraph, witnesses: &[Witness], patches: &[CausalPatch]) -> VerificationResult {
+        let mut result = run_verifier(self.registry, self.custom, graph, witnesses);
+        if result.ok {
+            if let Err(error) = self.check_tests(repo, graph, patches, &mut result) {
+                result.ok = false;
+                result.type_errors.push(error);
+            }
+        }
+        result
+    }
+
+    fn check_tests(&self, repo: &KetRepo, graph: &SemanticGraph, patches: &[CausalPatch],
+                   result: &mut VerificationResult) -> Result<(), String> {
+        let mut base = &repo.graph;
+        if self.tests.red_to_green {
+            let mut seen = BTreeSet::new();
+            for patch in patches {
+                if patch.witnesses.is_empty() && self.tests.runners.is_empty() { continue; }
+                let snapshot = repo.graph_at_frontier(&patch.base_frontier)
+                    .ok_or_else(|| format!("Missing red-to-green base {}", patch.base_frontier))?;
+                if !self.tests.runners.is_empty() {
+                    if patch.base_frontier != patches[0].base_frontier {
+                        return Err("Red-to-green requires a common suite base frontier".into());
+                    }
+                    base = snapshot;
+                }
+                for w in &patch.witnesses {
+                    if !seen.insert(&w.id) || repo.registered_witnesses.iter().any(|old| old.id == w.id) {
+                        return Err(format!("Duplicate witness id {}", w.id));
+                    }
+                    let red = run_verifier(self.registry, self.custom, snapshot, std::slice::from_ref(w));
+                    if !red.type_errors.is_empty() || !red.witness_results.iter().any(|r| {
+                        r.witness_id == w.id && !r.passed && !r.error.as_deref().is_some_and(|e|
+                            e.contains("timed out") || e.contains("unavailable"))
+                    }) {
+                        return Err(format!("Red-to-green rejected {}: already passes or no failing result on {}", w.id, patch.base_frontier));
+                    }
+                    if !result.witness_results.iter().any(|r| r.witness_id == w.id && r.passed) {
+                        return Err(format!("Missing passing result for {}", w.id));
+                    }
+                }
+            }
+        }
+        self.tests.verify_suites(self.registry, base, graph, result)
+    }
+}
+
 fn parse_witnesses_arg(args: &Value) -> Vec<Witness> {
     if let Some(arr) = args["witnesses"].as_array() {
         arr.iter()
@@ -183,6 +244,8 @@ pub struct KetWorkspaceServer {
     pub object_store: ContentObjectStore,
     pub checkpoint_replayed_from: usize,
     pub finality: FinalityController,
+    pub tests: TestPolicy,
+    wake_probes: Cell<bool>,
     pub excised_patch_ids: BTreeSet<String>,
     pub narrative: NarrativeLedger,
     pub metrics: MetricsTracker,
@@ -206,7 +269,9 @@ impl KetWorkspaceServer {
         let ket_dir = store_root.join(".ket");
         let lock = WorkspaceLock::acquire(&ket_dir)?;
         Transaction::recover(&ket_dir)?;
-        Self::load_locked(source_dir, store_root, profile, &lock)
+        let server = Self::load_locked(source_dir, store_root, profile, &lock)?;
+        server.schedule_probes();
+        Ok(server)
     }
 
     fn load_locked(
@@ -264,6 +329,8 @@ impl KetWorkspaceServer {
             object_store,
             checkpoint_replayed_from: 0,
             finality: FinalityController::default(),
+            tests: TestPolicy::default(),
+            wake_probes: Cell::new(false),
             excised_patch_ids: BTreeSet::new(),
             narrative: NarrativeLedger::default(),
             metrics,
@@ -335,7 +402,8 @@ impl KetWorkspaceServer {
         graph: &SemanticGraph,
         witnesses: &[Witness],
     ) -> VerificationResult {
-        run_verifier(&self.registry, self.custom_verifier.as_ref(), graph, witnesses)
+        Checks { registry: &self.registry, custom: self.custom_verifier.as_ref(), tests: &self.tests }
+            .verify(&self.repo, graph, witnesses, &[])
     }
 
     fn solve_repo(&mut self) -> Result<SolveReport, String> {
@@ -350,10 +418,11 @@ impl KetWorkspaceServer {
                 ));
             }
         }
-        let registry = &self.registry;
-        let custom = self.custom_verifier.as_ref();
-        let verifier = |g: &SemanticGraph, w: &[Witness]| run_verifier(registry, custom, g, w);
-        Ok(self.repo.solve(Some(&verifier)))
+        let checks = Checks { registry: &self.registry, custom: self.custom_verifier.as_ref(), tests: &self.tests };
+        Ok(self.repo.solve_with_context(Some(&|repo, graph, witnesses, patches| {
+            checks.verify(repo, graph, witnesses, patches)
+        }))
+        )
     }
 
     fn commit_advanced_patches(
@@ -400,7 +469,11 @@ impl KetWorkspaceServer {
                 }
             });
             if let Some(ms) = verified_ms {
-                self.finality.settle(pid);
+                if self.tests.probes.is_empty() {
+                    self.finality.settle(pid);
+                } else {
+                    self.wake_probes.set(true);
+                }
                 self.metrics.record("verify", Some(ms), pid);
             }
             let env_name = if trigger_patch_id == Some(pid.as_str()) {
@@ -735,7 +808,9 @@ impl KetWorkspaceServer {
             fresh.read_tracking = std::mem::take(&mut self.read_tracking);
             fresh.sse_events = std::mem::take(&mut self.sse_events);
             fresh.narrative = std::mem::take(&mut self.narrative);
-            fresh.finality = std::mem::take(&mut self.finality);
+            for (name, data) in finality_events(&self.finality, &fresh.finality) {
+                fresh.sse_events.push(format!("event: {name}\ndata: {data}\n\n"));
+            }
             *self = fresh;
         }
         Ok(lock)
@@ -802,6 +877,7 @@ impl KetWorkspaceServer {
             public_keys,
             human_actors: self.human_actors.clone(),
             deploy_webhook_urls: self.deploy_webhook_urls.lock().unwrap().clone(),
+            tests: self.tests.clone(),
         };
         let mut env_state = self.envs.export_persisted_state();
         env_state
@@ -813,6 +889,7 @@ impl KetWorkspaceServer {
             log_entry_count: self.log.entries.len(),
             log_tip: Some(self.log.tip_hash()),
             frontier_tips: self.repo.frontier_tips.clone(),
+            finality: self.finality.clone(),
             pending: self.repo.pending_patches.clone(),
             superpositions: self.repo.active_superpositions.clone(),
             conflicts: self.repo.active_causal_conflicts.clone(),
@@ -831,6 +908,9 @@ impl KetWorkspaceServer {
         tx.commit(&ket_dir)?;
         self.disk_revision.set(Some(revision(&ket_dir)?));
         self.persisted_actors.replace(cfg.public_keys.into_keys().collect());
+        if self.wake_probes.replace(false) {
+            self.schedule_probes();
+        }
         Ok(())
     }
 
@@ -866,6 +946,7 @@ impl KetWorkspaceServer {
             self.human_actors.insert(ha);
         }
         *self.deploy_webhook_urls.lock().unwrap() = cfg.deploy_webhook_urls;
+        self.tests = cfg.tests;
         Ok(())
     }
 
@@ -887,6 +968,7 @@ impl KetWorkspaceServer {
         }
         self.excised_patch_ids.clone_from(&st.env.excised_patch_ids);
         self.envs.restore_persisted_state(st.env);
+        self.finality = st.finality;
         self.patch_counter = st.patch_counter;
         self.repo.frontier_tips.extend(st.frontier_tips);
         self.repo.pending_patches = st.pending;
@@ -959,7 +1041,7 @@ impl KetWorkspaceServer {
                 json!({ "name": "ket_read", "description": "Read a semantic node by nodeId or module::name symbol alias" }),
                 json!({ "name": "ket_check", "description": "Dry-run check a plain-code edit against typechecker & capabilities" }),
                 json!({ "name": "ket_land", "description": "Prepare an edit with prepareOnly, then submit or queue it with a clientSignature over unsignedPatch" }),
-                json!({ "name": "ket_resolve", "description": "Resolve an A ⊕ B superposition with unified code" }),
+                json!({ "name": "ket_resolve", "description": "Resolve an A âŠ• B superposition with unified code" }),
             ];
         }
         vec![
@@ -968,7 +1050,7 @@ impl KetWorkspaceServer {
             json!({ "name": "ket_read", "description": "Read a node by nodeId or module::name alias" }),
             json!({ "name": "ket_edit", "description": "Prepare an edit with prepareOnly, then submit or queue it with a clientSignature over unsignedPatch" }),
             json!({ "name": "ket_solve", "description": "Solve queued patches component-by-component" }),
-            json!({ "name": "ket_resolve_superposition", "description": "Resolve an active A ⊕ B superposition" }),
+            json!({ "name": "ket_resolve_superposition", "description": "Resolve an active A âŠ• B superposition" }),
             json!({ "name": "ket_withdraw", "description": "Withdraw a pending patch" }),
             json!({ "name": "ket_story", "description": "Read intent-grouped narrative entries for a goalId" }),
             json!({ "name": "ket_envs", "description": "List dev/staging/prod environments and active preview Lenses" }),
@@ -1028,6 +1110,9 @@ impl KetWorkspaceServer {
                     "activeSuperpositions": self.repo.active_superpositions,
                     "activeCausalConflicts": self.repo.active_causal_conflicts,
                     "logIntegrity": integrity,
+                    "finality": self.finality.records,
+                    "testWitnesses": ket_lang::suites::discover_witnesses(&self.repo.graph)?
+                        .iter().map(|w| json!({"id": w.id, "targetNodes": w.target_nodes})).collect::<Vec<_>>(),
                 }))
             }
             "ket_list_nodes" => {
@@ -1188,7 +1273,7 @@ impl KetWorkspaceServer {
                     }
                 }
 
-                let dry_res = apply_patch_set(&self.repo.graph, &[dry_patch]);
+                let dry_res = apply_patch_set(&self.repo.graph, std::slice::from_ref(&dry_patch));
                 let has_conflicts = !dry_res.structural_conflicts.is_empty()
                     || !dry_res.superpositions.is_empty()
                     || !dry_res.causal_conflicts.is_empty();
@@ -1209,7 +1294,8 @@ impl KetWorkspaceServer {
                             targeted.push(w.clone());
                         }
                     }
-                    Some(self.verify_graph(&dry_res.graph, &targeted))
+                    let checks = Checks { registry: &self.registry, custom: self.custom_verifier.as_ref(), tests: &self.tests };
+                    Some(checks.verify(&self.repo, &dry_res.graph, &targeted, &[dry_patch]))
                 };
                 let ok = !has_conflicts && verification.as_ref().is_some_and(|v| v.ok);
                 Ok(json!({
@@ -1443,6 +1529,7 @@ impl KetWorkspaceServer {
                     "status": if landed { "collapsed" } else if !report.active_superpositions.is_empty() { "superposition" } else { "held" },
                     "patchId": patch_id,
                     "frontier": report.new_frontier,
+                    "finality": self.finality.records.get(&patch_id),
                     "boundSymbols": bound.bound_symbols,
                     "verification": verification,
                     "activeSuperpositions": report.active_superpositions,
@@ -1856,6 +1943,7 @@ pub fn init_ket_workspace(
         public_keys,
         human_actors,
         deploy_webhook_urls: vec![],
+        tests: TestPolicy::default(),
     };
     write_atomic(
         &config_path,

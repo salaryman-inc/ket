@@ -24,6 +24,7 @@ const SAFE_BOOTSTRAP_ENV_KEYS: &[&str] = &[
 #[derive(Debug, Clone)]
 pub struct WitnessExecOutput {
     pub success: bool,
+    pub exit_code: Option<i32>,
     pub timed_out: bool,
     pub status_desc: String,
     pub stdout: String,
@@ -96,6 +97,7 @@ pub fn run_sandboxed_witness(
     if timed_out {
         return Ok(WitnessExecOutput {
             success: false,
+            exit_code: None,
             timed_out: true,
             status_desc: format!("Witness timed out after {}ms", timeout.as_millis()),
             stdout,
@@ -106,6 +108,7 @@ pub fn run_sandboxed_witness(
     let st = status.expect("child exited");
     Ok(WitnessExecOutput {
         success: st.success(),
+        exit_code: st.code(),
         timed_out: false,
         status_desc: format!("Witness exited with status {st}"),
         stdout,

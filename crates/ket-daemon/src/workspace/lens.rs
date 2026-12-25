@@ -34,10 +34,7 @@ fn digest(bytes: impl AsRef<[u8]>) -> String {
 }
 
 fn language(rel: &str) -> Option<&'static str> {
-    if [".d.ts", ".test.ts", ".test.tsx"]
-        .iter()
-        .any(|suffix| rel.ends_with(suffix))
-    {
+    if rel.ends_with(".d.ts") || ket_lang::suites::standalone_test(rel) {
         return None;
     }
     match Path::new(rel)
