@@ -73,6 +73,8 @@ enum Commands {
     },
     /// Auto-detect languages (TS/TSX/Rust/Svelte/Python) and ingest into a `SemanticGraph`
     Ingest { dir: PathBuf },
+    /// Typecheck the projected project, including its installed dependencies
+    Check { dir: PathBuf },
     /// Export unified `SemanticGraph` to disk
     Export { src_dir: PathBuf, out_dir: PathBuf },
     /// Export verified Frontier to a Git commit
@@ -241,6 +243,15 @@ fn run(cli: Cli) -> Result<(), String> {
                 updated.len(),
                 preserved.len()
             );
+        }
+        Commands::Check { dir } => {
+            let registry = create_default_language_registry();
+            let project = registry.ingest_polyglot_repo(&dir)?;
+            let result = registry.verify_polyglot_graph(&project.graph, &[])?;
+            if !result.ok {
+                return Err(result.type_errors.join("\n"));
+            }
+            println!("Checked {}", dir.display());
         }
         Commands::Daily(command) => return daily::run(command),
         Commands::Ingest { dir } => {

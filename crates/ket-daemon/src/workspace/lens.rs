@@ -8,11 +8,10 @@ use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::Path;
 
-mod compat;
 mod land;
 mod merge;
 
-use compat::{asset_bytes, project_files, ProjectIgnores};
+use ket_lang::{asset_bytes, project_files, ProjectIgnores};
 pub use land::land_human_lens;
 
 type Hashes = BTreeMap<String, String>;

@@ -1,10 +1,10 @@
 use super::{
-    compat::asset_node, digest, language, merge, reconcile, sync_human_lens, FrontierId, Hashes,
+    digest, language, merge, reconcile, sync_human_lens, FrontierId, Hashes,
     KetWorkspaceServer, LocalLensManifest, NodeKind, SemanticGraph,
 };
 use ket_core::{Assumption, GraphOp, SemanticNode};
 use ket_crypto::ActorKeyPair;
-use ket_lang::{LanguageBindRequest, LanguageRegistry};
+use ket_lang::{asset_node, LanguageBindRequest, LanguageRegistry};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;

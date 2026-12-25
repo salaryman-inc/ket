@@ -8,15 +8,14 @@ use ket_core::{
     Witness, WitnessResult,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::thread;
 use std::time::Instant;
 
 const PARALLEL_FILE_THRESHOLD: usize = 16;
-
-const SKIP_DIRS: &[&str] = &["target", "node_modules", ".git", ".ket", ".svelte-kit", "dist"];
 
 const RUST_KEYWORDS: &[&str] = &[
     "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum",
@@ -42,33 +41,6 @@ struct ParsedRustFile {
     internal_imports: BTreeMap<String, (String, String)>,
     external_imports: Vec<ExternalImport>,
     items: Vec<ParsedRustItem>,
-}
-
-fn collect_rust_files(dir: &Path) -> Vec<PathBuf> {
-    fn walk(cur: &Path, out: &mut Vec<PathBuf>) {
-        let Ok(rd) = fs::read_dir(cur) else {
-            return;
-        };
-        for entry in rd.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if SKIP_DIRS.contains(&name.as_str()) {
-                continue;
-            }
-            let p = entry.path();
-            if p.is_dir() {
-                walk(&p, out);
-            } else if p
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("rs"))
-            {
-                out.push(p);
-            }
-        }
-    }
-    let mut out = Vec::new();
-    walk(dir, &mut out);
-    out.sort();
-    out
 }
 
 fn rel_posix(root: &Path, abs: &Path) -> String {
@@ -416,6 +388,12 @@ fn parse_rust_source(source: &str) -> ParsedRustFile {
         }
 
         if after_pub.starts_with("mod ") && raw_item.ends_with(';') {
+            pending_trivia.push(raw_item.to_owned());
+            out.external_imports.push(ExternalImport {
+                specifier: "mod".to_owned(),
+                clause: pending_trivia.join("\n"),
+                is_type_only: false,
+            });
             pending_trivia.clear();
             continue;
         }
@@ -489,11 +467,7 @@ where
             let word = &body[start..i];
             let prev_ws = body[..start].trim_end();
             let prev_char = prev_ws.as_bytes().last().copied().unwrap_or(0);
-            let prev_two = if prev_ws.len() >= 2 {
-                &prev_ws[prev_ws.len() - 2..]
-            } else {
-                prev_ws
-            };
+            let qualified = prev_ws.ends_with("::");
             let next_ws = body[i..].trim_start();
             let next_char = next_ws.as_bytes().first().copied().unwrap_or(0);
 
@@ -509,7 +483,7 @@ where
                     replaced_self = true;
                 } else if prev_char != b'.'
                     && (next_char != b':' || next_ws.starts_with("::"))
-                    && (prev_two != "::" || next_char != b':')
+                    && (!qualified || next_char != b':')
                 {
                     let rs_net = matches!(
                         word,
@@ -611,7 +585,14 @@ impl LanguageAdapter for RustLanguageAdapter {
     }
 
     fn ingest(&self, source_dir: &Path) -> Result<LanguageIngestOutput, String> {
-        let files = collect_rust_files(source_dir);
+        crate::registry::ingest_adapter(self, source_dir)
+    }
+
+    fn ingest_files(
+        &self,
+        source_dir: &Path,
+        files: &[std::path::PathBuf],
+    ) -> Result<LanguageIngestOutput, String> {
         let parse_one = |abs: &Path| -> Result<(String, ModuleName, ParsedRustFile), String> {
             let rel = rel_posix(source_dir, abs);
             let module = file_to_rust_mod(source_dir, abs);
@@ -685,18 +666,22 @@ impl LanguageAdapter for RustLanguageAdapter {
             }
             modules.insert(module.clone());
             let local_map = &mod_lookup[&module];
+            let prefix = module
+                .rsplit_once("__src__")
+                .map_or_else(String::new, |(dir, _)| format!("{dir}__src__"));
 
             for item in parsed.items {
                 let (self_id, _, _) = local_map[&item.name].clone();
-                let (template_body, edges, _) = bind_rust_body(&item.body, &self_id, &item.name, |ident| {
-                    if let Some(v) = local_map.get(ident) {
-                        return Some(v.clone());
-                    }
-                    if let Some((im, isym)) = parsed.internal_imports.get(ident) {
-                        return global_lookup.get(&format!("{im}::{isym}")).cloned();
-                    }
-                    None
-                });
+                let (template_body, edges, _) =
+                    bind_rust_body(&item.body, &self_id, &item.name, |ident| {
+                        if let Some(v) = local_map.get(ident) {
+                            return Some(v.clone());
+                        }
+                        if let Some((im, isym)) = parsed.internal_imports.get(ident) {
+                            return global_lookup.get(&format!("{prefix}{im}::{isym}")).cloned();
+                        }
+                        None
+                    });
                 total_edges += edges.len();
                 let is_tauri_cmd = item
                     .leading_trivia
@@ -731,7 +716,7 @@ impl LanguageAdapter for RustLanguageAdapter {
             }
         }
 
-        let graph = SemanticGraph::new(nodes);
+        let graph = SemanticGraph::new(nodes).with_project_root(source_dir);
         Ok(LanguageIngestOutput {
             nodes_extracted: graph.nodes.len(),
             graph,
@@ -945,7 +930,11 @@ impl LanguageAdapter for RustLanguageAdapter {
                 for e in &n.edges {
                     if let Some(target) = graph.get_node(&e.to) {
                         if target.language == "rs" && target.module != module {
-                            let rust_mod = target.module.replace("__", "::");
+                            let rust_mod = target
+                                .module
+                                .rsplit_once("__src__")
+                                .map_or(target.module.as_str(), |(_, name)| name)
+                                .replace("__", "::");
                             let line = format!("use crate::{rust_mod}::{};", target.name);
                             if seen.insert(line.clone()) {
                                 generated_imports.push(line);
@@ -990,7 +979,8 @@ impl LanguageAdapter for RustLanguageAdapter {
         fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
         let mut written = Vec::new();
         for m in self.project(graph)? {
-            let dest = out_dir.join(m.file_path.as_deref().unwrap_or(&m.file_name));
+            let dest =
+                crate::files::output_path(out_dir, m.file_path.as_deref().unwrap_or(&m.file_name))?;
             if let Some(parent) = dest.parent() {
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
@@ -1019,6 +1009,13 @@ impl LanguageAdapter for RustLanguageAdapter {
                     total_ms: 0.0,
                 },
             });
+        }
+
+        let workspace = crate::verification::Workspace::new(graph, &["Cargo.toml", "Cargo.lock"])?;
+        let files = workspace.write(&projected)?;
+        let manifests = workspace.configs(&files, "Cargo.toml");
+        if !manifests.is_empty() {
+            return verify_cargo(graph, witnesses, &workspace, &files, &manifests, t0);
         }
 
         let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
@@ -1168,4 +1165,146 @@ impl LanguageAdapter for RustLanguageAdapter {
             },
         })
     }
+}
+
+fn cargo_command(action: &str, root: &Path) -> Command {
+    let mut cmd = Command::new("cargo");
+    cmd.current_dir(root)
+        .args([action, "--workspace", "-j", "3", "--target-dir"])
+        .arg(root.join("target"));
+    if root.join("Cargo.lock").is_file() {
+        cmd.arg("--locked");
+    }
+    cmd
+}
+
+fn verify_cargo(
+    graph: &SemanticGraph,
+    witnesses: &[Witness],
+    workspace: &crate::verification::Workspace,
+    files: &[std::path::PathBuf],
+    manifests: &BTreeSet<std::path::PathBuf>,
+    start: Instant,
+) -> Result<VerificationResult, String> {
+    let mut roots = BTreeSet::new();
+    for manifest in manifests {
+        let dir = manifest.parent().ok_or("Missing Cargo manifest parent")?;
+        let locate = Command::new("cargo")
+            .current_dir(dir)
+            .args(["locate-project", "--workspace", "--message-format", "plain"])
+            .output()
+            .map_err(|e| format!("Failed to locate Cargo workspace: {e}"))?;
+        if !locate.status.success() {
+            return Err(String::from_utf8_lossy(&locate.stderr).into_owned());
+        }
+        let path = std::path::PathBuf::from(String::from_utf8_lossy(&locate.stdout).trim());
+        roots.insert(
+            path.parent()
+                .ok_or("Missing Cargo workspace root")?
+                .to_owned(),
+        );
+    }
+    let projection_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let t_type = Instant::now();
+    let mut type_errors = vec![];
+    for root in &roots {
+        let out = cargo_command("check", root)
+            .output()
+            .map_err(|e| format!("Failed to invoke cargo check: {e}"))?;
+        if !out.status.success() {
+            type_errors.push(format!(
+                "cargo check failed: {}{}",
+                String::from_utf8_lossy(&out.stderr),
+                String::from_utf8_lossy(&out.stdout)
+            ));
+        }
+    }
+    let typecheck_ms = t_type.elapsed().as_secs_f64() * 1000.0;
+    let t_wit = Instant::now();
+    let mut witness_results = vec![];
+    if type_errors.is_empty() {
+        let mut tests = vec![];
+        for (idx, witness) in witnesses.iter().enumerate() {
+            let target = witness
+                .target_nodes
+                .iter()
+                .filter_map(|id| graph.get_node(id))
+                .find(|n| n.language == "rs");
+            if target.is_none() && !witness.target_nodes.is_empty() {
+                continue;
+            }
+            let file = target
+                .and_then(|n| n.file_path.as_ref())
+                .map_or_else(|| files[0].clone(), |rel| workspace.sources.join(rel));
+            let name = format!("__ket_project_witness_{idx}");
+            let code = resolve_template(&witness.code, graph, None)?;
+            let mut src = fs::read_to_string(&file).map_err(|e| e.to_string())?;
+            let _ = writeln!(src, "\n#[cfg(test)]\n#[test]\nfn {name}() {{\n{code}\n}}");
+            fs::write(&file, src).map_err(|e| e.to_string())?;
+            tests.push((name, witness));
+        }
+        if !tests.is_empty() {
+            let mut executables = vec![];
+            for root in &roots {
+                let out = cargo_command("test", root)
+                    .args(["--no-run", "--message-format=json-render-diagnostics"])
+                    .output()
+                    .map_err(|e| e.to_string())?;
+                if !out.status.success() {
+                    type_errors.push(format!(
+                        "Cargo witness compilation failed: {}",
+                        String::from_utf8_lossy(&out.stderr)
+                    ));
+                    break;
+                }
+                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                    if let Ok(event) = serde_json::from_str::<serde_json::Value>(line) {
+                        if event["profile"]["test"] == true {
+                            if let Some(exe) = event["executable"].as_str() {
+                                executables.push(exe.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+            for (name, w) in tests {
+                let mut failure = Some(format!("Cargo did not run {name}"));
+                for exe in &executables {
+                    let run = run_sandboxed_witness(
+                        exe,
+                        &[&name, "--nocapture"],
+                        &workspace.root,
+                        DEFAULT_WITNESS_TIMEOUT,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    if !run.success {
+                        failure =
+                            Some(format!("{}: {}{}", run.status_desc, run.stdout, run.stderr));
+                        break;
+                    }
+                    if run.stdout.contains(&name) && run.stdout.contains("test result: ok") {
+                        failure = None;
+                        break;
+                    }
+                }
+                witness_results.push(WitnessResult {
+                    witness_id: w.id.clone(),
+                    description: w.description.clone(),
+                    passed: failure.is_none(),
+                    error: failure,
+                });
+            }
+        }
+    }
+    Ok(VerificationResult {
+        ok: type_errors.is_empty() && witness_results.iter().all(|w| w.passed),
+        type_errors,
+        witness_results,
+        timings: VerificationTimings {
+            projection_ms,
+            typecheck_ms,
+            witnesses_ms: t_wit.elapsed().as_secs_f64() * 1000.0,
+            total_ms: start.elapsed().as_secs_f64() * 1000.0,
+        },
+    })
 }

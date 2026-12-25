@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha512};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 #[derive(Debug, Clone)]
@@ -55,6 +55,15 @@ pub trait LanguageAdapter: Send + Sync {
     fn extensions(&self) -> &'static [&'static str];
 
     fn ingest(&self, source_dir: &Path) -> Result<LanguageIngestOutput, String>;
+    /// The registry provides the prefiltered source paths for adapters that support it.
+    fn ingest_files(
+        &self,
+        source_dir: &Path,
+        _files: &[PathBuf],
+    ) -> Result<LanguageIngestOutput, String> {
+        self.ingest(source_dir)
+    }
+
     fn bind_edit(
         &self,
         graph: &SemanticGraph,
@@ -103,18 +112,6 @@ pub fn verify_external_plugin_digest(pin: &ExternalLanguagePluginPin) -> Result<
 
 type AdapterFactory = Box<dyn Fn() -> Arc<dyn LanguageAdapter> + Send + Sync>;
 type ResourceLinker = Box<dyn Fn(&SemanticGraph) -> PolyglotResourceLinkResult + Send + Sync>;
-
-const SKIP_DIRS: &[&str] = &[
-    "node_modules",
-    ".git",
-    ".ket",
-    ".next",
-    ".svelte-kit",
-    "dist",
-    "target",
-    "__pycache__",
-    ".venv",
-];
 
 #[derive(Debug, Clone)]
 pub struct PolyglotIngestSummary {
@@ -204,36 +201,30 @@ impl LanguageRegistry {
     }
 
     pub fn detect_languages_in_dir(&self, root_dir: &Path) -> Vec<String> {
-        fn walk(dir: &Path, ext_to_lang: &BTreeMap<String, String>, found: &mut BTreeSet<String>) {
-            let Ok(rd) = fs::read_dir(dir) else {
-                return;
+        crate::project_files(root_dir)
+            .and_then(|files| self.sources_by_language(&files))
+            .map_or_else(|_| Vec::new(), |sources| sources.into_keys().collect())
+    }
+
+    fn sources_by_language(
+        &self,
+        files: &[PathBuf],
+    ) -> Result<BTreeMap<String, Vec<PathBuf>>, String> {
+        let mut by_language: BTreeMap<String, Vec<_>> = BTreeMap::new();
+        for path in files {
+            let Some(ext) = crate::files::source_extension(path) else {
+                continue;
             };
-            for entry in rd.flatten() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if SKIP_DIRS.contains(&name.as_str()) {
-                    continue;
-                }
-                let path = entry.path();
-                if path.is_dir() {
-                    walk(&path, ext_to_lang, found);
-                } else {
-                    if name.ends_with(".d.ts") || name.ends_with(".test.ts") || name.ends_with(".test.tsx") {
-                        continue;
-                    }
-                    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-                        let key = format!(".{}", ext.to_ascii_lowercase());
-                        if let Some(lang) = ext_to_lang.get(&key) {
-                            found.insert(lang.clone());
-                        }
-                    }
+            if let Some(lang) = self.ext_to_lang.get(&format!(".{ext}")) {
+                if crate::files::is_text(path)? {
+                    by_language
+                        .entry(lang.clone())
+                        .or_default()
+                        .push(path.clone());
                 }
             }
         }
-        let mut found = BTreeSet::new();
-        if root_dir.exists() {
-            walk(root_dir, &self.ext_to_lang, &mut found);
-        }
-        found.into_iter().collect()
+        Ok(by_language)
     }
 
     pub fn ingest_polyglot_repo(&self, root_dir: &Path) -> Result<PolyglotIngestSummary, String> {
@@ -254,17 +245,19 @@ impl LanguageRegistry {
             }
         }
 
-        let languages_detected = self.detect_languages_in_dir(root_dir);
+        let files = crate::project_files(root_dir)?;
+        let by_language = self.sources_by_language(&files)?;
+        let languages_detected = by_language.keys().cloned().collect();
         let mut collected_nodes = Vec::new();
         let mut files_ingested = 0;
         let mut assets_ingested = 0;
         let mut edges_resolved = 0;
         let mut loaded_adapters = Vec::new();
 
-        for lang_id in &languages_detected {
-            let adapter = self.get_adapter(lang_id)?;
+        for (lang_id, paths) in by_language {
+            let adapter = self.get_adapter(&lang_id)?;
             loaded_adapters.push(adapter.clone());
-            let out = adapter.ingest(root_dir)?;
+            let out = adapter.ingest_files(root_dir, &paths)?;
             files_ingested += out.files_ingested;
             assets_ingested += out.assets_ingested;
             edges_resolved += out.edges_resolved;
@@ -272,7 +265,10 @@ impl LanguageRegistry {
                 collected_nodes.push(node.clone());
             }
         }
-        let mut graph = SemanticGraph::new(collected_nodes);
+        let assets = unrepresented_files(root_dir, files, collected_nodes.iter())?;
+        assets_ingested += assets.len();
+        collected_nodes.extend(assets);
+        let mut graph = SemanticGraph::new(collected_nodes).with_project_root(root_dir);
 
         let mut polyglot_resources_linked = 0;
 
@@ -313,13 +309,20 @@ impl LanguageRegistry {
     ) -> Result<Vec<String>, String> {
         let mut present_langs = BTreeSet::new();
         for node in graph.nodes.values() {
-            if node.kind == NodeKind::Asset {
-                present_langs.insert("ts".to_string());
-            } else if node.kind != NodeKind::TauriCommand {
+            if !matches!(node.kind, NodeKind::Asset | NodeKind::TauriCommand) {
                 present_langs.insert(node.language.clone());
             }
         }
         let mut written = BTreeSet::new();
+        if !present_langs.contains("ts") {
+            for asset in graph
+                .nodes
+                .values()
+                .filter(|node| node.kind == NodeKind::Asset)
+            {
+                written.insert(crate::assets::write_asset(out_dir, asset)?);
+            }
+        }
         for lang in present_langs {
             if !self.factories.contains_key(&lang) {
                 continue;
@@ -349,8 +352,9 @@ impl LanguageRegistry {
         for module in &dirty_mods {
             for node in next.get_nodes_by_module(module) {
                 if node.kind == NodeKind::Asset {
-                    touched_langs.insert("ts".to_string());
-                } else if node.kind != NodeKind::TauriCommand {
+                    continue;
+                }
+                if node.kind != NodeKind::TauriCommand {
                     touched_langs.insert(node.language.clone());
                 }
                 dirty_sub.upsert_node(node.clone());
@@ -366,6 +370,11 @@ impl LanguageRegistry {
 
         fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
         let mut written = Vec::new();
+        for id in prev.diff_node_ids(next) {
+            if let Some(asset) = next.get_node(&id).filter(|n| n.kind == NodeKind::Asset) {
+                written.push(crate::assets::write_asset(out_dir, asset)?);
+            }
+        }
         for lang in touched_langs {
             if !self.factories.contains_key(&lang) {
                 continue;
@@ -375,7 +384,10 @@ impl LanguageRegistry {
                 if !dirty_mods.contains(&m.module_name) {
                     continue;
                 }
-                let dest = out_dir.join(m.file_path.as_deref().unwrap_or(&m.file_name));
+                let dest = crate::files::output_path(
+                    out_dir,
+                    m.file_path.as_deref().unwrap_or(&m.file_name),
+                )?;
                 if let Some(parent) = dest.parent() {
                     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                 }
@@ -432,4 +444,52 @@ impl LanguageRegistry {
             },
         })
     }
+}
+
+fn unrepresented_files<'a>(
+    root: &Path,
+    files: Vec<PathBuf>,
+    nodes: impl Iterator<Item = &'a SemanticNode>,
+) -> Result<Vec<SemanticNode>, String> {
+    let represented: BTreeSet<_> = nodes.filter_map(|n| n.file_path.as_deref()).collect();
+    let mut assets = Vec::new();
+    for path in files {
+        let rel = path
+            .strip_prefix(root)
+            .map_err(|e| e.to_string())?
+            .to_string_lossy()
+            .replace('\\', "/");
+        if !represented.contains(rel.as_str()) {
+            let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            assets.push(crate::asset_node(&rel, &bytes));
+        }
+    }
+    Ok(assets)
+}
+
+pub(crate) fn ingest_adapter(
+    adapter: &dyn LanguageAdapter,
+    source_dir: &Path,
+) -> Result<LanguageIngestOutput, String> {
+    let files = crate::project_files(source_dir)?;
+    let mut sources = Vec::new();
+    for path in &files {
+        if crate::files::source_extension(path).is_some_and(|ext| {
+            adapter
+                .extensions()
+                .iter()
+                .any(|e| e.trim_start_matches('.') == ext)
+        }) && crate::files::is_text(path)?
+        {
+            sources.push(path.clone());
+        }
+    }
+    let mut result = adapter.ingest_files(source_dir, &sources)?;
+    let assets = unrepresented_files(source_dir, files, result.graph.nodes.values())?;
+    result.assets_ingested = assets.len();
+    for asset in assets {
+        result.graph.upsert_node(asset);
+    }
+    result.nodes_extracted = result.graph.nodes.len();
+    Ok(result)
 }

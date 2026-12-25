@@ -53,6 +53,16 @@ cargo build --release -p ket-cli
 
 `ket serve-http` starts the shared multi-agent HTTP/SSE/MCP daemon at [127.0.0.1:4173](http://127.0.0.1:4173/). Press Ctrl+C to stop it.
 
+### Check a project
+
+Run `ket check <project-dir>` from a trusted checkout after installing its dependencies. The command checks a fresh projection of the directory. The daemon uses the same verifiers for proposed changes in `ket_check` and `ket_land`. Project build scripts and toolchains can execute code with your permissions.
+
+- TypeScript and Svelte scripts use the project's `tsconfig.json` and linked `node_modules`. ket prefers the installed TypeScript compiler. Set `KET_TSC_CMD` to override it.
+- Rust projects run `cargo check --workspace` with `--locked` when a lockfile exists. Standalone Rust fixtures still use `rustc`.
+- Python checks use the project's `.venv` for compilation, top-level package discovery and witnesses. Use `KET_PYTHON_CMD` for an interpreter managed elsewhere.
+
+Nested `.gitignore` and `.ketignore` files use Git-style patterns. Within each directory ket reads `.ketignore` last. It always skips `.git`, `.ket`, `.ket-lens`, `node_modules`, `target`, `.venv`, common generated directories and symlinks. Other files, including lockfiles and images, pass through as assets. Checkpoints deduplicate binary files and assets of at least 1 MiB by SHA-384 digest.
+
 ### Human IDE workflow
 
 Run `ket init` once at the project root. It captures the initial graph and file hashes without overwriting your sources. Keep `.ket/` (including your private key) and `.ket-lens/` out of Git. The following commands work from any subdirectory.

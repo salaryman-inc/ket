@@ -198,7 +198,9 @@ impl KetWorkspaceServer {
 
         let genesis_graph = if let Some(genesis_cp) = object_store.load_named_checkpoint("genesis")?
         {
-            object_store.hydrate_graph(&genesis_cp)?
+            object_store
+                .hydrate_graph(&genesis_cp)?
+                .with_project_root(&source_dir)
         } else {
             let ingested = registry.ingest_polyglot_repo(&source_dir)?;
             let _ = object_store.write_named_checkpoint("genesis", "F0", 0, 0, &ingested.graph)?;
@@ -208,7 +210,9 @@ impl KetWorkspaceServer {
         let (working_graph, init_frontier_index, replay_from) =
             if let Some(cp) = object_store.load_latest_checkpoint()? {
                 if cp.log_entry_count <= log.entries.len() {
-                    let hydrated = object_store.hydrate_graph(&cp)?;
+                    let hydrated = object_store
+                        .hydrate_graph(&cp)?
+                        .with_project_root(&source_dir);
                     (hydrated, cp.frontier_index, cp.log_entry_count)
                 } else {
                     (genesis_graph.clone(), 0, 0)
