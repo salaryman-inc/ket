@@ -1,0 +1,338 @@
+import KetSpec.Model
+
+namespace KetSpec
+
+structure CapabilityPolicy where
+  allowedNodes : List NodeID
+  allowNewNetworkEffect : Bool
+  allowNewDbEffect : Bool
+  protectedWitnesses : List WitnessID
+  deriving DecidableEq, Repr, BEq
+
+inductive AuthDecision where
+  | allowed
+  | deniedOutOfScopeNode (nodeId : NodeID)
+  | deniedEscalationRequired (reason : String)
+  | deniedProtectedWitness (witnessId : WitnessID)
+  deriving DecidableEq, Repr, BEq
+
+def opEdges : GraphOp → List Edge
+  | .addNode node => node.edges
+  | .mutateBody _ _ edges => edges
+  | .changeContract _ _ _ edges => edges
+  | _ => []
+
+def introducesEffect (p : SignedPatch) (kind : EdgeKind) : Bool :=
+  p.mutates.any (fun op => (opEdges op).any (fun e => e.kind == kind))
+
+def dropsProtectedWitness (pol : CapabilityPolicy) (p : SignedPatch) : Bool :=
+  p.removedWitnesses.any (fun w => pol.protectedWitnesses.contains w)
+
+def allOpsInScope (pol : CapabilityPolicy) (p : SignedPatch) : Bool :=
+  p.mutates.all (fun op => pol.allowedNodes.contains (opTargetNodeId op))
+
+/--
+  Deterministic Capability & Effect-Escalation Gate enforced by the Frontier Resolver
+  BEFORE projection, compilation, or witness execution.
+-/
+def authorizePatch (pol : CapabilityPolicy) (p : SignedPatch) : AuthDecision :=
+  if !allOpsInScope pol p then
+    match p.mutates.find? (fun op => !pol.allowedNodes.contains (opTargetNodeId op)) with
+    | some badOp => .deniedOutOfScopeNode (opTargetNodeId badOp)
+    | none => .deniedEscalationRequired "out_of_scope"
+  else if !pol.allowNewNetworkEffect && !p.humanCoSigned && introducesEffect p .effect_net then
+    .deniedEscalationRequired "new_network_effect_requires_human_cosign"
+  else if !pol.allowNewDbEffect && !p.humanCoSigned && introducesEffect p .effect_db then
+    .deniedEscalationRequired "new_db_effect_requires_human_cosign"
+  else if !p.humanCoSigned && dropsProtectedWitness pol p then
+    match p.removedWitnesses.find? (fun w => pol.protectedWitnesses.contains w) with
+    | some w => .deniedProtectedWitness w
+    | none => .deniedEscalationRequired "protected_witness"
+  else
+    .allowed
+
+/-- Theorem 5: An authorized patch NEVER mutates a NodeID outside the policy's allowed scope. -/
+theorem admit_implies_node_authorized (pol : CapabilityPolicy) (p : SignedPatch)
+    (h : authorizePatch pol p = .allowed) :
+    ∀ op ∈ p.mutates, opTargetNodeId op ∈ pol.allowedNodes := by
+  intro op hop
+  unfold authorizePatch at h
+  by_cases hscope : allOpsInScope pol p = true
+  · unfold allOpsInScope at hscope
+    rw [List.all_eq_true] at hscope
+    exact List.mem_of_elem_eq_true (hscope op hop)
+  · have hfalse : allOpsInScope pol p = false := Bool.eq_false_iff.mpr hscope
+    simp only [hfalse, Bool.not_false, ↓reduceIte] at h
+    split at h <;> cases h
+
+/-- Theorem 6: Without human co-signature, no patch can introduce an unauthorized `effect_net` edge. -/
+theorem admit_blocks_unauthorized_network_exfil (pol : CapabilityPolicy) (p : SignedPatch)
+    (hNoNet : pol.allowNewNetworkEffect = false)
+    (hNoHuman : p.humanCoSigned = false)
+    (hHasNet : introducesEffect p .effect_net = true) :
+    authorizePatch pol p ≠ .allowed := by
+  intro h
+  unfold authorizePatch at h
+  by_cases hscope : allOpsInScope pol p = true
+  · simp [hscope, hNoNet, hNoHuman, hHasNet] at h
+  · have hfalse : allOpsInScope pol p = false := Bool.eq_false_iff.mpr hscope
+    simp only [hfalse, Bool.not_false, ↓reduceIte] at h
+    split at h <;> cases h
+
+/-- Theorem 7: Without human co-signature, no agent can remove or weaken a protected Frontier witness. -/
+theorem admit_protects_frontier_witnesses (pol : CapabilityPolicy) (p : SignedPatch)
+    (hNoHuman : p.humanCoSigned = false)
+    (hDrops : dropsProtectedWitness pol p = true) :
+    authorizePatch pol p ≠ .allowed := by
+  intro h
+  unfold authorizePatch at h
+  split at h
+  · split at h <;> cases h
+  · split at h
+    · cases h
+    · split at h
+      · cases h
+      · split at h
+        · split at h <;> cases h
+        · rename_i hNotDrop
+          have hDropTrue : (!p.humanCoSigned && dropsProtectedWitness pol p) = true := by
+            simp [hNoHuman, hDrops]
+          exact hNotDrop hDropTrue
+
+-- ============================================================================
+-- Post-Compromise Causal Taint Tracing & Malicious Excision (M / T / C)
+-- ============================================================================
+
+def patchWrittenNodes (p : SignedPatch) : List NodeID :=
+  p.mutates.map opTargetNodeId
+
+def taintedNodesFrom (log : List SignedPatch) (taintedIds : List PatchID) : List NodeID :=
+  (log.filter (fun p => taintedIds.contains p.id)).flatMap patchWrittenNodes
+
+def patchDependsOnTaint (log : List SignedPatch) (taintedIds : List PatchID)
+    (p : SignedPatch) : Bool :=
+  let badNodes := taintedNodesFrom log taintedIds
+  p.parents.any (fun pid => taintedIds.contains pid) ||
+  p.supersedes.any (fun sid => taintedIds.contains sid) ||
+  p.readDeps.any (fun nid => badNodes.contains nid)
+
+def taintStep (log : List SignedPatch) (current : List PatchID) : List PatchID :=
+  let newlyTainted :=
+    (log.filter (fun p =>
+      !current.contains p.id && patchDependsOnTaint log current p)).map (·.id)
+  current ++ newlyTainted
+
+def iterateTaint (log : List SignedPatch) : Nat → List PatchID → List PatchID
+  | 0, acc => acc
+  | n + 1, acc => iterateTaint log n (taintStep log acc)
+
+/-- Full causal taint closure starting from all patches authored by `badActor`. -/
+def taintClosure (log : List SignedPatch) (badActor : ActorID) : List PatchID :=
+  let seeds := (log.filter (fun p => p.principal.actorId == badActor)).map (·.id)
+  iterateTaint log log.length seeds
+
+structure ExcisionPartition where
+  malicious : List SignedPatch
+  tainted : List SignedPatch
+  clean : List SignedPatch
+  deriving DecidableEq, Repr, BEq
+
+def partitionForExcision (log : List SignedPatch) (badActor : ActorID) : ExcisionPartition :=
+  let closure := taintClosure log badActor
+  {
+    malicious := log.filter (fun p => p.principal.actorId == badActor)
+    tainted := log.filter (fun p => p.principal.actorId != badActor && closure.contains p.id)
+    clean := log.filter (fun p => p.principal.actorId != badActor && !closure.contains p.id)
+  }
+
+private theorem mem_taintStep_of_mem (log : List SignedPatch) (acc : List PatchID) (x : PatchID)
+    (hx : x ∈ acc) : x ∈ taintStep log acc := by
+  unfold taintStep
+  exact List.mem_append_left _ hx
+
+private theorem mem_iterateTaint_of_mem (log : List SignedPatch) :
+    ∀ n acc x, x ∈ acc → x ∈ iterateTaint log n acc
+  | 0, _, _, hx => hx
+  | n + 1, acc, x, hx =>
+    mem_iterateTaint_of_mem log n (taintStep log acc) x (mem_taintStep_of_mem log acc x hx)
+
+/-- Theorem 8: Every patch authored by the compromised actor is guaranteed to be in `taintClosure`. -/
+theorem taint_contains_all_malicious (log : List SignedPatch) (badActor : ActorID)
+    (p : SignedPatch) (hIn : p ∈ log) (hBad : p.principal.actorId = badActor) :
+    p.id ∈ taintClosure log badActor := by
+  unfold taintClosure
+  apply mem_iterateTaint_of_mem
+  rw [List.mem_map]
+  refine ⟨p, ?_, rfl⟩
+  rw [List.mem_filter]
+  exact ⟨hIn, by simp [hBad]⟩
+
+/-- Theorem 9: Surviving clean patches `C` are strictly disjoint from the taint closure `M ∪ T`. -/
+theorem excision_clean_disjoint_from_taint (log : List SignedPatch) (badActor : ActorID)
+    (p : SignedPatch) (hClean : p ∈ (partitionForExcision log badActor).clean) :
+    p.id ∉ taintClosure log badActor := by
+  unfold partitionForExcision at hClean
+  rw [List.mem_filter] at hClean
+  have hAnd := hClean.2
+  rw [Bool.and_eq_true] at hAnd
+  have hNotContains : (taintClosure log badActor).contains p.id = false := by
+    have h2 := hAnd.2
+    cases hc : (taintClosure log badActor).contains p.id <;> simp_all
+  intro hMem
+  have hElem : (taintClosure log badActor).contains p.id = true := List.elem_eq_true_of_mem hMem
+  rw [hNotContains] at hElem
+  cases hElem
+
+/-- Theorem 10: Every patch in the immutable log is accounted for in Malicious (M), Tainted (T), or Clean (C). -/
+theorem excision_complete_partition (log : List SignedPatch) (badActor : ActorID)
+    (p : SignedPatch) (hIn : p ∈ log) :
+    p ∈ (partitionForExcision log badActor).malicious ∨
+    p ∈ (partitionForExcision log badActor).tainted ∨
+    p ∈ (partitionForExcision log badActor).clean := by
+  unfold partitionForExcision
+  by_cases hBad : (p.principal.actorId == badActor) = true
+  · left
+    exact List.mem_filter.mpr ⟨hIn, hBad⟩
+  · have hNotBad : (p.principal.actorId != badActor) = true := by
+      simp [bne, Bool.eq_false_iff.mpr hBad]
+    by_cases hTaint : (taintClosure log badActor).contains p.id = true
+    · right; left
+      exact List.mem_filter.mpr ⟨hIn, by rw [hNotBad, hTaint]; rfl⟩
+    · right; right
+      have hNotTaint : (taintClosure log badActor).contains p.id = false :=
+        Bool.eq_false_iff.mpr hTaint
+      exact List.mem_filter.mpr ⟨hIn, by rw [hNotBad, hNotTaint]; rfl⟩
+
+-- ============================================================================
+-- Fixed-Point Completeness of Taint Closure (Zero Escaped Tainted Patches!)
+-- ============================================================================
+
+private def untaintedCount (log : List SignedPatch) (acc : List PatchID) : Nat :=
+  (log.filter (fun p => !acc.contains p.id)).length
+
+private theorem length_filter_le_of_imp {α : Type} (xs : List α) (p q : α → Bool)
+    (himp : ∀ x ∈ xs, p x = true → q x = true) :
+    (xs.filter p).length ≤ (xs.filter q).length := by
+  induction xs with
+  | nil => simp
+  | cons y ys ih =>
+    have hys := ih (fun z hz => himp z (List.mem_cons_of_mem y hz))
+    cases hp : p y <;> cases hq : q y <;> simp [hp, hq] <;> try omega
+    have hbad := himp y (by simp) hp
+    rw [hq] at hbad; cases hbad
+
+private theorem length_filter_lt_of_imp_and_witness {α : Type} (l : List α)
+    (p q : α → Bool)
+    (himp : ∀ x ∈ l, p x = true → q x = true)
+    (w : α) (hwMem : w ∈ l) (hwQ : q w = true) (hwNotP : p w = false) :
+    (l.filter p).length < (l.filter q).length := by
+  induction l with
+  | nil => cases hwMem
+  | cons hd tl ih =>
+    have himpTl : ∀ x ∈ tl, p x = true → q x = true :=
+      fun x hx => himp x (List.mem_cons_of_mem hd hx)
+    cases hwMem with
+    | head =>
+      have hle := length_filter_le_of_imp tl p q himpTl
+      simp [hwNotP, hwQ]
+      omega
+    | tail _ htl =>
+      have hRec := ih himpTl htl
+      cases hp : p hd <;> cases hq : q hd <;> simp [hp, hq] <;> try omega
+      have hbad := himp hd (by simp) hp
+      rw [hq] at hbad; cases hbad
+
+private theorem iterateTaint_stationary_of_step_eq (log : List SignedPatch) :
+    ∀ n acc, taintStep log acc = acc → iterateTaint log n acc = acc
+  | 0, _, _ => rfl
+  | n + 1, acc, hfix => by
+    simp only [iterateTaint, hfix]
+    exact iterateTaint_stationary_of_step_eq log n acc hfix
+
+private theorem taintStep_strict_decrease_or_fixed (log : List SignedPatch) (acc : List PatchID) :
+    taintStep log acc = acc ∨ untaintedCount log (taintStep log acc) < untaintedCount log acc := by
+  unfold taintStep
+  cases hN : log.filter (fun p => !acc.contains p.id && patchDependsOnTaint log acc p) with
+  | nil =>
+    left
+    simp
+  | cons w rest =>
+    right
+    have hwInFilter : w ∈ log.filter (fun p => !acc.contains p.id && patchDependsOnTaint log acc p) := by
+      rw [hN]; exact List.mem_cons_self
+    rw [List.mem_filter] at hwInFilter
+    have hwInLog : w ∈ log := hwInFilter.1
+    have hwAnd := hwInFilter.2
+    rw [Bool.and_eq_true] at hwAnd
+    have hwNotAcc : (!acc.contains w.id) = true := hwAnd.1
+    have hwInStep : w.id ∈ acc ++ (w :: rest).map (·.id) := by
+      apply List.mem_append_right
+      exact List.mem_cons_self
+    have hwInStepBool : (acc ++ (w :: rest).map (·.id)).contains w.id = true :=
+      List.elem_eq_true_of_mem hwInStep
+    unfold untaintedCount
+    apply length_filter_lt_of_imp_and_witness log
+      (fun p => !(acc ++ (w :: rest).map (·.id)).contains p.id)
+      (fun p => !acc.contains p.id)
+    · intro x _ hx
+      cases hc : acc.contains x.id
+      · rfl
+      · have hMemAcc : x.id ∈ acc := List.mem_of_elem_eq_true hc
+        have hMemApp : x.id ∈ acc ++ (w :: rest).map (·.id) := List.mem_append_left _ hMemAcc
+        have hAppTrue : (acc ++ (w :: rest).map (·.id)).contains x.id = true :=
+          List.elem_eq_true_of_mem hMemApp
+        rw [hAppTrue] at hx
+        cases hx
+    · exact hwInLog
+    · exact hwNotAcc
+    · simp
+
+private theorem iterateTaint_reaches_fixed_point (log : List SignedPatch) :
+    ∀ n acc, untaintedCount log acc ≤ n →
+      taintStep log (iterateTaint log n acc) = iterateTaint log n acc
+  | 0, acc, hle => by
+    rcases taintStep_strict_decrease_or_fixed log acc with hfix | hlt
+    · exact hfix
+    · omega
+  | n + 1, acc, hle => by
+    rcases taintStep_strict_decrease_or_fixed log acc with hfix | hlt
+    · simp only [iterateTaint, hfix]
+      rw [iterateTaint_stationary_of_step_eq log n acc hfix]
+      exact hfix
+    · simp only [iterateTaint]
+      apply iterateTaint_reaches_fixed_point log n (taintStep log acc)
+      omega
+
+/-- Theorem 16: `taintClosure` is a true fixed point of `taintStep`. -/
+theorem taintClosure_fixed_point (log : List SignedPatch) (badActor : ActorID) :
+    taintStep log (taintClosure log badActor) = taintClosure log badActor := by
+  unfold taintClosure
+  apply iterateTaint_reaches_fixed_point
+  unfold untaintedCount
+  exact List.length_filter_le _ _
+
+/--
+  Theorem 17 (Transitive Taint-Closure Completeness):
+  For EVERY patch `p ∈ log`, if `p` depends on any tainted parent, tainted superposition
+  variant, or reads any node written by a tainted patch, then `p` is GUARANTEED to be in
+  `taintClosure log badActor` (zero tainted patches can ever escape into `clean`!).
+-/
+theorem taintClosure_closed_under_deps (log : List SignedPatch) (badActor : ActorID)
+    (p : SignedPatch) (hIn : p ∈ log)
+    (hDep : patchDependsOnTaint log (taintClosure log badActor) p = true) :
+    p.id ∈ taintClosure log badActor := by
+  by_cases hMem : (taintClosure log badActor).contains p.id = true
+  · exact List.mem_of_elem_eq_true hMem
+  · have hFalse : (taintClosure log badActor).contains p.id = false := Bool.eq_false_iff.mpr hMem
+    have hFix := taintClosure_fixed_point log badActor
+    have hInNew : p.id ∈ taintStep log (taintClosure log badActor) := by
+      unfold taintStep
+      apply List.mem_append_right
+      rw [List.mem_map]
+      refine ⟨p, ?_, rfl⟩
+      rw [List.mem_filter]
+      exact ⟨hIn, by rw [hFalse, hDep]; rfl⟩
+    rw [hFix] at hInNew
+    exact hInNew
+
+end KetSpec

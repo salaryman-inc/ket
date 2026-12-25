@@ -1,0 +1,310 @@
+import KetSpec.Model
+
+namespace KetSpec
+
+/--
+  Mathematical commutation relation for two concurrent (non-ancestor) graph operations.
+  Matches `classifyOpPair` in the TypeScript implementation (`src/core/algebra.ts`).
+-/
+def classifyOpPair (a b : GraphOp) : PairRelation :=
+  if opTargetNodeId a ≠ opTargetNodeId b then
+    match a, b with
+    | .addNode nA, .addNode nB =>
+      if nA.moduleName = nB.moduleName ∧ nA.name = nB.name then
+        .structuralConflict
+      else
+        .commutes
+    | _, _ => .commutes
+  else
+    match a, b with
+    | .removeNode _, .removeNode _ => .commutes
+    | .renameSymbol _ n1, .renameSymbol _ n2 =>
+      if n1 = n2 then .commutes else .structuralConflict
+    | .moveNode _ m1, .moveNode _ m2 =>
+      if m1 = m2 then .commutes else .structuralConflict
+    | .renameSymbol _ _, .moveNode _ _ => .commutes
+    | .moveNode _ _, .renameSymbol _ _ => .commutes
+    | .renameSymbol _ _, .mutateBody _ _ _ => .commutes
+    | .mutateBody _ _ _, .renameSymbol _ _ => .commutes
+    | .renameSymbol _ _, .changeContract _ _ _ _ => .commutes
+    | .changeContract _ _ _ _, .renameSymbol _ _ => .commutes
+    | .moveNode _ _, .mutateBody _ _ _ => .commutes
+    | .mutateBody _ _ _, .moveNode _ _ => .commutes
+    | .moveNode _ _, .changeContract _ _ _ _ => .commutes
+    | .changeContract _ _ _ _, .moveNode _ _ => .commutes
+    | .mutateBody _ _ _, .mutateBody _ _ _ => .superposition
+    | .mutateBody _ _ _, .changeContract _ _ _ _ => .superposition
+    | .changeContract _ _ _ _, .mutateBody _ _ _ => .superposition
+    | .changeContract _ _ _ _, .changeContract _ _ _ _ => .superposition
+    | _, _ => .structuralConflict
+
+/-- Theorem 1: The commutation / superposition / conflict classification is strictly symmetric. -/
+theorem classifyOpPair_symm (a b : GraphOp) :
+    classifyOpPair a b = classifyOpPair b a := by
+  unfold classifyOpPair
+  by_cases hne : opTargetNodeId a ≠ opTargetNodeId b
+  · have hne' : opTargetNodeId b ≠ opTargetNodeId a := fun h => hne h.symm
+    rw [ite_eq_left_of_eq_true _ _ (eq_true hne), ite_eq_left_of_eq_true _ _ (eq_true hne')]
+    cases a <;> cases b <;> try rfl
+    rename_i nA nB
+    by_cases hm : nA.moduleName = nB.moduleName
+    · by_cases hn : nA.name = nB.name
+      · simp [hm, hn]
+      · have hn' : nB.name ≠ nA.name := fun h => hn h.symm
+        simp [hm, hn, hn']
+    · have hm' : nB.moduleName ≠ nA.moduleName := fun h => hm h.symm
+      simp [hm, hm']
+  · have heq : opTargetNodeId a = opTargetNodeId b := Classical.not_not.mp hne
+    have hne' : ¬ (opTargetNodeId b ≠ opTargetNodeId a) := by simp [heq]
+    rw [ite_eq_right_of_eq_false _ _ (eq_false hne), ite_eq_right_of_eq_false _ _ (eq_false hne')]
+    cases a <;> cases b <;> try rfl
+    · rename_i _ n1 _ n2
+      by_cases h : n1 = n2
+      · simp [h]
+      · have h' : n2 ≠ n1 := fun e => h e.symm
+        simp [h, h']
+    · rename_i _ m1 _ m2
+      by_cases h : m1 = m2
+      · simp [h]
+      · have h' : m2 ≠ m1 := fun e => h e.symm
+        simp [h, h']
+
+/-- Pure single-operation transition on a SemanticGraph. -/
+def applyOp (g : SemanticGraph) : GraphOp → SemanticGraph
+  | .addNode node =>
+    g.set node.id (some node)
+  | .removeNode id =>
+    g.set id none
+  | .mutateBody id newBody newEdges =>
+    match g.nodes id with
+    | some node => g.set id (some { node with body := newBody, edges := newEdges })
+    | none => g
+  | .changeContract id newContract newBody newEdges =>
+    match g.nodes id with
+    | some node =>
+      g.set id (some { node with contract := newContract, body := newBody, edges := newEdges })
+    | none => g
+  | .renameSymbol id newName =>
+    match g.nodes id with
+    | some node => g.set id (some { node with name := newName })
+    | none => g
+  | .moveNode id targetMod =>
+    match g.nodes id with
+    | some node => g.set id (some { node with moduleName := targetMod })
+    | none => g
+
+private def opNextVal (cur : Option SemanticNode) : GraphOp → Option SemanticNode
+  | .addNode node => some node
+  | .removeNode _ => none
+  | .mutateBody _ newBody newEdges =>
+    cur.map (fun node => { node with body := newBody, edges := newEdges })
+  | .changeContract _ newContract newBody newEdges =>
+    cur.map (fun node => { node with contract := newContract, body := newBody, edges := newEdges })
+  | .renameSymbol _ newName =>
+    cur.map (fun node => { node with name := newName })
+  | .moveNode _ targetMod =>
+    cur.map (fun node => { node with moduleName := targetMod })
+
+private theorem set_same_none (g : SemanticGraph) (k : NodeID) (h : g.nodes k = none) :
+    g.set k none = g := by
+  apply SemanticGraph.ext
+  intro id
+  by_cases heq : id = k
+  · subst heq; simp [SemanticGraph.set, h]
+  · simp [SemanticGraph.set, heq]
+
+private theorem applyOp_eq_set (g : SemanticGraph) (op : GraphOp) :
+    applyOp g op = g.set (opTargetNodeId op) (opNextVal (g.nodes (opTargetNodeId op)) op) := by
+  cases op with
+  | addNode node => rfl
+  | removeNode id => rfl
+  | mutateBody id b e =>
+    simp only [applyOp, opTargetNodeId, opNextVal]
+    cases h : g.nodes id with
+    | none => simp [set_same_none g id h]
+    | some node => rfl
+  | changeContract id c b e =>
+    simp only [applyOp, opTargetNodeId, opNextVal]
+    cases h : g.nodes id with
+    | none => simp [set_same_none g id h]
+    | some node => rfl
+  | renameSymbol id n =>
+    simp only [applyOp, opTargetNodeId, opNextVal]
+    cases h : g.nodes id with
+    | none => simp [set_same_none g id h]
+    | some node => rfl
+  | moveNode id m =>
+    simp only [applyOp, opTargetNodeId, opNextVal]
+    cases h : g.nodes id with
+    | none => simp [set_same_none g id h]
+    | some node => rfl
+
+private theorem set_set_same (g : SemanticGraph) (k : NodeID)
+    (v1 v2 : Option SemanticNode) :
+    (g.set k v1).set k v2 = g.set k v2 := by
+  apply SemanticGraph.ext
+  intro id
+  by_cases h : id = k <;> simp [SemanticGraph.set, h]
+
+/--
+  Theorem 2 (Crown Jewel — Order-Independent Patch Confluence):
+  For ANY SemanticGraph `g` and ANY two operations `a, b` with `classifyOpPair a b = .commutes`,
+  applying `a` then `b` yields the EXACT same SemanticGraph as applying `b` then `a`!
+-/
+theorem applyOp_commutes (g : SemanticGraph) (a b : GraphOp)
+    (hcomm : classifyOpPair a b = .commutes) :
+    applyOp (applyOp g a) b = applyOp (applyOp g b) a := by
+  by_cases hne : opTargetNodeId a ≠ opTargetNodeId b
+  · -- Distinct target NodeIDs: reads and writes are completely disjoint!
+    have hne' : opTargetNodeId b ≠ opTargetNodeId a := fun h => hne h.symm
+    rw [applyOp_eq_set g a, applyOp_eq_set _ b, applyOp_eq_set g b, applyOp_eq_set _ a]
+    rw [SemanticGraph.get_set_other g (opTargetNodeId a) (opTargetNodeId b) _ hne']
+    rw [SemanticGraph.get_set_other g (opTargetNodeId b) (opTargetNodeId a) _ hne]
+    exact SemanticGraph.set_set_comm g (opTargetNodeId a) (opTargetNodeId b) _ _ hne
+  · -- Same target NodeID: orthogonal field updates commute definitionally!
+    have heq : opTargetNodeId a = opTargetNodeId b := Classical.not_not.mp hne
+    unfold classifyOpPair at hcomm
+    simp only [hne, ↓reduceIte] at hcomm
+    cases a <;> cases b <;>
+      simp only [reduceCtorEq] at hcomm <;>
+      simp only [opTargetNodeId] at heq <;>
+      subst heq
+    · -- removeNode + removeNode
+      simp [applyOp, set_set_same]
+    · -- mutateBody + renameSymbol
+      simp only [applyOp]
+      cases h : g.nodes _ with
+      | none => simp [h]
+      | some node => simp [SemanticGraph.get_set_same, set_set_same]
+    · -- mutateBody + moveNode
+      simp only [applyOp]
+      cases h : g.nodes _ with
+      | none => simp [h]
+      | some node => simp [SemanticGraph.get_set_same, set_set_same]
+    · -- changeContract + renameSymbol
+      simp only [applyOp]
+      cases h : g.nodes _ with
+      | none => simp [h]
+      | some node => simp [SemanticGraph.get_set_same, set_set_same]
+    · -- changeContract + moveNode
+      simp only [applyOp]
+      cases h : g.nodes _ with
+      | none => simp [h]
+      | some node => simp [SemanticGraph.get_set_same, set_set_same]
+    · -- renameSymbol + mutateBody
+      simp only [applyOp]
+      cases h : g.nodes _ with
+      | none => simp [h]
+      | some node => simp [SemanticGraph.get_set_same, set_set_same]
+    · -- renameSymbol + changeContract
+      simp only [applyOp]
+      cases h : g.nodes _ with
+      | none => simp [h]
+      | some node => simp [SemanticGraph.get_set_same, set_set_same]
+    · -- renameSymbol + renameSymbol (same newName)
+      split at hcomm
+      · rename_i hsame
+        subst hsame
+        rfl
+      · cases hcomm
+    · -- renameSymbol + moveNode
+      simp only [applyOp]
+      cases h : g.nodes _ with
+      | none => simp [h]
+      | some node => simp [SemanticGraph.get_set_same, set_set_same]
+    · -- moveNode + mutateBody
+      simp only [applyOp]
+      cases h : g.nodes _ with
+      | none => simp [h]
+      | some node => simp [SemanticGraph.get_set_same, set_set_same]
+    · -- moveNode + changeContract
+      simp only [applyOp]
+      cases h : g.nodes _ with
+      | none => simp [h]
+      | some node => simp [SemanticGraph.get_set_same, set_set_same]
+    · -- moveNode + renameSymbol
+      simp only [applyOp]
+      cases h : g.nodes _ with
+      | none => simp [h]
+      | some node => simp [SemanticGraph.get_set_same, set_set_same]
+    · -- moveNode + moveNode (same targetModule)
+      split at hcomm
+      · rename_i hsame
+        subst hsame
+        rfl
+      · cases hcomm
+
+/-- Two Superpositions represent the same unordered variant set. -/
+def sameVariantSet (s1 s2 : Superposition) : Prop :=
+  s1.nodeId = s2.nodeId ∧ ∀ v, v ∈ s1.variants ↔ v ∈ s2.variants
+
+def mkPairSuperposition (nodeId : NodeID) (v1 v2 : SuperpositionVariant) : Superposition :=
+  { nodeId := nodeId, variants := [v1, v2] }
+
+/-- Theorem 3: Superposition formation is symmetric with respect to variant membership. -/
+theorem superposition_pair_symm (nodeId : NodeID) (v1 v2 : SuperpositionVariant) :
+    sameVariantSet (mkPairSuperposition nodeId v1 v2) (mkPairSuperposition nodeId v2 v1) := by
+  constructor
+  · rfl
+  · intro v
+    simp [mkPairSuperposition, or_comm]
+
+/-- A ResolveSuperposition patch is valid only if it supersedes EVERY variant in the superposition. -/
+def isValidResolution (sp : Superposition) (supersedes : List PatchID) : Bool :=
+  sp.variants.all (fun v => supersedes.contains v.patchId)
+
+/-- Theorem 4: Valid superposition resolution guarantees no competing variant is silently dropped. -/
+theorem resolveSuperposition_requires_full_coverage (sp : Superposition)
+    (supersedes : List PatchID) (h : isValidResolution sp supersedes = true) :
+    ∀ v ∈ sp.variants, v.patchId ∈ supersedes := by
+  intro v hv
+  unfold isValidResolution at h
+  rw [List.all_eq_true] at h
+  have hc := h v hv
+  exact List.mem_of_elem_eq_true hc
+
+-- ============================================================================
+-- Multi-Operation Sequence Confluence (Lifting Pairwise Commutation to Lists)
+-- ============================================================================
+
+def applyOps (g : SemanticGraph) (ops : List GraphOp) : SemanticGraph :=
+  ops.foldl applyOp g
+
+/-- Every distinct pair of operations in the list commutes mathematically. -/
+def PairwiseCommute : List GraphOp → Prop
+  | [] => True
+  | a :: rest => (∀ b ∈ rest, classifyOpPair a b = .commutes) ∧ PairwiseCommute rest
+
+/-- Theorem 15a: An operation commuting with every element of `bs` commutes across the entire sequence `bs`. -/
+theorem applyOps_commute_head (g : SemanticGraph) (a : GraphOp) (bs : List GraphOp)
+    (hcomm : ∀ b ∈ bs, classifyOpPair a b = .commutes) :
+    applyOps (applyOp g a) bs = applyOp (applyOps g bs) a := by
+  induction bs generalizing g with
+  | nil => rfl
+  | cons b rest ih =>
+    have hab : classifyOpPair a b = .commutes := hcomm b (by simp)
+    have hrest : ∀ x ∈ rest, classifyOpPair a x = .commutes :=
+      fun x hx => hcomm x (List.mem_cons_of_mem b hx)
+    simp only [applyOps, List.foldl_cons]
+    rw [applyOp_commutes g a b hab]
+    exact ih (applyOp g b) hrest
+
+private theorem applyOps_append (g : SemanticGraph) (xs ys : List GraphOp) :
+    applyOps g (xs ++ ys) = applyOps (applyOps g xs) ys := by
+  simp [applyOps, List.foldl_append]
+
+/-- Theorem 15b (Multi-Op Confluence): Any pairwise-commuting list produces the exact same graph in reverse order! -/
+theorem applyOps_reverse_eq (g : SemanticGraph) (ops : List GraphOp)
+    (hpw : PairwiseCommute ops) :
+    applyOps g ops.reverse = applyOps g ops := by
+  induction ops generalizing g with
+  | nil => rfl
+  | cons a rest ih =>
+    rcases hpw with ⟨hhead, hrest⟩
+    rw [List.reverse_cons, applyOps_append, ih g hrest]
+    have h1 : applyOps (applyOps g rest) [a] = applyOp (applyOps g rest) a := rfl
+    have h2 : applyOps g (a :: rest) = applyOps (applyOp g a) rest := rfl
+    rw [h1, h2]
+    exact (applyOps_commute_head g a rest hhead).symm
+
+end KetSpec

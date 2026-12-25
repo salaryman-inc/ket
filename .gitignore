@@ -1,0 +1,16 @@
+# Dependencies & build output
+node_modules/
+dist/
+
+# Lean 4 build cache & compiled oracle binaries
+spec/.lake/
+
+# Runtime ket stores, exports, and scratch workspaces
+.ket/
+.ket-*/
+.tmp-*/
+
+# Logs & OS clutter
+*.log
+.DS_Store
+Thumbs.db

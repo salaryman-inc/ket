@@ -1,0 +1,10 @@
+name = "KetSpec"
+version = "0.1.0"
+defaultTargets = ["KetSpec", "spec-oracle"]
+
+[[lean_lib]]
+name = "KetSpec"
+
+[[lean_exe]]
+name = "spec-oracle"
+root = "Main"
