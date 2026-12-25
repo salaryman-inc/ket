@@ -23,7 +23,7 @@ fn client() -> ureq::Agent {
         .build()
         .into()
 }
-fn call(daemon: &KetHttpDaemon, name: &str, arguments: Value) -> Value {
+fn call(daemon: &KetHttpDaemon, name: &str, arguments: &Value) -> Value {
     let request = json!({
         "jsonrpc": "2.0", "id": 1, "method": "tools/call",
         "params": {"name": name, "arguments": arguments}
@@ -65,7 +65,8 @@ fn clients_receive_live_commits_and_conflicts_while_reads_bypass_the_verifier() 
     let (release, blocked) = mpsc::channel();
     let gate = Mutex::new(Some(blocked));
     ws.set_custom_verifier(Some(Arc::new(move |graph, witnesses| {
-        if let Some(blocked) = gate.lock().unwrap().take() {
+        let receiver = gate.lock().unwrap().take();
+        if let Some(blocked) = receiver {
             started.send(()).unwrap();
             blocked.recv_timeout(Duration::from_secs(20)).unwrap();
         }
@@ -83,10 +84,10 @@ fn clients_receive_live_commits_and_conflicts_while_reads_bypass_the_verifier() 
         })
     };
     std::thread::scope(|scope| {
-        let pending = scope.spawn(|| call(&daemon, "ket_land", edit("a", 1)));
+        let pending = scope.spawn(|| call(&daemon, "ket_land", &edit("a", 1)));
         wait.recv_timeout(Duration::from_secs(10)).unwrap();
-        assert_eq!(call(&daemon, "ket_status", json!({}))["frontier"], "F0");
-        let read = call(&daemon, "ket_read", json!({"actorId":"b","symbol":"f"}));
+        assert_eq!(call(&daemon, "ket_status", &json!({}))["frontier"], "F0");
+        let read = call(&daemon, "ket_read", &json!({"actorId":"b","symbol":"f"}));
         assert_eq!(read["baseFrontier"], "F0");
         assert!(read["code"].as_str().unwrap().contains("return 0"));
         release.send(()).unwrap();
@@ -95,9 +96,9 @@ fn clients_receive_live_commits_and_conflicts_while_reads_bypass_the_verifier() 
     let update = next_event(&mut first);
     assert!(update.contains("event: frontier") && update.contains("data: F1"));
     assert_eq!(next_event(&mut second), update);
-    assert_eq!(call(&daemon, "ket_status", json!({}))["frontier"], "F1");
+    assert_eq!(call(&daemon, "ket_status", &json!({}))["frontier"], "F1");
     assert_eq!(
-        call(&daemon, "ket_land", edit("b", 2))["status"],
+        call(&daemon, "ket_land", &edit("b", 2))["status"],
         "superposition"
     );
     assert!(next_event(&mut first).contains("event: superposition"));
@@ -221,7 +222,7 @@ fn background_refresh_streams_external_commits_and_rejects_replayed_lens_edits()
     .unwrap();
     land_human_lens(lens.path(), &mut external, "dev", "external commit").unwrap();
     assert!(next_event(&mut stream).contains("data: F1"));
-    assert_eq!(call(&daemon, "ket_status", json!({}))["frontier"], "F1");
+    assert_eq!(call(&daemon, "ket_status", &json!({}))["frontier"], "F1");
     let submit = |patch: &ket_core::CausalPatch| {
         client()
             .post(format!("{}/api/lens/land", daemon.addr))

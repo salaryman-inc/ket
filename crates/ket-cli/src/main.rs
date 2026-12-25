@@ -19,8 +19,7 @@ use ket_lang::create_default_language_registry;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 mod watch;
 
@@ -399,6 +398,11 @@ fn run(cli: Cli) -> Result<(), String> {
                 ws.add_deploy_webhook(u);
             }
             let shared = Arc::new(Mutex::new(ws));
+            let (stop, stopped) = std::sync::mpsc::sync_channel(1);
+            ctrlc::set_handler(move || {
+                let _ = stop.try_send(());
+            })
+            .map_err(|e| format!("Cannot install daemon shutdown handler: {e}"))?;
             let daemon = KetHttpDaemon::start_with_auth(
                 shared,
                 port,
@@ -409,9 +413,8 @@ fn run(cli: Cli) -> Result<(), String> {
                 "ket Rust daemon listening at {} (POST /rpc, GET /, GET /api/snapshot, POST /api/preview/deployment, GET /events)",
                 daemon.addr
             );
-            loop {
-                thread::sleep(Duration::from_hours(1));
-            }
+            stopped.recv().map_err(|e| e.to_string())?;
+            drop(daemon);
         }
     }
     Ok(())

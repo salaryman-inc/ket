@@ -65,6 +65,7 @@ pub(super) fn random_token() -> Result<String, String> {
 }
 
 /// A held OS lock distinguishes an active daemon from a descriptor left by a crash.
+///
 /// Only a numeric loopback address is trusted. Never forward credentials to a
 /// proxy, follow a redirect, or retry a possibly committed POST on disk.
 pub struct DaemonClient(Descriptor);
