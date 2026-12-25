@@ -1,3 +1,4 @@
+mod access;
 mod bridge;
 mod daily;
 
@@ -38,6 +39,8 @@ struct Cli {
 enum Commands {
     #[command(flatten)]
     Bridge(bridge::Commands),
+    #[command(flatten)]
+    Access(access::Commands),
     /// Report saved lens edits and incoming Frontiers until interrupted
     Watch(watch::Watch),
     /// Initialize durable .ket/ workspace config & local ML-DSA-87 human keypair
@@ -157,6 +160,7 @@ fn main() {
 
 fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
+        Commands::Access(command) => access::run(command)?,
         Commands::Bridge(command) => bridge::run(command)?,
         Commands::Watch(options) => return options.run(),
         Commands::Init {
@@ -324,8 +328,10 @@ fn run(cli: Cli) -> Result<(), String> {
             } => {
                 let mut ws = KetWorkspaceServer::new(&src_dir, None, McpProfile::Full)?;
                 let (att, state_path) = ws.with_snapshot(|ws| {
-                    let state_path =
-                        key_file.unwrap_or_else(|| ws.store_root.join(".ket/lms-release-key.json"));
+                    let state_path = match key_file {
+                        Some(path) => path,
+                        None => ws.release_key_path()?,
+                    };
                     let mut lms =
                         LmsReleaseKeyPair::load_or_create(&state_path, "ket-release-key")?;
                     let now = std::time::SystemTime::now()

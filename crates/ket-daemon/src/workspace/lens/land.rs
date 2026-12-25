@@ -3,10 +3,8 @@ use super::{
     LocalLensManifest, NodeKind, SemanticGraph,
 };
 use ket_core::{Assumption, GraphOp, SemanticNode};
-use ket_crypto::ActorKeyPair;
 use ket_lang::{asset_node, LanguageBindRequest, LanguageRegistry};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::Path;
 
 #[derive(Default)]
@@ -300,10 +298,11 @@ pub fn land_human_lens_with_daemon(
         }
     }
     detect_moves(&mut edits, graph);
-    let signer = fs::read(server.store_root.join(".ket/human-key.json"))
-        .ok()
-        .and_then(|raw| serde_json::from_slice::<ActorKeyPair>(&raw).ok())
-        .filter(|kp| kp.actor_id == actor_id && kp.private_key_b64.is_some());
+    let signer = if server.human_actors.contains(actor_id) && !server.keys.has_private_key(actor_id) {
+        Some(server.local_signer()?)
+    } else {
+        None
+    };
     let mut landed = Vec::new();
     for edit in edits {
         let targets_unchanged = base.as_ref().is_some_and(|base| {

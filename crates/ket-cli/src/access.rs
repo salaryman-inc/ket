@@ -1,0 +1,294 @@
+use clap::{Args, Subcommand, ValueEnum};
+use ket_crypto::{persistence::write_private, ActorKeyPair, CertScope, ShortLivedCert};
+use ket_daemon::{workspace::ActorRole, write_atomic, KetWorkspaceServer, McpProfile};
+use serde::{de::DeserializeOwned, Serialize};
+use serde_json::json;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+#[derive(Subcommand)]
+pub(super) enum Commands {
+    /// Generate keys and manage trusted public identities
+    Actor {
+        #[arg(long, global = true)]
+        store: Option<PathBuf>,
+        #[command(subcommand)]
+        action: Actor,
+    },
+    /// Issue, inspect or verify short-lived agent certificates
+    Cert {
+        #[arg(long, global = true)]
+        store: Option<PathBuf>,
+        #[command(subcommand)]
+        action: Cert,
+    },
+    /// Manage per-actor capability gates
+    Policy {
+        #[arg(long, global = true)]
+        store: Option<PathBuf>,
+        #[command(subcommand)]
+        action: Policy,
+    },
+}
+
+#[derive(ValueEnum, Clone, Copy)]
+pub(super) enum Role {
+    Human,
+    Agent,
+    Ci,
+}
+
+#[derive(Subcommand)]
+pub(super) enum Actor {
+    /// Generate an independent key pair. Share only --public-out.
+    Keygen {
+        actor: String,
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        public_out: PathBuf,
+    },
+    /// Enroll a public ML-DSA-87 key
+    Add {
+        actor: String,
+        #[arg(long, value_enum)]
+        role: Role,
+        #[arg(long)]
+        public_key: PathBuf,
+    },
+    List,
+    /// Permanently disable an ID while retaining its audit key
+    Revoke {
+        actor: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub(super) enum Cert {
+    /// Issue or rotate a certificate. Subsequent requests must present it.
+    Issue(Issue),
+    /// Decode the public claims without checking trust
+    Inspect { file: PathBuf },
+    /// Verify the signature, issuer, validity window and current workspace trust
+    Verify { file: PathBuf },
+}
+
+#[derive(Args)]
+pub(super) struct Issue {
+    actor: String,
+    /// Required for a new actor
+    #[arg(long)]
+    public_key: Option<PathBuf>,
+    #[arg(long)]
+    out: PathBuf,
+    /// Lifetime in seconds, maximum one day
+    #[arg(long, default_value_t = 3600)]
+    ttl: u64,
+    #[arg(long, value_delimiter = ',', default_value = "*")]
+    allowed_nodes: Vec<String>,
+    #[arg(long, value_delimiter = ',', default_value = "*")]
+    allowed_modules: Vec<String>,
+    #[arg(long, value_delimiter = ',', default_value = "dev")]
+    allowed_envs: Vec<String>,
+    #[arg(long)]
+    allow_network_effects: bool,
+    #[arg(long)]
+    allow_db_effects: bool,
+    #[arg(long)]
+    require_human_approval: bool,
+}
+
+#[derive(Subcommand)]
+pub(super) enum Policy {
+    /// Show gates for one or all actors
+    Show { actor: Option<String> },
+    /// Change only the specified gates
+    Set {
+        actor: String,
+        #[arg(long, value_delimiter = ',')]
+        allowed_nodes: Option<Vec<String>>,
+        #[arg(long, action = clap::ArgAction::Set)]
+        allow_network_effects: Option<bool>,
+        #[arg(long, action = clap::ArgAction::Set)]
+        allow_db_effects: Option<bool>,
+        #[arg(long, action = clap::ArgAction::Set)]
+        require_human_approval: Option<bool>,
+    },
+}
+
+fn read<T: DeserializeOwned>(path: &Path) -> Result<T, String> {
+    let bytes = fs::read(path).map_err(|e| format!("Read {}: {e}", path.display()))?;
+    serde_json::from_slice(&bytes).map_err(|e| format!("Invalid {}: {e}", path.display()))
+}
+
+fn encode(value: &impl Serialize) -> Result<Vec<u8>, String> {
+    serde_json::to_vec_pretty(value).map_err(|e| e.to_string())
+}
+
+fn public_key(path: &Path, actor: &str) -> Result<ActorKeyPair, String> {
+    let key: ActorKeyPair = read(path)?;
+    if key.private_key_b64.is_some() || key.actor_id != actor {
+        return Err("Expected a public-only key for the specified actor".into());
+    }
+    key.validate_public()?;
+    Ok(key)
+}
+
+fn workspace(store: Option<PathBuf>) -> Result<KetWorkspaceServer, String> {
+    let root = super::daily::work_dir(store)?;
+    if !root.join(".ket/config.json").is_file() {
+        return Err("Run ket init first".into());
+    }
+    KetWorkspaceServer::new(root, None, McpProfile::Full)
+}
+
+fn issue(ws: &mut KetWorkspaceServer, args: Issue) -> Result<(), String> {
+    let key = match args.public_key {
+        Some(path) => public_key(&path, &args.actor)?,
+        None => ws
+            .keys
+            .get(&args.actor)
+            .ok_or("Supply --public-key for a new agent")?
+            .public_only(),
+    };
+    let scope = CertScope {
+        allowed_modules: args.allowed_modules,
+        allowed_envs: args.allowed_envs,
+        allow_network_effects: args.allow_network_effects,
+        allow_db_effects: args.allow_db_effects,
+        require_human_approval: args.require_human_approval,
+    };
+    let cert = ws.issue_agent_cert(&key, args.ttl, args.allowed_nodes, scope)?;
+    write_atomic(&args.out, &encode(&cert)?)?;
+    println!(
+        "Issued {} for {} through {}",
+        cert.cert_id, cert.actor_id, cert.not_after
+    );
+    Ok(())
+}
+
+fn policy(ws: &mut KetWorkspaceServer, action: Policy) -> Result<(), String> {
+    let actor = match action {
+        Policy::Show { actor } => actor,
+        Policy::Set {
+            actor,
+            allowed_nodes,
+            allow_network_effects,
+            allow_db_effects,
+            require_human_approval,
+        } => {
+            ws.update_policy(&actor, |policy, approval| {
+                if let Some(nodes) = allowed_nodes {
+                    policy.allowed_nodes = nodes;
+                }
+                if let Some(net) = allow_network_effects {
+                    policy.allow_new_network_effect = net;
+                }
+                if let Some(db) = allow_db_effects {
+                    policy.allow_new_db_effect = db;
+                }
+                if let Some(required) = require_human_approval {
+                    *approval = required;
+                }
+            })?;
+            Some(actor)
+        }
+    };
+    if actor
+        .as_ref()
+        .is_some_and(|id| !ws.policies.contains_key(id))
+    {
+        return Err("No active policy for actor".into());
+    }
+    let mut result = serde_json::Map::new();
+    for (id, p) in &ws.policies {
+        if actor.as_ref().is_none_or(|selected| selected == id) {
+            result.insert(
+                id.clone(),
+                json!({
+                    "allowedNodes": p.allowed_nodes,
+                    "allowNetworkEffects": p.allow_new_network_effect,
+                    "allowDbEffects": p.allow_new_db_effect,
+                    "requireHumanApproval": ws.access.require_human_approval.contains(id),
+                    "protectedWitnesses": p.protected_witnesses,
+                }),
+            );
+        }
+    }
+    println!("{}", json!(result));
+    Ok(())
+}
+
+pub(super) fn run(command: Commands) -> Result<(), String> {
+    match command {
+        Commands::Actor { store, action } => match action {
+            Actor::Keygen {
+                actor,
+                key,
+                public_out,
+            } => {
+                let pair = ActorKeyPair::generate(actor)?;
+                pair.validate_public()?;
+                write_private(&key, &encode(&pair)?, false)?;
+                write_private(&public_out, &encode(&pair.public_only())?, false)?;
+                println!(
+                    "Generated {}. Share {}",
+                    key.display(),
+                    public_out.display()
+                );
+            }
+            Actor::Add {
+                actor,
+                role,
+                public_key: path,
+            } => {
+                let role = match role {
+                    Role::Human => ActorRole::Human,
+                    Role::Agent => ActorRole::Agent,
+                    Role::Ci => ActorRole::Ci,
+                };
+                workspace(store)?.enroll_actor(&public_key(&path, &actor)?, role)?;
+                println!("Enrolled {actor}");
+            }
+            Actor::List => {
+                let ws = workspace(store)?;
+                let actors: Vec<_> = ws
+                    .keys
+                    .keys
+                    .iter()
+                    .map(|(id, key)| {
+                        json!({
+                            "actorId": id,
+                            "role": ws.actor_role(id),
+                            "publicKeyB64": key.public_key_b64,
+                            "revoked": ws.access.revoked_actors.contains_key(id),
+                            "certificateId": ws.access.active_certs.get(id),
+                            "issuer": ws.trusted_cas.contains_key(id),
+                            "enrolled": ws.policies.contains_key(id),
+                        })
+                    })
+                    .collect();
+                println!("{}", json!(actors));
+            }
+            Actor::Revoke { actor } => {
+                workspace(store)?.revoke_actor(&actor)?;
+                println!("Revoked {actor}");
+            }
+        },
+        Commands::Cert { store, action } => match action {
+            Cert::Issue(args) => issue(&mut workspace(store)?, args)?,
+            Cert::Inspect { file } => println!("{}", json!(read::<ShortLivedCert>(&file)?)),
+            Cert::Verify { file } => {
+                let cert: ShortLivedCert = read(&file)?;
+                workspace(store)?
+                    .verify_agent_cert(&cert)
+                    .map_err(|e| e.as_oracle_str())?;
+                println!("VERIFIED {} for {}", cert.cert_id, cert.actor_id);
+            }
+        },
+        Commands::Policy { store, action } => policy(&mut workspace(store)?, action)?,
+    }
+    Ok(())
+}

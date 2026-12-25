@@ -12,10 +12,9 @@ use ket_core::{
 };
 use ket_crypto::persistence::{read_json_lines, WorkspaceLock};
 use ket_crypto::{
-    authorize_patch, partition_for_excision, sign_patch, verify_patch_signature,
-    verify_signed_cert_offline, ActorKeyPair, AuthDecision, CapabilityPolicy, CertDecision,
-    KeyRegistry, LmsReleaseAttestation, LmsReleaseKeyPair, PatchLogStore, ReleaseManifest,
-    ShortLivedCert,
+    partition_for_excision, sign_patch, verify_patch_signature,
+    ActorKeyPair, AuthDecision, CapabilityPolicy,
+    KeyRegistry, LmsReleaseAttestation, LmsReleaseKeyPair, PatchLogStore, ReleaseManifest, ShortLivedCert,
 };
 use ket_lang::{
     create_default_language_registry, LanguageBindRequest, LanguageRegistry,
@@ -49,6 +48,12 @@ pub struct PersistedKetConfig {
     pub human_actors: BTreeSet<String>,
     #[serde(default)]
     pub deploy_webhook_urls: Vec<String>,
+    #[serde(default)]
+    pub access: AccessControl,
+    #[serde(default)]
+    pub trusted_ca_keys: BTreeMap<String, String>,
+    #[serde(default)]
+    pub revoked_cert_ids: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -66,6 +71,8 @@ struct WorkspaceState {
     frontier_tips: BTreeMap<FrontierId, Vec<String>>,
     #[serde(default)]
     pending: Vec<CausalPatch>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pending_certs: BTreeMap<String, (ShortLivedCert, String)>,
     #[serde(default)]
     superpositions: Vec<ket_core::SuperpositionNode>,
     #[serde(default)]
@@ -180,6 +187,7 @@ pub struct KetWorkspaceServer {
     pub keys: KeyRegistry,
     pub policies: BTreeMap<String, CapabilityPolicy>,
     pub human_actors: BTreeSet<String>,
+    pub access: AccessControl,
     pub trusted_cas: BTreeMap<String, ActorKeyPair>,
     pub revoked_cert_ids: Vec<String>,
     pub log: PatchLogStore,
@@ -191,6 +199,7 @@ pub struct KetWorkspaceServer {
     pub metrics: MetricsTracker,
     pub deploy_webhook_urls: Arc<Mutex<Vec<String>>>,
     persisted_actors: RefCell<BTreeSet<String>>,
+    pending_certs: BTreeMap<String, (ShortLivedCert, String)>,
     disk_revision: Cell<Option<[u8; 64]>>,
     patch_counter: usize,
     pub(crate) read_tracking: ReadTracking,
@@ -260,6 +269,7 @@ impl KetWorkspaceServer {
             keys: KeyRegistry::default(),
             policies: BTreeMap::new(),
             human_actors: BTreeSet::new(),
+            access: AccessControl::default(),
             trusted_cas: BTreeMap::new(),
             revoked_cert_ids: Vec::new(),
             log,
@@ -271,6 +281,7 @@ impl KetWorkspaceServer {
             metrics,
             deploy_webhook_urls: webhook_urls,
             persisted_actors: RefCell::default(),
+            pending_certs: BTreeMap::new(),
             disk_revision: Cell::new(Some(revision(&ket_dir)?)),
             patch_counter: 0,
             read_tracking: ReadTracking::default(),
@@ -350,6 +361,7 @@ impl KetWorkspaceServer {
                     patch.id
                 ));
             }
+            self.check_pending_authority(patch)?;
         }
         let registry = &self.registry;
         let custom = self.custom_verifier.as_ref();
@@ -400,7 +412,10 @@ impl KetWorkspaceServer {
                 self.finality.settle(pid);
                 self.metrics.record("verify", Some(ms), pid);
             }
-            let env_name = if trigger_patch_id == Some(pid.as_str()) {
+            let grant = self.pending_certs.remove(pid);
+            let env_name = if let Some((_, env)) = &grant {
+                env.as_str()
+            } else if trigger_patch_id == Some(pid.as_str()) {
                 trigger_env.unwrap_or(default_env)
             } else {
                 default_env
@@ -530,6 +545,11 @@ impl KetWorkspaceServer {
 
     fn submit_lens_patch(&mut self, patch: CausalPatch) -> Result<Option<String>, String> {
         let actor_id = &patch.author;
+        if self.access.revoked_actors.contains_key(actor_id)
+            || self.access.active_certs.contains_key(actor_id)
+        {
+            return Err("Actor revoked or requires a certificate".into());
+        }
         let Some(key) = self.keys.get(actor_id) else {
             return Err(format!("Unknown actor {actor_id}: actor is not registered"));
         };
@@ -540,7 +560,7 @@ impl KetWorkspaceServer {
             return Err(format!("No capability policy registered for actor {actor_id}"));
         };
         let patch_id = patch.id.clone();
-        let decision = authorize_patch(pol, &patch);
+        let decision = self.authorize_local(pol, &patch);
         if decision != AuthDecision::Allowed {
             self.metrics.record("security_rejected", None, &patch_id);
             return Err(format!("Security policy rejected lens patch: {decision:?}"));
@@ -603,68 +623,6 @@ impl KetWorkspaceServer {
     fn reject(&mut self, actor: &str, reason: &str) -> Value {
         self.metrics.record("security_rejected", None, actor);
         json!({"ok": false, "status": "security_rejected", "reason": reason})
-    }
-
-    fn actor_credentials(
-        &mut self,
-        actor: &str,
-        args: &Value,
-    ) -> Result<(ActorKeyPair, CapabilityPolicy), Value> {
-        if args["cert"].is_null() {
-            return match (self.keys.get(actor), self.policies.get(actor)) {
-                (Some(key), Some(policy)) => Ok((key.clone(), policy.clone())),
-                _ => Err(self.reject(actor, "unknown_actor_not_registered")),
-            };
-        }
-        let Ok(cert) = serde_json::from_value::<ShortLivedCert>(args["cert"].clone()) else {
-            return Err(self.reject(actor, "invalid_certificate"));
-        };
-        if cert.actor_id != actor {
-            return Err(self.reject(actor, "cert_actor_mismatch"));
-        }
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let decision =
-            verify_signed_cert_offline(&self.trusted_cas, &self.revoked_cert_ids, now, &cert);
-        if decision != CertDecision::Valid {
-            let mut rejection = self.reject(actor, "invalid_certificate");
-            rejection["certDecision"] = json!(decision);
-            return Err(rejection);
-        }
-        if self
-            .keys
-            .get(actor)
-            .is_some_and(|key| key.public_key_b64 != cert.subject_public_key_b64)
-        {
-            return Err(self.reject(actor, "cert_key_mismatch"));
-        }
-        let key = ActorKeyPair {
-            actor_id: cert.actor_id,
-            algorithm: "ML-DSA-87".to_string(),
-            public_key_b64: cert.subject_public_key_b64,
-            private_key_b64: None,
-        };
-        let mut policy = self
-            .policies
-            .get(actor)
-            .cloned()
-            .unwrap_or_else(|| CapabilityPolicy {
-                allowed_nodes: cert.allowed_nodes.clone(),
-                allow_new_network_effect: false,
-                allow_new_db_effect: false,
-                protected_witnesses: vec![],
-            });
-        if !cert.allowed_nodes.iter().any(|n| n == "*") {
-            if policy.allowed_nodes.iter().any(|n| n == "*") {
-                policy.allowed_nodes = cert.allowed_nodes;
-            } else {
-                policy
-                    .allowed_nodes
-                    .retain(|n| cert.allowed_nodes.contains(n));
-            }
-        }
-        Ok((key, policy))
     }
 
     /// Keep the public audit key without granting a certificate holder a permanent policy.
@@ -755,8 +713,6 @@ impl KetWorkspaceServer {
                 fresh.add_deploy_webhook(url);
             }
             fresh.custom_verifier = self.custom_verifier.take();
-            fresh.trusted_cas = std::mem::take(&mut self.trusted_cas);
-            fresh.revoked_cert_ids = std::mem::take(&mut self.revoked_cert_ids);
             fresh.read_tracking = std::mem::take(&mut self.read_tracking);
             fresh.narrative = std::mem::take(&mut self.narrative);
             fresh.finality = std::mem::take(&mut self.finality);
@@ -830,6 +786,9 @@ impl KetWorkspaceServer {
             policies: self.policies.clone(),
             public_keys,
             human_actors: self.human_actors.clone(),
+            access: self.access.clone(),
+            trusted_ca_keys: self.trusted_cas.iter().map(|(id, k)| (id.clone(), k.public_key_b64.clone())).collect(),
+            revoked_cert_ids: self.revoked_cert_ids.clone(),
             deploy_webhook_urls: self.deploy_webhook_urls.lock().unwrap().clone(),
         };
         let mut env_state = self.envs.export_persisted_state();
@@ -843,6 +802,7 @@ impl KetWorkspaceServer {
             log_tip: Some(self.log.tip_hash()),
             frontier_tips: self.repo.frontier_tips.clone(),
             pending: self.repo.pending_patches.clone(),
+            pending_certs: self.pending_certs.clone(),
             superpositions: self.repo.active_superpositions.clone(),
             conflicts: self.repo.active_causal_conflicts.clone(),
         };
@@ -883,6 +843,13 @@ impl KetWorkspaceServer {
         let raw = fs::read_to_string(cfg_path).map_err(|e| e.to_string())?;
         let cfg: PersistedKetConfig = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
         self.persisted_actors.replace(cfg.public_keys.keys().cloned().collect());
+        self.access = cfg.access;
+        self.revoked_cert_ids = cfg.revoked_cert_ids;
+        for (id, public_key_b64) in cfg.trusted_ca_keys {
+            self.trusted_cas.insert(id.clone(), ActorKeyPair {
+                actor_id: id, algorithm: "ML-DSA-87".into(), public_key_b64, private_key_b64: None,
+            });
+        }
         for (aid, pol) in cfg.policies {
             self.policies.insert(aid, pol);
         }
@@ -919,6 +886,7 @@ impl KetWorkspaceServer {
         self.patch_counter = st.patch_counter;
         self.repo.frontier_tips.extend(st.frontier_tips);
         self.repo.pending_patches = st.pending;
+        self.pending_certs = st.pending_certs;
         self.repo.active_superpositions = st.superpositions;
         self.repo.active_causal_conflicts = st.conflicts;
         Ok(())
@@ -1146,14 +1114,15 @@ impl KetWorkspaceServer {
                     human_co_signed,
                 };
 
-                let Some(pol) = self.policies.get(&actor_id) else {
-                    return Ok(json!({
-                        "ok": false,
-                        "dryRun": true,
-                        "reason": "unknown_actor_not_registered",
-                    }));
+                let (_, policy) = match self.actor_credentials(&actor_id, args) {
+                    Ok(credentials) => credentials,
+                    Err(mut rejection) => {
+                        rejection["dryRun"] = json!(true);
+                        return Ok(rejection);
+                    }
                 };
-                let auth_decision = Some(authorize_patch(pol, &dry_patch));
+                let env = args["targetEnv"].as_str().unwrap_or("dev");
+                let auth_decision = Some(policy.authorize(self, &dry_patch, env));
                 if let Some(ref dec) = auth_decision {
                     if *dec != AuthDecision::Allowed {
                         return Ok(json!({
@@ -1352,7 +1321,7 @@ impl KetWorkspaceServer {
                     human_co_signed,
                 };
 
-                let decision = authorize_patch(&effective_policy, &patch);
+                let decision = effective_policy.authorize(self, &patch, target_env);
                 if decision != AuthDecision::Allowed {
                     self.metrics.record("security_rejected", None, &patch_id);
                     return Ok(json!({
@@ -1377,6 +1346,7 @@ impl KetWorkspaceServer {
                 }
                 self.patch_counter += 1;
                 self.remember_signer(&key);
+                effective_policy.record_cert(self, &patch_id, target_env);
                 self.envs.record_patch(patch.clone());
 
                 if solve_mode == "queue" {
@@ -1525,7 +1495,7 @@ impl KetWorkspaceServer {
                     removed_witnesses: vec![],
                     human_co_signed,
                 };
-                let decision = authorize_patch(&policy, &synth_patch);
+                let decision = policy.authorize(self, &synth_patch, "dev");
                 if decision != AuthDecision::Allowed {
                     let mut rejection = self.reject(synth_actor, "policy_denied");
                     rejection["decision"] = json!(decision);
@@ -1543,6 +1513,7 @@ impl KetWorkspaceServer {
                 }
                 self.patch_counter += 1;
                 self.remember_signer(&key);
+                policy.record_cert(self, &synth_id, "dev");
                 self.repo.submit_patch(synth_patch);
                 let report = self.solve_repo()?;
                 let ok = report.advanced_patch_ids.contains(&synth_id);
@@ -1572,6 +1543,7 @@ impl KetWorkspaceServer {
                 }
                 let removed = self.repo.withdraw_patch(pid);
                 if removed {
+                    self.pending_certs.remove(pid);
                     self.repo.active_superpositions.retain_mut(|sup| {
                         sup.variants.retain(|v| v.patch_id != pid);
                         sup.variants.len() > 1
@@ -1719,6 +1691,7 @@ impl KetWorkspaceServer {
                     })
                     .cloned()
                     .collect();
+                self.pending_certs.retain(|id, _| remaining_pending.iter().any(|p| &p.id == id));
                 rebuilt.pending_patches = remaining_pending;
                 self.repo = rebuilt;
 
@@ -1769,6 +1742,9 @@ impl KetWorkspaceServer {
     }
 }
 
+mod access;
+pub use access::{AccessControl, ActorRole};
+mod identity;
 mod lens;
 pub use lens::{
     human_lens_status, land_human_lens, land_human_lens_with_daemon, open_human_lens,
@@ -1783,28 +1759,10 @@ pub fn init_ket_workspace(
     let _lock = WorkspaceLock::acquire(&ket_dir)?;
     Transaction::recover(&ket_dir)?;
     let config_path = ket_dir.join("config.json");
-    let key_path = ket_dir.join("human-key.json");
     if config_path.try_exists().map_err(|e| e.to_string())? {
         return Err("Workspace already initialized. Refusing to replace existing keys.".into());
     }
-    let kp = match fs::read(&key_path) {
-        Ok(bytes) => {
-            let existing: ActorKeyPair = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-            if existing.actor_id != actor_id || existing.private_key_b64.is_none() {
-                return Err("Refusing to replace an existing human key".into());
-            }
-            existing
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let key = ActorKeyPair::generate(actor_id)?;
-            write_atomic(
-                &key_path,
-                &serde_json::to_vec_pretty(&key).map_err(|e| e.to_string())?,
-            )?;
-            key
-        }
-        Err(e) => return Err(e.to_string()),
-    };
+    let (key_path, kp) = identity::init_signer(store_root, actor_id)?;
 
     let mut policies = BTreeMap::new();
     policies.insert(
@@ -1828,6 +1786,9 @@ pub fn init_ket_workspace(
         policies,
         public_keys,
         human_actors,
+        access: AccessControl::default(),
+        trusted_ca_keys: BTreeMap::new(),
+        revoked_cert_ids: Vec::new(),
         deploy_webhook_urls: vec![],
     };
     write_atomic(
