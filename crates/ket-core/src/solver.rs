@@ -235,14 +235,14 @@ impl KetRepo {
     /// Partition pending patches into independent connected components by touched/assumed nodes
     /// and shared `(module, name)` namespace slots.
     fn partition_components(graph: &SemanticGraph, patches: &[CausalPatch]) -> Vec<Vec<CausalPatch>> {
-        fn find(parent: &mut [usize], mut x: usize) -> usize {
+        const fn find(parent: &mut [usize], mut x: usize) -> usize {
             while parent[x] != x {
                 parent[x] = parent[parent[x]];
                 x = parent[x];
             }
             x
         }
-        fn union(parent: &mut [usize], a: usize, b: usize) {
+        const fn union(parent: &mut [usize], a: usize, b: usize) {
             let ra = find(parent, a);
             let rb = find(parent, b);
             if ra != rb {
@@ -688,11 +688,12 @@ impl KetRepo {
                             if let Err((reason, old_reality, new_reality)) =
                                 self.graph.check_assumption(&dep_assumption)
                             {
-                                let caused_by = self
-                                    .last_writer_by_node
-                                    .get(dep_id)
-                                    .map(|w| vec![w.id.clone()])
-                                    .unwrap_or_default();
+                                let caused_by = if let Some(w) = self.last_writer_by_node.get(dep_id)
+                                {
+                                    vec![w.id.clone()]
+                                } else {
+                                    Vec::new()
+                                };
                                 stale_causal.push(CausalConflict {
                                     patch_id: p.id.clone(),
                                     caused_by_patch_ids: caused_by,

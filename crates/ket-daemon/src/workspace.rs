@@ -127,14 +127,13 @@ fn run_verifier(
 }
 
 fn parse_witnesses_arg(args: &Value) -> Vec<Witness> {
-    args["witnesses"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| serde_json::from_value::<Witness>(v.clone()).ok())
-                .collect()
-        })
-        .unwrap_or_default()
+    if let Some(arr) = args["witnesses"].as_array() {
+        arr.iter()
+            .filter_map(|v| serde_json::from_value::<Witness>(v.clone()).ok())
+            .collect()
+    } else {
+        Vec::new()
+    }
 }
 
 #[derive(Debug)]
@@ -816,14 +815,14 @@ impl KetWorkspaceServer {
                     },
                 )?;
                 let extra_witnesses = parse_witnesses_arg(args);
-                let removed_witnesses: Vec<String> = args["removedWitnesses"]
-                    .as_array()
-                    .map(|arr| {
+                let removed_witnesses: Vec<String> =
+                    if let Some(arr) = args["removedWitnesses"].as_array() {
                         arr.iter()
                             .filter_map(|v| v.as_str().map(String::from))
                             .collect()
-                    })
-                    .unwrap_or_default();
+                    } else {
+                        Vec::new()
+                    };
                 let human_co_signed =
                     match self.verify_human_cosign_arg(&actor_id, &module, &code, args) {
                         Ok(v) => v,
@@ -1080,19 +1079,19 @@ impl KetWorkspaceServer {
 
                 self.patch_counter += 1;
                 let patch_id = format!("p_{}_{}", self.patch_counter, actor_id);
-                let read_deps: Vec<NodeId> = self
-                    .read_tracking
-                    .get(&actor_id)
-                    .map(|m| m.keys().cloned().collect())
-                    .unwrap_or_default();
-                let removed_witnesses: Vec<String> = args["removedWitnesses"]
-                    .as_array()
-                    .map(|arr| {
+                let read_deps: Vec<NodeId> = if let Some(m) = self.read_tracking.get(&actor_id) {
+                    m.keys().cloned().collect()
+                } else {
+                    Vec::new()
+                };
+                let removed_witnesses: Vec<String> =
+                    if let Some(arr) = args["removedWitnesses"].as_array() {
                         arr.iter()
                             .filter_map(|v| v.as_str().map(String::from))
                             .collect()
-                    })
-                    .unwrap_or_default();
+                    } else {
+                        Vec::new()
+                    };
 
                 let mut patch = CausalPatch {
                     id: patch_id.clone(),
@@ -1382,14 +1381,13 @@ impl KetWorkspaceServer {
                 let slug = args["slug"].as_str().ok_or("slug required")?;
                 let author = args["author"].as_str().unwrap_or("agent");
                 let base_env = args["baseEnv"].as_str().unwrap_or("prod");
-                let patch_ids: Vec<String> = args["patchIds"]
-                    .as_array()
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|v| v.as_str().map(String::from))
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let patch_ids: Vec<String> = if let Some(a) = args["patchIds"].as_array() {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 let pv = self.envs.create_preview(slug, author, base_env, patch_ids)?;
                 Ok(json!({ "ok": true, "preview": pv }))
             }

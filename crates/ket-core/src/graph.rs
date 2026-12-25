@@ -475,10 +475,11 @@ impl SemanticGraph {
 
     /// Return all node IDs referencing `target_id` via edges or `@{target_id}` templates.
     pub fn incoming_referrers(&self, target_id: &str) -> BTreeSet<NodeId> {
-        self.reverse_edges
-            .get(target_id)
-            .map(PersistentMap::keys_sorted)
-            .unwrap_or_default()
+        if let Some(referrers) = self.reverse_edges.get(target_id) {
+            referrers.keys_sorted()
+        } else {
+            BTreeSet::new()
+        }
     }
 
     /// Compute the exact set of node IDs added, removed, or modified between `self` and `other`
@@ -554,11 +555,13 @@ impl SemanticGraph {
 
     pub fn query_node_ids(&self, query: &QueryKind, target: &str) -> Vec<NodeId> {
         let mut ids: Vec<NodeId> = match query {
-            QueryKind::ModuleNodes => self
-                .by_module
-                .get(target)
-                .map(|s| s.keys_sorted().into_iter().collect())
-                .unwrap_or_default(),
+            QueryKind::ModuleNodes => {
+                if let Some(s) = self.by_module.get(target) {
+                    s.keys_sorted().into_iter().collect()
+                } else {
+                    Vec::new()
+                }
+            }
             QueryKind::Implementors => self
                 .incoming_referrers(target)
                 .into_iter()
@@ -617,7 +620,6 @@ impl SemanticGraph {
                         format_contract_summary(&node.contract),
                     ));
                 }
-                Ok(())
             }
             Assumption::BehaviorTag {
                 node_id,
@@ -639,7 +641,6 @@ impl SemanticGraph {
                         format!("{tag}={present}"),
                     ));
                 }
-                Ok(())
             }
             Assumption::Query {
                 query,
@@ -656,9 +657,9 @@ impl SemanticGraph {
                         format!("{actual:?}"),
                     ));
                 }
-                Ok(())
             }
         }
+        Ok(())
     }
 
     pub fn apply_op(&mut self, op: &GraphOp) -> Result<(), String> {
@@ -677,11 +678,9 @@ impl SemanticGraph {
                     ));
                 }
                 self.upsert_node(node.clone());
-                Ok(())
             }
             GraphOp::RemoveNode { node_id } => {
                 self.remove_node(node_id);
-                Ok(())
             }
             GraphOp::MutateBody {
                 node_id,
@@ -695,7 +694,6 @@ impl SemanticGraph {
                 node.body.clone_from(new_body);
                 node.edges.clone_from(new_edges);
                 self.upsert_node(node);
-                Ok(())
             }
             GraphOp::ChangeContract {
                 node_id,
@@ -711,7 +709,6 @@ impl SemanticGraph {
                 node.body.clone_from(new_body);
                 node.edges.clone_from(new_edges);
                 self.upsert_node(node);
-                Ok(())
             }
             GraphOp::RenameSymbol { node_id, new_name } => {
                 let mut node = self
@@ -723,7 +720,6 @@ impl SemanticGraph {
                 }
                 node.name.clone_from(new_name);
                 self.upsert_node(node);
-                Ok(())
             }
             GraphOp::MoveNode {
                 node_id,
@@ -740,7 +736,6 @@ impl SemanticGraph {
                 node.module.clone_from(target_module);
                 node.file_path = target_file_path;
                 self.upsert_node(node);
-                Ok(())
             }
             GraphOp::ResolveSuperposition {
                 node_id,
@@ -757,9 +752,9 @@ impl SemanticGraph {
                 node.body.clone_from(unified_body);
                 node.edges.clone_from(unified_edges);
                 self.upsert_node(node);
-                Ok(())
             }
         }
+        Ok(())
     }
 
     /// Pull the exact transitive closure of `roots` (matches `KetSpec.Dependencies.pullSubgraph`).
