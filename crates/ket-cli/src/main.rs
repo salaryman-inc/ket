@@ -80,6 +80,8 @@ enum Commands {
     },
     /// Auto-detect languages (TS/TSX/Rust/Svelte/Python) and ingest into a `SemanticGraph`
     Ingest { dir: PathBuf },
+    #[command(hide = true)]
+    ProbeWorker { source: PathBuf, store: PathBuf },
     /// Typecheck the projected project, including its installed dependencies
     Check { dir: PathBuf },
     /// Export unified `SemanticGraph` to disk
@@ -158,7 +160,16 @@ fn main() {
 }
 
 fn run(cli: Cli) -> Result<(), String> {
+    if !matches!(
+        cli.command,
+        Commands::Serve { .. } | Commands::ServeHttp { .. } | Commands::ProbeWorker { .. }
+    ) {
+        ket_daemon::workspace::use_probe_process()?;
+    }
     match cli.command {
+        Commands::ProbeWorker { source, store } => {
+            return ket_daemon::workspace::run_probe_worker(&source, &store)
+        }
         Commands::Access(command) => access::run(command)?,
         Commands::Bridge(command) => bridge::run(command)?,
         Commands::Maintenance(command) => return maintenance::run(command),
@@ -268,11 +279,25 @@ fn run(cli: Cli) -> Result<(), String> {
             );
         }
         Commands::Check { dir } => {
-            let registry = create_default_language_registry();
-            let project = registry.ingest_polyglot_repo(&dir)?;
-            let result = registry.verify_polyglot_graph(&project.graph, &[])?;
+            let result = if dir.join(".ket/config.json").is_file() {
+                let mut ws = KetWorkspaceServer::new(&dir, None, McpProfile::Full)?;
+                ws.with_snapshot(KetWorkspaceServer::check_project)?
+            } else {
+                let registry = create_default_language_registry();
+                let project = registry.ingest_polyglot_repo(&dir)?;
+                registry.verify_polyglot_graph(&project.graph, &[])?
+            };
+            for witness in &result.witness_results {
+                println!(
+                    "{} {}",
+                    if witness.passed { "PASS" } else { "FAIL" },
+                    witness.witness_id
+                );
+            }
             if !result.ok {
-                return Err(result.type_errors.join("\n"));
+                let mut errors = result.type_errors;
+                errors.extend(result.witness_results.into_iter().filter_map(|w| w.error));
+                return Err(errors.join("\n"));
             }
             println!("Checked {}", dir.display());
         }

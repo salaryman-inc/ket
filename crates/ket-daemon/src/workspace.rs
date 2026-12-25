@@ -1,3 +1,4 @@
+mod probes;
 mod read;
 pub(crate) use read::ReadTracking;
 
@@ -17,9 +18,11 @@ use ket_crypto::{
     ActorKeyPair, AuthDecision, CapabilityPolicy,
     KeyRegistry, LmsReleaseAttestation, LmsReleaseKeyPair, PatchLogStore, ReleaseManifest, ShortLivedCert,
 };
+use ket_lang::suites::TestPolicy;
 use ket_lang::{
     create_default_language_registry, LanguageBindRequest, LanguageRegistry,
 };
+pub use probes::{finality_events, run_probe_worker, use_probe_process};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha512};
@@ -48,6 +51,8 @@ pub struct PersistedKetConfig {
     pub human_actors: BTreeSet<String>,
     #[serde(default)]
     pub deploy_webhook_urls: Vec<String>,
+    #[serde(default)]
+    pub tests: TestPolicy,
     #[serde(default)]
     pub access: AccessControl,
     #[serde(default)]
@@ -176,6 +181,116 @@ fn run_verifier(
     }
 }
 
+struct Checks<'a> {
+    registry: &'a LanguageRegistry,
+    custom: Option<&'a VerifierHook>,
+    tests: &'a TestPolicy,
+}
+
+impl Checks<'_> {
+    fn verify(
+        &self,
+        repo: &KetRepo,
+        graph: &SemanticGraph,
+        witnesses: &[Witness],
+        patches: &[CausalPatch],
+    ) -> VerificationResult {
+        let base = match self.red_base(repo, patches) {
+            Ok(graph) => graph,
+            Err(reason) => {
+                return VerificationResult {
+                    ok: false,
+                    type_errors: vec![reason],
+                    witness_results: vec![],
+                    timings: VerificationTimings {
+                        projection_ms: 0.,
+                        typecheck_ms: 0.,
+                        witnesses_ms: 0.,
+                        total_ms: 0.,
+                    },
+                }
+            }
+        };
+        let mut result = run_verifier(self.registry, self.custom, graph, witnesses);
+        if self.tests.red_to_green && result.ok {
+            for w in patches.iter().flat_map(|patch| &patch.witnesses) {
+                if !result
+                    .witness_results
+                    .iter()
+                    .any(|r| r.witness_id == w.id && r.passed)
+                {
+                    result.ok = false;
+                    result
+                        .type_errors
+                        .push(format!("Missing passing result for {}", w.id));
+                }
+            }
+        }
+        if let Err(error) =
+            self.tests
+                .verify_suites(self.registry, &repo.graph, base, graph, &mut result)
+        {
+            result.ok = false;
+            result.type_errors.push(error);
+        }
+        result
+    }
+
+    fn red_base<'r>(
+        &self,
+        repo: &'r KetRepo,
+        patches: &[CausalPatch],
+    ) -> Result<&'r SemanticGraph, String> {
+        self.tests.require_trust()?;
+        if !self.tests.red_to_green {
+            return Ok(&repo.graph);
+        }
+        let mut base = &repo.graph;
+        let mut seen = BTreeSet::new();
+        for patch in patches {
+            if patch.witnesses.is_empty() && self.tests.runners.is_empty() {
+                continue;
+            }
+            let snapshot = repo
+                .graph_at_frontier(&patch.base_frontier)
+                .ok_or_else(|| format!("Missing red-to-green base {}", patch.base_frontier))?;
+            if !self.tests.runners.is_empty() {
+                if patch.base_frontier != patches[0].base_frontier {
+                    return Err("Red-to-green requires a common suite base frontier".into());
+                }
+                base = snapshot;
+            }
+            for w in &patch.witnesses {
+                if !seen.insert(&w.id) || repo.registered_witnesses.iter().any(|old| old.id == w.id)
+                {
+                    return Err(format!("Duplicate witness id {}", w.id));
+                }
+                let red = run_verifier(
+                    self.registry,
+                    self.custom,
+                    snapshot,
+                    std::slice::from_ref(w),
+                );
+                if !red.type_errors.is_empty()
+                    || !red.witness_results.iter().any(|r| {
+                        r.witness_id == w.id
+                            && !r.passed
+                            && !r.error.as_deref().is_some_and(|e| {
+                                e.contains("timed out") || e.contains("unavailable")
+                            })
+                    })
+                {
+                    return Err(format!(
+                        "Red-to-green rejected {}: already passes or no failing result on {}",
+                        w.id, patch.base_frontier
+                    ));
+                }
+            }
+        }
+        Ok(base)
+    }
+}
+
 fn parse_witnesses_arg(args: &Value) -> Vec<Witness> {
     if let Some(arr) = args["witnesses"].as_array() {
         arr.iter()
@@ -205,6 +320,8 @@ pub struct KetWorkspaceServer {
     pub object_store: ContentObjectStore,
     pub checkpoint_replayed_from: usize,
     pub finality: FinalityController,
+    pub tests: TestPolicy,
+    wake_probes: Cell<bool>,
     pub excised_patch_ids: BTreeSet<String>,
     pub narrative: NarrativeLedger,
     pub metrics: MetricsTracker,
@@ -228,7 +345,9 @@ impl KetWorkspaceServer {
         let ket_dir = store_root.join(".ket");
         let lock = WorkspaceLock::acquire(&ket_dir)?;
         Transaction::recover(&ket_dir)?;
-        Self::load_locked(source_dir, store_root, profile, &lock)
+        let server = Self::load_locked(source_dir, store_root, profile, &lock)?;
+        server.schedule_probes();
+        Ok(server)
     }
 
     fn load_locked(
@@ -287,6 +406,8 @@ impl KetWorkspaceServer {
             object_store,
             checkpoint_replayed_from: 0,
             finality: FinalityController::default(),
+            tests: TestPolicy::default(),
+            wake_probes: Cell::new(false),
             excised_patch_ids: BTreeSet::new(),
             narrative: NarrativeLedger::default(),
             metrics,
@@ -357,12 +478,34 @@ impl KetWorkspaceServer {
         self.custom_verifier = verifier.map(VerifierHook);
     }
 
-    pub fn verify_graph(
-        &self,
-        graph: &SemanticGraph,
-        witnesses: &[Witness],
-    ) -> VerificationResult {
-        run_verifier(&self.registry, self.custom_verifier.as_ref(), graph, witnesses)
+    /// A fresh ingest may assign different IDs to declarations added through a lens.
+    /// Restore stable identities before computing the dirty cone or overlaying tests.
+    pub fn check_project(&self) -> Result<VerificationResult, String> {
+        let project = self.registry.ingest_polyglot_repo(&self.source_dir)?;
+        let candidate = crate::git::align(&self.repo.graph, &project.graph, &BTreeSet::new())
+            .with_project_root(&self.source_dir);
+        let changed = self.repo.graph.diff_node_ids(&candidate);
+        let witnesses: Vec<_> = candidate
+            .select_affected_witnesses(&changed, &self.repo.registered_witnesses)
+            .into_iter()
+            .cloned()
+            .collect();
+        if !witnesses.is_empty() {
+            let audit = self.log.verify_integrity(Some(&self.keys));
+            if !audit.ok {
+                return Err(audit.errors.join(", "));
+            }
+        }
+        Ok(self.verify_graph(&candidate, &witnesses))
+    }
+
+    pub fn verify_graph(&self, graph: &SemanticGraph, witnesses: &[Witness]) -> VerificationResult {
+        Checks {
+            registry: &self.registry,
+            custom: self.custom_verifier.as_ref(),
+            tests: &self.tests,
+        }
+        .verify(&self.repo, graph, witnesses, &[])
     }
 
     fn solve_repo(&mut self) -> Result<SolveReport, String> {
@@ -378,10 +521,16 @@ impl KetWorkspaceServer {
             }
             self.check_pending_authority(patch)?;
         }
-        let registry = &self.registry;
-        let custom = self.custom_verifier.as_ref();
-        let verifier = |g: &SemanticGraph, w: &[Witness]| run_verifier(registry, custom, g, w);
-        Ok(self.repo.solve(Some(&verifier)))
+        let checks = Checks {
+            registry: &self.registry,
+            custom: self.custom_verifier.as_ref(),
+            tests: &self.tests,
+        };
+        Ok(self
+            .repo
+            .solve_with_context(Some(&|repo, graph, witnesses, patches| {
+                checks.verify(repo, graph, witnesses, patches)
+            })))
     }
 
     fn commit_advanced_patches(
@@ -424,7 +573,12 @@ impl KetWorkspaceServer {
                 }
             });
             if let Some(ms) = verified_ms {
-                self.finality.settle(pid);
+                if self.tests.probes.is_empty() {
+                    self.finality
+                        .settle_with_reason(pid, "Loop-1 passed, no probes configured");
+                } else {
+                    self.wake_probes.set(true);
+                }
                 self.metrics.record("verify", Some(ms), pid);
             }
             let grant = self.pending_certs.remove(pid);
@@ -588,10 +742,28 @@ impl KetWorkspaceServer {
         let landed = report.advanced_patch_ids.contains(&patch_id);
         self.commit_advanced_patches(&report, "dev", Some(patch_id.as_str()), Some("dev"));
         if landed {
-            Ok(Some(patch_id))
-        } else {
-            Ok(None)
+            return Ok(Some(patch_id));
         }
+        if !self.tests.runners.is_empty() || !self.tests.probes.is_empty() {
+            if let Some(failure) = report
+                .components
+                .iter()
+                .find(|component| component.patch_ids.contains(&patch_id))
+                .and_then(|component| component.verification.as_ref())
+                .filter(|result| !result.ok)
+            {
+                let mut errors = failure.type_errors.clone();
+                for check in failure.witness_results.iter().filter(|check| !check.passed) {
+                    errors.push(format!(
+                        "{}: {}",
+                        check.witness_id,
+                        check.error.as_deref().unwrap_or("failed")
+                    ));
+                }
+                return Err(format!("Lens verification failed: {}", errors.join("\n")));
+            }
+        }
+        Ok(None)
     }
 
     pub fn add_deploy_webhook(&mut self, url: impl Into<String>) {
@@ -804,6 +976,7 @@ impl KetWorkspaceServer {
             trusted_ca_keys: self.trusted_cas.iter().map(|(id, k)| (id.clone(), k.public_key_b64.clone())).collect(),
             revoked_cert_ids: self.revoked_cert_ids.clone(),
             deploy_webhook_urls: self.deploy_webhook_urls.lock().unwrap().clone(),
+            tests: self.tests.clone(),
         };
         let mut env_state = self.envs.export_persisted_state();
         env_state
@@ -835,6 +1008,9 @@ impl KetWorkspaceServer {
         tx.commit(&ket_dir)?;
         self.disk_revision.set(Some(revision(&ket_dir)?));
         self.persisted_actors.replace(cfg.public_keys.into_keys().collect());
+        if self.wake_probes.replace(false) {
+            self.schedule_probes();
+        }
         Ok(())
     }
 
@@ -877,6 +1053,7 @@ impl KetWorkspaceServer {
             self.human_actors.insert(ha);
         }
         *self.deploy_webhook_urls.lock().unwrap() = cfg.deploy_webhook_urls;
+        self.tests = cfg.tests;
         Ok(())
     }
 
@@ -1020,6 +1197,9 @@ impl KetWorkspaceServer {
                     "activeSuperpositions": self.repo.active_superpositions,
                     "activeCausalConflicts": self.repo.active_causal_conflicts,
                     "logIntegrity": integrity,
+                    "finality": self.finality.records,
+                    "testWitnesses": ket_lang::suites::discover_witnesses(&self.repo.graph)?
+                        .iter().map(|w| json!({"id": w.id, "targetNodes": w.target_nodes})).collect::<Vec<_>>(),
                 }))
             }
             "ket_list_nodes" => {
@@ -1150,7 +1330,7 @@ impl KetWorkspaceServer {
                     }
                 }
 
-                let dry_res = apply_patch_set(&self.repo.graph, &[dry_patch]);
+                let dry_res = apply_patch_set(&self.repo.graph, std::slice::from_ref(&dry_patch));
                 let has_conflicts = !dry_res.structural_conflicts.is_empty()
                     || !dry_res.superpositions.is_empty()
                     || !dry_res.causal_conflicts.is_empty();
@@ -1171,7 +1351,12 @@ impl KetWorkspaceServer {
                             targeted.push(w.clone());
                         }
                     }
-                    Some(self.verify_graph(&dry_res.graph, &targeted))
+                    let checks = Checks {
+                        registry: &self.registry,
+                        custom: self.custom_verifier.as_ref(),
+                        tests: &self.tests,
+                    };
+                    Some(checks.verify(&self.repo, &dry_res.graph, &targeted, &[dry_patch]))
                 };
                 let ok = !has_conflicts && verification.as_ref().is_some_and(|v| v.ok);
                 Ok(json!({
@@ -1408,6 +1593,7 @@ impl KetWorkspaceServer {
                     "status": if landed { "collapsed" } else if !report.active_superpositions.is_empty() { "superposition" } else { "held" },
                     "patchId": patch_id,
                     "frontier": report.new_frontier,
+                    "finality": self.finality.records.get(&patch_id),
                     "boundSymbols": bound.bound_symbols,
                     "verification": verification,
                     "activeSuperpositions": report.active_superpositions,
@@ -1824,6 +2010,7 @@ pub fn init_ket_workspace(
         trusted_ca_keys: BTreeMap::new(),
         revoked_cert_ids: Vec::new(),
         deploy_webhook_urls: vec![],
+        tests: TestPolicy::default(),
     };
     write_atomic(
         &config_path,

@@ -298,6 +298,14 @@ pub fn land_human_lens_with_daemon(
         }
     }
     detect_moves(&mut edits, graph);
+    if !server.tests.runners.is_empty() && edits.len() > 1 {
+        let mut candidate = Edit::default();
+        for edit in edits {
+            candidate.assumes.extend(edit.assumes);
+            candidate.ops.extend(edit.ops);
+        }
+        edits = vec![candidate];
+    }
     let signer = if server.human_actors.contains(actor_id) && !server.keys.has_private_key(actor_id) {
         Some(server.local_signer()?)
     } else {

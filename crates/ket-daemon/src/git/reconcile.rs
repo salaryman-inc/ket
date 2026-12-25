@@ -53,7 +53,7 @@ fn remap_tokens(code: &str, ids: &IdMap) -> String {
     out
 }
 
-pub(super) fn align(
+pub(crate) fn align(
     base: &SemanticGraph,
     incoming: &SemanticGraph,
     reserved: &BTreeSet<String>,

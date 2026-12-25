@@ -29,7 +29,7 @@ In [ket-core](crates/ket-core/src/algebra.rs), ket combines all five edits in on
 | **False conflicts on lines and imports** — Two agents adding functions or imports to the same file collide even when their work is unrelated. | **Function-level tracking.** Code is stored by stable function/type ID rather than line numbers, and imports are generated automatically from references. |
 | **Silent broken merges** — Agent A changes a function's contract while Agent B writes a new caller against the old version; Git merges both files cleanly and breaks the build. | **Assumption tracking.** Every edit records the signatures and behavior it relied on, flagging contract breaks automatically before bad code lands. |
 | **Conflicts stall the queue** — `<<<<<<<` markers halt rebases and force a serial merge queue while dozens of agents wait. | **Side-by-side conflicts.** True same-function collisions stay isolated for review while all unrelated edits keep landing; merged fixes are verified against both sides' tests. |
-| **Silent logic regressions** — An edit compiles and passes a weak test, but subtly breaks edge-case behavior. | **Sandboxed tests + background fuzzing.** New tests are checked to ensure they fail before the edit, and background probes auto-rollback tentative edits that introduce unexpected behavior drift. |
+| **Silent logic regressions** — An edit compiles and passes a weak test, but subtly breaks edge-case behavior. | **Project tests and background probes.** Opt into a red-to-green gate and run integration or property checks asynchronously. A failing probe rolls back the tentative change. |
 | **Stale branches and preview deploys** — Open PRs and preview URLs drift out of date every time `main` moves, and testing two PRs together requires a throwaway branch. | **Live auto-rebasing previews.** Previews re-evaluate automatically whenever production changes, can be combined to test features together, and promote straight to `prod`. |
 | **Coarse agent permissions and messy reverts** — Git guards whole repos/branches and spoofs author names easily; reverting one compromised agent causes conflict cascades. | **Scoped agent keys + surgical removal.** Every change is signed client-side, checked against module/effect permissions, and a bad actor's changes (and anything tainted by them) can be excised cleanly without disturbing unrelated work. |
 
@@ -144,6 +144,36 @@ Sync updates clean symbols in a locally edited file and leaves overlapping edits
 
 `ket watch` reports local saves and incoming Frontiers once per second. Add `--sync` to apply incoming changes automatically, `--interval-ms 2000` to change the polling interval, or `--once` for a single check. Watching never lands your edits.
 
+### Project tests and behavioral probes
+
+Ket discovers TypeScript and JavaScript `*.test` / `*.spec` files (including TSX), Python `test_*.py` / `*_test.py`, and Rust `#[test]` functions, including inline test modules. `ket_status` and `ket_explore` list `testWitnesses` with their target node IDs. Standalone test files are stored as assets to preserve fixture code and registration calls. Selection follows imported symbols, calls and their reverse dependencies on both sides of an edit. Unresolved names may select several matching symbols. Dynamic imports and generated tests can require a full-suite probe.
+
+Project commands are disabled by default. After `ket init`, add a `tests` object to `.ket/config.json`, keeping the existing keys and policies. Include only the runners your project uses.
+
+```json
+{
+  "tests": {
+    "runners": {
+      "vitest": ["node", "node_modules/vitest/vitest.mjs", "run"],
+      "pytest": ["python", "-m", "pytest", "-q"],
+      "cargo": ["cargo", "test", "--offline"]
+    },
+    "redToGreen": true,
+    "probes": [["python", "-m", "pytest", "integration"]],
+    "timeoutSeconds": 120
+  }
+}
+```
+
+For Jest use `"jest": ["node", "node_modules/jest/bin/jest.js", "--runInBand", "--runTestsByPath"]` in place of Vitest. Ket appends one selected file path or Cargo test filter to each runner invocation. Use Cargo's normal test output so Ket can confirm a test ran. Probe commands receive no extra arguments. The timeout defaults to 60 seconds per invocation and is bounded to 1 to 3600 seconds.
+
+**Only trust reviewed projects, commands and contributors.** Set `KET_TRUST_PROJECT_RUNNERS=1` in the process running `ket check .`, `ket land`, `ket serve` or `ket serve-http`. Configured commands require this separate opt-in. A runner receives a temporary projection of the graph, linked installed JS dependencies, a scrubbed environment and a timeout. It still has the host user's filesystem and network privileges. Use an isolated container or VM for untrusted changes. Install dependencies first and use an absolute interpreter path if the required Python environment is outside `PATH`.
+
+- `ket check .` in an initialized workspace compares local files with the stored frontier. `ket_check` and signed landings check the candidate. Ket runs only affected suites. With runners enabled, `ket land` groups file edits into one signed candidate so a new test can accompany its fix.
+- `redToGreen` requires each new inline witness and each new or changed suite to fail against the base and pass on the candidate. Ket transplants the new test onto the base. The unit of evidence is one JS/TS or Python test file, or one filtered Rust test. Split independent assertions into separate files if they need independent evidence. Missing commands and timeouts fail verification.
+- With probes configured, Loop 1 returns `tentative`. A worker processes the signed log in order outside the workspace lock. Exit zero settles the patch after all probes pass. A nonzero exit excises the failing patch, replays surviving changes, and excises later tentative changes only if they cannot be replayed. The signed audit log stays intact. A missing executable or timeout leaves the patch tentative for retry on the next trusted open.
+- Inspect `finality` in `ket_status` / `ket_explore` or read `finality` SSE events with `patchId`, `state` and `reason`. Rollback updates the stored frontier and environment patch lists. Run `ket sync` to update working files while preserving local edits. Without probes, successful Loop 1 verification settles immediately.
+
 ### Workspace durability
 
 CLI and daemon operations share an advisory lock at `.ket/lock`. The lock is held through verification and publication and released between requests. A busy workspace reports a timeout after 30 seconds. Retry the command after the current writer finishes. Leave the lock file in place, even after a crash. The operating system releases the lock when a process exits.
@@ -179,7 +209,7 @@ Legacy signatures over just the actor, module and code are rejected. Withdraw an
 | [crates/ket-lang/](crates/ket-lang/) | Pluggable lazy `LanguageRegistry`, `oxc_parser` TS/TSX + Next.js, Rust (`rustc`), Svelte SFC, Python & Tauri IPC bridge |
 | [crates/ket-daemon/](crates/ket-daemon/) | Shared HTTP/SSE/MCP daemon, 5-verb agent profile, preview deploy webhooks, durable `.ket/` store, IDE workspace loop & Git bridge |
 | [crates/ket-cli/](crates/ket-cli/) | Single static `ket` CLI binary |
-| [spec/KetSpec/](spec/KetSpec/) | Machine-checked Lean 4 formal specification (31 numbered theorems + 4 graph lemmas) & compiled oracle |
+| [spec/KetSpec/](spec/KetSpec/) | Machine-checked Lean 4 formal specification (including per-patch finality proofs) & compiled oracle |
 | [sample-app/](sample-app/) | Sample TypeScript app for quick testing |
 
 *(The earlier TypeScript prototype is preserved on the [`prototype-ts`](../../tree/prototype-ts) branch & tag.)*
@@ -188,7 +218,7 @@ Legacy signatures over just the actor, module and code are rejected. Withdraw an
 
 - **Zero-dependency native parsing:** TypeScript & TSX use `oxc_parser`; Rust, Svelte SFC, and Python adapters run in-process and only load when their file extensions are detected. Tier-2 external language plugins are verified by `SHA-512` digest before execution.
 - **Post-quantum cryptography:** Changes and certificates are signed with NIST FIPS 204 `ML-DSA-87`, audit logs are chained with `SHA-512` in `.ket/log.jsonl` (requiring registered signatures on every entry plus signed tip attestations), contracts are hashed with `SHA-384` (internal Merkle trie uses `SHA-256`), and releases are attested with a persistent stateful hash-based `LMS` (height-4 custom RFC 8554-style demo profile) keypair.
-- **Formal verification:** [spec/KetSpec/](spec/KetSpec/) proves 31 numbered theorems (+ 4 graph lemmas, 35 total) in Lean 4 covering Patch Algebra commutation (including `ResolveSuperposition`), causal DAG ancestry, namespace-uniqueness preservation, capability isolation, transitive taint-closure completeness, short-lived cert rejection, and subgraph dependency security. `cargo test --workspace` differentially tests the Rust implementation directly against the compiled Lean 4 oracle across 600+ traces.
+- **Formal verification:** [spec/KetSpec/](spec/KetSpec/) includes Lean 4 proofs covering stale probe results, preservation of settled patches, Patch Algebra commutation (including `ResolveSuperposition`), causal DAG ancestry, namespace-uniqueness preservation, capability isolation, transitive taint-closure completeness, short-lived cert rejection, and subgraph dependency security. `cargo test --workspace` differentially tests the Rust implementation directly against the compiled Lean 4 oracle across 600+ traces.
 
 ### Development checks
 

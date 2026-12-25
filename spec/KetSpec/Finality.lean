@@ -74,4 +74,43 @@ theorem excised_patch_removed_and_witness_recorded (st : FinalityState) (badId :
     simp [heq] at hne
   · simp [exciseTentative]
 
+/-- A worker may only complete the tentative patch it observed. Stale or
+    duplicate completions leave the entire state alone. -/
+def finishProbe (st : FinalityState) (id : PatchID) (failure : Option WitnessID) :
+    FinalityState :=
+  if st.tentative.any (fun p => p.id == id) then
+    match failure with
+    | some w => exciseTentative st id w
+    | none =>
+      { st with
+        settled := st.settled ++ st.tentative.filter (fun p => p.id == id)
+        tentative := st.tentative.filter (fun p => p.id != id) }
+  else st
+
+theorem stale_probe_ignored (st : FinalityState) (id : PatchID) (failure : Option WitnessID)
+    (absent : st.tentative.any (fun p => p.id == id) = false) :
+    finishProbe st id failure = st := by
+  simp [finishProbe, absent]
+
+theorem passing_probe_settles_target (st : FinalityState) (p : SignedPatch)
+    (pending : p ∈ st.tentative) :
+    p ∈ (finishProbe st p.id none).settled ∧
+    p ∉ (finishProbe st p.id none).tentative := by
+  have present : st.tentative.any (fun q => q.id == p.id) = true :=
+    List.any_eq_true.mpr ⟨p, pending, by simp⟩
+  simp [finishProbe, present, pending]
+
+theorem failing_probe_preserves_settled (st : FinalityState) (id : PatchID) (w : WitnessID) :
+    (finishProbe st id (some w)).settled = st.settled := by
+  unfold finishProbe
+  split <;> rfl
+
+theorem probe_preserves_other_tentative (st : FinalityState) (id : PatchID)
+    (failure : Option WitnessID) (p : SignedPatch) (other : p.id ≠ id) :
+    p ∈ (finishProbe st id failure).tentative ↔ p ∈ st.tentative := by
+  unfold finishProbe
+  split
+  · cases failure <;> simp [exciseTentative, other]
+  · rfl
+
 end KetSpec

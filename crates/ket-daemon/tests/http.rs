@@ -96,6 +96,11 @@ fn clients_receive_live_commits_and_conflicts_while_reads_bypass_the_verifier() 
     let update = next_event(&mut first);
     assert!(update.contains("event: frontier") && update.contains("data: F1"));
     assert_eq!(next_event(&mut second), update);
+    let settled = next_event(&mut first);
+    assert_eq!(next_event(&mut second), settled);
+    assert!(settled.contains("event: finality"), "{settled}");
+    assert!(settled.contains(r#""patchId":"p_1_a""#), "{settled}");
+    assert!(settled.contains(r#""state":"settled""#), "{settled}");
     assert_eq!(call(&daemon, "ket_status", &json!({}))["frontier"], "F1");
     assert_eq!(
         call(&daemon, "ket_land", &edit("b", 2))["status"],

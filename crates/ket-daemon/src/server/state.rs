@@ -19,6 +19,7 @@ pub(super) struct Snapshot {
     pub(super) tips: Vec<String>,
     tracking: ReadTracking,
     excised: BTreeSet<String>,
+    finality: ket_core::FinalityController,
     pub(super) revision: String,
 }
 
@@ -32,6 +33,7 @@ impl Snapshot {
             tips: ws.repo.tip_patch_ids_at(&ws.repo.frontier_id()),
             tracking: ws.read_tracking.clone(),
             excised: ws.excised_patch_ids.clone(),
+            finality: ws.finality.clone(),
             revision: ws.revision_id()?,
         })
     }
@@ -61,6 +63,9 @@ impl Snapshot {
                 "excision",
                 json!({"frontier":self.frontier,"count":self.excised.len()}).to_string(),
             ));
+        }
+        for update in crate::workspace::finality_events(&previous.finality, &self.finality) {
+            let _ = events.send(update);
         }
     }
     fn read(&self, name: &str, args: &Value) -> Result<Value, String> {
