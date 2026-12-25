@@ -25,7 +25,6 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha512};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::io::Write;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};

@@ -6,7 +6,6 @@ use ket_core::{ActorId, CausalPatch, EdgeKind, NodeId, PatchId};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha512};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 pub mod persistence;
@@ -1004,6 +1003,7 @@ impl PatchLogStore {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use super::*;
     use ket_core::{ActorType, Edge, GraphOp, Principal};
     use std::io::Write;

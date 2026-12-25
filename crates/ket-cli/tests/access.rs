@@ -77,6 +77,12 @@ fn persistence_init_private_key_is_external_and_still_signs() {
         );
     }
     fs::write(root.join("m.py"), "def pay():\n    return 4\n").unwrap();
+    let original = fs::read(&key).unwrap();
+    let mut future = read(&key);
+    future["schemaVersion"] = 99.into();
+    fs::write(&key, future.to_string()).unwrap();
+    assert!(run(&root, &["land"], false).contains("Unsupported schemaVersion"));
+    fs::write(&key, original).unwrap();
     assert!(ket(&root, &["land"]).contains("p_1_alice"));
     ket(&root, &["actor", "revoke", "alice"]);
     assert!(ket(&root, &["log"]).contains("signature=verified"));
