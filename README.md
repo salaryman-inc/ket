@@ -90,7 +90,14 @@ ket open ./src ./my-workspace
 # edit files normally in your IDE
 ket land ./my-workspace --src ./src -m "Fix checkout tax rounding"
 ket sync ./src ./my-workspace
+ket watch ./src ./my-workspace --sync
 ```
+
+Each successful land refreshes the lens baseline. Config files, stylesheets, and binary assets travel with your code. When you move a function between modules, ket keeps its identity and caller edges if it finds a unique match by name and body or signature.
+
+Sync updates clean symbols in a locally edited file and leaves overlapping edits on disk. It removes files deleted upstream only when their local copies are clean. A partially merged file counts as both updated and preserved.
+
+`ket watch` reports local saves and incoming Frontiers once per second. Add `--sync` to apply incoming changes automatically, `--interval-ms 2000` to change the polling interval, or `--once` for a single check. Watching never lands your edits.
 
 ## Working with ket
 

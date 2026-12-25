@@ -8,8 +8,8 @@ pub use object_store::{
 pub use server::{serve_stdio, KetHttpDaemon};
 pub use workspace::{
     canonical_client_edit_payload, canonical_human_cosign_payload,
-    canonical_preview_approval_payload, export_frontier_to_git, init_ket_workspace, land_human_lens,
-    open_human_lens, sync_human_lens, HttpPreviewWebhookHook, KetWorkspaceServer,
+    canonical_preview_approval_payload, export_frontier_to_git, human_lens_status, init_ket_workspace,
+    land_human_lens, open_human_lens, sync_human_lens, HttpPreviewWebhookHook, KetWorkspaceServer,
     LocalLensManifest, McpProfile, PersistedKetConfig,
 };
 

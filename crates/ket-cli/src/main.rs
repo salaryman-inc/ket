@@ -19,6 +19,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod watch;
+
 #[derive(Parser)]
 #[command(
     name = "ket",
@@ -32,6 +34,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Report saved lens edits and incoming Frontiers until interrupted
+    Watch(watch::Watch),
     /// Initialize durable .ket/ workspace config & local ML-DSA-87 human keypair
     Init {
         #[arg(default_value = ".")]
@@ -145,6 +149,7 @@ fn main() {
 
 fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
+        Commands::Watch(options) => return options.run(),
         Commands::Init {
             src_dir,
             store,
@@ -202,10 +207,9 @@ fn run(cli: Cli) -> Result<(), String> {
                 None => daily::signer(&ws)?.actor_id,
             };
             daily::prepare_land(&mut ws, &work_dir)?;
-            let base = ws.repo.frontier_id();
             let (patches, files, frontier) = land_human_lens(&work_dir, &mut ws, &actor, &message)?;
             ws.persist_all()?;
-            daily::after_land(&ws, &work_dir, &base, &patches, &files)?;
+            daily::after_land(&work_dir, &files)?;
             println!(
                 "Landed {} patch(es) from {} file(s) -> {frontier}",
                 patches.len(),

@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+base64.workspace = true
+ignore = "0.4"
 ket-core.workspace = true
 ket-crypto.workspace = true
 ket-lang.workspace = true

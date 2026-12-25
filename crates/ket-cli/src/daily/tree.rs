@@ -1,70 +1,13 @@
 use super::{history, resolve};
 use ket_core::{GraphOp, SemanticGraph};
 use ket_daemon::{open_human_lens, KetWorkspaceServer, LocalLensManifest};
-use ket_lang::LanguageBindRequest;
 use sha2::{Digest, Sha512};
 use similar::TextDiff;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
 const MANIFEST: &str = ".ket-lens/manifest.json";
-
-fn manifest(dir: &Path) -> Result<LocalLensManifest, String> {
-    if dir.join(".ket-lens").is_symlink() {
-        return Err("Refusing to follow a .ket-lens symlink".into());
-    }
-    let bytes =
-        fs::read(dir.join(MANIFEST)).map_err(|e| format!("Cannot read lens manifest: {e}"))?;
-    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
-}
-
-fn language(path: &str) -> Option<&'static str> {
-    match Path::new(path).extension()?.to_str()? {
-        "ts" | "tsx" => Some("ts"),
-        "py" => Some("py"),
-        "rs" => Some("rs"),
-        "svelte" => Some("svelte"),
-        _ => None,
-    }
-}
-
-fn sources(root: &Path, dir: &Path, files: &mut BTreeSet<String>) -> Result<(), String> {
-    for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let path = entry.path();
-        let kind = entry.file_type().map_err(|e| e.to_string())?;
-        if kind.is_dir() {
-            if !matches!(
-                entry.file_name().to_str(),
-                Some(
-                    ".ket"
-                        | ".ket-lens"
-                        | ".git"
-                        | "node_modules"
-                        | "target"
-                        | ".next"
-                        | ".svelte-kit"
-                        | "dist"
-                        | "__pycache__"
-                        | ".venv"
-                )
-            ) {
-                sources(root, &path, files)?;
-            }
-        } else if kind.is_file() {
-            let rel = path
-                .strip_prefix(root)
-                .unwrap()
-                .to_string_lossy()
-                .replace('\\', "/");
-            if language(&rel).is_some() {
-                files.insert(rel);
-            }
-        }
-    }
-    Ok(())
-}
 
 fn hash(bytes: &[u8]) -> String {
     hex::encode(Sha512::digest(bytes))
@@ -85,19 +28,6 @@ fn remember(dir: &Path, bytes: &[u8]) -> Result<String, String> {
             .map_err(|e| e.to_string())?;
     }
     Ok(digest)
-}
-
-fn save(dir: &Path, m: &LocalLensManifest) -> Result<(), String> {
-    let lens = dir.join(".ket-lens");
-    if lens.is_symlink() {
-        return Err("Refusing to follow a .ket-lens symlink".into());
-    }
-    fs::create_dir_all(&lens).map_err(|e| e.to_string())?;
-    let file = tempfile::NamedTempFile::new_in(lens).map_err(|e| e.to_string())?;
-    serde_json::to_writer_pretty(&file, m).map_err(|e| e.to_string())?;
-    file.persist(dir.join(MANIFEST))
-        .map_err(|e| e.to_string())?;
-    Ok(())
 }
 
 fn projected(ws: &KetWorkspaceServer) -> Result<LocalLensManifest, String> {
@@ -121,12 +51,12 @@ pub(crate) fn initialize(ws: &KetWorkspaceServer) -> Result<(), String> {
             m.file_hashes.insert(rel, remember(dir, &bytes)?);
         }
     }
-    save(dir, &m)
+    m.save(dir)
 }
 
 pub(crate) fn prepare_land(ws: &mut KetWorkspaceServer, dir: &Path) -> Result<(), String> {
     ensure_lens(ws, dir)?;
-    let base = manifest(dir)?.base_frontier;
+    let base = LocalLensManifest::load(dir)?.base_frontier;
     if base != ws.repo.frontier_id() {
         let graph = history::graph_at(ws, &base)?;
         ws.repo.frontier_snapshots.insert(base, graph);
@@ -138,102 +68,22 @@ pub(crate) fn prepare_land(ws: &mut KetWorkspaceServer, dir: &Path) -> Result<()
 /// Use the stored frontier as the baseline so edits on disk remain visible.
 pub(crate) fn ensure_lens(ws: &KetWorkspaceServer, dir: &Path) -> Result<(), String> {
     if dir == ws.source_dir && !dir.join(MANIFEST).exists() {
-        save(dir, &projected(ws)?)?;
+        projected(ws)?.save(dir)?;
     }
     Ok(())
 }
 
-pub(crate) fn after_land(
-    ws: &KetWorkspaceServer,
-    dir: &Path,
-    base: &str,
-    patches: &[String],
-    files: &[String],
-) -> Result<(), String> {
-    if files.is_empty() {
-        return Ok(());
-    }
-    let mut m = manifest(dir)?;
-    let refresh =
-        m.base_frontier == base && base != ws.repo.frontier_id() && files.len() == patches.len();
-    if refresh {
-        let fresh = projected(ws)?;
-        for rel in files {
-            m.base_file_nodes.remove(rel);
-            if let Some(nodes) = fresh.base_file_nodes.get(rel) {
-                m.base_file_nodes.insert(rel.clone(), nodes.clone());
-            }
-            m.file_hashes.remove(rel);
-        }
-        m.base_frontier = ws.repo.frontier_id();
-    }
+pub(crate) fn after_land(dir: &Path, files: &[String]) -> Result<(), String> {
+    let m = LocalLensManifest::load(dir)?;
     for rel in files {
         if dir.join(rel).is_file() {
             let bytes = fs::read(dir.join(rel)).map_err(|e| e.to_string())?;
-            if refresh || m.file_hashes.get(rel) == Some(&hash(&bytes)) {
-                m.file_hashes.insert(rel.clone(), remember(dir, &bytes)?);
+            if m.file_hashes.get(rel) == Some(&hash(&bytes)) {
+                remember(dir, &bytes)?;
             }
         }
-    }
-    if refresh {
-        save(dir, &m)?;
-    }
-    if patches.len() < files.len() && !ws.repo.pending_patches.is_empty() {
-        return Err("Some edits remain pending. Run 'ket status' to inspect them".into());
     }
     Ok(())
-}
-
-fn file_ops(
-    ws: &KetWorkspaceServer,
-    base: &SemanticGraph,
-    m: &LocalLensManifest,
-    rel: &str,
-    text: Option<&str>,
-) -> Result<Vec<GraphOp>, String> {
-    let mut missing: BTreeSet<_> = m
-        .base_file_nodes
-        .get(rel)
-        .into_iter()
-        .flat_map(BTreeMap::keys)
-        .cloned()
-        .collect();
-    let mut ops = vec![];
-    if let (Some(code), Some(lang)) = (text, language(rel)) {
-        let module = rel.rsplit_once('.').unwrap().0.replace('/', "__");
-        let bound = ws.registry.get_adapter(lang)?.bind_edit(
-            base,
-            &LanguageBindRequest {
-                module,
-                code: code.to_owned(),
-                target_node_id: None,
-                behavior_tags: vec![],
-            },
-        )?;
-        for op in bound.ops {
-            missing.remove(op.target_node_id());
-            if let GraphOp::MutateBody {
-                node_id,
-                new_body,
-                new_edges,
-            } = &op
-            {
-                if base.get_node(node_id).is_some_and(|n| {
-                    n.body.split_whitespace().eq(new_body.split_whitespace())
-                        && n.edges == *new_edges
-                }) {
-                    continue;
-                }
-            }
-            ops.push(op);
-        }
-    }
-    ops.extend(
-        missing
-            .into_iter()
-            .map(|node_id| GraphOp::RemoveNode { node_id }),
-    );
-    Ok(ops)
 }
 
 fn summarize(base: &SemanticGraph, ops: &[GraphOp]) {
@@ -295,7 +145,7 @@ pub(super) fn inspect(
 ) -> Result<(), String> {
     let root = &ws.source_dir;
     let m = if root.join(MANIFEST).exists() {
-        manifest(root)?
+        LocalLensManifest::load(root)?
     } else {
         projected(ws)?
     };
@@ -312,8 +162,7 @@ pub(super) fn inspect(
         ws.repo.frontier_id(),
         m.base_frontier
     );
-    let mut files: BTreeSet<_> = m.file_hashes.keys().cloned().collect();
-    sources(root, root, &mut files)?;
+    let files = m.changes(root)?;
     let mut ops = vec![];
     let mut changed = 0;
     let mut projection = None;
@@ -325,7 +174,7 @@ pub(super) fn inspect(
                 .ok()
                 .map(|p| p.to_string_lossy().replace('\\', "/"))
         });
-    for rel in files {
+    for (rel, current) in files {
         if target.is_some_and(|s| {
             s.replace('\\', "/") != rel
                 && selected_file.as_ref() != Some(&rel)
@@ -337,15 +186,7 @@ pub(super) fn inspect(
         }) {
             continue;
         }
-        let current = match fs::read(root.join(&rel)) {
-            Ok(bytes) => Some(bytes),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(format!("{rel}: {e}")),
-        };
         let old = m.file_hashes.get(&rel);
-        if current.as_deref().map(hash).as_ref() == old {
-            continue;
-        }
         changed += 1;
         let change = if current.is_none() {
             "D"
@@ -356,9 +197,7 @@ pub(super) fn inspect(
         };
         println!("{change} {rel}");
         let text = current.as_deref().map(std::str::from_utf8).transpose();
-        if let Ok(code) = text {
-            ops.extend(file_ops(ws, &base, &m, &rel, code)?);
-        }
+        ops.extend(m.file_ops(&ws.registry, &base, &rel, current.as_deref())?);
         if diff {
             let bytes = if let Some(digest) = old {
                 if digest.len() != 128 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -369,7 +208,7 @@ pub(super) fn inspect(
                 } else {
                     if projection.is_none() {
                         let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
-                        ws.registry.export_polyglot_graph(&base, tmp.path())?;
+                        open_human_lens(&ws.registry, &base, tmp.path(), &m.base_frontier)?;
                         projection = Some(tmp);
                     }
                     fs::read(projection.as_ref().unwrap().path().join(&rel))
@@ -378,7 +217,9 @@ pub(super) fn inspect(
             } else {
                 vec![]
             };
-            if let (Ok(before), Ok(after)) = (std::str::from_utf8(&bytes), text) {
+            if bytes.contains(&0) || current.as_ref().is_some_and(|data| data.contains(&0)) {
+                println!("Binary files differ");
+            } else if let (Ok(before), Ok(after)) = (std::str::from_utf8(&bytes), text) {
                 print!(
                     "{}",
                     TextDiff::from_lines(before, after.unwrap_or_default())

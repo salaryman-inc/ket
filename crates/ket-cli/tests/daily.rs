@@ -336,3 +336,29 @@ fn resolve_agent_conflict_across_processes_with_enrolled_human() {
         .unwrap()
         .contains("return 13"));
 }
+
+#[test]
+fn status_and_diff_use_the_same_assets_and_ignores_as_land() {
+    let tmp = workspace();
+    let root = tmp.path();
+    fs::write(root.join(".ketignore"), "excluded.py\n").unwrap();
+    fs::write(root.join("excluded.py"), "def ignored(): pass\n").unwrap();
+    fs::write(root.join("logo.bin"), [0, 1, 2]).unwrap();
+    fs::write(root.join("style.css"), "body {}\n").unwrap();
+    let status = ket(root, &["status"]);
+    assert!(!status.contains("excluded.py"), "{status}");
+    assert!(
+        status.contains("A logo.bin") && status.contains("A style.css"),
+        "{status}"
+    );
+    assert!(ket(root, &["diff", "logo.bin"]).contains("Binary files differ"));
+    ket(root, &["land"]);
+    assert!(ket(root, &["status"]).contains("Working tree clean"));
+    fs::write(root.join("style.css"), "body { color: navy; }\n").unwrap();
+    let diff = ket(root, &["diff", "style.css"]);
+    assert!(
+        diff.contains("MutateBody") && diff.contains("-body {}"),
+        "{diff}"
+    );
+    assert!(!diff.contains("RemoveNode"));
+}
