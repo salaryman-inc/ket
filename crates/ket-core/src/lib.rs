@@ -959,4 +959,87 @@ mod tests {
         let second = graph.allocate_unique_id("fn", "m", "g");
         assert_ne!(first, second);
     }
+
+    #[test]
+    fn stale_base_write_forms_superposition_while_deliberate_f1_write_advances() {
+        let base = SemanticGraph::new([
+            make_fn("fn_a", "m", "a", "1"),
+            make_fn("fn_b", "m", "b", "1"),
+        ]);
+        let mut repo = KetRepo::new(base, vec![]);
+        repo.submit_patch(make_patch(
+            "p_first",
+            "a",
+            vec![GraphOp::MutateBody {
+                node_id: "fn_a".to_string(),
+                new_body: "2".to_string(),
+                new_edges: vec![],
+            }],
+        ));
+        assert_eq!(repo.solve(None).new_frontier, "F1");
+
+        let stale = make_patch(
+            "p_stale_f0",
+            "b",
+            vec![GraphOp::MutateBody {
+                node_id: "fn_a".to_string(),
+                new_body: "3".to_string(),
+                new_edges: vec![],
+            }],
+        );
+        repo.submit_patch(stale);
+        let stale_report = repo.solve(None);
+        assert!(stale_report.advanced_patch_ids.is_empty());
+        assert_eq!(stale_report.active_superpositions.len(), 1);
+        assert_eq!(repo.graph.get_node("fn_a").unwrap().body, "2");
+
+        repo.withdraw_patch("p_stale_f0");
+        let mut deliberate = make_patch(
+            "p_fresh_f1",
+            "b",
+            vec![GraphOp::MutateBody {
+                node_id: "fn_a".to_string(),
+                new_body: "3".to_string(),
+                new_edges: vec![],
+            }],
+        );
+        deliberate.base_frontier = "F1".to_string();
+        repo.submit_patch(deliberate);
+        let fresh_report = repo.solve(None);
+        assert_eq!(fresh_report.advanced_patch_ids, vec!["p_fresh_f1"]);
+        assert_eq!(repo.graph.get_node("fn_a").unwrap().body, "3");
+
+        let mut contract_break = make_patch(
+            "p_break",
+            "a",
+            vec![GraphOp::ChangeContract {
+                node_id: "fn_a".to_string(),
+                new_contract: Contract {
+                    signature: "export function a(x: number)".to_string(),
+                    behavior_tags: vec![],
+                },
+                new_body: "4".to_string(),
+                new_edges: vec![],
+            }],
+        );
+        contract_break.base_frontier = "F2".to_string();
+        repo.submit_patch(contract_break);
+        assert_eq!(repo.solve(None).new_frontier, "F3");
+
+        let mut stale_reader = make_patch(
+            "p_reader_f2",
+            "c",
+            vec![GraphOp::MutateBody {
+                node_id: "fn_b".to_string(),
+                new_body: "calls a()".to_string(),
+                new_edges: vec![],
+            }],
+        );
+        stale_reader.base_frontier = "F2".to_string();
+        stale_reader.read_deps = vec!["fn_a".to_string()];
+        repo.submit_patch(stale_reader);
+        let dep_report = repo.solve(None);
+        assert!(dep_report.advanced_patch_ids.is_empty());
+        assert_eq!(dep_report.active_causal_conflicts.len(), 1);
+    }
 }

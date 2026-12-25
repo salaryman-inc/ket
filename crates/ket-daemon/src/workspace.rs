@@ -15,7 +15,7 @@ use ket_lang::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha512};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::net::TcpStream;
@@ -92,7 +92,7 @@ pub struct KetWorkspaceServer {
     pub metrics: MetricsTracker,
     pub deploy_webhook_urls: Arc<Mutex<Vec<String>>>,
     patch_counter: usize,
-    read_tracking: BTreeMap<String, BTreeSet<NodeId>>,
+    read_tracking: BTreeMap<String, BTreeMap<NodeId, FrontierId>>,
     pub sse_events: Vec<String>,
 }
 
@@ -127,6 +127,7 @@ impl KetWorkspaceServer {
 
         let mut repo = KetRepo::new(base_graph.clone(), vec![]);
         repo.frontier_index = init_frontier_index;
+        repo.record_current_snapshot();
         let mut envs = EnvironmentManager::new(base_graph);
         let webhook_urls = Arc::new(Mutex::new(Vec::new()));
         envs.register_deploy_hook(Box::new(HttpPreviewWebhookHook {
@@ -401,13 +402,15 @@ impl KetWorkspaceServer {
                     .get_node(&node_id)
                     .ok_or_else(|| format!("Node not found: {node_id}"))?;
                 let rendered = ket_core::resolve_template(&node.body, &self.repo.graph, Some(node))?;
+                let current_frontier = self.repo.frontier_id();
                 self.read_tracking
                     .entry(actor_id.to_string())
                     .or_default()
-                    .insert(node_id.clone());
+                    .insert(node_id.clone(), current_frontier.clone());
                 Ok(json!({
                     "ok": true,
-                    "frontier": self.repo.frontier_id(),
+                    "frontier": current_frontier,
+                    "baseFrontier": current_frontier,
                     "nodeId": node.id,
                     "symbol": format!("{}::{}", node.module, node.name),
                     "module": node.module,
@@ -492,9 +495,28 @@ impl KetWorkspaceServer {
                         |n| n.language.clone(),
                     );
 
+                let effective_base_frontier = args["baseFrontier"]
+                    .as_str()
+                    .map(String::from)
+                    .or_else(|| {
+                        target_node_id.as_deref().and_then(|nid| {
+                            self.read_tracking
+                                .get(&actor_id)
+                                .and_then(|reads| reads.get(nid))
+                                .cloned()
+                        })
+                    })
+                    .unwrap_or_else(|| self.repo.frontier_id());
+                let bind_graph = self
+                    .repo
+                    .graph_at_frontier(&effective_base_frontier)
+                    .unwrap_or(&self.repo.graph)
+                    .clone();
+                let parents = self.repo.tip_patch_ids_at(&effective_base_frontier);
+
                 let adapter = self.registry.get_adapter(&lang)?;
                 let bound = adapter.bind_edit(
-                    &self.repo.graph,
+                    &bind_graph,
                     &LanguageBindRequest {
                         module,
                         code,
@@ -508,7 +530,7 @@ impl KetWorkspaceServer {
                 let read_deps: Vec<NodeId> = self
                     .read_tracking
                     .get(&actor_id)
-                    .map(|s| s.iter().cloned().collect())
+                    .map(|m| m.keys().cloned().collect())
                     .unwrap_or_default();
 
                 let mut patch = CausalPatch {
@@ -516,8 +538,8 @@ impl KetWorkspaceServer {
                     author: actor_id.clone(),
                     intent: intent.clone(),
                     goal_id: goal_id.clone(),
-                    base_frontier: self.repo.frontier_id(),
-                    parents: vec![],
+                    base_frontier: effective_base_frontier,
+                    parents,
                     assumes: bound.assumes,
                     mutates: bound.ops,
                     witnesses: vec![],
@@ -580,6 +602,13 @@ impl KetWorkspaceServer {
                 let report = self.repo.solve(None);
                 let landed = report.advanced_patch_ids.contains(&patch_id);
                 if landed {
+                    let actor_reads = self.read_tracking.entry(actor_id.clone()).or_default();
+                    for op in &patch.mutates {
+                        actor_reads.insert(
+                            op.target_node_id().to_string(),
+                            report.new_frontier.clone(),
+                        );
+                    }
                     self.log.append(patch.clone())?;
                     self.finality.mark_tentative(&patch_id);
                     let target_env = args["targetEnv"].as_str().unwrap_or("dev");

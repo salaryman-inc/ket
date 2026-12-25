@@ -314,4 +314,54 @@ mod tests {
         assert_eq!(ws.resolve_symbol_alias("h").unwrap(), id_first);
         assert_ne!(id_first, id_second);
     }
+
+    #[test]
+    fn two_f0_readers_form_superposition_instead_of_silently_overwriting() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        fs::write(src_dir.path().join("m.ts"), "export function f() { return 0; }\n").unwrap();
+
+        let mut ws = KetWorkspaceServer::new(
+            src_dir.path(),
+            Some(store_dir.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+
+        let r_a = ws
+            .call_tool("ket_read", &json!({ "actorId": "a", "symbol": "f" }))
+            .unwrap();
+        let r_b = ws
+            .call_tool("ket_read", &json!({ "actorId": "b", "symbol": "f" }))
+            .unwrap();
+        assert_eq!(r_a["baseFrontier"], "F0");
+        assert_eq!(r_b["baseFrontier"], "F0");
+
+        let land_a = ws
+            .call_tool(
+                "ket_land",
+                &json!({ "actorId": "a", "module": "m", "symbol": "f", "code": "export function f() { return 1; }" }),
+            )
+            .unwrap();
+        assert_eq!(land_a["status"], "collapsed");
+
+        let land_b = ws
+            .call_tool(
+                "ket_land",
+                &json!({ "actorId": "b", "module": "m", "symbol": "f", "code": "export function f() { return 2; }" }),
+            )
+            .unwrap();
+        assert_eq!(land_b["status"], "superposition");
+        assert_eq!(ws.repo.active_superpositions.len(), 1);
+        assert!(ws.repo.graph.get_node("fn_m_f").unwrap().body.contains("return 1"));
+
+        let resolved = ws
+            .call_tool(
+                "ket_resolve_superposition",
+                &json!({ "actorId": "synth", "symbol": "f", "code": "export function f() { return 3; }" }),
+            )
+            .unwrap();
+        assert_eq!(resolved["ok"], true);
+        assert!(ws.repo.graph.get_node("fn_m_f").unwrap().body.contains("return 3"));
+    }
 }

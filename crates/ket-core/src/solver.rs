@@ -2,7 +2,8 @@ use crate::algebra::apply_patch_set;
 use crate::graph::SemanticGraph;
 use crate::types::{
     Assumption, CausalConflict, CausalPatch, ComponentOutcome, ComponentReport, FrontierId,
-    NodeId, PatchId, SolveReport, SuperpositionNode, VerificationResult, Witness,
+    NodeId, PatchId, SolveReport, StructuralConflict, StructuralConflictKind, SuperpositionNode,
+    SuperpositionVariant, VerificationResult, Witness,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -17,10 +18,17 @@ pub struct KetRepo {
     pub active_superpositions: Vec<SuperpositionNode>,
     pub active_causal_conflicts: Vec<CausalConflict>,
     pub registered_witnesses: Vec<Witness>,
+    pub frontier_snapshots: BTreeMap<FrontierId, SemanticGraph>,
+    pub frontier_tips: BTreeMap<FrontierId, Vec<PatchId>>,
+    pub last_writer_by_node: BTreeMap<NodeId, CausalPatch>,
 }
 
 impl KetRepo {
-    pub const fn new(initial_graph: SemanticGraph, baseline_witnesses: Vec<Witness>) -> Self {
+    pub fn new(initial_graph: SemanticGraph, baseline_witnesses: Vec<Witness>) -> Self {
+        let mut frontier_snapshots = BTreeMap::new();
+        frontier_snapshots.insert("F0".to_string(), initial_graph.clone());
+        let mut frontier_tips = BTreeMap::new();
+        frontier_tips.insert("F0".to_string(), Vec::new());
         Self {
             frontier_index: 0,
             graph: initial_graph,
@@ -29,7 +37,27 @@ impl KetRepo {
             active_superpositions: Vec::new(),
             active_causal_conflicts: Vec::new(),
             registered_witnesses: baseline_witnesses,
+            frontier_snapshots,
+            frontier_tips,
+            last_writer_by_node: BTreeMap::new(),
         }
+    }
+
+    pub fn record_current_snapshot(&mut self) {
+        let fid = self.frontier_id();
+        self.frontier_snapshots.insert(fid.clone(), self.graph.clone());
+        self.frontier_tips.entry(fid).or_default();
+    }
+
+    pub fn graph_at_frontier(&self, frontier: &str) -> Option<&SemanticGraph> {
+        self.frontier_snapshots.get(frontier)
+    }
+
+    pub fn tip_patch_ids_at(&self, frontier: &str) -> Vec<PatchId> {
+        self.frontier_tips
+            .get(frontier)
+            .cloned()
+            .unwrap_or_default()
     }
 
     pub fn frontier_id(&self) -> FrontierId {
@@ -284,7 +312,256 @@ impl KetRepo {
 
         for comp in components {
             let comp_ids: Vec<PatchId> = comp.iter().map(|p| p.id.clone()).collect();
-            let res = apply_patch_set(&self.graph, &comp);
+            let current_frontier = self.frontier_id();
+
+            let mut superseded_node_ops: BTreeSet<(PatchId, NodeId)> = BTreeSet::new();
+            for p in &comp {
+                for op in &p.mutates {
+                    if let crate::types::GraphOp::ResolveSuperposition {
+                        node_id,
+                        supersedes,
+                        ..
+                    } = op
+                    {
+                        for sid in supersedes {
+                            superseded_node_ops.insert((sid.clone(), node_id.clone()));
+                        }
+                    }
+                }
+            }
+
+            let mut stale_structural: Vec<StructuralConflict> = Vec::new();
+            let mut stale_superpositions: Vec<SuperpositionNode> = Vec::new();
+            let mut stale_causal: Vec<CausalConflict> = Vec::new();
+
+            for p in &comp {
+                if p.base_frontier == current_frontier {
+                    continue;
+                }
+                let Some(base_graph) = self.frontier_snapshots.get(&p.base_frontier) else {
+                    continue;
+                };
+                let own_targets: BTreeSet<&str> = p
+                    .mutates
+                    .iter()
+                    .map(crate::types::GraphOp::target_node_id)
+                    .collect();
+
+                for op in &p.mutates {
+                    let target_id = op.target_node_id();
+                    if superseded_node_ops.contains(&(p.id.clone(), target_id.to_string())) {
+                        continue;
+                    }
+                    match op {
+                        crate::types::GraphOp::MutateBody {
+                            node_id,
+                            new_body,
+                            new_edges,
+                        } => {
+                            if let (Some(base_node), Some(cur_node)) =
+                                (base_graph.get_node(node_id), self.graph.get_node(node_id))
+                            {
+                                if base_node.body != cur_node.body
+                                    || base_node.contract != cur_node.contract
+                                    || base_node.edges != cur_node.edges
+                                {
+                                    let head_writer = self.last_writer_by_node.get(node_id);
+                                    stale_superpositions.push(SuperpositionNode {
+                                        node_id: node_id.clone(),
+                                        base: base_node.clone(),
+                                        variants: vec![
+                                            SuperpositionVariant {
+                                                patch_id: head_writer.map_or_else(
+                                                    || format!("frontier:{current_frontier}"),
+                                                    |w| w.id.clone(),
+                                                ),
+                                                author: head_writer.map_or_else(
+                                                    || "frontier".to_string(),
+                                                    |w| w.author.clone(),
+                                                ),
+                                                intent: head_writer.map_or_else(
+                                                    || format!("Landed at {current_frontier}"),
+                                                    |w| w.intent.clone(),
+                                                ),
+                                                base_frontier: Some(current_frontier.clone()),
+                                                contract: cur_node.contract.clone(),
+                                                body: cur_node.body.clone(),
+                                                edges: cur_node.edges.clone(),
+                                                witnesses: vec![],
+                                            },
+                                            SuperpositionVariant {
+                                                patch_id: p.id.clone(),
+                                                author: p.author.clone(),
+                                                intent: p.intent.clone(),
+                                                base_frontier: Some(p.base_frontier.clone()),
+                                                contract: base_node.contract.clone(),
+                                                body: new_body.clone(),
+                                                edges: new_edges.clone(),
+                                                witnesses: p.witnesses.clone(),
+                                            },
+                                        ],
+                                    });
+                                }
+                            }
+                        }
+                        crate::types::GraphOp::ChangeContract {
+                            node_id,
+                            new_contract,
+                            new_body,
+                            new_edges,
+                        } => {
+                            if let (Some(base_node), Some(cur_node)) =
+                                (base_graph.get_node(node_id), self.graph.get_node(node_id))
+                            {
+                                if base_node.body != cur_node.body
+                                    || base_node.contract != cur_node.contract
+                                    || base_node.edges != cur_node.edges
+                                {
+                                    let head_writer = self.last_writer_by_node.get(node_id);
+                                    stale_superpositions.push(SuperpositionNode {
+                                        node_id: node_id.clone(),
+                                        base: base_node.clone(),
+                                        variants: vec![
+                                            SuperpositionVariant {
+                                                patch_id: head_writer.map_or_else(
+                                                    || format!("frontier:{current_frontier}"),
+                                                    |w| w.id.clone(),
+                                                ),
+                                                author: head_writer.map_or_else(
+                                                    || "frontier".to_string(),
+                                                    |w| w.author.clone(),
+                                                ),
+                                                intent: head_writer.map_or_else(
+                                                    || format!("Landed at {current_frontier}"),
+                                                    |w| w.intent.clone(),
+                                                ),
+                                                base_frontier: Some(current_frontier.clone()),
+                                                contract: cur_node.contract.clone(),
+                                                body: cur_node.body.clone(),
+                                                edges: cur_node.edges.clone(),
+                                                witnesses: vec![],
+                                            },
+                                            SuperpositionVariant {
+                                                patch_id: p.id.clone(),
+                                                author: p.author.clone(),
+                                                intent: p.intent.clone(),
+                                                base_frontier: Some(p.base_frontier.clone()),
+                                                contract: new_contract.clone(),
+                                                body: new_body.clone(),
+                                                edges: new_edges.clone(),
+                                                witnesses: p.witnesses.clone(),
+                                            },
+                                        ],
+                                    });
+                                }
+                            }
+                        }
+                        crate::types::GraphOp::RenameSymbol { node_id, new_name } => {
+                            if let (Some(base_node), Some(cur_node)) =
+                                (base_graph.get_node(node_id), self.graph.get_node(node_id))
+                            {
+                                if base_node.name != cur_node.name && cur_node.name != *new_name {
+                                    stale_structural.push(StructuralConflict {
+                                        kind: StructuralConflictKind::ConcurrentRename,
+                                        node_id: node_id.clone(),
+                                        patch_ids: vec![p.id.clone()],
+                                        reason: format!(
+                                            "Stale rename of {node_id} from {} (now {}) to {new_name}",
+                                            p.base_frontier, cur_node.name
+                                        ),
+                                    });
+                                }
+                            }
+                        }
+                        crate::types::GraphOp::MoveNode {
+                            node_id,
+                            target_module,
+                        } => {
+                            if let (Some(base_node), Some(cur_node)) =
+                                (base_graph.get_node(node_id), self.graph.get_node(node_id))
+                            {
+                                if base_node.module != cur_node.module
+                                    && cur_node.module != *target_module
+                                {
+                                    stale_structural.push(StructuralConflict {
+                                        kind: StructuralConflictKind::ConcurrentMove,
+                                        node_id: node_id.clone(),
+                                        patch_ids: vec![p.id.clone()],
+                                        reason: format!(
+                                            "Stale move of {node_id} from {} (now {}) to {target_module}",
+                                            p.base_frontier, cur_node.module
+                                        ),
+                                    });
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+
+                for dep_id in &p.read_deps {
+                    if own_targets.contains(dep_id.as_str()) {
+                        continue;
+                    }
+                    if let Ok(dep_assumption) = base_graph.assume_contract(dep_id) {
+                        if let Err((reason, old_reality, new_reality)) =
+                            self.graph.check_assumption(&dep_assumption)
+                        {
+                            let caused_by = self
+                                .last_writer_by_node
+                                .get(dep_id)
+                                .map(|w| vec![w.id.clone()])
+                                .unwrap_or_default();
+                            stale_causal.push(CausalConflict {
+                                patch_id: p.id.clone(),
+                                caused_by_patch_ids: caused_by,
+                                assumption: dep_assumption,
+                                reason,
+                                old_reality,
+                                new_reality,
+                            });
+                        }
+                    }
+                }
+            }
+
+            if !stale_structural.is_empty() {
+                still_pending.extend(comp);
+                component_reports.push(ComponentReport {
+                    patch_ids: comp_ids.clone(),
+                    outcome: ComponentOutcome::StructuralConflict,
+                    advanced_patch_ids: vec![],
+                    held_patch_ids: comp_ids,
+                    superpositions: vec![],
+                    causal_conflicts: vec![],
+                    structural_conflicts: stale_structural,
+                    verification: None,
+                    notes: vec!["Held due to stale-base structural conflict".to_string()],
+                });
+                continue;
+            }
+
+            if !stale_superpositions.is_empty() {
+                next_superpositions.extend(stale_superpositions.clone());
+                still_pending.extend(comp);
+                component_reports.push(ComponentReport {
+                    patch_ids: comp_ids.clone(),
+                    outcome: ComponentOutcome::Superposition,
+                    advanced_patch_ids: vec![],
+                    held_patch_ids: comp_ids,
+                    superpositions: stale_superpositions,
+                    causal_conflicts: stale_causal,
+                    structural_conflicts: vec![],
+                    verification: None,
+                    notes: vec![
+                        "Formed explicit A ⊕ B superposition against stale author base".to_string(),
+                    ],
+                });
+                continue;
+            }
+
+            let mut res = apply_patch_set(&self.graph, &comp);
+            res.causal_conflicts.extend(stale_causal);
 
             if !res.structural_conflicts.is_empty() {
                 still_pending.extend(comp);
@@ -413,6 +690,10 @@ impl KetRepo {
                     if ver.as_ref().is_none_or(|v| v.ok) {
                         self.graph = clean_res.graph;
                         for p in &clean_subset {
+                            for op in &p.mutates {
+                                self.last_writer_by_node
+                                    .insert(op.target_node_id().to_string(), p.clone());
+                            }
                             self.registered_witnesses.extend(p.witnesses.clone());
                             self.landed_patches.push(p.clone());
                             advanced_all.push(p.id.clone());
@@ -491,6 +772,10 @@ impl KetRepo {
 
             self.graph = res.graph;
             for p in &comp {
+                for op in &p.mutates {
+                    self.last_writer_by_node
+                        .insert(op.target_node_id().to_string(), p.clone());
+                }
                 self.registered_witnesses.extend(p.witnesses.clone());
                 self.landed_patches.push(p.clone());
                 advanced_all.push(p.id.clone());
@@ -510,6 +795,10 @@ impl KetRepo {
 
         if !advanced_all.is_empty() {
             self.frontier_index += 1;
+            let new_fid = self.frontier_id();
+            self.frontier_snapshots
+                .insert(new_fid.clone(), self.graph.clone());
+            self.frontier_tips.insert(new_fid, advanced_all.clone());
         }
         self.pending_patches = still_pending;
         self.active_superpositions.clone_from(&next_superpositions);
