@@ -1086,6 +1086,8 @@ mod tests {
             (vec!["fn_a"], false, false, vec!["w1"], "fn_b", false, false, vec![], false),
             (vec!["fn_a"], false, false, vec!["w1"], "fn_a", true, false, vec![], false),
             (vec!["fn_a"], false, false, vec!["w1"], "fn_a", true, false, vec![], true),
+            (vec!["fn_a"], false, false, vec![], "fn_a", false, true, vec![], false),
+            (vec!["fn_a"], false, false, vec![], "fn_a", false, true, vec![], true),
             (vec!["fn_a"], false, false, vec!["w1"], "fn_a", false, false, vec!["w1"], false),
         ];
         for (allowed, a_net, a_db, prot, target, h_net, h_db, rem_w, cosign) in cases {
@@ -1124,10 +1126,27 @@ mod tests {
             p.mutates = vec![GraphOp::MutateBody {
                 node_id: target.to_string(),
                 new_body: "body".to_string(),
-                new_edges: edges,
+                new_edges: edges.clone(),
             }];
             p.removed_witnesses = rem_w.into_iter().map(String::from).collect();
             p.human_co_signed = cosign;
+            rust_ans.push(authorize_patch(&pol, &p).as_oracle_str());
+            lines.push(
+                lines
+                    .last()
+                    .unwrap()
+                    .replacen("authorize|", "authorize-resolution|", 1),
+            );
+            p.mutates = vec![GraphOp::ResolveSuperposition {
+                node_id: target.to_string(),
+                unified_contract: ket_core::Contract {
+                    signature: "sig".to_string(),
+                    behavior_tags: vec![],
+                },
+                unified_body: "body".to_string(),
+                unified_edges: edges,
+                supersedes: vec!["a".to_string(), "b".to_string()],
+            }];
             rust_ans.push(authorize_patch(&pol, &p).as_oracle_str());
         }
 

@@ -401,14 +401,202 @@ mod tests {
         assert_eq!(ws.repo.active_superpositions.len(), 1);
         assert!(ws.repo.graph.get_node("fn_m_f").unwrap().body.contains("return 1"));
 
-        let resolved = ws
-            .call_tool(
-                "ket_resolve_superposition",
-                &json!({ "actorId": "synth", "symbol": "f", "code": "export function f() { return 3; }" }),
+        drop(ws);
+        let mut ws = KetWorkspaceServer::new(
+            src_dir.path(),
+            Some(store_dir.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+        attach_oxc_fallback_if_no_tsc(&mut ws);
+        let mut request = json!({
+            "actorId": "synth", "symbol": "f", "code": "export function f() { return 3; }"
+        });
+        let denied = ws.call_tool("ket_resolve", &request).unwrap();
+        assert_eq!(denied["reason"], "unknown_actor_not_registered");
+        assert!(ws.keys.get("synth").is_none());
+
+        let key = ActorKeyPair::generate("synth").unwrap();
+        let reviewer = ActorKeyPair::generate("reviewer").unwrap();
+        ws.register_human_public_key(
+            "reviewer",
+            &reviewer.public_key_b64,
+            ws.policies["a"].clone(),
+        );
+        let mut restricted = ws.policies["a"].clone();
+        restricted.allowed_nodes = vec!["fn_m_other".to_string()];
+        ws.register_public_key_agent("synth", &key.public_key_b64, restricted);
+        let denied = ws.call_tool("ket_resolve", &request).unwrap();
+        assert_eq!(denied["decision"]["kind"], "denied_out_of_scope");
+        let ca = ActorKeyPair::generate("ca").unwrap();
+        ws.add_trusted_ca(&ca);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let cert = |node: &str| {
+            issue_signed_cert(
+                &ca,
+                "res-cert",
+                "synth",
+                &key.public_key_b64,
+                now - 1,
+                now + 300,
+                vec![node.to_string()],
             )
-            .unwrap();
+            .unwrap()
+        };
+        request["cert"] = json!(cert("*"));
+        let denied = ws.call_tool("ket_resolve", &request).unwrap();
+        assert_eq!(denied["decision"]["kind"], "denied_out_of_scope");
+        ws.policies.remove("synth");
+        request["cert"] = json!(cert("other"));
+        let denied = ws.call_tool("ket_resolve_superposition", &request).unwrap();
+        assert_eq!(denied["decision"]["kind"], "denied_out_of_scope");
+        request["cert"] = json!(cert("fn_m_f"));
+        let denied = ws.call_tool("ket_resolve", &request).unwrap();
+        assert_eq!(denied["status"], "security_rejected");
+        request["clientSignature"] = json!("invalid");
+        assert_eq!(ws.call_tool("ket_resolve", &request).unwrap()["ok"], false);
+        request["clientSignature"] = Value::Null;
+        request["prepareOnly"] = json!(true);
+        for (effect, reason) in [
+            (
+                "fetch('https://example.invalid')",
+                "new_network_effect_requires_human_cosign",
+            ),
+            (
+                "db.query('select 1')",
+                "new_db_effect_requires_human_cosign",
+            ),
+        ] {
+            let mut unsafe_request = request.clone();
+            unsafe_request["code"] = json!(format!(
+                "export function f() {{ void {effect}; return 3; }}"
+            ));
+            unsafe_request["humanCoSigned"] = json!(true);
+            let denied = ws.call_tool("ket_resolve", &unsafe_request).unwrap();
+            assert_eq!(denied["decision"]["reason"], reason);
+            let payload = canonical_human_cosign_payload(
+                "synth",
+                "m",
+                unsafe_request["code"].as_str().unwrap(),
+            );
+            unsafe_request["humanCoSignerId"] = json!("reviewer");
+            unsafe_request["humanCoSignature"] = json!(reviewer.sign_bytes(&payload).unwrap());
+            let approved = ws.call_tool("ket_resolve", &unsafe_request).unwrap();
+            assert_eq!(approved["ok"], true);
+        }
+        assert_eq!(ws.repo.frontier_id(), "F1");
+        assert_eq!(ws.repo.active_superpositions.len(), 1);
+        let prepared = ws.call_tool("ket_resolve", &request).unwrap();
+        let mut patch: ket_core::CausalPatch =
+            serde_json::from_value(prepared["unsignedPatch"].clone()).unwrap();
+        request["clientSignature"] = json!(ket_crypto::sign_patch(&mut patch, &key).unwrap());
+        request["prepareOnly"] = json!(false);
+        let mut altered = request.clone();
+        altered["code"] = json!("export function f() { return 4; }");
+        assert_eq!(ws.call_tool("ket_resolve", &altered).unwrap()["ok"], false);
+        let resolved = ws.call_tool("ket_resolve_superposition", &request).unwrap();
+        assert!(ws.log.verify_integrity(Some(&ws.keys)).ok);
         assert_eq!(resolved["ok"], true);
         assert!(ws.repo.graph.get_node("fn_m_f").unwrap().body.contains("return 3"));
+        let tips = ws.repo.tip_patch_ids_at("F2");
+        drop(ws);
+        let reopened = KetWorkspaceServer::new(
+            src_dir.path(),
+            Some(store_dir.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+        assert_eq!(reopened.repo.frontier_id(), "F2");
+        assert_eq!(reopened.repo.tip_patch_ids_at("F2"), tips);
+        assert!(reopened.repo.active_superpositions.is_empty());
+        assert!(reopened.repo.pending_patches.is_empty());
+        assert!(reopened.log.verify_integrity(Some(&reopened.keys)).ok);
+    }
+
+    #[test]
+    fn previews_promotions_and_withdrawal_survive_immediate_restart() {
+        let src = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        fs::write(
+            src.path().join("m.ts"),
+            "export function f() { return 0; }\n",
+        )
+        .unwrap();
+        let open = || {
+            KetWorkspaceServer::new(
+                src.path(),
+                Some(store.path().to_path_buf()),
+                McpProfile::Full,
+            )
+            .unwrap()
+        };
+        let (_, _, human) = init_ket_workspace(store.path(), "reviewer").unwrap();
+        let mut ws = open();
+        attach_oxc_fallback_if_no_tsc(&mut ws);
+        ws.ensure_agent("bot").unwrap();
+        let edit = ws
+            .call_tool(
+                "ket_land",
+                &json!({
+                    "actorId":"bot", "symbol":"f", "code":"export function f() { return 1; }"
+                }),
+            )
+            .unwrap();
+        assert_eq!(edit["ok"], true);
+        let queued = ws.call_tool("ket_land", &json!({
+            "actorId":"bot", "symbol":"f", "code":"export function f() { return 2; }", "solve":false
+        })).unwrap();
+        assert_eq!(queued["status"], "queued");
+        drop(ws);
+        let signature = human
+            .sign_bytes(&canonical_preview_approval_payload("feature", "reviewer"))
+            .unwrap();
+        for (name, args) in [
+            (
+                "ket_preview_create",
+                json!({"slug":"feature", "author":"bot", "patchIds":[edit["patchId"]]}),
+            ),
+            (
+                "ket_preview_approve",
+                json!({"slug":"feature", "approverId":"reviewer", "approverSignature":signature}),
+            ),
+            (
+                "ket_preview_set_deployment",
+                json!({"slug":"feature", "previewUrl":"https://example.invalid", "status":"ready"}),
+            ),
+            ("ket_promote", json!({"fromEnv":"dev","toEnv":"staging"})),
+            (
+                "ket_promote",
+                json!({"previewSlug":"feature","toEnv":"prod"}),
+            ),
+            (
+                "ket_preview_create",
+                json!({"slug":"draft", "author":"bot", "patchIds":[queued["patchId"]]}),
+            ),
+            ("ket_withdraw", json!({"patchId":queued["patchId"]})),
+        ] {
+            let mut ws = open();
+            assert_eq!(ws.call_tool(name, &args).unwrap()["ok"], true);
+            let before = ws.call_tool("ket_envs", &json!({})).unwrap();
+            drop(ws);
+            let after = open().call_tool("ket_envs", &json!({})).unwrap();
+            assert_eq!(after["previews"], before["previews"], "{name}");
+            assert_eq!(after["environments"], before["environments"], "{name}");
+        }
+        let ws = open();
+        assert!(ws.repo.pending_patches.is_empty());
+        assert!(ws.envs.previews["draft"].patch_ids.is_empty());
+        assert_eq!(
+            ws.envs.environments["prod"].patch_ids,
+            [edit["patchId"].as_str().unwrap()]
+        );
+        assert_eq!(
+            ws.envs.environments["staging"].patch_ids,
+            ws.envs.environments["prod"].patch_ids
+        );
     }
 
     #[test]
@@ -1066,13 +1254,27 @@ mod tests {
         let ca_kp = ActorKeyPair::generate("ket-ca").unwrap();
         ws.add_trusted_ca(&ca_kp);
         let cert_agent_kp = ActorKeyPair::generate("cert-agent").unwrap();
-        let valid_cert = issue_signed_cert(
+        let expired_cert = issue_signed_cert(
             &ca_kp,
             "cert-1",
             "cert-agent",
             &cert_agent_kp.public_key_b64,
             1_000,
             2_000,
+            vec!["fn_m_other".to_string()],
+        )
+        .unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let valid_cert = issue_signed_cert(
+            &ca_kp,
+            "cert-2",
+            "cert-agent",
+            &cert_agent_kp.public_key_b64,
+            now - 60,
+            now + 300,
             vec!["fn_m_other".to_string()],
         )
         .unwrap();
@@ -1090,8 +1292,8 @@ mod tests {
                     "symbol": "other",
                     "code": cert_code,
                     "clientSignature": cert_sig,
-                    "cert": valid_cert,
-                    "nowUnix": 3_000,
+                    "cert": expired_cert,
+                    "nowUnix": 1_500,
                 }),
             )
             .unwrap();
@@ -1116,7 +1318,6 @@ mod tests {
                     "code": out_of_scope_code,
                     "clientSignature": out_of_scope_sig,
                     "cert": valid_cert,
-                    "nowUnix": 1_500,
                 }),
             )
             .unwrap();
@@ -1134,7 +1335,6 @@ mod tests {
                     "code": cert_code,
                     "clientSignature": cert_sig,
                     "cert": valid_cert,
-                    "nowUnix": 1_500,
                 }),
             )
             .unwrap();

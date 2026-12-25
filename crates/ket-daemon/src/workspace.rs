@@ -45,6 +45,23 @@ pub struct PersistedKetConfig {
     pub deploy_webhook_urls: Vec<String>,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkspaceState {
+    #[serde(flatten)]
+    env: PersistedEnvState,
+    #[serde(default)]
+    patch_counter: usize,
+    #[serde(default)]
+    frontier_tips: BTreeMap<FrontierId, Vec<String>>,
+    #[serde(default)]
+    pending: Vec<CausalPatch>,
+    #[serde(default)]
+    superpositions: Vec<ket_core::SuperpositionNode>,
+    #[serde(default)]
+    conflicts: Vec<ket_core::CausalConflict>,
+}
+
 pub fn canonical_client_edit_payload(actor_id: &str, module: &str, code: &str) -> Vec<u8> {
     format!("ket-client-edit-v1:{actor_id}:{module}:{code}").into_bytes()
 }
@@ -248,13 +265,13 @@ impl KetWorkspaceServer {
         let limit = up_to.min(self.log.entries.len());
         self.repo
             .frontier_snapshots
-            .entry("F0".to_string())
-            .or_insert_with(|| self.genesis_graph.clone());
+            .insert("F0".to_string(), self.genesis_graph.clone());
         for entry in &self.log.entries[..limit] {
             if self.excised_patch_ids.contains(&entry.patch.id) {
                 continue;
             }
             self.repo.dag.record_committed(&entry.patch);
+            self.repo.registered_witnesses.extend(entry.patch.witnesses.clone());
             for op in &entry.patch.mutates {
                 self.repo
                     .last_writer_by_node
@@ -352,7 +369,11 @@ impl KetWorkspaceServer {
             self.sse_events
                 .push(format!("event: frontier\ndata: {}\n\n", report.new_frontier));
         }
-        Ok(())
+        if report.advanced_patch_ids.len() > 1 {
+            self.persist_all()
+        } else {
+            self.persist_metadata()
+        }
     }
 
     /// Submit and solve pre-computed semantic graph operations (used by per-node IDE lens landing).
@@ -488,6 +509,81 @@ impl KetWorkspaceServer {
         }
     }
 
+    fn reject(&mut self, actor: &str, reason: &str) -> Value {
+        self.metrics.record("security_rejected", None, actor);
+        json!({"ok": false, "status": "security_rejected", "reason": reason})
+    }
+
+    fn actor_credentials(
+        &mut self,
+        actor: &str,
+        args: &Value,
+    ) -> Result<(ActorKeyPair, CapabilityPolicy), Value> {
+        if args["cert"].is_null() {
+            return match (self.keys.get(actor), self.policies.get(actor)) {
+                (Some(key), Some(policy)) => Ok((key.clone(), policy.clone())),
+                _ => Err(self.reject(actor, "unknown_actor_not_registered")),
+            };
+        }
+        let Ok(cert) = serde_json::from_value::<ShortLivedCert>(args["cert"].clone()) else {
+            return Err(self.reject(actor, "invalid_certificate"));
+        };
+        if cert.actor_id != actor {
+            return Err(self.reject(actor, "cert_actor_mismatch"));
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let decision =
+            verify_signed_cert_offline(&self.trusted_cas, &self.revoked_cert_ids, now, &cert);
+        if decision != CertDecision::Valid {
+            let mut rejection = self.reject(actor, "invalid_certificate");
+            rejection["certDecision"] = json!(decision);
+            return Err(rejection);
+        }
+        if self
+            .keys
+            .get(actor)
+            .is_some_and(|key| key.public_key_b64 != cert.subject_public_key_b64)
+        {
+            return Err(self.reject(actor, "cert_key_mismatch"));
+        }
+        let key = ActorKeyPair {
+            actor_id: cert.actor_id,
+            algorithm: "ML-DSA-87".to_string(),
+            public_key_b64: cert.subject_public_key_b64,
+            private_key_b64: None,
+        };
+        let mut policy = self
+            .policies
+            .get(actor)
+            .cloned()
+            .unwrap_or_else(|| CapabilityPolicy {
+                allowed_nodes: cert.allowed_nodes.clone(),
+                allow_new_network_effect: false,
+                allow_new_db_effect: false,
+                protected_witnesses: vec![],
+            });
+        if !cert.allowed_nodes.iter().any(|n| n == "*") {
+            if policy.allowed_nodes.iter().any(|n| n == "*") {
+                policy.allowed_nodes = cert.allowed_nodes;
+            } else {
+                policy
+                    .allowed_nodes
+                    .retain(|n| cert.allowed_nodes.contains(n));
+            }
+        }
+        Ok((key, policy))
+    }
+
+    /// Keep the public audit key without granting a certificate holder a permanent policy.
+    fn remember_signer(&mut self, key: &ActorKeyPair) {
+        if self.keys.get(&key.actor_id).is_none() {
+            self.keys
+                .register_public_key(&key.actor_id, &key.public_key_b64);
+        }
+    }
+
     fn verify_human_cosign_arg(
         &self,
         actor_id: &str,
@@ -537,7 +633,7 @@ impl KetWorkspaceServer {
         Ok(())
     }
 
-    pub fn persist_all(&self) -> Result<(), String> {
+    fn persist_metadata(&self) -> Result<(), String> {
         let ket_dir = self.store_root.join(".ket");
         fs::create_dir_all(&ket_dir).map_err(|e| e.to_string())?;
 
@@ -563,12 +659,24 @@ impl KetWorkspaceServer {
         env_state
             .excised_patch_ids
             .clone_from(&self.excised_patch_ids);
+        let state = WorkspaceState {
+            env: env_state,
+            patch_counter: self.patch_counter,
+            frontier_tips: self.repo.frontier_tips.clone(),
+            pending: self.repo.pending_patches.clone(),
+            superpositions: self.repo.active_superpositions.clone(),
+            conflicts: self.repo.active_causal_conflicts.clone(),
+        };
         fs::write(
             ket_dir.join("state.json"),
-            serde_json::to_string_pretty(&env_state).map_err(|e| e.to_string())?,
+            serde_json::to_vec(&state).map_err(|e| e.to_string())?,
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())
+    }
 
+    pub fn persist_all(&self) -> Result<(), String> {
+        self.persist_metadata()?;
+        let ket_dir = self.store_root.join(".ket");
         let metrics_path = ket_dir.join("metrics.jsonl");
         let mut lines = String::new();
         for ev in &self.metrics.events {
@@ -613,14 +721,19 @@ impl KetWorkspaceServer {
             return Ok(());
         }
         let raw = fs::read_to_string(st_path).map_err(|e| e.to_string())?;
-        let st: PersistedEnvState = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-        self.excised_patch_ids.clone_from(&st.excised_patch_ids);
-        self.envs.restore_persisted_state(st);
+        let st: WorkspaceState = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        self.excised_patch_ids.clone_from(&st.env.excised_patch_ids);
+        self.envs.restore_persisted_state(st.env);
+        self.patch_counter = st.patch_counter;
+        self.repo.frontier_tips.extend(st.frontier_tips);
+        self.repo.pending_patches = st.pending;
+        self.repo.active_superpositions = st.superpositions;
+        self.repo.active_causal_conflicts = st.conflicts;
         Ok(())
     }
 
     fn replay_log_from(&mut self, start_index: usize) {
-        self.patch_counter = self.log.entries.len();
+        self.patch_counter = self.patch_counter.max(self.log.entries.len());
         if start_index >= self.log.entries.len() {
             return;
         }
@@ -919,54 +1032,10 @@ impl KetWorkspaceServer {
             "ket_edit" | "ket_land" => {
                 let actor_id = args["actorId"].as_str().unwrap_or("agent").to_string();
 
-                let mut cert_keypair: Option<ActorKeyPair> = None;
-                let mut cert_allowed_nodes: Option<Vec<NodeId>> = None;
-                if !args["cert"].is_null() {
-                    let cert: ShortLivedCert = serde_json::from_value(args["cert"].clone())
-                        .map_err(|e| format!("Invalid cert payload: {e}"))?;
-                    if cert.actor_id != actor_id {
-                        self.metrics.record("security_rejected", None, &actor_id);
-                        return Ok(json!({
-                            "ok": false,
-                            "status": "security_rejected",
-                            "reason": "cert_actor_mismatch",
-                        }));
-                    }
-                    let now = args["nowUnix"].as_u64().unwrap_or_else(|| {
-                        SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .map_or(0, |d| d.as_secs())
-                    });
-                    let cert_dec = verify_signed_cert_offline(
-                        &self.trusted_cas,
-                        &self.revoked_cert_ids,
-                        now,
-                        &cert,
-                    );
-                    if cert_dec != CertDecision::Valid {
-                        self.metrics.record("security_rejected", None, &cert.cert_id);
-                        return Ok(json!({
-                            "ok": false,
-                            "status": "security_rejected",
-                            "certDecision": cert_dec,
-                        }));
-                    }
-                    cert_allowed_nodes = Some(cert.allowed_nodes);
-                    cert_keypair = Some(ActorKeyPair {
-                        actor_id: cert.actor_id,
-                        algorithm: "ML-DSA-87".to_string(),
-                        public_key_b64: cert.subject_public_key_b64,
-                        private_key_b64: None,
-                    });
-                } else if self.keys.get(&actor_id).is_none() || !self.policies.contains_key(&actor_id)
-                {
-                    self.metrics.record("security_rejected", None, &actor_id);
-                    return Ok(json!({
-                        "ok": false,
-                        "status": "security_rejected",
-                        "reason": "unknown_actor_not_registered",
-                    }));
-                }
+                let (key, effective_policy) = match self.actor_credentials(&actor_id, args) {
+                    Ok(credentials) => credentials,
+                    Err(rejection) => return Ok(rejection),
+                };
 
                 let target_node_id = args["nodeId"]
                     .as_str()
@@ -1119,70 +1188,21 @@ impl KetWorkspaceServer {
                     human_co_signed,
                 };
 
-                let verifying_kp = cert_keypair
-                    .as_ref()
-                    .or_else(|| self.keys.get(&actor_id))
-                    .cloned();
-                if let Some(kp) = verifying_kp {
-                    if let Some(sig) = patch.signature.clone() {
-                        let req_payload = canonical_client_edit_payload(&actor_id, &module, &code);
-                        let valid = verify_patch_signature(&patch, &kp)
-                            || kp.verify_bytes(&req_payload, &sig);
-                        if !valid {
-                            self.metrics.record("security_rejected", None, &patch_id);
-                            return Ok(json!({
-                                "ok": false,
-                                "status": "security_rejected",
-                                "patchId": patch_id,
-                                "reason": "Invalid ML-DSA-87 client signature",
-                            }));
-                        }
-                    } else if kp.private_key_b64.is_some() {
-                        sign_patch(&mut patch, &kp)?;
-                    } else {
-                        self.metrics.record("security_rejected", None, &patch_id);
-                        return Ok(json!({
-                            "ok": false,
-                            "status": "security_rejected",
-                            "patchId": patch_id,
-                            "reason": "Missing ML-DSA-87 clientSignature for public-key-only actor",
-                        }));
+                if let Some(sig) = patch.signature.as_deref() {
+                    let req_payload = canonical_client_edit_payload(&actor_id, &module, &code);
+                    if !verify_patch_signature(&patch, &key) && !key.verify_bytes(&req_payload, sig)
+                    {
+                        return Ok(self.reject(&actor_id, "Invalid ML-DSA-87 client signature"));
                     }
+                } else if key.private_key_b64.is_some() {
+                    sign_patch(&mut patch, &key)?;
+                } else {
+                    return Ok(self.reject(
+                        &actor_id,
+                        "Missing ML-DSA-87 clientSignature for public-key-only actor",
+                    ));
                 }
 
-                let effective_policy = match (self.policies.get(&actor_id), cert_allowed_nodes) {
-                    (Some(pol), Some(cert_nodes)) => {
-                        let mut narrowed = pol.clone();
-                        if !cert_nodes.iter().any(|n| n == "*") {
-                            narrowed.allowed_nodes = if pol.allowed_nodes.iter().any(|n| n == "*") {
-                                cert_nodes
-                            } else {
-                                pol.allowed_nodes
-                                    .iter()
-                                    .filter(|n| cert_nodes.contains(*n))
-                                    .cloned()
-                                    .collect()
-                            };
-                        }
-                        narrowed
-                    }
-                    (Some(pol), None) => pol.clone(),
-                    (None, Some(cert_nodes)) => CapabilityPolicy {
-                        allowed_nodes: cert_nodes,
-                        allow_new_network_effect: false,
-                        allow_new_db_effect: false,
-                        protected_witnesses: vec![],
-                    },
-                    (None, None) => {
-                        self.metrics.record("security_rejected", None, &patch_id);
-                        return Ok(json!({
-                            "ok": false,
-                            "status": "security_rejected",
-                            "patchId": patch_id,
-                            "reason": "unknown_actor_not_registered",
-                        }));
-                    }
-                };
                 let decision = authorize_patch(&effective_policy, &patch);
                 if decision != AuthDecision::Allowed {
                     self.metrics.record("security_rejected", None, &patch_id);
@@ -1194,10 +1214,12 @@ impl KetWorkspaceServer {
                     }));
                 }
 
+                self.remember_signer(&key);
                 self.envs.record_patch(patch.clone());
 
                 if solve_mode == "queue" {
                     self.repo.submit_patch(patch);
+                    self.persist_metadata()?;
                     return Ok(json!({
                         "ok": true,
                         "status": "queued",
@@ -1245,6 +1267,13 @@ impl KetWorkspaceServer {
                 }))
             }
             "ket_resolve_superposition" | "ket_resolve" => {
+                let Some(synth_actor) = args["actorId"].as_str().filter(|id| !id.is_empty()) else {
+                    return Ok(self.reject("", "unknown_actor_not_registered"));
+                };
+                let (key, policy) = match self.actor_credentials(synth_actor, args) {
+                    Ok(credentials) => credentials,
+                    Err(rejection) => return Ok(rejection),
+                };
                 let node_id = args["nodeId"]
                     .as_str()
                     .or_else(|| args["symbol"].as_str())
@@ -1262,6 +1291,15 @@ impl KetWorkspaceServer {
                     .cloned()
                     .ok_or_else(|| format!("No active superposition on {node_id}"))?;
 
+                let human_co_signed = match self.verify_human_cosign_arg(
+                    synth_actor,
+                    &sup.base.module,
+                    &code,
+                    args,
+                ) {
+                    Ok(value) => value,
+                    Err(reason) => return Ok(self.reject(synth_actor, &reason)),
+                };
                 let lang = sup.base.language.clone();
                 let adapter = self.registry.get_adapter(&lang)?;
                 let bound = adapter.bind_edit(
@@ -1293,17 +1331,12 @@ impl KetWorkspaceServer {
                     })
                     .ok_or_else(|| "Could not extract unified body for resolution".to_string())?;
 
-                self.patch_counter += 1;
-                let synth_id = format!("p_synth_{}", self.patch_counter);
-                let synth_actor = args["actorId"]
-                    .as_str()
-                    .unwrap_or("synthesizer")
-                    .to_string();
+                let synth_id = format!("p_synth_{}", self.patch_counter + 1);
                 let supersedes: Vec<String> =
                     sup.variants.iter().map(|v| v.patch_id.clone()).collect();
                 let mut synth_patch = CausalPatch {
                     id: synth_id.clone(),
-                    author: synth_actor.clone(),
+                    author: synth_actor.to_string(),
                     intent: args["rationale"]
                         .as_str()
                         .unwrap_or("Synthesize superposition")
@@ -1321,7 +1354,7 @@ impl KetWorkspaceServer {
                     }],
                     witnesses: vec![],
                     principal: Some(Principal {
-                        actor_id: synth_actor.clone(),
+                        actor_id: synth_actor.to_string(),
                         actor_type: ActorType::Synthesizer,
                         delegated_by: "ket-operator".to_string(),
                         session_id: None,
@@ -1329,19 +1362,26 @@ impl KetWorkspaceServer {
                     signature: args["clientSignature"].as_str().map(String::from),
                     read_deps: vec![],
                     removed_witnesses: vec![],
-                    human_co_signed: false,
+                    human_co_signed,
                 };
-                if synth_patch.signature.is_none() {
-                    if self.keys.get(&synth_actor).is_none() {
-                        self.keys.generate_for(&synth_actor)?;
-                    }
-                    if let Some(kp) = self.keys.get(&synth_actor) {
-                        if kp.private_key_b64.is_some() {
-                            sign_patch(&mut synth_patch, kp)?;
-                        }
-                    }
+                let decision = authorize_patch(&policy, &synth_patch);
+                if decision != AuthDecision::Allowed {
+                    let mut rejection = self.reject(synth_actor, "policy_denied");
+                    rejection["decision"] = json!(decision);
+                    return Ok(rejection);
                 }
-
+                if args["prepareOnly"].as_bool() == Some(true) {
+                    synth_patch.signature = None;
+                    return Ok(json!({"ok": true, "unsignedPatch": synth_patch}));
+                }
+                if !verify_patch_signature(&synth_patch, &key) {
+                    return Ok(self.reject(
+                        synth_actor,
+                        "Missing or invalid ML-DSA-87 resolution signature",
+                    ));
+                }
+                self.patch_counter += 1;
+                self.remember_signer(&key);
                 self.repo.submit_patch(synth_patch);
                 let report = self.solve_repo();
                 let ok = report.advanced_patch_ids.contains(&synth_id);
@@ -1361,7 +1401,37 @@ impl KetWorkspaceServer {
                 let pid = args["patchId"]
                     .as_str()
                     .ok_or_else(|| "ket_withdraw requires patchId".to_string())?;
+                if self
+                    .envs
+                    .environments
+                    .values()
+                    .any(|env| env.patch_ids.iter().any(|id| id == pid))
+                {
+                    return Err("Cannot withdraw a patch already in an environment".to_string());
+                }
                 let removed = self.repo.withdraw_patch(pid);
+                if removed {
+                    self.repo.active_superpositions.retain_mut(|sup| {
+                        sup.variants.retain(|v| v.patch_id != pid);
+                        sup.variants.len() > 1
+                    });
+                    self.repo.active_causal_conflicts.retain(|c| {
+                        c.patch_id != pid && !c.caused_by_patch_ids.iter().any(|id| id == pid)
+                    });
+                    for preview in self.envs.previews.values_mut() {
+                        if preview.patch_ids.iter().any(|id| id == pid) {
+                            preview.patch_ids.retain(|id| id != pid);
+                            preview.approved_by.clear();
+                            preview.deploy_status = PreviewDeployStatus::Pending;
+                            preview.preview_url = None;
+                            preview.deploy_message = None;
+                            preview.base_frontier.clear();
+                        }
+                    }
+                    self.envs.refresh_all_previews();
+                    self.envs.patch_catalog.remove(pid);
+                    self.persist_metadata()?;
+                }
                 Ok(json!({ "ok": removed, "patchId": pid }))
             }
             "ket_story" => {
@@ -1389,6 +1459,7 @@ impl KetWorkspaceServer {
                     Vec::new()
                 };
                 let pv = self.envs.create_preview(slug, author, base_env, patch_ids)?;
+                self.persist_metadata()?;
                 Ok(json!({ "ok": true, "preview": pv }))
             }
             "ket_preview_approve" => {
@@ -1424,6 +1495,7 @@ impl KetWorkspaceServer {
                     }
                 }
                 let pv = self.envs.approve_preview(slug, approver)?;
+                self.persist_metadata()?;
                 Ok(json!({ "ok": true, "preview": pv }))
             }
             "ket_preview_set_deployment" => {
@@ -1437,6 +1509,7 @@ impl KetWorkspaceServer {
                 };
                 let msg = args["message"].as_str().map(String::from);
                 let pv = self.envs.set_preview_deployment(slug, url, status, msg)?;
+                self.persist_metadata()?;
                 Ok(json!({ "ok": true, "preview": pv }))
             }
             "ket_promote" => {
@@ -1448,6 +1521,7 @@ impl KetWorkspaceServer {
                     let from_env = args["fromEnv"].as_str().unwrap_or("dev");
                     self.envs.promote_env(from_env, to_env)?
                 };
+                self.persist_metadata()?;
                 Ok(json!({
                     "ok": true,
                     "target": {

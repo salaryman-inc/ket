@@ -85,7 +85,8 @@ private def handleBatchLine (line : String) : String :=
       | [pid, pars] => some (pid, splitComma pars)
       | _ => none)
     toString (isDagAncestor dag anc start)
-  | ["authorize", allowedCsv, allowNet, allowDb, protCsv, targetNode, hasNet, hasDb, removedW, humanCo] =>
+  | [cmd, allowedCsv, allowNet, allowDb, protCsv, targetNode, hasNet, hasDb, removedW, humanCo] =>
+    if cmd != "authorize" && cmd != "authorize-resolution" then "unknown" else
     let allowedNodes := if allowedCsv == "" then [] else allowedCsv.splitOn ","
     let protW := if protCsv == "" then [] else protCsv.splitOn ","
     let policy : CapabilityPolicy := {
@@ -103,7 +104,9 @@ private def handleBatchLine (line : String) : String :=
       parents := [],
       supersedes := [],
       readDeps := [],
-      mutates := [.mutateBody targetNode "body" edges],
+      mutates := if cmd == "authorize-resolution" then
+          [.resolveSuperposition targetNode { signature := "sig", behaviorTags := [] } "body" edges ["a", "b"]]
+        else [.mutateBody targetNode "body" edges],
       removedWitnesses := if removedW == "" then [] else removedW.splitOn ",",
       humanCoSigned := humanCo == "true"
     }
