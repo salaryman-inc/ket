@@ -3,7 +3,7 @@
 
 use crate::{write_atomic, ContentObjectStore, FrontierCheckpoint, KetWorkspaceServer};
 use ket_core::{KetRepo, SemanticGraph, SemanticNode};
-use ket_crypto::{ActorKeyPair, KeyRegistry, LogEntry, PatchLogStore};
+use ket_crypto::{KeyRegistry, LogEntry, PatchLogStore};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha384};
 use std::collections::{BTreeMap, BTreeSet};
@@ -104,7 +104,8 @@ impl Store<'_> {
         let signer = registry
             .get(&head.signer)
             .ok_or("missing manifest signer")?;
-        if (!ws.keys.keys.is_empty() && ws.keys.get(&head.signer).is_none())
+        if ws.access.revoked_actors.contains_key(&head.signer)
+            || (!ws.keys.keys.is_empty() && ws.keys.get(&head.signer).is_none())
             || !signer.verify_bytes(
                 format!("ket-sync-v1:{}", head.manifest).as_bytes(),
                 &head.signature,
@@ -204,16 +205,7 @@ fn ready(ws: &KetWorkspaceServer) -> Result<()> {
 pub fn push(ws: &KetWorkspaceServer, remote: &Path) -> Result<Transfer> {
     let _lock = ws.lock_snapshot()?;
     ready(ws)?;
-    let signer: ActorKeyPair =
-        ket_crypto::schema::decode(&fs::read(ws.store_root.join(".ket/human-key.json")).map_err(err)?)
-            .map_err(err)?;
-    if ws
-        .keys
-        .get(&signer.actor_id)
-        .is_none_or(|p| p.public_key_b64 != signer.public_key_b64)
-    {
-        return Err("local signing key is not registered".into());
-    }
+    let signer = ws.local_signer()?;
     ws.publish_locked()?;
     fs::create_dir_all(remote).map_err(err)?;
     let _writer = tempfile::Builder::new()
@@ -335,6 +327,9 @@ fn pull_locked(ws: &mut KetWorkspaceServer, remote: &Path) -> Result<Transfer> {
             }
         } else {
             let entry: LogEntry = store.get(hash)?;
+            if ws.access.revoked_actors.contains_key(&entry.patch.author) {
+                return Err("Incoming patch signed by a revoked actor".into());
+            }
             log.entries.push(entry);
             stats.new_entries += 1;
         }

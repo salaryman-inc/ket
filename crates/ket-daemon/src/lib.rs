@@ -67,11 +67,19 @@ mod tests {
         }
     }
 
-    fn http_post(addr_url: &str, path: &str, body: &str) -> String {
-        let host_port = addr_url.strip_prefix("http://").unwrap();
+    fn http_post(daemon: &KetHttpDaemon, path: &str, body: &str) -> String {
+        let host_port = daemon.addr.strip_prefix("http://").unwrap();
         let mut s = TcpStream::connect(host_port).unwrap();
+        let auth = if path == "/rpc" {
+            format!("Authorization: Bearer {}", daemon.token())
+        } else {
+            use hmac::{Hmac, Mac};
+            let mut mac = Hmac::<sha2::Sha256>::new_from_slice(b"hook-key").unwrap();
+            mac.update(body.as_bytes());
+            format!("X-Hub-Signature-256: sha256={}", hex::encode(mac.finalize().into_bytes()))
+        };
         let req = format!(
-            "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "POST {path} HTTP/1.1\r\nHost: {host_port}\r\n{auth}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
         s.write_all(req.as_bytes()).unwrap();
@@ -243,10 +251,11 @@ mod tests {
         ws.add_deploy_webhook(format!("http://{hook_addr}/hook"));
 
         let shared = Arc::new(Mutex::new(ws));
-        let mut daemon = KetHttpDaemon::start(shared, 0).unwrap();
+        let mut daemon =
+            KetHttpDaemon::start_with_auth(shared, 0, None, Some("hook-key".into())).unwrap();
 
         let edit_resp: Value = serde_json::from_str(&http_post(
-            &daemon.addr,
+            &daemon,
             "/rpc",
             &json!({
                 "jsonrpc": "2.0",
@@ -272,7 +281,7 @@ mod tests {
         let pid = edit_payload["patchId"].as_str().unwrap().to_string();
 
         let _ = http_post(
-            &daemon.addr,
+            &daemon,
             "/rpc",
             &json!({
                 "jsonrpc": "2.0",
@@ -298,7 +307,7 @@ mod tests {
         assert_eq!(hooks[0]["slug"], "promo-deal");
 
         let cb_resp: Value = serde_json::from_str(&http_post(
-            &daemon.addr,
+            &daemon,
             "/api/preview/deployment",
             &json!({
                 "slug": "promo-deal",

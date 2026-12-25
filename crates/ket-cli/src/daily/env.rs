@@ -104,7 +104,7 @@ fn preview(ws: &mut KetWorkspaceServer, action: Preview) -> Result<Value, String
         }
         Preview::Approve { slug, key_file } => {
             let key = match key_file {
-                Some(path) => super::signer_at(ws, &path)?,
+                Some(path) => ws.signer_at(&path)?,
                 None => signer(ws)?,
             };
             let sig = key.sign_bytes(&canonical_preview_approval_payload(&slug, &key.actor_id))?;

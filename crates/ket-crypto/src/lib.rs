@@ -36,6 +36,24 @@ impl ActorKeyPair {
         })
     }
 
+    /// Random serials keep revocation unambiguous even after a wall-clock reset.
+    pub fn new_cert_id(&self) -> Result<String, String> {
+        let mut nonce = [0; 16];
+        rand_core::RngCore::try_fill_bytes(&mut rand_core::OsRng, &mut nonce)
+            .map_err(|e| e.to_string())?;
+        Ok(format!("{}-{}", self.actor_id, hex::encode(nonce)))
+    }
+
+    pub fn validate_public(&self) -> Result<(), String> {
+        if self.actor_id.trim().is_empty() || self.algorithm != "ML-DSA-87" {
+            return Err("Expected an actor ID and ML-DSA-87 key".into());
+        }
+        let bytes = B64.decode(&self.public_key_b64).map_err(|e| e.to_string())?;
+        let bytes = bytes.try_into().map_err(|_| "Invalid ML-DSA-87 public key length")?;
+        ml_dsa_87::PublicKey::try_from_bytes(bytes).map_err(String::from)?;
+        Ok(())
+    }
+
     pub fn public_only(&self) -> Self {
         Self {
             actor_id: self.actor_id.clone(),
@@ -346,6 +364,16 @@ pub fn partition_for_excision(log: &[CausalPatch], bad_actor: &str) -> ExcisionP
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CertScope {
+    pub allowed_modules: Vec<String>,
+    pub allowed_envs: Vec<String>,
+    pub allow_network_effects: bool,
+    pub allow_db_effects: bool,
+    pub require_human_approval: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ShortLivedCert {
     pub cert_id: String,
     pub actor_id: ActorId,
@@ -355,6 +383,8 @@ pub struct ShortLivedCert {
     pub subject_public_key_b64: String,
     #[serde(default)]
     pub allowed_nodes: Vec<NodeId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<CertScope>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issuer_signature: Option<String>,
 }
@@ -414,7 +444,7 @@ pub fn issue_signed_cert(
     not_after: u64,
     allowed_nodes: Vec<NodeId>,
 ) -> Result<ShortLivedCert, String> {
-    let mut cert = ShortLivedCert {
+    let cert = ShortLivedCert {
         cert_id: cert_id.into(),
         actor_id: actor_id.into(),
         issuer_id: ca_keys.actor_id.clone(),
@@ -422,9 +452,21 @@ pub fn issue_signed_cert(
         not_after,
         subject_public_key_b64: subject_public_key_b64.into(),
         allowed_nodes,
+        scope: None,
         issuer_signature: None,
     };
-    let sig = ca_keys.sign_bytes(&canonical_cert_payload(&cert))?;
+    sign_cert(ca_keys, cert)
+}
+
+pub fn sign_cert(ca_keys: &ActorKeyPair, mut cert: ShortLivedCert) -> Result<ShortLivedCert, String> {
+    if cert.issuer_id != ca_keys.actor_id {
+        return Err("Certificate issuer mismatch".into());
+    }
+    let payload = canonical_cert_payload(&cert);
+    let sig = ca_keys.sign_bytes(&payload)?;
+    if !ca_keys.verify_bytes(&payload, &sig) {
+        return Err("Certificate issuer private key does not match public key".into());
+    }
     cert.issuer_signature = Some(sig);
     Ok(cert)
 }
@@ -561,7 +603,7 @@ fn lms_merkle_tree(leaves: &[[u8; 32]; LMS_LEAF_COUNT]) -> Vec<[u8; 32]> {
     tree
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LmsReleasePublicKey {
     pub key_id: String,
@@ -623,18 +665,42 @@ impl LmsReleaseKeyPair {
 
     /// Load an existing stateful LMS keypair from disk or generate and persist a new one.
     pub fn load_or_create(state_path: &Path, key_id: impl Into<String>) -> Result<Self, String> {
-        if state_path.exists() {
-            let raw = fs::read_to_string(state_path).map_err(|e| e.to_string())?;
-            return schema::decode(raw.as_bytes());
+        let _lock = WorkspaceLock::release_key(state_path)?;
+        if state_path.try_exists().map_err(|e| e.to_string())? {
+            return Self::read_state(state_path);
         }
         let kp = Self::generate(key_id)?;
-        kp.persist_atomic(state_path)?;
+        kp.write_state(state_path, false)?;
         Ok(kp)
     }
 
-    /// Atomically persist the stateful LMS keypair (including `next_leaf_index`) to disk.
+    fn read_state(path: &Path) -> Result<Self, String> {
+        schema::read(path)
+    }
+
+    fn write_state(&self, path: &Path, replace: bool) -> Result<(), String> {
+        persistence::write_private(path, schema::encode(self)?.as_bytes(), replace)
+    }
+
+    fn check_identity(&self, other: &Self) -> Result<(), String> {
+        if self.master_seed_hex != other.master_seed_hex || self.public != other.public {
+            return Err("LMS key changed on disk".into());
+        }
+        Ok(())
+    }
+
+    /// Refuse to overwrite a newer counter with a stale copy.
     pub fn persist_atomic(&self, state_path: &Path) -> Result<(), String> {
-        write_atomic(state_path, schema::encode(self)?.as_bytes())
+        let _lock = WorkspaceLock::release_key(state_path)?;
+        let exists = state_path.try_exists().map_err(|e| e.to_string())?;
+        if exists {
+            let current = Self::read_state(state_path)?;
+            self.check_identity(&current)?;
+            if self.next_leaf_index < current.next_leaf_index {
+                return Err("Cannot roll back LMS leaf counter".into());
+            }
+        }
+        self.write_state(state_path, exists)
     }
 
     /// Atomically advance and persist `next_leaf_index` BEFORE emitting the one-time LMS signature
@@ -644,14 +710,20 @@ impl LmsReleaseKeyPair {
         state_path: &Path,
         manifest: ReleaseManifest,
     ) -> Result<LmsReleaseAttestation, String> {
-        let q = self.next_leaf_index;
+        let mut lock = WorkspaceLock::release_key(state_path)?;
+        let current = Self::read_state(state_path)?;
+        self.check_identity(&current)?;
+        let q = current.next_leaf_index.max(self.next_leaf_index)
+            .max(lock.reserved_through(&self.public.root_hex)?);
         if (q as usize) >= LMS_LEAF_COUNT {
             return Err(
                 "LMS stateful release keypair exhausted; rotate to a new Merkle key".to_string(),
             );
         }
         self.next_leaf_index = q + 1;
-        self.persist_atomic(state_path)?;
+        lock.record_reservation(&self.public.root_hex, self.next_leaf_index)?;
+        self.write_state(state_path, true)?;
+        drop(lock);
         self.sign_leaf(q, manifest)
     }
 
@@ -1175,6 +1247,7 @@ mod tests {
                 not_after: na,
                 subject_public_key_b64: String::new(),
                 allowed_nodes: vec![],
+                scope: None,
                 issuer_signature: None,
             };
             rust_ans.push(verify_cert_gate(&trusted, &rev, now, &cert).as_oracle_str());
@@ -1282,7 +1355,13 @@ mod tests {
         let mut lms2 = LmsReleaseKeyPair::load_or_create(&lms_state, "prod-key").unwrap();
         assert_eq!(lms2.public.root_hex, root1);
         assert_eq!(lms2.next_leaf_index, 1);
-        let a1 = lms2.sign_release_persisted(&lms_state, manifest).unwrap();
+        let a1 = lms2.sign_release_persisted(&lms_state, manifest.clone()).unwrap();
+        assert!(lms1.persist_atomic(&lms_state).is_err());
+        let a2 = lms1.sign_release_persisted(&lms_state, manifest.clone()).unwrap();
+        assert_eq!(a2.leaf_index, 2);
+        fs::write(&lms_state, serde_json::to_vec(&lms2).unwrap()).unwrap();
+        let a3 = lms2.sign_release_persisted(&lms_state, manifest).unwrap();
+        assert_eq!(a3.leaf_index, 3);
         assert_eq!(a1.leaf_index, 1);
         assert!(verify_lms_release_attestation(&lms1.public, &a0));
         assert!(verify_lms_release_attestation(&lms1.public, &a1));

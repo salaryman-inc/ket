@@ -13,7 +13,13 @@ sha2.workspace = true
 hex.workspace = true
 thiserror.workspace = true
 tempfile.workspace = true
-tiny_http.workspace = true
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+futures-util = { version = "0.3", default-features = false }
+hmac = "0.12"
+rand_core.workspace = true
+subtle = "2"
+ureq = { version = "3", default-features = false, features = ["json"] }
 
 [lints]
 workspace = true

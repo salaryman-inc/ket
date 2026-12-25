@@ -2,7 +2,7 @@
 
 use serde::de::DeserializeOwned;
 use std::fs::{self, File, TryLockError};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -40,12 +40,28 @@ pub fn ensure_directory(dir: &Path) -> Result<(), String> {
 /// Publish a complete file without removing the old version, even on Windows.
 /// Callers serializing a read/modify/write sequence must also hold the workspace lock.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    publish(path, bytes, false, true)
+}
+
+/// Restrict access on the empty temporary file before any secret bytes are written.
+pub fn write_private(path: &Path, bytes: &[u8], replace: bool) -> Result<(), String> {
+    publish(path, bytes, true, replace)
+}
+
+fn publish(path: &Path, bytes: &[u8], private: bool, replace: bool) -> Result<(), String> {
     let dir = parent_dir(path);
     ensure_directory(dir)?;
     let err = |e: io::Error| format!("Atomic write {}: {e}", path.display());
     let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(err)?;
+    if private {
+        restrict_access(&tmp)?;
+    }
     tmp.write_all(bytes).map_err(err)?;
     tmp.as_file().sync_all().map_err(err)?;
+    if !replace {
+        tmp.persist_noclobber(path).map_err(|e| err(e.error))?;
+        return sync_directory(dir);
+    }
     let sibling = tmp.into_temp_path().keep().map_err(|e| err(e.error))?;
     if let Err(e) = fs::rename(&sibling, path) {
         let _ = fs::remove_file(&sibling);
@@ -54,11 +70,58 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     sync_directory(dir)
 }
 
+#[cfg(unix)]
+fn restrict_access(tmp: &tempfile::NamedTempFile) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    tmp.as_file()
+        .set_permissions(fs::Permissions::from_mode(0o600))
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(windows)]
+fn restrict_access(tmp: &tempfile::NamedTempFile) -> Result<(), String> {
+    use std::process::Command;
+    let system =
+        std::path::PathBuf::from(std::env::var_os("SystemRoot").ok_or("Missing SystemRoot")?)
+            .join("System32");
+    let owner = Command::new(system.join("whoami.exe"))
+        .args(["/user", "/fo", "csv", "/nh"])
+        .output()
+        .map_err(|e| e.to_string())?;
+    let csv = String::from_utf8_lossy(&owner.stdout);
+    let sid = csv
+        .trim()
+        .rsplit(',')
+        .next()
+        .unwrap_or_default()
+        .trim_matches('"');
+    if !owner.status.success() || !sid.starts_with("S-1-") {
+        return Err("Cannot identify the current Windows account".into());
+    }
+    let result = Command::new(system.join("icacls.exe"))
+        .arg(tmp.path())
+        .args(["/inheritance:r", "/grant:r", &format!("*{sid}:F")])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !result.status.success() {
+        return Err(format!(
+            "Cannot secure key ACL: {}",
+            String::from_utf8_lossy(&result.stderr)
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn restrict_access(_: &tempfile::NamedTempFile) -> Result<(), String> {
+    Err("Private key storage is unsupported on this platform".into())
+}
+
 /// The file is never unlinked. All processes must lock the same inode, including
 /// after a timeout or a crash. Closing the handle releases the OS lock.
 #[derive(Debug)]
 pub struct WorkspaceLock {
-    _file: File,
+    file: File,
 }
 
 impl WorkspaceLock {
@@ -69,18 +132,72 @@ impl WorkspaceLock {
     fn acquire_for(dir: &Path, timeout: Duration) -> Result<Self, String> {
         ensure_directory(dir)?;
         let path = dir.join("lock");
+        Self::lock_file(&path, timeout)
+    }
+
+    /// A stable sibling lock survives atomic replacement and works across workspaces.
+    pub(super) fn release_key(path: &Path) -> Result<Self, String> {
+        ensure_directory(parent_dir(path))?;
+        let mut name = path.as_os_str().to_owned();
+        name.push(".lock");
+        let lock = Self::lock_file(Path::new(&name), Duration::from_secs(30))?;
+        match fs::symlink_metadata(path) {
+            Ok(meta) if !meta.is_file() => return Err("Expected a regular LMS state file".into()),
+            Ok(meta) => {
+                #[cfg(unix)]
+                if std::os::unix::fs::MetadataExt::nlink(&meta) != 1 {
+                    return Err("LMS state must not have hard links".into());
+                }
+                #[cfg(not(unix))]
+                let _ = meta;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.to_string()),
+        }
+        Ok(lock)
+    }
+
+    /// The stable lock inode doubles as a tiny write-ahead journal (16 leaves
+    /// per key). Its synced counter survives a lost directory rename on systems
+    /// where the parent directory cannot be flushed. A torn record fails closed.
+    pub(super) fn reserved_through(&mut self, root: &str) -> Result<u32, String> {
+        let mut journal = String::new();
+        self.file
+            .read_to_string(&mut journal)
+            .map_err(|e| e.to_string())?;
+        let mut next = 0;
+        for line in journal.split_inclusive('\n') {
+            let (key, count) = line
+                .strip_suffix('\n')
+                .and_then(|s| s.split_once(' '))
+                .ok_or("Incomplete LMS reservation journal. Rotate the release key")?;
+            let count = count.parse::<u32>().map_err(|e| e.to_string())?;
+            if key == root {
+                next = next.max(count);
+            }
+        }
+        Ok(next)
+    }
+
+    pub(super) fn record_reservation(&mut self, root: &str, next: u32) -> Result<(), String> {
+        writeln!(self.file, "{root} {next}")
+            .and_then(|()| self.file.sync_all())
+            .map_err(|e| format!("Cannot commit LMS reservation: {e}"))
+    }
+
+    fn lock_file(path: &Path, timeout: Duration) -> Result<Self, String> {
         let err = |e| format!("Cannot lock {}: {e}", path.display());
         let file = File::options()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(&path)
+            .open(path)
             .map_err(err)?;
         let start = Instant::now();
         loop {
             match file.try_lock() {
-                Ok(()) => return Ok(Self { _file: file }),
+                Ok(()) => return Ok(Self { file }),
                 Err(TryLockError::Error(e)) => return Err(err(e)),
                 Err(TryLockError::WouldBlock) if start.elapsed() >= timeout => {
                     return Err(format!(
