@@ -239,9 +239,29 @@ impl KetWorkspaceServer {
 
         server.load_persisted_config()?;
         server.load_persisted_state()?;
+        server.hydrate_dag_from_log(replay_from);
         server.replay_log_from(replay_from);
 
         Ok(server)
+    }
+
+    fn hydrate_dag_from_log(&mut self, up_to: usize) {
+        let limit = up_to.min(self.log.entries.len());
+        self.repo
+            .frontier_snapshots
+            .entry("F0".to_string())
+            .or_insert_with(|| self.genesis_graph.clone());
+        for entry in &self.log.entries[..limit] {
+            if self.excised_patch_ids.contains(&entry.patch.id) {
+                continue;
+            }
+            self.repo.dag.record_committed(&entry.patch);
+            for op in &entry.patch.mutates {
+                self.repo
+                    .last_writer_by_node
+                    .insert(op.target_node_id().to_string(), entry.patch.clone());
+            }
+        }
     }
 
     pub fn set_custom_verifier(&mut self, verifier: Option<CustomVerifierFn>) {
@@ -1038,7 +1058,14 @@ impl KetWorkspaceServer {
                     .graph_at_frontier(&effective_base_frontier)
                     .unwrap_or(&self.repo.graph)
                     .clone();
-                let parents = self.repo.tip_patch_ids_at(&effective_base_frontier);
+                let parents = args["parents"].as_array().map_or_else(
+                    || self.repo.tip_patch_ids_at(&effective_base_frontier),
+                    |arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect::<Vec<_>>()
+                    },
+                );
 
                 let adapter = self.registry.get_adapter(&lang)?;
                 let bound = adapter.bind_edit(

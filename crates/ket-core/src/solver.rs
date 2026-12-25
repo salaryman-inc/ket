@@ -5,9 +5,133 @@ use crate::types::{
     NodeId, PatchId, SolveReport, StructuralConflict, StructuralConflictKind, SuperpositionNode,
     SuperpositionVariant, VerificationResult, Witness,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub type VerifyFn<'a> = &'a dyn Fn(&SemanticGraph, &[Witness]) -> VerificationResult;
+
+/// First-class causal patch DAG tracking parent ancestry and per-dimension head writers.
+///
+/// Tracks body/contract, symbol name, and module writers so concurrency detection works across
+/// cold checkpoint restarts without requiring every historical graph snapshot in memory.
+#[derive(Debug, Clone, Default)]
+pub struct CausalDag {
+    pub parents_by_patch: BTreeMap<PatchId, Vec<PatchId>>,
+    pub last_body_writer_by_node: BTreeMap<NodeId, CausalPatch>,
+    pub last_name_writer_by_node: BTreeMap<NodeId, CausalPatch>,
+    pub last_module_writer_by_node: BTreeMap<NodeId, CausalPatch>,
+}
+
+impl CausalDag {
+    pub fn record_committed(&mut self, patch: &CausalPatch) {
+        self.parents_by_patch
+            .insert(patch.id.clone(), patch.parents.clone());
+        for op in &patch.mutates {
+            let nid = op.target_node_id().to_string();
+            match op {
+                crate::types::GraphOp::MutateBody { .. }
+                | crate::types::GraphOp::ChangeContract { .. }
+                | crate::types::GraphOp::ResolveSuperposition { .. } => {
+                    self.last_body_writer_by_node.insert(nid, patch.clone());
+                }
+                crate::types::GraphOp::RenameSymbol { .. } => {
+                    self.last_name_writer_by_node.insert(nid, patch.clone());
+                }
+                crate::types::GraphOp::MoveNode { .. } => {
+                    self.last_module_writer_by_node.insert(nid, patch.clone());
+                }
+                crate::types::GraphOp::AddNode { .. } | crate::types::GraphOp::RemoveNode { .. } => {
+                    self.last_body_writer_by_node.insert(nid.clone(), patch.clone());
+                    self.last_name_writer_by_node.insert(nid.clone(), patch.clone());
+                    self.last_module_writer_by_node.insert(nid, patch.clone());
+                }
+            }
+        }
+    }
+
+    /// Returns `true` iff `ancestor_id` is reachable by walking causal `parents` edges from `from_parents`.
+    pub fn is_ancestor(&self, ancestor_id: &str, from_parents: &[PatchId]) -> bool {
+        let mut visited: BTreeSet<&str> = BTreeSet::new();
+        let mut queue: VecDeque<&str> = VecDeque::new();
+        for p in from_parents {
+            if p == ancestor_id {
+                return true;
+            }
+            if visited.insert(p.as_str()) {
+                queue.push_back(p.as_str());
+            }
+        }
+        while let Some(cur) = queue.pop_front() {
+            if let Some(pars) = self.parents_by_patch.get(cur) {
+                for par in pars {
+                    if par == ancestor_id {
+                        return true;
+                    }
+                    if visited.insert(par.as_str()) {
+                        queue.push_back(par.as_str());
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn is_concurrent(
+        &self,
+        head: &CausalPatch,
+        patch: &CausalPatch,
+        current_frontier: &str,
+    ) -> bool {
+        if head.id == patch.id {
+            return false;
+        }
+        if !patch.parents.is_empty() {
+            return !self.is_ancestor(&head.id, &patch.parents);
+        }
+        patch.base_frontier != current_frontier
+    }
+
+    pub fn concurrent_body_writer(
+        &self,
+        node_id: &str,
+        patch: &CausalPatch,
+        current_frontier: &str,
+    ) -> Option<&CausalPatch> {
+        let head = self.last_body_writer_by_node.get(node_id)?;
+        if self.is_concurrent(head, patch, current_frontier) {
+            Some(head)
+        } else {
+            None
+        }
+    }
+
+    pub fn concurrent_name_writer(
+        &self,
+        node_id: &str,
+        patch: &CausalPatch,
+        current_frontier: &str,
+    ) -> Option<&CausalPatch> {
+        let head = self.last_name_writer_by_node.get(node_id)?;
+        if self.is_concurrent(head, patch, current_frontier) {
+            Some(head)
+        } else {
+            None
+        }
+    }
+
+    pub fn concurrent_module_writer(
+        &self,
+        node_id: &str,
+        patch: &CausalPatch,
+        current_frontier: &str,
+    ) -> Option<&CausalPatch> {
+        let head = self.last_module_writer_by_node.get(node_id)?;
+        if self.is_concurrent(head, patch, current_frontier) {
+            Some(head)
+        } else {
+            None
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct KetRepo {
@@ -21,6 +145,7 @@ pub struct KetRepo {
     pub frontier_snapshots: BTreeMap<FrontierId, SemanticGraph>,
     pub frontier_tips: BTreeMap<FrontierId, Vec<PatchId>>,
     pub last_writer_by_node: BTreeMap<NodeId, CausalPatch>,
+    pub dag: CausalDag,
 }
 
 impl KetRepo {
@@ -40,6 +165,7 @@ impl KetRepo {
             frontier_snapshots,
             frontier_tips,
             last_writer_by_node: BTreeMap::new(),
+            dag: CausalDag::default(),
         }
     }
 
@@ -90,6 +216,7 @@ impl KetRepo {
             ));
         }
         self.graph = res.graph;
+        self.dag.record_committed(&patch);
         for op in &patch.mutates {
             self.last_writer_by_node
                 .insert(op.target_node_id().to_string(), patch.clone());
@@ -366,12 +493,10 @@ impl KetRepo {
             let mut stale_causal: Vec<CausalConflict> = Vec::new();
 
             for p in &comp {
-                if p.base_frontier == current_frontier {
+                if p.base_frontier == current_frontier && p.parents.is_empty() {
                     continue;
                 }
-                let Some(base_graph) = self.frontier_snapshots.get(&p.base_frontier) else {
-                    continue;
-                };
+                let base_graph = self.frontier_snapshots.get(&p.base_frontier);
                 let own_targets: BTreeSet<&str> = p
                     .mutates
                     .iter()
@@ -389,17 +514,24 @@ impl KetRepo {
                             new_body,
                             new_edges,
                         } => {
-                            if let (Some(base_node), Some(cur_node)) =
-                                (base_graph.get_node(node_id), self.graph.get_node(node_id))
-                            {
-                                if base_node.body != cur_node.body
-                                    || base_node.contract != cur_node.contract
-                                    || base_node.edges != cur_node.edges
-                                {
-                                    let head_writer = self.last_writer_by_node.get(node_id);
+                            let dag_head = self
+                                .dag
+                                .concurrent_body_writer(node_id, p, &current_frontier);
+                            if let Some(cur_node) = self.graph.get_node(node_id) {
+                                let base_node =
+                                    base_graph.and_then(|bg| bg.get_node(node_id));
+                                let snapshot_diverged = base_node.is_some_and(|bn| {
+                                    bn.body != cur_node.body
+                                        || bn.contract != cur_node.contract
+                                        || bn.edges != cur_node.edges
+                                });
+                                if dag_head.is_some() || snapshot_diverged {
+                                    let head_writer =
+                                        dag_head.or_else(|| self.last_writer_by_node.get(node_id));
+                                    let base_for_sup = base_node.unwrap_or(cur_node);
                                     stale_superpositions.push(SuperpositionNode {
                                         node_id: node_id.clone(),
-                                        base: base_node.clone(),
+                                        base: base_for_sup.clone(),
                                         variants: vec![
                                             SuperpositionVariant {
                                                 patch_id: head_writer.map_or_else(
@@ -425,7 +557,7 @@ impl KetRepo {
                                                 author: p.author.clone(),
                                                 intent: p.intent.clone(),
                                                 base_frontier: Some(p.base_frontier.clone()),
-                                                contract: base_node.contract.clone(),
+                                                contract: base_for_sup.contract.clone(),
                                                 body: new_body.clone(),
                                                 edges: new_edges.clone(),
                                                 witnesses: p.witnesses.clone(),
@@ -441,17 +573,24 @@ impl KetRepo {
                             new_body,
                             new_edges,
                         } => {
-                            if let (Some(base_node), Some(cur_node)) =
-                                (base_graph.get_node(node_id), self.graph.get_node(node_id))
-                            {
-                                if base_node.body != cur_node.body
-                                    || base_node.contract != cur_node.contract
-                                    || base_node.edges != cur_node.edges
-                                {
-                                    let head_writer = self.last_writer_by_node.get(node_id);
+                            let dag_head = self
+                                .dag
+                                .concurrent_body_writer(node_id, p, &current_frontier);
+                            if let Some(cur_node) = self.graph.get_node(node_id) {
+                                let base_node =
+                                    base_graph.and_then(|bg| bg.get_node(node_id));
+                                let snapshot_diverged = base_node.is_some_and(|bn| {
+                                    bn.body != cur_node.body
+                                        || bn.contract != cur_node.contract
+                                        || bn.edges != cur_node.edges
+                                });
+                                if dag_head.is_some() || snapshot_diverged {
+                                    let head_writer =
+                                        dag_head.or_else(|| self.last_writer_by_node.get(node_id));
+                                    let base_for_sup = base_node.unwrap_or(cur_node);
                                     stale_superpositions.push(SuperpositionNode {
                                         node_id: node_id.clone(),
-                                        base: base_node.clone(),
+                                        base: base_for_sup.clone(),
                                         variants: vec![
                                             SuperpositionVariant {
                                                 patch_id: head_writer.map_or_else(
@@ -488,10 +627,16 @@ impl KetRepo {
                             }
                         }
                         crate::types::GraphOp::RenameSymbol { node_id, new_name } => {
-                            if let (Some(base_node), Some(cur_node)) =
-                                (base_graph.get_node(node_id), self.graph.get_node(node_id))
-                            {
-                                if base_node.name != cur_node.name && cur_node.name != *new_name {
+                            let dag_head = self
+                                .dag
+                                .concurrent_name_writer(node_id, p, &current_frontier);
+                            if let Some(cur_node) = self.graph.get_node(node_id) {
+                                let base_diverged = base_graph
+                                    .and_then(|bg| bg.get_node(node_id))
+                                    .is_some_and(|bn| bn.name != cur_node.name);
+                                if (dag_head.is_some() || base_diverged)
+                                    && cur_node.name != *new_name
+                                {
                                     stale_structural.push(StructuralConflict {
                                         kind: StructuralConflictKind::ConcurrentRename,
                                         node_id: node_id.clone(),
@@ -508,10 +653,14 @@ impl KetRepo {
                             node_id,
                             target_module,
                         } => {
-                            if let (Some(base_node), Some(cur_node)) =
-                                (base_graph.get_node(node_id), self.graph.get_node(node_id))
-                            {
-                                if base_node.module != cur_node.module
+                            let dag_head = self
+                                .dag
+                                .concurrent_module_writer(node_id, p, &current_frontier);
+                            if let Some(cur_node) = self.graph.get_node(node_id) {
+                                let base_diverged = base_graph
+                                    .and_then(|bg| bg.get_node(node_id))
+                                    .is_some_and(|bn| bn.module != cur_node.module);
+                                if (dag_head.is_some() || base_diverged)
                                     && cur_node.module != *target_module
                                 {
                                     stale_structural.push(StructuralConflict {
@@ -530,27 +679,29 @@ impl KetRepo {
                     }
                 }
 
-                for dep_id in &p.read_deps {
-                    if own_targets.contains(dep_id.as_str()) {
-                        continue;
-                    }
-                    if let Ok(dep_assumption) = base_graph.assume_contract(dep_id) {
-                        if let Err((reason, old_reality, new_reality)) =
-                            self.graph.check_assumption(&dep_assumption)
-                        {
-                            let caused_by = self
-                                .last_writer_by_node
-                                .get(dep_id)
-                                .map(|w| vec![w.id.clone()])
-                                .unwrap_or_default();
-                            stale_causal.push(CausalConflict {
-                                patch_id: p.id.clone(),
-                                caused_by_patch_ids: caused_by,
-                                assumption: dep_assumption,
-                                reason,
-                                old_reality,
-                                new_reality,
-                            });
+                if let Some(bg) = base_graph {
+                    for dep_id in &p.read_deps {
+                        if own_targets.contains(dep_id.as_str()) {
+                            continue;
+                        }
+                        if let Ok(dep_assumption) = bg.assume_contract(dep_id) {
+                            if let Err((reason, old_reality, new_reality)) =
+                                self.graph.check_assumption(&dep_assumption)
+                            {
+                                let caused_by = self
+                                    .last_writer_by_node
+                                    .get(dep_id)
+                                    .map(|w| vec![w.id.clone()])
+                                    .unwrap_or_default();
+                                stale_causal.push(CausalConflict {
+                                    patch_id: p.id.clone(),
+                                    caused_by_patch_ids: caused_by,
+                                    assumption: dep_assumption,
+                                    reason,
+                                    old_reality,
+                                    new_reality,
+                                });
+                            }
                         }
                     }
                 }
@@ -721,6 +872,7 @@ impl KetRepo {
                     if ver.as_ref().is_none_or(|v| v.ok) {
                         self.graph = clean_res.graph;
                         for p in &clean_subset {
+                            self.dag.record_committed(p);
                             for op in &p.mutates {
                                 self.last_writer_by_node
                                     .insert(op.target_node_id().to_string(), p.clone());
@@ -803,6 +955,7 @@ impl KetRepo {
 
             self.graph = res.graph;
             for p in &comp {
+                self.dag.record_committed(p);
                 for op in &p.mutates {
                     self.last_writer_by_node
                         .insert(op.target_node_id().to_string(), p.clone());

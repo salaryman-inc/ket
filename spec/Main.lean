@@ -76,6 +76,15 @@ private def handleBatchLine (line : String) : String :=
       | none => s!"{id}=NONE"
       | some n => s!"{id}={n.moduleName}/{n.name}/{n.contract.signature}/{n.body}")
     String.intercalate ";" rendered
+  | ["dag-ancestor", dagSpec, anc, start] =>
+    let splitSemi (s : String) : List String := if s == "" then [] else s.splitOn ";"
+    let splitComma (s : String) : List String := if s == "" then [] else s.splitOn ","
+    let dag : List (PatchID × List PatchID) := (splitSemi dagSpec).filterMap (fun row =>
+      match row.splitOn ":" with
+      | [pid] => some (pid, [])
+      | [pid, pars] => some (pid, splitComma pars)
+      | _ => none)
+    toString (isDagAncestor dag anc start)
   | ["authorize", allowedCsv, allowNet, allowDb, protCsv, targetNode, hasNet, hasDb, removedW, humanCo] =>
     let allowedNodes := if allowedCsv == "" then [] else allowedCsv.splitOn ","
     let protW := if protCsv == "" then [] else protCsv.splitOn ","

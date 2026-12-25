@@ -1273,4 +1273,87 @@ mod tests {
         let hydrated_from_blobs = store.hydrate_graph(&cp).unwrap();
         assert_eq!(hydrated_from_blobs.merkle_root_hex(), graph.merkle_root_hex());
     }
+
+    #[test]
+    fn causal_dag_prevents_stale_overwrite_even_after_cold_checkpoint_restart() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        fs::write(
+            src_dir.path().join("m.ts"),
+            "export function f(): number { return 0; }\n",
+        )
+        .unwrap();
+
+        let mut ws = KetWorkspaceServer::new(
+            src_dir.path(),
+            Some(store_dir.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+        attach_oxc_fallback_if_no_tsc(&mut ws);
+        ws.ensure_agent("a").unwrap();
+        let b_kp = ActorKeyPair::generate("b").unwrap();
+        ws.register_public_key_agent(
+            "b",
+            &b_kp.public_key_b64,
+            CapabilityPolicy {
+                allowed_nodes: vec!["*".to_string()],
+                allow_new_network_effect: false,
+                allow_new_db_effect: false,
+                protected_witnesses: vec![],
+            },
+        );
+
+        let l1 = ws
+            .call_tool(
+                "ket_land",
+                &json!({ "actorId": "a", "module": "m", "symbol": "f", "code": "export function f(): number { return 1; }" }),
+            )
+            .unwrap();
+        assert_eq!(l1["status"], "collapsed");
+        let l2 = ws
+            .call_tool(
+                "ket_land",
+                &json!({ "actorId": "a", "module": "m", "symbol": "f", "code": "export function f(): number { return 2; }" }),
+            )
+            .unwrap();
+        assert_eq!(l2["status"], "collapsed");
+        ws.persist_all().unwrap();
+        drop(ws);
+
+        let mut reopened = KetWorkspaceServer::new(
+            src_dir.path(),
+            Some(store_dir.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+        attach_oxc_fallback_if_no_tsc(&mut reopened);
+
+        let stale_code = "export function f(): number { return 99; }";
+        let b_sig = b_kp
+            .sign_bytes(&canonical_client_edit_payload("b", "m", stale_code))
+            .unwrap();
+        let stale_after_restart = reopened
+            .call_tool(
+                "ket_land",
+                &json!({
+                    "actorId": "b",
+                    "module": "m",
+                    "symbol": "f",
+                    "baseFrontier": "F1",
+                    "parents": [l1["patchId"]],
+                    "code": stale_code,
+                    "clientSignature": b_sig,
+                }),
+            )
+            .unwrap();
+        assert_eq!(stale_after_restart["status"], "superposition");
+        assert!(reopened
+            .repo
+            .graph
+            .get_node("fn_m_f")
+            .unwrap()
+            .body
+            .contains("return 2"));
+    }
 }

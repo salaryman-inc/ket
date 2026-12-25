@@ -22,7 +22,7 @@ pub use graph::{
 };
 pub use merkle::{MerkleNodeMap, MerkleValue, PersistentMap};
 pub use migration::{BilingualMigrationTracker, BilingualNode, MigrationStatus};
-pub use solver::KetRepo;
+pub use solver::{CausalDag, KetRepo};
 pub use types::*;
 
 #[cfg(test)]
@@ -1312,5 +1312,98 @@ mod tests {
         assert!(next.get_node("fn_new").is_some());
         assert_eq!(base.incoming_referrers("fn_hub").len(), 1_999);
         assert_eq!(next.incoming_referrers("fn_hub").len(), 1_998);
+    }
+
+    #[test]
+    fn causal_dag_detects_stale_branch_writes_across_cold_checkpoint_and_matches_lean_oracle() {
+        let mut dag = CausalDag::default();
+        let p1 = make_patch(
+            "p1",
+            "a",
+            vec![GraphOp::MutateBody {
+                node_id: "fn_a".to_string(),
+                new_body: "v1".to_string(),
+                new_edges: vec![],
+            }],
+        );
+        let mut p2 = make_patch(
+            "p2",
+            "b",
+            vec![GraphOp::MutateBody {
+                node_id: "fn_a".to_string(),
+                new_body: "v2".to_string(),
+                new_edges: vec![],
+            }],
+        );
+        p2.parents = vec!["p1".to_string()];
+        let mut p3_branch = make_patch(
+            "p3",
+            "c",
+            vec![GraphOp::MutateBody {
+                node_id: "fn_b".to_string(),
+                new_body: "v3".to_string(),
+                new_edges: vec![],
+            }],
+        );
+        p3_branch.parents = vec!["p1".to_string()];
+
+        dag.record_committed(&p1);
+        dag.record_committed(&p2);
+        dag.record_committed(&p3_branch);
+
+        assert!(dag.is_ancestor("p1", &["p2".to_string()]));
+        assert!(dag.is_ancestor("p1", &["p3".to_string()]));
+        assert!(!dag.is_ancestor("p2", &["p3".to_string()]));
+
+        let mut stale_on_p3 = make_patch(
+            "p4_stale",
+            "d",
+            vec![GraphOp::MutateBody {
+                node_id: "fn_a".to_string(),
+                new_body: "v4".to_string(),
+                new_edges: vec![],
+            }],
+        );
+        stale_on_p3.base_frontier = "F3".to_string();
+        stale_on_p3.parents = vec!["p3".to_string()];
+        assert!(dag
+            .concurrent_body_writer("fn_a", &stale_on_p3, "F3")
+            .is_some());
+
+        let mut descendant = stale_on_p3;
+        descendant.id = "p5_desc".to_string();
+        descendant.parents = vec!["p2".to_string(), "p3".to_string()];
+        assert!(dag
+            .concurrent_body_writer("fn_a", &descendant, "F3")
+            .is_none());
+
+        let oracle = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../spec/.lake/build/bin/spec-oracle.exe");
+        let lines = [
+            "dag-ancestor|p1;p2:p1;p3:p1;p4:p2,p3|p1|p4",
+            "dag-ancestor|p1;p2:p1;p3:p1;p4:p2,p3|p2|p3",
+            "dag-ancestor|p1;p2:p1;p3:p1;p4:p2,p3|p2|p4",
+        ];
+        let mut child = Command::new(&oracle)
+            .arg("batch-oracle")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(lines.join("\n").as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let lean_ans: Vec<String> = String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        assert_eq!(lean_ans, vec!["true", "false", "true"]);
     }
 }

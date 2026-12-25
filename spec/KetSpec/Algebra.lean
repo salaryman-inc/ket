@@ -416,4 +416,47 @@ theorem resolveSuperposition_preserves_namespaceUnique
       simp [h2t] at h2
       exact huniq id1 id2 n1 n2 h1 h2 hm hn
 
+-- ============================================================================
+-- Causal Patch DAG Ancestry (Reachability over Committed Patch History)
+-- ============================================================================
+
+def dagParentsOf (dag : List (PatchID × List PatchID)) (pid : PatchID) : List PatchID :=
+  match dag.find? (fun entry => entry.1 == pid) with
+  | some (_, pars) => pars
+  | none => []
+
+def dagExpandStep (dag : List (PatchID × List PatchID)) (reached : List PatchID) : List PatchID :=
+  let next := (reached.flatMap (dagParentsOf dag)).filter (fun p => !reached.contains p)
+  reached ++ next
+
+def dagReachIterate (dag : List (PatchID × List PatchID)) : Nat → List PatchID → List PatchID
+  | 0, acc => acc
+  | n + 1, acc => dagReachIterate dag n (dagExpandStep dag acc)
+
+/-- Reachable causal ancestors of `start` within `dag`. -/
+def dagAncestors (dag : List (PatchID × List PatchID)) (start : PatchID) : List PatchID :=
+  dagReachIterate dag dag.length (dagParentsOf dag start)
+
+def isDagAncestor (dag : List (PatchID × List PatchID)) (ancestor start : PatchID) : Bool :=
+  (dagAncestors dag start).contains ancestor
+
+private theorem mem_dagExpandStep_of_mem (dag : List (PatchID × List PatchID))
+    (acc : List PatchID) (x : PatchID) (hx : x ∈ acc) :
+    x ∈ dagExpandStep dag acc := by
+  unfold dagExpandStep
+  exact List.mem_append_left _ hx
+
+private theorem mem_dagReachIterate_of_mem (dag : List (PatchID × List PatchID)) :
+    ∀ n acc x, x ∈ acc → x ∈ dagReachIterate dag n acc
+  | 0, _, _, hx => hx
+  | n + 1, acc, x, hx =>
+    mem_dagReachIterate_of_mem dag n (dagExpandStep dag acc) x (mem_dagExpandStep_of_mem dag acc x hx)
+
+/-- Theorem 30 (Direct Parent Reachability): Every direct parent of `start` is guaranteed to be a causal DAG ancestor. -/
+theorem dag_direct_parent_is_ancestor (dag : List (PatchID × List PatchID))
+    (start par : PatchID) (hPar : par ∈ dagParentsOf dag start) :
+    isDagAncestor dag par start = true := by
+  unfold isDagAncestor dagAncestors
+  exact List.elem_eq_true_of_mem (mem_dagReachIterate_of_mem dag dag.length _ par hPar)
+
 end KetSpec
