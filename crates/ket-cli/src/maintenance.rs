@@ -54,7 +54,7 @@ pub(super) enum RecoverLegacy {
         /// Original patch ID from .ket-recovery/review.json to re-sign
         #[arg(long)]
         entry: String,
-        /// Optional explicit human signing key file
+        /// Optional explicit enrolled signing key file
         #[arg(long)]
         key_file: Option<PathBuf>,
     },

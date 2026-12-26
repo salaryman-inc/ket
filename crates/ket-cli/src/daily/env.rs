@@ -7,6 +7,13 @@ use serde_json::{json, Value};
 pub(crate) enum Action {
     /// List environment frontiers and open previews
     List,
+    /// Configure whether an environment requires independent approval
+    SetApproval {
+        /// Target environment (e.g., dev, staging, prod)
+        env: String,
+        #[arg(action = clap::ArgAction::Set)]
+        require_approval: bool,
+    },
     /// Promote an environment or preview
     Promote(Promote),
     /// Manage a preview
@@ -41,12 +48,15 @@ pub(crate) enum Preview {
         #[arg(required = true, num_args = 2..)]
         sources: Vec<String>,
     },
-    /// Sign approval with the enrolled human key
+    /// Sign approval with an authorized principal's signing key
     Approve {
         slug: String,
-        /// Use the key of a different enrolled human
+        /// Use the key of a different authorized principal
         #[arg(long)]
         key_file: Option<std::path::PathBuf>,
+        /// Optional short-lived certificate for a cert-authenticated approver
+        #[arg(long)]
+        cert_file: Option<std::path::PathBuf>,
     },
     /// Record a deployment callback
     Deploy {
@@ -62,7 +72,7 @@ pub(crate) enum Preview {
 
 fn list(ws: &KetWorkspaceServer) {
     for env in ws.envs.environments.values() {
-        let gate = if env.require_human_approval {
+        let gate = if env.require_approval {
             " (approval required)"
         } else {
             ""
@@ -123,18 +133,36 @@ fn preview(ws: &mut KetWorkspaceServer, action: Preview) -> Result<Value, String
                 "sourceSlugs": sources,
             }),
         ),
-        Preview::Approve { slug, key_file } => {
-            let key = match key_file {
-                Some(path) => ws.signer_at(&path)?,
-                None => signer(ws)?,
+        Preview::Approve {
+            slug,
+            key_file,
+            cert_file,
+        } => {
+            let (key, cert) = match (key_file, cert_file) {
+                (Some(path), Some(cpath)) => {
+                    let raw_k = std::fs::read(&path)
+                        .map_err(|e| format!("Read {}: {e}", path.display()))?;
+                    let key: ket_crypto::ActorKeyPair = ket_crypto::schema::decode(&raw_k)?;
+                    let raw_c = std::fs::read(&cpath)
+                        .map_err(|e| format!("Read {}: {e}", cpath.display()))?;
+                    let cert: Value = serde_json::from_slice(&raw_c)
+                        .map_err(|e| format!("Invalid {}: {e}", cpath.display()))?;
+                    (key, Some(cert))
+                }
+                (Some(path), None) => (ws.signer_at(&path)?, None),
+                (None, Some(_)) => {
+                    return Err("Supply --key-file alongside --cert-file".into());
+                }
+                (None, None) => (signer(ws)?, None),
             };
             let sig = key.sign_bytes(&canonical_preview_approval_payload(&slug, &key.actor_id))?;
-            ws.call_tool(
-                "ket_preview_approve",
-                &json!({
-                    "slug": slug, "approverId": key.actor_id, "approverSignature": sig,
-                }),
-            )
+            let mut payload = json!({
+                "slug": slug, "approverId": key.actor_id, "approverSignature": sig,
+            });
+            if let Some(c) = cert {
+                payload["approverCert"] = c;
+            }
+            ws.call_tool("ket_preview_approve", &payload)
         }
         Preview::Deploy {
             slug,
@@ -153,6 +181,14 @@ fn preview(ws: &mut KetWorkspaceServer, action: Preview) -> Result<Value, String
 pub(super) fn run(ws: &mut KetWorkspaceServer, action: Action) -> Result<(), String> {
     let result = match action {
         Action::List => {
+            list(ws);
+            return Ok(());
+        }
+        Action::SetApproval {
+            env,
+            require_approval,
+        } => {
+            ws.set_env_require_approval(&env, require_approval)?;
             list(ws);
             return Ok(());
         }

@@ -54,7 +54,8 @@ pub struct EnvironmentState {
     pub name: String,
     pub frontier_index: usize,
     pub patch_ids: Vec<PatchId>,
-    pub require_human_approval: bool,
+    #[serde(default, alias = "requireHumanApproval")]
+    pub require_approval: bool,
 }
 
 impl EnvironmentState {
@@ -138,7 +139,7 @@ impl EnvironmentManager {
                 name: "dev".to_string(),
                 frontier_index: 0,
                 patch_ids: vec![],
-                require_human_approval: false,
+                require_approval: false,
             },
         );
         environments.insert(
@@ -147,7 +148,7 @@ impl EnvironmentManager {
                 name: "staging".to_string(),
                 frontier_index: 0,
                 patch_ids: vec![],
-                require_human_approval: false,
+                require_approval: false,
             },
         );
         environments.insert(
@@ -156,7 +157,7 @@ impl EnvironmentManager {
                 name: "prod".to_string(),
                 frontier_index: 0,
                 patch_ids: vec![],
-                require_human_approval: true,
+                require_approval: true,
             },
         );
         Self {
@@ -184,14 +185,27 @@ impl EnvironmentManager {
         self.patch_catalog.insert(patch.id.clone(), patch);
     }
 
+    pub fn set_require_approval(
+        &mut self,
+        env_name: &str,
+        require_approval: bool,
+    ) -> Result<EnvironmentState, String> {
+        let env = self
+            .environments
+            .get_mut(env_name)
+            .ok_or_else(|| format!("Unknown environment: {env_name}"))?;
+        env.require_approval = require_approval;
+        Ok(env.clone())
+    }
+
     pub fn land_in_env(&mut self, env_name: &str, patch: CausalPatch) -> Result<String, String> {
         let env_ref = self
             .environments
             .get(env_name)
             .ok_or_else(|| format!("Unknown environment: {env_name}"))?;
-        if env_ref.require_human_approval && !patch.human_co_signed {
+        if env_ref.require_approval && !patch.co_signed {
             return Err(format!(
-                "Direct landing into {env_name} requires human approval; use preview promotion or verified human co-signature"
+                "Direct landing into {env_name} requires independent approval; use preview promotion or a verified co-signature"
             ));
         }
         let existing_ids = env_ref.patch_ids.clone();
@@ -428,9 +442,9 @@ impl EnvironmentManager {
                 pv.conflict_count
             ));
         }
-        if target.require_human_approval && pv.approved_by.is_empty() {
+        if target.require_approval && pv.approved_by.is_empty() {
             return Err(format!(
-                "Promotion to {to_env} requires human approval on preview:{slug}"
+                "Promotion to {to_env} requires approval on preview:{slug}"
             ));
         }
         let mut merged_ids = target.patch_ids.clone();
@@ -456,9 +470,9 @@ impl EnvironmentManager {
             .environments
             .get(to_env)
             .ok_or_else(|| format!("Unknown target environment: {to_env}"))?;
-        if dst.require_human_approval {
+        if dst.require_approval {
             return Err(format!(
-                "Promoting {from_env} -> {to_env} requires human approval; use approved preview promotion"
+                "Promoting {from_env} -> {to_env} requires approval; use approved preview promotion"
             ));
         }
         let mut merged_ids = dst.patch_ids.clone();
@@ -527,9 +541,9 @@ impl EnvironmentManager {
                 pv.conflict_count
             ));
         }
-        if target.require_human_approval && pv.approved_by.is_empty() {
+        if target.require_approval && pv.approved_by.is_empty() {
             return Err(format!(
-                "Promotion to {to_env} requires human approval on preview:{slug}"
+                "Promotion to {to_env} requires approval on preview:{slug}"
             ));
         }
 
@@ -577,9 +591,9 @@ impl EnvironmentManager {
             .get(to_env)
             .ok_or_else(|| format!("Unknown target environment: {to_env}"))?
             .clone();
-        if dst.require_human_approval {
+        if dst.require_approval {
             return Err(format!(
-                "Promoting {from_env} -> {to_env} requires human approval; use approved preview promotion"
+                "Promoting {from_env} -> {to_env} requires approval; use approved preview promotion"
             ));
         }
 

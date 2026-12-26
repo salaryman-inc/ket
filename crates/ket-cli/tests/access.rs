@@ -56,9 +56,10 @@ fn persistence_init_private_key_is_external_and_still_signs() {
         .unwrap()
         .unwrap()
         .path()
-        .join("human-key.json");
+        .join("signer-key.json");
     assert_eq!(read(&key)["schemaVersion"], 1);
     assert!(read(&key)["privateKeyB64"].is_string());
+    assert!(!root.join(".ket/signer-key.json").exists());
     assert!(!root.join(".ket/human-key.json").exists());
     let cfg = fs::read_to_string(root.join(".ket/config.json")).unwrap();
     assert!(!cfg.contains("privateKey"));
@@ -86,7 +87,7 @@ fn persistence_init_private_key_is_external_and_still_signs() {
     assert!(ket(&root, &["land"]).contains("p_1_alice"));
     ket(&root, &["actor", "revoke", "alice"]);
     assert!(ket(&root, &["log"]).contains("signature=verified"));
-    assert!(run(&root, &["land"], false).contains("enrolled human"));
+    assert!(run(&root, &["land"], false).contains("enrolled principal"));
     let nested = root.join("inside");
     fs::create_dir(&nested).unwrap();
     let denied = command(&nested)
@@ -159,7 +160,7 @@ fn enrollment_policies_and_revocation_are_durable() {
     let policy: Value = serde_json::from_str(&ket(&root, &["policy", "show", "ci-1"])).unwrap();
     assert_eq!(policy["ci-1"]["allowNetworkEffects"], true);
     assert_eq!(policy["ci-1"]["allowDbEffects"], false);
-    assert_eq!(policy["ci-1"]["requireHumanApproval"], true);
+    assert_eq!(policy["ci-1"]["requireApproval"], true);
     assert_eq!(policy["ci-1"]["allowedNodes"], json!(["fn_m_pay"]));
     let mut ws = KetWorkspaceServer::new(&root, None, McpProfile::Full).unwrap();
     ket(&root, &["actor", "revoke", "ci-1"]);
@@ -252,15 +253,15 @@ fn certificates_limit_actual_patches_and_survive_daemon_reload() {
     );
     ket(
         &root,
-        &["policy", "set", "bot", "--require-human-approval", "true"],
+        &["policy", "set", "bot", "--require-approval", "true"],
     );
     assert_eq!(
         ws.call_tool("ket_land", &args).unwrap()["decision"]["reason"],
-        "human_approval_required"
+        "approval_required"
     );
     ket(
         &root,
-        &["policy", "set", "bot", "--require-human-approval", "false"],
+        &["policy", "set", "bot", "--require-approval", "false"],
     );
     let prep = ws.call_tool("ket_land", &args).unwrap();
     let mut patch: CausalPatch = serde_json::from_value(prep["unsignedPatch"].clone()).unwrap();
@@ -412,7 +413,7 @@ fn interrupted_init_recovery_refuses_mismatch_and_preserves_key() {
         .unwrap()
         .unwrap()
         .path()
-        .join("human-key.json");
+        .join("signer-key.json");
     let key_bytes = fs::read(&key_file).unwrap();
 
     fs::remove_dir_all(root.join(".ket")).unwrap();
@@ -462,7 +463,7 @@ fn moved_checkout_path_reuse_and_legacy_reconnect_preserve_both_identities() {
         .unwrap()
         .unwrap()
         .path()
-        .join("human-key.json");
+        .join("signer-key.json");
     let alice_bytes = fs::read(&alice_key).unwrap();
 
     fs::rename(&original, &moved).unwrap();
@@ -501,7 +502,7 @@ fn moved_checkout_path_reuse_and_legacy_reconnect_preserve_both_identities() {
     let bob_key = fs::read_dir(home.join("keys"))
         .unwrap()
         .filter_map(Result::ok)
-        .map(|e| e.path().join("human-key.json"))
+        .map(|e| e.path().join("signer-key.json"))
         .find(|p| p != &alice_key && p.exists())
         .unwrap();
     assert_eq!(fs::read_dir(home.join("keys")).unwrap().count(), 2);
@@ -510,10 +511,279 @@ fn moved_checkout_path_reuse_and_legacy_reconnect_preserve_both_identities() {
         &["actor", "reconnect-key", "--key", bob_key.to_str().unwrap()],
         false,
     );
-    assert!(wrong_key.contains("enrolled human"), "{wrong_key}");
+    assert!(wrong_key.contains("enrolled principal"), "{wrong_key}");
 
     let reconnected = ket(&moved, &["actor", "reconnect-key"]);
     assert!(reconnected.contains("alice"), "{reconnected}");
     assert_eq!(fs::read(&alice_key).unwrap(), alice_bytes);
     assert!(ket(&moved, &["land"]).contains("p_2_alice"));
+}
+
+#[test]
+fn delegated_agent_lens_sync_subdelegation_and_legacy_store_compat() {
+    let tmp = workspace();
+    let root = tmp.path().join("project");
+
+    ket(
+        &root,
+        &[
+            "actor",
+            "keygen",
+            "ops-agent",
+            "--key",
+            "../ops-agent.key",
+            "--public-out",
+            "../ops-agent.pub",
+        ],
+    );
+    ket(
+        &root,
+        &[
+            "actor",
+            "add",
+            "ops-agent",
+            "--role",
+            "agent",
+            "--public-key",
+            "../ops-agent.pub",
+        ],
+    );
+
+    let ops_key = tmp.path().join("ops-agent.key");
+    fs::write(root.join("m.py"), "def pay():\n    return 11\n").unwrap();
+    let land_out = command(&root)
+        .env("KET_SIGNING_KEY", &ops_key)
+        .args(["land", "-m", "agent local lens edit"])
+        .output()
+        .unwrap();
+    assert!(
+        land_out.status.success(),
+        "agent local lens land failed: {land_out:?}"
+    );
+    assert!(String::from_utf8_lossy(&land_out.stdout).contains("p_1_ops-agent"));
+
+    let remote = tmp.path().join("remote.ket");
+    let push_denied = command(&root)
+        .env("KET_SIGNING_KEY", &ops_key)
+        .args(["push", ".", remote.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!push_denied.status.success());
+    assert!(String::from_utf8_lossy(&push_denied.stderr).contains("canSyncRemote"));
+
+    ket(
+        &root,
+        &["policy", "set", "ops-agent", "--can-sync-remote", "true"],
+    );
+    let push_ok = command(&root)
+        .env("KET_SIGNING_KEY", &ops_key)
+        .args(["push", ".", remote.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        push_ok.status.success(),
+        "delegated agent push failed: {push_ok:?}"
+    );
+
+    ket(
+        &root,
+        &[
+            "actor",
+            "keygen",
+            "orchestrator",
+            "--key",
+            "../orchestrator.key",
+            "--public-out",
+            "../orchestrator.pub",
+        ],
+    );
+    ket(
+        &root,
+        &[
+            "cert",
+            "issue",
+            "orchestrator",
+            "--public-key",
+            "../orchestrator.pub",
+            "--out",
+            "../orchestrator.cert",
+            "--ttl",
+            "1200",
+            "--allowed-modules",
+            "m",
+            "--allowed-envs",
+            "dev",
+            "--can-issue-certs",
+        ],
+    );
+    ket(
+        &root,
+        &[
+            "actor",
+            "keygen",
+            "worker-1",
+            "--key",
+            "../worker-1.key",
+            "--public-out",
+            "../worker-1.pub",
+        ],
+    );
+
+    run(
+        &root,
+        &[
+            "cert",
+            "issue",
+            "worker-1",
+            "--public-key",
+            "../worker-1.pub",
+            "--out",
+            "../worker-1.cert",
+            "--issuer-key",
+            "../orchestrator.key",
+            "--issuer-cert",
+            "../orchestrator.cert",
+            "--ttl",
+            "2400",
+            "--allowed-modules",
+            "m",
+            "--allowed-envs",
+            "dev",
+        ],
+        false,
+    );
+    run(
+        &root,
+        &[
+            "cert",
+            "issue",
+            "worker-1",
+            "--public-key",
+            "../worker-1.pub",
+            "--out",
+            "../worker-1.cert",
+            "--issuer-key",
+            "../orchestrator.key",
+            "--issuer-cert",
+            "../orchestrator.cert",
+            "--ttl",
+            "600",
+            "--allowed-modules",
+            "n",
+            "--allowed-envs",
+            "dev",
+        ],
+        false,
+    );
+    run(
+        &root,
+        &[
+            "cert",
+            "issue",
+            "worker-1",
+            "--public-key",
+            "../worker-1.pub",
+            "--out",
+            "../worker-1.cert",
+            "--issuer-key",
+            "../orchestrator.key",
+            "--issuer-cert",
+            "../orchestrator.cert",
+            "--ttl",
+            "600",
+            "--allowed-modules",
+            "m",
+            "--allowed-envs",
+            "dev",
+            "--allow-network-effects",
+        ],
+        false,
+    );
+
+    ket(
+        &root,
+        &[
+            "cert",
+            "issue",
+            "worker-1",
+            "--public-key",
+            "../worker-1.pub",
+            "--out",
+            "../worker-1.cert",
+            "--issuer-key",
+            "../orchestrator.key",
+            "--issuer-cert",
+            "../orchestrator.cert",
+            "--ttl",
+            "600",
+            "--allowed-modules",
+            "m",
+            "--allowed-envs",
+            "dev",
+        ],
+    );
+    ket(&root, &["cert", "verify", "../worker-1.cert"]);
+
+    let worker_key: ActorKeyPair =
+        serde_json::from_value(read(&tmp.path().join("worker-1.key"))).unwrap();
+    let worker_cert = read(&tmp.path().join("worker-1.cert"));
+    let mut ws = KetWorkspaceServer::new(&root, None, McpProfile::Full).unwrap();
+    let mut req = json!({
+        "actorId": "worker-1",
+        "cert": worker_cert,
+        "symbol": "pay",
+        "module": "m",
+        "language": "py",
+        "code": "def pay():\n    return 55\n",
+        "prepareOnly": true
+    });
+    let prep = ws.call_tool("ket_land", &req).unwrap();
+    assert_eq!(prep["ok"], true, "{prep}");
+    let mut patch: CausalPatch = serde_json::from_value(prep["unsignedPatch"].clone()).unwrap();
+    req["clientSignature"] = json!(sign_patch(&mut patch, &worker_key).unwrap());
+    req["prepareOnly"] = json!(false);
+    assert_eq!(ws.call_tool("ket_land", &req).unwrap()["ok"], true);
+    drop(ws);
+
+    ket(&root, &["actor", "revoke", "orchestrator"]);
+    run(&root, &["cert", "verify", "../worker-1.cert"], false);
+
+    ket(&root, &["env", "set-approval", "prod", "false"]);
+    ket(&root, &["fsck"]);
+    ket(&root, &["env", "set-approval", "prod", "true"]);
+
+    let bucket_dir = fs::read_dir(tmp.path().join("private/keys"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    fs::rename(
+        bucket_dir.join("signer-key.json"),
+        bucket_dir.join("human-key.json"),
+    )
+    .unwrap();
+    let cfg_path = root.join(".ket/config.json");
+    let mut legacy_cfg = read(&cfg_path);
+    legacy_cfg.as_object_mut().unwrap().remove("policyModelVersion");
+    legacy_cfg["policies"]["alice"] = json!({
+        "allowedNodes": ["*"],
+        "allowNewNetworkEffect": true,
+        "allowNewDbEffect": true,
+        "protectedWitnesses": []
+    });
+    legacy_cfg["access"]["requireHumanApproval"] = json!(["ops-agent"]);
+    legacy_cfg["access"]
+        .as_object_mut()
+        .unwrap()
+        .remove("requireApproval");
+    fs::write(&cfg_path, serde_json::to_vec_pretty(&legacy_cfg).unwrap()).unwrap();
+
+    ket(&root, &["fsck"]);
+    ket(&root, &["sync"]);
+    fs::write(root.join("m.py"), "def pay():\n    return 99\n").unwrap();
+    assert!(ket(&root, &["land", "-m", "legacy key still signs"]).contains("alice"));
+    let legacy_policy: Value =
+        serde_json::from_str(&ket(&root, &["policy", "show", "ops-agent"])).unwrap();
+    assert_eq!(legacy_policy["ops-agent"]["requireApproval"], true);
 }

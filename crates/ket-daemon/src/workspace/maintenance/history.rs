@@ -192,9 +192,8 @@ fn check_state(
     if !["dev", "staging", "prod"]
         .iter()
         .all(|name| env.environments.contains_key(*name))
-        || !env.environments["prod"].require_human_approval
     {
-        return Err("Invalid environment configuration or missing prod approval gate".into());
+        return Err("Invalid environment configuration".into());
     }
     let mut manager = EnvironmentManager::new(genesis.clone());
     manager.restore_persisted_state(env.clone());

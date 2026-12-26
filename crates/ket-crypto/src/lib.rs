@@ -132,16 +132,16 @@ pub fn canonical_landing_approval_payload(
 
 pub fn sign_landing_approval(
     auth: &mut LandingAuthorization,
-    human_kp: &ActorKeyPair,
+    cosigner_kp: &ActorKeyPair,
 ) -> Result<String, String> {
-    let payload = canonical_landing_approval_payload(auth, &human_kp.actor_id);
-    let sig = human_kp.sign_bytes(&payload)?;
-    auth.human_cosigner_id = Some(human_kp.actor_id.clone());
-    auth.human_cosignature = Some(sig.clone());
+    let payload = canonical_landing_approval_payload(auth, &cosigner_kp.actor_id);
+    let sig = cosigner_kp.sign_bytes(&payload)?;
+    auth.cosigner_id = Some(cosigner_kp.actor_id.clone());
+    auth.cosignature = Some(sig.clone());
     Ok(sig)
 }
 
-pub fn verify_landing_approval(auth: &LandingAuthorization, human_kp: &ActorKeyPair) -> bool {
+pub fn verify_landing_approval(auth: &LandingAuthorization, cosigner_kp: &ActorKeyPair) -> bool {
     if auth.version != 1
         || auth.workspace_id.is_empty()
         || auth.target_env.is_empty()
@@ -149,22 +149,22 @@ pub fn verify_landing_approval(auth: &LandingAuthorization, human_kp: &ActorKeyP
     {
         return false;
     }
-    if auth.human_cosigner_id.as_deref() != Some(human_kp.actor_id.as_str()) {
+    if auth.cosigner_id.as_deref() != Some(cosigner_kp.actor_id.as_str()) {
         return false;
     }
-    let Some(sig) = auth.human_cosignature.as_deref() else {
+    let Some(sig) = auth.cosignature.as_deref() else {
         return false;
     };
-    let payload = canonical_landing_approval_payload(auth, &human_kp.actor_id);
-    human_kp.verify_bytes(&payload, sig)
+    let payload = canonical_landing_approval_payload(auth, &cosigner_kp.actor_id);
+    cosigner_kp.verify_bytes(&payload, sig)
 }
 
 pub fn canonical_patch_payload(patch: &CausalPatch) -> Vec<u8> {
     let mut unsigned = patch.clone();
     unsigned.signature = None;
     if let Some(ref mut auth) = unsigned.authorization {
-        auth.human_cosigner_id = None;
-        auth.human_cosignature = None;
+        auth.cosigner_id = None;
+        auth.cosignature = None;
     }
     serde_json::to_vec(&unsigned).unwrap_or_default()
 }
@@ -239,6 +239,134 @@ pub struct CapabilityPolicy {
     pub allow_new_db_effect: bool,
     #[serde(default)]
     pub protected_witnesses: Vec<String>,
+    /// Direct permission to modify or remove protected witnesses without an independent co-signer.
+    #[serde(default)]
+    pub allow_protected_witness_edits: bool,
+    /// Permission to co-sign another actor's effect escalations (`EffectNet` / `EffectDb`) within scope.
+    #[serde(default)]
+    pub can_approve_effects: bool,
+    /// Permission to co-sign another actor's edits to protected witnesses within scope.
+    #[serde(default)]
+    pub can_approve_protected_witnesses: bool,
+    /// Permission to approve previews (`ket_preview_approve`) authored by another actor.
+    #[serde(default)]
+    pub can_approve_previews: bool,
+    /// Environments this principal can co-sign direct landings into or approve promotions for (e.g. `["staging", "prod"]` or `["*"]`).
+    #[serde(default)]
+    pub can_approve_envs: Vec<String>,
+    /// Permission to issue attenuated short-lived certificates to other actors.
+    #[serde(default)]
+    pub can_issue_certs: bool,
+    /// Permission to land local filesystem lens edits (`ket land`) with this actor's key.
+    #[serde(default)]
+    pub can_land_lens: bool,
+    /// Permission to run remote sync push, Git import, and legacy recovery operations.
+    #[serde(default)]
+    pub can_sync_remote: bool,
+    /// Permission to excise a compromised actor (`ket_excise_actor`).
+    #[serde(default)]
+    pub can_excise_actors: bool,
+    /// Permission to manage actors and capability policies.
+    #[serde(default)]
+    pub can_manage_policy: bool,
+}
+
+impl Default for CapabilityPolicy {
+    fn default() -> Self {
+        Self {
+            allowed_nodes: vec!["*".to_string()],
+            allow_new_network_effect: false,
+            allow_new_db_effect: false,
+            protected_witnesses: vec![],
+            allow_protected_witness_edits: false,
+            can_approve_effects: false,
+            can_approve_protected_witnesses: false,
+            can_approve_previews: false,
+            can_approve_envs: vec![],
+            can_issue_certs: false,
+            can_land_lens: true,
+            can_sync_remote: false,
+            can_excise_actors: false,
+            can_manage_policy: false,
+        }
+    }
+}
+
+impl CapabilityPolicy {
+    /// Full bootstrap operator policy (used for the initial workspace operator created by `ket init`).
+    pub fn operator_full() -> Self {
+        Self {
+            allowed_nodes: vec!["*".to_string()],
+            allow_new_network_effect: true,
+            allow_new_db_effect: true,
+            protected_witnesses: vec![],
+            allow_protected_witness_edits: true,
+            can_approve_effects: true,
+            can_approve_protected_witnesses: true,
+            can_approve_previews: true,
+            can_approve_envs: vec!["*".to_string()],
+            can_issue_certs: true,
+            can_land_lens: true,
+            can_sync_remote: true,
+            can_excise_actors: true,
+            can_manage_policy: true,
+        }
+    }
+
+    /// Default policy for an enrolled operator/approver whose own effect gates start closed.
+    pub fn operator_enrolled() -> Self {
+        Self {
+            allowed_nodes: vec!["*".to_string()],
+            allow_new_network_effect: false,
+            allow_new_db_effect: false,
+            protected_witnesses: vec![],
+            allow_protected_witness_edits: false,
+            can_approve_effects: true,
+            can_approve_protected_witnesses: true,
+            can_approve_previews: true,
+            can_approve_envs: vec!["*".to_string()],
+            can_issue_certs: true,
+            can_land_lens: true,
+            can_sync_remote: true,
+            can_excise_actors: true,
+            can_manage_policy: true,
+        }
+    }
+
+    /// Grant full delegation/approval capabilities to a legacy operator policy without overriding its existing effect/node gates.
+    pub fn grant_operator_capabilities(&mut self) {
+        self.can_approve_effects = true;
+        self.can_approve_protected_witnesses = true;
+        self.can_approve_previews = true;
+        if self.can_approve_envs.is_empty() {
+            self.can_approve_envs = vec!["*".to_string()];
+        }
+        self.can_issue_certs = true;
+        self.can_land_lens = true;
+        self.can_sync_remote = true;
+        self.can_excise_actors = true;
+        self.can_manage_policy = true;
+    }
+
+    pub fn has_any_approval_capability(&self, target_env: &str) -> bool {
+        self.can_approve_effects
+            || self.can_approve_protected_witnesses
+            || self.can_approve_previews
+            || allows_pattern(&self.can_approve_envs, target_env)
+    }
+}
+
+pub fn allows_pattern(patterns: &[String], value: &str) -> bool {
+    patterns.iter().any(|p| p == "*" || p == value)
+}
+
+pub fn patterns_attenuate(issuer_patterns: &[String], child_patterns: &[String]) -> bool {
+    if issuer_patterns.iter().any(|p| p == "*") {
+        return true;
+    }
+    child_patterns
+        .iter()
+        .all(|child| child != "*" && issuer_patterns.iter().any(|issuer| issuer == child))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -292,9 +420,9 @@ pub fn authorize_patch(policy: &CapabilityPolicy, patch: &CausalPatch) -> AuthDe
         .mutates
         .iter()
         .any(|op| op.edges().iter().any(|e| e.kind == EdgeKind::EffectNet));
-    if !policy.allow_new_network_effect && !patch.human_co_signed && has_net {
+    if !policy.allow_new_network_effect && !patch.co_signed && has_net {
         return AuthDecision::DeniedEscalation {
-            reason: "new_network_effect_requires_human_cosign".to_string(),
+            reason: "new_network_effect_requires_cosign".to_string(),
         };
     }
 
@@ -302,13 +430,13 @@ pub fn authorize_patch(policy: &CapabilityPolicy, patch: &CausalPatch) -> AuthDe
         .mutates
         .iter()
         .any(|op| op.edges().iter().any(|e| e.kind == EdgeKind::EffectDb));
-    if !policy.allow_new_db_effect && !patch.human_co_signed && has_db {
+    if !policy.allow_new_db_effect && !patch.co_signed && has_db {
         return AuthDecision::DeniedEscalation {
-            reason: "new_db_effect_requires_human_cosign".to_string(),
+            reason: "new_db_effect_requires_cosign".to_string(),
         };
     }
 
-    if !patch.human_co_signed {
+    if !policy.allow_protected_witness_edits && !patch.co_signed {
         for w in &patch.removed_witnesses {
             if policy.protected_witnesses.contains(w) {
                 return AuthDecision::DeniedProtectedWitness {
@@ -319,6 +447,87 @@ pub fn authorize_patch(policy: &CapabilityPolicy, patch: &CausalPatch) -> AuthDe
     }
 
     AuthDecision::Allowed
+}
+
+/// Verify that an independent co-signing principal holds the specific capabilities required
+/// to authorize a patch's escalated effects, protected witness edits, target environment, or approval gate.
+pub fn authorize_cosigner(
+    author_policy: &CapabilityPolicy,
+    author_requires_approval: bool,
+    cosigner_id: &str,
+    cosigner_policy: &CapabilityPolicy,
+    patch: &CausalPatch,
+    target_env: &str,
+    env_requires_approval: bool,
+) -> Result<(), String> {
+    if cosigner_id == patch.author {
+        return Err("Actor cannot self-cosign its own patch".to_string());
+    }
+    for op in &patch.mutates {
+        let target = op.target_node_id();
+        if !node_allowed(cosigner_policy, target) {
+            return Err(format!(
+                "Co-signer {cosigner_id} is not authorized for node {target}"
+            ));
+        }
+    }
+
+    let has_net = patch
+        .mutates
+        .iter()
+        .any(|op| op.edges().iter().any(|e| e.kind == EdgeKind::EffectNet));
+    let has_db = patch
+        .mutates
+        .iter()
+        .any(|op| op.edges().iter().any(|e| e.kind == EdgeKind::EffectDb));
+    let needs_effect_approval = (!author_policy.allow_new_network_effect && has_net)
+        || (!author_policy.allow_new_db_effect && has_db);
+    if needs_effect_approval && !cosigner_policy.can_approve_effects {
+        return Err(format!(
+            "Co-signer {cosigner_id} lacks effect approval capability (canApproveEffects)"
+        ));
+    }
+
+    let drops_protected = !author_policy.allow_protected_witness_edits
+        && patch
+            .removed_witnesses
+            .iter()
+            .any(|w| author_policy.protected_witnesses.contains(w));
+    if drops_protected && !cosigner_policy.can_approve_protected_witnesses {
+        return Err(format!(
+            "Co-signer {cosigner_id} lacks protected witness approval capability (canApproveProtectedWitnesses)"
+        ));
+    }
+
+    if env_requires_approval && !allows_pattern(&cosigner_policy.can_approve_envs, target_env) {
+        return Err(format!(
+            "Co-signer {cosigner_id} is not authorized to approve landings into {target_env}"
+        ));
+    }
+
+    if author_requires_approval
+        && !needs_effect_approval
+        && !drops_protected
+        && !env_requires_approval
+        && !cosigner_policy.has_any_approval_capability(target_env)
+    {
+        return Err(format!(
+            "Co-signer {cosigner_id} lacks approval capabilities"
+        ));
+    }
+
+    if !needs_effect_approval
+        && !drops_protected
+        && !env_requires_approval
+        && !author_requires_approval
+        && !cosigner_policy.has_any_approval_capability(target_env)
+    {
+        return Err(format!(
+            "Co-signer {cosigner_id} lacks approval capabilities"
+        ));
+    }
+
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -433,6 +642,11 @@ pub fn partition_for_excision(log: &[CausalPatch], bad_actor: &str) -> ExcisionP
     }
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CertScope {
@@ -440,7 +654,48 @@ pub struct CertScope {
     pub allowed_envs: Vec<String>,
     pub allow_network_effects: bool,
     pub allow_db_effects: bool,
-    pub require_human_approval: bool,
+    /// Wire name retained as `requireHumanApproval` so previously signed certificates preserve identical canonical payloads.
+    #[serde(default, rename = "requireHumanApproval", alias = "requireApproval")]
+    pub require_approval: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_protected_witness_edits: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub can_approve_effects: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub can_approve_protected_witnesses: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub can_approve_previews: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub can_approve_envs: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub can_issue_certs: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub can_land_lens: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub can_sync_remote: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub can_excise_actors: bool,
+}
+
+impl Default for CertScope {
+    fn default() -> Self {
+        Self {
+            allowed_modules: vec!["*".to_string()],
+            allowed_envs: vec!["dev".to_string()],
+            allow_network_effects: false,
+            allow_db_effects: false,
+            require_approval: false,
+            allow_protected_witness_edits: false,
+            can_approve_effects: false,
+            can_approve_protected_witnesses: false,
+            can_approve_previews: false,
+            can_approve_envs: vec![],
+            can_issue_certs: false,
+            can_land_lens: false,
+            can_sync_remote: false,
+            can_excise_actors: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -456,8 +711,129 @@ pub struct ShortLivedCert {
     pub allowed_nodes: Vec<NodeId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<CertScope>,
+    /// Optional parent certificate ID when issued by a cert-authenticated delegated issuer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer_cert_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issuer_signature: Option<String>,
+}
+
+/// Enforce strict attenuation when an issuer mints a short-lived certificate:
+/// the child certificate can never exceed its issuer's policy, parent certificate scope, or TTL.
+pub fn verify_cert_attenuation(
+    issuer_policy: &CapabilityPolicy,
+    issuer_requires_approval: bool,
+    issuer_cert: Option<&ShortLivedCert>,
+    child_cert: &ShortLivedCert,
+) -> Result<(), String> {
+    if !issuer_policy.can_issue_certs {
+        return Err(format!(
+            "Issuer {} lacks certificate issuance capability (canIssueCerts)",
+            child_cert.issuer_id
+        ));
+    }
+    if !patterns_attenuate(&issuer_policy.allowed_nodes, &child_cert.allowed_nodes) {
+        return Err("Child certificate allowedNodes exceeds issuer authority".to_string());
+    }
+    if let Some(child_scope) = &child_cert.scope {
+        if child_scope.allow_network_effects && !issuer_policy.allow_new_network_effect {
+            return Err("Child certificate cannot grant allowNetworkEffects beyond issuer policy".to_string());
+        }
+        if child_scope.allow_db_effects && !issuer_policy.allow_new_db_effect {
+            return Err("Child certificate cannot grant allowDbEffects beyond issuer policy".to_string());
+        }
+        if child_scope.allow_protected_witness_edits && !issuer_policy.allow_protected_witness_edits {
+            return Err("Child certificate cannot grant allowProtectedWitnessEdits beyond issuer policy".to_string());
+        }
+        if child_scope.can_approve_effects && !issuer_policy.can_approve_effects {
+            return Err("Child certificate cannot grant canApproveEffects beyond issuer policy".to_string());
+        }
+        if child_scope.can_approve_protected_witnesses && !issuer_policy.can_approve_protected_witnesses {
+            return Err("Child certificate cannot grant canApproveProtectedWitnesses beyond issuer policy".to_string());
+        }
+        if child_scope.can_approve_previews && !issuer_policy.can_approve_previews {
+            return Err("Child certificate cannot grant canApprovePreviews beyond issuer policy".to_string());
+        }
+        if !patterns_attenuate(&issuer_policy.can_approve_envs, &child_scope.can_approve_envs) {
+            return Err("Child certificate canApproveEnvs exceeds issuer policy".to_string());
+        }
+        if child_scope.can_issue_certs && !issuer_policy.can_issue_certs {
+            return Err("Child certificate cannot grant canIssueCerts beyond issuer policy".to_string());
+        }
+        if child_scope.can_land_lens && !issuer_policy.can_land_lens {
+            return Err("Child certificate cannot grant canLandLens beyond issuer policy".to_string());
+        }
+        if child_scope.can_sync_remote && !issuer_policy.can_sync_remote {
+            return Err("Child certificate cannot grant canSyncRemote beyond issuer policy".to_string());
+        }
+        if child_scope.can_excise_actors && !issuer_policy.can_excise_actors {
+            return Err("Child certificate cannot grant canExciseActors beyond issuer policy".to_string());
+        }
+        if issuer_requires_approval && !child_scope.require_approval {
+            return Err("Approval-gated issuer cannot mint an ungated child certificate".to_string());
+        }
+    }
+
+    if let Some(parent) = issuer_cert {
+        if child_cert.not_before < parent.not_before || child_cert.not_after > parent.not_after {
+            return Err("Child certificate validity window exceeds issuer certificate TTL".to_string());
+        }
+        if !patterns_attenuate(&parent.allowed_nodes, &child_cert.allowed_nodes) {
+            return Err("Child certificate allowedNodes exceeds issuer certificate scope".to_string());
+        }
+        let Some(parent_scope) = &parent.scope else {
+            return Err("Issuer certificate lacks explicit scope for sub-delegation".to_string());
+        };
+        if !parent_scope.can_issue_certs {
+            return Err("Issuer certificate does not permit sub-delegation (canIssueCerts)".to_string());
+        }
+        let Some(child_scope) = &child_cert.scope else {
+            return Err("Delegated child certificate must declare an explicit scope".to_string());
+        };
+        if !patterns_attenuate(&parent_scope.allowed_modules, &child_scope.allowed_modules) {
+            return Err("Child certificate allowedModules exceeds issuer certificate scope".to_string());
+        }
+        if !patterns_attenuate(&parent_scope.allowed_envs, &child_scope.allowed_envs) {
+            return Err("Child certificate allowedEnvs exceeds issuer certificate scope".to_string());
+        }
+        if child_scope.allow_network_effects && !parent_scope.allow_network_effects {
+            return Err("Child certificate cannot grant allowNetworkEffects beyond issuer cert".to_string());
+        }
+        if child_scope.allow_db_effects && !parent_scope.allow_db_effects {
+            return Err("Child certificate cannot grant allowDbEffects beyond issuer cert".to_string());
+        }
+        if child_scope.allow_protected_witness_edits && !parent_scope.allow_protected_witness_edits {
+            return Err("Child certificate cannot grant allowProtectedWitnessEdits beyond issuer cert".to_string());
+        }
+        if child_scope.can_approve_effects && !parent_scope.can_approve_effects {
+            return Err("Child certificate cannot grant canApproveEffects beyond issuer cert".to_string());
+        }
+        if child_scope.can_approve_protected_witnesses && !parent_scope.can_approve_protected_witnesses {
+            return Err("Child certificate cannot grant canApproveProtectedWitnesses beyond issuer cert".to_string());
+        }
+        if child_scope.can_approve_previews && !parent_scope.can_approve_previews {
+            return Err("Child certificate cannot grant canApprovePreviews beyond issuer cert".to_string());
+        }
+        if !patterns_attenuate(&parent_scope.can_approve_envs, &child_scope.can_approve_envs) {
+            return Err("Child certificate canApproveEnvs exceeds issuer cert".to_string());
+        }
+        if child_scope.can_issue_certs && !parent_scope.can_issue_certs {
+            return Err("Child certificate cannot grant canIssueCerts beyond issuer cert".to_string());
+        }
+        if child_scope.can_land_lens && !parent_scope.can_land_lens {
+            return Err("Child certificate cannot grant canLandLens beyond issuer cert".to_string());
+        }
+        if child_scope.can_sync_remote && !parent_scope.can_sync_remote {
+            return Err("Child certificate cannot grant canSyncRemote beyond issuer cert".to_string());
+        }
+        if child_scope.can_excise_actors && !parent_scope.can_excise_actors {
+            return Err("Child certificate cannot grant canExciseActors beyond issuer cert".to_string());
+        }
+        if parent_scope.require_approval && !child_scope.require_approval {
+            return Err("Approval-gated issuer cert cannot mint an ungated child cert".to_string());
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -524,6 +900,7 @@ pub fn issue_signed_cert(
         subject_public_key_b64: subject_public_key_b64.into(),
         allowed_nodes,
         scope: None,
+        issuer_cert_id: None,
         issuer_signature: None,
     };
     sign_cert(ca_keys, cert)
@@ -1406,19 +1783,19 @@ impl PatchLogStore {
                             "Entry {i} ML-DSA-87 signature invalid for {actor}"
                         ));
                     } else if let Some(ref auth) = entry.patch.authorization {
-                        let needs_human = entry.patch.human_co_signed
-                            || auth.human_cosigner_id.is_some()
-                            || auth.human_cosignature.is_some();
-                        if needs_human {
-                            let valid_human = auth
-                                .human_cosigner_id
+                        let needs_cosign = entry.patch.co_signed
+                            || auth.cosigner_id.is_some()
+                            || auth.cosignature.is_some();
+                        if needs_cosign {
+                            let valid_cosign = auth
+                                .cosigner_id
                                 .as_deref()
                                 .filter(|id| *id != actor)
                                 .and_then(|id| reg.get(id))
-                                .is_some_and(|human| verify_landing_approval(auth, human));
-                            if !valid_human {
+                                .is_some_and(|cosigner| verify_landing_approval(auth, cosigner));
+                            if !valid_cosign {
                                 errors.push(format!(
-                                    "Entry {i} human landing authorization signature invalid"
+                                    "Entry {i} landing authorization co-signature invalid"
                                 ));
                             }
                         }
@@ -1473,7 +1850,7 @@ mod tests {
             signature: None,
             read_deps: vec![],
             removed_witnesses: vec![],
-            human_co_signed: false,
+            co_signed: false,
             authorization: None,
         }
     }
@@ -1616,6 +1993,7 @@ mod tests {
                 allow_new_network_effect: a_net,
                 allow_new_db_effect: a_db,
                 protected_witnesses: prot.into_iter().map(String::from).collect(),
+                ..CapabilityPolicy::default()
             };
             let mut p = sample_patch("p_fuzz", "agent", target);
             let mut edges = Vec::new();
@@ -1637,7 +2015,7 @@ mod tests {
                 new_edges: edges.clone(),
             }];
             p.removed_witnesses = rem_w.into_iter().map(String::from).collect();
-            p.human_co_signed = cosign;
+            p.co_signed = cosign;
             rust_ans.push(authorize_patch(&pol, &p).as_oracle_str());
             lines.push(
                 lines
@@ -1688,6 +2066,7 @@ mod tests {
                 subject_public_key_b64: String::new(),
                 allowed_nodes: vec![],
                 scope: None,
+                issuer_cert_id: None,
                 issuer_signature: None,
             };
             rust_ans.push(verify_cert_gate(&trusted, &rev, now, &cert).as_oracle_str());

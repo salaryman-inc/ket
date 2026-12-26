@@ -82,10 +82,10 @@ fn land_and_sync_use_the_active_daemon_and_fail_closed_on_bad_credentials() {
     fs::write(&path, original).unwrap();
     assert!(!root.join(".ket/human-key.json").exists());
     let policy = |required| {
-        ket(root, &["policy", "set", "alice", "--require-human-approval", required]);
+        ket(root, &["policy", "set", "alice", "--require-approval", required]);
     };
     policy("true");
-    assert!(fails(root, &["land"]).contains("human_approval_required"));
+    assert!(fails(root, &["land"]).contains("approval_required"));
     assert!(server(root).log.entries.is_empty());
     policy("false");
     assert!(ket(root, &["land"]).contains("p_1_alice"));
@@ -233,7 +233,7 @@ fn environments_approval_and_excision_persist() {
         ],
     );
     assert!(ket(root, &["env"]).contains("https://example.org"));
-    assert!(fails(root, &["promote", "preview:test", "prod"]).contains("requires human approval"));
+    assert!(fails(root, &["promote", "preview:test", "prod"]).contains("requires approval"));
     assert!(fails(root, &["preview", "approve", "test"]).contains("cannot self-approve"));
     let mut ws = server(root);
     let reviewer = ket_crypto::ActorKeyPair::generate("reviewer").unwrap();

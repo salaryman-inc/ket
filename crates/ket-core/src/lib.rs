@@ -79,7 +79,7 @@ mod tests {
             signature: None,
             read_deps: vec![],
             removed_witnesses: vec![],
-            human_co_signed: false,
+            co_signed: false,
             authorization: None,
         }
     }
@@ -226,7 +226,7 @@ mod tests {
         );
 
         let mut p_hotfix = p_hotfix;
-        p_hotfix.human_co_signed = true;
+        p_hotfix.co_signed = true;
         mgr.land_in_env("prod", p_hotfix).unwrap();
         let pv_after = mgr.previews.get("feat-x").unwrap();
         assert_eq!(pv_after.base_frontier, "prod@F1");

@@ -8,7 +8,7 @@ def admitScoped (repo cert : CapabilityPolicy) (patch : SignedPatch)
     (revoked repoApproval certApproval : Bool) (modules : List String)
     (allowedModules allowedEnvs : List String) (env : String) : Prop :=
   revoked = false ∧
-  ((repoApproval || certApproval) = true → patch.humanCoSigned = true) ∧
+  ((repoApproval || certApproval) = true → patch.coSigned = true) ∧
   ("*" ∈ allowedEnvs ∨ env ∈ allowedEnvs) ∧
   (∀ m ∈ modules, "*" ∈ allowedModules ∨ m ∈ allowedModules) ∧
   authorizePatch repo patch = .allowed ∧ authorizePatch cert patch = .allowed
@@ -28,7 +28,7 @@ theorem scoped_admission_requires_active_actor (repo cert : CapabilityPolicy)
 theorem either_approval_gate_requires_cosign (repo cert : CapabilityPolicy)
     (patch : SignedPatch) (r a b : Bool) (ms am ae : List String) (env : String)
     (h : admitScoped repo cert patch r a b ms am ae env)
-    (gated : a = true ∨ b = true) : patch.humanCoSigned = true :=
+    (gated : a = true ∨ b = true) : patch.coSigned = true :=
   h.2.1 (by rcases gated with ha | hb <;> simp [*])
 
 /-- Each serialized reservation reads the durable next index, permits skipping

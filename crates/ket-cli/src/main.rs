@@ -43,7 +43,7 @@ enum Commands {
     Maintenance(maintenance::Commands),
     /// Report saved lens edits and incoming Frontiers until interrupted
     Watch(watch::Watch),
-    /// Initialize durable .ket/ workspace config & local ML-DSA-87 human keypair
+    /// Initialize durable .ket/ workspace config & local ML-DSA-87 signing keypair
     Init {
         #[arg(default_value = ".")]
         src_dir: PathBuf,
@@ -72,7 +72,7 @@ enum Commands {
         src: Option<PathBuf>,
         #[arg(long)]
         store: Option<PathBuf>,
-        #[arg(short = 'm', long, default_value = "Human IDE edit")]
+        #[arg(short = 'm', long, default_value = "Local lens edit")]
         message: String,
         #[arg(long)]
         actor: Option<String>,

@@ -27,7 +27,7 @@ pub(super) fn run(root: &Path) {
         return;
     }
     println!("Workspace lock: {}", lock_status(&dir.join("lock")));
-    for name in ["human-key.json", "lms-release-key.json"] {
+    for name in ["signer-key.json", "lms-release-key.json"] {
         let path = key_path(root, name);
         match fs::symlink_metadata(&path) {
             Ok(meta) if meta.is_file() => println!("{name}: {}", key_permissions(&path, &meta)),
@@ -56,18 +56,31 @@ fn configured_key_id(root: &Path) -> Option<String> {
 }
 
 fn key_path(root: &Path, name: &str) -> PathBuf {
-    if name == "human-key.json" {
+    if name == "signer-key.json" {
         if let Some(path) = std::env::var_os("KET_SIGNING_KEY") {
             return path.into();
         }
     }
+    let candidates: &[&str] = if name == "signer-key.json" {
+        &["signer-key.json", "human-key.json"]
+    } else {
+        &[name]
+    };
     let home = std::env::var_os("KET_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::home_dir().map(|p| p.join(".ket")));
     if let (Some(home), Ok(path)) = (home, root.canonicalize()) {
         let id = configured_key_id(root)
             .unwrap_or_else(|| hex::encode(Sha256::digest(path.as_os_str().as_encoded_bytes())));
-        let key = home.join("keys").join(id).join(name);
+        for cand in candidates {
+            let key = home.join("keys").join(&id).join(cand);
+            if key.exists() {
+                return key;
+            }
+        }
+    }
+    for cand in candidates {
+        let key = root.join(".ket").join(cand);
         if key.exists() {
             return key;
         }

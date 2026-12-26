@@ -306,10 +306,17 @@ pub fn land_human_lens_with_daemon(
         }
         edits = vec![candidate];
     }
-    let signer = if server.human_actors.contains(actor_id) && !server.keys.has_private_key(actor_id) {
-        Some(server.local_signer()?)
-    } else {
+    let signer = if server.keys.has_private_key(actor_id) {
         None
+    } else {
+        let local = server.local_signer()?;
+        if local.actor_id != actor_id {
+            return Err(format!(
+                "Local signing key belongs to '{}', not '{actor_id}'",
+                local.actor_id
+            ));
+        }
+        Some(local)
     };
     let mut landed = Vec::new();
     for edit in edits {
@@ -327,7 +334,7 @@ pub fn land_human_lens_with_daemon(
         let result = if let Some(client) = daemon {
             let signer = signer
                 .as_ref()
-                .ok_or("A local human signing key is required for daemon landing")?;
+                .ok_or("A local signing key is required for daemon landing")?;
             let mut patch = server.lens_patch(actor_id, intent, parent, edit.assumes, edit.ops);
             ket_crypto::sign_patch(&mut patch, signer)?;
             drop(lock);

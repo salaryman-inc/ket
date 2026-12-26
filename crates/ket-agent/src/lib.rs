@@ -401,8 +401,8 @@ impl AgentSigner {
             signature: None,
             read_deps: vec![],
             removed_witnesses: vec![],
-            human_co_signed: args["humanCoSignerId"].is_string()
-                && args["humanCoSignature"].is_string(),
+            co_signed: (args["cosignerId"].is_string() || args["humanCoSignerId"].is_string())
+                && (args["cosignature"].is_string() || args["humanCoSignature"].is_string()),
             authorization: None,
         };
 
@@ -653,8 +653,14 @@ impl AgentSigner {
                 workspace_id,
                 target_env: target_env.to_owned(),
                 solve_mode: solve_mode.to_owned(),
-                human_cosigner_id: args["humanCoSignerId"].as_str().map(String::from),
-                human_cosignature: args["humanCoSignature"].as_str().map(String::from),
+                cosigner_id: args["cosignerId"]
+                    .as_str()
+                    .or_else(|| args["humanCoSignerId"].as_str())
+                    .map(String::from),
+                cosignature: args["cosignature"]
+                    .as_str()
+                    .or_else(|| args["humanCoSignature"].as_str())
+                    .map(String::from),
             });
         } else if patch.authorization.is_some() {
             return Err("Missing workspaceId for landing authorization".into());
