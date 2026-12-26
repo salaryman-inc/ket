@@ -3,6 +3,7 @@ use crate::types::{
     Assumption, Contract, Edge, EdgeKind, GraphOp, ModuleName, NodeId, NodeKind, QueryKind,
     SemanticNode, Witness,
 };
+use crate::witness::{WitnessIndex, WitnessSelection};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256, Sha384};
@@ -552,6 +553,23 @@ impl SemanticGraph {
                 w.target_nodes.is_empty() || w.target_nodes.iter().any(|t| cone.contains(t))
             })
             .collect()
+    }
+
+    /// Select affected witnesses via a target-indexed [`WitnessIndex`], touching only
+    /// buckets for nodes in the dirty reverse-dependency cone plus the global bucket.
+    pub fn select_affected_witnesses_indexed<'a>(
+        &self,
+        changed_ids: &BTreeSet<NodeId>,
+        index: &'a WitnessIndex,
+    ) -> WitnessSelection<'a> {
+        if changed_ids.is_empty() {
+            return WitnessSelection {
+                witnesses: Vec::new(),
+                examined_candidates: 0,
+            };
+        }
+        let cone = self.dirty_cone(changed_ids);
+        index.select_for_cone(&cone)
     }
 
     pub fn assume_contract(&self, node_id: &str) -> Result<Assumption, String> {

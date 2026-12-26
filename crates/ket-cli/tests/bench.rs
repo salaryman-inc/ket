@@ -64,6 +64,7 @@ fn scale_ceiling_projection_witnesses_and_checkpoint() {
         assert!((5..1000).contains(&diff["visited"].as_u64().unwrap()));
         let cone = metrics(&report, "Dirty cone", "ket", n);
         assert_eq!(cone["executed"], 5);
+        assert_eq!(cone["examined_candidates"], 5);
         assert_eq!(cone["available"], n.div_ceil(50));
     }
     assert_eq!(

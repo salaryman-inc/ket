@@ -94,7 +94,8 @@ fn integrity(ws: &KetWorkspaceServer) -> Result<()> {
 
 fn verify(ws: &KetWorkspaceServer) -> Result<()> {
     integrity(ws)?;
-    let result = ws.verify_graph(&ws.repo.graph, &ws.repo.registered_witnesses);
+    let witnesses = ws.repo.registered_witnesses.to_vec();
+    let result = ws.verify_graph(&ws.repo.graph, &witnesses);
     if !result.ok {
         return Err(format!(
             "Frontier verification failed: {:?}",

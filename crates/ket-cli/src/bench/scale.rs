@@ -2,7 +2,7 @@ use super::vcs::{bytes, History, Repo};
 use super::{body, micros, node, patch, Report, Result, Track};
 use ket_core::{
     apply_patch_set, CausalPatch, Edge, EdgeKind, GraphOp, KetRepo, SemanticGraph,
-    VerificationResult, VerificationTimings, Witness, WitnessResult,
+    VerificationResult, VerificationTimings, Witness, WitnessIndex, WitnessResult,
 };
 use ket_daemon::{KetWorkspaceServer, McpProfile};
 use ket_lang::create_default_language_registry;
@@ -185,19 +185,25 @@ fn nodes(report: &mut Report<'_>, size: usize) -> Result<()> {
             target_nodes: vec![format!("f{}", ((m + 1) * WIDTH).min(size) - 1)],
         })
         .collect::<Vec<_>>();
+    let witness_index = WitnessIndex::from_witnesses(witnesses.clone());
+    let scanned = next.select_affected_witnesses(&expected, &witnesses);
     let mut selections = vec![];
+    let mut examined_candidates = 0;
     let expected_ids = (0..agents)
         .map(|i| format!("w{}", modules * i / agents))
         .collect::<BTreeSet<_>>();
     for _ in 0..report.options.samples.get() {
         let start = Instant::now();
-        let selected = next.select_affected_witnesses(&expected, &witnesses);
+        let selected = next.select_affected_witnesses_indexed(&expected, &witness_index);
         selections.push(micros(start));
-        if selected
-            .iter()
-            .map(|w| w.id.clone())
-            .collect::<BTreeSet<_>>()
-            != expected_ids
+        examined_candidates = selected.examined_candidates;
+        if selected.witnesses != scanned
+            || selected
+                .witnesses
+                .iter()
+                .map(|w| w.id.clone())
+                .collect::<BTreeSet<_>>()
+                != expected_ids
         {
             return Err("witness selection missed reverse dependencies".into());
         }
@@ -252,6 +258,7 @@ fn nodes(report: &mut Report<'_>, size: usize) -> Result<()> {
         "ket",
         json!({
             "available": modules,
+            "examined_candidates": examined_candidates,
             "executed": ids.len(),
             "selection_p50_us": p50,
             "selection_p99_us": p99

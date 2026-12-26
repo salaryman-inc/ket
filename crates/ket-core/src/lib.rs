@@ -6,6 +6,7 @@ pub mod merkle;
 pub mod migration;
 pub mod solver;
 pub mod types;
+pub mod witness;
 
 pub use algebra::{apply_patch_set, classify_op_pair, ApplyPatchSetResult};
 pub use environments::{
@@ -25,6 +26,7 @@ pub use merkle::{MerkleNodeMap, MerkleValue, PersistentMap};
 pub use migration::{BilingualMigrationTracker, BilingualNode, MigrationStatus};
 pub use solver::{CausalDag, KetRepo};
 pub use types::*;
+pub use witness::{WitnessIndex, WitnessSelection};
 
 #[cfg(test)]
 mod tests {
@@ -1271,6 +1273,312 @@ mod tests {
         let selected = graph.select_affected_witnesses(&changed, &witnesses);
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0].id, "w_global");
+
+        let index = WitnessIndex::from_witnesses(witnesses.clone());
+        let indexed = graph.select_affected_witnesses_indexed(&changed, &index);
+        assert_eq!(indexed.witnesses, selected);
+        assert_eq!(indexed.examined_candidates, 1);
+
+        let empty = std::collections::BTreeSet::new();
+        let empty_indexed = graph.select_affected_witnesses_indexed(&empty, &index);
+        assert!(empty_indexed.witnesses.is_empty());
+        assert_eq!(empty_indexed.examined_candidates, 0);
+    }
+
+    #[test]
+    fn select_affected_witnesses_indexed_preserves_order_deduplicates_and_matches_scan() {
+        let mut n_a = make_fn("n_a", "m", "a", "1");
+        let mut n_b = make_fn("n_b", "m", "b", "2");
+        let mut n_c = make_fn("n_c", "m", "c", "3");
+        let n_d = make_fn("n_d", "m", "d", "4");
+        n_b.edges.push(Edge {
+            to: "n_a".to_string(),
+            kind: EdgeKind::Calls,
+        });
+        n_c.edges.push(Edge {
+            to: "n_b".to_string(),
+            kind: EdgeKind::Calls,
+        });
+        n_a.body = "return 1;".to_string();
+        let graph = SemanticGraph::new([n_a, n_b, n_c, n_d]);
+
+        let witnesses = vec![
+            Witness {
+                id: "w0_multi_and_dup".to_string(),
+                description: "targets n_b twice and n_c once".to_string(),
+                code: "true".to_string(),
+                target_nodes: vec!["n_b".to_string(), "n_c".to_string(), "n_b".to_string()],
+            },
+            Witness {
+                id: "w1_global_first".to_string(),
+                description: "global 1".to_string(),
+                code: "true".to_string(),
+                target_nodes: vec![],
+            },
+            Witness {
+                id: "w2_unrelated".to_string(),
+                description: "targets n_d".to_string(),
+                code: "true".to_string(),
+                target_nodes: vec!["n_d".to_string()],
+            },
+            Witness {
+                id: "w3_leaf".to_string(),
+                description: "targets n_c".to_string(),
+                code: "true".to_string(),
+                target_nodes: vec!["n_c".to_string()],
+            },
+            Witness {
+                id: "w4_root".to_string(),
+                description: "targets n_a".to_string(),
+                code: "true".to_string(),
+                target_nodes: vec!["n_a".to_string()],
+            },
+            Witness {
+                id: "w5_global_second".to_string(),
+                description: "global 2".to_string(),
+                code: "true".to_string(),
+                target_nodes: vec![],
+            },
+        ];
+
+        let index = WitnessIndex::from_witnesses(witnesses.clone());
+
+        for subset in [
+            vec![],
+            vec!["n_a"],
+            vec!["n_b"],
+            vec!["n_c"],
+            vec!["n_d"],
+            vec!["n_a", "n_d"],
+            vec!["n_missing"],
+        ] {
+            let changed: std::collections::BTreeSet<NodeId> =
+                subset.into_iter().map(str::to_string).collect();
+            let scanned = graph.select_affected_witnesses(&changed, &witnesses);
+            let indexed = graph.select_affected_witnesses_indexed(&changed, &index);
+            assert_eq!(indexed.witnesses, scanned);
+        }
+
+        let changed_a: std::collections::BTreeSet<NodeId> = ["n_a".to_string()].into();
+        let res_a = graph.select_affected_witnesses_indexed(&changed_a, &index);
+        let ids_a: Vec<&str> = res_a.witnesses.iter().map(|w| w.id.as_str()).collect();
+        assert_eq!(
+            ids_a,
+            vec![
+                "w0_multi_and_dup",
+                "w1_global_first",
+                "w3_leaf",
+                "w4_root",
+                "w5_global_second",
+            ]
+        );
+        assert_eq!(res_a.examined_candidates, 6);
+
+        let changed_d: std::collections::BTreeSet<NodeId> = ["n_d".to_string()].into();
+        let res_d = graph.select_affected_witnesses_indexed(&changed_d, &index);
+        let ids_d: Vec<&str> = res_d.witnesses.iter().map(|w| w.id.as_str()).collect();
+        assert_eq!(ids_d, vec!["w1_global_first", "w2_unrelated", "w5_global_second"]);
+        assert_eq!(res_d.examined_candidates, 3);
+    }
+
+    #[test]
+    fn select_affected_witnesses_indexed_tracks_registration_removal_and_compaction() {
+        let mut nodes = Vec::new();
+        for i in 0..16 {
+            let mut n = make_fn(&format!("n_{i}"), "m", &format!("f_{i}"), "1");
+            if i % 4 != 0 {
+                n.edges.push(Edge {
+                    to: format!("n_{}", i - 1),
+                    kind: EdgeKind::Calls,
+                });
+            }
+            nodes.push(n);
+        }
+        let graph = SemanticGraph::new(nodes);
+
+        let mut index = WitnessIndex::new();
+        let mut flat: Vec<Witness> = Vec::new();
+        let mut seed: u64 = 0xD00D_F00D_1234_5678;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        let check_all = |graph: &SemanticGraph, index: &WitnessIndex, flat: &[Witness]| {
+            assert_eq!(index.len(), flat.len());
+            assert_eq!(index.to_vec(), flat);
+            for root in [0usize, 4, 8, 12] {
+                let changed: std::collections::BTreeSet<NodeId> =
+                    [format!("n_{root}")].into();
+                let scanned = graph.select_affected_witnesses(&changed, flat);
+                let indexed = graph.select_affected_witnesses_indexed(&changed, index);
+                assert_eq!(indexed.witnesses, scanned);
+            }
+        };
+
+        for step in 0..120usize {
+            let w = if step % 7 == 0 {
+                Witness {
+                    id: format!("w_{step}"),
+                    description: "global".to_string(),
+                    code: "true".to_string(),
+                    target_nodes: vec![],
+                }
+            } else if step % 5 == 0 {
+                let a = (next_u64() as usize) % 16;
+                let b = (next_u64() as usize) % 16;
+                Witness {
+                    id: format!("w_{step}"),
+                    description: "multi".to_string(),
+                    code: "true".to_string(),
+                    target_nodes: vec![format!("n_{a}"), format!("n_{b}"), format!("n_{a}")],
+                }
+            } else {
+                let a = (next_u64() as usize) % 16;
+                Witness {
+                    id: format!("w_{step}"),
+                    description: "single".to_string(),
+                    code: "true".to_string(),
+                    target_nodes: vec![format!("n_{a}")],
+                }
+            };
+            index.register(w.clone());
+            flat.push(w);
+        }
+        check_all(&graph, &index, &flat);
+
+        for step in (0..100usize).step_by(1) {
+            if step % 3 != 0 {
+                let id = format!("w_{step}");
+                assert!(index.remove(&id));
+                assert!(!index.contains_id(&id));
+                flat.retain(|w| w.id != id);
+            }
+        }
+        assert!(!index.remove("w_nonexistent"));
+        check_all(&graph, &index, &flat);
+
+        let replacement = Witness {
+            id: "w_1".to_string(),
+            description: "reregistered".to_string(),
+            code: "true".to_string(),
+            target_nodes: vec!["n_15".to_string()],
+        };
+        index.register(replacement.clone());
+        flat.push(replacement);
+        check_all(&graph, &index, &flat);
+    }
+
+    #[test]
+    fn select_affected_witnesses_solver_uses_index_across_solve_removal_and_replay() {
+        let mut n0 = make_fn("n0", "m0", "f0", "0");
+        let mut n1 = make_fn("n1", "m0", "f1", "1");
+        let n2 = make_fn("n2", "m1", "f2", "2");
+        n1.edges.push(Edge {
+            to: "n0".to_string(),
+            kind: EdgeKind::Calls,
+        });
+        n0.body = "return 0;".to_string();
+        let base = SemanticGraph::new([n0, n1, n2]);
+
+        let baseline = vec![
+            Witness {
+                id: "w_m0".to_string(),
+                description: "covers n1".to_string(),
+                code: "true".to_string(),
+                target_nodes: vec!["n1".to_string()],
+            },
+            Witness {
+                id: "w_global".to_string(),
+                description: "global".to_string(),
+                code: "true".to_string(),
+                target_nodes: vec![],
+            },
+            Witness {
+                id: "w_m1".to_string(),
+                description: "covers n2".to_string(),
+                code: "true".to_string(),
+                target_nodes: vec!["n2".to_string()],
+            },
+        ];
+
+        let mut repo = KetRepo::new(base.clone(), baseline.clone());
+        let seen_batches: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen_batches);
+        let verifier = move |_g: &SemanticGraph, ws: &[Witness]| {
+            seen_clone
+                .lock()
+                .unwrap()
+                .push(ws.iter().map(|w| w.id.clone()).collect());
+            VerificationResult {
+                ok: true,
+                type_errors: vec![],
+                witness_results: vec![],
+                timings: VerificationTimings {
+                    projection_ms: 0.0,
+                    typecheck_ms: 0.0,
+                    witnesses_ms: 0.0,
+                    total_ms: 0.0,
+                },
+            }
+        };
+
+        let mut p1 = make_patch(
+            "p1",
+            "a",
+            vec![GraphOp::MutateBody {
+                node_id: "n0".to_string(),
+                new_body: "return 1;".to_string(),
+                new_edges: vec![],
+            }],
+        );
+        p1.removed_witnesses = vec!["w_global".to_string()];
+        p1.witnesses = vec![Witness {
+            id: "w_new".to_string(),
+            description: "new witness for n0".to_string(),
+            code: "true".to_string(),
+            target_nodes: vec!["n0".to_string()],
+        }];
+        repo.submit_patch(p1.clone());
+        let report1 = repo.solve(Some(&verifier));
+        assert_eq!(report1.advanced_patch_ids, vec!["p1"]);
+        assert_eq!(
+            seen_batches.lock().unwrap()[0],
+            vec!["w_m0".to_string(), "w_new".to_string()]
+        );
+        assert!(!repo.registered_witnesses.contains_id("w_global"));
+        assert!(repo.registered_witnesses.contains_id("w_new"));
+
+        let mut p2 = make_patch(
+            "p2",
+            "a",
+            vec![GraphOp::MutateBody {
+                node_id: "n2".to_string(),
+                new_body: "return 20;".to_string(),
+                new_edges: vec![],
+            }],
+        );
+        p2.base_frontier = repo.frontier_id();
+        p2.parents = vec!["p1".to_string()];
+        repo.submit_patch(p2.clone());
+        let report2 = repo.solve(Some(&verifier));
+        assert_eq!(report2.advanced_patch_ids, vec!["p2"]);
+        assert_eq!(seen_batches.lock().unwrap()[1], vec!["w_m1".to_string()]);
+
+        let mut replayed = KetRepo::new(base, baseline);
+        replayed.replay_committed_patch(p1).unwrap();
+        replayed.replay_committed_patch(p2).unwrap();
+        assert_eq!(replayed.registered_witnesses, repo.registered_witnesses);
+        let changed: std::collections::BTreeSet<NodeId> = ["n0".to_string()].into();
+        let flat = replayed.registered_witnesses.to_vec();
+        assert_eq!(
+            replayed
+                .select_affected_witnesses(&replayed.graph, &changed)
+                .witnesses,
+            replayed.graph.select_affected_witnesses(&changed, &flat)
+        );
     }
 
     #[test]
