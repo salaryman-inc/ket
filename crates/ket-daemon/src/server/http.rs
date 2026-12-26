@@ -1,5 +1,6 @@
 use super::descriptor::{random_token, Registration};
 use super::state::Dispatcher;
+use crate::workspace::InboundCallbackError;
 use crate::KetWorkspaceServer;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Request, State};
@@ -15,12 +16,12 @@ use futures_util::stream;
 use hmac::{Hmac, Mac};
 use ket_core::CausalPatch;
 use serde_json::{json, Value};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use std::convert::Infallible;
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 use tokio::sync::{broadcast, oneshot};
 
@@ -63,26 +64,61 @@ async fn webhook(
     axum::Extension(access): axum::Extension<Arc<Access>>,
     headers: HeaderMap,
     body: Bytes,
-) -> Result<Json<Value>, StatusCode> {
-    let secret = access.webhook.as_ref().ok_or(StatusCode::FORBIDDEN)?;
-    let signature = headers
+) -> Response {
+    let Some(secret) = access.webhook.as_ref() else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let Some(signature) = headers
         .get("x-hub-signature-256")
+        .or_else(|| headers.get("x-ket-signature"))
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("sha256="))
         .and_then(|s| hex::decode(s).ok())
-        .ok_or(StatusCode::UNAUTHORIZED)?;
-    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes())
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(secret.as_bytes()) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
     mac.update(&body);
-    mac.verify_slice(&signature)
-        .map_err(|_| StatusCode::UNAUTHORIZED)?;
-    let payload: Value = serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
-    Ok(Json(
-        state
-            .write(move |ws| ws.call_tool("ket_preview_set_deployment", &payload))
-            .await
-            .unwrap_or_else(|e| json!({"ok":false,"error":e})),
-    ))
+    if mac.verify_slice(&signature).is_err() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Ok(payload) = serde_json::from_slice::<Value>(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let body_sha256 = hex::encode(Sha256::digest(&body));
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    match state
+        .write(move |ws| {
+            Ok(ws.apply_inbound_deployment_callback(&payload, &body_sha256, now_unix))
+        })
+        .await
+    {
+        Ok(Ok(value)) => (StatusCode::OK, Json(value)).into_response(),
+        Ok(Err(InboundCallbackError::BadRequest(msg))) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "status": "stale_or_invalid", "error": msg})),
+        )
+            .into_response(),
+        Ok(Err(InboundCallbackError::NotFound(msg))) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"ok": false, "status": "not_found", "error": msg})),
+        )
+            .into_response(),
+        Ok(Err(InboundCallbackError::Conflict { status, message })) => (
+            StatusCode::CONFLICT,
+            Json(json!({"ok": false, "status": status, "error": message})),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"ok": false, "error": err})),
+        )
+            .into_response(),
+    }
 }
 
 async fn rpc(

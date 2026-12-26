@@ -98,6 +98,28 @@ struct WorkspaceState {
     superpositions: Vec<ket_core::SuperpositionNode>,
     #[serde(default)]
     conflicts: Vec<ket_core::CausalConflict>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    inbound_deliveries: Vec<InboundDeliveryRecord>,
+}
+
+const DEFAULT_WEBHOOK_MAX_AGE_SECS: u64 = 300;
+const MAX_INBOUND_DELIVERIES: usize = 512;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InboundDeliveryRecord {
+    pub delivery_id: String,
+    pub body_sha256: String,
+    pub timestamp: u64,
+    pub slug: String,
+    pub deployment_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InboundCallbackError {
+    BadRequest(String),
+    NotFound(String),
+    Conflict { status: &'static str, message: String },
 }
 
 /// Legacy request encoding, retained only to identify old signatures.
@@ -320,6 +342,8 @@ pub struct KetWorkspaceServer {
     pub metrics: MetricsTracker,
     pub deploy_webhook_urls: Arc<Mutex<Vec<String>>>,
     deploy_webhook_secrets: Arc<Mutex<BTreeMap<String, String>>>,
+    inbound_deliveries: Vec<InboundDeliveryRecord>,
+    webhook_max_age_secs: u64,
     persisted_actors: RefCell<BTreeSet<String>>,
     pending_certs: BTreeMap<String, (ShortLivedCert, String)>,
     disk_revision: Cell<Option<[u8; 64]>>,
@@ -411,6 +435,12 @@ impl KetWorkspaceServer {
             metrics,
             deploy_webhook_urls: webhook_urls,
             deploy_webhook_secrets: webhook_secrets,
+            inbound_deliveries: Vec::new(),
+            webhook_max_age_secs: std::env::var("KET_WEBHOOK_MAX_AGE_SECONDS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|&v| v > 0)
+                .unwrap_or(DEFAULT_WEBHOOK_MAX_AGE_SECS),
             persisted_actors: RefCell::default(),
             pending_certs: BTreeMap::new(),
             disk_revision: Cell::new(Some(revision(&ket_dir)?)),
@@ -477,6 +507,10 @@ impl KetWorkspaceServer {
 
     pub fn workspace_id(&self) -> String {
         format!("ket-ws-v1:{}", self.genesis_graph.merkle_root_hex())
+    }
+
+    pub fn set_webhook_max_age_secs(&mut self, seconds: u64) {
+        self.webhook_max_age_secs = seconds.max(1);
     }
 
     pub fn set_custom_verifier(&mut self, verifier: Option<CustomVerifierFn>) {
@@ -1174,6 +1208,7 @@ impl KetWorkspaceServer {
             for (url, secret) in self.deploy_webhook_secrets.lock().unwrap().iter() {
                 fresh.add_deploy_webhook_with_secret(url, secret);
             }
+            fresh.webhook_max_age_secs = self.webhook_max_age_secs;
             fresh.custom_verifier = self.custom_verifier.take();
             fresh.key_home_override = self.key_home_override.take();
             fresh.read_tracking = std::mem::take(&mut self.read_tracking);
@@ -1270,6 +1305,7 @@ impl KetWorkspaceServer {
             pending_certs: self.pending_certs.clone(),
             superpositions: self.repo.active_superpositions.clone(),
             conflicts: self.repo.active_causal_conflicts.clone(),
+            inbound_deliveries: self.inbound_deliveries.clone(),
         };
         let mut metrics = String::new();
         for ev in &self.metrics.events {
@@ -1364,7 +1400,190 @@ impl KetWorkspaceServer {
         self.pending_certs = st.pending_certs;
         self.repo.active_superpositions = st.superpositions;
         self.repo.active_causal_conflicts = st.conflicts;
+        self.inbound_deliveries = st.inbound_deliveries;
         Ok(())
+    }
+
+    /// Process an authenticated inbound preview deployment callback with freshness,
+    /// bounded durable deduplication, idempotent retries, and monotonic ordering.
+    pub(crate) fn apply_inbound_deployment_callback(
+        &mut self,
+        payload: &Value,
+        body_sha256: &str,
+        now_unix: u64,
+    ) -> Result<Value, InboundCallbackError> {
+        let slug = payload["slug"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| InboundCallbackError::BadRequest("Missing non-empty slug".into()))?;
+        let delivery_id = payload["deliveryId"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                InboundCallbackError::BadRequest(
+                    "Missing non-empty deliveryId in signed callback payload".into(),
+                )
+            })?;
+        let timestamp = payload["timestamp"].as_u64().ok_or_else(|| {
+            InboundCallbackError::BadRequest(
+                "Missing integer Unix timestamp in signed callback payload".into(),
+            )
+        })?;
+        let deployment_id = payload["deploymentId"]
+            .as_str()
+            .or_else(|| payload["revision"].as_str())
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                InboundCallbackError::BadRequest(
+                    "Missing non-empty deploymentId or revision in signed callback payload".into(),
+                )
+            })?;
+        let status = match payload["status"].as_str().unwrap_or("ready") {
+            "pending" => PreviewDeployStatus::Pending,
+            "building" => PreviewDeployStatus::Building,
+            "failed" => PreviewDeployStatus::Failed,
+            "ready" => PreviewDeployStatus::Ready,
+            other => {
+                return Err(InboundCallbackError::BadRequest(format!(
+                    "Unsupported deployment status '{other}'"
+                )));
+            }
+        };
+        let cb_rebase = match payload.get("rebaseCount").filter(|v| !v.is_null()) {
+            Some(v) => Some(u32::try_from(v.as_u64().ok_or_else(|| {
+                InboundCallbackError::BadRequest("Invalid rebaseCount".into())
+            })?)
+            .map_err(|_| InboundCallbackError::BadRequest("Invalid rebaseCount".into()))?),
+            None => None,
+        };
+        let preview_url = payload["previewUrl"].as_str().map(String::from);
+        let message = payload["message"].as_str().map(String::from);
+
+        let max_age = self.webhook_max_age_secs;
+        if timestamp.saturating_add(max_age) < now_unix
+            || timestamp > now_unix.saturating_add(max_age)
+        {
+            return Err(InboundCallbackError::BadRequest(format!(
+                "Stale or out-of-window callback timestamp {timestamp} (allowed window +/-{max_age}s)"
+            )));
+        }
+
+        let mut outcome: Result<Value, InboundCallbackError> = Ok(json!({}));
+        let res = self.mutate(false, |ws| {
+            if let Some(existing) = ws
+                .inbound_deliveries
+                .iter()
+                .find(|rec| rec.delivery_id == delivery_id)
+            {
+                if existing.body_sha256 == body_sha256 {
+                    let preview = ws.envs.previews.get(slug).cloned();
+                    outcome = Ok(json!({
+                        "ok": true,
+                        "idempotent": true,
+                        "deliveryId": delivery_id,
+                        "preview": preview,
+                    }));
+                    return Ok(());
+                }
+                outcome = Err(InboundCallbackError::Conflict {
+                    status: "replay_rejected",
+                    message: format!(
+                        "Conflicting replay for deliveryId '{delivery_id}' with different payload"
+                    ),
+                });
+                return Ok(());
+            }
+
+            let Some(pv) = ws.envs.previews.get(slug).cloned() else {
+                outcome = Err(InboundCallbackError::NotFound(format!(
+                    "Unknown preview: {slug}"
+                )));
+                return Ok(());
+            };
+
+            let status_rank = |s: &PreviewDeployStatus| -> u8 {
+                match s {
+                    PreviewDeployStatus::Pending => 0,
+                    PreviewDeployStatus::Building => 1,
+                    PreviewDeployStatus::Ready | PreviewDeployStatus::Failed => 2,
+                }
+            };
+
+            if let Some(rebase) = cb_rebase {
+                if rebase < pv.rebase_count
+                    || pv.deploy_rebase_count.is_some_and(|prev| rebase < prev)
+                {
+                    outcome = Err(InboundCallbackError::Conflict {
+                        status: "out_of_order",
+                        message: format!(
+                            "Stale rebaseCount {rebase} for preview:{slug} (current rebaseCount {})",
+                            pv.rebase_count
+                        ),
+                    });
+                    return Ok(());
+                }
+            }
+            if let Some(latest_ts) = pv.deploy_timestamp {
+                let newer_rebase = cb_rebase.is_some_and(|r| r > pv.deploy_rebase_count.unwrap_or(0));
+                if !newer_rebase && timestamp < latest_ts {
+                    outcome = Err(InboundCallbackError::Conflict {
+                        status: "out_of_order",
+                        message: format!(
+                            "Out-of-order callback timestamp {timestamp} predates latest deployment timestamp {latest_ts} for preview:{slug}"
+                        ),
+                    });
+                    return Ok(());
+                }
+                if !newer_rebase
+                    && timestamp == latest_ts
+                    && pv.deploy_id.as_deref() == Some(deployment_id)
+                    && status_rank(&status) < status_rank(&pv.deploy_status)
+                {
+                    outcome = Err(InboundCallbackError::Conflict {
+                        status: "out_of_order",
+                        message: format!(
+                            "Out-of-order status transition for deployment '{deployment_id}' on preview:{slug}"
+                        ),
+                    });
+                    return Ok(());
+                }
+            }
+
+            let updated = {
+                let entry = ws.envs.previews.get_mut(slug).unwrap();
+                entry.preview_url = preview_url;
+                entry.deploy_status = status;
+                entry.deploy_message = message;
+                entry.deploy_id = Some(deployment_id.to_string());
+                entry.deploy_timestamp = Some(timestamp);
+                entry.deploy_rebase_count = Some(cb_rebase.unwrap_or(entry.rebase_count));
+                entry.deploy_delivery_id = Some(delivery_id.to_string());
+                entry.clone()
+            };
+
+            ws.inbound_deliveries.push(InboundDeliveryRecord {
+                delivery_id: delivery_id.to_string(),
+                body_sha256: body_sha256.to_string(),
+                timestamp,
+                slug: slug.to_string(),
+                deployment_id: deployment_id.to_string(),
+            });
+            if ws.inbound_deliveries.len() > MAX_INBOUND_DELIVERIES {
+                let drain = ws.inbound_deliveries.len() - MAX_INBOUND_DELIVERIES;
+                ws.inbound_deliveries.drain(0..drain);
+            }
+            outcome = Ok(json!({
+                "ok": true,
+                "idempotent": false,
+                "deliveryId": delivery_id,
+                "preview": updated,
+            }));
+            Ok(())
+        });
+        if let Err(err) = res {
+            return Err(InboundCallbackError::BadRequest(err));
+        }
+        outcome
     }
 
     pub(crate) fn install_synced_history(&mut self, log: PatchLogStore, repo: KetRepo) {
