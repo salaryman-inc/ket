@@ -302,12 +302,18 @@ fn resolve_typescript_module(
         if candidate.is_file() {
             return Some(candidate);
         }
+        if base.join("node_modules/typescript/bin/tsc").is_file() {
+            return None;
+        }
     }
     if let Some(orig) = original {
         for base in orig.ancestors() {
             let candidate = base.join("node_modules/typescript/lib/typescript.js");
             if candidate.is_file() {
                 return Some(candidate);
+            }
+            if base.join("node_modules/typescript/bin/tsc").is_file() {
+                return None;
             }
         }
     }
@@ -2400,5 +2406,16 @@ mod tests {
             !ts_state.sources.join("__ket_witness_0.mts").exists(),
             "temporary TS witness harness must be cleaned up"
         );
+    }
+
+    #[test]
+    fn local_bin_tsc_without_lib_does_not_bypass_to_global_typescript() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("node_modules/typescript/bin")).unwrap();
+        fs::write(root.join("node_modules/typescript/bin/tsc"), "process.exit(0);\n").unwrap();
+        let config = root.join("tsconfig.json");
+        fs::write(&config, "{}").unwrap();
+        assert_eq!(resolve_typescript_module(root, Some(root), &config), None);
     }
 }
