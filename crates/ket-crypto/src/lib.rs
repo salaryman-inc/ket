@@ -6,11 +6,15 @@ use ket_core::{ActorId, CausalPatch, EdgeKind, LandingAuthorization, NodeId, Pat
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha512};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::io::{self, Read};
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 pub mod persistence;
 pub mod schema;
-use persistence::{read_json_lines, write_atomic, WorkspaceLock};
+use persistence::{parse_json_lines_slice, read_json_lines, write_atomic, WorkspaceLock};
 
 const KET_ML_DSA_CTX: &[u8] = b"ket-cnsa-2.0";
 
@@ -934,12 +938,174 @@ pub struct LogIntegrityReport {
 }
 
 #[derive(Debug)]
+struct VerifiedLogPrefix {
+    path: PathBuf,
+    byte_len: usize,
+    raw_sha512: String,
+    entry_count: usize,
+    tip_hash: String,
+    materialized: OnceLock<Vec<LogEntry>>,
+}
+
+impl Clone for VerifiedLogPrefix {
+    fn clone(&self) -> Self {
+        let materialized = OnceLock::new();
+        if let Some(entries) = self.materialized.get() {
+            let _ = materialized.set(entries.clone());
+        }
+        Self {
+            path: self.path.clone(),
+            byte_len: self.byte_len,
+            raw_sha512: self.raw_sha512.clone(),
+            entry_count: self.entry_count,
+            tip_hash: self.tip_hash.clone(),
+            materialized,
+        }
+    }
+}
+
+impl VerifiedLogPrefix {
+    fn read_verified_bytes(&self) -> Result<Vec<u8>, String> {
+        let file = File::open(&self.path)
+            .map_err(|e| format!("Read verified log prefix {}: {e}", self.path.display()))?;
+        let mut buf = Vec::with_capacity(self.byte_len);
+        file.take(self.byte_len as u64)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("Read verified log prefix {}: {e}", self.path.display()))?;
+        if buf.len() != self.byte_len {
+            return Err(format!(
+                "Verified log prefix truncated at {} (expected {} bytes, got {})",
+                self.path.display(),
+                self.byte_len,
+                buf.len()
+            ));
+        }
+        if hex::encode(Sha512::digest(&buf)) != self.raw_sha512 {
+            return Err(format!(
+                "Verified log prefix SHA-512 mismatch at {}",
+                self.path.display()
+            ));
+        }
+        Ok(buf)
+    }
+
+    fn load_entries(&self) -> Result<Vec<LogEntry>, String> {
+        let buf = self.read_verified_bytes()?;
+        let (entries, valid, _) = parse_json_lines_slice::<LogEntry>(&self.path, &buf, 0)?;
+        if valid != buf.len() || entries.len() != self.entry_count {
+            return Err(format!(
+                "Verified log prefix entry count mismatch at {} (expected {}, got {})",
+                self.path.display(),
+                self.entry_count,
+                entries.len()
+            ));
+        }
+        let actual_tip = entries
+            .last()
+            .map_or_else(PatchLogStore::genesis_hash, |e| e.entry_hash.clone());
+        if actual_tip != self.tip_hash {
+            return Err(format!(
+                "Verified log prefix tip hash mismatch at {}",
+                self.path.display()
+            ));
+        }
+        Ok(entries)
+    }
+}
+
+/// Ordered audit log entries with optional verified-prefix lazy materialization.
+///
+/// Supports `O(1)` length queries and suffix access without parsing historical
+/// prefix entries until a full-slice consumer inspects earlier records.
+#[derive(Debug, Default, Clone)]
+pub struct LogEntries {
+    loaded: Vec<LogEntry>,
+    prefix: Option<VerifiedLogPrefix>,
+}
+
+impl LogEntries {
+    pub fn len(&self) -> usize {
+        self.prefix.as_ref().map_or(0, |p| p.entry_count) + self.loaded.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn prefix_len(&self) -> usize {
+        self.prefix.as_ref().map_or(0, |p| p.entry_count)
+    }
+
+    pub fn suffix(&self) -> &[LogEntry] {
+        &self.loaded
+    }
+
+    pub fn push(&mut self, entry: LogEntry) {
+        if let Some(prefix) = &mut self.prefix {
+            if let Some(mut all) = prefix.materialized.take() {
+                all.push(entry);
+                self.loaded = all;
+                self.prefix = None;
+                return;
+            }
+        }
+        self.loaded.push(entry);
+    }
+
+    pub fn try_as_slice(&self) -> Result<&[LogEntry], String> {
+        let Some(prefix) = &self.prefix else {
+            return Ok(&self.loaded);
+        };
+        if let Some(all) = prefix.materialized.get() {
+            return Ok(all.as_slice());
+        }
+        let mut all = prefix.load_entries()?;
+        all.extend(self.loaded.iter().cloned());
+        Ok(prefix.materialized.get_or_init(|| all).as_slice())
+    }
+}
+
+impl From<Vec<LogEntry>> for LogEntries {
+    fn from(loaded: Vec<LogEntry>) -> Self {
+        Self {
+            loaded,
+            prefix: None,
+        }
+    }
+}
+
+impl Deref for LogEntries {
+    type Target = [LogEntry];
+
+    fn deref(&self) -> &Self::Target {
+        self.try_as_slice()
+            .expect("verified audit log prefix must remain intact on disk")
+    }
+}
+
+impl<'a> IntoIterator for &'a LogEntries {
+    type Item = &'a LogEntry;
+    type IntoIter = std::slice::Iter<'a, LogEntry>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.deref().iter()
+    }
+}
+
+#[derive(Debug)]
 pub struct PatchLogStore {
     pub path: PathBuf,
-    pub entries: Vec<LogEntry>,
+    pub entries: LogEntries,
 }
 
 impl PatchLogStore {
+    pub fn from_entries(path: PathBuf, entries: Vec<LogEntry>) -> Self {
+        Self {
+            path,
+            entries: LogEntries::from(entries),
+        }
+    }
+
     pub fn genesis_hash() -> String {
         "0".repeat(128)
     }
@@ -960,13 +1126,185 @@ impl PatchLogStore {
 
     pub fn open_locked(path: PathBuf, _lock: &WorkspaceLock) -> Result<Self, String> {
         let entries = read_json_lines(&path)?;
-        Ok(Self { path, entries })
+        Ok(Self::from_entries(path, entries))
+    }
+
+    /// Open `log.jsonl` using a cryptographically verified historical byte prefix.
+    ///
+    /// Streams the prefix in fixed chunks to verify its exact `SHA-512` digest, parses
+    /// and hash-chain-verifies only the uncheckpointed suffix, and returns `Ok(None)`
+    /// on any prefix mismatch or truncation so the caller can fall back to full parsing.
+    /// Returns `Err` immediately on suffix corruption or future schema versions.
+    pub fn open_with_verified_prefix_locked(
+        path: PathBuf,
+        prefix_byte_len: usize,
+        expected_prefix_sha512: &str,
+        prefix_entry_count: usize,
+        prefix_tip_hash: &str,
+        _lock: &WorkspaceLock,
+    ) -> Result<Option<(Self, [u8; 64], usize)>, String> {
+        if prefix_entry_count == 0 || prefix_byte_len == 0 {
+            return Ok(None);
+        }
+        let mut file = match File::open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("Read {}: {e}", path.display())),
+        };
+        let file_len = file
+            .metadata()
+            .map_err(|e| format!("Stat {}: {e}", path.display()))?
+            .len();
+        if file_len < prefix_byte_len as u64 {
+            return Ok(None);
+        }
+
+        let mut hasher = Sha512::new();
+        let mut remaining = prefix_byte_len;
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut last_byte = 0u8;
+        while remaining > 0 {
+            let to_read = remaining.min(buf.len());
+            let n = file
+                .read(&mut buf[..to_read])
+                .map_err(|e| format!("Read {}: {e}", path.display()))?;
+            if n == 0 {
+                return Ok(None);
+            }
+            hasher.update(&buf[..n]);
+            last_byte = buf[n - 1];
+            remaining -= n;
+        }
+        if last_byte != b'\n' {
+            return Ok(None);
+        }
+        let actual_prefix_sha512 = hex::encode(hasher.clone().finalize());
+        if actual_prefix_sha512 != expected_prefix_sha512 {
+            return Ok(None);
+        }
+
+        let mut suffix_bytes = Vec::with_capacity((file_len as usize).saturating_sub(prefix_byte_len));
+        file.read_to_end(&mut suffix_bytes)
+            .map_err(|e| format!("Read {}: {e}", path.display()))?;
+        drop(file);
+
+        let (suffix_entries, valid, needs_newline) =
+            parse_json_lines_slice::<LogEntry>(&path, &suffix_bytes, prefix_entry_count)?;
+        if valid < suffix_bytes.len() || needs_newline {
+            let prefix = VerifiedLogPrefix {
+                path: path.clone(),
+                byte_len: prefix_byte_len,
+                raw_sha512: actual_prefix_sha512.clone(),
+                entry_count: prefix_entry_count,
+                tip_hash: prefix_tip_hash.to_string(),
+                materialized: OnceLock::new(),
+            };
+            let mut repaired = prefix.read_verified_bytes()?;
+            repaired.extend_from_slice(&suffix_bytes[..valid]);
+            if needs_newline {
+                repaired.push(b'\n');
+            }
+            write_atomic(&path, &repaired)?;
+            suffix_bytes.truncate(valid);
+            if needs_newline {
+                suffix_bytes.push(b'\n');
+            }
+        }
+
+        let mut expected_prev = prefix_tip_hash.to_string();
+        let mut errors = Vec::new();
+        for (offset, entry) in suffix_entries.iter().enumerate() {
+            let expected_index = prefix_entry_count + offset;
+            if entry.index != expected_index {
+                errors.push(format!(
+                    "Entry {expected_index} has mismatched index {}",
+                    entry.index
+                ));
+            }
+            if entry.prev_hash != expected_prev {
+                errors.push(format!("Entry {expected_index} prev_hash chain broken"));
+            }
+            let recomputed = Self::compute_entry_hash(&entry.prev_hash, &entry.patch);
+            if entry.entry_hash != recomputed {
+                errors.push(format!("Entry {expected_index} SHA-512 entry_hash tampered"));
+            }
+            expected_prev.clone_from(&entry.entry_hash);
+        }
+        if !errors.is_empty() {
+            return Err(format!("Corrupt log.jsonl: {}", errors.join(", ")));
+        }
+
+        hasher.update(&suffix_bytes);
+        let full_digest: [u8; 64] = hasher.finalize().into();
+        let total_bytes = prefix_byte_len + suffix_bytes.len();
+
+        let store = Self {
+            path: path.clone(),
+            entries: LogEntries {
+                loaded: suffix_entries,
+                prefix: Some(VerifiedLogPrefix {
+                    path,
+                    byte_len: prefix_byte_len,
+                    raw_sha512: actual_prefix_sha512,
+                    entry_count: prefix_entry_count,
+                    tip_hash: prefix_tip_hash.to_string(),
+                    materialized: OnceLock::new(),
+                }),
+            },
+        };
+        Ok(Some((store, full_digest, total_bytes)))
     }
 
     pub fn tip_hash(&self) -> String {
-        self.entries
-            .last()
-            .map_or_else(Self::genesis_hash, |e| e.entry_hash.clone())
+        if let Some(last) = self.entries.loaded.last() {
+            return last.entry_hash.clone();
+        }
+        if let Some(prefix) = &self.entries.prefix {
+            return prefix.tip_hash.clone();
+        }
+        Self::genesis_hash()
+    }
+
+    /// Return the `entry_hash` at `count` entries (`genesis_hash` for `0`) without
+    /// materializing a verified prefix when `count >= prefix_len`.
+    pub fn entry_hash_at(&self, count: usize) -> Result<Option<String>, String> {
+        if count == 0 {
+            return Ok(Some(Self::genesis_hash()));
+        }
+        if count > self.entries.len() {
+            return Ok(None);
+        }
+        if let Some(prefix) = &self.entries.prefix {
+            if count == prefix.entry_count {
+                return Ok(Some(prefix.tip_hash.clone()));
+            }
+            if count > prefix.entry_count {
+                return Ok(self
+                    .entries
+                    .loaded
+                    .get(count - prefix.entry_count - 1)
+                    .map(|e| e.entry_hash.clone()));
+            }
+            return Ok(self
+                .entries
+                .try_as_slice()?
+                .get(count - 1)
+                .map(|e| e.entry_hash.clone()));
+        }
+        Ok(self.entries.loaded.get(count - 1).map(|e| e.entry_hash.clone()))
+    }
+
+    /// Return entries starting at `start` without materializing a verified prefix when
+    /// `start >= prefix_len`.
+    pub fn entries_from(&self, start: usize) -> Result<&[LogEntry], String> {
+        if let Some(prefix) = &self.entries.prefix {
+            if start >= prefix.entry_count {
+                let rel = start - prefix.entry_count;
+                return Ok(self.entries.loaded.get(rel..).unwrap_or(&[]));
+            }
+        }
+        let all = self.entries.try_as_slice()?;
+        Ok(all.get(start..).unwrap_or(&[]))
     }
 
     pub fn append(&mut self, patch: CausalPatch) -> Result<LogEntry, String> {
@@ -997,8 +1335,13 @@ impl PatchLogStore {
     }
 
     pub fn encode(&self) -> Result<String, String> {
-        let mut lines = String::new();
-        for entry in &self.entries {
+        let mut lines = if let Some(prefix) = &self.entries.prefix {
+            let raw = prefix.read_verified_bytes()?;
+            String::from_utf8(raw).map_err(|e| format!("Invalid UTF-8 in log prefix: {e}"))?
+        } else {
+            String::new()
+        };
+        for entry in &self.entries.loaded {
             lines.push_str(&schema::encode(entry)?);
             lines.push('\n');
         }
@@ -1027,9 +1370,20 @@ impl PatchLogStore {
     }
 
     pub fn verify_integrity(&self, registry: Option<&KeyRegistry>) -> LogIntegrityReport {
+        let entries = match self.entries.try_as_slice() {
+            Ok(entries) => entries,
+            Err(err) => {
+                return LogIntegrityReport {
+                    ok: false,
+                    checked_entries: 0,
+                    tip_hash: self.tip_hash(),
+                    errors: vec![err],
+                };
+            }
+        };
         let mut errors = Vec::new();
         let mut expected_prev = Self::genesis_hash();
-        for (i, entry) in self.entries.iter().enumerate() {
+        for (i, entry) in entries.iter().enumerate() {
             if entry.index != i {
                 errors.push(format!("Entry {i} has mismatched index {}", entry.index));
             }
@@ -1079,7 +1433,7 @@ impl PatchLogStore {
         }
         LogIntegrityReport {
             ok: errors.is_empty(),
-            checked_entries: self.entries.len(),
+            checked_entries: entries.len(),
             tip_hash: self.tip_hash(),
             errors,
         }

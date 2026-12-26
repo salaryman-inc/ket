@@ -230,10 +230,7 @@ fn load_readonly(root: &Path) -> Result<LoadedHistory> {
     }
     let log_path = dir.join("log.jsonl");
     let (entries, raw_lines) = read_log_entries(&log_path)?;
-    let log = PatchLogStore {
-        entries: entries.clone(),
-        path: log_path,
-    };
+    let log = PatchLogStore::from_entries(log_path, entries.clone());
     let hash_check = log.verify_integrity(None);
     if !hash_check.ok {
         return Err(format!(
