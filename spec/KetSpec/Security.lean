@@ -7,6 +7,11 @@ structure CapabilityPolicy where
   allowNewNetworkEffect : Bool
   allowNewDbEffect : Bool
   protectedWitnesses : List WitnessID
+  allowProtectedWitnessEdits : Bool := false
+  canApproveEffects : Bool := false
+  canApproveProtectedWitnesses : Bool := false
+  canApprovePreviews : Bool := false
+  canIssueCerts : Bool := false
   deriving DecidableEq, Repr, BEq
 
 inductive AuthDecision where
@@ -41,16 +46,50 @@ def authorizePatch (pol : CapabilityPolicy) (p : SignedPatch) : AuthDecision :=
     match p.mutates.find? (fun op => !pol.allowedNodes.contains (opTargetNodeId op)) with
     | some badOp => .deniedOutOfScopeNode (opTargetNodeId badOp)
     | none => .deniedEscalationRequired "out_of_scope"
-  else if !pol.allowNewNetworkEffect && !p.humanCoSigned && introducesEffect p .effect_net then
-    .deniedEscalationRequired "new_network_effect_requires_human_cosign"
-  else if !pol.allowNewDbEffect && !p.humanCoSigned && introducesEffect p .effect_db then
-    .deniedEscalationRequired "new_db_effect_requires_human_cosign"
-  else if !p.humanCoSigned && dropsProtectedWitness pol p then
+  else if !pol.allowNewNetworkEffect && !p.coSigned && introducesEffect p .effect_net then
+    .deniedEscalationRequired "new_network_effect_requires_cosign"
+  else if !pol.allowNewDbEffect && !p.coSigned && introducesEffect p .effect_db then
+    .deniedEscalationRequired "new_db_effect_requires_cosign"
+  else if !pol.allowProtectedWitnessEdits && !p.coSigned && dropsProtectedWitness pol p then
     match p.removedWitnesses.find? (fun w => pol.protectedWitnesses.contains w) with
     | some w => .deniedProtectedWitness w
     | none => .deniedEscalationRequired "protected_witness"
   else
     .allowed
+
+/--
+  Capability-based independent co-signer authorization (separation of duties + least privilege).
+  Any principal (human, agent, or CI) holding the matching approval capabilities within scope
+  may co-sign another actor's patch, while self-cosigning is always rejected.
+-/
+def authorizeCosigner
+    (authorPol cosignerPol : CapabilityPolicy)
+    (p : SignedPatch)
+    (cosignerId : ActorID) : Bool :=
+  let needsEffectApproval :=
+    (!authorPol.allowNewNetworkEffect && introducesEffect p .effect_net) ||
+    (!authorPol.allowNewDbEffect && introducesEffect p .effect_db)
+  let needsWitnessApproval :=
+    !authorPol.allowProtectedWitnessEdits && dropsProtectedWitness authorPol p
+  cosignerId != p.principal.actorId &&
+  allOpsInScope cosignerPol p &&
+  (!needsEffectApproval || cosignerPol.canApproveEffects) &&
+  (!needsWitnessApproval || cosignerPol.canApproveProtectedWitnesses)
+
+/-- Strict capability attenuation for delegated certificates. -/
+def attenuatesPolicy (issuer child : CapabilityPolicy) : Bool :=
+  issuer.canIssueCerts &&
+  (!child.allowNewNetworkEffect || issuer.allowNewNetworkEffect) &&
+  (!child.allowNewDbEffect || issuer.allowNewDbEffect) &&
+  (!child.allowProtectedWitnessEdits || issuer.allowProtectedWitnessEdits) &&
+  (!child.canApproveEffects || issuer.canApproveEffects) &&
+  (!child.canApproveProtectedWitnesses || issuer.canApproveProtectedWitnesses) &&
+  (!child.canApprovePreviews || issuer.canApprovePreviews) &&
+  (!child.canIssueCerts || issuer.canIssueCerts)
+
+/-- Strict validity-window attenuation for delegated certificates. -/
+def attenuatesCertWindow (issuerNotBefore issuerNotAfter childNotBefore childNotAfter : Nat) : Bool :=
+  decide (issuerNotBefore ≤ childNotBefore) && decide (childNotAfter ≤ issuerNotAfter)
 
 /-- The verifier is the same full-patch predicate used when auditing stored entries. -/
 def submitClientPatch (verify : SignedPatch -> Bool) (pol : CapabilityPolicy)
@@ -93,16 +132,16 @@ theorem admit_implies_node_authorized (pol : CapabilityPolicy) (p : SignedPatch)
     simp only [hfalse, Bool.not_false, ↓reduceIte] at h
     split at h <;> cases h
 
-/-- Theorem 6: Without human co-signature, no patch can introduce an unauthorized `effect_net` edge. -/
+/-- Theorem 6: Without an authorized co-signature, no patch can introduce an unauthorized `effect_net` edge. -/
 theorem admit_blocks_unauthorized_network_exfil (pol : CapabilityPolicy) (p : SignedPatch)
     (hNoNet : pol.allowNewNetworkEffect = false)
-    (hNoHuman : p.humanCoSigned = false)
+    (hNoCosign : p.coSigned = false)
     (hHasNet : introducesEffect p .effect_net = true) :
     authorizePatch pol p ≠ .allowed := by
   intro h
   unfold authorizePatch at h
   by_cases hscope : allOpsInScope pol p = true
-  · simp [hscope, hNoNet, hNoHuman, hHasNet] at h
+  · simp [hscope, hNoNet, hNoCosign, hHasNet] at h
   · have hfalse : allOpsInScope pol p = false := Bool.eq_false_iff.mpr hscope
     simp only [hfalse, Bool.not_false, ↓reduceIte] at h
     split at h <;> cases h
@@ -112,7 +151,7 @@ theorem resolution_requires_db_permission (pol : CapabilityPolicy) (p : SignedPa
     (node : NodeID) (contract : Contract) (body : String) (edges : List Edge) (ids : List PatchID)
     (hOp : p.mutates = [.resolveSuperposition node contract body edges ids])
     (hDb : edges.any (fun e => e.kind == .effect_db) = true)
-    (hDenied : pol.allowNewDbEffect = false) (hNoHuman : p.humanCoSigned = false) :
+    (hDenied : pol.allowNewDbEffect = false) (hNoCosign : p.coSigned = false) :
     authorizePatch pol p ≠ .allowed := by
   have effect : introducesEffect p .effect_db = true := by
     simp [introducesEffect, hOp, opEdges, hDb]
@@ -122,11 +161,12 @@ theorem resolution_requires_db_permission (pol : CapabilityPolicy) (p : SignedPa
   · split at h <;> cases h
   · split at h
     · cases h
-    · simp [hDenied, hNoHuman, effect] at h
+    · simp [hDenied, hNoCosign, effect] at h
 
-/-- Theorem 7: Without human co-signature, no agent can remove or weaken a protected Frontier witness. -/
+/-- Theorem 7: Without explicit witness-edit permission or an authorized co-signature, no actor can remove a protected Frontier witness. -/
 theorem admit_protects_frontier_witnesses (pol : CapabilityPolicy) (p : SignedPatch)
-    (hNoHuman : p.humanCoSigned = false)
+    (hNoDirect : pol.allowProtectedWitnessEdits = false)
+    (hNoCosign : p.coSigned = false)
     (hDrops : dropsProtectedWitness pol p = true) :
     authorizePatch pol p ≠ .allowed := by
   intro h
@@ -140,9 +180,50 @@ theorem admit_protects_frontier_witnesses (pol : CapabilityPolicy) (p : SignedPa
       · split at h
         · split at h <;> cases h
         · rename_i hNotDrop
-          have hDropTrue : (!p.humanCoSigned && dropsProtectedWitness pol p) = true := by
-            simp [hNoHuman, hDrops]
+          have hDropTrue : (!pol.allowProtectedWitnessEdits && !p.coSigned && dropsProtectedWitness pol p) = true := by
+            simp [hNoDirect, hNoCosign, hDrops]
           exact hNotDrop hDropTrue
+
+/-- Separation of duties: no actor (human, agent, or CI) can co-sign its own patch. -/
+theorem cosigner_cannot_self_approve (authorPol cosignerPol : CapabilityPolicy)
+    (p : SignedPatch) (cosignerId : ActorID)
+    (hSelf : cosignerId = p.principal.actorId) :
+    authorizeCosigner authorPol cosignerPol p cosignerId = false := by
+  simp [authorizeCosigner, hSelf]
+
+/-- Least-privilege co-signing: an actor without `canApproveEffects` cannot co-sign an unauthorized network effect. -/
+theorem cosigner_requires_effect_capability (authorPol cosignerPol : CapabilityPolicy)
+    (p : SignedPatch) (cosignerId : ActorID)
+    (hNoNet : authorPol.allowNewNetworkEffect = false)
+    (hHasNet : introducesEffect p .effect_net = true)
+    (hNoCap : cosignerPol.canApproveEffects = false) :
+    authorizeCosigner authorPol cosignerPol p cosignerId = false := by
+  simp [authorizeCosigner, hNoNet, hHasNet, hNoCap]
+
+/-- Least-privilege co-signing: an actor without `canApproveProtectedWitnesses` cannot co-sign protected witness removal. -/
+theorem cosigner_requires_witness_capability (authorPol cosignerPol : CapabilityPolicy)
+    (p : SignedPatch) (cosignerId : ActorID)
+    (hNoDirect : authorPol.allowProtectedWitnessEdits = false)
+    (hDrops : dropsProtectedWitness authorPol p = true)
+    (hNoCap : cosignerPol.canApproveProtectedWitnesses = false) :
+    authorizeCosigner authorPol cosignerPol p cosignerId = false := by
+  simp [authorizeCosigner, hNoDirect, hDrops, hNoCap]
+
+/-- Attenuated sub-delegation: a child certificate cannot escalate network effects beyond its issuer. -/
+theorem attenuated_child_cannot_escalate_net (issuer child : CapabilityPolicy)
+    (hAtt : attenuatesPolicy issuer child = true)
+    (hNoNet : issuer.allowNewNetworkEffect = false) :
+    child.allowNewNetworkEffect = false := by
+  unfold attenuatesPolicy at hAtt
+  cases hc : child.allowNewNetworkEffect <;> simp [hNoNet, hc] at hAtt ⊢
+
+/-- Attenuated sub-delegation: a child certificate cannot exceed its issuer's validity window. -/
+theorem attenuated_child_cannot_outlive_issuer (inb ina cnb cna : Nat)
+    (hWin : attenuatesCertWindow inb ina cnb cna = true) :
+    cna ≤ ina := by
+  unfold attenuatesCertWindow at hWin
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hWin
+  exact hWin.2
 
 -- ============================================================================
 -- Post-Compromise Causal Taint Tracing & Malicious Excision (M / T / C)

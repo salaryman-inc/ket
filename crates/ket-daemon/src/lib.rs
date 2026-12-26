@@ -515,11 +515,11 @@ mod tests {
         for (effect, reason) in [
             (
                 "fetch('https://example.invalid')",
-                "new_network_effect_requires_human_cosign",
+                "new_network_effect_requires_cosign",
             ),
             (
                 "db.query('select 1')",
-                "new_db_effect_requires_human_cosign",
+                "new_db_effect_requires_cosign",
             ),
         ] {
             let mut unsafe_request = request.clone();
@@ -939,6 +939,7 @@ mod tests {
                 allow_new_network_effect: false,
                 allow_new_db_effect: false,
                 protected_witnesses: vec![],
+                ..CapabilityPolicy::default()
             },
         );
 
@@ -1110,7 +1111,7 @@ mod tests {
         assert_eq!(net_res["status"], "security_rejected");
         assert_eq!(
             net_res["decision"]["reason"],
-            "new_network_effect_requires_human_cosign"
+            "new_network_effect_requires_cosign"
         );
 
         let db_res = ws
@@ -1128,7 +1129,7 @@ mod tests {
         assert_eq!(db_res["status"], "security_rejected");
         assert_eq!(
             db_res["decision"]["reason"],
-            "new_db_effect_requires_human_cosign"
+            "new_db_effect_requires_cosign"
         );
         assert_eq!(ws.repo.frontier_id(), "F0");
     }
@@ -1181,6 +1182,7 @@ mod tests {
                 allow_new_network_effect: true,
                 allow_new_db_effect: true,
                 protected_witnesses: vec![],
+                ..CapabilityPolicy::default()
             },
         );
         let unsigned_impersonation = ws
@@ -1554,6 +1556,7 @@ mod tests {
                 allow_new_network_effect: false,
                 allow_new_db_effect: false,
                 protected_witnesses: vec![],
+                ..CapabilityPolicy::default()
             },
         );
 
@@ -1796,6 +1799,7 @@ mod tests {
                     allow_new_network_effect: false,
                     allow_new_db_effect: false,
                     protected_witnesses: vec![],
+                    ..CapabilityPolicy::default()
                 },
             );
         }
@@ -2115,6 +2119,7 @@ mod tests {
                         allow_new_network_effect: false,
                         allow_new_db_effect: false,
                         protected_witnesses: vec![],
+                        ..CapabilityPolicy::default()
                     },
                 );
             }
@@ -2163,7 +2168,7 @@ mod tests {
                     mutates: vec![op],
                     witnesses: vec![],
                     removed_witnesses: vec![],
-                    human_co_signed: false,
+                    co_signed: false,
                     authorization: None,
                     signature: None,
                 };
@@ -2390,5 +2395,271 @@ mod tests {
         fs::write(&f5_pack, r#"{"schemaVersion":99,"merkleRootHex":"x"}"#).unwrap();
         let future_err = store.hydrate_graph(&cp5).unwrap_err();
         assert!(future_err.contains("schemaVersion"), "{future_err}");
+    }
+
+    #[test]
+    fn capability_delegation_enforces_least_privilege_cosign_preview_and_cert_subdelegation() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        fs::write(
+            src_dir.path().join("m.ts"),
+            "export function pay(x: number): number { return x + 1; }\n",
+        )
+        .unwrap();
+        fs::write(
+            src_dir.path().join("n.ts"),
+            "export function audit(x: number): number { return x; }\n",
+        )
+        .unwrap();
+        let mut ws = KetWorkspaceServer::new(
+            src_dir.path(),
+            Some(store_dir.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+        attach_oxc_fallback_if_no_tsc(&mut ws);
+
+        let coder = ActorKeyPair::generate("coder-bot").unwrap();
+        ws.register_public_key_agent(
+            "coder-bot",
+            &coder.public_key_b64,
+            CapabilityPolicy {
+                protected_witnesses: vec!["w_core_invariant".into()],
+                ..CapabilityPolicy::default()
+            },
+        );
+        let qa_bot = ActorKeyPair::generate("qa-bot").unwrap();
+        ws.register_public_key_agent(
+            "qa-bot",
+            &qa_bot.public_key_b64,
+            CapabilityPolicy {
+                can_approve_previews: true,
+                can_approve_envs: vec!["staging".into()],
+                ..CapabilityPolicy::default()
+            },
+        );
+        let sec_bot = ActorKeyPair::generate("sec-bot").unwrap();
+        ws.register_public_key_agent(
+            "sec-bot",
+            &sec_bot.public_key_b64,
+            CapabilityPolicy {
+                can_approve_effects: true,
+                can_approve_protected_witnesses: true,
+                ..CapabilityPolicy::default()
+            },
+        );
+        let release_bot = ActorKeyPair::generate("release-bot").unwrap();
+        ws.register_public_key_agent(
+            "release-bot",
+            &release_bot.public_key_b64,
+            CapabilityPolicy {
+                can_approve_previews: true,
+                can_approve_envs: vec!["prod".into()],
+                can_excise_actors: true,
+                ..CapabilityPolicy::default()
+            },
+        );
+        let verifier_bot = ActorKeyPair::generate("verifier-bot").unwrap();
+        ws.register_public_key_agent(
+            "verifier-bot",
+            &verifier_bot.public_key_b64,
+            CapabilityPolicy {
+                allow_protected_witness_edits: true,
+                protected_witnesses: vec!["w_core_invariant".into()],
+                ..CapabilityPolicy::default()
+            },
+        );
+        assert!(ws.human_actors.is_empty());
+
+        let net_code =
+            "export function pay(x: number): number { void fetch('https://api.example'); return x + 2; }";
+        let qa_attempt = ws
+            .call_tool(
+                "ket_land",
+                &json!({
+                    "actorId": "coder-bot",
+                    "module": "m",
+                    "symbol": "pay",
+                    "code": net_code,
+                    "cosignerId": "qa-bot",
+                    "prepareOnly": true
+                }),
+            )
+            .unwrap();
+        assert_eq!(qa_attempt["status"], "security_rejected");
+        assert!(
+            qa_attempt["reason"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("canApproveEffects"),
+            "{qa_attempt}"
+        );
+
+        let self_cosign = ws
+            .call_tool(
+                "ket_land",
+                &json!({
+                    "actorId": "sec-bot",
+                    "module": "m",
+                    "symbol": "pay",
+                    "code": net_code,
+                    "cosignerId": "sec-bot",
+                    "prepareOnly": true
+                }),
+            )
+            .unwrap();
+        assert_eq!(self_cosign["status"], "security_rejected");
+        assert!(
+            self_cosign["reason"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("self-cosign"),
+            "{self_cosign}"
+        );
+
+        let mut net_req = json!({
+            "actorId": "coder-bot",
+            "module": "m",
+            "symbol": "pay",
+            "code": net_code,
+            "cosignerId": "sec-bot",
+            "prepareOnly": true
+        });
+        let prep = ws.call_tool("ket_land", &net_req).unwrap();
+        assert_eq!(prep["ok"], true, "{prep}");
+        let mut patch: ket_core::CausalPatch =
+            serde_json::from_value(prep["unsignedPatch"].clone()).unwrap();
+        let mut auth: ket_core::LandingAuthorization =
+            serde_json::from_value(prep["authorization"].clone()).unwrap();
+        net_req["clientSignature"] = json!(ket_crypto::sign_patch(&mut patch, &coder).unwrap());
+        net_req["cosignature"] =
+            json!(ket_crypto::sign_landing_approval(&mut auth, &sec_bot).unwrap());
+        net_req["prepareOnly"] = json!(false);
+        let landed = ws.call_tool("ket_land", &net_req).unwrap();
+        assert_eq!(landed["ok"], true, "{landed}");
+        let landed_pid = landed["patchId"].as_str().unwrap().to_string();
+        assert!(ws.log.verify_integrity(Some(&ws.keys)).ok);
+
+        let created = ws
+            .call_tool(
+                "ket_preview_create",
+                &json!({
+                    "slug": "feat-agent-approved",
+                    "author": "coder-bot",
+                    "baseEnv": "prod",
+                    "patchIds": [landed_pid]
+                }),
+            )
+            .unwrap();
+        assert_eq!(created["ok"], true, "{created}");
+
+        let qa_sig = qa_bot
+            .sign_bytes(&canonical_preview_approval_payload(
+                "feat-agent-approved",
+                "qa-bot",
+            ))
+            .unwrap();
+        let qa_denied = ws
+            .call_tool(
+                "ket_preview_approve",
+                &json!({
+                    "slug": "feat-agent-approved",
+                    "approverId": "qa-bot",
+                    "approverSignature": qa_sig
+                }),
+            )
+            .unwrap();
+        assert_eq!(qa_denied["status"], "security_rejected", "{qa_denied}");
+
+        let rel_sig = release_bot
+            .sign_bytes(&canonical_preview_approval_payload(
+                "feat-agent-approved",
+                "release-bot",
+            ))
+            .unwrap();
+        let rel_ok = ws
+            .call_tool(
+                "ket_preview_approve",
+                &json!({
+                    "slug": "feat-agent-approved",
+                    "approverId": "release-bot",
+                    "approverSignature": rel_sig
+                }),
+            )
+            .unwrap();
+        assert_eq!(rel_ok["ok"], true, "{rel_ok}");
+        let promoted = ws
+            .call_tool(
+                "ket_promote",
+                &json!({
+                    "previewSlug": "feat-agent-approved",
+                    "toEnv": "prod",
+                    "promotedBy": "release-bot"
+                }),
+            )
+            .unwrap();
+        assert_eq!(promoted["ok"], true, "{promoted}");
+
+        let mut p_drop = ket_core::CausalPatch {
+            id: "p_drop".into(),
+            author: "coder-bot".into(),
+            intent: "drop witness".into(),
+            goal_id: None,
+            base_frontier: "F1".into(),
+            parents: vec![],
+            assumes: vec![],
+            mutates: vec![],
+            witnesses: vec![],
+            principal: None,
+            signature: None,
+            read_deps: vec![],
+            removed_witnesses: vec!["w_core_invariant".into()],
+            co_signed: false,
+            authorization: None,
+        };
+        assert!(matches!(
+            ket_crypto::authorize_patch(&ws.policies["coder-bot"], &p_drop),
+            ket_crypto::AuthDecision::DeniedProtectedWitness { .. }
+        ));
+        assert_eq!(
+            ket_crypto::authorize_patch(&ws.policies["verifier-bot"], &p_drop),
+            ket_crypto::AuthDecision::Allowed
+        );
+        p_drop.co_signed = true;
+        assert!(ket_crypto::authorize_cosigner(
+            &ws.policies["coder-bot"],
+            false,
+            "sec-bot",
+            &ws.policies["sec-bot"],
+            &p_drop,
+            "dev",
+            false
+        )
+        .is_ok());
+        assert!(ket_crypto::authorize_cosigner(
+            &ws.policies["coder-bot"],
+            false,
+            "release-bot",
+            &ws.policies["release-bot"],
+            &p_drop,
+            "dev",
+            false
+        )
+        .is_err());
+
+        let denied_excise = ws
+            .call_tool(
+                "ket_excise_actor",
+                &json!({"actorId": "coder-bot", "requesterId": "qa-bot"}),
+            )
+            .unwrap();
+        assert_eq!(denied_excise["status"], "security_rejected");
+        let allowed_excise = ws
+            .call_tool(
+                "ket_excise_actor",
+                &json!({"actorId": "coder-bot", "requesterId": "release-bot"}),
+            )
+            .unwrap();
+        assert_eq!(allowed_excise["ok"], true, "{allowed_excise}");
     }
 }

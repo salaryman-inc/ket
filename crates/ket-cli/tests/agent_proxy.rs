@@ -455,10 +455,9 @@ fn restricted_multi_module_fixture(
             scope: Some(CertScope {
                 allowed_modules,
                 allowed_envs: vec!["dev".into()],
-                allow_network_effects: false,
-                allow_db_effects: false,
-                require_human_approval: false,
+                ..CertScope::default()
             }),
+            issuer_cert_id: None,
             issuer_signature: None,
         },
     )
@@ -913,10 +912,9 @@ fn restricted_module_client_resolves_superposition_with_minimal_context_and_chec
             scope: Some(CertScope {
                 allowed_modules: vec!["billing".into()],
                 allowed_envs: vec!["dev".into()],
-                allow_network_effects: false,
-                allow_db_effects: false,
-                require_human_approval: false,
+                ..CertScope::default()
             }),
+            issuer_cert_id: None,
             issuer_signature: None,
         },
     )
@@ -1033,10 +1031,9 @@ fn excision_invalidates_frontier_cache_via_merkle_root_and_tauri_handler_binds_m
             scope: Some(CertScope {
                 allowed_modules: vec!["billing".into()],
                 allowed_envs: vec!["dev".into()],
-                allow_network_effects: false,
-                allow_db_effects: false,
-                require_human_approval: false,
+                ..CertScope::default()
             }),
+            issuer_cert_id: None,
             issuer_signature: None,
         },
     )
@@ -1057,10 +1054,9 @@ fn excision_invalidates_frontier_cache_via_merkle_root_and_tauri_handler_binds_m
             scope: Some(CertScope {
                 allowed_modules: vec!["billing".into()],
                 allowed_envs: vec!["dev".into()],
-                allow_network_effects: false,
-                allow_db_effects: false,
-                require_human_approval: false,
+                ..CertScope::default()
             }),
+            issuer_cert_id: None,
             issuer_signature: None,
         },
     )
@@ -1180,10 +1176,9 @@ fn excision_invalidates_frontier_cache_via_merkle_root_and_tauri_handler_binds_m
             scope: Some(CertScope {
                 allowed_modules: vec!["commands".into(), "__tauri__".into()],
                 allowed_envs: vec!["dev".into()],
-                allow_network_effects: false,
-                allow_db_effects: false,
-                require_human_approval: false,
+                ..CertScope::default()
             }),
+            issuer_cert_id: None,
             issuer_signature: None,
         },
     )

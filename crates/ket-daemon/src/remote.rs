@@ -206,6 +206,16 @@ pub fn push(ws: &KetWorkspaceServer, remote: &Path) -> Result<Transfer> {
     let _lock = ws.lock_snapshot()?;
     ready(ws)?;
     let signer = ws.local_signer()?;
+    if !ws
+        .policies
+        .get(&signer.actor_id)
+        .is_some_and(|p| p.can_sync_remote)
+    {
+        return Err(format!(
+            "Actor '{}' lacks remote sync capability (canSyncRemote)",
+            signer.actor_id
+        ));
+    }
     ws.publish_locked()?;
     fs::create_dir_all(remote).map_err(err)?;
     let _writer = tempfile::Builder::new()

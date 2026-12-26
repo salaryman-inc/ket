@@ -90,8 +90,12 @@ fn key_dir(
     bucket_dir(&dir, &canonical_root, &id, create)
 }
 
+const SIGNER_KEY_FILE: &str = "signer-key.json";
+const LEGACY_KEY_FILE: &str = "human-key.json";
+
 fn bucket_id_if_managed(keys_dir: &Path, canonical_key: &Path) -> Option<String> {
-    if canonical_key.file_name().and_then(|n| n.to_str()) != Some("human-key.json") {
+    let fname = canonical_key.file_name().and_then(|n| n.to_str())?;
+    if fname != SIGNER_KEY_FILE && fname != LEGACY_KEY_FILE {
         return None;
     }
     let parent = canonical_key.parent()?;
@@ -100,6 +104,16 @@ fn bucket_id_if_managed(keys_dir: &Path, canonical_key: &Path) -> Option<String>
     }
     let id = parent.file_name()?.to_str()?;
     is_valid_key_id(id).then(|| id.to_string())
+}
+
+fn find_bucket_key(bucket: &Path) -> Result<Option<PathBuf>, String> {
+    for name in [SIGNER_KEY_FILE, LEGACY_KEY_FILE] {
+        let p = bucket.join(name);
+        if p.try_exists().map_err(|e| e.to_string())? {
+            return Ok(Some(p));
+        }
+    }
+    Ok(None)
 }
 
 fn verify_private_key(key: &ActorKeyPair) -> Result<(), String> {
@@ -121,23 +135,24 @@ pub(super) fn init_signer(
     key_home: Option<&Path>,
     mode: &InitKeyMode,
 ) -> Result<(PathBuf, Option<String>, ActorKeyPair), String> {
-    let legacy = root.join(".ket/human-key.json");
-    if legacy.try_exists().map_err(|e| e.to_string())? {
-        return Err(
-            "Found an existing human key without a config. Restore the config before continuing"
-                .into(),
-        );
+    for legacy_name in [SIGNER_KEY_FILE, LEGACY_KEY_FILE] {
+        let legacy = root.join(".ket").join(legacy_name);
+        if legacy.try_exists().map_err(|e| e.to_string())? {
+            return Err(
+                "Found an existing signing key without a config. Restore the config before continuing"
+                    .into(),
+            );
+        }
     }
     let (dir, canonical_root) = keys_root(root, key_home)?;
     match mode {
         InitKeyMode::Default => {
-            let actor = actor_id.unwrap_or("human-local");
+            let actor = actor_id.unwrap_or("operator-local");
             if actor.trim().is_empty() {
                 return Err("Expected a nonempty actor ID".into());
             }
             let bucket_id = path_bucket_id(&canonical_root);
-            let existing = dir.join(&bucket_id).join("human-key.json");
-            if existing.try_exists().map_err(|e| e.to_string())? {
+            if let Some(existing) = find_bucket_key(&dir.join(&bucket_id))? {
                 let found_actor = fs::read(&existing)
                     .ok()
                     .and_then(|raw| ket_crypto::schema::decode::<ActorKeyPair>(&raw).ok())
@@ -153,7 +168,7 @@ pub(super) fn init_signer(
                 ));
             }
             let key = ActorKeyPair::generate(actor)?;
-            let path = bucket_dir(&dir, &canonical_root, &bucket_id, true)?.join("human-key.json");
+            let path = bucket_dir(&dir, &canonical_root, &bucket_id, true)?.join(SIGNER_KEY_FILE);
             write_private(
                 &path,
                 ket_crypto::schema::encode(&key)?.as_bytes(),
@@ -162,13 +177,13 @@ pub(super) fn init_signer(
             Ok((path, Some(bucket_id), key))
         }
         InitKeyMode::NewIdentity => {
-            let actor = actor_id.unwrap_or("human-local");
+            let actor = actor_id.unwrap_or("operator-local");
             if actor.trim().is_empty() {
                 return Err("Expected a nonempty actor ID".into());
             }
             let key = ActorKeyPair::generate(actor)?;
             let bucket_id = public_key_bucket_id(&key);
-            let path = bucket_dir(&dir, &canonical_root, &bucket_id, true)?.join("human-key.json");
+            let path = bucket_dir(&dir, &canonical_root, &bucket_id, true)?.join(SIGNER_KEY_FILE);
             write_private(
                 &path,
                 ket_crypto::schema::encode(&key)?.as_bytes(),
@@ -212,22 +227,24 @@ pub(super) fn init_signer(
 impl KetWorkspaceServer {
     pub fn local_signer(&self) -> Result<ActorKeyPair, String> {
         let path = if let Some(home) = self.key_home_override.as_deref() {
-            let path = key_dir(&self.store_root, self.key_id.as_deref(), Some(home), false)?
-                .join("human-key.json");
-            if path.try_exists().map_err(|e| e.to_string())? {
-                path
+            let dir = key_dir(&self.store_root, self.key_id.as_deref(), Some(home), false)?;
+            if let Some(found) = find_bucket_key(&dir)? {
+                found
+            } else if let Some(legacy) = find_bucket_key(&self.store_root.join(".ket"))? {
+                legacy
             } else {
-                self.store_root.join(".ket/human-key.json")
+                dir.join(SIGNER_KEY_FILE)
             }
         } else if let Some(path) = env::var_os("KET_SIGNING_KEY") {
             PathBuf::from(path)
         } else {
-            let path = key_dir(&self.store_root, self.key_id.as_deref(), None, false)?
-                .join("human-key.json");
-            if path.try_exists().map_err(|e| e.to_string())? {
-                path
+            let dir = key_dir(&self.store_root, self.key_id.as_deref(), None, false)?;
+            if let Some(found) = find_bucket_key(&dir)? {
+                found
+            } else if let Some(legacy) = find_bucket_key(&self.store_root.join(".ket"))? {
+                legacy
             } else {
-                self.store_root.join(".ket/human-key.json")
+                dir.join(SIGNER_KEY_FILE)
             }
         };
         self.signer_at(&path)
@@ -236,24 +253,25 @@ impl KetWorkspaceServer {
     pub fn signer_at(&self, path: &Path) -> Result<ActorKeyPair, String> {
         let raw = fs::read(path).map_err(|e| {
             format!(
-                "Cannot read local human key at {}. If this checkout was moved, run `ket actor reconnect-key` or set KET_SIGNING_KEY: {e}",
+                "Cannot read local signing key at {}. If this checkout was moved, run `ket actor reconnect-key` or set KET_SIGNING_KEY: {e}",
                 path.display()
             )
         })?;
         let key: ActorKeyPair = ket_crypto::schema::decode(&raw)?;
-        if !self.human_actors.contains(&key.actor_id)
+        if self.access.revoked_actors.contains_key(&key.actor_id)
+            || !self.policies.contains_key(&key.actor_id)
             || key.private_key_b64.is_none()
             || self
                 .keys
                 .get(&key.actor_id)
                 .is_none_or(|registered| registered.public_key_b64 != key.public_key_b64)
         {
-            return Err("Local key does not match an enrolled human".into());
+            return Err("Local key does not match an active enrolled principal".into());
         }
         Ok(key)
     }
 
-    /// Verify and reconnect a moved checkout to an enrolled human key without overwriting secrets.
+    /// Verify and reconnect a moved checkout to an active enrolled signing key without overwriting secrets.
     pub fn reconnect_local_key(&mut self, key_path: Option<&Path>) -> Result<(String, PathBuf), String> {
         self.mutate(true, |ws| {
             let (dir, canonical_root) = keys_root(&ws.store_root, ws.key_home_override.as_deref())?;
@@ -281,19 +299,21 @@ impl KetWorkspaceServer {
                     if !meta.is_dir() {
                         continue;
                     }
-                    let candidate = bucket.join("human-key.json");
-                    let Ok(cmeta) = fs::symlink_metadata(&candidate) else {
-                        continue;
-                    };
-                    if !cmeta.is_file() {
-                        continue;
-                    }
-                    if let Ok(key) = ws.signer_at(&candidate) {
-                        if !ws.access.revoked_actors.contains_key(&key.actor_id)
-                            && verify_private_key(&key).is_ok()
-                        {
-                            if let Ok(canonical) = candidate.canonicalize() {
-                                matches.push((canonical, key));
+                    for name in [SIGNER_KEY_FILE, LEGACY_KEY_FILE] {
+                        let candidate = bucket.join(name);
+                        let Ok(cmeta) = fs::symlink_metadata(&candidate) else {
+                            continue;
+                        };
+                        if !cmeta.is_file() {
+                            continue;
+                        }
+                        if let Ok(key) = ws.signer_at(&candidate) {
+                            if !ws.access.revoked_actors.contains_key(&key.actor_id)
+                                && verify_private_key(&key).is_ok()
+                            {
+                                if let Ok(canonical) = candidate.canonicalize() {
+                                    matches.push((canonical, key));
+                                }
                             }
                         }
                     }
@@ -301,7 +321,7 @@ impl KetWorkspaceServer {
                 match matches.len() {
                     0 => {
                         return Err(format!(
-                            "No matching enrolled human key found under {}. Pass --key <path> to reconnect an explicit key file.",
+                            "No matching enrolled signing key found under {}. Pass --key <path> to reconnect an explicit key file.",
                             dir.display()
                         ));
                     }
@@ -313,7 +333,7 @@ impl KetWorkspaceServer {
                             .collect::<Vec<_>>()
                             .join(", ");
                         return Err(format!(
-                            "Multiple matching enrolled human keys found ({paths}). Pass --key <path> to select one."
+                            "Multiple matching enrolled signing keys found ({paths}). Pass --key <path> to select one."
                         ));
                     }
                 }
@@ -323,7 +343,7 @@ impl KetWorkspaceServer {
                 (id, canonical_key)
             } else {
                 let id = public_key_bucket_id(&key);
-                let dest = bucket_dir(&dir, &canonical_root, &id, true)?.join("human-key.json");
+                let dest = bucket_dir(&dir, &canonical_root, &id, true)?.join(SIGNER_KEY_FILE);
                 if dest.try_exists().map_err(|e| e.to_string())? {
                     let existing = ws.signer_at(&dest)?;
                     if existing.actor_id != key.actor_id

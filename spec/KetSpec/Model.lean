@@ -149,7 +149,7 @@ structure SignedPatch where
   readDeps : List NodeID
   mutates : List GraphOp
   removedWitnesses : List WitnessID
-  humanCoSigned : Bool
+  coSigned : Bool
   deriving DecidableEq, Repr, BEq
 
 end KetSpec

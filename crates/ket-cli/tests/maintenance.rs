@@ -345,6 +345,7 @@ fn causal_parent_validation_blocks_invalid_parents_across_direct_queued_signed_a
             allow_new_network_effect: false,
             allow_new_db_effect: false,
             protected_witnesses: vec![],
+            ..CapabilityPolicy::default()
         },
     );
     ws.persist_all().unwrap();
@@ -525,6 +526,7 @@ fn legacy_request_signed_history_inspection_backup_and_explicit_resigning() {
             allow_new_network_effect: false,
             allow_new_db_effect: false,
             protected_witnesses: vec![],
+            ..CapabilityPolicy::default()
         },
     );
     ws.persist_all().unwrap();
@@ -694,13 +696,14 @@ fn signed_landing_authorization_binds_env_mode_workspace_and_persists_through_qu
             allow_new_network_effect: false,
             allow_new_db_effect: false,
             protected_witnesses: vec![],
+            ..CapabilityPolicy::default()
         },
     );
     let human = ActorKeyPair::generate("reviewer").unwrap();
     ws.register_human_public_key(
         "reviewer",
         &human.public_key_b64,
-        ws.policies["human-local"].clone(),
+        ws.policies["operator-local"].clone(),
     );
     ws.persist_all().unwrap();
 
@@ -780,12 +783,13 @@ fn signed_landing_authorization_binds_env_mode_workspace_and_persists_through_qu
             allow_new_network_effect: false,
             allow_new_db_effect: false,
             protected_witnesses: vec![],
+            ..CapabilityPolicy::default()
         },
     );
     other_ws.register_human_public_key(
         "reviewer",
         &human.public_key_b64,
-        other_ws.policies["human-local"].clone(),
+        other_ws.policies["operator-local"].clone(),
     );
     assert_ne!(other_ws.workspace_id(), auth.workspace_id);
     let replayed = other_ws.call_tool("ket_land", &req).unwrap();
@@ -809,6 +813,7 @@ fn offline_verification_preserves_legacy_entries_without_landing_authorization()
             allow_new_network_effect: false,
             allow_new_db_effect: false,
             protected_witnesses: vec![],
+            ..CapabilityPolicy::default()
         },
     );
     ws.persist_all().unwrap();

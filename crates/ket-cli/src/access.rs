@@ -17,7 +17,7 @@ pub(super) enum Commands {
         #[command(subcommand)]
         action: Actor,
     },
-    /// Issue, inspect or verify short-lived agent certificates
+    /// Issue, inspect or verify short-lived certificates
     Cert {
         #[arg(long, global = true)]
         store: Option<PathBuf>,
@@ -63,7 +63,7 @@ pub(super) enum Actor {
     Revoke {
         actor: String,
     },
-    /// Verify and reconnect a moved checkout to its enrolled local human signing key
+    /// Verify and reconnect a moved checkout to its enrolled local signing key
     ReconnectKey {
         #[arg(long)]
         key: Option<PathBuf>,
@@ -73,7 +73,7 @@ pub(super) enum Actor {
 #[derive(Subcommand)]
 pub(super) enum Cert {
     /// Issue or rotate a certificate. Subsequent requests must present it.
-    Issue(Issue),
+    Issue(Box<Issue>),
     /// Decode the public claims without checking trust
     Inspect { file: PathBuf },
     /// Verify the signature, issuer, validity window and current workspace trust
@@ -88,6 +88,12 @@ pub(super) struct Issue {
     public_key: Option<PathBuf>,
     #[arg(long)]
     out: PathBuf,
+    /// Optional explicit issuer private key for delegated certificate issuance
+    #[arg(long)]
+    issuer_key: Option<PathBuf>,
+    /// Optional issuer certificate when sub-delegating from a cert-authenticated principal
+    #[arg(long)]
+    issuer_cert: Option<PathBuf>,
     /// Lifetime in seconds, maximum one day
     #[arg(long, default_value_t = 3600)]
     ttl: u64,
@@ -101,8 +107,26 @@ pub(super) struct Issue {
     allow_network_effects: bool,
     #[arg(long)]
     allow_db_effects: bool,
+    #[arg(long, alias = "require-human-approval")]
+    require_approval: bool,
     #[arg(long)]
-    require_human_approval: bool,
+    allow_protected_witness_edits: bool,
+    #[arg(long)]
+    can_approve_effects: bool,
+    #[arg(long)]
+    can_approve_protected_witnesses: bool,
+    #[arg(long)]
+    can_approve_previews: bool,
+    #[arg(long, value_delimiter = ',')]
+    can_approve_envs: Vec<String>,
+    #[arg(long)]
+    can_issue_certs: bool,
+    #[arg(long)]
+    can_land_lens: bool,
+    #[arg(long)]
+    can_sync_remote: bool,
+    #[arg(long)]
+    can_excise_actors: bool,
 }
 
 #[derive(Subcommand)]
@@ -118,8 +142,28 @@ pub(super) enum Policy {
         allow_network_effects: Option<bool>,
         #[arg(long, action = clap::ArgAction::Set)]
         allow_db_effects: Option<bool>,
+        #[arg(long, alias = "require-human-approval", action = clap::ArgAction::Set)]
+        require_approval: Option<bool>,
         #[arg(long, action = clap::ArgAction::Set)]
-        require_human_approval: Option<bool>,
+        allow_protected_witness_edits: Option<bool>,
+        #[arg(long, action = clap::ArgAction::Set)]
+        can_approve_effects: Option<bool>,
+        #[arg(long, action = clap::ArgAction::Set)]
+        can_approve_protected_witnesses: Option<bool>,
+        #[arg(long, action = clap::ArgAction::Set)]
+        can_approve_previews: Option<bool>,
+        #[arg(long, value_delimiter = ',')]
+        can_approve_envs: Option<Vec<String>>,
+        #[arg(long, action = clap::ArgAction::Set)]
+        can_issue_certs: Option<bool>,
+        #[arg(long, action = clap::ArgAction::Set)]
+        can_land_lens: Option<bool>,
+        #[arg(long, action = clap::ArgAction::Set)]
+        can_sync_remote: Option<bool>,
+        #[arg(long, action = clap::ArgAction::Set)]
+        can_excise_actors: Option<bool>,
+        #[arg(long, action = clap::ArgAction::Set)]
+        can_manage_policy: Option<bool>,
     },
 }
 
@@ -155,7 +199,7 @@ fn issue(ws: &mut KetWorkspaceServer, args: Issue) -> Result<(), String> {
         None => ws
             .keys
             .get(&args.actor)
-            .ok_or("Supply --public-key for a new agent")?
+            .ok_or("Supply --public-key for a new actor")?
             .public_only(),
     };
     let scope = CertScope {
@@ -163,9 +207,34 @@ fn issue(ws: &mut KetWorkspaceServer, args: Issue) -> Result<(), String> {
         allowed_envs: args.allowed_envs,
         allow_network_effects: args.allow_network_effects,
         allow_db_effects: args.allow_db_effects,
-        require_human_approval: args.require_human_approval,
+        require_approval: args.require_approval,
+        allow_protected_witness_edits: args.allow_protected_witness_edits,
+        can_approve_effects: args.can_approve_effects,
+        can_approve_protected_witnesses: args.can_approve_protected_witnesses,
+        can_approve_previews: args.can_approve_previews,
+        can_approve_envs: args.can_approve_envs,
+        can_issue_certs: args.can_issue_certs,
+        can_land_lens: args.can_land_lens,
+        can_sync_remote: args.can_sync_remote,
+        can_excise_actors: args.can_excise_actors,
     };
-    let cert = ws.issue_agent_cert(&key, args.ttl, args.allowed_nodes, scope)?;
+    let cert = if let Some(issuer_key_path) = args.issuer_key {
+        let issuer_key: ActorKeyPair = read(&issuer_key_path)?;
+        let issuer_cert = match args.issuer_cert {
+            Some(path) => Some(read::<ShortLivedCert>(&path)?),
+            None => None,
+        };
+        ws.issue_cert_by(
+            &issuer_key,
+            issuer_cert.as_ref(),
+            &key,
+            args.ttl,
+            args.allowed_nodes,
+            scope,
+        )?
+    } else {
+        ws.issue_agent_cert(&key, args.ttl, args.allowed_nodes, scope)?
+    };
     write_atomic(&args.out, &encode(&cert)?)?;
     println!(
         "Issued {} for {} through {}",
@@ -182,7 +251,17 @@ fn policy(ws: &mut KetWorkspaceServer, action: Policy) -> Result<(), String> {
             allowed_nodes,
             allow_network_effects,
             allow_db_effects,
-            require_human_approval,
+            require_approval,
+            allow_protected_witness_edits,
+            can_approve_effects,
+            can_approve_protected_witnesses,
+            can_approve_previews,
+            can_approve_envs,
+            can_issue_certs,
+            can_land_lens,
+            can_sync_remote,
+            can_excise_actors,
+            can_manage_policy,
         } => {
             ws.update_policy(&actor, |policy, approval| {
                 if let Some(nodes) = allowed_nodes {
@@ -194,8 +273,38 @@ fn policy(ws: &mut KetWorkspaceServer, action: Policy) -> Result<(), String> {
                 if let Some(db) = allow_db_effects {
                     policy.allow_new_db_effect = db;
                 }
-                if let Some(required) = require_human_approval {
+                if let Some(required) = require_approval {
                     *approval = required;
+                }
+                if let Some(v) = allow_protected_witness_edits {
+                    policy.allow_protected_witness_edits = v;
+                }
+                if let Some(v) = can_approve_effects {
+                    policy.can_approve_effects = v;
+                }
+                if let Some(v) = can_approve_protected_witnesses {
+                    policy.can_approve_protected_witnesses = v;
+                }
+                if let Some(v) = can_approve_previews {
+                    policy.can_approve_previews = v;
+                }
+                if let Some(envs) = can_approve_envs {
+                    policy.can_approve_envs = envs;
+                }
+                if let Some(v) = can_issue_certs {
+                    policy.can_issue_certs = v;
+                }
+                if let Some(v) = can_land_lens {
+                    policy.can_land_lens = v;
+                }
+                if let Some(v) = can_sync_remote {
+                    policy.can_sync_remote = v;
+                }
+                if let Some(v) = can_excise_actors {
+                    policy.can_excise_actors = v;
+                }
+                if let Some(v) = can_manage_policy {
+                    policy.can_manage_policy = v;
                 }
             })?;
             Some(actor)
@@ -216,8 +325,18 @@ fn policy(ws: &mut KetWorkspaceServer, action: Policy) -> Result<(), String> {
                     "allowedNodes": p.allowed_nodes,
                     "allowNetworkEffects": p.allow_new_network_effect,
                     "allowDbEffects": p.allow_new_db_effect,
-                    "requireHumanApproval": ws.access.require_human_approval.contains(id),
+                    "requireApproval": ws.access.require_approval.contains(id),
                     "protectedWitnesses": p.protected_witnesses,
+                    "allowProtectedWitnessEdits": p.allow_protected_witness_edits,
+                    "canApproveEffects": p.can_approve_effects,
+                    "canApproveProtectedWitnesses": p.can_approve_protected_witnesses,
+                    "canApprovePreviews": p.can_approve_previews,
+                    "canApproveEnvs": p.can_approve_envs,
+                    "canIssueCerts": p.can_issue_certs,
+                    "canLandLens": p.can_land_lens,
+                    "canSyncRemote": p.can_sync_remote,
+                    "canExciseActors": p.can_excise_actors,
+                    "canManagePolicy": p.can_manage_policy,
                 }),
             );
         }
@@ -287,7 +406,7 @@ pub(super) fn run(command: Commands) -> Result<(), String> {
             }
         },
         Commands::Cert { store, action } => match action {
-            Cert::Issue(args) => issue(&mut workspace(store)?, args)?,
+            Cert::Issue(args) => issue(&mut workspace(store)?, *args)?,
             Cert::Inspect { file } => println!("{}", json!(read::<ShortLivedCert>(&file)?)),
             Cert::Verify { file } => {
                 let cert: ShortLivedCert = read(&file)?;

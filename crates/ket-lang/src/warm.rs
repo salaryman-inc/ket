@@ -1982,7 +1982,7 @@ mod tests {
             signature: None,
             read_deps: vec![],
             removed_witnesses: vec![],
-            human_co_signed: false,
+            co_signed: false,
             authorization: None,
         }
     }

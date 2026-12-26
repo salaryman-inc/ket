@@ -10,7 +10,7 @@ From an initialized workspace, generate the key on the agent's machine. Store it
 ket actor keygen alice --key "$HOME/alice.key" --public-out "$HOME/alice.pub"
 ```
 
-The workspace operator issues the certificate and starts the daemon. Replace `pricing` with the module the agent can edit.
+The workspace operator (or an orchestrator agent granted `--can-issue-certs`) issues the certificate and starts the daemon. Replace `pricing` with the module the agent can edit. See [Keys and access](ACCESS.md) for delegating approval, preview, sync, or sub-delegated certificate capabilities to specialized reviewer, release, or orchestrator agents.
 
 ```sh
 ket cert issue alice --public-key "$HOME/alice.pub" --out "$HOME/alice.cert" \

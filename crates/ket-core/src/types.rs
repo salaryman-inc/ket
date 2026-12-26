@@ -322,10 +322,20 @@ pub struct LandingAuthorization {
     pub workspace_id: String,
     pub target_env: String,
     pub solve_mode: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub human_cosigner_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub human_cosignature: Option<String>,
+    #[serde(
+        default,
+        rename = "humanCosignerId",
+        alias = "cosignerId",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cosigner_id: Option<String>,
+    #[serde(
+        default,
+        rename = "humanCosignature",
+        alias = "cosignature",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cosignature: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -353,8 +363,10 @@ pub struct CausalPatch {
     pub read_deps: Vec<NodeId>,
     #[serde(default)]
     pub removed_witnesses: Vec<String>,
-    #[serde(default)]
-    pub human_co_signed: bool,
+    /// Whether an independent authorized principal co-signed this patch.
+    /// Serialized as `humanCoSigned` on the wire for audit-log signature compatibility.
+    #[serde(default, rename = "humanCoSigned", alias = "coSigned")]
+    pub co_signed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authorization: Option<LandingAuthorization>,
 }

@@ -602,10 +602,9 @@ fn signer_preparation(report: &mut Report<'_>, size: usize, graph: &SemanticGrap
             scope: Some(CertScope {
                 allowed_modules: vec!["m0".into()],
                 allowed_envs: vec!["dev".into()],
-                allow_network_effects: false,
-                allow_db_effects: false,
-                require_human_approval: false,
+                ..CertScope::default()
             }),
+            issuer_cert_id: None,
             issuer_signature: None,
         },
     )?;

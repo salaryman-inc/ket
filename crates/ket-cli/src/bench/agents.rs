@@ -422,7 +422,7 @@ fn previews(report: &mut Report<'_>, system: System) -> Result<()> {
         }
         for i in 10..30 {
             let mut p = mutation(i);
-            p.human_co_signed = true;
+            p.co_signed = true;
             let start = Instant::now();
             manager.land_in_env("prod", p)?;
             us += micros(start);

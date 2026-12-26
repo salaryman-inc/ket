@@ -233,7 +233,7 @@ fn patch(i: usize, op: GraphOp) -> CausalPatch {
         signature: None,
         read_deps: vec![],
         removed_witnesses: vec![],
-        human_co_signed: false,
+        co_signed: false,
         authorization: None,
     }
 }

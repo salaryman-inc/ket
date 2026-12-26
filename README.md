@@ -98,7 +98,7 @@ ket migrate
 
 `ket fsck` checks the complete store before any repair. It exits with an error on corrupt objects, invalid signatures, or inconsistent history. Use `--repair` only for damaged or missing checkpoint packs. See [Storage and recovery](STORAGE.md) for signed tip verification, migration backups and recovery limits.
 
-### Human IDE workflow
+### Local workspace & IDE workflow
 
 Run `ket init` once at the project root. It captures the initial graph and file hashes without overwriting your sources. Keep `.ket/` (including your private key) and `.ket-lens/` out of Git. The following commands work from any subdirectory.
 
@@ -112,7 +112,7 @@ ket show F1                 # or a patch ID printed by land
 ket sync
 ```
 
-When agents disagree, `ket status` lists the pending patches and conflicts. Run `ket diff <symbol>` to compare variants, then `ket resolve <symbol>` to choose one interactively. You can also use `--take 2`, `--file path/to/definition` or `--editor` (set `VISUAL` or `EDITOR` to an executable). Use the node ID or `module::symbol` to disambiguate names. Ket signs the resolution locally with the enrolled human key.
+When agents disagree, `ket status` lists the pending patches and conflicts. Run `ket diff <symbol>` to compare variants, then `ket resolve <symbol>` to choose one interactively. You can also use `--take 2`, `--file path/to/definition` or `--editor` (set `VISUAL` or `EDITOR` to an executable). Use the node ID or `module::symbol` to disambiguate names. Ket signs the resolution locally with the active enrolled signing key.
 
 `ket checkout F0` inspects the initial snapshot. Add `--out ../old-snapshot` to export into a **new** directory. `ket revert <patch-id>` lands a signed inverse and refuses overlapping edits or a failed verification. Use `ket excise <actor>` only for a compromised actor. This also removes causally tainted work. After a resolution, revert or excision, run `ket sync` to bring the frontier into your working files.
 
@@ -120,9 +120,9 @@ Use `ket env` or `ket env list` to inspect environment frontiers and previews. `
 
 ```sh
 ket env promote dev staging
-ket preview create checkout p_1_human-local --base prod
+ket preview create checkout p_1_operator-local --base prod
 ket preview deploy checkout ready --url https://example.org/checkout
-# A separate enrolled reviewer signs the approval.
+# An independent authorized reviewer (human or permissioned agent) signs the approval.
 ket preview approve checkout --key-file /path/to/reviewer-key.json
 ket promote preview:checkout prod
 ```
@@ -194,9 +194,9 @@ Ket syncs sibling temporary files before replacing state and syncs parent direct
 
 `ket_land`, `ket_edit`, `ket_resolve` and `ket_resolve_superposition` require a registered actor or a valid short-lived certificate. The daemon checks node scope and network/database effects before submitting the patch. Public-key clients sign the complete patch so that history verification, sync and Git export can verify the same signature after restart.
 
-1. Send `actorId`, `nodeId` (or `symbol`), `code`, and `prepareOnly: true`. Include `cert` when using a certificate. Restricted effects also require `humanCoSignerId` and `humanCoSignature` over `canonical_human_cosign_payload(actor_id, module, code)`.
-2. Inspect the returned `unsignedPatch`, including the author, base frontier, parents, operations and witnesses. Deserialize it as a `CausalPatch` and sign it locally with `ket_crypto::sign_patch`. Preparation never queues a patch or reserves its ID.
-3. Repeat the request with `prepareOnly: false` and the returned signature as `clientSignature`. If the patch changed, review and sign a fresh proposal.
+1. Send `actorId`, `nodeId` (or `symbol`), `code`, and `prepareOnly: true`. Include `cert` when using a certificate. Escalated effects, protected witness edits, or approval-gated landings also accept `cosignerId` (and optional `cosignerCert`) for an independent authorized approver principal (human or permissioned agent).
+2. Inspect the returned `unsignedPatch` and `authorization` envelope, including the author, base frontier, parents, operations and witnesses. Sign `unsignedPatch` locally with `ket_crypto::sign_patch`, and have the independent co-signer sign `authorization` with `ket_crypto::sign_landing_approval` when required. Preparation never queues a patch or reserves its ID.
+3. Repeat the request with `prepareOnly: false`, `clientSignature`, and (when co-signed) `cosignature`. Legacy field names `humanCoSignerId` / `humanCoSignature` remain supported. If the patch changed, review and sign a fresh proposal.
 
 Legacy signatures over just the actor, module and code are rejected. Withdraw any such queued patches with `ket_withdraw` and resubmit using the steps above. Pending changes and conflicts survive restarts. Withdrawing a queued patch removes it from affected previews and clears their approvals and deployment details.
 

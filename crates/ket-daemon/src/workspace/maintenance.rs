@@ -234,7 +234,7 @@ fn inspect(root: &Path, mut plan: Plan, tip: Option<&Path>) -> Result<String> {
     for path in children(&dir)? {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         match name.as_ref() {
-            "human-key.json" => {
+            "signer-key.json" | "human-key.json" => {
                 schema::decode::<ActorKeyPair>(&read(&path)?)?;
             }
             "lms-release-key.json" => {

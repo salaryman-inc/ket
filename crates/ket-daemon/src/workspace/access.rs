@@ -2,8 +2,8 @@
 use super::KetWorkspaceServer;
 use ket_core::{CausalPatch, GraphOp};
 use ket_crypto::{
-    authorize_patch, sign_cert, verify_signed_cert_offline, ActorKeyPair, AuthDecision,
-    CapabilityPolicy, CertDecision, CertScope, ShortLivedCert,
+    allows_pattern, authorize_patch, sign_cert, verify_cert_attenuation, verify_signed_cert_offline,
+    ActorKeyPair, AuthDecision, CapabilityPolicy, CertDecision, CertScope, ShortLivedCert,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -15,9 +15,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub struct AccessControl {
     pub ci_actors: BTreeSet<String>,
     pub revoked_actors: BTreeMap<String, ActorRole>,
-    pub require_human_approval: BTreeSet<String>,
-    /// Pin the latest certificate, including before the agent first connects.
+    #[serde(default, alias = "requireHumanApproval")]
+    pub require_approval: BTreeSet<String>,
+    /// Pin the latest certificate, including before the actor first connects.
     pub active_certs: BTreeMap<String, String>,
+    /// Track `cert_id -> issuer_actor_id` for delegation auditing and cascading revocation.
+    #[serde(default)]
+    pub cert_issuers: BTreeMap<String, String>,
+    /// Track `cert_id -> parent_cert_id` when a cert-authenticated principal sub-delegates.
+    #[serde(default)]
+    pub cert_parent_certs: BTreeMap<String, String>,
+    /// Retain issued certificate records so ancestor validity can be checked offline.
+    #[serde(default)]
+    pub issued_certs: BTreeMap<String, ShortLivedCert>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,12 +39,25 @@ pub enum ActorRole {
 }
 
 pub(super) struct EffectivePolicy {
-    policy: CapabilityPolicy,
-    cert: Option<ShortLivedCert>,
+    pub(super) policy: CapabilityPolicy,
+    pub(super) cert: Option<ShortLivedCert>,
 }
 
 fn allows(patterns: &[String], value: &str) -> bool {
-    patterns.iter().any(|s| s == "*" || s == value)
+    allows_pattern(patterns, value)
+}
+
+fn intersect_patterns(a: &[String], b: &[String]) -> Vec<String> {
+    if a.iter().any(|p| p == "*") {
+        return b.to_vec();
+    }
+    if b.iter().any(|p| p == "*") {
+        return a.to_vec();
+    }
+    a.iter()
+        .filter(|p| b.iter().any(|q| q == *p))
+        .cloned()
+        .collect()
 }
 
 fn deny(reason: &str) -> AuthDecision {
@@ -50,6 +73,42 @@ impl EffectivePolicy {
         }
     }
 
+    pub(super) fn requires_approval(&self, ws: &KetWorkspaceServer, actor_id: &str) -> bool {
+        ws.access.require_approval.contains(actor_id)
+            || self
+                .cert
+                .as_ref()
+                .and_then(|c| c.scope.as_ref())
+                .is_some_and(|s| s.require_approval)
+    }
+
+    pub(super) fn covers_patch_modules(
+        &self,
+        ws: &KetWorkspaceServer,
+        patch: &CausalPatch,
+    ) -> bool {
+        let Some(scope) = self.cert.as_ref().and_then(|c| c.scope.as_ref()) else {
+            return true;
+        };
+        let allowed = |module: &str| allows(&scope.allowed_modules, module);
+        for op in &patch.mutates {
+            let in_scope = match op {
+                GraphOp::AddNode { node } => allowed(&node.module),
+                _ => ws
+                    .repo
+                    .graph
+                    .get_node(op.target_node_id())
+                    .is_some_and(|node| allowed(&node.module)),
+            };
+            if !in_scope
+                || matches!(op, GraphOp::MoveNode { target_module, .. } if !allowed(target_module))
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     pub(super) fn authorize(
         &self,
         ws: &KetWorkspaceServer,
@@ -60,24 +119,11 @@ impl EffectivePolicy {
             if !allows(&scope.allowed_envs, env) {
                 return deny("environment_out_of_scope");
             }
-            if scope.require_human_approval && !patch.human_co_signed {
-                return deny("human_approval_required");
+            if scope.require_approval && !patch.co_signed {
+                return deny("approval_required");
             }
-            for op in &patch.mutates {
-                let allowed = |module: &str| allows(&scope.allowed_modules, module);
-                let in_scope = match op {
-                    GraphOp::AddNode { node } => allowed(&node.module),
-                    _ => ws
-                        .repo
-                        .graph
-                        .get_node(op.target_node_id())
-                        .is_some_and(|node| allowed(&node.module)),
-                };
-                if !in_scope
-                    || matches!(op, GraphOp::MoveNode { target_module, .. } if !allowed(target_module))
-                {
-                    return deny("module_out_of_scope");
-                }
+            if !self.covers_patch_modules(ws, patch) {
+                return deny("module_out_of_scope");
             }
         }
         ws.authorize_local(&self.policy, patch)
@@ -90,8 +136,8 @@ impl KetWorkspaceServer {
         policy: &CapabilityPolicy,
         patch: &CausalPatch,
     ) -> AuthDecision {
-        if self.access.require_human_approval.contains(&patch.author) && !patch.human_co_signed {
-            return deny("human_approval_required");
+        if self.access.require_approval.contains(&patch.author) && !patch.co_signed {
+            return deny("approval_required");
         }
         authorize_patch(policy, patch)
     }
@@ -121,7 +167,11 @@ impl KetWorkspaceServer {
             {
                 return Err("Actor already enrolled, revoked or has a different audit key".into());
             }
-            ws.register_public_key_agent(id, &key.public_key_b64, default_policy(false));
+            let policy = match role {
+                ActorRole::Human => CapabilityPolicy::operator_enrolled(),
+                ActorRole::Ci | ActorRole::Agent => CapabilityPolicy::default(),
+            };
+            ws.register_public_key_agent(id, &key.public_key_b64, policy);
             match role {
                 ActorRole::Human => {
                     ws.human_actors.insert(id.clone());
@@ -135,7 +185,7 @@ impl KetWorkspaceServer {
         })
     }
 
-    /// Retain the audit key, drop active credentials and withdraw pending work.
+    /// Retain the audit key, drop active credentials, cascade-revoke delegated certs, and withdraw pending work.
     pub fn revoke_actor(&mut self, id: &str) -> Result<(), String> {
         self.mutate(false, |ws| {
             if ws.keys.get(id).is_none() && !ws.trusted_cas.contains_key(id) {
@@ -147,9 +197,32 @@ impl KetWorkspaceServer {
             ws.human_actors.remove(id);
             ws.trusted_cas.remove(id);
             ws.policies.remove(id);
+
+            let mut to_revoke: BTreeSet<String> = BTreeSet::new();
             if let Some(cert) = ws.access.active_certs.remove(id) {
-                ws.revoke_cert(cert);
+                to_revoke.insert(cert);
             }
+            for (cert_id, issuer) in &ws.access.cert_issuers {
+                if issuer == id {
+                    to_revoke.insert(cert_id.clone());
+                }
+            }
+            loop {
+                let mut added = Vec::new();
+                for (child_id, parent_id) in &ws.access.cert_parent_certs {
+                    if to_revoke.contains(parent_id) && !to_revoke.contains(child_id) {
+                        added.push(child_id.clone());
+                    }
+                }
+                if added.is_empty() {
+                    break;
+                }
+                to_revoke.extend(added);
+            }
+            for cert_id in to_revoke {
+                ws.revoke_cert(cert_id);
+            }
+
             for preview in ws.envs.previews.values_mut() {
                 preview.approved_by.retain(|actor| actor != id);
             }
@@ -177,12 +250,12 @@ impl KetWorkspaceServer {
                 .policies
                 .get_mut(id)
                 .ok_or("No active policy for actor")?;
-            let mut approval = ws.access.require_human_approval.contains(id);
+            let mut approval = ws.access.require_approval.contains(id);
             update(policy, &mut approval);
             if approval {
-                ws.access.require_human_approval.insert(id.to_owned());
+                ws.access.require_approval.insert(id.to_owned());
             } else {
-                ws.access.require_human_approval.remove(id);
+                ws.access.require_approval.remove(id);
             }
             Ok(())
         })
@@ -195,44 +268,108 @@ impl KetWorkspaceServer {
         nodes: Vec<String>,
         scope: CertScope,
     ) -> Result<ShortLivedCert, String> {
+        let issuer = self.local_signer()?;
+        self.issue_cert_by(&issuer, None, key, ttl, nodes, scope)
+    }
+
+    /// Issue an attenuated short-lived certificate signed by any active principal holding `canIssueCerts`.
+    /// When `issuer_cert` is supplied, the child certificate is strictly attenuated against both
+    /// the issuer's repository policy and the issuer's own certificate scope and validity window.
+    pub fn issue_cert_by(
+        &mut self,
+        issuer: &ActorKeyPair,
+        issuer_cert: Option<&ShortLivedCert>,
+        key: &ActorKeyPair,
+        ttl: u64,
+        nodes: Vec<String>,
+        scope: CertScope,
+    ) -> Result<ShortLivedCert, String> {
         key.validate_public()?;
+        if issuer.private_key_b64.is_none() {
+            return Err("Issuer key does not contain a private signing key".into());
+        }
         if !(1..=86400).contains(&ttl) {
             return Err("TTL must be 1 to 86400 seconds".into());
         }
         self.mutate(false, |ws| {
-            let issuer = ws.local_signer()?;
+            let issuer_id = &issuer.actor_id;
+            if ws.access.revoked_actors.contains_key(issuer_id) {
+                return Err(format!("Issuer {issuer_id} is revoked"));
+            }
+            let issuer_eff = if let Some(ic) = issuer_cert {
+                if ic.actor_id != *issuer_id {
+                    return Err("Issuer certificate actor mismatch".into());
+                }
+                if ic.subject_public_key_b64 != issuer.public_key_b64 {
+                    return Err("Issuer key does not match issuer certificate public key".into());
+                }
+                ws.verify_agent_cert(ic)
+                    .map_err(|d| format!("Issuer certificate invalid: {}", d.as_oracle_str()))?;
+                ws.cert_policy(ic.clone())
+            } else {
+                if ws.access.active_certs.contains_key(issuer_id) {
+                    return Err(format!(
+                        "Issuer {issuer_id} requires its active certificate for sub-delegation"
+                    ));
+                }
+                let Some(reg) = ws.keys.get(issuer_id) else {
+                    return Err(format!("Unknown issuer {issuer_id}"));
+                };
+                if reg.public_key_b64 != issuer.public_key_b64 {
+                    return Err(format!("Issuer key mismatch for {issuer_id}"));
+                }
+                let Some(policy) = ws.policies.get(issuer_id).cloned() else {
+                    return Err(format!("No active policy for issuer {issuer_id}"));
+                };
+                EffectivePolicy { policy, cert: None }
+            };
+
             let id = &key.actor_id;
-            if ws.human_actors.contains(id)
-                || ws.access.revoked_actors.contains_key(id)
+            if ws.access.revoked_actors.contains_key(id)
                 || ws
                     .keys
                     .get(id)
                     .is_some_and(|k| k.public_key_b64 != key.public_key_b64)
             {
-                return Err("Expected a non-revoked agent with a matching public key".into());
+                return Err("Expected a non-revoked actor with a matching public key".into());
             }
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
-                .map_err(|e| e.to_string())?;
-            let cert = sign_cert(
-                &issuer,
-                ShortLivedCert {
-                    cert_id: issuer.new_cert_id()?,
-                    actor_id: id.clone(),
-                    issuer_id: issuer.actor_id.clone(),
-                    not_before: now.as_secs(),
-                    not_after: now.as_secs() + ttl,
-                    subject_public_key_b64: key.public_key_b64.clone(),
-                    allowed_nodes: nodes,
-                    scope: Some(scope),
-                    issuer_signature: None,
-                },
+                .map_err(|e| e.to_string())?
+                .as_secs();
+            let unsigned = ShortLivedCert {
+                cert_id: issuer.new_cert_id()?,
+                actor_id: id.clone(),
+                issuer_id: issuer_id.clone(),
+                not_before: now,
+                not_after: now + ttl,
+                subject_public_key_b64: key.public_key_b64.clone(),
+                allowed_nodes: nodes,
+                scope: Some(scope),
+                issuer_cert_id: issuer_cert.map(|c| c.cert_id.clone()),
+                issuer_signature: None,
+            };
+            verify_cert_attenuation(
+                &issuer_eff.policy,
+                issuer_eff.requires_approval(ws, issuer_id),
+                issuer_cert,
+                &unsigned,
             )?;
-            ws.add_trusted_ca(&issuer);
+            let cert = sign_cert(issuer, unsigned)?;
+            ws.add_trusted_ca(issuer);
             ws.remember_signer(key);
             ws.policies
                 .entry(id.clone())
-                .or_insert_with(|| default_policy(true));
+                .or_insert_with(CapabilityPolicy::operator_full);
+            ws.access
+                .cert_issuers
+                .insert(cert.cert_id.clone(), issuer_id.clone());
+            if let Some(parent_id) = &cert.issuer_cert_id {
+                ws.access
+                    .cert_parent_certs
+                    .insert(cert.cert_id.clone(), parent_id.clone());
+            }
+            ws.access.issued_certs.insert(cert.cert_id.clone(), cert.clone());
             if let Some(old) = ws
                 .access
                 .active_certs
@@ -248,6 +385,20 @@ impl KetWorkspaceServer {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
+        self.verify_cert_chain(cert, now, &mut BTreeSet::new())
+    }
+
+    fn verify_cert_chain(
+        &self,
+        cert: &ShortLivedCert,
+        now: u64,
+        visited: &mut BTreeSet<String>,
+    ) -> Result<(), CertDecision> {
+        if !visited.insert(cert.cert_id.clone()) {
+            return Err(CertDecision::DeniedRevoked {
+                cert_id: cert.cert_id.clone(),
+            });
+        }
         let decision =
             verify_signed_cert_offline(&self.trusted_cas, &self.revoked_cert_ids, now, cert);
         if decision != CertDecision::Valid {
@@ -266,26 +417,56 @@ impl KetWorkspaceServer {
             });
         }
         if self
+            .policies
+            .get(&cert.issuer_id)
+            .is_some_and(|p| !p.can_issue_certs)
+        {
+            return Err(CertDecision::DeniedUntrustedIssuer {
+                issuer_id: cert.issuer_id.clone(),
+            });
+        }
+        if self
             .keys
             .get(&cert.actor_id)
             .is_some_and(|key| key.public_key_b64 != cert.subject_public_key_b64)
         {
             return Err(CertDecision::DeniedInvalidSignature);
         }
+        if let Some(parent_id) = &cert.issuer_cert_id {
+            let Some(parent) = self.access.issued_certs.get(parent_id) else {
+                return Err(CertDecision::DeniedRevoked {
+                    cert_id: cert.cert_id.clone(),
+                });
+            };
+            if parent.actor_id != cert.issuer_id {
+                return Err(CertDecision::DeniedInvalidSignature);
+            }
+            if let Err(parent_err) = self.verify_cert_chain(parent, now, visited) {
+                return match parent_err {
+                    CertDecision::DeniedExpired { .. } => Err(CertDecision::DeniedExpired {
+                        now,
+                        not_after: parent.not_after,
+                    }),
+                    _ => Err(CertDecision::DeniedRevoked {
+                        cert_id: cert.cert_id.clone(),
+                    }),
+                };
+            }
+        }
         Ok(())
     }
 
-    pub(super) fn actor_credentials(
-        &mut self,
+    pub(super) fn resolve_actor_authority(
+        &self,
         actor: &str,
-        args: &Value,
-    ) -> Result<(ActorKeyPair, EffectivePolicy), Value> {
+        cert_val: &Value,
+    ) -> Result<(ActorKeyPair, EffectivePolicy), (String, Option<CertDecision>)> {
         if self.access.revoked_actors.contains_key(actor) {
-            return Err(self.reject(actor, "actor_revoked"));
+            return Err(("actor_revoked".into(), None));
         }
-        if args["cert"].is_null() {
+        if cert_val.is_null() {
             if self.access.active_certs.contains_key(actor) {
-                return Err(self.reject(actor, "certificate_required"));
+                return Err(("certificate_required".into(), None));
             }
             return match (self.keys.get(actor), self.policies.get(actor)) {
                 (Some(key), Some(policy)) => Ok((
@@ -295,19 +476,17 @@ impl KetWorkspaceServer {
                         cert: None,
                     },
                 )),
-                _ => Err(self.reject(actor, "unknown_actor_not_registered")),
+                _ => Err(("unknown_actor_not_registered".into(), None)),
             };
         }
-        let Ok(cert) = serde_json::from_value::<ShortLivedCert>(args["cert"].clone()) else {
-            return Err(self.reject(actor, "invalid_certificate"));
+        let Ok(cert) = serde_json::from_value::<ShortLivedCert>(cert_val.clone()) else {
+            return Err(("invalid_certificate".into(), None));
         };
         if cert.actor_id != actor {
-            return Err(self.reject(actor, "cert_actor_mismatch"));
+            return Err(("cert_actor_mismatch".into(), None));
         }
         if let Err(decision) = self.verify_agent_cert(&cert) {
-            let mut rejection = self.reject(actor, "invalid_certificate");
-            rejection["certDecision"] = json!(decision);
-            return Err(rejection);
+            return Err(("invalid_certificate".into(), Some(decision)));
         }
         let key = ActorKeyPair {
             actor_id: cert.actor_id.clone(),
@@ -316,6 +495,23 @@ impl KetWorkspaceServer {
             private_key_b64: None,
         };
         Ok((key, self.cert_policy(cert)))
+    }
+
+    pub(super) fn actor_credentials(
+        &mut self,
+        actor: &str,
+        args: &Value,
+    ) -> Result<(ActorKeyPair, EffectivePolicy), Value> {
+        match self.resolve_actor_authority(actor, &args["cert"]) {
+            Ok(ok) => Ok(ok),
+            Err((reason, cert_decision)) => {
+                let mut rejection = self.reject(actor, &reason);
+                if let Some(decision) = cert_decision {
+                    rejection["certDecision"] = json!(decision);
+                }
+                Err(rejection)
+            }
+        }
     }
 
     pub(super) fn check_pending_authority(&self, patch: &CausalPatch) -> Result<(), String> {
@@ -338,12 +534,18 @@ impl KetWorkspaceServer {
         Ok(())
     }
 
-    fn cert_policy(&self, cert: ShortLivedCert) -> EffectivePolicy {
+    pub(super) fn cert_policy(&self, cert: ShortLivedCert) -> EffectivePolicy {
         let mut policy = self
             .policies
             .get(&cert.actor_id)
             .cloned()
-            .unwrap_or_else(|| default_policy(cert.scope.is_some()));
+            .unwrap_or_else(|| {
+                if cert.scope.is_some() {
+                    CapabilityPolicy::operator_full()
+                } else {
+                    CapabilityPolicy::default()
+                }
+            });
         if !allows(&cert.allowed_nodes, "*") {
             if allows(&policy.allowed_nodes, "*") {
                 policy.allowed_nodes.clone_from(&cert.allowed_nodes);
@@ -356,19 +558,21 @@ impl KetWorkspaceServer {
         if let Some(scope) = &cert.scope {
             policy.allow_new_network_effect &= scope.allow_network_effects;
             policy.allow_new_db_effect &= scope.allow_db_effects;
+            policy.allow_protected_witness_edits &= scope.allow_protected_witness_edits;
+            policy.can_approve_effects &= scope.can_approve_effects;
+            policy.can_approve_protected_witnesses &= scope.can_approve_protected_witnesses;
+            policy.can_approve_previews &= scope.can_approve_previews;
+            policy.can_approve_envs =
+                intersect_patterns(&policy.can_approve_envs, &scope.can_approve_envs);
+            policy.can_issue_certs &= scope.can_issue_certs;
+            policy.can_land_lens &= scope.can_land_lens;
+            policy.can_sync_remote &= scope.can_sync_remote;
+            policy.can_excise_actors &= scope.can_excise_actors;
+            policy.can_manage_policy = false;
         }
         EffectivePolicy {
             policy,
             cert: Some(cert),
         }
-    }
-}
-
-fn default_policy(allow_effects: bool) -> CapabilityPolicy {
-    CapabilityPolicy {
-        allowed_nodes: vec!["*".into()],
-        allow_new_network_effect: allow_effects,
-        allow_new_db_effect: allow_effects,
-        protected_witnesses: vec![],
     }
 }

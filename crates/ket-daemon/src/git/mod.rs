@@ -236,6 +236,16 @@ fn reconcile_commit(ws: &mut KetWorkspaceServer, git: &Git<'_>, sha: String) -> 
     });
     if !delta.clean.is_empty() || !delta.conflicts.is_empty() {
         let signer = ws.local_signer()?;
+        if !ws
+            .policies
+            .get(&signer.actor_id)
+            .is_some_and(|p| p.can_sync_remote)
+        {
+            return Err(format!(
+                "Actor '{}' lacks remote/git sync capability (canSyncRemote)",
+                signer.actor_id
+            ));
+        }
         let frontier = ws.repo.frontier_id();
         if !delta.clean.is_empty()
             && ws

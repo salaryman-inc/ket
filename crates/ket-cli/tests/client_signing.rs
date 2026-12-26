@@ -23,6 +23,7 @@ fn workspace() -> (tempfile::TempDir, KetWorkspaceServer, ActorKeyPair, Value) {
             allow_new_network_effect: false,
             allow_new_db_effect: false,
             protected_witnesses: vec![],
+            ..CapabilityPolicy::default()
         },
     );
     ws.persist_all().unwrap();
