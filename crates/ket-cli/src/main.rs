@@ -122,6 +122,8 @@ enum Commands {
         profile: String,
         #[arg(long)]
         webhook_url: Option<String>,
+        #[arg(long)]
+        webhook_secret: Option<String>,
     },
     #[command(flatten)]
     Daily(daily::Command),
@@ -438,10 +440,16 @@ fn run(cli: Cli) -> Result<(), String> {
             port,
             profile,
             webhook_url,
+            webhook_secret,
         } => {
             let mut ws = KetWorkspaceServer::new(&src_dir, store, parse_profile(&profile))?;
+            let secret = webhook_secret.or_else(|| std::env::var("KET_WEBHOOK_SECRET").ok());
             if let Some(u) = webhook_url {
-                ws.add_deploy_webhook(u);
+                if let Some(ref s) = secret {
+                    ws.add_deploy_webhook_with_secret(u, s);
+                } else {
+                    ws.add_deploy_webhook(u);
+                }
             }
             let shared = Arc::new(Mutex::new(ws));
             let (stop, stopped) = std::sync::mpsc::sync_channel(1);
@@ -453,7 +461,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 shared,
                 port,
                 std::env::var("KET_DAEMON_TOKEN").ok(),
-                std::env::var("KET_WEBHOOK_SECRET").ok(),
+                secret,
             )?;
             println!(
                 "ket Rust daemon listening at {} (MCP /mcp, POST /rpc, GET /, GET /api/snapshot, POST /api/preview/deployment, GET /events)",

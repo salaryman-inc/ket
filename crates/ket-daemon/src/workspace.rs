@@ -1,6 +1,11 @@
 mod probes;
 mod read;
+mod webhook;
 pub(crate) use read::ReadTracking;
+pub use webhook::{
+    compute_webhook_signature, deliver_webhook_json, verify_webhook_signature,
+    HttpPreviewWebhookHook, WebhookConfig,
+};
 
 use crate::object_store::ContentObjectStore;
 use crate::transaction::{revision, Transaction};
@@ -8,9 +13,8 @@ use crate::write_atomic;
 use ket_core::{
     apply_patch_set, ActorType, Assumption, CausalPatch, EnvironmentManager, FinalityController,
     FrontierId, GraphOp, KetRepo, LandingAuthorization, MetricsTracker, NarrativeEntry,
-    NarrativeLedger, NodeId, PersistedEnvState, PreviewDeployEvent, PreviewDeployHook,
-    PreviewDeployStatus, Principal, SemanticGraph, SolveReport, VerificationResult,
-    VerificationTimings, Witness,
+    NarrativeLedger, NodeId, PersistedEnvState, PreviewDeployStatus, Principal, SemanticGraph,
+    SolveReport, VerificationResult, VerificationTimings, Witness,
 };
 use ket_crypto::schema;
 use ket_crypto::persistence::{read_json_lines, WorkspaceLock};
@@ -29,8 +33,6 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha512};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
-use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -117,39 +119,6 @@ pub fn canonical_human_cosign_payload(actor_id: &str, module: &str, code: &str) 
 
 pub fn canonical_preview_approval_payload(slug: &str, approver_id: &str) -> Vec<u8> {
     format!("ket-preview-approve-v1:{slug}:{approver_id}").into_bytes()
-}
-
-/// Issue #9: Vendor-neutral HTTP POST Preview Deploy Webhook dispatcher.
-#[derive(Debug)]
-pub struct HttpPreviewWebhookHook {
-    pub urls: Arc<Mutex<Vec<String>>>,
-}
-
-impl PreviewDeployHook for HttpPreviewWebhookHook {
-    fn on_preview_event(&self, event: &PreviewDeployEvent) {
-        let urls = self.urls.lock().unwrap().clone();
-        let body = serde_json::to_string(event).unwrap_or_default();
-        for url in urls {
-            let _ = post_json_best_effort(&url, &body);
-        }
-    }
-}
-
-fn post_json_best_effort(url: &str, body: &str) -> Result<(), String> {
-    let stripped = url
-        .strip_prefix("http://")
-        .ok_or_else(|| "Only http:// supported for built-in webhook POST".to_string())?;
-    let (host_port, path) = match stripped.find('/') {
-        Some(idx) => (&stripped[..idx], &stripped[idx..]),
-        None => (stripped, "/"),
-    };
-    let mut stream = TcpStream::connect(host_port).map_err(|e| e.to_string())?;
-    let req = format!(
-        "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
-    Ok(())
 }
 
 pub type CustomVerifierFn =
@@ -350,6 +319,7 @@ pub struct KetWorkspaceServer {
     pub narrative: NarrativeLedger,
     pub metrics: MetricsTracker,
     pub deploy_webhook_urls: Arc<Mutex<Vec<String>>>,
+    deploy_webhook_secrets: Arc<Mutex<BTreeMap<String, String>>>,
     persisted_actors: RefCell<BTreeSet<String>>,
     pending_certs: BTreeMap<String, (ShortLivedCert, String)>,
     disk_revision: Cell<Option<[u8; 64]>>,
@@ -410,9 +380,11 @@ impl KetWorkspaceServer {
         let repo = KetRepo::new(genesis_graph.clone(), vec![]);
         let mut envs = EnvironmentManager::new(genesis_graph.clone());
         let webhook_urls = Arc::new(Mutex::new(Vec::new()));
-        envs.register_deploy_hook(Box::new(HttpPreviewWebhookHook {
-            urls: webhook_urls.clone(),
-        }));
+        let webhook_secrets = Arc::new(Mutex::new(BTreeMap::new()));
+        envs.register_deploy_hook(Box::new(HttpPreviewWebhookHook::new(
+            webhook_urls.clone(),
+            webhook_secrets.clone(),
+        )));
 
         let mut server = Self {
             source_dir,
@@ -438,6 +410,7 @@ impl KetWorkspaceServer {
             narrative: NarrativeLedger::default(),
             metrics,
             deploy_webhook_urls: webhook_urls,
+            deploy_webhook_secrets: webhook_secrets,
             persisted_actors: RefCell::default(),
             pending_certs: BTreeMap::new(),
             disk_revision: Cell::new(Some(revision(&ket_dir)?)),
@@ -547,6 +520,63 @@ impl KetWorkspaceServer {
             tests: &self.tests,
         }
         .verify(&self.repo, graph, witnesses, &[])
+    }
+
+    fn verify_env_transition(
+        &self,
+        base_ids: &[String],
+        merged_ids: &[String],
+    ) -> Result<VerificationResult, String> {
+        let base_graph = self.envs.materialize_graph(base_ids)?;
+        let candidate_graph = self.envs.materialize_graph(merged_ids)?;
+        let changed = base_graph.diff_node_ids(&candidate_graph);
+        let mut removed = BTreeSet::new();
+        let mut by_id: BTreeMap<String, Witness> = BTreeMap::new();
+        for w in &self.repo.registered_witnesses {
+            by_id.insert(w.id.clone(), w.clone());
+        }
+        for pid in merged_ids {
+            if let Some(patch) = self.envs.patch_catalog.get(pid) {
+                for r in &patch.removed_witnesses {
+                    removed.insert(r.clone());
+                }
+                for w in &patch.witnesses {
+                    by_id.insert(w.id.clone(), w.clone());
+                }
+            }
+        }
+        let all_witnesses: Vec<Witness> = by_id
+            .into_values()
+            .filter(|w| !removed.contains(&w.id))
+            .collect();
+        let affected: Vec<Witness> = if changed.is_empty() {
+            all_witnesses
+        } else {
+            candidate_graph
+                .select_affected_witnesses(&changed, &all_witnesses)
+                .into_iter()
+                .cloned()
+                .collect()
+        };
+        let mut result = run_verifier(
+            &self.registry,
+            self.custom_verifier.as_ref(),
+            &candidate_graph,
+            &affected,
+        );
+        if result.ok && !self.tests.runners.is_empty() {
+            if let Err(err) = self.tests.verify_suites(
+                &self.registry,
+                &base_graph,
+                &base_graph,
+                &candidate_graph,
+                &mut result,
+            ) {
+                result.ok = false;
+                result.type_errors.push(err);
+            }
+        }
+        Ok(result)
     }
 
     fn solve_repo(&mut self) -> Result<SolveReport, String> {
@@ -887,6 +917,21 @@ impl KetWorkspaceServer {
         }
     }
 
+    /// Register an outbound preview webhook URL with a runtime HMAC-SHA256 signing secret.
+    /// Secrets remain in memory only and are never persisted into `.ket/config.json`.
+    pub fn add_deploy_webhook_with_secret(
+        &mut self,
+        url: impl Into<String>,
+        secret: impl Into<String>,
+    ) {
+        let u = url.into();
+        self.add_deploy_webhook(u.clone());
+        let s = secret.into();
+        if !s.is_empty() {
+            self.deploy_webhook_secrets.lock().unwrap().insert(u, s);
+        }
+    }
+
     pub fn register_public_key_agent(
         &mut self,
         actor_id: &str,
@@ -1125,6 +1170,9 @@ impl KetWorkspaceServer {
             }
             for url in self.deploy_webhook_urls.lock().unwrap().iter() {
                 fresh.add_deploy_webhook(url);
+            }
+            for (url, secret) in self.deploy_webhook_secrets.lock().unwrap().iter() {
+                fresh.add_deploy_webhook_with_secret(url, secret);
             }
             fresh.custom_verifier = self.custom_verifier.take();
             fresh.key_home_override = self.key_home_override.take();
@@ -1377,6 +1425,7 @@ impl KetWorkspaceServer {
             json!({ "name": "ket_story", "description": "Read intent-grouped narrative entries for a goalId" }),
             json!({ "name": "ket_envs", "description": "List dev/staging/prod environments and active preview Lenses" }),
             json!({ "name": "ket_preview_create", "description": "Create an auto-rebasing Preview Lens" }),
+            json!({ "name": "ket_preview_combine", "description": "Algebraically combine multiple previews onto a shared base environment" }),
             json!({ "name": "ket_preview_approve", "description": "Record human approval on a Preview Lens" }),
             json!({ "name": "ket_preview_set_deployment", "description": "Callback to record live preview URL & deployment status (Issue #9)" }),
             json!({ "name": "ket_promote", "description": "Promote an environment or approved preview to staging/prod" }),
@@ -2092,6 +2141,45 @@ impl KetWorkspaceServer {
                 let pv = self.envs.create_preview(slug, author, base_env, patch_ids)?;
                 Ok(json!({ "ok": true, "preview": pv }))
             }
+            "ket_preview_combine" => {
+                let slug = args["slug"].as_str().ok_or("slug required")?;
+                let author = args["author"].as_str().unwrap_or("human");
+                let base_env = args["baseEnv"].as_str();
+                let source_slugs: Vec<String> = args["sourceSlugs"]
+                    .as_array()
+                    .ok_or("sourceSlugs array required")?
+                    .iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect();
+                let composed = self
+                    .envs
+                    .compose_previews(slug, author, &source_slugs, base_env)?;
+                let verification = if composed.preview.clean {
+                    let base_ids = self
+                        .envs
+                        .environments
+                        .get(&composed.preview.base_env)
+                        .map_or_default(|e| e.patch_ids.clone());
+                    let mut combined = base_ids.clone();
+                    for pid in &composed.preview.patch_ids {
+                        if !combined.contains(pid) {
+                            combined.push(pid.clone());
+                        }
+                    }
+                    Some(self.verify_env_transition(&base_ids, &combined)?)
+                } else {
+                    None
+                };
+                Ok(json!({
+                    "ok": true,
+                    "preview": composed.preview,
+                    "sourceSlugs": composed.source_slugs,
+                    "structuralConflicts": composed.structural_conflicts,
+                    "superpositions": composed.superpositions,
+                    "causalConflicts": composed.causal_conflicts,
+                    "verification": verification,
+                }))
+            }
             "ket_preview_approve" => {
                 let slug = args["slug"].as_str().ok_or("slug required")?;
                 let approver = args["approverId"].as_str().ok_or("approverId required")?;
@@ -2143,6 +2231,37 @@ impl KetWorkspaceServer {
             "ket_promote" => {
                 let to_env = args["toEnv"].as_str().unwrap_or("prod");
                 let by = args["promotedBy"].as_str().unwrap_or("human");
+                let (base_ids, merged_ids) = if let Some(slug) = args["previewSlug"].as_str() {
+                    self.envs.preview_promotion_plan(slug, to_env)?
+                } else {
+                    let from_env = args["fromEnv"].as_str().unwrap_or("dev");
+                    self.envs.env_promotion_plan(from_env, to_env)?
+                };
+                let verification = self.verify_env_transition(&base_ids, &merged_ids)?;
+                if !verification.ok {
+                    let mut reasons = verification.type_errors.clone();
+                    for wr in verification.witness_results.iter().filter(|w| !w.passed) {
+                        reasons.push(format!(
+                            "witness {} failed: {}",
+                            wr.witness_id,
+                            wr.error.as_deref().unwrap_or("failed")
+                        ));
+                    }
+                    let reason = if reasons.is_empty() {
+                        format!("Verification failed before promoting to {to_env}")
+                    } else {
+                        format!(
+                            "Promotion to {to_env} blocked by verification: {}",
+                            reasons.join("; ")
+                        )
+                    };
+                    return Ok(json!({
+                        "ok": false,
+                        "status": "verification_failed",
+                        "reason": reason,
+                        "verification": verification,
+                    }));
+                }
                 let env_state = if let Some(slug) = args["previewSlug"].as_str() {
                     self.envs.promote_preview(slug, to_env, by)?
                 } else {
@@ -2155,7 +2274,8 @@ impl KetWorkspaceServer {
                         "name": env_state.name,
                         "frontierLabel": env_state.frontier_label(),
                         "patchIds": env_state.patch_ids,
-                    }
+                    },
+                    "verification": verification,
                 }))
             }
             "ket_excise_actor" => {

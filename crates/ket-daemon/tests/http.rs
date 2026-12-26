@@ -262,3 +262,148 @@ fn background_refresh_streams_external_commits_and_rejects_replayed_lens_edits()
     assert!(submit(&patch).contains("signature"));
     assert_eq!(open().log.entries.len(), 1);
 }
+
+#[test]
+fn outbound_webhook_signs_hmac_retries_503_enforces_timeout_and_accepts_https() {
+    use ket_daemon::{deliver_webhook_json, verify_webhook_signature, WebhookConfig};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::time::Instant;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let captured_clone = captured.clone();
+    let server = std::thread::spawn(move || {
+        for attempt in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut bytes = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut expected_total = None;
+            while let Ok(n) = stream.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                bytes.extend_from_slice(&buf[..n]);
+                if expected_total.is_none() {
+                    if let Some(pos) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&bytes[..pos]);
+                        let len = head
+                            .lines()
+                            .find_map(|line| {
+                                let (k, v) = line.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        expected_total = Some(pos + 4 + len);
+                    }
+                }
+                if expected_total.is_some_and(|total| bytes.len() >= total) {
+                    break;
+                }
+            }
+            let raw = String::from_utf8_lossy(&bytes).to_string();
+            let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+            captured_clone
+                .lock()
+                .unwrap()
+                .push((head.to_string(), body.to_string()));
+            if attempt == 0 {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 5\r\nConnection: close\r\n\r\nretry",
+                );
+            } else {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+            }
+        }
+    });
+
+    let body = br#"{"kind":"created","slug":"combo"}"#;
+    let secret = "per-webhook-secret-52";
+    let config = WebhookConfig {
+        connect_timeout: Duration::from_secs(2),
+        request_timeout: Duration::from_secs(2),
+        max_attempts: 3,
+        initial_backoff: Duration::from_millis(20),
+    };
+    let status = deliver_webhook_json(
+        &format!("http://{addr}/hook"),
+        "created",
+        body,
+        Some(secret),
+        &config,
+    )
+    .unwrap();
+    assert_eq!(status, 200);
+    server.join().unwrap();
+
+    let attempts = captured.lock().unwrap();
+    assert_eq!(attempts.len(), 2);
+    let sig_header = attempts[1]
+        .0
+        .lines()
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.eq_ignore_ascii_case("x-ket-signature")
+                .then(|| v.trim().to_string())
+        })
+        .expect("missing X-Ket-Signature header");
+    assert!(verify_webhook_signature(secret, body, &sig_header));
+    assert!(!verify_webhook_signature("wrong-secret", body, &sig_header));
+    assert!(!verify_webhook_signature(secret, b"{}", &sig_header));
+
+    let bad_scheme = deliver_webhook_json("ftp://127.0.0.1/hook", "created", body, None, &config);
+    assert!(bad_scheme.unwrap_err().contains("https://"));
+
+    let stall_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let stall_addr = stall_listener.local_addr().unwrap();
+    let _stall_thread = std::thread::spawn(move || {
+        if let Ok((_stream, _)) = stall_listener.accept() {
+            std::thread::sleep(Duration::from_secs(3));
+        }
+    });
+    let fast_timeout = WebhookConfig {
+        connect_timeout: Duration::from_millis(250),
+        request_timeout: Duration::from_millis(250),
+        max_attempts: 1,
+        initial_backoff: Duration::from_millis(10),
+    };
+    let start = Instant::now();
+    let timed_out = deliver_webhook_json(
+        &format!("http://{stall_addr}/slow"),
+        "created",
+        body,
+        None,
+        &fast_timeout,
+    );
+    assert!(timed_out.is_err());
+    assert!(start.elapsed() < Duration::from_secs(2));
+
+    let plain_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let plain_addr = plain_listener.local_addr().unwrap();
+    let tls_probe = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = plain_listener.accept() {
+            let mut first = [0u8; 3];
+            let _ = stream.read(&mut first);
+            first
+        } else {
+            [0u8; 3]
+        }
+    });
+    let https_res = deliver_webhook_json(
+        &format!("https://{plain_addr}/tls"),
+        "created",
+        body,
+        Some(secret),
+        &fast_timeout,
+    );
+    assert!(https_res.is_err());
+    let err = https_res.unwrap_err();
+    assert!(!err.contains("Only http://"), "{err}");
+    let handshake = tls_probe.join().unwrap();
+    assert_eq!(handshake[0], 0x16, "Expected TLS ClientHello record");
+}

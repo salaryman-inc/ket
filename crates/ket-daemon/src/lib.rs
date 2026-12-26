@@ -13,10 +13,11 @@ pub use server::{serve_stdio, KetHttpDaemon};
 #[allow(deprecated)]
 pub use workspace::{canonical_client_edit_payload, canonical_human_cosign_payload};
 pub use workspace::{
-    canonical_preview_approval_payload, export_frontier_to_git, human_lens_status,
-    init_ket_workspace, init_ket_workspace_in, init_ket_workspace_with_mode, land_human_lens,
-    open_human_lens, sync_human_lens, HttpPreviewWebhookHook, InitKeyMode, KetWorkspaceServer,
-    LocalLensManifest, McpProfile, PersistedKetConfig,
+    canonical_preview_approval_payload, compute_webhook_signature, deliver_webhook_json,
+    export_frontier_to_git, human_lens_status, init_ket_workspace, init_ket_workspace_in,
+    init_ket_workspace_with_mode, land_human_lens, open_human_lens, sync_human_lens,
+    verify_webhook_signature, HttpPreviewWebhookHook, InitKeyMode, KetWorkspaceServer,
+    LocalLensManifest, McpProfile, PersistedKetConfig, WebhookConfig,
 };
 
 #[cfg(test)]
@@ -232,16 +233,40 @@ mod tests {
         let rec_clone = received.clone();
         let hook_thread = thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept() {
+                let mut raw = Vec::new();
                 let mut buf = [0u8; 4096];
-                if let Ok(n) = stream.read(&mut buf) {
-                    let text = String::from_utf8_lossy(&buf[..n]);
-                    if let Some(body) = text.split("\r\n\r\n").nth(1) {
-                        if let Ok(v) = serde_json::from_str::<Value>(body) {
-                            rec_clone.lock().unwrap().push(v);
+                let mut expected_total = None;
+                while let Ok(n) = stream.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if expected_total.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&raw[..pos]);
+                            let content_len = head
+                                .lines()
+                                .find_map(|line| {
+                                    let (k, v) = line.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            expected_total = Some(pos + 4 + content_len);
                         }
                     }
-                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+                    if expected_total.is_some_and(|total| raw.len() >= total) {
+                        break;
+                    }
                 }
+                let text = String::from_utf8_lossy(&raw);
+                if let Some(body) = text.split("\r\n\r\n").nth(1) {
+                    if let Ok(v) = serde_json::from_str::<Value>(body) {
+                        rec_clone.lock().unwrap().push(v);
+                    }
+                }
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
             }
         });
 
@@ -600,6 +625,7 @@ mod tests {
             ("ket_withdraw", json!({"patchId":queued["patchId"]})),
         ] {
             let mut ws = open();
+            attach_oxc_fallback_if_no_tsc(&mut ws);
             assert_eq!(ws.call_tool(name, &args).unwrap()["ok"], true);
             let before = ws.call_tool("ket_envs", &json!({})).unwrap();
             drop(ws);

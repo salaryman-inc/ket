@@ -33,6 +33,14 @@ pub(crate) enum Preview {
         base: String,
         patches: Vec<String>,
     },
+    /// Algebraically combine two or more previews onto a shared base environment
+    Combine {
+        slug: String,
+        #[arg(long)]
+        base: Option<String>,
+        #[arg(required = true, num_args = 2..)]
+        sources: Vec<String>,
+    },
     /// Sign approval with the enrolled human key
     Approve {
         slug: String,
@@ -102,6 +110,19 @@ fn preview(ws: &mut KetWorkspaceServer, action: Preview) -> Result<Value, String
                 "slug": slug, "author": signer(ws)?.actor_id, "baseEnv": base, "patchIds": patches,
             }))
         }
+        Preview::Combine {
+            slug,
+            base,
+            sources,
+        } => ws.call_tool(
+            "ket_preview_combine",
+            &json!({
+                "slug": slug,
+                "author": signer(ws)?.actor_id,
+                "baseEnv": base,
+                "sourceSlugs": sources,
+            }),
+        ),
         Preview::Approve { slug, key_file } => {
             let key = match key_file {
                 Some(path) => ws.signer_at(&path)?,
