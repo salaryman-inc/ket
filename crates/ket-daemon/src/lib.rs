@@ -7,7 +7,7 @@ pub mod workspace;
 
 pub use ket_crypto::persistence::write_atomic;
 pub use object_store::{
-    CheckpointWriteStats, ContentObjectStore, FrontierCheckpoint, NodeHeader,
+    CheckpointPrefixCache, CheckpointWriteStats, ContentObjectStore, FrontierCheckpoint, NodeHeader,
 };
 pub use server::{serve_stdio, KetHttpDaemon};
 #[allow(deprecated)]
@@ -17,7 +17,7 @@ pub use workspace::{
     export_frontier_to_git, human_lens_status, init_ket_workspace, init_ket_workspace_in,
     init_ket_workspace_with_mode, land_human_lens, open_human_lens, sync_human_lens,
     verify_webhook_signature, HttpPreviewWebhookHook, InitKeyMode, KetWorkspaceServer,
-    LocalLensManifest, McpProfile, PersistedKetConfig, WebhookConfig,
+    LocalLensManifest, McpProfile, PersistedKetConfig, StartupTimings, WebhookConfig,
 };
 
 #[cfg(test)]
@@ -1765,5 +1765,470 @@ mod tests {
             .registered_witnesses
             .contains_id("w_alpha_new"));
         assert_index_matches_scan(&reloaded_after_excise);
+    }
+
+    #[test]
+    fn verified_prefix_fast_path_restarts_preserves_stale_parents_and_replays_short_suffix() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        fs::write(
+            src_dir.path().join("m.ts"),
+            "export function f(): number { return 0; }\n",
+        )
+        .unwrap();
+
+        let mut ws = KetWorkspaceServer::new(
+            src_dir.path(),
+            Some(store_dir.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+        attach_oxc_fallback_if_no_tsc(&mut ws);
+        let a_kp = ActorKeyPair::generate("a").unwrap();
+        let b_kp = ActorKeyPair::generate("b").unwrap();
+        for (actor, kp) in [("a", &a_kp), ("b", &b_kp)] {
+            ws.register_public_key_agent(
+                actor,
+                &kp.public_key_b64,
+                CapabilityPolicy {
+                    allowed_nodes: vec!["*".to_string()],
+                    allow_new_network_effect: false,
+                    allow_new_db_effect: false,
+                    protected_witnesses: vec![],
+                },
+            );
+        }
+
+        let mut landed_ids = Vec::new();
+        for i in 1..=5 {
+            let req = sign_edit(
+                &mut ws,
+                &a_kp,
+                json!({
+                    "actorId": "a",
+                    "module": "m",
+                    "symbol": "f",
+                    "code": format!("export function f(): number {{ return {i}; }}"),
+                }),
+            );
+            let res = ws.call_tool("ket_land", &req).unwrap();
+            assert_eq!(res["status"], "collapsed", "{res}");
+            landed_ids.push(res["patchId"].as_str().unwrap().to_string());
+        }
+        ws.persist_all().unwrap();
+        let checkpoint_root = ws.repo.graph.merkle_root_hex();
+        let checkpoint_dag = ws.repo.dag.clone();
+        drop(ws);
+
+        let mut reopened = KetWorkspaceServer::new(
+            src_dir.path(),
+            Some(store_dir.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+        attach_oxc_fallback_if_no_tsc(&mut reopened);
+        assert!(reopened.startup_timings.used_prefix_cache);
+        assert_eq!(reopened.checkpoint_replayed_from, 5);
+        assert_eq!(reopened.log.entries.prefix_len(), 5);
+        assert!(reopened.log.entries.suffix().is_empty());
+        assert_eq!(reopened.log.entries.len(), 5);
+        assert_eq!(reopened.repo.graph.merkle_root_hex(), checkpoint_root);
+        assert_eq!(reopened.repo.dag, checkpoint_dag);
+
+        let dangling = sign_edit(
+            &mut reopened,
+            &b_kp,
+            json!({
+                "actorId": "b",
+                "module": "m",
+                "symbol": "f",
+                "code": "export function f(): number { return 77; }",
+            }),
+        );
+        let mut bad_parent = dangling;
+        bad_parent["parents"] = json!(["nonexistent_parent"]);
+        assert!(reopened
+            .call_tool("ket_land", &bad_parent)
+            .unwrap_err()
+            .contains("causal parent"));
+
+        let stale = sign_edit(
+            &mut reopened,
+            &b_kp,
+            json!({
+                "actorId": "b",
+                "module": "m",
+                "symbol": "f",
+                "baseFrontier": "F1",
+                "parents": [landed_ids[0]],
+                "code": "export function f(): number { return 88; }",
+            }),
+        );
+        let stale_res = reopened.call_tool("ket_land", &stale).unwrap();
+        assert_eq!(stale_res["status"], "superposition", "{stale_res}");
+        drop(reopened);
+
+        let mut ws_suffix = KetWorkspaceServer::new(
+            src_dir.path(),
+            Some(store_dir.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+        attach_oxc_fallback_if_no_tsc(&mut ws_suffix);
+        ws_suffix.repo.active_superpositions.clear();
+        ws_suffix.repo.active_causal_conflicts.clear();
+        ws_suffix.repo.pending_patches.clear();
+        ws_suffix.persist_all().unwrap();
+        let saved_latest_json = fs::read(store_dir.path().join(".ket/checkpoints/latest.json")).unwrap();
+        let saved_latest_pack = fs::read(store_dir.path().join(".ket/checkpoints/latest.pack")).unwrap();
+        let saved_latest_prefix =
+            fs::read(store_dir.path().join(".ket/checkpoints/latest.prefix")).unwrap();
+
+        for i in 6..=8 {
+            let req = sign_edit(
+                &mut ws_suffix,
+                &a_kp,
+                json!({
+                    "actorId": "a",
+                    "module": "m",
+                    "symbol": "f",
+                    "code": format!("export function f(): number {{ return {i}; }}"),
+                }),
+            );
+            let res = ws_suffix.call_tool("ket_land", &req).unwrap();
+            assert_eq!(res["status"], "collapsed", "{res}");
+        }
+        let final_root = ws_suffix.repo.graph.merkle_root_hex();
+        let final_frontier = ws_suffix.repo.frontier_id();
+        drop(ws_suffix);
+
+        fs::write(
+            store_dir.path().join(".ket/checkpoints/latest.json"),
+            saved_latest_json,
+        )
+        .unwrap();
+        fs::write(
+            store_dir.path().join(".ket/checkpoints/latest.pack"),
+            saved_latest_pack,
+        )
+        .unwrap();
+        fs::write(
+            store_dir.path().join(".ket/checkpoints/latest.prefix"),
+            saved_latest_prefix,
+        )
+        .unwrap();
+
+        let replayed = KetWorkspaceServer::new(
+            src_dir.path(),
+            Some(store_dir.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+        assert!(replayed.startup_timings.used_prefix_cache);
+        assert_eq!(replayed.checkpoint_replayed_from, 5);
+        assert_eq!(replayed.log.entries.prefix_len(), 5);
+        assert_eq!(replayed.log.entries.suffix().len(), 3);
+        assert_eq!(replayed.log.entries.len(), 8);
+        assert_eq!(replayed.repo.frontier_id(), final_frontier);
+        assert_eq!(replayed.repo.graph.merkle_root_hex(), final_root);
+        assert!(replayed.log.verify_integrity(Some(&replayed.keys)).ok);
+    }
+
+    #[test]
+    fn verified_prefix_strictly_falls_back_on_mismatch_and_fails_closed_on_log_corruption() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        fs::write(
+            src_dir.path().join("m.ts"),
+            "export function f(): number { return 0; }\n",
+        )
+        .unwrap();
+
+        let mut ws = KetWorkspaceServer::new(
+            src_dir.path(),
+            Some(store_dir.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+        attach_oxc_fallback_if_no_tsc(&mut ws);
+        ws.ensure_agent("a").unwrap();
+        for i in 1..=3 {
+            let res = ws
+                .call_tool(
+                    "ket_land",
+                    &json!({
+                        "actorId": "a",
+                        "module": "m",
+                        "symbol": "f",
+                        "code": format!("export function f(): number {{ return {i}; }}"),
+                    }),
+                )
+                .unwrap();
+            assert_eq!(res["status"], "collapsed", "{res}");
+        }
+        ws.persist_all().unwrap();
+        let expected_root = ws.repo.graph.merkle_root_hex();
+        let expected_dag = ws.repo.dag.clone();
+        drop(ws);
+
+        let prefix_path = store_dir.path().join(".ket/checkpoints/latest.prefix");
+        let manifest_path = store_dir.path().join(".ket/checkpoints/latest.json");
+        let log_path = store_dir.path().join(".ket/log.jsonl");
+        let good_prefix = fs::read(&prefix_path).unwrap();
+        let good_manifest = fs::read(&manifest_path).unwrap();
+        let good_log = fs::read(&log_path).unwrap();
+
+        fs::write(&prefix_path, b"not-valid-prefix").unwrap();
+        let corrupt_cache = KetWorkspaceServer::new(
+            src_dir.path(),
+            Some(store_dir.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+        assert!(!corrupt_cache.startup_timings.used_prefix_cache);
+        assert_eq!(corrupt_cache.checkpoint_replayed_from, 3);
+        assert_eq!(corrupt_cache.repo.graph.merkle_root_hex(), expected_root);
+        assert_eq!(corrupt_cache.repo.dag, expected_dag);
+
+        fs::remove_file(&prefix_path).unwrap();
+        let missing_cache = KetWorkspaceServer::new(
+            src_dir.path(),
+            Some(store_dir.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+        assert!(!missing_cache.startup_timings.used_prefix_cache);
+        assert_eq!(missing_cache.checkpoint_replayed_from, 3);
+        assert_eq!(missing_cache.repo.graph.merkle_root_hex(), expected_root);
+
+        fs::write(&prefix_path, &good_prefix).unwrap();
+        let mut altered_manifest: Value = serde_json::from_slice(&good_manifest).unwrap();
+        altered_manifest["prefixCacheSha512"] = json!("0".repeat(128));
+        fs::write(
+            &manifest_path,
+            serde_json::to_vec(&altered_manifest).unwrap(),
+        )
+        .unwrap();
+        let digest_mismatch = KetWorkspaceServer::new(
+            src_dir.path(),
+            Some(store_dir.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+        assert!(!digest_mismatch.startup_timings.used_prefix_cache);
+        assert_eq!(digest_mismatch.checkpoint_replayed_from, 3);
+        fs::write(&manifest_path, &good_manifest).unwrap();
+
+        let tampered_log = String::from_utf8(good_log.clone())
+            .unwrap()
+            .replacen("return 1", "return 9", 1);
+        fs::write(&log_path, &tampered_log).unwrap();
+        let tamper_err = KetWorkspaceServer::new(
+            src_dir.path(),
+            Some(store_dir.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap_err();
+        assert!(tamper_err.contains("tampered"), "{tamper_err}");
+
+        let good_log_str = String::from_utf8(good_log.clone()).unwrap();
+        let mut first_two = String::new();
+        for line in good_log_str.lines().take(2) {
+            first_two.push_str(line);
+            first_two.push('\n');
+        }
+        fs::write(&log_path, &first_two).unwrap();
+        let trunc_err = KetWorkspaceServer::new(
+            src_dir.path(),
+            Some(store_dir.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap_err();
+        assert!(trunc_err.contains("truncation"), "{trunc_err}");
+
+        let mut bad_suffix = good_log.clone();
+        bad_suffix.extend_from_slice(b"{\"schemaVersion\":1,\"index\":3}\n");
+        fs::write(&log_path, &bad_suffix).unwrap();
+        let suffix_err = KetWorkspaceServer::new(
+            src_dir.path(),
+            Some(store_dir.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap_err();
+        assert!(suffix_err.contains("Corrupt"), "{suffix_err}");
+
+        let mut torn_suffix = good_log.clone();
+        torn_suffix.extend_from_slice(b"{\"schemaVersion\":1,\"index\":");
+        fs::write(&log_path, &torn_suffix).unwrap();
+        let recovered_torn = KetWorkspaceServer::new(
+            src_dir.path(),
+            Some(store_dir.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+        assert!(recovered_torn.startup_timings.used_prefix_cache);
+        assert_eq!(recovered_torn.log.entries.len(), 3);
+        assert_eq!(fs::read(&log_path).unwrap(), good_log);
+
+        let mut ws_excise = KetWorkspaceServer::new(
+            src_dir.path(),
+            Some(store_dir.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+        let genesis_root = ws_excise.genesis_graph.merkle_root_hex();
+        ws_excise
+            .call_tool("ket_excise_actor", &json!({"actorId": "a"}))
+            .unwrap();
+        drop(ws_excise);
+
+        fs::write(&manifest_path, &good_manifest).unwrap();
+        fs::write(&prefix_path, &good_prefix).unwrap();
+        let post_excise_mismatch = KetWorkspaceServer::new(
+            src_dir.path(),
+            Some(store_dir.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+        assert!(!post_excise_mismatch.startup_timings.used_prefix_cache);
+        assert_eq!(post_excise_mismatch.checkpoint_replayed_from, 0);
+        assert_eq!(
+            post_excise_mismatch.repo.graph.merkle_root_hex(),
+            genesis_root
+        );
+    }
+
+    #[test]
+    #[ignore = "run release phase profiling with cargo test --release -p ket-daemon --lib benchmark_checkpoint_startup_phases -- --ignored --nocapture"]
+    fn benchmark_checkpoint_startup_phases() {
+        let run_case = |count: usize, suffix: usize, signed: bool| {
+            let dir = tempfile::tempdir().unwrap();
+            let mut ws = KetWorkspaceServer::new(dir.path(), None, McpProfile::Full).unwrap();
+            let signer = signed.then(|| ActorKeyPair::generate("bench").unwrap());
+            if let Some(ref kp) = signer {
+                ws.register_public_key_agent(
+                    "bench",
+                    &kp.public_key_b64,
+                    CapabilityPolicy {
+                        allowed_nodes: vec!["*".into()],
+                        allow_new_network_effect: false,
+                        allow_new_db_effect: false,
+                        protected_witnesses: vec![],
+                    },
+                );
+            }
+            let make_patch = |i: usize, base: String, signer: Option<&ActorKeyPair>| {
+                let op = if i == 0 {
+                    ket_core::GraphOp::AddNode {
+                        node: ket_core::SemanticNode {
+                            id: "f0".into(),
+                            module: "m".into(),
+                            kind: ket_core::NodeKind::Function,
+                            name: "f0".into(),
+                            language: "rust".into(),
+                            file_path: Some("src/m.rs".into()),
+                            directive: None,
+                            order_rank: Some(0),
+                            leading_trivia: None,
+                            previous_names: vec![],
+                            exported: true,
+                            is_default_export: false,
+                            contract: ket_core::Contract {
+                                signature: "pub fn f0() -> usize".into(),
+                                behavior_tags: vec![],
+                            },
+                            body: "pub fn @{self}() -> usize { 0 }".into(),
+                            edges: vec![],
+                            external_imports: vec![],
+                        },
+                    }
+                } else {
+                    ket_core::GraphOp::MutateBody {
+                        node_id: "f0".into(),
+                        new_body: format!("pub fn @{{self}}() -> usize {{ {i} }}"),
+                        new_edges: vec![],
+                    }
+                };
+                let mut p = ket_core::CausalPatch {
+                    id: format!("p{i}"),
+                    author: "bench".into(),
+                    principal: None,
+                    base_frontier: base,
+                    parents: if i > 0 { vec![format!("p{}", i - 1)] } else { vec![] },
+                    intent: "bench".into(),
+                    goal_id: None,
+                    read_deps: vec![],
+                    assumes: vec![],
+                    mutates: vec![op],
+                    witnesses: vec![],
+                    removed_witnesses: vec![],
+                    human_co_signed: false,
+                    authorization: None,
+                    signature: None,
+                };
+                if let Some(kp) = signer {
+                    ket_crypto::sign_patch(&mut p, kp).unwrap();
+                }
+                p
+            };
+
+            for i in 0..count {
+                let p = make_patch(i, ws.repo.frontier_id(), signer.as_ref());
+                ws.repo.replay_committed_patch(p.clone()).unwrap();
+                ws.repo.frontier_snapshots.clear();
+                ws.log.stage(p);
+            }
+            ws.persist_all().unwrap();
+            let saved_cp = fs::read(dir.path().join(".ket/checkpoints/latest.json")).unwrap();
+            let saved_pack = fs::read(dir.path().join(".ket/checkpoints/latest.pack")).unwrap();
+            let saved_prefix = fs::read(dir.path().join(".ket/checkpoints/latest.prefix")).unwrap();
+            for j in 0..suffix {
+                let i = count + j;
+                let p = make_patch(i, ws.repo.frontier_id(), signer.as_ref());
+                ws.repo.replay_committed_patch(p.clone()).unwrap();
+                ws.repo.frontier_snapshots.clear();
+                ws.log.stage(p);
+            }
+            if suffix > 0 {
+                ws.persist_all().unwrap();
+                fs::write(dir.path().join(".ket/checkpoints/latest.json"), &saved_cp).unwrap();
+                fs::write(dir.path().join(".ket/checkpoints/latest.pack"), &saved_pack).unwrap();
+                fs::write(
+                    dir.path().join(".ket/checkpoints/latest.prefix"),
+                    &saved_prefix,
+                )
+                .unwrap();
+            }
+            let expected_root = ws.repo.graph.merkle_root_hex();
+            drop(ws);
+
+            let fast = KetWorkspaceServer::new(dir.path(), None, McpProfile::Full).unwrap();
+            assert!(fast.startup_timings.used_prefix_cache);
+            assert_eq!(fast.checkpoint_replayed_from, count);
+            assert_eq!(fast.repo.graph.merkle_root_hex(), expected_root);
+            println!(
+                "FAST count={count} suffix={suffix} signed={signed} prefix_bytes={} {:?}",
+                saved_prefix.len(),
+                fast.startup_timings
+            );
+            drop(fast);
+
+            fs::remove_file(dir.path().join(".ket/checkpoints/latest.prefix")).unwrap();
+            let fallback = KetWorkspaceServer::new(dir.path(), None, McpProfile::Full).unwrap();
+            assert!(!fallback.startup_timings.used_prefix_cache);
+            assert_eq!(fallback.checkpoint_replayed_from, count);
+            assert_eq!(fallback.repo.graph.merkle_root_hex(), expected_root);
+            println!(
+                "FALLBACK count={count} suffix={suffix} signed={signed} {:?}",
+                fallback.startup_timings
+            );
+        };
+
+        run_case(10_000, 0, false);
+        run_case(10_000, 5, false);
+        run_case(10_000, 0, true);
+        run_case(10_000, 5, true);
+        run_case(100_000, 0, false);
+        run_case(100_000, 5, false);
     }
 }

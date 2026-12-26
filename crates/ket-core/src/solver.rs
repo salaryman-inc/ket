@@ -18,7 +18,7 @@ pub type ComponentVerifier<'a> =
 ///
 /// Tracks body/contract, symbol name, and module writers so concurrency detection works across
 /// cold checkpoint restarts without requiring every historical graph snapshot in memory.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CausalDag {
     pub parents_by_patch: BTreeMap<PatchId, Vec<PatchId>>,
     pub last_body_writer_by_node: BTreeMap<NodeId, CausalPatch>,

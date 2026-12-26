@@ -336,3 +336,78 @@ fn persistence_log_only_replay_recovers_multi_patch_frontier_and_detects_truncat
     fs::write(log, format!("{first}\n")).unwrap();
     assert!(open(dir.path()).unwrap_err().contains("truncation"));
 }
+
+#[test]
+fn persistence_verified_prefix_fast_path_replays_suffix_and_preserves_fail_closed_checks() {
+    let dir = fixture();
+    let root = dir.path();
+    let mut ws = open(root).unwrap();
+    ws.ensure_agent("bot").unwrap();
+    edit(&mut ws, "left");
+    edit(&mut ws, "right");
+    ws.persist_all().unwrap();
+    drop(ws);
+
+    let mut reopened = open(root).unwrap();
+    assert!(reopened.startup_timings.used_prefix_cache);
+    assert_eq!(reopened.checkpoint_replayed_from, 2);
+    assert_eq!(reopened.log.entries.prefix_len(), 2);
+    assert!(reopened.log.entries.suffix().is_empty());
+
+    reopened.ensure_agent("bot2").unwrap();
+    let suffix_result = reopened
+        .call_tool(
+            "ket_land",
+            &json!({
+                "actorId": "bot2", "module": "daemon", "symbol": "daemon",
+                "language": "py", "code": "def daemon():\n    return 42\n",
+            }),
+        )
+        .unwrap();
+    assert_eq!(suffix_result["status"], "collapsed", "{suffix_result}");
+    drop(reopened);
+
+    let replayed = open(root).unwrap();
+    assert!(replayed.startup_timings.used_prefix_cache);
+    assert_eq!(replayed.checkpoint_replayed_from, 2);
+    assert_eq!(replayed.log.entries.prefix_len(), 2);
+    assert_eq!(replayed.log.entries.suffix().len(), 1);
+    assert_eq!(replayed.repo.frontier_id(), "F3");
+    assert_eq!(replayed.log.entries.len(), 3);
+    assert!(replayed.log.verify_integrity(Some(&replayed.keys)).ok);
+    for name in ["left", "right", "daemon"] {
+        let node = replayed
+            .repo
+            .graph
+            .find_by_module_and_name(name, name)
+            .unwrap();
+        assert!(node.body.contains("42"), "{node:?}");
+    }
+    drop(replayed);
+
+    let log_path = root.join(".ket/log.jsonl");
+    let good_log = fs::read(&log_path).unwrap();
+    let mut torn = good_log.clone();
+    torn.extend_from_slice(b"{\"schemaVersion\":1,\"index\":3");
+    fs::write(&log_path, &torn).unwrap();
+    let after_torn = open(root).unwrap();
+    assert!(after_torn.startup_timings.used_prefix_cache);
+    assert_eq!(after_torn.log.entries.len(), 3);
+    assert_eq!(fs::read(&log_path).unwrap(), good_log);
+    drop(after_torn);
+
+    let tampered = String::from_utf8(good_log.clone())
+        .unwrap()
+        .replacen("Semantic edit", "changed", 1);
+    fs::write(&log_path, &tampered).unwrap();
+    assert!(open(root).unwrap_err().contains("tampered"));
+
+    let truncated = String::from_utf8(good_log)
+        .unwrap()
+        .lines()
+        .next()
+        .unwrap()
+        .to_owned();
+    fs::write(&log_path, format!("{truncated}\n")).unwrap();
+    assert!(open(root).unwrap_err().contains("truncation"));
+}

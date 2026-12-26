@@ -211,16 +211,15 @@ impl WorkspaceLock {
     }
 }
 
-/// Only an unterminated, syntactically incomplete JSON value is a torn write.
+/// Parse newline-delimited JSON records from a byte slice, tolerating only an
+/// unterminated EOF-truncated trailing record.
 ///
-/// Never skip a bad complete line, invalid schema or malformed JSON. Decode bytes
-/// directly so a cut inside a multibyte character can also be recovered.
-pub fn read_json_lines<T: DeserializeOwned>(path: &Path) -> Result<Vec<T>, String> {
-    let mut data = match fs::read(path) {
-        Ok(data) => data,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(format!("Read {}: {e}", path.display())),
-    };
+/// Returns `(records, valid_byte_len, needs_trailing_newline)`.
+pub fn parse_json_lines_slice<T: DeserializeOwned>(
+    path: &Path,
+    data: &[u8],
+    line_offset: usize,
+) -> Result<(Vec<T>, usize, bool), String> {
     let mut records = Vec::new();
     let mut valid = 0;
     for (i, line) in data.split_inclusive(|b| *b == b'\n').enumerate() {
@@ -228,18 +227,48 @@ pub fn read_json_lines<T: DeserializeOwned>(path: &Path) -> Result<Vec<T>, Strin
             match crate::schema::current(line).and_then(|_| serde_json::from_slice(line)) {
                 Ok(entry) => records.push(entry),
                 Err(e) if e.is_eof() && !line.ends_with(b"\n") => break,
-                Err(e) => return Err(format!("Corrupt {} line {}: {e}", path.display(), i + 1)),
+                Err(e) => {
+                    return Err(format!(
+                        "Corrupt {} line {}: {e}",
+                        path.display(),
+                        line_offset + i + 1
+                    ))
+                }
             }
         }
         valid += line.len();
     }
+    let needs_newline = valid == data.len() && !data.is_empty() && !data.ends_with(b"\n");
+    Ok((records, valid, needs_newline))
+}
+
+/// Only an unterminated, syntactically incomplete JSON value is a torn write.
+///
+/// Never skip a bad complete line, invalid schema or malformed JSON. Decode bytes
+/// directly so a cut inside a multibyte character can also be recovered.
+pub fn read_json_lines<T: DeserializeOwned>(path: &Path) -> Result<Vec<T>, String> {
+    read_json_lines_with_bytes(path).map(|(records, _)| records)
+}
+
+/// Read newline-delimited JSON records and also return the post-recovery file bytes
+/// (`None` when the file does not exist).
+pub fn read_json_lines_with_bytes<T: DeserializeOwned>(
+    path: &Path,
+) -> Result<(Vec<T>, Option<Vec<u8>>), String> {
+    let mut data = match fs::read(path) {
+        Ok(data) => data,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), None)),
+        Err(e) => return Err(format!("Read {}: {e}", path.display())),
+    };
+    let (records, valid, needs_newline) = parse_json_lines_slice(path, &data, 0)?;
     if valid < data.len() {
-        write_atomic(path, &data[..valid])?;
-    } else if !data.is_empty() && !data.ends_with(b"\n") {
+        data.truncate(valid);
+        write_atomic(path, &data)?;
+    } else if needs_newline {
         data.push(b'\n');
         write_atomic(path, &data)?;
     }
-    Ok(records)
+    Ok((records, Some(data)))
 }
 
 #[cfg(test)]

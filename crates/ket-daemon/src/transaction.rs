@@ -6,8 +6,8 @@ use crate::write_atomic;
 use ket_crypto::persistence::sync_directory;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha512};
-use std::fs;
-use std::io::ErrorKind;
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read};
 use std::path::Path;
 
 const JOURNAL: &str = "transaction.json";
@@ -84,19 +84,58 @@ impl Transaction {
     }
 }
 
+/// Hash an in-memory file buffer for workspace revision tracking.
+pub(crate) fn bytes_digest(bytes: &[u8]) -> (usize, [u8; 64]) {
+    (bytes.len(), Sha512::digest(bytes).into())
+}
+
+/// Stream a file in fixed chunks to compute `(byte_len, sha512)` without buffering
+/// the entire file in memory.
+pub(crate) fn file_digest(path: &Path) -> Result<Option<(usize, [u8; 64])>, String> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("Read {}: {e}", path.display())),
+    };
+    let mut hasher = Sha512::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total = 0usize;
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("Read {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        total += n;
+        hasher.update(&buf[..n]);
+    }
+    Ok(Some((total, hasher.finalize().into())))
+}
+
+/// Combine per-file `(byte_len, sha512)` digests for `config.json`, `log.jsonl`,
+/// `state.json`, and `metrics.jsonl` into a single workspace revision digest.
+pub(crate) fn combine_revision(parts: &[Option<(usize, [u8; 64])>; 4]) -> [u8; 64] {
+    let mut digest = Sha512::new();
+    for part in parts {
+        match part {
+            Some((len, hash)) => {
+                digest.update(len.to_le_bytes());
+                digest.update(hash);
+            }
+            None => digest.update(usize::MAX.to_le_bytes()),
+        }
+    }
+    digest.finalize().into()
+}
+
 /// Compare content, not mtimes. Two writers can produce equal-length files in
 /// one timestamp tick. Also detects changes made outside a daemon transaction.
 pub(crate) fn revision(dir: &Path) -> Result<[u8; 64], String> {
-    let mut digest = Sha512::new();
-    for name in ["config.json", "log.jsonl", "state.json", "metrics.jsonl"] {
-        match fs::read(dir.join(name)) {
-            Ok(bytes) => {
-                digest.update(bytes.len().to_le_bytes());
-                digest.update(bytes);
-            }
-            Err(e) if e.kind() == ErrorKind::NotFound => digest.update(usize::MAX.to_le_bytes()),
-            Err(e) => return Err(format!("Read {name}: {e}")),
-        }
-    }
-    Ok(digest.finalize().into())
+    Ok(combine_revision(&[
+        file_digest(&dir.join("config.json"))?,
+        file_digest(&dir.join("log.jsonl"))?,
+        file_digest(&dir.join("state.json"))?,
+        file_digest(&dir.join("metrics.jsonl"))?,
+    ]))
 }

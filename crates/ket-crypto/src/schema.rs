@@ -7,11 +7,12 @@ pub const VERSION: u32 = 1;
 
 #[derive(Deserialize)]
 struct Header {
-    #[serde(rename = "schemaVersion", default, deserialize_with = "check")]
+    #[serde(rename = "schemaVersion", default, deserialize_with = "check_version")]
     current: bool,
 }
 
-fn check<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+/// Serde field deserializer validating an optional `schemaVersion` field in a single pass.
+pub fn check_version<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
     let version = serde_json::Value::deserialize(deserializer)?;
     if version.as_u64() == Some(u64::from(VERSION)) {
         Ok(true)

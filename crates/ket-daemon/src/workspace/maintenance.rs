@@ -205,10 +205,7 @@ fn inspect(root: &Path, mut plan: Plan, tip: Option<&Path>) -> Result<String> {
         keys.register_public_key(&actor, &key);
     }
     let log_path = dir.join("log.jsonl");
-    let log = PatchLogStore {
-        entries: plan.lines(&log_path)?,
-        path: log_path,
-    };
+    let log = PatchLogStore::from_entries(log_path.clone(), plan.lines(&log_path)?);
     let integrity = log.verify_integrity(Some(&keys));
     if !integrity.ok {
         return Err(format!("log.jsonl: {}", integrity.errors.join(", ")));

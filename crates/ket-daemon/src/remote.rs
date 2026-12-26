@@ -372,7 +372,7 @@ fn pull_locked(ws: &mut KetWorkspaceServer, remote: &Path) -> Result<Transfer> {
     }
     if ws.genesis_graph != initial {
         ws.object_store
-            .write_checkpoint_locked(Some("genesis"), "F0", 0, 0, &initial, None)?;
+            .write_checkpoint_locked(Some("genesis"), "F0", 0, 0, &initial, None, None)?;
         ws.envs.base_graph = initial.clone();
         ws.genesis_graph = initial;
     }

@@ -59,6 +59,7 @@ fn persistence_migrate_preserves_signed_bytes_and_backups_and_is_idempotent() {
         ".ket/metrics.jsonl",
         ".ket/checkpoints/latest.json",
         ".ket/checkpoints/latest.pack",
+        ".ket/checkpoints/latest.prefix",
         ".ket-lens/manifest.json",
     ];
     let originals: Vec<_> = files
@@ -103,6 +104,7 @@ fn persistence_future_versions_block_open_migration_and_repair_before_writes() {
         ".ket/log.jsonl",
         ".ket/checkpoints/genesis.json",
         ".ket/checkpoints/F1.pack",
+        ".ket/checkpoints/latest.prefix",
         ".ket-lens/manifest.json",
         ".ket/objects/schema.json",
     ] {
@@ -863,4 +865,32 @@ fn persistence_doctor_probes_loopback_without_forwarding_secrets() {
     assert!(report.contains("Ket responding"), "{report}");
     assert!(!report.contains("never-display"));
     worker.join().unwrap();
+}
+
+#[test]
+fn persistence_fsck_validates_and_repairs_prefix_cache_without_hiding_manifest_tampering() {
+    let (_tmp, root) = fixture();
+    let root = root.as_path();
+    let prefix = root.join(".ket/checkpoints/latest.prefix");
+    let manifest = root.join(".ket/checkpoints/latest.json");
+    let expected_prefix = fs::read(&prefix).unwrap();
+    let original_manifest = fs::read(&manifest).unwrap();
+
+    fs::remove_file(&prefix).unwrap();
+    assert!(ket(root, &["fsck"], false).contains("prefix cache"));
+    ket(root, &["fsck", "--repair"], true);
+    assert_eq!(fs::read(&prefix).unwrap(), expected_prefix);
+
+    fs::write(&prefix, b"broken-prefix-cache").unwrap();
+    assert!(ket(root, &["fsck"], false).contains("prefix cache"));
+    let mut tampered = json_file(&manifest);
+    tampered["prefixCacheSha512"] = json!("0".repeat(128));
+    fs::write(&manifest, tampered.to_string()).unwrap();
+    assert!(ket(root, &["fsck", "--repair"], false).contains("prefix cache digest"));
+    assert_eq!(fs::read(&prefix).unwrap(), b"broken-prefix-cache");
+
+    fs::write(&manifest, original_manifest).unwrap();
+    ket(root, &["fsck", "--repair"], true);
+    assert_eq!(fs::read(&prefix).unwrap(), expected_prefix);
+    ket(root, &["fsck"], true);
 }

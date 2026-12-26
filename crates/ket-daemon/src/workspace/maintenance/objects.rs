@@ -1,11 +1,12 @@
 use super::{
-    children, exists, history, io, read, ContentObjectStore, KeyRegistry, PatchLogStore, Plan,
-    Result, WorkspaceState,
+    children, exists, history, io, read, ContentObjectStore, KetWorkspaceServer, KeyRegistry,
+    PatchLogStore, Plan, Result, WorkspaceState,
 };
-use crate::{object_store::CheckpointPack, FrontierCheckpoint};
-use ket_core::{hash_contract, SemanticGraph};
+use crate::{object_store::CheckpointPack, CheckpointPrefixCache, FrontierCheckpoint};
+use ket_core::{hash_contract, CausalDag, SemanticGraph, WitnessIndex};
 use ket_crypto::schema;
-use sha2::{Digest, Sha384};
+use sha2::{Digest, Sha384, Sha512};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 pub(super) fn inspect(
@@ -63,6 +64,12 @@ pub(super) fn inspect(
             }
             continue;
         }
+        if path.extension().is_some_and(|s| s == "prefix") {
+            if label != "latest" || !exists(&path.with_extension("json"))? {
+                return Err(format!("Orphan checkpoint prefix {}", path.display()));
+            }
+            continue;
+        }
         if path.extension().is_none_or(|s| s != "json") {
             return Err(format!("Unexpected checkpoint file {}", path.display()));
         }
@@ -95,7 +102,115 @@ pub(super) fn inspect(
         genesis.ok_or("Missing genesis checkpoint")?,
         &manifests,
     )?;
+    if let Some((_, latest)) = manifests.iter().find(|(label, _)| label == "latest") {
+        check_prefix_cache(
+            plan,
+            &checkpoints.join("latest.prefix"),
+            log,
+            state,
+            latest,
+        )?;
+    }
     Ok((count, manifests.len()))
+}
+
+fn check_prefix_cache(
+    plan: &mut Plan,
+    path: &Path,
+    log: &PatchLogStore,
+    state: Option<&WorkspaceState>,
+    cp: &FrontierCheckpoint,
+) -> Result<()> {
+    let original = if exists(path)? {
+        Some(read(path)?)
+    } else {
+        None
+    };
+    if let Some(data) = original.as_ref() {
+        if let Err(e) = schema::current(data) {
+            if e.is_data() {
+                return Err(format!("{}: {e}", path.display()));
+            }
+        }
+    }
+    if cp.log_entry_count == 0 {
+        if original.is_some() || cp.prefix_cache_sha512.is_some() {
+            return Err(format!(
+                "Unexpected prefix cache for empty checkpoint {}",
+                path.display()
+            ));
+        }
+        return Ok(());
+    }
+    if original.is_none() && cp.prefix_cache_sha512.is_none() {
+        return Ok(());
+    }
+    let empty = BTreeSet::new();
+    let excised = state.map_or(&empty, |s| &s.env.excised_patch_ids);
+    let mut canonical_prefix = String::new();
+    let mut dag = CausalDag::default();
+    let mut last_writer_by_node = BTreeMap::new();
+    let mut registered_witnesses = WitnessIndex::default();
+    for entry in &log.entries[..cp.log_entry_count] {
+        canonical_prefix.push_str(&schema::encode(entry)?);
+        canonical_prefix.push('\n');
+        if !excised.contains(&entry.patch.id) {
+            dag.record_committed(&entry.patch);
+            registered_witnesses.apply_patch(&entry.patch);
+            for op in &entry.patch.mutates {
+                last_writer_by_node
+                    .insert(op.target_node_id().to_string(), entry.patch.clone());
+            }
+        }
+    }
+    let tip_hash = log.entries[cp.log_entry_count - 1].entry_hash.clone();
+    let history_hash = KetWorkspaceServer::prefix_hash(log, cp.log_entry_count, excised);
+    let expected = CheckpointPrefixCache::from_state(
+        cp.frontier_id.clone(),
+        cp.frontier_index,
+        cp.merkle_root_hex.clone(),
+        cp.log_entry_count,
+        canonical_prefix.len(),
+        hex::encode(Sha512::digest(canonical_prefix.as_bytes())),
+        tip_hash,
+        history_hash,
+        &dag,
+        &last_writer_by_node,
+        &registered_witnesses,
+    );
+    let expected_encoded = schema::encode(&expected)?;
+    let expected_sha512 = hex::encode(Sha512::digest(expected_encoded.as_bytes()));
+    if let Some(declared) = cp.prefix_cache_sha512.as_deref() {
+        if declared != expected_sha512 {
+            return Err("Checkpoint latest prefix cache digest disagrees with signed history".into());
+        }
+    }
+    if let Some(data) = original.as_ref() {
+        if let Ok(current) = schema::current(data) {
+            let matches_value = serde_json::from_slice::<CheckpointPrefixCache>(data)
+                .is_ok_and(|actual| actual == expected);
+            let matches_digest = !current
+                || cp
+                    .prefix_cache_sha512
+                    .as_deref()
+                    .is_none_or(|declared| hex::encode(Sha512::digest(data)) == declared);
+            if matches_value && matches_digest {
+                if plan.migrate && !current {
+                    let updated = schema::upgrade(std::str::from_utf8(data).map_err(io)?)?;
+                    plan.replace(path, original, updated.into_bytes());
+                }
+                return Ok(());
+            }
+        }
+    }
+    if !plan.repair {
+        return Err(format!(
+            "Missing or inconsistent prefix cache {}. Run ket fsck --repair.",
+            path.display()
+        ));
+    }
+    plan.replace(path, original, expected_encoded.into_bytes());
+    Ok(())
 }
 
 fn graph_from_objects(
