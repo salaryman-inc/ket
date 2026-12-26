@@ -696,7 +696,9 @@ fn resolve_unix_executable(program: &str, cwd: &Path) -> Option<PathBuf> {
         };
         return candidate.is_file().then_some(candidate);
     }
-    for dir in std::env::split_paths(&std::env::var_os("PATH")?) {
+    let path_env = std::env::var_os("PATH")
+        .unwrap_or_else(|| std::ffi::OsString::from("/usr/local/bin:/usr/bin:/bin"));
+    for dir in std::env::split_paths(&path_env) {
         let candidate = dir.join(program);
         if candidate.is_file() {
             return Some(candidate);
@@ -1009,6 +1011,12 @@ fn execute_linux(
     caps: &SandboxCapabilities,
     unsafe_unsandboxed: bool,
 ) -> std::io::Result<WitnessExecOutput> {
+    if resolve_unix_executable(program, cwd).is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("Executable not found: {program}"),
+        ));
+    }
     let has_prlimit = caps.resource_limits
         && Command::new("prlimit")
             .arg("--version")
@@ -1311,6 +1319,12 @@ fn execute_macos(
     caps: &SandboxCapabilities,
     unsafe_unsandboxed: bool,
 ) -> std::io::Result<WitnessExecOutput> {
+    if resolve_unix_executable(program, cwd).is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("Executable not found: {program}"),
+        ));
+    }
     if caps.backend == SandboxBackend::MacosSeatbelt && !unsafe_unsandboxed {
         let mut extra_ro = collect_toolchain_ro_paths(program, cwd);
         extra_ro.extend(policy.extra_read_paths.iter().cloned());
