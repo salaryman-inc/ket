@@ -1,7 +1,14 @@
 //! Offline maintenance. Never open a live server here: startup can replay a
 //! transaction, recover torn JSONL tails, or create genesis from working files.
 mod history;
+mod legacy;
 mod objects;
+
+pub use legacy::{
+    apply_legacy_recovery_entry, inspect_legacy_history, prepare_legacy_recovery,
+    LegacyEntryReport, LegacyEntryStatus, LegacyInspectionReport, RecoveryBundle,
+    RecoveryCandidate,
+};
 
 use super::{KetWorkspaceServer, LocalLensManifest, PersistedKetConfig, WorkspaceState};
 use crate::{write_atomic, ContentObjectStore};

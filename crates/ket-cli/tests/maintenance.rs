@@ -498,6 +498,172 @@ fn causal_parent_validation_blocks_invalid_parents_across_direct_queued_signed_a
 }
 
 #[test]
+#[allow(deprecated)]
+fn legacy_request_signed_history_inspection_backup_and_explicit_resigning() {
+    let (tmp, root) = fixture();
+    let root = root.as_path();
+    let home = tmp.path().join("ket-home");
+    let mut ws = KetWorkspaceServer::new(root, None, McpProfile::Full)
+        .unwrap()
+        .with_key_home(&home);
+    let agent_key = ActorKeyPair::generate("legacy-agent").unwrap();
+    ws.register_public_key_agent(
+        "legacy-agent",
+        &agent_key.public_key_b64,
+        CapabilityPolicy {
+            allowed_nodes: vec!["*".into()],
+            allow_new_network_effect: false,
+            allow_new_db_effect: false,
+            protected_witnesses: vec![],
+        },
+    );
+    ws.persist_all().unwrap();
+
+    let legacy_code = "def price():\n    return 2";
+    let prep2 = ws
+        .call_tool(
+            "ket_land",
+            &json!({
+                "actorId": "legacy-agent",
+                "symbol": "price",
+                "language": "py",
+                "prepareOnly": true,
+                "intent": "legacy update",
+                "code": legacy_code
+            }),
+        )
+        .unwrap();
+    let mut legacy_patch: CausalPatch =
+        serde_json::from_value(prep2["unsignedPatch"].clone()).unwrap();
+    let legacy_payload =
+        ket_daemon::canonical_client_edit_payload("legacy-agent", "test", legacy_code);
+    legacy_patch.signature = Some(agent_key.sign_bytes(&legacy_payload).unwrap());
+    let legacy_id = legacy_patch.id.clone();
+    ws.log.append(legacy_patch.clone()).unwrap();
+
+    let mut dependent_patch = legacy_patch.clone();
+    dependent_patch.id = "p_3_legacy-agent".into();
+    dependent_patch.intent = "dependent update".into();
+    dependent_patch.parents = vec![legacy_id.clone()];
+    dependent_patch.mutates = vec![ket_core::GraphOp::MutateBody {
+        node_id: "py_fn_test_price".into(),
+        new_body: "def @{self}():\n    return 3".into(),
+        new_edges: vec![],
+    }];
+    dependent_patch.signature = None;
+    sign_patch(&mut dependent_patch, &agent_key).unwrap();
+    ws.log.append(dependent_patch).unwrap();
+
+    let mut forged_patch = legacy_patch;
+    forged_patch.id = "p_4_legacy-agent".into();
+    forged_patch.intent = "forged update".into();
+    forged_patch.parents = vec!["p_3_legacy-agent".into()];
+    forged_patch.mutates = vec![ket_core::GraphOp::MutateBody {
+        node_id: "py_fn_test_price".into(),
+        new_body: "def @{self}():\n    return 99".into(),
+        new_edges: vec![],
+    }];
+    forged_patch.signature = Some("not-a-valid-signature".into());
+    ws.log.append(forged_patch).unwrap();
+    drop(ws);
+
+    let original_log = fs::read(root.join(".ket/log.jsonl")).unwrap();
+    assert!(ket(root, &["fsck"], false).contains("signature"));
+    let log_err = ket(root, &["log"], false);
+    assert!(log_err.contains("Audit verification failed"), "{log_err}");
+    let bad_export = tmp.path().join("bad-export");
+    ket(root, &["git-export", ".", bad_export.to_str().unwrap()], false);
+
+    let inspect_json = ket(root, &["recover-legacy", "inspect", "--json"], true);
+    assert_eq!(fs::read(root.join(".ket/log.jsonl")).unwrap(), original_log);
+    let report: Value = serde_json::from_str(&inspect_json).unwrap();
+    assert_eq!(report["totalEntries"], 4);
+    assert_eq!(report["lastVerifiedPrefix"], 1);
+    assert_eq!(report["legacyRequestSignedCount"], 1);
+    assert_eq!(report["otherUnverifiedCount"], 1);
+    assert_eq!(report["dependentEntriesCount"], 1);
+    assert_eq!(report["entries"][0]["status"], "verified");
+    assert_eq!(report["entries"][1]["status"], "legacy_request_signed");
+    assert_eq!(report["entries"][2]["status"], "verified_after_unverified");
+    assert_eq!(report["entries"][2]["dependsOnUnverified"], true);
+    assert_eq!(report["entries"][3]["status"], "invalid_signature");
+
+    let recovered = tmp.path().join("recovered");
+    let backup = tmp.path().join("audit-backup");
+    ket(
+        root,
+        &[
+            "recover-legacy",
+            "prepare",
+            "--out",
+            recovered.to_str().unwrap(),
+            "--backup",
+            backup.to_str().unwrap(),
+        ],
+        true,
+    );
+
+    assert_eq!(fs::read(root.join(".ket/log.jsonl")).unwrap(), original_log);
+    assert!(ket(root, &["fsck"], false).contains("signature"));
+    assert_eq!(
+        fs::read(backup.join(".ket/log.jsonl")).unwrap(),
+        original_log
+    );
+    assert!(!backup.join(".ket/human-key.json").exists());
+
+    ket(&recovered, &["fsck"], true);
+    let prefix_export = tmp.path().join("prefix-export");
+    ket(
+        &recovered,
+        &["git-export", ".", prefix_export.to_str().unwrap()],
+        true,
+    );
+    assert!(fs::read_to_string(prefix_export.join("test.py"))
+        .unwrap()
+        .contains("return 1"));
+
+    let review = json_file(&recovered.join(".ket-recovery/review.json"));
+    assert_eq!(review["candidates"].as_array().unwrap().len(), 3);
+    assert!(review["candidates"][0]["diff"]
+        .as_str()
+        .unwrap()
+        .contains("+    return 2"));
+
+    let applied1 = ket(
+        &recovered,
+        &["recover-legacy", "apply", ".", "--entry", &legacy_id],
+        true,
+    );
+    assert!(applied1.contains("Re-signed"), "{applied1}");
+    ket(
+        &recovered,
+        &["recover-legacy", "apply", ".", "--entry", &legacy_id],
+        false,
+    );
+
+    let applied2 = ket(
+        &recovered,
+        &["recover-legacy", "apply", ".", "--entry", "p_3_legacy-agent"],
+        true,
+    );
+    assert!(applied2.contains("Re-signed"), "{applied2}");
+
+    ket(&recovered, &["fsck"], true);
+    let recovered_log = ket(&recovered, &["log"], true);
+    assert_eq!(recovered_log.matches("signature=verified").count(), 3, "{recovered_log}");
+    let final_export = tmp.path().join("final-export");
+    ket(
+        &recovered,
+        &["git-export", ".", final_export.to_str().unwrap()],
+        true,
+    );
+    let final_code = fs::read_to_string(final_export.join("test.py")).unwrap();
+    assert!(final_code.contains("return 3"), "{final_code}");
+    assert!(!final_code.contains("return 99"), "{final_code}");
+    assert_eq!(fs::read(root.join(".ket/log.jsonl")).unwrap(), original_log);
+}
+
+#[test]
 fn persistence_doctor_probes_loopback_without_forwarding_secrets() {
     use std::io::{Read, Write};
     use std::net::TcpListener;
