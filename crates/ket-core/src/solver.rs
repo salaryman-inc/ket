@@ -5,7 +5,8 @@ use crate::types::{
     NodeId, PatchId, SolveReport, StructuralConflict, StructuralConflictKind, SuperpositionNode,
     SuperpositionVariant, VerificationResult, Witness,
 };
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use crate::witness::{WitnessIndex, WitnessSelection};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 pub type VerifyFn<'a> = &'a dyn Fn(&SemanticGraph, &[Witness]) -> VerificationResult;
 
@@ -146,7 +147,7 @@ pub struct KetRepo {
     pub landed_patches: Vec<CausalPatch>,
     pub active_superpositions: Vec<SuperpositionNode>,
     pub active_causal_conflicts: Vec<CausalConflict>,
-    pub registered_witnesses: Vec<Witness>,
+    pub registered_witnesses: WitnessIndex,
     pub frontier_snapshots: BTreeMap<FrontierId, SemanticGraph>,
     pub frontier_tips: BTreeMap<FrontierId, Vec<PatchId>>,
     pub last_writer_by_node: BTreeMap<NodeId, CausalPatch>,
@@ -166,7 +167,7 @@ impl KetRepo {
             landed_patches: Vec::new(),
             active_superpositions: Vec::new(),
             active_causal_conflicts: Vec::new(),
-            registered_witnesses: baseline_witnesses,
+            registered_witnesses: WitnessIndex::from_witnesses(baseline_witnesses),
             frontier_snapshots,
             frontier_tips,
             last_writer_by_node: BTreeMap::new(),
@@ -205,6 +206,84 @@ impl KetRepo {
         self.pending_patches.len() < before
     }
 
+    /// Register a single witness in the repository's target index.
+    pub fn register_witness(&mut self, witness: Witness) {
+        self.registered_witnesses.register(witness);
+    }
+
+    /// Register multiple witnesses in order in the repository's target index.
+    pub fn register_witnesses(&mut self, witnesses: impl IntoIterator<Item = Witness>) {
+        self.registered_witnesses.extend(witnesses);
+    }
+
+    /// Remove all registered witnesses with `witness_id` from the target index.
+    pub fn remove_witness(&mut self, witness_id: &str) -> bool {
+        self.registered_witnesses.remove(witness_id)
+    }
+
+    /// Apply witness removals and additions carried by a committed patch.
+    pub fn apply_patch_witnesses(&mut self, patch: &CausalPatch) {
+        self.registered_witnesses.apply_patch(patch);
+    }
+
+    /// Select affected registered witnesses for `changed_ids` using the target index.
+    pub fn select_affected_witnesses(
+        &self,
+        graph: &SemanticGraph,
+        changed_ids: &BTreeSet<NodeId>,
+    ) -> WitnessSelection<'_> {
+        graph.select_affected_witnesses_indexed(changed_ids, &self.registered_witnesses)
+    }
+
+    /// Assemble the verification witness batch for a candidate component graph without
+    /// cloning unrelated registered witnesses.
+    pub fn select_witnesses_for_patches(
+        &self,
+        candidate_graph: &SemanticGraph,
+        patches: &[CausalPatch],
+    ) -> Vec<Witness> {
+        let changed_ids = self.graph.diff_node_ids(candidate_graph);
+        let selection = candidate_graph
+            .select_affected_witnesses_indexed(&changed_ids, &self.registered_witnesses);
+
+        let has_removed = patches.iter().any(|p| !p.removed_witnesses.is_empty());
+        let has_added = patches.iter().any(|p| !p.witnesses.is_empty());
+
+        if !has_removed && !has_added {
+            return selection.witnesses.into_iter().cloned().collect();
+        }
+
+        let removed_ids: HashSet<&str> = if has_removed {
+            patches
+                .iter()
+                .flat_map(|p| p.removed_witnesses.iter().map(String::as_str))
+                .collect()
+        } else {
+            HashSet::new()
+        };
+
+        let mut targeted = Vec::with_capacity(selection.witnesses.len());
+        let mut seen_ids: HashSet<&str> = HashSet::new();
+        for w in selection.witnesses {
+            if !removed_ids.contains(w.id.as_str()) {
+                if has_added {
+                    seen_ids.insert(w.id.as_str());
+                }
+                targeted.push(w.clone());
+            }
+        }
+        if has_added {
+            for p in patches {
+                for w in &p.witnesses {
+                    if seen_ids.insert(w.id.as_str()) {
+                        targeted.push(w.clone());
+                    }
+                }
+            }
+        }
+        targeted
+    }
+
     /// Replay a single previously committed patch sequentially onto the current frontier.
     pub fn replay_committed_patch(&mut self, patch: CausalPatch) -> Result<(), String> {
         let res = apply_patch_set(&self.graph, std::slice::from_ref(&patch));
@@ -226,7 +305,7 @@ impl KetRepo {
             self.last_writer_by_node
                 .insert(op.target_node_id().to_string(), patch.clone());
         }
-        self.registered_witnesses.extend(patch.witnesses.clone());
+        self.apply_patch_witnesses(&patch);
         let pid = patch.id.clone();
         self.landed_patches.push(patch);
         self.frontier_index += 1;
@@ -898,12 +977,11 @@ impl KetRepo {
                         .filter(|p| held_ids.contains(&p.id))
                         .cloned()
                         .collect();
-                    let mut combined_w = self.registered_witnesses.clone();
-                    for p in &clean_subset {
-                        combined_w.extend(p.witnesses.clone());
-                    }
-                    let ver =
-                        verifier.map(|v| v(self, &clean_res.graph, &combined_w, &clean_subset));
+                    let ver = verifier.map(|v| {
+                        let targeted_witnesses =
+                            self.select_witnesses_for_patches(&clean_res.graph, &clean_subset);
+                        v(self, &clean_res.graph, &targeted_witnesses, &clean_subset)
+                    });
                     if ver.as_ref().is_none_or(|v| v.ok) {
                         self.graph = clean_res.graph;
                         for p in &clean_subset {
@@ -912,7 +990,7 @@ impl KetRepo {
                                 self.last_writer_by_node
                                     .insert(op.target_node_id().to_string(), p.clone());
                             }
-                            self.registered_witnesses.extend(p.witnesses.clone());
+                            self.apply_patch_witnesses(p);
                             self.landed_patches.push(p.clone());
                             advanced_all.push(p.id.clone());
                         }
@@ -952,24 +1030,10 @@ impl KetRepo {
                 continue;
             }
 
-            let mut all_witnesses = self.registered_witnesses.clone();
-            for p in &comp {
-                all_witnesses.extend(p.witnesses.clone());
-            }
-            let changed_ids = self.graph.diff_node_ids(&res.graph);
-            let targeted_refs = res
-                .graph
-                .select_affected_witnesses(&changed_ids, &all_witnesses);
-            let mut targeted_witnesses: Vec<Witness> =
-                targeted_refs.into_iter().cloned().collect();
-            for p in &comp {
-                for w in &p.witnesses {
-                    if !targeted_witnesses.iter().any(|tw| tw.id == w.id) {
-                        targeted_witnesses.push(w.clone());
-                    }
-                }
-            }
-            let ver = verifier.map(|v| v(self, &res.graph, &targeted_witnesses, &comp));
+            let ver = verifier.map(|v| {
+                let targeted_witnesses = self.select_witnesses_for_patches(&res.graph, &comp);
+                v(self, &res.graph, &targeted_witnesses, &comp)
+            });
             if let Some(ref vr) = ver {
                 if !vr.ok {
                     still_pending.extend(comp);
@@ -995,7 +1059,7 @@ impl KetRepo {
                     self.last_writer_by_node
                         .insert(op.target_node_id().to_string(), p.clone());
                 }
-                self.registered_witnesses.extend(p.witnesses.clone());
+                self.apply_patch_witnesses(p);
                 self.landed_patches.push(p.clone());
                 advanced_all.push(p.id.clone());
             }

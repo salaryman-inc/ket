@@ -1593,4 +1593,170 @@ mod tests {
             .body
             .contains("return 2"));
     }
+
+    #[test]
+    fn witness_index_stays_consistent_through_removal_checkpoint_reload_and_excision() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        fs::write(
+            src_dir.path().join("m.ts"),
+            "export function alpha(x: number): number { return x; }\nexport function beta(x: number): number { return x; }\n",
+        )
+        .unwrap();
+
+        let mut ws = KetWorkspaceServer::new(
+            src_dir.path(),
+            Some(store_dir.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+        ws.set_custom_verifier(Some(Arc::new(|_graph, _witnesses| {
+            ket_core::VerificationResult {
+                ok: true,
+                type_errors: vec![],
+                witness_results: vec![],
+                timings: ket_core::VerificationTimings {
+                    projection_ms: 0.0,
+                    typecheck_ms: 0.0,
+                    witnesses_ms: 0.0,
+                    total_ms: 0.0,
+                },
+            }
+        })));
+        ws.ensure_agent("alice").unwrap();
+        ws.ensure_agent("compromised").unwrap();
+
+        let land1 = ws
+            .call_tool(
+                "ket_land",
+                &json!({
+                    "actorId": "alice",
+                    "module": "m",
+                    "symbol": "alpha",
+                    "code": "export function alpha(x: number): number { return x + 1; }",
+                    "witnesses": [
+                        { "id": "w_alpha_old", "description": "old alpha", "code": "true", "targetNodes": ["fn_m_alpha"] },
+                        { "id": "w_global", "description": "global", "code": "true", "targetNodes": [] }
+                    ]
+                }),
+            )
+            .unwrap();
+        assert_eq!(land1["status"], "collapsed");
+
+        let land2 = ws
+            .call_tool(
+                "ket_land",
+                &json!({
+                    "actorId": "compromised",
+                    "module": "m",
+                    "symbol": "beta",
+                    "code": "export function beta(x: number): number { return 0; }",
+                    "witnesses": [
+                        { "id": "w_bad", "description": "bad actor witness", "code": "true", "targetNodes": ["fn_m_beta"] }
+                    ]
+                }),
+            )
+            .unwrap();
+        assert_eq!(land2["status"], "collapsed");
+
+        let land3 = ws
+            .call_tool(
+                "ket_land",
+                &json!({
+                    "actorId": "alice",
+                    "module": "m",
+                    "symbol": "alpha",
+                    "code": "export function alpha(x: number): number { return x + 2; }",
+                    "removedWitnesses": ["w_alpha_old"],
+                    "witnesses": [
+                        { "id": "w_alpha_new", "description": "new alpha", "code": "true", "targetNodes": ["fn_m_alpha"] }
+                    ]
+                }),
+            )
+            .unwrap();
+        assert_eq!(land3["status"], "collapsed");
+
+        let assert_index_matches_scan = |server: &KetWorkspaceServer| {
+            let flat = server.repo.registered_witnesses.to_vec();
+            for node in ["fn_m_alpha", "fn_m_beta"] {
+                let changed: std::collections::BTreeSet<String> = [node.to_string()].into();
+                let indexed = server
+                    .repo
+                    .select_affected_witnesses(&server.repo.graph, &changed);
+                let scanned = server
+                    .repo
+                    .graph
+                    .select_affected_witnesses(&changed, &flat);
+                assert_eq!(indexed.witnesses, scanned);
+            }
+        };
+
+        assert!(!ws.repo.registered_witnesses.contains_id("w_alpha_old"));
+        assert!(ws.repo.registered_witnesses.contains_id("w_global"));
+        assert!(ws.repo.registered_witnesses.contains_id("w_bad"));
+        assert!(ws.repo.registered_witnesses.contains_id("w_alpha_new"));
+        assert_index_matches_scan(&ws);
+
+        ws.persist_all().unwrap();
+        drop(ws);
+
+        let mut reloaded = KetWorkspaceServer::new(
+            src_dir.path(),
+            Some(store_dir.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+        assert_eq!(reloaded.checkpoint_replayed_from, 3);
+        assert!(!reloaded.repo.registered_witnesses.contains_id("w_alpha_old"));
+        assert!(reloaded.repo.registered_witnesses.contains_id("w_global"));
+        assert!(reloaded.repo.registered_witnesses.contains_id("w_bad"));
+        assert!(reloaded.repo.registered_witnesses.contains_id("w_alpha_new"));
+        assert_index_matches_scan(&reloaded);
+
+        let excise = reloaded
+            .call_tool("ket_excise_actor", &json!({ "actorId": "compromised" }))
+            .unwrap();
+        assert_eq!(excise["ok"], true);
+        assert!(!reloaded.repo.registered_witnesses.contains_id("w_bad"));
+        assert!(!reloaded.repo.registered_witnesses.contains_id("w_alpha_old"));
+        assert!(reloaded.repo.registered_witnesses.contains_id("w_global"));
+        assert!(reloaded.repo.registered_witnesses.contains_id("w_alpha_new"));
+        assert_index_matches_scan(&reloaded);
+
+        let changed_beta: std::collections::BTreeSet<String> = ["fn_m_beta".to_string()].into();
+        let beta_sel = reloaded
+            .repo
+            .select_affected_witnesses(&reloaded.repo.graph, &changed_beta);
+        assert_eq!(
+            beta_sel.witnesses.iter().map(|w| w.id.as_str()).collect::<Vec<_>>(),
+            vec!["w_global"]
+        );
+        assert_eq!(beta_sel.examined_candidates, 1);
+
+        drop(reloaded);
+
+        let reloaded_after_excise = KetWorkspaceServer::new(
+            src_dir.path(),
+            Some(store_dir.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+        assert!(!reloaded_after_excise
+            .repo
+            .registered_witnesses
+            .contains_id("w_bad"));
+        assert!(!reloaded_after_excise
+            .repo
+            .registered_witnesses
+            .contains_id("w_alpha_old"));
+        assert!(reloaded_after_excise
+            .repo
+            .registered_witnesses
+            .contains_id("w_global"));
+        assert!(reloaded_after_excise
+            .repo
+            .registered_witnesses
+            .contains_id("w_alpha_new"));
+        assert_index_matches_scan(&reloaded_after_excise);
+    }
 }

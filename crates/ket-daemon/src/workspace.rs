@@ -237,8 +237,7 @@ impl Checks<'_> {
                 base = snapshot;
             }
             for w in &patch.witnesses {
-                if !seen.insert(&w.id) || repo.registered_witnesses.iter().any(|old| old.id == w.id)
-                {
+                if !seen.insert(&w.id) || repo.registered_witnesses.contains_id(&w.id) {
                     return Err(format!("Duplicate witness id {}", w.id));
                 }
                 let red = run_verifier(
@@ -466,7 +465,7 @@ impl KetWorkspaceServer {
                 continue;
             }
             self.repo.dag.record_committed(&entry.patch);
-            self.repo.registered_witnesses.extend(entry.patch.witnesses.clone());
+            self.repo.apply_patch_witnesses(&entry.patch);
             for op in &entry.patch.mutates {
                 self.repo
                     .last_writer_by_node
@@ -499,8 +498,10 @@ impl KetWorkspaceServer {
         let candidate = crate::git::align(&self.repo.graph, &project.graph, &BTreeSet::new())
             .with_project_root(&self.source_dir);
         let changed = self.repo.graph.diff_node_ids(&candidate);
-        let witnesses: Vec<_> = candidate
-            .select_affected_witnesses(&changed, &self.repo.registered_witnesses)
+        let witnesses: Vec<_> = self
+            .repo
+            .select_affected_witnesses(&candidate, &changed)
+            .witnesses
             .into_iter()
             .cloned()
             .collect();
@@ -531,32 +532,44 @@ impl KetWorkspaceServer {
         let candidate_graph = self.envs.materialize_graph(merged_ids)?;
         let changed = base_graph.diff_node_ids(&candidate_graph);
         let mut removed = BTreeSet::new();
-        let mut by_id: BTreeMap<String, Witness> = BTreeMap::new();
-        for w in &self.repo.registered_witnesses {
-            by_id.insert(w.id.clone(), w.clone());
-        }
+        let mut env_by_id: BTreeMap<String, Witness> = BTreeMap::new();
         for pid in merged_ids {
             if let Some(patch) = self.envs.patch_catalog.get(pid) {
                 for r in &patch.removed_witnesses {
                     removed.insert(r.clone());
                 }
                 for w in &patch.witnesses {
-                    by_id.insert(w.id.clone(), w.clone());
+                    env_by_id.insert(w.id.clone(), w.clone());
                 }
             }
         }
-        let all_witnesses: Vec<Witness> = by_id
-            .into_values()
-            .filter(|w| !removed.contains(&w.id))
-            .collect();
+        let mut by_id: BTreeMap<String, Witness> = BTreeMap::new();
         let affected: Vec<Witness> = if changed.is_empty() {
-            all_witnesses
-        } else {
-            candidate_graph
-                .select_affected_witnesses(&changed, &all_witnesses)
-                .into_iter()
-                .cloned()
+            for w in &self.repo.registered_witnesses {
+                by_id.insert(w.id.clone(), w.clone());
+            }
+            by_id.extend(env_by_id);
+            by_id
+                .into_values()
+                .filter(|w| !removed.contains(&w.id))
                 .collect()
+        } else {
+            let selected_registered = self
+                .repo
+                .select_affected_witnesses(&candidate_graph, &changed);
+            for w in selected_registered.witnesses {
+                if !removed.contains(&w.id) && !env_by_id.contains_key(&w.id) {
+                    by_id.insert(w.id.clone(), w.clone());
+                }
+            }
+            let env_only: Vec<Witness> = env_by_id
+                .into_values()
+                .filter(|w| !removed.contains(&w.id))
+                .collect();
+            for w in candidate_graph.select_affected_witnesses(&changed, &env_only) {
+                by_id.insert(w.id.clone(), w.clone());
+            }
+            by_id.into_values().collect()
         };
         let mut result = run_verifier(
             &self.registry,
@@ -1566,7 +1579,7 @@ impl KetWorkspaceServer {
                     parents: self.repo.tip_patch_ids_at(&self.repo.frontier_id()),
                     assumes: bound.assumes,
                     mutates: bound.ops.clone(),
-                    witnesses: extra_witnesses.clone(),
+                    witnesses: extra_witnesses,
                     principal: Some(Principal {
                         actor_id: actor_id.clone(),
                         actor_type: if self.human_actors.contains(&actor_id) {
@@ -1625,20 +1638,9 @@ impl KetWorkspaceServer {
                 let verification = if has_conflicts {
                     None
                 } else {
-                    let mut all_w = self.repo.registered_witnesses.clone();
-                    all_w.extend(extra_witnesses.clone());
-                    let changed_ids = self.repo.graph.diff_node_ids(&dry_res.graph);
-                    let mut targeted: Vec<Witness> = dry_res
-                        .graph
-                        .select_affected_witnesses(&changed_ids, &all_w)
-                        .into_iter()
-                        .cloned()
-                        .collect();
-                    for w in &extra_witnesses {
-                        if !targeted.iter().any(|tw| tw.id == w.id) {
-                            targeted.push(w.clone());
-                        }
-                    }
+                    let targeted = self
+                        .repo
+                        .select_witnesses_for_patches(&dry_res.graph, std::slice::from_ref(&dry_patch));
                     let checks = Checks {
                         registry: &self.registry,
                         custom: self.custom_verifier.as_ref(),

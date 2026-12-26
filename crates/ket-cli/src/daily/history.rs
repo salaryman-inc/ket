@@ -321,10 +321,8 @@ pub(super) fn revert(ws: &mut KetWorkspaceServer, id: &str) -> Result<(), String
             }
         }
     }
-    if !ws
-        .verify_graph(&trial.graph, &ws.repo.registered_witnesses)
-        .ok
-    {
+    let witnesses = ws.repo.registered_witnesses.to_vec();
+    if !ws.verify_graph(&trial.graph, &witnesses).ok {
         return Err(format!("Revert of {id} failed verification"));
     }
     let landed = ws
