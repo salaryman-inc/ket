@@ -1,12 +1,13 @@
-use crate::algebra::apply_patch_set;
-use crate::graph::SemanticGraph;
+use crate::algebra::{apply_patch_set, has_dangling_target};
+use crate::graph::{visit_template_refs, SemanticGraph};
+use crate::merkle::MerkleNodeMap;
 use crate::types::{
     Assumption, CausalConflict, CausalPatch, ComponentOutcome, ComponentReport, FrontierId,
-    NodeId, PatchId, SolveReport, StructuralConflict, StructuralConflictKind, SuperpositionNode,
-    SuperpositionVariant, VerificationResult, Witness,
+    GraphOp, NodeId, PatchId, SemanticNode, SolveReport, StructuralConflict,
+    StructuralConflictKind, SuperpositionNode, SuperpositionVariant, VerificationResult, Witness,
 };
 use crate::witness::{WitnessIndex, WitnessSelection};
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 pub type VerifyFn<'a> = &'a dyn Fn(&SemanticGraph, &[Witness]) -> VerificationResult;
 
@@ -152,6 +153,103 @@ pub struct KetRepo {
     pub frontier_tips: BTreeMap<FrontierId, Vec<PatchId>>,
     pub last_writer_by_node: BTreeMap<NodeId, CausalPatch>,
     pub dag: CausalDag,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum PartitionKey<'a> {
+    Node(&'a str),
+    Namespace(&'a str, &'a str),
+    QueryMod(&'a str),
+    QueryImpl(&'a str),
+    QueryCallers(&'a str),
+}
+
+struct WriterTable<'a> {
+    inline: [(PartitionKey<'a>, usize); 16],
+    inline_len: usize,
+    map: Option<HashMap<PartitionKey<'a>, usize>>,
+}
+
+impl<'a> WriterTable<'a> {
+    const fn new() -> Self {
+        Self {
+            inline: [(PartitionKey::Node(""), 0); 16],
+            inline_len: 0,
+            map: None,
+        }
+    }
+
+    fn insert_or_union(
+        &mut self,
+        key: PartitionKey<'a>,
+        idx: usize,
+        parent: &mut [usize],
+        merged: &mut bool,
+    ) {
+        if let Some(map) = &mut self.map {
+            if let Some(&first_writer) = map.get(&key) {
+                if union_idx(parent, first_writer, idx) {
+                    *merged = true;
+                }
+            } else {
+                map.insert(key, idx);
+            }
+            return;
+        }
+        for &(k, first_writer) in &self.inline[..self.inline_len] {
+            if k == key {
+                if union_idx(parent, first_writer, idx) {
+                    *merged = true;
+                }
+                return;
+            }
+        }
+        if self.inline_len < self.inline.len() {
+            self.inline[self.inline_len] = (key, idx);
+            self.inline_len += 1;
+            return;
+        }
+        let mut map = HashMap::with_capacity(self.inline.len() * 2);
+        for &(k, v) in &self.inline[..self.inline_len] {
+            map.insert(k, v);
+        }
+        map.insert(key, idx);
+        self.map = Some(map);
+    }
+
+    fn get(&self, key: PartitionKey<'a>) -> Option<usize> {
+        if let Some(map) = &self.map {
+            map.get(&key).copied()
+        } else {
+            self.inline[..self.inline_len]
+                .iter()
+                .find_map(|&(k, v)| (k == key).then_some(v))
+        }
+    }
+}
+
+const fn find_idx(parent: &mut [usize], mut x: usize) -> usize {
+    while parent[x] != x {
+        parent[x] = parent[parent[x]];
+        x = parent[x];
+    }
+    x
+}
+
+const fn union_idx(parent: &mut [usize], a: usize, b: usize) -> bool {
+    let ra = find_idx(parent, a);
+    let rb = find_idx(parent, b);
+    if ra == rb {
+        false
+    } else {
+        parent[rb] = ra;
+        true
+    }
+}
+
+enum PartitionResult {
+    AllSingletons,
+    Groups(Vec<Vec<usize>>),
 }
 
 impl KetRepo {
@@ -318,165 +416,310 @@ impl KetRepo {
 
     /// Partition pending patches into independent connected components by touched/assumed nodes
     /// and shared `(module, name)` namespace slots.
-    fn partition_components(graph: &SemanticGraph, patches: &[CausalPatch]) -> Vec<Vec<CausalPatch>> {
-        const fn find(parent: &mut [usize], mut x: usize) -> usize {
-            while parent[x] != x {
-                parent[x] = parent[parent[x]];
-                x = parent[x];
-            }
-            x
-        }
-        const fn union(parent: &mut [usize], a: usize, b: usize) {
-            let ra = find(parent, a);
-            let rb = find(parent, b);
-            if ra != rb {
-                parent[rb] = ra;
-            }
-        }
-
-        if patches.is_empty() {
-            return Vec::new();
-        }
+    fn partition_component_indices(
+        graph: &SemanticGraph,
+        patches: &[CausalPatch],
+    ) -> PartitionResult {
         let n = patches.len();
-        let mut parent: Vec<usize> = (0..n).collect();
+        if n <= 1 {
+            return PartitionResult::AllSingletons;
+        }
 
-        let deleted_in_batch: BTreeSet<&str> = patches
-            .iter()
-            .flat_map(|p| p.mutates.iter())
-            .filter_map(|op| match op {
-                crate::types::GraphOp::RemoveNode { node_id } => Some(node_id.as_str()),
-                _ => None,
-            })
-            .collect();
-
-        let mut writers_by_key: BTreeMap<NodeId, Vec<usize>> = BTreeMap::new();
-        let mut readers_by_key: BTreeMap<NodeId, Vec<usize>> = BTreeMap::new();
-        let mut patch_id_to_idx: BTreeMap<&str, usize> = BTreeMap::new();
-        for (idx, p) in patches.iter().enumerate() {
-            patch_id_to_idx.insert(p.id.as_str(), idx);
-            let mut written_keys = BTreeSet::new();
-            let mut read_keys = BTreeSet::new();
-            let mut patch_target_modules: BTreeMap<&str, &str> = BTreeMap::new();
+        let mut has_removals = false;
+        let mut has_query_assumptions = false;
+        let mut has_resolve_superposition = false;
+        for p in patches {
             for op in &p.mutates {
-                if let crate::types::GraphOp::MoveNode {
-                    node_id,
-                    target_module,
-                } = op
-                {
-                    patch_target_modules.insert(node_id.as_str(), target_module.as_str());
+                match op {
+                    GraphOp::RemoveNode { .. } => has_removals = true,
+                    GraphOp::ResolveSuperposition { .. } => has_resolve_superposition = true,
+                    _ => {}
                 }
             }
-            for op in &p.mutates {
-                written_keys.insert(op.target_node_id().to_string());
-                for edge in op.edges() {
-                    if deleted_in_batch.contains(edge.to.as_str()) {
-                        read_keys.insert(edge.to.clone());
-                    }
-                }
-                let body_opt = match op {
-                    crate::types::GraphOp::AddNode { node } => Some(node.body.as_str()),
-                    crate::types::GraphOp::MutateBody { new_body, .. }
-                    | crate::types::GraphOp::ChangeContract { new_body, .. } => {
-                        Some(new_body.as_str())
-                    }
-                    crate::types::GraphOp::ResolveSuperposition { unified_body, .. } => {
-                        Some(unified_body.as_str())
-                    }
+            if !has_query_assumptions
+                && p.assumes
+                    .iter()
+                    .any(|a| matches!(a, Assumption::Query { .. }))
+            {
+                has_query_assumptions = true;
+            }
+        }
+
+        let mut parent_stack = [0usize; 32];
+        let mut parent_vec = Vec::new();
+        let parent: &mut [usize] = if n <= parent_stack.len() {
+            for (i, slot) in parent_stack.iter_mut().take(n).enumerate() {
+                *slot = i;
+            }
+            &mut parent_stack[..n]
+        } else {
+            parent_vec.extend(0..n);
+            &mut parent_vec[..]
+        };
+
+        let deleted_in_batch: HashSet<&str> = if has_removals {
+            patches
+                .iter()
+                .flat_map(|p| p.mutates.iter())
+                .filter_map(|op| match op {
+                    GraphOp::RemoveNode { node_id } => Some(node_id.as_str()),
                     _ => None,
-                };
-                if let Some(body) = body_opt {
-                    for r in crate::graph::extract_template_refs(body) {
-                        if deleted_in_batch.contains(r.as_str()) {
-                            read_keys.insert(r);
+                })
+                .collect()
+        } else {
+            HashSet::new()
+        };
+
+        let mut writers = WriterTable::new();
+        let mut readers: Vec<(PartitionKey<'_>, usize)> = Vec::new();
+        let mut merged = false;
+
+        for (idx, p) in patches.iter().enumerate() {
+            let mut has_move = false;
+            let mut has_rename = false;
+            for op in &p.mutates {
+                match op {
+                    GraphOp::MoveNode { .. } => has_move = true,
+                    GraphOp::RenameSymbol { .. } => has_rename = true,
+                    _ => {}
+                }
+            }
+            let patch_target_modules: HashMap<&str, &str> = if has_move && has_rename {
+                p.mutates
+                    .iter()
+                    .filter_map(|op| match op {
+                        GraphOp::MoveNode {
+                            node_id,
+                            target_module,
+                        } => Some((node_id.as_str(), target_module.as_str())),
+                        _ => None,
+                    })
+                    .collect()
+            } else {
+                HashMap::new()
+            };
+
+            for op in &p.mutates {
+                writers.insert_or_union(
+                    PartitionKey::Node(op.target_node_id()),
+                    idx,
+                    parent,
+                    &mut merged,
+                );
+                if has_removals {
+                    for edge in op.edges() {
+                        if deleted_in_batch.contains(edge.to.as_str()) {
+                            readers.push((PartitionKey::Node(edge.to.as_str()), idx));
                         }
+                    }
+                    let body_opt = match op {
+                        GraphOp::AddNode { node } => Some(node.body.as_str()),
+                        GraphOp::MutateBody { new_body, .. }
+                        | GraphOp::ChangeContract { new_body, .. } => Some(new_body.as_str()),
+                        GraphOp::ResolveSuperposition { unified_body, .. } => {
+                            Some(unified_body.as_str())
+                        }
+                        _ => None,
+                    };
+                    if let Some(body) = body_opt {
+                        visit_template_refs(body, |r| {
+                            if deleted_in_batch.contains(r) {
+                                readers.push((PartitionKey::Node(r), idx));
+                            }
+                        });
                     }
                 }
                 match op {
-                    crate::types::GraphOp::AddNode { node } => {
-                        written_keys.insert(format!("ns:{}::{}", node.module, node.name));
-                        written_keys.insert(format!("query_mod:{}", node.module));
-                        for edge in &node.edges {
-                            match edge.kind {
-                                crate::types::EdgeKind::Implements => {
-                                    written_keys.insert(format!("query_impl:{}", edge.to));
-                                }
-                                crate::types::EdgeKind::Calls => {
-                                    written_keys.insert(format!("query_callers:{}", edge.to));
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    crate::types::GraphOp::SetProjection { .. } => {}
-                    crate::types::GraphOp::RenameSymbol { node_id, new_name } => {
-                        if let Some(existing) = graph.get_node(node_id) {
-                            written_keys.insert(format!("ns:{}::{}", existing.module, existing.name));
-                            written_keys.insert(format!("ns:{}::{new_name}", existing.module));
-                        }
-                        if let Some(target_mod) = patch_target_modules.get(node_id.as_str()) {
-                            written_keys.insert(format!("ns:{target_mod}::{new_name}"));
-                        }
-                    }
-                    crate::types::GraphOp::MoveNode {
-                        node_id,
-                        target_module,
-                    } => {
-                        written_keys.insert(format!("query_mod:{target_module}"));
-                        if let Some(existing) = graph.get_node(node_id) {
-                            written_keys.insert(format!("ns:{}::{}", existing.module, existing.name));
-                            written_keys.insert(format!("ns:{target_module}::{}", existing.name));
-                            written_keys.insert(format!("query_mod:{}", existing.module));
-                        }
-                    }
-                    crate::types::GraphOp::RemoveNode { node_id } => {
-                        if let Some(existing) = graph.get_node(node_id) {
-                            written_keys.insert(format!("ns:{}::{}", existing.module, existing.name));
-                            written_keys.insert(format!("query_mod:{}", existing.module));
-                            for edge in &existing.edges {
+                    GraphOp::AddNode { node } => {
+                        writers.insert_or_union(
+                            PartitionKey::Namespace(&node.module, &node.name),
+                            idx,
+                            parent,
+                            &mut merged,
+                        );
+                        if has_query_assumptions {
+                            writers.insert_or_union(
+                                PartitionKey::QueryMod(&node.module),
+                                idx,
+                                parent,
+                                &mut merged,
+                            );
+                            for edge in &node.edges {
                                 match edge.kind {
                                     crate::types::EdgeKind::Implements => {
-                                        written_keys.insert(format!("query_impl:{}", edge.to));
+                                        writers.insert_or_union(
+                                            PartitionKey::QueryImpl(&edge.to),
+                                            idx,
+                                            parent,
+                                            &mut merged,
+                                        );
                                     }
                                     crate::types::EdgeKind::Calls => {
-                                        written_keys.insert(format!("query_callers:{}", edge.to));
+                                        writers.insert_or_union(
+                                            PartitionKey::QueryCallers(&edge.to),
+                                            idx,
+                                            parent,
+                                            &mut merged,
+                                        );
                                     }
                                     _ => {}
                                 }
                             }
                         }
                     }
-                    crate::types::GraphOp::MutateBody {
+                    GraphOp::SetProjection { .. } => {}
+                    GraphOp::RenameSymbol { node_id, new_name } => {
+                        if let Some(existing) = graph.get_node(node_id) {
+                            writers.insert_or_union(
+                                PartitionKey::Namespace(&existing.module, &existing.name),
+                                idx,
+                                parent,
+                                &mut merged,
+                            );
+                            writers.insert_or_union(
+                                PartitionKey::Namespace(&existing.module, new_name),
+                                idx,
+                                parent,
+                                &mut merged,
+                            );
+                        }
+                        if let Some(&target_mod) = patch_target_modules.get(node_id.as_str()) {
+                            writers.insert_or_union(
+                                PartitionKey::Namespace(target_mod, new_name),
+                                idx,
+                                parent,
+                                &mut merged,
+                            );
+                        }
+                    }
+                    GraphOp::MoveNode {
+                        node_id,
+                        target_module,
+                    } => {
+                        if has_query_assumptions {
+                            writers.insert_or_union(
+                                PartitionKey::QueryMod(target_module),
+                                idx,
+                                parent,
+                                &mut merged,
+                            );
+                        }
+                        if let Some(existing) = graph.get_node(node_id) {
+                            writers.insert_or_union(
+                                PartitionKey::Namespace(&existing.module, &existing.name),
+                                idx,
+                                parent,
+                                &mut merged,
+                            );
+                            writers.insert_or_union(
+                                PartitionKey::Namespace(target_module, &existing.name),
+                                idx,
+                                parent,
+                                &mut merged,
+                            );
+                            if has_query_assumptions {
+                                writers.insert_or_union(
+                                    PartitionKey::QueryMod(&existing.module),
+                                    idx,
+                                    parent,
+                                    &mut merged,
+                                );
+                            }
+                        }
+                    }
+                    GraphOp::RemoveNode { node_id } => {
+                        if let Some(existing) = graph.get_node(node_id) {
+                            writers.insert_or_union(
+                                PartitionKey::Namespace(&existing.module, &existing.name),
+                                idx,
+                                parent,
+                                &mut merged,
+                            );
+                            if has_query_assumptions {
+                                writers.insert_or_union(
+                                    PartitionKey::QueryMod(&existing.module),
+                                    idx,
+                                    parent,
+                                    &mut merged,
+                                );
+                                for edge in &existing.edges {
+                                    match edge.kind {
+                                        crate::types::EdgeKind::Implements => {
+                                            writers.insert_or_union(
+                                                PartitionKey::QueryImpl(&edge.to),
+                                                idx,
+                                                parent,
+                                                &mut merged,
+                                            );
+                                        }
+                                        crate::types::EdgeKind::Calls => {
+                                            writers.insert_or_union(
+                                                PartitionKey::QueryCallers(&edge.to),
+                                                idx,
+                                                parent,
+                                                &mut merged,
+                                            );
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    GraphOp::MutateBody {
                         node_id, new_edges, ..
                     }
-                    | crate::types::GraphOp::ChangeContract {
+                    | GraphOp::ChangeContract {
                         node_id, new_edges, ..
                     }
-                    | crate::types::GraphOp::ResolveSuperposition {
+                    | GraphOp::ResolveSuperposition {
                         node_id,
                         unified_edges: new_edges,
                         ..
                     } => {
-                        for edge in new_edges {
-                            match edge.kind {
-                                crate::types::EdgeKind::Implements => {
-                                    written_keys.insert(format!("query_impl:{}", edge.to));
-                                }
-                                crate::types::EdgeKind::Calls => {
-                                    written_keys.insert(format!("query_callers:{}", edge.to));
-                                }
-                                _ => {}
-                            }
-                        }
-                        if let Some(existing) = graph.get_node(node_id) {
-                            for edge in &existing.edges {
+                        if has_query_assumptions {
+                            for edge in new_edges {
                                 match edge.kind {
                                     crate::types::EdgeKind::Implements => {
-                                        written_keys.insert(format!("query_impl:{}", edge.to));
+                                        writers.insert_or_union(
+                                            PartitionKey::QueryImpl(&edge.to),
+                                            idx,
+                                            parent,
+                                            &mut merged,
+                                        );
                                     }
                                     crate::types::EdgeKind::Calls => {
-                                        written_keys.insert(format!("query_callers:{}", edge.to));
+                                        writers.insert_or_union(
+                                            PartitionKey::QueryCallers(&edge.to),
+                                            idx,
+                                            parent,
+                                            &mut merged,
+                                        );
                                     }
                                     _ => {}
+                                }
+                            }
+                            if let Some(existing) = graph.get_node(node_id) {
+                                for edge in &existing.edges {
+                                    match edge.kind {
+                                        crate::types::EdgeKind::Implements => {
+                                            writers.insert_or_union(
+                                                PartitionKey::QueryImpl(&edge.to),
+                                                idx,
+                                                parent,
+                                                &mut merged,
+                                            );
+                                        }
+                                        crate::types::EdgeKind::Calls => {
+                                            writers.insert_or_union(
+                                                PartitionKey::QueryCallers(&edge.to),
+                                                idx,
+                                                parent,
+                                                &mut merged,
+                                            );
+                                        }
+                                        _ => {}
+                                    }
                                 }
                             }
                         }
@@ -487,59 +730,111 @@ impl KetRepo {
                 match a {
                     Assumption::Contract { node_id, .. }
                     | Assumption::BehaviorTag { node_id, .. } => {
-                        read_keys.insert(node_id.clone());
+                        readers.push((PartitionKey::Node(node_id.as_str()), idx));
                     }
                     Assumption::Query { query, target, .. } => {
                         let key = match query {
-                            crate::types::QueryKind::ModuleNodes => format!("query_mod:{target}"),
-                            crate::types::QueryKind::Implementors => format!("query_impl:{target}"),
-                            crate::types::QueryKind::Callers => format!("query_callers:{target}"),
+                            crate::types::QueryKind::ModuleNodes => {
+                                PartitionKey::QueryMod(target.as_str())
+                            }
+                            crate::types::QueryKind::Implementors => {
+                                PartitionKey::QueryImpl(target.as_str())
+                            }
+                            crate::types::QueryKind::Callers => {
+                                PartitionKey::QueryCallers(target.as_str())
+                            }
                         };
-                        read_keys.insert(key);
-                    }
-                }
-            }
-            for key in written_keys {
-                writers_by_key.entry(key).or_default().push(idx);
-            }
-            for key in read_keys {
-                readers_by_key.entry(key).or_default().push(idx);
-            }
-        }
-
-        for writers in writers_by_key.values() {
-            for w in writers.windows(2) {
-                union(&mut parent, w[0], w[1]);
-            }
-        }
-        for (key, readers) in &readers_by_key {
-            if let Some(writers) = writers_by_key.get(key) {
-                if let Some(&first_writer) = writers.first() {
-                    for &reader in readers {
-                        union(&mut parent, first_writer, reader);
+                        readers.push((key, idx));
                     }
                 }
             }
         }
 
-        for (idx, p) in patches.iter().enumerate() {
-            for op in &p.mutates {
-                if let crate::types::GraphOp::ResolveSuperposition { supersedes, .. } = op {
-                    for sid in supersedes {
-                        if let Some(&other_idx) = patch_id_to_idx.get(sid.as_str()) {
-                            union(&mut parent, idx, other_idx);
+        for (key, reader_idx) in readers {
+            if let Some(first_writer) = writers.get(key) {
+                if union_idx(parent, first_writer, reader_idx) {
+                    merged = true;
+                }
+            }
+        }
+
+        if has_resolve_superposition {
+            let patch_id_to_idx: HashMap<&str, usize> = patches
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (p.id.as_str(), i))
+                .collect();
+            for (idx, p) in patches.iter().enumerate() {
+                for op in &p.mutates {
+                    if let GraphOp::ResolveSuperposition { supersedes, .. } = op {
+                        for sid in supersedes {
+                            if let Some(&other_idx) = patch_id_to_idx.get(sid.as_str()) {
+                                if union_idx(parent, idx, other_idx) {
+                                    merged = true;
+                                }
+                            }
                         }
                     }
                 }
             }
         }
 
-        let mut groups: BTreeMap<usize, Vec<CausalPatch>> = BTreeMap::new();
-        for (idx, p) in patches.iter().enumerate() {
-            let root = find(&mut parent, idx);
-            groups.entry(root).or_default().push(p.clone());
+        if !merged {
+            return PartitionResult::AllSingletons;
         }
-        groups.into_values().collect()
+
+        let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for idx in 0..n {
+            let root = find_idx(parent, idx);
+            groups.entry(root).or_default().push(idx);
+        }
+        PartitionResult::Groups(groups.into_values().collect())
+    }
+
+    fn try_apply_clean_single_patch_in_place(
+        &mut self,
+        p: &CausalPatch,
+        current_frontier: &str,
+        defer_merkle_hash: bool,
+    ) -> bool {
+        if p.base_frontier != current_frontier
+            || !p.parents.is_empty()
+            || !p.assumes.is_empty()
+            || p.mutates.len() != 1
+        {
+            return false;
+        }
+        let op = &p.mutates[0];
+        let (node_id, body_and_edges) = match op {
+            GraphOp::SetProjection { node_id, .. } => (node_id.as_str(), None),
+            GraphOp::MutateBody {
+                node_id,
+                new_body,
+                new_edges,
+            }
+            | GraphOp::ChangeContract {
+                node_id,
+                new_body,
+                new_edges,
+                ..
+            } => (
+                node_id.as_str(),
+                Some((new_body.as_str(), new_edges.as_slice())),
+            ),
+            _ => return false,
+        };
+        let kh = MerkleNodeMap::<SemanticNode>::key_hash(node_id);
+        let Some(old) = self.graph.nodes.get_arc_with_hash(node_id, &kh) else {
+            return false;
+        };
+        if let Some((body, edges)) = body_and_edges {
+            if has_dangling_target(&self.graph, body, edges) {
+                return false;
+            }
+        }
+        self.graph
+            .apply_body_or_proj_with_cached(op, kh, &old, defer_merkle_hash);
+        true
     }
 
     /// Solve all queued pending patches component-by-component.
@@ -555,525 +850,178 @@ impl KetRepo {
 
     pub fn solve_with_context(&mut self, verifier: Option<ComponentVerifier<'_>>) -> SolveReport {
         let previous_frontier = self.frontier_id();
-        let components = Self::partition_components(&self.graph, &self.pending_patches);
-        let mut advanced_all: Vec<PatchId> = Vec::new();
+        if self.pending_patches.is_empty() {
+            self.active_superpositions.clear();
+            self.active_causal_conflicts.clear();
+            return SolveReport {
+                new_frontier: previous_frontier.clone(),
+                previous_frontier,
+                advanced_patch_ids: Vec::new(),
+                still_pending_patch_ids: Vec::new(),
+                components: Vec::new(),
+                active_superpositions: Vec::new(),
+                active_causal_conflicts: Vec::new(),
+            };
+        }
+
+        let current_frontier = previous_frontier.clone();
+        let mut owned_singletons: Option<Vec<CausalPatch>> = None;
+        let mut components: Vec<Vec<CausalPatch>> = Vec::new();
+        let total_pending = self.pending_patches.len();
+
+        if verifier.is_none() {
+            let pending = std::mem::take(&mut self.pending_patches);
+            match Self::partition_component_indices(&self.graph, &pending) {
+                PartitionResult::AllSingletons => {
+                    owned_singletons = Some(pending);
+                }
+                PartitionResult::Groups(groups) => {
+                    let mut slots: Vec<Option<CausalPatch>> =
+                        pending.into_iter().map(Some).collect();
+                    components.reserve(groups.len());
+                    for group in groups {
+                        let mut comp = Vec::with_capacity(group.len());
+                        for idx in group {
+                            if let Some(p) = slots[idx].take() {
+                                comp.push(p);
+                            }
+                        }
+                        components.push(comp);
+                    }
+                }
+            }
+        } else {
+            match Self::partition_component_indices(&self.graph, &self.pending_patches) {
+                PartitionResult::AllSingletons => {
+                    components.reserve(total_pending);
+                    for p in &self.pending_patches {
+                        components.push(vec![p.clone()]);
+                    }
+                }
+                PartitionResult::Groups(groups) => {
+                    components.reserve(groups.len());
+                    for group in groups {
+                        let mut comp = Vec::with_capacity(group.len());
+                        for idx in group {
+                            comp.push(self.pending_patches[idx].clone());
+                        }
+                        components.push(comp);
+                    }
+                }
+            }
+        }
+
+        let total_components = owned_singletons
+            .as_ref()
+            .map_or(components.len(), Vec::len);
+        let mut advanced_all: Vec<PatchId> = Vec::with_capacity(total_pending);
         let mut still_pending: Vec<CausalPatch> = Vec::new();
-        let mut component_reports: Vec<ComponentReport> = Vec::new();
+        let mut component_reports: Vec<ComponentReport> = Vec::with_capacity(total_components);
         let mut next_superpositions: Vec<SuperpositionNode> = Vec::new();
         let mut next_causal_conflicts: Vec<CausalConflict> = Vec::new();
+        self.landed_patches.reserve(total_pending);
 
-        for comp in components {
-            let comp_ids: Vec<PatchId> = comp.iter().map(|p| p.id.clone()).collect();
-            let current_frontier = self.frontier_id();
+        let mut merkle_dirty = false;
+        let defer_single_merkle = total_components > 1;
 
-            let mut superseded_node_ops: BTreeSet<(PatchId, NodeId)> = BTreeSet::new();
-            for p in &comp {
-                for op in &p.mutates {
-                    if let crate::types::GraphOp::ResolveSuperposition {
-                        node_id,
-                        supersedes,
-                        ..
-                    } = op
-                    {
-                        for sid in supersedes {
-                            superseded_node_ops.insert((sid.clone(), node_id.clone()));
-                        }
+        if let Some(singletons) = owned_singletons {
+            for p in singletons {
+                if self.try_apply_clean_single_patch_in_place(
+                    &p,
+                    &current_frontier,
+                    defer_single_merkle,
+                ) {
+                    if defer_single_merkle {
+                        merkle_dirty = true;
                     }
-                }
-            }
-
-            let mut stale_structural: Vec<StructuralConflict> = Vec::new();
-            let mut stale_superpositions: Vec<SuperpositionNode> = Vec::new();
-            let mut stale_causal: Vec<CausalConflict> = Vec::new();
-
-            for p in &comp {
-                if p.base_frontier == current_frontier && p.parents.is_empty() {
-                    continue;
-                }
-                let base_graph = self.frontier_snapshots.get(&p.base_frontier);
-                let own_targets: BTreeSet<&str> = p
-                    .mutates
-                    .iter()
-                    .map(crate::types::GraphOp::target_node_id)
-                    .collect();
-
-                for op in &p.mutates {
-                    let target_id = op.target_node_id();
-                    if superseded_node_ops.contains(&(p.id.clone(), target_id.to_string())) {
-                        continue;
-                    }
-                    match op {
-                        crate::types::GraphOp::MutateBody {
-                            node_id,
-                            new_body,
-                            new_edges,
-                        } => {
-                            let dag_head = self
-                                .dag
-                                .concurrent_body_writer(node_id, p, &current_frontier);
-                            if let Some(cur_node) = self.graph.get_node(node_id) {
-                                let base_node =
-                                    base_graph.and_then(|bg| bg.get_node(node_id));
-                                let snapshot_diverged = base_node.is_some_and(|bn| {
-                                    bn.body != cur_node.body
-                                        || bn.contract != cur_node.contract
-                                        || bn.edges != cur_node.edges
-                                });
-                                if dag_head.is_some() || snapshot_diverged {
-                                    let head_writer =
-                                        dag_head.or_else(|| self.last_writer_by_node.get(node_id));
-                                    let base_for_sup = base_node.unwrap_or(cur_node);
-                                    stale_superpositions.push(SuperpositionNode {
-                                        node_id: node_id.clone(),
-                                        base: base_for_sup.clone(),
-                                        variants: vec![
-                                            SuperpositionVariant {
-                                                patch_id: head_writer.map_or_else(
-                                                    || format!("frontier:{current_frontier}"),
-                                                    |w| w.id.clone(),
-                                                ),
-                                                author: head_writer.map_or_else(
-                                                    || "frontier".to_string(),
-                                                    |w| w.author.clone(),
-                                                ),
-                                                intent: head_writer.map_or_else(
-                                                    || format!("Landed at {current_frontier}"),
-                                                    |w| w.intent.clone(),
-                                                ),
-                                                base_frontier: Some(current_frontier.clone()),
-                                                contract: cur_node.contract.clone(),
-                                                body: cur_node.body.clone(),
-                                                edges: cur_node.edges.clone(),
-                                                witnesses: vec![],
-                                            },
-                                            SuperpositionVariant {
-                                                patch_id: p.id.clone(),
-                                                author: p.author.clone(),
-                                                intent: p.intent.clone(),
-                                                base_frontier: Some(p.base_frontier.clone()),
-                                                contract: base_for_sup.contract.clone(),
-                                                body: new_body.clone(),
-                                                edges: new_edges.clone(),
-                                                witnesses: p.witnesses.clone(),
-                                            },
-                                        ],
-                                    });
-                                }
-                            }
-                        }
-                        crate::types::GraphOp::ChangeContract {
-                            node_id,
-                            new_contract,
-                            new_body,
-                            new_edges,
-                        } => {
-                            let dag_head = self
-                                .dag
-                                .concurrent_body_writer(node_id, p, &current_frontier);
-                            if let Some(cur_node) = self.graph.get_node(node_id) {
-                                let base_node =
-                                    base_graph.and_then(|bg| bg.get_node(node_id));
-                                let snapshot_diverged = base_node.is_some_and(|bn| {
-                                    bn.body != cur_node.body
-                                        || bn.contract != cur_node.contract
-                                        || bn.edges != cur_node.edges
-                                });
-                                if dag_head.is_some() || snapshot_diverged {
-                                    let head_writer =
-                                        dag_head.or_else(|| self.last_writer_by_node.get(node_id));
-                                    let base_for_sup = base_node.unwrap_or(cur_node);
-                                    stale_superpositions.push(SuperpositionNode {
-                                        node_id: node_id.clone(),
-                                        base: base_for_sup.clone(),
-                                        variants: vec![
-                                            SuperpositionVariant {
-                                                patch_id: head_writer.map_or_else(
-                                                    || format!("frontier:{current_frontier}"),
-                                                    |w| w.id.clone(),
-                                                ),
-                                                author: head_writer.map_or_else(
-                                                    || "frontier".to_string(),
-                                                    |w| w.author.clone(),
-                                                ),
-                                                intent: head_writer.map_or_else(
-                                                    || format!("Landed at {current_frontier}"),
-                                                    |w| w.intent.clone(),
-                                                ),
-                                                base_frontier: Some(current_frontier.clone()),
-                                                contract: cur_node.contract.clone(),
-                                                body: cur_node.body.clone(),
-                                                edges: cur_node.edges.clone(),
-                                                witnesses: vec![],
-                                            },
-                                            SuperpositionVariant {
-                                                patch_id: p.id.clone(),
-                                                author: p.author.clone(),
-                                                intent: p.intent.clone(),
-                                                base_frontier: Some(p.base_frontier.clone()),
-                                                contract: new_contract.clone(),
-                                                body: new_body.clone(),
-                                                edges: new_edges.clone(),
-                                                witnesses: p.witnesses.clone(),
-                                            },
-                                        ],
-                                    });
-                                }
-                            }
-                        }
-                        crate::types::GraphOp::RenameSymbol { node_id, new_name } => {
-                            let dag_head = self
-                                .dag
-                                .concurrent_name_writer(node_id, p, &current_frontier);
-                            if let Some(cur_node) = self.graph.get_node(node_id) {
-                                let base_diverged = base_graph
-                                    .and_then(|bg| bg.get_node(node_id))
-                                    .is_some_and(|bn| bn.name != cur_node.name);
-                                if (dag_head.is_some() || base_diverged)
-                                    && cur_node.name != *new_name
-                                {
-                                    stale_structural.push(StructuralConflict {
-                                        kind: StructuralConflictKind::ConcurrentRename,
-                                        node_id: node_id.clone(),
-                                        patch_ids: vec![p.id.clone()],
-                                        reason: format!(
-                                            "Stale rename of {node_id} from {} (now {}) to {new_name}",
-                                            p.base_frontier, cur_node.name
-                                        ),
-                                    });
-                                }
-                            }
-                        }
-                        crate::types::GraphOp::SetProjection { node_id, projection } => {
-                            if let Some(current) = self.graph.get_node(node_id) {
-                                let changed = base_graph
-                                    .and_then(|g| g.get_node(node_id))
-                                    .is_some_and(|n| n.projection() != current.projection());
-                                let concurrent = self.dag
-                                    .concurrent_module_writer(node_id, p, &current_frontier)
-                                    .is_some();
-                                if (changed || concurrent) && current.projection() != *projection {
-                                    stale_structural.push(StructuralConflict {
-                                        kind: StructuralConflictKind::ConcurrentMove,
-                                        node_id: node_id.clone(),
-                                        patch_ids: vec![p.id.clone()],
-                                        reason: format!("Stale source projection of {node_id}"),
-                                    });
-                                }
-                            }
-                        }
-                        crate::types::GraphOp::MoveNode {
-                            node_id,
-                            target_module,
-                        } => {
-                            let dag_head = self
-                                .dag
-                                .concurrent_module_writer(node_id, p, &current_frontier);
-                            if let Some(cur_node) = self.graph.get_node(node_id) {
-                                let base_diverged = base_graph
-                                    .and_then(|bg| bg.get_node(node_id))
-                                    .is_some_and(|bn| bn.module != cur_node.module);
-                                if (dag_head.is_some() || base_diverged)
-                                    && cur_node.module != *target_module
-                                {
-                                    stale_structural.push(StructuralConflict {
-                                        kind: StructuralConflictKind::ConcurrentMove,
-                                        node_id: node_id.clone(),
-                                        patch_ids: vec![p.id.clone()],
-                                        reason: format!(
-                                            "Stale move of {node_id} from {} (now {}) to {target_module}",
-                                            p.base_frontier, cur_node.module
-                                        ),
-                                    });
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-
-                if let Some(bg) = base_graph {
-                    for dep_id in &p.read_deps {
-                        if own_targets.contains(dep_id.as_str()) {
-                            continue;
-                        }
-                        if let Ok(dep_assumption) = bg.assume_contract(dep_id) {
-                            if let Err((reason, old_reality, new_reality)) =
-                                self.graph.check_assumption(&dep_assumption)
-                            {
-                                let caused_by = if let Some(w) = self.last_writer_by_node.get(dep_id)
-                                {
-                                    vec![w.id.clone()]
-                                } else {
-                                    Vec::new()
-                                };
-                                stale_causal.push(CausalConflict {
-                                    patch_id: p.id.clone(),
-                                    caused_by_patch_ids: caused_by,
-                                    assumption: dep_assumption,
-                                    reason,
-                                    old_reality,
-                                    new_reality,
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-
-            if !stale_structural.is_empty() {
-                still_pending.extend(comp);
-                component_reports.push(ComponentReport {
-                    patch_ids: comp_ids.clone(),
-                    outcome: ComponentOutcome::StructuralConflict,
-                    advanced_patch_ids: vec![],
-                    held_patch_ids: comp_ids,
-                    superpositions: vec![],
-                    causal_conflicts: vec![],
-                    structural_conflicts: stale_structural,
-                    verification: None,
-                    notes: vec!["Held due to stale-base structural conflict".to_string()],
-                });
-                continue;
-            }
-
-            if !stale_superpositions.is_empty() {
-                next_superpositions.extend(stale_superpositions.clone());
-                still_pending.extend(comp);
-                component_reports.push(ComponentReport {
-                    patch_ids: comp_ids.clone(),
-                    outcome: ComponentOutcome::Superposition,
-                    advanced_patch_ids: vec![],
-                    held_patch_ids: comp_ids,
-                    superpositions: stale_superpositions,
-                    causal_conflicts: stale_causal,
-                    structural_conflicts: vec![],
-                    verification: None,
-                    notes: vec![
-                        "Formed explicit A ⊕ B superposition against stale author base".to_string(),
-                    ],
-                });
-                continue;
-            }
-
-            let mut res = apply_patch_set(&self.graph, &comp);
-            res.causal_conflicts.extend(stale_causal);
-
-            if !res.structural_conflicts.is_empty() {
-                still_pending.extend(comp);
-                component_reports.push(ComponentReport {
-                    patch_ids: comp_ids.clone(),
-                    outcome: ComponentOutcome::StructuralConflict,
-                    advanced_patch_ids: vec![],
-                    held_patch_ids: comp_ids,
-                    superpositions: vec![],
-                    causal_conflicts: vec![],
-                    structural_conflicts: res.structural_conflicts,
-                    verification: None,
-                    notes: vec!["Held due to structural conflict".to_string()],
-                });
-                continue;
-            }
-
-            if !res.superpositions.is_empty() {
-                next_superpositions.extend(res.superpositions.clone());
-                still_pending.extend(comp);
-                component_reports.push(ComponentReport {
-                    patch_ids: comp_ids.clone(),
-                    outcome: ComponentOutcome::Superposition,
-                    advanced_patch_ids: vec![],
-                    held_patch_ids: comp_ids,
-                    superpositions: res.superpositions,
-                    causal_conflicts: res.causal_conflicts,
-                    structural_conflicts: vec![],
-                    verification: None,
-                    notes: vec!["Formed explicit A ⊕ B superposition awaiting resolution".to_string()],
-                });
-                continue;
-            }
-
-            if !res.causal_conflicts.is_empty() {
-                let mut held_ids: BTreeSet<PatchId> = res
-                    .causal_conflicts
-                    .iter()
-                    .map(|c| c.patch_id.clone())
-                    .collect();
-
-                let mut valid_partial: Option<(Vec<CausalPatch>, crate::algebra::ApplyPatchSetResult)> =
-                    None;
-
-                loop {
-                    let clean_subset: Vec<CausalPatch> = comp
-                        .iter()
-                        .filter(|p| !held_ids.contains(&p.id))
-                        .cloned()
-                        .collect();
-                    if clean_subset.is_empty() {
-                        break;
-                    }
-                    let clean_res = apply_patch_set(&self.graph, &clean_subset);
-                    if clean_res.structural_conflicts.is_empty()
-                        && clean_res.superpositions.is_empty()
-                        && clean_res.causal_conflicts.is_empty()
-                    {
-                        valid_partial = Some((clean_subset, clean_res));
-                        break;
-                    }
-
-                    let prev_held_len = held_ids.len();
-                    for c in &clean_res.causal_conflicts {
-                        held_ids.insert(c.patch_id.clone());
-                    }
-                    for s in &clean_res.superpositions {
-                        for v in &s.variants {
-                            held_ids.insert(v.patch_id.clone());
-                        }
-                    }
-                    for sc in &clean_res.structural_conflicts {
-                        let mut matched_specific = false;
-                        for p in &clean_subset {
-                            let touches_conflict_node = p.mutates.iter().any(|op| {
-                                op.target_node_id() == sc.node_id
-                                    || op.edges().iter().any(|e| e.to == sc.node_id)
-                                    || match op {
-                                        crate::types::GraphOp::AddNode { node } => {
-                                            crate::graph::extract_template_refs(&node.body)
-                                                .iter()
-                                                .any(|r| r == &sc.node_id)
-                                        }
-                                        crate::types::GraphOp::MutateBody { new_body, .. }
-                                        | crate::types::GraphOp::ChangeContract {
-                                            new_body, ..
-                                        } => crate::graph::extract_template_refs(new_body)
-                                            .iter()
-                                            .any(|r| r == &sc.node_id),
-                                        crate::types::GraphOp::ResolveSuperposition {
-                                            unified_body,
-                                            ..
-                                        } => crate::graph::extract_template_refs(unified_body)
-                                            .iter()
-                                            .any(|r| r == &sc.node_id),
-                                        _ => false,
-                                    }
-                            });
-                            if touches_conflict_node {
-                                held_ids.insert(p.id.clone());
-                                matched_specific = true;
-                            }
-                        }
-                        if !matched_specific {
-                            for pid in &sc.patch_ids {
-                                held_ids.insert(pid.clone());
-                            }
-                        }
-                    }
-                    if held_ids.len() == prev_held_len {
-                        break;
-                    }
-                }
-
-                if let Some((clean_subset, clean_res)) = valid_partial {
-                    let held_subset: Vec<CausalPatch> = comp
-                        .iter()
-                        .filter(|p| held_ids.contains(&p.id))
-                        .cloned()
-                        .collect();
-                    let ver = verifier.map(|v| {
-                        let targeted_witnesses =
-                            self.select_witnesses_for_patches(&clean_res.graph, &clean_subset);
-                        v(self, &clean_res.graph, &targeted_witnesses, &clean_subset)
-                    });
-                    if ver.as_ref().is_none_or(|v| v.ok) {
-                        self.graph = clean_res.graph;
-                        for p in &clean_subset {
-                            self.dag.record_committed(p);
-                            for op in &p.mutates {
-                                self.last_writer_by_node
-                                    .insert(op.target_node_id().to_string(), p.clone());
-                            }
-                            self.apply_patch_witnesses(p);
-                            self.landed_patches.push(p.clone());
-                            advanced_all.push(p.id.clone());
-                        }
-                        still_pending.extend(held_subset.clone());
-                        next_causal_conflicts.extend(res.causal_conflicts.clone());
-                        component_reports.push(ComponentReport {
-                            patch_ids: comp_ids,
-                            outcome: ComponentOutcome::PartialAdvanced,
-                            advanced_patch_ids: clean_subset.iter().map(|p| p.id.clone()).collect(),
-                            held_patch_ids: held_subset.iter().map(|p| p.id.clone()).collect(),
-                            superpositions: vec![],
-                            causal_conflicts: res.causal_conflicts,
-                            structural_conflicts: vec![],
-                            verification: ver,
-                            notes: vec![
-                                "Clean patches advanced after revalidation; conflicted patches held"
-                                    .to_string(),
-                            ],
-                        });
-                        continue;
-                    }
-                }
-
-                next_causal_conflicts.extend(res.causal_conflicts.clone());
-                still_pending.extend(comp);
-                component_reports.push(ComponentReport {
-                    patch_ids: comp_ids.clone(),
-                    outcome: ComponentOutcome::CausalConflict,
-                    advanced_patch_ids: vec![],
-                    held_patch_ids: comp_ids,
-                    superpositions: vec![],
-                    causal_conflicts: res.causal_conflicts,
-                    structural_conflicts: vec![],
-                    verification: None,
-                    notes: vec!["Held due to causal assumption conflict".to_string()],
-                });
-                continue;
-            }
-
-            let ver = verifier.map(|v| {
-                let targeted_witnesses = self.select_witnesses_for_patches(&res.graph, &comp);
-                v(self, &res.graph, &targeted_witnesses, &comp)
-            });
-            if let Some(ref vr) = ver {
-                if !vr.ok {
-                    still_pending.extend(comp);
-                    component_reports.push(ComponentReport {
-                        patch_ids: comp_ids.clone(),
-                        outcome: ComponentOutcome::VerificationFailed,
-                        advanced_patch_ids: vec![],
-                        held_patch_ids: comp_ids,
-                        superpositions: vec![],
-                        causal_conflicts: vec![],
-                        structural_conflicts: vec![],
-                        verification: ver,
-                        notes: vec!["Held: typecheck or behavioral witness failed".to_string()],
-                    });
-                    continue;
-                }
-            }
-
-            self.graph = res.graph;
-            for p in &comp {
-                self.dag.record_committed(p);
-                for op in &p.mutates {
+                    let pid = p.id.clone();
+                    self.dag.record_committed(&p);
                     self.last_writer_by_node
-                        .insert(op.target_node_id().to_string(), p.clone());
+                        .insert(p.mutates[0].target_node_id().to_string(), p.clone());
+                    self.apply_patch_witnesses(&p);
+                    self.landed_patches.push(p);
+                    advanced_all.push(pid.clone());
+                    component_reports.push(ComponentReport {
+                        patch_ids: vec![pid.clone()],
+                        outcome: ComponentOutcome::Advanced,
+                        advanced_patch_ids: vec![pid],
+                        held_patch_ids: Vec::new(),
+                        superpositions: Vec::new(),
+                        causal_conflicts: Vec::new(),
+                        structural_conflicts: Vec::new(),
+                        verification: None,
+                        notes: vec!["Collapsed cleanly into Frontier".to_string()],
+                    });
+                    continue;
                 }
-                self.apply_patch_witnesses(p);
-                self.landed_patches.push(p.clone());
-                advanced_all.push(p.id.clone());
+                if merkle_dirty {
+                    self.graph.rehash_dirty();
+                    merkle_dirty = false;
+                }
+                self.solve_component(
+                    vec![p],
+                    &current_frontier,
+                    verifier,
+                    &mut advanced_all,
+                    &mut still_pending,
+                    &mut component_reports,
+                    &mut next_superpositions,
+                    &mut next_causal_conflicts,
+                );
             }
-            component_reports.push(ComponentReport {
-                patch_ids: comp_ids.clone(),
-                outcome: ComponentOutcome::Advanced,
-                advanced_patch_ids: comp_ids,
-                held_patch_ids: vec![],
-                superpositions: vec![],
-                causal_conflicts: vec![],
-                structural_conflicts: vec![],
-                verification: ver,
-                notes: vec!["Collapsed cleanly into Frontier".to_string()],
-            });
+        } else {
+            for comp in components {
+                if verifier.is_none()
+                    && comp.len() == 1
+                    && self.try_apply_clean_single_patch_in_place(
+                        &comp[0],
+                        &current_frontier,
+                        defer_single_merkle,
+                    )
+                {
+                    if defer_single_merkle {
+                        merkle_dirty = true;
+                    }
+                    let p = comp.into_iter().next().unwrap();
+                    let pid = p.id.clone();
+                    self.dag.record_committed(&p);
+                    self.last_writer_by_node
+                        .insert(p.mutates[0].target_node_id().to_string(), p.clone());
+                    self.apply_patch_witnesses(&p);
+                    self.landed_patches.push(p);
+                    advanced_all.push(pid.clone());
+                    component_reports.push(ComponentReport {
+                        patch_ids: vec![pid.clone()],
+                        outcome: ComponentOutcome::Advanced,
+                        advanced_patch_ids: vec![pid],
+                        held_patch_ids: Vec::new(),
+                        superpositions: Vec::new(),
+                        causal_conflicts: Vec::new(),
+                        structural_conflicts: Vec::new(),
+                        verification: None,
+                        notes: vec!["Collapsed cleanly into Frontier".to_string()],
+                    });
+                    continue;
+                }
+                if merkle_dirty {
+                    self.graph.rehash_dirty();
+                    merkle_dirty = false;
+                }
+                self.solve_component(
+                    comp,
+                    &current_frontier,
+                    verifier,
+                    &mut advanced_all,
+                    &mut still_pending,
+                    &mut component_reports,
+                    &mut next_superpositions,
+                    &mut next_causal_conflicts,
+                );
+            }
+        }
+
+        if merkle_dirty {
+            self.graph.rehash_dirty();
         }
 
         if !advanced_all.is_empty() {
@@ -1097,5 +1045,541 @@ impl KetRepo {
             active_superpositions: next_superpositions,
             active_causal_conflicts: next_causal_conflicts,
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn solve_component(
+        &mut self,
+        comp: Vec<CausalPatch>,
+        current_frontier: &str,
+        verifier: Option<ComponentVerifier<'_>>,
+        advanced_all: &mut Vec<PatchId>,
+        still_pending: &mut Vec<CausalPatch>,
+        component_reports: &mut Vec<ComponentReport>,
+        next_superpositions: &mut Vec<SuperpositionNode>,
+        next_causal_conflicts: &mut Vec<CausalConflict>,
+    ) {
+        let comp_ids: Vec<PatchId> = comp.iter().map(|p| p.id.clone()).collect();
+
+        let mut superseded_node_ops: BTreeSet<(&str, &str)> = BTreeSet::new();
+        for p in &comp {
+            for op in &p.mutates {
+                if let GraphOp::ResolveSuperposition {
+                    node_id,
+                    supersedes,
+                    ..
+                } = op
+                {
+                    for sid in supersedes {
+                        superseded_node_ops.insert((sid.as_str(), node_id.as_str()));
+                    }
+                }
+            }
+        }
+
+        let mut stale_structural: Vec<StructuralConflict> = Vec::new();
+        let mut stale_superpositions: Vec<SuperpositionNode> = Vec::new();
+        let mut stale_causal: Vec<CausalConflict> = Vec::new();
+
+        for p in &comp {
+            if p.base_frontier == current_frontier && p.parents.is_empty() {
+                continue;
+            }
+            let base_graph = self.frontier_snapshots.get(&p.base_frontier);
+            let own_targets: BTreeSet<&str> = if p.read_deps.is_empty() {
+                BTreeSet::new()
+            } else {
+                p.mutates.iter().map(GraphOp::target_node_id).collect()
+            };
+
+            for op in &p.mutates {
+                let target_id = op.target_node_id();
+                if !superseded_node_ops.is_empty()
+                    && superseded_node_ops.contains(&(p.id.as_str(), target_id))
+                {
+                    continue;
+                }
+                match op {
+                    GraphOp::MutateBody {
+                        node_id,
+                        new_body,
+                        new_edges,
+                    } => {
+                        let dag_head = self
+                            .dag
+                            .concurrent_body_writer(node_id, p, current_frontier);
+                        if let Some(cur_node) = self.graph.get_node(node_id) {
+                            let base_node = base_graph.and_then(|bg| bg.get_node(node_id));
+                            let snapshot_diverged = base_node.is_some_and(|bn| {
+                                bn.body != cur_node.body
+                                    || bn.contract != cur_node.contract
+                                    || bn.edges != cur_node.edges
+                            });
+                            if dag_head.is_some() || snapshot_diverged {
+                                let head_writer =
+                                    dag_head.or_else(|| self.last_writer_by_node.get(node_id));
+                                let base_for_sup = base_node.unwrap_or(cur_node);
+                                stale_superpositions.push(SuperpositionNode {
+                                    node_id: node_id.clone(),
+                                    base: base_for_sup.clone(),
+                                    variants: vec![
+                                        SuperpositionVariant {
+                                            patch_id: head_writer.map_or_else(
+                                                || format!("frontier:{current_frontier}"),
+                                                |w| w.id.clone(),
+                                            ),
+                                            author: head_writer.map_or_else(
+                                                || "frontier".to_string(),
+                                                |w| w.author.clone(),
+                                            ),
+                                            intent: head_writer.map_or_else(
+                                                || format!("Landed at {current_frontier}"),
+                                                |w| w.intent.clone(),
+                                            ),
+                                            base_frontier: Some(current_frontier.to_string()),
+                                            contract: cur_node.contract.clone(),
+                                            body: cur_node.body.clone(),
+                                            edges: cur_node.edges.clone(),
+                                            witnesses: vec![],
+                                        },
+                                        SuperpositionVariant {
+                                            patch_id: p.id.clone(),
+                                            author: p.author.clone(),
+                                            intent: p.intent.clone(),
+                                            base_frontier: Some(p.base_frontier.clone()),
+                                            contract: base_for_sup.contract.clone(),
+                                            body: new_body.clone(),
+                                            edges: new_edges.clone(),
+                                            witnesses: p.witnesses.clone(),
+                                        },
+                                    ],
+                                });
+                            }
+                        }
+                    }
+                    GraphOp::ChangeContract {
+                        node_id,
+                        new_contract,
+                        new_body,
+                        new_edges,
+                    } => {
+                        let dag_head = self
+                            .dag
+                            .concurrent_body_writer(node_id, p, current_frontier);
+                        if let Some(cur_node) = self.graph.get_node(node_id) {
+                            let base_node = base_graph.and_then(|bg| bg.get_node(node_id));
+                            let snapshot_diverged = base_node.is_some_and(|bn| {
+                                bn.body != cur_node.body
+                                    || bn.contract != cur_node.contract
+                                    || bn.edges != cur_node.edges
+                            });
+                            if dag_head.is_some() || snapshot_diverged {
+                                let head_writer =
+                                    dag_head.or_else(|| self.last_writer_by_node.get(node_id));
+                                let base_for_sup = base_node.unwrap_or(cur_node);
+                                stale_superpositions.push(SuperpositionNode {
+                                    node_id: node_id.clone(),
+                                    base: base_for_sup.clone(),
+                                    variants: vec![
+                                        SuperpositionVariant {
+                                            patch_id: head_writer.map_or_else(
+                                                || format!("frontier:{current_frontier}"),
+                                                |w| w.id.clone(),
+                                            ),
+                                            author: head_writer.map_or_else(
+                                                || "frontier".to_string(),
+                                                |w| w.author.clone(),
+                                            ),
+                                            intent: head_writer.map_or_else(
+                                                || format!("Landed at {current_frontier}"),
+                                                |w| w.intent.clone(),
+                                            ),
+                                            base_frontier: Some(current_frontier.to_string()),
+                                            contract: cur_node.contract.clone(),
+                                            body: cur_node.body.clone(),
+                                            edges: cur_node.edges.clone(),
+                                            witnesses: vec![],
+                                        },
+                                        SuperpositionVariant {
+                                            patch_id: p.id.clone(),
+                                            author: p.author.clone(),
+                                            intent: p.intent.clone(),
+                                            base_frontier: Some(p.base_frontier.clone()),
+                                            contract: new_contract.clone(),
+                                            body: new_body.clone(),
+                                            edges: new_edges.clone(),
+                                            witnesses: p.witnesses.clone(),
+                                        },
+                                    ],
+                                });
+                            }
+                        }
+                    }
+                    GraphOp::RenameSymbol { node_id, new_name } => {
+                        let dag_head = self
+                            .dag
+                            .concurrent_name_writer(node_id, p, current_frontier);
+                        if let Some(cur_node) = self.graph.get_node(node_id) {
+                            let base_diverged = base_graph
+                                .and_then(|bg| bg.get_node(node_id))
+                                .is_some_and(|bn| bn.name != cur_node.name);
+                            if (dag_head.is_some() || base_diverged) && cur_node.name != *new_name {
+                                stale_structural.push(StructuralConflict {
+                                    kind: StructuralConflictKind::ConcurrentRename,
+                                    node_id: node_id.clone(),
+                                    patch_ids: vec![p.id.clone()],
+                                    reason: format!(
+                                        "Stale rename of {node_id} from {} (now {}) to {new_name}",
+                                        p.base_frontier, cur_node.name
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                    GraphOp::SetProjection {
+                        node_id,
+                        projection,
+                    } => {
+                        if let Some(current) = self.graph.get_node(node_id) {
+                            let changed = base_graph
+                                .and_then(|g| g.get_node(node_id))
+                                .is_some_and(|n| n.projection() != current.projection());
+                            let concurrent = self
+                                .dag
+                                .concurrent_module_writer(node_id, p, current_frontier)
+                                .is_some();
+                            if (changed || concurrent) && current.projection() != *projection {
+                                stale_structural.push(StructuralConflict {
+                                    kind: StructuralConflictKind::ConcurrentMove,
+                                    node_id: node_id.clone(),
+                                    patch_ids: vec![p.id.clone()],
+                                    reason: format!("Stale source projection of {node_id}"),
+                                });
+                            }
+                        }
+                    }
+                    GraphOp::MoveNode {
+                        node_id,
+                        target_module,
+                    } => {
+                        let dag_head = self
+                            .dag
+                            .concurrent_module_writer(node_id, p, current_frontier);
+                        if let Some(cur_node) = self.graph.get_node(node_id) {
+                            let base_diverged = base_graph
+                                .and_then(|bg| bg.get_node(node_id))
+                                .is_some_and(|bn| bn.module != cur_node.module);
+                            if (dag_head.is_some() || base_diverged)
+                                && cur_node.module != *target_module
+                            {
+                                stale_structural.push(StructuralConflict {
+                                    kind: StructuralConflictKind::ConcurrentMove,
+                                    node_id: node_id.clone(),
+                                    patch_ids: vec![p.id.clone()],
+                                    reason: format!(
+                                        "Stale move of {node_id} from {} (now {}) to {target_module}",
+                                        p.base_frontier, cur_node.module
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            if let Some(bg) = base_graph {
+                for dep_id in &p.read_deps {
+                    if own_targets.contains(dep_id.as_str()) {
+                        continue;
+                    }
+                    if let Ok(dep_assumption) = bg.assume_contract(dep_id) {
+                        if let Err((reason, old_reality, new_reality)) =
+                            self.graph.check_assumption(&dep_assumption)
+                        {
+                            let caused_by = if let Some(w) = self.last_writer_by_node.get(dep_id) {
+                                vec![w.id.clone()]
+                            } else {
+                                Vec::new()
+                            };
+                            stale_causal.push(CausalConflict {
+                                patch_id: p.id.clone(),
+                                caused_by_patch_ids: caused_by,
+                                assumption: dep_assumption,
+                                reason,
+                                old_reality,
+                                new_reality,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        if !stale_structural.is_empty() {
+            still_pending.extend(comp);
+            component_reports.push(ComponentReport {
+                patch_ids: comp_ids.clone(),
+                outcome: ComponentOutcome::StructuralConflict,
+                advanced_patch_ids: vec![],
+                held_patch_ids: comp_ids,
+                superpositions: vec![],
+                causal_conflicts: vec![],
+                structural_conflicts: stale_structural,
+                verification: None,
+                notes: vec!["Held due to stale-base structural conflict".to_string()],
+            });
+            return;
+        }
+
+        if !stale_superpositions.is_empty() {
+            next_superpositions.extend(stale_superpositions.clone());
+            still_pending.extend(comp);
+            component_reports.push(ComponentReport {
+                patch_ids: comp_ids.clone(),
+                outcome: ComponentOutcome::Superposition,
+                advanced_patch_ids: vec![],
+                held_patch_ids: comp_ids,
+                superpositions: stale_superpositions,
+                causal_conflicts: stale_causal,
+                structural_conflicts: vec![],
+                verification: None,
+                notes: vec![
+                    "Formed explicit A ⊕ B superposition against stale author base".to_string(),
+                ],
+            });
+            return;
+        }
+
+        let mut res = apply_patch_set(&self.graph, &comp);
+        res.causal_conflicts.extend(stale_causal);
+
+        if !res.structural_conflicts.is_empty() {
+            still_pending.extend(comp);
+            component_reports.push(ComponentReport {
+                patch_ids: comp_ids.clone(),
+                outcome: ComponentOutcome::StructuralConflict,
+                advanced_patch_ids: vec![],
+                held_patch_ids: comp_ids,
+                superpositions: vec![],
+                causal_conflicts: vec![],
+                structural_conflicts: res.structural_conflicts,
+                verification: None,
+                notes: vec!["Held due to structural conflict".to_string()],
+            });
+            return;
+        }
+
+        if !res.superpositions.is_empty() {
+            next_superpositions.extend(res.superpositions.clone());
+            still_pending.extend(comp);
+            component_reports.push(ComponentReport {
+                patch_ids: comp_ids.clone(),
+                outcome: ComponentOutcome::Superposition,
+                advanced_patch_ids: vec![],
+                held_patch_ids: comp_ids,
+                superpositions: res.superpositions,
+                causal_conflicts: res.causal_conflicts,
+                structural_conflicts: vec![],
+                verification: None,
+                notes: vec!["Formed explicit A ⊕ B superposition awaiting resolution".to_string()],
+            });
+            return;
+        }
+
+        if !res.causal_conflicts.is_empty() {
+            let mut held_ids: BTreeSet<PatchId> = res
+                .causal_conflicts
+                .iter()
+                .map(|c| c.patch_id.clone())
+                .collect();
+
+            let mut valid_partial: Option<(Vec<CausalPatch>, crate::algebra::ApplyPatchSetResult)> =
+                None;
+
+            loop {
+                let clean_subset: Vec<CausalPatch> = comp
+                    .iter()
+                    .filter(|p| !held_ids.contains(&p.id))
+                    .cloned()
+                    .collect();
+                if clean_subset.is_empty() {
+                    break;
+                }
+                let clean_res = apply_patch_set(&self.graph, &clean_subset);
+                if clean_res.structural_conflicts.is_empty()
+                    && clean_res.superpositions.is_empty()
+                    && clean_res.causal_conflicts.is_empty()
+                {
+                    valid_partial = Some((clean_subset, clean_res));
+                    break;
+                }
+
+                let prev_held_len = held_ids.len();
+                for c in &clean_res.causal_conflicts {
+                    held_ids.insert(c.patch_id.clone());
+                }
+                for s in &clean_res.superpositions {
+                    for v in &s.variants {
+                        held_ids.insert(v.patch_id.clone());
+                    }
+                }
+                for sc in &clean_res.structural_conflicts {
+                    let mut matched_specific = false;
+                    for p in &clean_subset {
+                        let touches_conflict_node = p.mutates.iter().any(|op| {
+                            let mut has_template = false;
+                            match op {
+                                GraphOp::AddNode { node } => {
+                                    visit_template_refs(&node.body, |r| {
+                                        if r == sc.node_id {
+                                            has_template = true;
+                                        }
+                                    });
+                                }
+                                GraphOp::MutateBody { new_body, .. }
+                                | GraphOp::ChangeContract { new_body, .. } => {
+                                    visit_template_refs(new_body, |r| {
+                                        if r == sc.node_id {
+                                            has_template = true;
+                                        }
+                                    });
+                                }
+                                GraphOp::ResolveSuperposition { unified_body, .. } => {
+                                    visit_template_refs(unified_body, |r| {
+                                        if r == sc.node_id {
+                                            has_template = true;
+                                        }
+                                    });
+                                }
+                                _ => {}
+                            }
+                            op.target_node_id() == sc.node_id
+                                || op.edges().iter().any(|e| e.to == sc.node_id)
+                                || has_template
+                        });
+                        if touches_conflict_node {
+                            held_ids.insert(p.id.clone());
+                            matched_specific = true;
+                        }
+                    }
+                    if !matched_specific {
+                        for pid in &sc.patch_ids {
+                            held_ids.insert(pid.clone());
+                        }
+                    }
+                }
+                if held_ids.len() == prev_held_len {
+                    break;
+                }
+            }
+
+            if let Some((clean_subset, clean_res)) = valid_partial {
+                let held_subset: Vec<CausalPatch> = comp
+                    .iter()
+                    .filter(|p| held_ids.contains(&p.id))
+                    .cloned()
+                    .collect();
+                let ver = verifier.map(|v| {
+                    let targeted_witnesses =
+                        self.select_witnesses_for_patches(&clean_res.graph, &clean_subset);
+                    v(self, &clean_res.graph, &targeted_witnesses, &clean_subset)
+                });
+                if ver.as_ref().is_none_or(|v| v.ok) {
+                    self.graph = clean_res.graph;
+                    let advanced_subset_ids: Vec<PatchId> =
+                        clean_subset.iter().map(|p| p.id.clone()).collect();
+                    let held_subset_ids: Vec<PatchId> =
+                        held_subset.iter().map(|p| p.id.clone()).collect();
+                    for p in clean_subset {
+                        self.dag.record_committed(&p);
+                        for op in &p.mutates {
+                            self.last_writer_by_node
+                                .insert(op.target_node_id().to_string(), p.clone());
+                        }
+                        self.apply_patch_witnesses(&p);
+                        advanced_all.push(p.id.clone());
+                        self.landed_patches.push(p);
+                    }
+                    still_pending.extend(held_subset);
+                    next_causal_conflicts.extend(res.causal_conflicts.clone());
+                    component_reports.push(ComponentReport {
+                        patch_ids: comp_ids,
+                        outcome: ComponentOutcome::PartialAdvanced,
+                        advanced_patch_ids: advanced_subset_ids,
+                        held_patch_ids: held_subset_ids,
+                        superpositions: vec![],
+                        causal_conflicts: res.causal_conflicts,
+                        structural_conflicts: vec![],
+                        verification: ver,
+                        notes: vec![
+                            "Clean patches advanced after revalidation; conflicted patches held"
+                                .to_string(),
+                        ],
+                    });
+                    return;
+                }
+            }
+
+            next_causal_conflicts.extend(res.causal_conflicts.clone());
+            still_pending.extend(comp);
+            component_reports.push(ComponentReport {
+                patch_ids: comp_ids.clone(),
+                outcome: ComponentOutcome::CausalConflict,
+                advanced_patch_ids: vec![],
+                held_patch_ids: comp_ids,
+                superpositions: vec![],
+                causal_conflicts: res.causal_conflicts,
+                structural_conflicts: vec![],
+                verification: None,
+                notes: vec!["Held due to causal assumption conflict".to_string()],
+            });
+            return;
+        }
+
+        let ver = verifier.map(|v| {
+            let targeted_witnesses = self.select_witnesses_for_patches(&res.graph, &comp);
+            v(self, &res.graph, &targeted_witnesses, &comp)
+        });
+        if let Some(ref vr) = ver {
+            if !vr.ok {
+                still_pending.extend(comp);
+                component_reports.push(ComponentReport {
+                    patch_ids: comp_ids.clone(),
+                    outcome: ComponentOutcome::VerificationFailed,
+                    advanced_patch_ids: vec![],
+                    held_patch_ids: comp_ids,
+                    superpositions: vec![],
+                    causal_conflicts: vec![],
+                    structural_conflicts: vec![],
+                    verification: ver,
+                    notes: vec!["Held: typecheck or behavioral witness failed".to_string()],
+                });
+                return;
+            }
+        }
+
+        self.graph = res.graph;
+        for p in comp {
+            self.dag.record_committed(&p);
+            for op in &p.mutates {
+                self.last_writer_by_node
+                    .insert(op.target_node_id().to_string(), p.clone());
+            }
+            self.apply_patch_witnesses(&p);
+            advanced_all.push(p.id.clone());
+            self.landed_patches.push(p);
+        }
+        component_reports.push(ComponentReport {
+            patch_ids: comp_ids.clone(),
+            outcome: ComponentOutcome::Advanced,
+            advanced_patch_ids: comp_ids,
+            held_patch_ids: vec![],
+            superpositions: vec![],
+            causal_conflicts: vec![],
+            structural_conflicts: vec![],
+            verification: ver,
+            notes: vec!["Collapsed cleanly into Frontier".to_string()],
+        });
     }
 }
