@@ -204,6 +204,7 @@ Legacy signatures over just the actor, module and code are rejected. Withdraw an
 
 | Path | What you’ll find |
 | --- | --- |
+| [docs/](docs/README.md) | Plain-English architecture & design docs for the current system plus the [North Star Vision](docs/VISION.md) |
 | [crates/ket-core/](crates/ket-core/) | Semantic graph, Patch Algebra, Superpositions, Frontier Solver, Promotions/Previews & 600-trace Lean 4 oracle verifier |
 | [crates/ket-crypto/](crates/ket-crypto/) | `ML-DSA-87` (FIPS 204), `SHA-512` hash-chained log with tip attestations, capability gate, taint excision, short-lived cert TTL/CRL & persistent stateful `LMS` (custom H=4 demo profile) release signing |
 | [crates/ket-lang/](crates/ket-lang/) | Pluggable lazy `LanguageRegistry`, `oxc_parser` TS/TSX + Next.js, Rust (`rustc`), Svelte SFC, Python & Tauri IPC bridge |

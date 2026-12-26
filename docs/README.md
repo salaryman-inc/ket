@@ -1,0 +1,32 @@
+# Ket Design Documentation
+
+Welcome to the plain-English design documentation for **Ket** — a version control system built for teams of humans and autonomous coding agents working on the same codebase at the same time.
+
+Traditional version control (like Git) treats a codebase as plain text files edited on isolated branches and merged line-by-line after the fact. That model works well for humans sending occasional pull requests, but breaks down when dozens of coding agents modify the same modules concurrently: import blocks collide, harmless refactors trigger merge conflicts, silent contract breaks sneak past text merges, and a single bad edit can stall an entire merge queue.
+
+Ket replaces text diffs and branches with a **live semantic graph**, **typed patch operations that commute mathematically**, **side-by-side superpositions for real collisions**, **automatic contract and test verification**, and **cryptographic capability-based delegation**.
+
+## How to Read These Docs
+
+Every document in this folder describes **how Ket actually works today** (honestly calling out current limitations and open issues), followed by the long-term **North Star Vision**:
+
+| Document | What It Explains |
+| --- | --- |
+| [Semantic Graph & Patch Algebra](semantic-graph-and-patch-algebra.md) | How code is stored as functions, types, and edges; why unrelated edits combine cleanly without merge commits; how superpositions (`A ⊕ B`), causal assumptions, and the Frontier Solver work. |
+| [Verification & Finality](verification-and-finality.md) | How Ket checks edits before and after landing: warm incremental typechecking, dirty-cone test selection, strict per-case red-to-green evidence, and two-stage finality (`Tentative` → `Settled` / `RolledBack`). |
+| [Languages & Polyglot Support](languages-and-polyglot.md) | How Ket handles real TypeScript/TSX, Rust, Svelte, and Python projects without custom syntax, how assets and ignores work, Tauri cross-language IPC linking, and Tier-2 plugin pinning. |
+| [Security, Identity & Delegation](security-and-delegation.md) | Post-quantum `ML-DSA-87` client-side signing, capability-based permissions and separation of duties (no hardcoded human-only gates), attenuated certificate sub-delegation, surgical actor excision, and `LMS` release attestations. |
+| [Environments, Previews & Workflows](environments-previews-and-workflows.md) | Lenses vs. branches, `dev`/`staging`/`prod` promotion gates, live auto-rebasing Preview Lenses, composed previews, signed deployment webhooks, local IDE lenses, MCP agent workflows, and Git/native sync. |
+| [Storage, Durability & Formal Verification](storage-and-formal-verification.md) | Crash-safe atomic transactions, `SHA-384` content-addressed storage, delta-packed checkpoints, verified prefix caches, `ket fsck`, legacy recovery, and the machine-checked Lean 4 specification & 600-trace differential oracle. |
+| [North Star Vision](VISION.md) | Where Ket is heading: the full paradigm-shift design combining the original architecture spec, current progress, and all open roadmap issues. |
+
+## Operational Guides (Repository Root)
+
+If you want command-by-command usage instructions rather than architecture explanations, see the root guides:
+
+- [Quick start & CLI overview](../README.md)
+- [Keys, certificates, capabilities, and delegation](../ACCESS.md)
+- [Connecting coding agents via MCP & `ket agent-proxy`](../AGENTS-MCP.md)
+- [Storage format, `ket fsck`, upgrades, and recovery](../STORAGE.md)
+- [Git bridge and native filesystem sync](../SYNC.md)
+- [Running and interpreting benchmarks](../BENCHMARKS.md)
