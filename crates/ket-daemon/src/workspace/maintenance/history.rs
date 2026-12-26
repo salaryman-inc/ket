@@ -13,10 +13,19 @@ pub(super) fn check(
     genesis: SemanticGraph,
     manifests: &[(String, FrontierCheckpoint)],
 ) -> Result<()> {
+    let expected_workspace_id = format!("ket-ws-v1:{}", genesis.merkle_root_hex());
     let mut roots = BTreeMap::from([(0, (0, genesis.merkle_root_hex()))]);
     let mut committed = BTreeSet::new();
     for entry in &log.entries {
         let patch = &entry.patch;
+        if let Some(ref auth) = patch.authorization {
+            if auth.version != 1 || auth.workspace_id != expected_workspace_id {
+                return Err(format!(
+                    "Invalid landing authorization workspace or version for {}",
+                    patch.id
+                ));
+            }
+        }
         if patch
             .principal
             .as_ref()

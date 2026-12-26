@@ -73,6 +73,7 @@ mod tests {
             read_deps: vec![],
             removed_witnesses: vec![],
             human_co_signed: false,
+            authorization: None,
         }
     }
 

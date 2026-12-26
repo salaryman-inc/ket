@@ -2,7 +2,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use fips204::ml_dsa_87;
 use fips204::traits::{SerDes, Signer, Verifier};
-use ket_core::{ActorId, CausalPatch, EdgeKind, NodeId, PatchId};
+use ket_core::{ActorId, CausalPatch, EdgeKind, LandingAuthorization, NodeId, PatchId};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha512};
 use std::collections::{BTreeMap, BTreeSet};
@@ -101,9 +101,67 @@ impl ActorKeyPair {
     }
 }
 
+pub fn patch_digest_sha512(patch: &CausalPatch) -> String {
+    let mut unsigned = patch.clone();
+    unsigned.signature = None;
+    unsigned.authorization = None;
+    let bytes = serde_json::to_vec(&unsigned).unwrap_or_default();
+    hex::encode(Sha512::digest(bytes))
+}
+
+pub fn canonical_landing_approval_payload(
+    auth: &LandingAuthorization,
+    cosigner_id: &str,
+) -> Vec<u8> {
+    let mut out = b"ket-landing-approval-v1:".to_vec();
+    let body = serde_json::json!({
+        "version": auth.version,
+        "patchDigestSha512": auth.patch_digest_sha512,
+        "workspaceId": auth.workspace_id,
+        "targetEnv": auth.target_env,
+        "solveMode": auth.solve_mode,
+        "humanCosignerId": cosigner_id,
+    });
+    out.extend_from_slice(&serde_json::to_vec(&body).unwrap_or_default());
+    out
+}
+
+pub fn sign_landing_approval(
+    auth: &mut LandingAuthorization,
+    human_kp: &ActorKeyPair,
+) -> Result<String, String> {
+    let payload = canonical_landing_approval_payload(auth, &human_kp.actor_id);
+    let sig = human_kp.sign_bytes(&payload)?;
+    auth.human_cosigner_id = Some(human_kp.actor_id.clone());
+    auth.human_cosignature = Some(sig.clone());
+    Ok(sig)
+}
+
+pub fn verify_landing_approval(auth: &LandingAuthorization, human_kp: &ActorKeyPair) -> bool {
+    if auth.version != 1
+        || auth.workspace_id.is_empty()
+        || auth.target_env.is_empty()
+        || !matches!(auth.solve_mode.as_str(), "immediate" | "queue")
+    {
+        return false;
+    }
+    if auth.human_cosigner_id.as_deref() != Some(human_kp.actor_id.as_str()) {
+        return false;
+    }
+    let Some(sig) = auth.human_cosignature.as_deref() else {
+        return false;
+    };
+    let payload = canonical_landing_approval_payload(auth, &human_kp.actor_id);
+    human_kp.verify_bytes(&payload, sig)
+}
+
 pub fn canonical_patch_payload(patch: &CausalPatch) -> Vec<u8> {
     let mut unsigned = patch.clone();
     unsigned.signature = None;
+    if let Some(ref mut auth) = unsigned.authorization {
+        auth.human_cosigner_id = None;
+        auth.human_cosignature = None;
+    }
     serde_json::to_vec(&unsigned).unwrap_or_default()
 }
 
@@ -118,6 +176,16 @@ pub fn verify_patch_signature(patch: &CausalPatch, kp: &ActorKeyPair) -> bool {
     let Some(sig) = patch.signature.as_deref() else {
         return false;
     };
+    if let Some(ref auth) = patch.authorization {
+        if auth.version != 1
+            || auth.workspace_id.is_empty()
+            || auth.target_env.is_empty()
+            || !matches!(auth.solve_mode.as_str(), "immediate" | "queue")
+            || auth.patch_digest_sha512 != patch_digest_sha512(patch)
+        {
+            return false;
+        }
+    }
     let payload = canonical_patch_payload(patch);
     kp.verify_bytes(&payload, sig)
 }
@@ -983,6 +1051,23 @@ impl PatchLogStore {
                         errors.push(format!(
                             "Entry {i} ML-DSA-87 signature invalid for {actor}"
                         ));
+                    } else if let Some(ref auth) = entry.patch.authorization {
+                        let needs_human = entry.patch.human_co_signed
+                            || auth.human_cosigner_id.is_some()
+                            || auth.human_cosignature.is_some();
+                        if needs_human {
+                            let valid_human = auth
+                                .human_cosigner_id
+                                .as_deref()
+                                .filter(|id| *id != actor)
+                                .and_then(|id| reg.get(id))
+                                .is_some_and(|human| verify_landing_approval(auth, human));
+                            if !valid_human {
+                                errors.push(format!(
+                                    "Entry {i} human landing authorization signature invalid"
+                                ));
+                            }
+                        }
                     }
                 } else {
                     errors.push(format!(
@@ -1035,6 +1120,7 @@ mod tests {
             read_deps: vec![],
             removed_witnesses: vec![],
             human_co_signed: false,
+            authorization: None,
         }
     }
 

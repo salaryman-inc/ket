@@ -391,3 +391,20 @@ fn agent_signer_rejects_invalid_and_self_referencing_parents() {
     assert!(err.contains("causal parent"), "{err}");
     assert!(ws.log.entries.is_empty());
 }
+
+#[test]
+fn agent_signer_rejects_altered_target_env_or_solve_mode_during_preparation() {
+    let (_root, mut ws, signer, _secret, request) = signer_fixture();
+    for (field, value) in [("targetEnv", "prod"), ("solveMode", "queue")] {
+        let err = signer
+            .forward(request.clone(), |req| {
+                let args = &req["params"]["arguments"];
+                let mut prepared = ws.call_tool("ket_land", args)?;
+                prepared["unsignedPatch"]["authorization"][field] = json!(value);
+                Ok(json!({"result":{"content":[{"type":"text","text":prepared.to_string()}]}}))
+            })
+            .unwrap_err();
+        assert!(err.contains("differs"), "{field}: {err}");
+    }
+    assert!(ws.log.entries.is_empty());
+}
