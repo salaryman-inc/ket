@@ -7,6 +7,7 @@ use ket_core::{ActorType, CausalPatch, GraphOp, Principal, SemanticGraph, Superp
 use ket_crypto::{sign_patch, ActorKeyPair, ShortLivedCert};
 use ket_lang::{create_default_language_registry, LanguageBindRequest};
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 
 /// A local signing capability bound to exactly one certificate subject.
 pub struct AgentSigner {
@@ -317,6 +318,12 @@ fn validate(
         )
         .map_err(|e| e.to_string())?;
         expected.mutates = bound.ops;
+    }
+    let mut unique_parents = BTreeSet::new();
+    for parent in &expected.parents {
+        if parent.is_empty() || parent == &expected.id || !unique_parents.insert(parent.as_str()) {
+            return Err("Invalid causal parent in prepared patch".into());
+        }
     }
     if expected.mutates.is_empty() || &expected != patch {
         return Err("Prepared patch differs from the requested edit".into());

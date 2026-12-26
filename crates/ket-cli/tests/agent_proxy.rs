@@ -356,3 +356,38 @@ fn fresh_preparation_after_racing_writer_but_no_replay_after_transport_loss() {
     assert_eq!(lost, Err("response lost".into()));
     assert_eq!(calls, 2);
 }
+
+#[test]
+fn agent_signer_rejects_invalid_and_self_referencing_parents() {
+    let (_root, mut ws, signer, _secret, mut request) = signer_fixture();
+    request["params"]["arguments"]["parents"] = json!(["missing"]);
+    let mut called = 0;
+    let response = signer
+        .forward(request.clone(), |req| {
+            called += 1;
+            let args = &req["params"]["arguments"];
+            assert_eq!(args["prepareOnly"], true);
+            match ws.call_tool("ket_land", args) {
+                Ok(result) => Ok(json!({"result":{"isError":false,"content":[{"type":"text","text":result.to_string()}]}})),
+                Err(error) => Ok(json!({"result":{"isError":true,"content":[{"type":"text","text":error}]}})),
+            }
+        })
+        .unwrap();
+    assert_eq!(called, 1);
+    assert_eq!(response["result"]["isError"], true);
+    assert!(ws.log.entries.is_empty());
+    assert!(ws.repo.pending_patches.is_empty());
+
+    request["params"]["arguments"].as_object_mut().unwrap().remove("parents");
+    let err = signer
+        .forward(request, |req| {
+            let args = &req["params"]["arguments"];
+            let mut prepared = ws.call_tool("ket_land", args)?;
+            prepared["tips"] = json!(["p_1_alice"]);
+            prepared["unsignedPatch"]["parents"] = json!(["p_1_alice"]);
+            Ok(json!({"result":{"content":[{"type":"text","text":prepared.to_string()}]}}))
+        })
+        .unwrap_err();
+    assert!(err.contains("causal parent"), "{err}");
+    assert!(ws.log.entries.is_empty());
+}

@@ -1,4 +1,5 @@
-use ket_crypto::{LogEntry, PatchLogStore};
+use ket_core::CausalPatch;
+use ket_crypto::{sign_patch, ActorKeyPair, CapabilityPolicy, LogEntry, PatchLogStore};
 use ket_daemon::{KetWorkspaceServer, McpProfile};
 use serde_json::{json, Value};
 use std::{fs, path::Path, process::Command};
@@ -286,7 +287,8 @@ fn persistence_fsck_rejects_a_signed_dangling_parent() {
         .unwrap()
         .with_key_home(tmp.path().join("ket-home"));
     ws.ensure_agent("second").unwrap();
-    let result = ws
+    ws.persist_all().unwrap();
+    let rejected = ws
         .call_tool(
             "ket_land",
             &json!({
@@ -294,10 +296,205 @@ fn persistence_fsck_rejects_a_signed_dangling_parent() {
                 "code":"def other():\n    return 3\n"
             }),
         )
+        .unwrap_err();
+    assert!(rejected.contains("Invalid causal parent"), "{rejected}");
+    assert_eq!(ws.log.entries.len(), 1);
+    assert_eq!(ws.repo.frontier_id(), "F1");
+    ket(root, &["fsck"], true);
+
+    let prepared = ws
+        .call_tool(
+            "ket_land",
+            &json!({
+                "actorId":"second","module":"other","language":"py","prepareOnly":true,
+                "code":"def other():\n    return 3\n"
+            }),
+        )
         .unwrap();
-    assert_eq!(result["status"], "collapsed", "{result}");
+    let mut dangling: CausalPatch =
+        serde_json::from_value(prepared["unsignedPatch"].clone()).unwrap();
+    dangling.parents = vec!["missing".into()];
+    let signer = ws.keys.get("second").unwrap().clone();
+    sign_patch(&mut dangling, &signer).unwrap();
+    ws.log.append(dangling).unwrap();
     assert!(ws.log.verify_integrity(Some(&ws.keys)).ok);
     assert!(ket(root, &["fsck"], false).contains("parent"));
+}
+
+#[test]
+fn causal_parent_validation_blocks_invalid_parents_across_direct_queued_signed_and_restart() {
+    let (tmp, root) = fixture();
+    let root = root.as_path();
+    let home = tmp.path().join("ket-home");
+    let mut ws = KetWorkspaceServer::new(root, None, McpProfile::Full)
+        .unwrap()
+        .with_key_home(&home);
+    ws.ensure_agent("direct").unwrap();
+    let signed_key = ActorKeyPair::generate("signed").unwrap();
+    ws.register_public_key_agent(
+        "signed",
+        &signed_key.public_key_b64,
+        CapabilityPolicy {
+            allowed_nodes: vec!["*".into()],
+            allow_new_network_effect: false,
+            allow_new_db_effect: false,
+            protected_witnesses: vec![],
+        },
+    );
+    ws.persist_all().unwrap();
+
+    let bad_cases = [
+        json!(["missing"]),
+        json!(["p_1_bot", "p_1_bot"]),
+        json!(["p_2_direct"]),
+        json!([""]),
+        json!([123]),
+        json!("p_1_bot"),
+    ];
+    for bad in &bad_cases {
+        for (tool, solve) in [("ket_land", true), ("ket_edit", false)] {
+            let err = ws
+                .call_tool(
+                    tool,
+                    &json!({
+                        "actorId": "direct",
+                        "module": "extra",
+                        "language": "py",
+                        "solve": solve,
+                        "parents": bad,
+                        "code": "def extra():\n    return 2\n"
+                    }),
+                )
+                .unwrap_err();
+            assert!(err.contains("causal parent"), "{tool} {bad}: {err}");
+        }
+    }
+    for bad in [
+        json!(["missing"]),
+        json!(["p_1_bot", "p_1_bot"]),
+        json!(["p_2_signed"]),
+    ] {
+        let prep_err = ws
+            .call_tool(
+                "ket_land",
+                &json!({
+                    "actorId": "signed",
+                    "module": "extra",
+                    "language": "py",
+                    "prepareOnly": true,
+                    "parents": bad,
+                    "code": "def extra():\n    return 2\n"
+                }),
+            )
+            .unwrap_err();
+        assert!(prep_err.contains("causal parent"), "prep {bad}: {prep_err}");
+    }
+
+    assert_eq!(ws.log.entries.len(), 1);
+    assert!(ws.repo.pending_patches.is_empty());
+    assert_eq!(ws.repo.frontier_id(), "F1");
+
+    let mut valid_req = json!({
+        "actorId": "signed",
+        "symbol": "price",
+        "language": "py",
+        "prepareOnly": true,
+        "parents": ["p_1_bot"],
+        "code": "def price():\n    return 2\n"
+    });
+    let prepared = ws.call_tool("ket_land", &valid_req).unwrap();
+    let mut patch: CausalPatch = serde_json::from_value(prepared["unsignedPatch"].clone()).unwrap();
+    assert_eq!(patch.id, "p_2_signed");
+    valid_req["prepareOnly"] = json!(false);
+    valid_req["clientSignature"] = json!(sign_patch(&mut patch, &signed_key).unwrap());
+    let mut tampered = valid_req.clone();
+    tampered["parents"] = json!(["missing"]);
+    assert!(ws
+        .call_tool("ket_land", &tampered)
+        .unwrap_err()
+        .contains("causal parent"));
+
+    let landed = ws.call_tool("ket_land", &valid_req).unwrap();
+    assert_eq!(landed["status"], "collapsed", "{landed}");
+    assert_eq!(landed["patchId"], "p_2_signed");
+    drop(ws);
+
+    let mut reopened = KetWorkspaceServer::new(root, None, McpProfile::Full)
+        .unwrap()
+        .with_key_home(&home);
+    assert_eq!(reopened.repo.frontier_id(), "F2");
+    assert_eq!(reopened.log.entries.len(), 2);
+    ket(root, &["fsck"], true);
+
+    reopened.ensure_agent("a").unwrap();
+    reopened.ensure_agent("b").unwrap();
+    let r1 = reopened
+        .call_tool(
+            "ket_land",
+            &json!({
+                "actorId": "a", "symbol": "price", "baseFrontier": "F1",
+                "parents": ["p_1_bot"],
+                "code": "def price():\n    return 10\n"
+            }),
+        )
+        .unwrap();
+    assert_eq!(r1["status"], "superposition", "{r1}");
+    let bad_resolve = reopened
+        .call_tool(
+            "ket_resolve",
+            &json!({
+                "actorId": "direct",
+                "symbol": "price",
+                "parents": ["missing"],
+                "code": "def price():\n    return 30\n"
+            }),
+        )
+        .unwrap_err();
+    assert!(bad_resolve.contains("causal parent"), "{bad_resolve}");
+    let prep_res = reopened
+        .call_tool(
+            "ket_resolve",
+            &json!({
+                "actorId": "signed",
+                "symbol": "price",
+                "prepareOnly": true,
+                "code": "def price():\n    return 30\n"
+            }),
+        )
+        .unwrap();
+    let mut res_patch: CausalPatch =
+        serde_json::from_value(prep_res["unsignedPatch"].clone()).unwrap();
+    let res_sig = sign_patch(&mut res_patch, &signed_key).unwrap();
+    let resolved = reopened
+        .call_tool(
+            "ket_resolve",
+            &json!({
+                "actorId": "signed",
+                "symbol": "price",
+                "clientSignature": res_sig,
+                "code": "def price():\n    return 30\n"
+            }),
+        )
+        .unwrap();
+    assert_eq!(resolved["ok"], true, "{resolved}");
+    ket(root, &["fsck"], true);
+
+    let mut corrupt_pending = res_patch;
+    corrupt_pending.id = "p_99_signed".into();
+    corrupt_pending.parents = vec!["missing".into()];
+    corrupt_pending.signature = None;
+    sign_patch(&mut corrupt_pending, &signed_key).unwrap();
+    reopened.repo.submit_patch(corrupt_pending);
+    reopened.persist_all().unwrap();
+    drop(reopened);
+
+    let mut after_restart = KetWorkspaceServer::new(root, None, McpProfile::Full)
+        .unwrap()
+        .with_key_home(&home);
+    let solve_err = after_restart
+        .call_tool("ket_solve", &json!({}))
+        .unwrap_err();
+    assert!(solve_err.contains("causal parent"), "{solve_err}");
 }
 
 #[test]
