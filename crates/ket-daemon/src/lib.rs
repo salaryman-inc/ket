@@ -11,12 +11,12 @@ pub use object_store::{
 };
 pub use server::{serve_stdio, KetHttpDaemon};
 #[allow(deprecated)]
-pub use workspace::canonical_client_edit_payload;
+pub use workspace::{canonical_client_edit_payload, canonical_human_cosign_payload};
 pub use workspace::{
-    canonical_human_cosign_payload, canonical_preview_approval_payload, export_frontier_to_git,
-    human_lens_status, init_ket_workspace, init_ket_workspace_in, init_ket_workspace_with_mode,
-    land_human_lens, open_human_lens, sync_human_lens, HttpPreviewWebhookHook, InitKeyMode,
-    KetWorkspaceServer, LocalLensManifest, McpProfile, PersistedKetConfig,
+    canonical_preview_approval_payload, export_frontier_to_git, human_lens_status,
+    init_ket_workspace, init_ket_workspace_in, init_ket_workspace_with_mode, land_human_lens,
+    open_human_lens, sync_human_lens, HttpPreviewWebhookHook, InitKeyMode, KetWorkspaceServer,
+    LocalLensManifest, McpProfile, PersistedKetConfig,
 };
 
 #[cfg(test)]
@@ -496,13 +496,13 @@ mod tests {
             unsafe_request["humanCoSigned"] = json!(true);
             let denied = ws.call_tool("ket_resolve", &unsafe_request).unwrap();
             assert_eq!(denied["decision"]["reason"], reason);
-            let payload = canonical_human_cosign_payload(
-                "synth",
-                "m",
-                unsafe_request["code"].as_str().unwrap(),
-            );
             unsafe_request["humanCoSignerId"] = json!("reviewer");
-            unsafe_request["humanCoSignature"] = json!(reviewer.sign_bytes(&payload).unwrap());
+            let prepared_auth = ws.call_tool("ket_resolve", &unsafe_request).unwrap();
+            assert_eq!(prepared_auth["ok"], true, "{prepared_auth}");
+            let mut auth: ket_core::LandingAuthorization =
+                serde_json::from_value(prepared_auth["authorization"].clone()).unwrap();
+            unsafe_request["humanCoSignature"] =
+                json!(ket_crypto::sign_landing_approval(&mut auth, &reviewer).unwrap());
             let approved = ws.call_tool("ket_resolve", &unsafe_request).unwrap();
             assert_eq!(approved["ok"], true);
         }
@@ -1186,13 +1186,23 @@ mod tests {
         assert_eq!(spoofed_cosign["ok"], false);
         assert_eq!(spoofed_cosign["status"], "security_rejected");
 
-        let cosig = human_kp
-            .sign_bytes(&canonical_human_cosign_payload(
-                "bot-1",
-                "m",
-                spoofed_cosign_code,
-            ))
+        let prep_cosign = ws
+            .call_tool(
+                "ket_land",
+                &json!({
+                    "actorId": "bot-1",
+                    "module": "m",
+                    "symbol": "pay",
+                    "code": spoofed_cosign_code,
+                    "humanCoSignerId": "alice-human",
+                    "prepareOnly": true,
+                }),
+            )
             .unwrap();
+        assert_eq!(prep_cosign["ok"], true, "{prep_cosign}");
+        let mut auth: ket_core::LandingAuthorization =
+            serde_json::from_value(prep_cosign["authorization"].clone()).unwrap();
+        let cosig = ket_crypto::sign_landing_approval(&mut auth, &human_kp).unwrap();
         let cosigned_ok = ws
             .call_tool(
                 "ket_land",
@@ -1206,7 +1216,7 @@ mod tests {
                 }),
             )
             .unwrap();
-        assert_eq!(cosigned_ok["ok"], true);
+        assert_eq!(cosigned_ok["ok"], true, "{cosigned_ok}");
 
         let direct_prod = ws
             .call_tool(

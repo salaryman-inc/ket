@@ -234,5 +234,6 @@ fn patch(i: usize, op: GraphOp) -> CausalPatch {
         read_deps: vec![],
         removed_witnesses: vec![],
         human_co_signed: false,
+        authorization: None,
     }
 }

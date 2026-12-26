@@ -7,16 +7,17 @@ use crate::transaction::{revision, Transaction};
 use crate::write_atomic;
 use ket_core::{
     apply_patch_set, ActorType, Assumption, CausalPatch, EnvironmentManager, FinalityController,
-    FrontierId, GraphOp, KetRepo, MetricsTracker, NarrativeEntry, NarrativeLedger, NodeId,
-    PersistedEnvState, PreviewDeployEvent, PreviewDeployHook, PreviewDeployStatus, Principal,
-    SemanticGraph, SolveReport, VerificationResult, VerificationTimings, Witness,
+    FrontierId, GraphOp, KetRepo, LandingAuthorization, MetricsTracker, NarrativeEntry,
+    NarrativeLedger, NodeId, PersistedEnvState, PreviewDeployEvent, PreviewDeployHook,
+    PreviewDeployStatus, Principal, SemanticGraph, SolveReport, VerificationResult,
+    VerificationTimings, Witness,
 };
 use ket_crypto::schema;
 use ket_crypto::persistence::{read_json_lines, WorkspaceLock};
 use ket_crypto::{
-    partition_for_excision, sign_patch, verify_patch_signature,
-    ActorKeyPair, AuthDecision, CapabilityPolicy,
-    KeyRegistry, LmsReleaseAttestation, LmsReleaseKeyPair, PatchLogStore, ReleaseManifest, ShortLivedCert,
+    partition_for_excision, patch_digest_sha512, sign_patch, verify_landing_approval,
+    verify_patch_signature, ActorKeyPair, AuthDecision, CapabilityPolicy, KeyRegistry,
+    LmsReleaseAttestation, LmsReleaseKeyPair, PatchLogStore, ReleaseManifest, ShortLivedCert,
 };
 use ket_lang::suites::TestPolicy;
 use ket_lang::{
@@ -106,6 +107,10 @@ pub fn canonical_client_edit_payload(actor_id: &str, module: &str, code: &str) -
     format!("ket-client-edit-v1:{actor_id}:{module}:{code}").into_bytes()
 }
 
+#[deprecated(
+    since = "0.2.0",
+    note = "Use ket_crypto::sign_landing_approval on the LandingAuthorization envelope returned by prepareOnly"
+)]
 pub fn canonical_human_cosign_payload(actor_id: &str, module: &str, code: &str) -> Vec<u8> {
     format!("ket-human-cosign-v1:{actor_id}:{module}:{code}").into_bytes()
 }
@@ -497,6 +502,10 @@ impl KetWorkspaceServer {
         }
     }
 
+    pub fn workspace_id(&self) -> String {
+        format!("ket-ws-v1:{}", self.genesis_graph.merkle_root_hex())
+    }
+
     pub fn set_custom_verifier(&mut self, verifier: Option<CustomVerifierFn>) {
         self.custom_verifier = verifier.map(VerifierHook);
     }
@@ -553,6 +562,7 @@ impl KetWorkspaceServer {
             }
             self.check_pending_authority(patch)?;
             self.validate_causal_parents(patch)?;
+            self.check_pending_authorization(patch)?;
         }
         let checks = Checks {
             registry: &self.registry,
@@ -615,13 +625,17 @@ impl KetWorkspaceServer {
                 self.metrics.record("verify", Some(ms), pid);
             }
             let grant = self.pending_certs.remove(pid);
-            let env_name = if let Some((_, env)) = &grant {
-                env.as_str()
-            } else if trigger_patch_id == Some(pid.as_str()) {
-                trigger_env.unwrap_or(default_env)
-            } else {
-                default_env
-            };
+            let env_name = landed_patch
+                .authorization
+                .as_ref()
+                .map(|auth| auth.target_env.as_str())
+                .or_else(|| grant.as_ref().map(|(_, env)| env.as_str()))
+                .or_else(|| {
+                    (trigger_patch_id == Some(pid.as_str()))
+                        .then_some(trigger_env)
+                        .flatten()
+                })
+                .unwrap_or(default_env);
             let _ = self.envs.land_in_env(env_name, landed_patch.clone());
             if let Some(ref gid) = landed_patch.goal_id {
                 self.narrative.append(NarrativeEntry {
@@ -699,7 +713,7 @@ impl KetWorkspaceServer {
         let patch_id = format!("p_{}_{}", self.patch_counter + 1, actor_id);
         let parents = self.repo.tip_patch_ids_at(&base_frontier);
 
-        CausalPatch {
+        let mut patch = CausalPatch {
             id: patch_id,
             author: actor_id.to_string(),
             intent: intent.to_string(),
@@ -723,7 +737,18 @@ impl KetWorkspaceServer {
             read_deps: vec![],
             removed_witnesses: vec![],
             human_co_signed: false,
-        }
+            authorization: None,
+        };
+        patch.authorization = Some(LandingAuthorization {
+            version: 1,
+            patch_digest_sha512: patch_digest_sha512(&patch),
+            workspace_id: self.workspace_id(),
+            target_env: "dev".to_string(),
+            solve_mode: "immediate".to_string(),
+            human_cosigner_id: None,
+            human_cosignature: None,
+        });
+        patch
     }
 
     /// Rebuild all server-controlled fields, including the next patch ID and
@@ -737,6 +762,15 @@ impl KetWorkspaceServer {
                 &patch.author, &patch.intent, patch.base_frontier.clone(),
                 patch.assumes.clone(), patch.mutates.clone(),
             );
+            if patch.id != expected.id || patch.parents != expected.parents {
+                return Err("Stale or invalid lens patch. Sync and retry.".into());
+            }
+            let Some(key) = ws.keys.get(&patch.author) else {
+                return Err(format!("Unknown actor {}: actor is not registered", patch.author));
+            };
+            if !verify_patch_signature(&patch, key) {
+                return Err("Invalid ML-DSA-87 signature from local client keypair".into());
+            }
             expected.signature.clone_from(&patch.signature);
             if expected != patch {
                 return Err("Stale or invalid lens patch. Sync and retry.".into());
@@ -899,32 +933,146 @@ impl KetWorkspaceServer {
         }
     }
 
-    fn verify_human_cosign_arg(
+    fn check_pending_authorization(&self, patch: &CausalPatch) -> Result<(), String> {
+        let Some(ref auth) = patch.authorization else {
+            return Ok(());
+        };
+        if auth.version != 1 || auth.workspace_id != self.workspace_id() {
+            return Err(format!(
+                "Invalid workspace or authorization version for pending patch {}",
+                patch.id
+            ));
+        }
+        if auth.patch_digest_sha512 != patch_digest_sha512(patch) {
+            return Err(format!(
+                "Authorization digest mismatch for pending patch {}",
+                patch.id
+            ));
+        }
+        if patch.human_co_signed
+            || auth.human_cosigner_id.is_some()
+            || auth.human_cosignature.is_some()
+        {
+            let Some(cosigner_id) = auth.human_cosigner_id.as_deref() else {
+                return Err(format!(
+                    "Missing human co-signer identity on pending patch {}",
+                    patch.id
+                ));
+            };
+            if cosigner_id == patch.author
+                || !self.human_actors.contains(cosigner_id)
+                || self.access.revoked_actors.contains_key(cosigner_id)
+            {
+                return Err(format!(
+                    "Human co-signer {cosigner_id} is no longer authorized for pending patch {}",
+                    patch.id
+                ));
+            }
+            let Some(kp) = self.keys.get(cosigner_id) else {
+                return Err(format!("No public key registered for human {cosigner_id}"));
+            };
+            if !verify_landing_approval(auth, kp) {
+                return Err(format!(
+                    "Invalid ML-DSA-87 human landing authorization on pending patch {}",
+                    patch.id
+                ));
+            }
+        }
+        if self
+            .envs
+            .environments
+            .get(&auth.target_env)
+            .is_some_and(|e| e.require_human_approval)
+            && !patch.human_co_signed
+        {
+            return Err(format!(
+                "Pending patch {} targeting {} requires human approval",
+                patch.id, auth.target_env
+            ));
+        }
+        Ok(())
+    }
+
+    fn bind_landing_authorization(
         &self,
         actor_id: &str,
-        module: &str,
-        code: &str,
+        patch: &mut CausalPatch,
+        target_env: &str,
+        solve_mode: &str,
         args: &Value,
-    ) -> Result<bool, String> {
+        prepare_only: bool,
+    ) -> Result<LandingAuthorization, String> {
         let cosigner_opt = args["humanCoSignerId"].as_str();
         let cosig_opt = args["humanCoSignature"].as_str();
         match (cosigner_opt, cosig_opt) {
-            (None, None) => Ok(false),
+            (None, None) => {
+                patch.human_co_signed = false;
+                let auth = LandingAuthorization {
+                    version: 1,
+                    patch_digest_sha512: patch_digest_sha512(patch),
+                    workspace_id: self.workspace_id(),
+                    target_env: target_env.to_string(),
+                    solve_mode: solve_mode.to_string(),
+                    human_cosigner_id: None,
+                    human_cosignature: None,
+                };
+                patch.authorization = Some(auth.clone());
+                Ok(auth)
+            }
+            (Some(cosigner_id), None) if prepare_only => {
+                if cosigner_id == actor_id {
+                    return Err("Actor cannot self-cosign its own patch".to_string());
+                }
+                if !self.human_actors.contains(cosigner_id)
+                    || self.access.revoked_actors.contains_key(cosigner_id)
+                {
+                    return Err(format!(
+                        "Co-signer {cosigner_id} is not an active registered human principal"
+                    ));
+                }
+                if self.keys.get(cosigner_id).is_none() {
+                    return Err(format!("No public key registered for human {cosigner_id}"));
+                }
+                patch.human_co_signed = true;
+                let auth = LandingAuthorization {
+                    version: 1,
+                    patch_digest_sha512: patch_digest_sha512(patch),
+                    workspace_id: self.workspace_id(),
+                    target_env: target_env.to_string(),
+                    solve_mode: solve_mode.to_string(),
+                    human_cosigner_id: Some(cosigner_id.to_string()),
+                    human_cosignature: None,
+                };
+                patch.authorization = Some(auth.clone());
+                Ok(auth)
+            }
             (Some(cosigner_id), Some(sig)) => {
                 if cosigner_id == actor_id {
                     return Err("Actor cannot self-cosign its own patch".to_string());
                 }
-                if !self.human_actors.contains(cosigner_id) {
+                if !self.human_actors.contains(cosigner_id)
+                    || self.access.revoked_actors.contains_key(cosigner_id)
+                {
                     return Err(format!(
-                        "Co-signer {cosigner_id} is not a registered human principal"
+                        "Co-signer {cosigner_id} is not an active registered human principal"
                     ));
                 }
                 let Some(kp) = self.keys.get(cosigner_id) else {
                     return Err(format!("No public key registered for human {cosigner_id}"));
                 };
-                let payload = canonical_human_cosign_payload(actor_id, module, code);
-                if kp.verify_bytes(&payload, sig) {
-                    Ok(true)
+                patch.human_co_signed = true;
+                let auth = LandingAuthorization {
+                    version: 1,
+                    patch_digest_sha512: patch_digest_sha512(patch),
+                    workspace_id: self.workspace_id(),
+                    target_env: target_env.to_string(),
+                    solve_mode: solve_mode.to_string(),
+                    human_cosigner_id: Some(cosigner_id.to_string()),
+                    human_cosignature: Some(sig.to_string()),
+                };
+                if verify_landing_approval(&auth, kp) {
+                    patch.authorization = Some(auth.clone());
+                    Ok(auth)
                 } else {
                     Err("Invalid ML-DSA-87 human co-signature".to_string())
                 }
@@ -1344,8 +1492,8 @@ impl KetWorkspaceServer {
                 let bound = adapter.bind_edit(
                     &self.repo.graph,
                     &LanguageBindRequest {
-                        module: module.clone(),
-                        code: code.clone(),
+                        module,
+                        code,
                         target_node_id,
                         behavior_tags: vec![],
                     },
@@ -1359,18 +1507,8 @@ impl KetWorkspaceServer {
                     } else {
                         Vec::new()
                     };
-                let human_co_signed =
-                    match self.verify_human_cosign_arg(&actor_id, &module, &code, args) {
-                        Ok(v) => v,
-                        Err(reason) => {
-                            return Ok(json!({
-                                "ok": false,
-                                "dryRun": true,
-                                "reason": reason,
-                            }));
-                        }
-                    };
-                let dry_patch = CausalPatch {
+                let env = args["targetEnv"].as_str().unwrap_or("dev");
+                let mut dry_patch = CausalPatch {
                     id: "__ket_check_dry_run__".to_string(),
                     author: actor_id.clone(),
                     intent: "dry_run_check".to_string(),
@@ -1393,8 +1531,23 @@ impl KetWorkspaceServer {
                     signature: None,
                     read_deps: vec![],
                     removed_witnesses,
-                    human_co_signed,
+                    human_co_signed: false,
+                    authorization: None,
                 };
+                if let Err(reason) = self.bind_landing_authorization(
+                    &actor_id,
+                    &mut dry_patch,
+                    env,
+                    "immediate",
+                    args,
+                    false,
+                ) {
+                    return Ok(json!({
+                        "ok": false,
+                        "dryRun": true,
+                        "reason": reason,
+                    }));
+                }
 
                 let (_, policy) = match self.actor_credentials(&actor_id, args) {
                     Ok(credentials) => credentials,
@@ -1403,7 +1556,6 @@ impl KetWorkspaceServer {
                         return Ok(rejection);
                     }
                 };
-                let env = args["targetEnv"].as_str().unwrap_or("dev");
                 let auth_decision = Some(policy.authorize(self, &dry_patch, env));
                 if let Some(ref dec) = auth_decision {
                     if *dec != AuthDecision::Allowed {
@@ -1498,37 +1650,13 @@ impl KetWorkspaceServer {
                         "immediate"
                     }
                 });
-
-                let human_co_signed =
-                    match self.verify_human_cosign_arg(&actor_id, &module, &code, args) {
-                        Ok(v) => v,
-                        Err(reason) => {
-                            self.metrics.record("security_rejected", None, &actor_id);
-                            return Ok(json!({
-                                "ok": false,
-                                "status": "security_rejected",
-                                "reason": reason,
-                            }));
-                        }
-                    };
-
-                let target_env = args["targetEnv"].as_str().unwrap_or("dev");
-                if self
-                    .envs
-                    .environments
-                    .get(target_env)
-                    .is_some_and(|e| e.require_human_approval)
-                    && !human_co_signed
-                {
-                    self.metrics.record("security_rejected", None, &actor_id);
-                    return Ok(json!({
-                        "ok": false,
-                        "status": "security_rejected",
-                        "reason": format!(
-                            "Direct landing into {target_env} requires human approval"
-                        ),
-                    }));
+                if !matches!(solve_mode, "immediate" | "queue") {
+                    return Err(format!(
+                        "Unsupported solveMode '{solve_mode}': expected 'immediate' or 'queue'"
+                    ));
                 }
+                let target_env = args["targetEnv"].as_str().unwrap_or("dev");
+                let prepare_only = args["prepareOnly"].as_bool() == Some(true);
 
                 let lang = target_node_id
                     .as_deref()
@@ -1601,10 +1729,47 @@ impl KetWorkspaceServer {
                     signature: args["clientSignature"].as_str().map(String::from),
                     read_deps,
                     removed_witnesses,
-                    human_co_signed,
+                    human_co_signed: false,
+                    authorization: None,
                 };
 
                 self.validate_causal_parents(&patch)?;
+
+                let auth = match self.bind_landing_authorization(
+                    &actor_id,
+                    &mut patch,
+                    target_env,
+                    solve_mode,
+                    args,
+                    prepare_only,
+                ) {
+                    Ok(auth) => auth,
+                    Err(reason) => {
+                        self.metrics.record("security_rejected", None, &actor_id);
+                        return Ok(json!({
+                            "ok": false,
+                            "status": "security_rejected",
+                            "reason": reason,
+                        }));
+                    }
+                };
+
+                if self
+                    .envs
+                    .environments
+                    .get(target_env)
+                    .is_some_and(|e| e.require_human_approval)
+                    && !patch.human_co_signed
+                {
+                    self.metrics.record("security_rejected", None, &actor_id);
+                    return Ok(json!({
+                        "ok": false,
+                        "status": "security_rejected",
+                        "reason": format!(
+                            "Direct landing into {target_env} requires human approval"
+                        ),
+                    }));
+                }
 
                 let decision = effective_policy.authorize(self, &patch, target_env);
                 if decision != AuthDecision::Allowed {
@@ -1617,7 +1782,7 @@ impl KetWorkspaceServer {
                     }));
                 }
 
-                if args["prepareOnly"].as_bool() == Some(true) {
+                if prepare_only {
                     patch.signature = None;
                     if args["includeBindingContext"] == true {
                         return Ok(json!({
@@ -1625,9 +1790,16 @@ impl KetWorkspaceServer {
                             "baseFrontier": patch.base_frontier,
                             "tips": self.repo.tip_patch_ids_at(&patch.base_frontier),
                             "reads": patch.read_deps,
+                            "workspaceId": self.workspace_id(),
+                            "authorization": auth,
                         }));
                     }
-                    return Ok(json!({"ok": true, "unsignedPatch": patch}));
+                    return Ok(json!({
+                        "ok": true,
+                        "unsignedPatch": patch,
+                        "workspaceId": self.workspace_id(),
+                        "authorization": auth,
+                    }));
                 }
                 if args["clientSignature"].is_null() && key.private_key_b64.is_some() {
                     sign_patch(&mut patch, &key)?;
@@ -1718,15 +1890,7 @@ impl KetWorkspaceServer {
                     .cloned()
                     .ok_or_else(|| format!("No active superposition on {node_id}"))?;
 
-                let human_co_signed = match self.verify_human_cosign_arg(
-                    synth_actor,
-                    &sup.base.module,
-                    &code,
-                    args,
-                ) {
-                    Ok(value) => value,
-                    Err(reason) => return Ok(self.reject(synth_actor, &reason)),
-                };
+                let prepare_only = args["prepareOnly"].as_bool() == Some(true);
                 let lang = sup.base.language.clone();
                 let adapter = self.registry.get_adapter(&lang)?;
                 let bound = adapter.bind_edit(
@@ -1800,24 +1964,43 @@ impl KetWorkspaceServer {
                     signature: args["clientSignature"].as_str().map(String::from),
                     read_deps: vec![],
                     removed_witnesses: vec![],
-                    human_co_signed,
+                    human_co_signed: false,
+                    authorization: None,
                 };
                 self.validate_causal_parents(&synth_patch)?;
+                let auth = match self.bind_landing_authorization(
+                    synth_actor,
+                    &mut synth_patch,
+                    "dev",
+                    "immediate",
+                    args,
+                    prepare_only,
+                ) {
+                    Ok(auth) => auth,
+                    Err(reason) => return Ok(self.reject(synth_actor, &reason)),
+                };
                 let decision = policy.authorize(self, &synth_patch, "dev");
                 if decision != AuthDecision::Allowed {
                     let mut rejection = self.reject(synth_actor, "policy_denied");
                     rejection["decision"] = json!(decision);
                     return Ok(rejection);
                 }
-                if args["prepareOnly"].as_bool() == Some(true) {
+                if prepare_only {
                     synth_patch.signature = None;
                     if args["includeBindingContext"] == true {
                         return Ok(json!({
                             "ok": true, "unsignedPatch": synth_patch, "bindingGraph": self.repo.graph,
                             "baseFrontier": self.repo.frontier_id(), "superposition": sup,
+                            "workspaceId": self.workspace_id(),
+                            "authorization": auth,
                         }));
                     }
-                    return Ok(json!({"ok": true, "unsignedPatch": synth_patch}));
+                    return Ok(json!({
+                        "ok": true,
+                        "unsignedPatch": synth_patch,
+                        "workspaceId": self.workspace_id(),
+                        "authorization": auth,
+                    }));
                 }
                 if !verify_patch_signature(&synth_patch, &key) {
                     let mut rejection = self.reject(

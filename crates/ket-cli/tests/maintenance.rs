@@ -314,6 +314,10 @@ fn persistence_fsck_rejects_a_signed_dangling_parent() {
     let mut dangling: CausalPatch =
         serde_json::from_value(prepared["unsignedPatch"].clone()).unwrap();
     dangling.parents = vec!["missing".into()];
+    let digest = ket_crypto::patch_digest_sha512(&dangling);
+    if let Some(ref mut auth) = dangling.authorization {
+        auth.patch_digest_sha512 = digest;
+    }
     let signer = ws.keys.get("second").unwrap().clone();
     sign_patch(&mut dangling, &signer).unwrap();
     ws.log.append(dangling).unwrap();
@@ -483,6 +487,10 @@ fn causal_parent_validation_blocks_invalid_parents_across_direct_queued_signed_a
     corrupt_pending.id = "p_99_signed".into();
     corrupt_pending.parents = vec!["missing".into()];
     corrupt_pending.signature = None;
+    let digest = ket_crypto::patch_digest_sha512(&corrupt_pending);
+    if let Some(ref mut auth) = corrupt_pending.authorization {
+        auth.patch_digest_sha512 = digest;
+    }
     sign_patch(&mut corrupt_pending, &signed_key).unwrap();
     reopened.repo.submit_patch(corrupt_pending);
     reopened.persist_all().unwrap();
@@ -551,6 +559,10 @@ fn legacy_request_signed_history_inspection_backup_and_explicit_resigning() {
         new_edges: vec![],
     }];
     dependent_patch.signature = None;
+    let digest = ket_crypto::patch_digest_sha512(&dependent_patch);
+    if let Some(ref mut auth) = dependent_patch.authorization {
+        auth.patch_digest_sha512 = digest;
+    }
     sign_patch(&mut dependent_patch, &agent_key).unwrap();
     ws.log.append(dependent_patch).unwrap();
 
@@ -661,6 +673,154 @@ fn legacy_request_signed_history_inspection_backup_and_explicit_resigning() {
     assert!(final_code.contains("return 3"), "{final_code}");
     assert!(!final_code.contains("return 99"), "{final_code}");
     assert_eq!(fs::read(root.join(".ket/log.jsonl")).unwrap(), original_log);
+}
+
+#[test]
+fn signed_landing_authorization_binds_env_mode_workspace_and_persists_through_queue_restart() {
+    let (tmp, root) = fixture();
+    let root = root.as_path();
+    let home = tmp.path().join("ket-home");
+    let mut ws = KetWorkspaceServer::new(root, None, McpProfile::Full)
+        .unwrap()
+        .with_key_home(&home);
+    let agent = ActorKeyPair::generate("agent-auth").unwrap();
+    ws.register_public_key_agent(
+        "agent-auth",
+        &agent.public_key_b64,
+        CapabilityPolicy {
+            allowed_nodes: vec!["*".into()],
+            allow_new_network_effect: false,
+            allow_new_db_effect: false,
+            protected_witnesses: vec![],
+        },
+    );
+    let human = ActorKeyPair::generate("reviewer").unwrap();
+    ws.register_human_public_key(
+        "reviewer",
+        &human.public_key_b64,
+        ws.policies["human-local"].clone(),
+    );
+    ws.persist_all().unwrap();
+
+    let mut req = json!({
+        "actorId": "agent-auth",
+        "symbol": "price",
+        "language": "py",
+        "targetEnv": "prod",
+        "solveMode": "queue",
+        "humanCoSignerId": "reviewer",
+        "prepareOnly": true,
+        "code": "def price():\n    return 11\n"
+    });
+    let prepared = ws.call_tool("ket_land", &req).unwrap();
+    assert_eq!(prepared["ok"], true, "{prepared}");
+    let mut patch: CausalPatch = serde_json::from_value(prepared["unsignedPatch"].clone()).unwrap();
+    let mut auth: ket_core::LandingAuthorization =
+        serde_json::from_value(prepared["authorization"].clone()).unwrap();
+    assert_eq!(auth.version, 1);
+    assert_eq!(auth.target_env, "prod");
+    assert_eq!(auth.solve_mode, "queue");
+    assert_eq!(auth.workspace_id, ws.workspace_id());
+
+    let client_sig = sign_patch(&mut patch, &agent).unwrap();
+    let human_sig = ket_crypto::sign_landing_approval(&mut auth, &human).unwrap();
+    req["prepareOnly"] = json!(false);
+    req["clientSignature"] = json!(client_sig);
+    req["humanCoSignature"] = json!(human_sig);
+
+    for (field, value) in [
+        ("targetEnv", json!("staging")),
+        ("solveMode", json!("immediate")),
+        ("intent", json!("tampered intent")),
+        ("code", json!("def price():\n    return 12\n")),
+    ] {
+        let mut altered = req.clone();
+        altered[field] = value;
+        let rejected = ws.call_tool("ket_land", &altered).unwrap();
+        assert_eq!(rejected["status"], "security_rejected", "{field}: {rejected}");
+    }
+
+    let queued = ws.call_tool("ket_land", &req).unwrap();
+    assert_eq!(queued["status"], "queued", "{queued}");
+    let patch_id = queued["patchId"].as_str().unwrap().to_string();
+    drop(ws);
+
+    let mut reopened = KetWorkspaceServer::new(root, None, McpProfile::Full)
+        .unwrap()
+        .with_key_home(&home);
+    assert_eq!(reopened.repo.pending_patches.len(), 1);
+    let solved = reopened.call_tool("ket_solve", &json!({})).unwrap();
+    assert_eq!(solved["ok"], true, "{solved}");
+    assert!(
+        reopened.envs.environments["prod"]
+            .patch_ids
+            .contains(&patch_id),
+        "{:?}",
+        reopened.envs.environments["prod"].patch_ids
+    );
+    assert!(reopened.log.verify_integrity(Some(&reopened.keys)).ok);
+    drop(reopened);
+    ket(root, &["fsck"], true);
+
+    let other_tmp = tempfile::tempdir().unwrap();
+    let other_root = other_tmp.path().join("project");
+    fs::create_dir(&other_root).unwrap();
+    fs::write(other_root.join("test.py"), "def price():\n    return 9\n").unwrap();
+    ket(&other_root, &["init"], true);
+    let mut other_ws = KetWorkspaceServer::new(&other_root, None, McpProfile::Full)
+        .unwrap()
+        .with_key_home(other_tmp.path().join("ket-home"));
+    other_ws.register_public_key_agent(
+        "agent-auth",
+        &agent.public_key_b64,
+        CapabilityPolicy {
+            allowed_nodes: vec!["*".into()],
+            allow_new_network_effect: false,
+            allow_new_db_effect: false,
+            protected_witnesses: vec![],
+        },
+    );
+    other_ws.register_human_public_key(
+        "reviewer",
+        &human.public_key_b64,
+        other_ws.policies["human-local"].clone(),
+    );
+    assert_ne!(other_ws.workspace_id(), auth.workspace_id);
+    let replayed = other_ws.call_tool("ket_land", &req).unwrap();
+    assert_eq!(replayed["status"], "security_rejected", "{replayed}");
+}
+
+#[test]
+fn offline_verification_preserves_legacy_entries_without_landing_authorization() {
+    let (tmp, root) = fixture();
+    let root = root.as_path();
+    let home = tmp.path().join("ket-home");
+    let mut ws = KetWorkspaceServer::new(root, None, McpProfile::Full)
+        .unwrap()
+        .with_key_home(&home);
+    let agent = ActorKeyPair::generate("v0-agent").unwrap();
+    ws.register_public_key_agent(
+        "v0-agent",
+        &agent.public_key_b64,
+        CapabilityPolicy {
+            allowed_nodes: vec!["*".into()],
+            allow_new_network_effect: false,
+            allow_new_db_effect: false,
+            protected_witnesses: vec![],
+        },
+    );
+    ws.persist_all().unwrap();
+    let mut old_patch = ws.log.entries[0].patch.clone();
+    old_patch.id = "p_2_v0-agent".into();
+    old_patch.author = "v0-agent".into();
+    old_patch.principal.as_mut().unwrap().actor_id = "v0-agent".into();
+    old_patch.parents = vec!["p_1_bot".into()];
+    old_patch.authorization = None;
+    old_patch.signature = None;
+    sign_patch(&mut old_patch, &agent).unwrap();
+    assert!(ket_crypto::verify_patch_signature(&old_patch, &agent));
+    ws.log.append(old_patch).unwrap();
+    assert!(ws.log.verify_integrity(Some(&ws.keys)).ok);
 }
 
 #[test]

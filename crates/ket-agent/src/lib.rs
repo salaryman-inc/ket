@@ -3,8 +3,11 @@
 mod client;
 pub use client::AgentClient;
 
-use ket_core::{ActorType, CausalPatch, GraphOp, Principal, SemanticGraph, SuperpositionNode};
-use ket_crypto::{sign_patch, ActorKeyPair, ShortLivedCert};
+use ket_core::{
+    ActorType, CausalPatch, GraphOp, LandingAuthorization, Principal, SemanticGraph,
+    SuperpositionNode,
+};
+use ket_crypto::{patch_digest_sha512, sign_patch, ActorKeyPair, ShortLivedCert};
 use ket_lang::{create_default_language_registry, LanguageBindRequest};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -195,6 +198,7 @@ fn validate(
         removed_witnesses: vec![],
         human_co_signed: args["humanCoSignerId"].is_string()
             && args["humanCoSignature"].is_string(),
+        authorization: None,
     };
     let graph: SemanticGraph =
         serde_json::from_value(prepared["bindingGraph"].take()).map_err(|e| e.to_string())?;
@@ -324,6 +328,38 @@ fn validate(
         if parent.is_empty() || parent == &expected.id || !unique_parents.insert(parent.as_str()) {
             return Err("Invalid causal parent in prepared patch".into());
         }
+    }
+    let target_env = if resolve {
+        "dev"
+    } else {
+        args["targetEnv"].as_str().unwrap_or("dev")
+    };
+    let solve_mode = if resolve {
+        "immediate"
+    } else {
+        args["solveMode"].as_str().unwrap_or_else(|| {
+            if args["solve"].as_bool() == Some(false) {
+                "queue"
+            } else {
+                "immediate"
+            }
+        })
+    };
+    if !matches!(solve_mode, "immediate" | "queue") {
+        return Err("Unsupported solveMode".into());
+    }
+    if let Some(workspace_id) = prepared["workspaceId"].as_str().filter(|id| !id.is_empty()) {
+        expected.authorization = Some(LandingAuthorization {
+            version: 1,
+            patch_digest_sha512: patch_digest_sha512(&expected),
+            workspace_id: workspace_id.to_owned(),
+            target_env: target_env.to_owned(),
+            solve_mode: solve_mode.to_owned(),
+            human_cosigner_id: args["humanCoSignerId"].as_str().map(String::from),
+            human_cosignature: args["humanCoSignature"].as_str().map(String::from),
+        });
+    } else if patch.authorization.is_some() {
+        return Err("Missing workspaceId for landing authorization".into());
     }
     if expected.mutates.is_empty() || &expected != patch {
         return Err("Prepared patch differs from the requested edit".into());

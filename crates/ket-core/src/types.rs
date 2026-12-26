@@ -316,6 +316,20 @@ pub struct Principal {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct LandingAuthorization {
+    pub version: u32,
+    pub patch_digest_sha512: String,
+    pub workspace_id: String,
+    pub target_env: String,
+    pub solve_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human_cosigner_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human_cosignature: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CausalPatch {
     pub id: PatchId,
     pub author: ActorId,
@@ -341,6 +355,8 @@ pub struct CausalPatch {
     pub removed_witnesses: Vec<String>,
     #[serde(default)]
     pub human_co_signed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorization: Option<LandingAuthorization>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
