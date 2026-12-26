@@ -49,96 +49,299 @@ const fn nibble_at_u64(hash: u64, depth: usize) -> usize {
     ((hash >> (depth * 4)) & 0x0f) as usize
 }
 
-fn compute_leaf_hash<V: MerkleValue>(key_hash: &[u8; 32], entries: &[(String, Arc<V>)]) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(b"ket-merkle-leaf-v1:");
-    h.update(key_hash);
-    for (k, v) in entries {
-        h.update((k.len() as u64).to_be_bytes());
-        h.update(k.as_bytes());
-        h.update(v.merkle_digest());
-    }
-    h.finalize().into()
-}
-
-fn compute_branch_hash<V>(children: &[Option<Arc<TrieNode<V>>>; 16]) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(b"ket-merkle-branch-v1:");
+fn compute_branch_hash<V>(children: &[Option<TrieNode<V>>; 16]) -> [u8; 32] {
+    let mut buf = [0u8; 21 + 16 * 33];
+    buf[..21].copy_from_slice(b"ket-merkle-branch-v1:");
+    let mut pos = 21usize;
     for (idx, child) in children.iter().enumerate() {
         if let Some(c) = child {
-            h.update([idx as u8]);
-            h.update(c.content_hash());
+            buf[pos] = idx as u8;
+            pos += 1;
+            buf[pos..pos + 32].copy_from_slice(c.content_hash());
+            pos += 32;
         }
     }
-    h.finalize().into()
+    Sha256::digest(&buf[..pos]).into()
+}
+
+#[derive(Clone, Copy)]
+enum InsertMode {
+    EagerHash,
+    DeferredBulk,
+    DeferredDirty,
+}
+
+type LeafOverflow<V> = Vec<(Arc<str>, Arc<V>)>;
+
+#[derive(Debug)]
+struct LeafNode<V> {
+    key_hash: [u8; 32],
+    key: Arc<str>,
+    value: Arc<V>,
+    overflow: Option<Box<LeafOverflow<V>>>,
+    content_hash: [u8; 32],
+    dirty: bool,
+}
+
+impl<V> Clone for LeafNode<V> {
+    fn clone(&self) -> Self {
+        Self {
+            key_hash: self.key_hash,
+            key: Arc::clone(&self.key),
+            value: Arc::clone(&self.value),
+            overflow: self.overflow.as_ref().map(|ov| {
+                Box::new(
+                    ov.iter()
+                        .map(|(k, v)| (Arc::clone(k), Arc::clone(v)))
+                        .collect(),
+                )
+            }),
+            content_hash: self.content_hash,
+            dirty: self.dirty,
+        }
+    }
+}
+
+impl<V> LeafNode<V> {
+    fn len(&self) -> usize {
+        1 + self.overflow.as_ref().map_or(0, |ov| ov.len())
+    }
+
+    fn get(&self, key: &str) -> Option<&Arc<V>> {
+        if &*self.key == key {
+            return Some(&self.value);
+        }
+        self.overflow
+            .as_ref()
+            .and_then(|ov| ov.iter().find(|(k, _)| &**k == key).map(|(_, v)| v))
+    }
+
+    fn upsert(&mut self, key: &str, value: Arc<V>) {
+        if &*self.key == key {
+            self.value = value;
+            return;
+        }
+        if key < &*self.key {
+            let old_key = std::mem::replace(&mut self.key, Arc::from(key));
+            let old_val = std::mem::replace(&mut self.value, value);
+            let ov = self.overflow.get_or_insert_with(|| Box::new(Vec::new()));
+            ov.insert(0, (old_key, old_val));
+            return;
+        }
+        let ov = self.overflow.get_or_insert_with(|| Box::new(Vec::new()));
+        if let Some(entry) = ov.iter_mut().find(|(k, _)| &**k == key) {
+            entry.1 = value;
+        } else {
+            let pos = ov.partition_point(|(k, _)| &**k < key);
+            ov.insert(pos, (Arc::from(key), value));
+        }
+    }
+
+    fn collect_all<'a>(&'a self, out: &mut Vec<(&'a str, &'a V)>) {
+        out.push((&self.key, self.value.as_ref()));
+        if let Some(ov) = &self.overflow {
+            for (k, v) in ov.iter() {
+                out.push((k, v.as_ref()));
+            }
+        }
+    }
+
+    fn collect_keys(&self, out: &mut BTreeSet<String>) {
+        out.insert(self.key.to_string());
+        if let Some(ov) = &self.overflow {
+            for (k, _) in ov.iter() {
+                out.insert(k.to_string());
+            }
+        }
+    }
+}
+
+impl<V: MerkleValue> LeafNode<V> {
+    fn compute_hash(&self) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(b"ket-merkle-leaf-v1:");
+        h.update(self.key_hash);
+        h.update((self.key.len() as u64).to_be_bytes());
+        h.update(self.key.as_bytes());
+        h.update(self.value.merkle_digest());
+        if let Some(ov) = &self.overflow {
+            for (k, v) in ov.iter() {
+                h.update((k.len() as u64).to_be_bytes());
+                h.update(k.as_bytes());
+                h.update(v.merkle_digest());
+            }
+        }
+        h.finalize().into()
+    }
+
+    fn without_key(&self, key: &str) -> Option<Arc<Self>> {
+        if &*self.key == key {
+            let ov = self.overflow.as_ref()?;
+            let (first, rest) = ov.split_first()?;
+            let next_overflow = if rest.is_empty() {
+                None
+            } else {
+                Some(Box::new(
+                    rest.iter()
+                        .map(|(k, v)| (Arc::clone(k), Arc::clone(v)))
+                        .collect(),
+                ))
+            };
+            let mut next = Self {
+                key_hash: self.key_hash,
+                key: Arc::clone(&first.0),
+                value: Arc::clone(&first.1),
+                overflow: next_overflow,
+                content_hash: [0u8; 32],
+                dirty: false,
+            };
+            next.content_hash = next.compute_hash();
+            return Some(Arc::new(next));
+        }
+        let ov = self.overflow.as_ref()?;
+        let pos = ov.iter().position(|(k, _)| &**k == key)?;
+        let mut next_vec: Vec<(Arc<str>, Arc<V>)> = Vec::with_capacity(ov.len() - 1);
+        for (i, (k, v)) in ov.iter().enumerate() {
+            if i != pos {
+                next_vec.push((Arc::clone(k), Arc::clone(v)));
+            }
+        }
+        let mut next = Self {
+            key_hash: self.key_hash,
+            key: Arc::clone(&self.key),
+            value: Arc::clone(&self.value),
+            overflow: if next_vec.is_empty() {
+                None
+            } else {
+                Some(Box::new(next_vec))
+            },
+            content_hash: [0u8; 32],
+            dirty: false,
+        };
+        next.content_hash = next.compute_hash();
+        Some(Arc::new(next))
+    }
+
+    fn diff_entries(&self, other: &Self, out: &mut BTreeSet<String>) {
+        if self.overflow.is_none() && other.overflow.is_none() {
+            if self.key == other.key {
+                if !Arc::ptr_eq(&self.value, &other.value)
+                    && self.value.merkle_digest() != other.value.merkle_digest()
+                {
+                    out.insert(self.key.to_string());
+                }
+            } else {
+                out.insert(self.key.to_string());
+                out.insert(other.key.to_string());
+            }
+            return;
+        }
+        let mut ea: Vec<(&str, &Arc<V>)> = Vec::with_capacity(self.len());
+        ea.push((&self.key, &self.value));
+        if let Some(ov) = &self.overflow {
+            for (k, v) in ov.iter() {
+                ea.push((k, v));
+            }
+        }
+        let mut eb: Vec<(&str, &Arc<V>)> = Vec::with_capacity(other.len());
+        eb.push((&other.key, &other.value));
+        if let Some(ov) = &other.overflow {
+            for (k, v) in ov.iter() {
+                eb.push((k, v));
+            }
+        }
+        for (ka, va) in &ea {
+            match eb.iter().find(|(kb, _)| kb == ka) {
+                Some((_, vb))
+                    if Arc::ptr_eq(va, vb) || va.merkle_digest() == vb.merkle_digest() => {}
+                _ => {
+                    out.insert((*ka).to_string());
+                }
+            }
+        }
+        for (kb, _) in &eb {
+            if !ea.iter().any(|(ka, _)| ka == kb) {
+                out.insert((*kb).to_string());
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct BranchNode<V> {
+    children: [Option<TrieNode<V>>; 16],
+    len: usize,
+    content_hash: [u8; 32],
+    dirty: bool,
+}
+
+impl<V> Clone for BranchNode<V> {
+    fn clone(&self) -> Self {
+        Self {
+            children: self.children.clone(),
+            len: self.len,
+            content_hash: self.content_hash,
+            dirty: self.dirty,
+        }
+    }
 }
 
 #[derive(Debug)]
 enum TrieNode<V> {
-    Leaf {
-        key_hash: [u8; 32],
-        entries: Vec<(String, Arc<V>)>,
-        content_hash: [u8; 32],
-    },
-    Branch {
-        children: Box<[Option<Arc<Self>>; 16]>,
-        len: usize,
-        content_hash: [u8; 32],
-    },
+    Leaf(Arc<LeafNode<V>>),
+    Branch(Arc<BranchNode<V>>),
 }
 
 impl<V> Clone for TrieNode<V> {
     fn clone(&self) -> Self {
         match self {
-            Self::Leaf {
-                key_hash,
-                entries,
-                content_hash,
-            } => Self::Leaf {
-                key_hash: *key_hash,
-                entries: entries.clone(),
-                content_hash: *content_hash,
-            },
-            Self::Branch {
-                children,
-                len,
-                content_hash,
-            } => Self::Branch {
-                children: children.clone(),
-                len: *len,
-                content_hash: *content_hash,
-            },
+            Self::Leaf(leaf) => Self::Leaf(Arc::clone(leaf)),
+            Self::Branch(branch) => Self::Branch(Arc::clone(branch)),
         }
     }
 }
 
 impl<V> TrieNode<V> {
-    const fn len(&self) -> usize {
-        match self {
-            Self::Leaf { entries, .. } => entries.len(),
-            Self::Branch { len, .. } => *len,
+    fn ptr_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Leaf(a), Self::Leaf(b)) => Arc::ptr_eq(a, b),
+            (Self::Branch(a), Self::Branch(b)) => Arc::ptr_eq(a, b),
+            _ => false,
         }
     }
 
-    const fn content_hash(&self) -> &[u8; 32] {
+    fn len(&self) -> usize {
         match self {
-            Self::Leaf { content_hash, .. } | Self::Branch { content_hash, .. } => content_hash,
+            Self::Leaf(leaf) => leaf.len(),
+            Self::Branch(branch) => branch.len,
+        }
+    }
+
+    fn content_hash(&self) -> &[u8; 32] {
+        match self {
+            Self::Leaf(leaf) => &leaf.content_hash,
+            Self::Branch(branch) => &branch.content_hash,
+        }
+    }
+
+    fn is_dirty(&self) -> bool {
+        match self {
+            Self::Leaf(leaf) => leaf.dirty,
+            Self::Branch(branch) => branch.dirty,
         }
     }
 
     fn get(&self, key: &str, kh: &[u8; 32], depth: usize) -> Option<&Arc<V>> {
         match self {
-            Self::Leaf {
-                key_hash, entries, ..
-            } => {
-                if key_hash != kh {
+            Self::Leaf(leaf) => {
+                if &leaf.key_hash != kh {
                     return None;
                 }
-                entries.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+                leaf.get(key)
             }
-            Self::Branch { children, .. } => {
+            Self::Branch(branch) => {
                 let idx = nibble_at_bytes(kh, depth);
-                children[idx]
+                branch.children[idx]
                     .as_ref()
                     .and_then(|c| c.get(key, kh, depth + 1))
             }
@@ -147,13 +350,9 @@ impl<V> TrieNode<V> {
 
     fn collect_all<'a>(&'a self, out: &mut Vec<(&'a str, &'a V)>) {
         match self {
-            Self::Leaf { entries, .. } => {
-                for (k, v) in entries {
-                    out.push((k.as_str(), v.as_ref()));
-                }
-            }
-            Self::Branch { children, .. } => {
-                for child in children.iter().flatten() {
+            Self::Leaf(leaf) => leaf.collect_all(out),
+            Self::Branch(branch) => {
+                for child in branch.children.iter().flatten() {
                     child.collect_all(out);
                 }
             }
@@ -163,13 +362,9 @@ impl<V> TrieNode<V> {
     fn collect_keys(&self, out: &mut BTreeSet<String>, visit: &mut impl FnMut()) {
         visit();
         match self {
-            Self::Leaf { entries, .. } => {
-                for (k, _) in entries {
-                    out.insert(k.clone());
-                }
-            }
-            Self::Branch { children, .. } => {
-                for child in children.iter().flatten() {
+            Self::Leaf(leaf) => leaf.collect_keys(out),
+            Self::Branch(branch) => {
+                for child in branch.children.iter().flatten() {
                     child.collect_keys(out, visit);
                 }
             }
@@ -179,189 +374,200 @@ impl<V> TrieNode<V> {
 
 impl<V: MerkleValue> TrieNode<V> {
     fn insert_in_place(
-        slot: &mut Option<Arc<Self>>,
-        key: String,
+        slot: &mut Option<Self>,
+        key: &str,
         kh: [u8; 32],
         value: Arc<V>,
         depth: usize,
-        rehash: bool,
+        mode: InsertMode,
     ) {
-        let Some(existing_arc) = slot else {
-            let entries = vec![(key, value)];
-            let content_hash = if rehash {
-                compute_leaf_hash(&kh, &entries)
-            } else {
-                [0u8; 32]
-            };
-            *slot = Some(Arc::new(Self::Leaf {
+        let Some(existing) = slot else {
+            let mut leaf = LeafNode {
                 key_hash: kh,
-                entries,
-                content_hash,
-            }));
+                key: Arc::from(key),
+                value,
+                overflow: None,
+                content_hash: [0u8; 32],
+                dirty: matches!(mode, InsertMode::DeferredDirty),
+            };
+            if matches!(mode, InsertMode::EagerHash) {
+                leaf.content_hash = leaf.compute_hash();
+            }
+            *slot = Some(Self::Leaf(Arc::new(leaf)));
             return;
         };
 
-        let existing_mut = Arc::make_mut(existing_arc);
-        match existing_mut {
-            Self::Leaf {
-                key_hash,
-                entries,
-                content_hash,
-            } => {
-                if *key_hash == kh || depth >= 64 {
-                    if let Some(entry) = entries.iter_mut().find(|(k, _)| k == &key) {
-                        entry.1 = value;
-                    } else {
-                        entries.push((key, value));
-                        entries.sort_by(|a, b| a.0.cmp(&b.0));
-                    }
-                    if rehash {
-                        *content_hash = compute_leaf_hash(key_hash, entries);
+        match existing {
+            Self::Leaf(leaf_arc) => {
+                if leaf_arc.key_hash == kh || depth >= 64 {
+                    let leaf = Arc::make_mut(leaf_arc);
+                    leaf.upsert(key, value);
+                    match mode {
+                        InsertMode::EagerHash => {
+                            leaf.content_hash = leaf.compute_hash();
+                            leaf.dirty = false;
+                        }
+                        InsertMode::DeferredBulk => {
+                            leaf.dirty = false;
+                        }
+                        InsertMode::DeferredDirty => {
+                            leaf.dirty = true;
+                        }
                     }
                     return;
                 }
 
-                let old_kh = *key_hash;
-                let old_leaf = Self::Leaf {
-                    key_hash: old_kh,
-                    entries: std::mem::take(entries),
-                    content_hash: *content_hash,
-                };
-                let mut children: Box<[Option<Arc<Self>>; 16]> =
-                    Box::new(std::array::from_fn(|_| None));
+                let old_kh = leaf_arc.key_hash;
+                let old_leaf = Self::Leaf(Arc::clone(leaf_arc));
+                let mut children: [Option<Self>; 16] = std::array::from_fn(|_| None);
                 let old_idx = nibble_at_bytes(&old_kh, depth);
-                children[old_idx] = Some(Arc::new(old_leaf));
+                children[old_idx] = Some(old_leaf);
                 let new_idx = nibble_at_bytes(&kh, depth);
+                Self::insert_in_place(&mut children[new_idx], key, kh, value, depth + 1, mode);
+                let len = children.iter().flatten().map(Self::len).sum();
+                let (content_hash, dirty) = match mode {
+                    InsertMode::EagerHash => (compute_branch_hash(&children), false),
+                    InsertMode::DeferredBulk => ([0u8; 32], false),
+                    InsertMode::DeferredDirty => ([0u8; 32], true),
+                };
+                *existing = Self::Branch(Arc::new(BranchNode {
+                    children,
+                    len,
+                    content_hash,
+                    dirty,
+                }));
+            }
+            Self::Branch(branch_arc) => {
+                let branch = Arc::make_mut(branch_arc);
+                let idx = nibble_at_bytes(&kh, depth);
+                let prev_child_len = branch.children[idx].as_ref().map_or(0, Self::len);
                 Self::insert_in_place(
-                    &mut children[new_idx],
+                    &mut branch.children[idx],
                     key,
                     kh,
                     value,
                     depth + 1,
-                    rehash,
+                    mode,
                 );
-                let len = children.iter().flatten().map(|c| c.len()).sum();
-                let branch_hash = if rehash {
-                    compute_branch_hash(&children)
-                } else {
-                    [0u8; 32]
-                };
-                *existing_mut = Self::Branch {
-                    children,
-                    len,
-                    content_hash: branch_hash,
-                };
-            }
-            Self::Branch {
-                children,
-                len,
-                content_hash,
-            } => {
-                let idx = nibble_at_bytes(&kh, depth);
-                let prev_child_len = children[idx].as_ref().map_or(0, |c| c.len());
-                Self::insert_in_place(&mut children[idx], key, kh, value, depth + 1, rehash);
-                let next_child_len = children[idx].as_ref().map_or(0, |c| c.len());
-                *len = *len - prev_child_len + next_child_len;
-                if rehash {
-                    *content_hash = compute_branch_hash(children);
+                let next_child_len = branch.children[idx].as_ref().map_or(0, Self::len);
+                branch.len = branch.len - prev_child_len + next_child_len;
+                match mode {
+                    InsertMode::EagerHash => {
+                        branch.content_hash = compute_branch_hash(&branch.children);
+                        branch.dirty = false;
+                    }
+                    InsertMode::DeferredBulk => {
+                        branch.dirty = false;
+                    }
+                    InsertMode::DeferredDirty => {
+                        branch.dirty = true;
+                    }
                 }
             }
         }
     }
 
-    fn finalize_hashes(arc: &mut Arc<Self>) {
-        let node = Arc::make_mut(arc);
-        match node {
-            Self::Leaf {
-                key_hash,
-                entries,
-                content_hash,
-            } => {
-                *content_hash = compute_leaf_hash(key_hash, entries);
+    fn finalize_hashes(&mut self) {
+        match self {
+            Self::Leaf(leaf_arc) => {
+                let leaf = Arc::make_mut(leaf_arc);
+                leaf.content_hash = leaf.compute_hash();
+                leaf.dirty = false;
             }
-            Self::Branch {
-                children,
-                len,
-                content_hash,
-            } => {
+            Self::Branch(branch_arc) => {
+                let branch = Arc::make_mut(branch_arc);
                 let mut total = 0usize;
-                for child in children.iter_mut().flatten() {
-                    Self::finalize_hashes(child);
+                for child in branch.children.iter_mut().flatten() {
+                    child.finalize_hashes();
                     total += child.len();
                 }
-                *len = total;
-                *content_hash = compute_branch_hash(children);
+                branch.len = total;
+                branch.content_hash = compute_branch_hash(&branch.children);
+                branch.dirty = false;
             }
         }
     }
 
-    fn remove(node: &Arc<Self>, key: &str, kh: &[u8; 32], depth: usize) -> Option<Arc<Self>> {
-        match node.as_ref() {
-            Self::Leaf {
-                key_hash, entries, ..
-            } => {
-                if key_hash != kh {
-                    return Some(Arc::clone(node));
-                }
-                let next: Vec<(String, Arc<V>)> =
-                    entries.iter().filter(|(k, _)| k != key).cloned().collect();
-                if next.is_empty() {
-                    None
-                } else if next.len() == entries.len() {
-                    Some(Arc::clone(node))
-                } else {
-                    let content_hash = compute_leaf_hash(key_hash, &next);
-                    Some(Arc::new(Self::Leaf {
-                        key_hash: *key_hash,
-                        entries: next,
-                        content_hash,
-                    }))
-                }
+    fn rehash_dirty(&mut self) {
+        if !self.is_dirty() {
+            return;
+        }
+        match self {
+            Self::Leaf(leaf_arc) => {
+                let leaf = Arc::make_mut(leaf_arc);
+                leaf.content_hash = leaf.compute_hash();
+                leaf.dirty = false;
             }
-            Self::Branch { children, .. } => {
+            Self::Branch(branch_arc) => {
+                let branch = Arc::make_mut(branch_arc);
+                for child in branch.children.iter_mut().flatten() {
+                    if child.is_dirty() {
+                        child.rehash_dirty();
+                    }
+                }
+                branch.content_hash = compute_branch_hash(&branch.children);
+                branch.dirty = false;
+            }
+        }
+    }
+
+    fn remove(&self, key: &str, kh: &[u8; 32], depth: usize) -> Option<Self> {
+        match self {
+            Self::Leaf(leaf) => {
+                if &leaf.key_hash != kh {
+                    return Some(Self::Leaf(Arc::clone(leaf)));
+                }
+                if leaf.get(key).is_none() {
+                    return Some(Self::Leaf(Arc::clone(leaf)));
+                }
+                leaf.without_key(key).map(Self::Leaf)
+            }
+            Self::Branch(branch) => {
                 let idx = nibble_at_bytes(kh, depth);
-                let child = children[idx].as_ref()?;
-                let updated_child = Self::remove(child, key, kh, depth + 1);
-                let mut next_children = children.clone();
+                let child = branch.children[idx].as_ref()?;
+                let updated_child = child.remove(key, kh, depth + 1);
+                let mut next_children = branch.children.clone();
                 next_children[idx] = updated_child;
 
                 let mut non_empty_count = 0usize;
-                let mut only_child: Option<Arc<Self>> = None;
+                let mut only_child: Option<Self> = None;
                 for c in next_children.iter().flatten() {
                     non_empty_count += 1;
-                    only_child = Some(Arc::clone(c));
+                    only_child = Some(c.clone());
                 }
                 if non_empty_count == 0 {
                     None
                 } else if non_empty_count == 1 {
                     if let Some(ref only) = only_child {
-                        if matches!(only.as_ref(), Self::Leaf { .. }) {
+                        if matches!(only, Self::Leaf(_)) {
                             return only_child;
                         }
                     }
-                    let len = next_children.iter().flatten().map(|c| c.len()).sum();
+                    let len = next_children.iter().flatten().map(Self::len).sum();
                     let content_hash = compute_branch_hash(&next_children);
-                    Some(Arc::new(Self::Branch {
+                    Some(Self::Branch(Arc::new(BranchNode {
                         children: next_children,
                         len,
                         content_hash,
-                    }))
+                        dirty: false,
+                    })))
                 } else {
-                    let len = next_children.iter().flatten().map(|c| c.len()).sum();
+                    let len = next_children.iter().flatten().map(Self::len).sum();
                     let content_hash = compute_branch_hash(&next_children);
-                    Some(Arc::new(Self::Branch {
+                    Some(Self::Branch(Arc::new(BranchNode {
                         children: next_children,
                         len,
                         content_hash,
-                    }))
+                        dirty: false,
+                    })))
                 }
             }
         }
     }
 
     fn diff_nodes(
-        a: Option<&Arc<Self>>,
-        b: Option<&Arc<Self>>,
+        a: Option<&Self>,
+        b: Option<&Self>,
         depth: usize,
         out: &mut BTreeSet<String>,
         visit: &mut impl FnMut(),
@@ -372,18 +578,24 @@ impl<V: MerkleValue> TrieNode<V> {
             (None, Some(nb)) => nb.collect_keys(out, visit),
             (Some(na), Some(nb)) => {
                 visit();
-                if Arc::ptr_eq(na, nb) || na.content_hash() == nb.content_hash() {
+                if na.ptr_eq(nb) || na.content_hash() == nb.content_hash() {
                     return;
                 }
-                match (na.as_ref(), nb.as_ref()) {
-                    (Self::Branch { children: ca, .. }, Self::Branch { children: cb, .. }) => {
+                match (na, nb) {
+                    (Self::Branch(ba), Self::Branch(bb)) => {
                         for idx in 0..16 {
-                            Self::diff_nodes(ca[idx].as_ref(), cb[idx].as_ref(), depth + 1, out, visit);
+                            Self::diff_nodes(
+                                ba.children[idx].as_ref(),
+                                bb.children[idx].as_ref(),
+                                depth + 1,
+                                out,
+                                visit,
+                            );
                         }
                     }
-                    (Self::Leaf { key_hash: kha, .. }, Self::Branch { children: cb, .. }) => {
-                        let slot = nibble_at_bytes(kha, depth);
-                        for (idx, child) in cb.iter().enumerate() {
+                    (Self::Leaf(la), Self::Branch(bb)) => {
+                        let slot = nibble_at_bytes(&la.key_hash, depth);
+                        for (idx, child) in bb.children.iter().enumerate() {
                             if idx == slot {
                                 Self::diff_nodes(Some(na), child.as_ref(), depth + 1, out, visit);
                             } else if let Some(c) = child.as_ref() {
@@ -391,9 +603,9 @@ impl<V: MerkleValue> TrieNode<V> {
                             }
                         }
                     }
-                    (Self::Branch { children: ca, .. }, Self::Leaf { key_hash: khb, .. }) => {
-                        let slot = nibble_at_bytes(khb, depth);
-                        for (idx, child) in ca.iter().enumerate() {
+                    (Self::Branch(ba), Self::Leaf(lb)) => {
+                        let slot = nibble_at_bytes(&lb.key_hash, depth);
+                        for (idx, child) in ba.children.iter().enumerate() {
                             if idx == slot {
                                 Self::diff_nodes(child.as_ref(), Some(nb), depth + 1, out, visit);
                             } else if let Some(c) = child.as_ref() {
@@ -401,34 +613,9 @@ impl<V: MerkleValue> TrieNode<V> {
                             }
                         }
                     }
-                    (
-                        Self::Leaf {
-                            key_hash: kha,
-                            entries: ea,
-                            ..
-                        },
-                        Self::Leaf {
-                            key_hash: khb,
-                            entries: eb,
-                            ..
-                        },
-                    ) => {
-                        if kha == khb {
-                            for (ka, va) in ea {
-                                match eb.iter().find(|(kb, _)| kb == ka) {
-                                    Some((_, vb))
-                                        if Arc::ptr_eq(va, vb)
-                                            || va.merkle_digest() == vb.merkle_digest() => {}
-                                    _ => {
-                                        out.insert(ka.clone());
-                                    }
-                                }
-                            }
-                            for (kb, _) in eb {
-                                if !ea.iter().any(|(ka, _)| ka == kb) {
-                                    out.insert(kb.clone());
-                                }
-                            }
+                    (Self::Leaf(la), Self::Leaf(lb)) => {
+                        if la.key_hash == lb.key_hash {
+                            la.diff_entries(lb, out);
                         } else {
                             na.collect_keys(out, visit);
                             nb.collect_keys(out, visit);
@@ -445,7 +632,7 @@ impl<V: MerkleValue> TrieNode<V> {
 /// Cloning is `O(1)` (a single `Arc` refcount bump), insertions/removals are `O(log_16 N)`,
 /// `merkle_root_hex()` is `O(1)`, and `diff_keys()` skips all identical subtrees in `O(1)`.
 pub struct MerkleNodeMap<V> {
-    root: Option<Arc<TrieNode<V>>>,
+    root: Option<TrieNode<V>>,
 }
 
 impl<V> Clone for MerkleNodeMap<V> {
@@ -476,7 +663,7 @@ impl<V: PartialEq> PartialEq for MerkleNodeMap<V> {
         match (&self.root, &other.root) {
             (None, None) => true,
             (Some(a), Some(b)) => {
-                if Arc::ptr_eq(a, b) {
+                if a.ptr_eq(b) {
                     return true;
                 }
                 if a.len() != b.len() || a.content_hash() != b.content_hash() {
@@ -510,9 +697,13 @@ impl<V> MerkleNodeMap<V> {
         Self { root: None }
     }
 
+    pub(crate) fn key_hash(key: &str) -> [u8; 32] {
+        hash_key_merkle(key)
+    }
+
     /// Number of stored entries in `O(1)`.
     pub fn len(&self) -> usize {
-        self.root.as_ref().map_or(0, |r| r.len())
+        self.root.as_ref().map_or(0, TrieNode::len)
     }
 
     /// Returns `true` if the map contains no entries.
@@ -535,18 +726,26 @@ impl<V> MerkleNodeMap<V> {
     /// Lookup a value by key in `O(log_16 N)`.
     pub fn get(&self, key: &str) -> Option<&V> {
         let kh = hash_key_merkle(key);
+        self.get_with_hash(key, &kh)
+    }
+
+    pub(crate) fn get_with_hash(&self, key: &str, kh: &[u8; 32]) -> Option<&V> {
         self.root
             .as_ref()
-            .and_then(|r| r.get(key, &kh, 0))
+            .and_then(|r| r.get(key, kh, 0))
             .map(Arc::as_ref)
     }
 
     /// Lookup an `Arc<V>` handle by key in `O(log_16 N)`.
     pub fn get_arc(&self, key: &str) -> Option<Arc<V>> {
         let kh = hash_key_merkle(key);
+        self.get_arc_with_hash(key, &kh)
+    }
+
+    pub(crate) fn get_arc_with_hash(&self, key: &str, kh: &[u8; 32]) -> Option<Arc<V>> {
         self.root
             .as_ref()
-            .and_then(|r| r.get(key, &kh, 0))
+            .and_then(|r| r.get(key, kh, 0))
             .cloned()
     }
 
@@ -590,21 +789,66 @@ impl<V> MerkleNodeMap<V> {
 
 impl<V: MerkleValue> MerkleNodeMap<V> {
     /// Insert or replace `key` in `O(log_16 N)` with `Arc::make_mut` structural sharing.
+    #[allow(clippy::needless_pass_by_value)]
     pub fn insert(&mut self, key: String, value: V) {
         let kh = hash_key_merkle(&key);
-        TrieNode::insert_in_place(&mut self.root, key, kh, Arc::new(value), 0, true);
+        self.insert_with_hash(&key, kh, value);
+    }
+
+    pub(crate) fn insert_with_hash(&mut self, key: &str, kh: [u8; 32], value: V) {
+        TrieNode::insert_in_place(
+            &mut self.root,
+            key,
+            kh,
+            Arc::new(value),
+            0,
+            InsertMode::EagerHash,
+        );
+    }
+
+    pub(crate) fn insert_dirty_with_hash(&mut self, key: &str, kh: [u8; 32], value: V) {
+        TrieNode::insert_in_place(
+            &mut self.root,
+            key,
+            kh,
+            Arc::new(value),
+            0,
+            InsertMode::DeferredDirty,
+        );
+    }
+
+    pub(crate) fn rehash_dirty(&mut self) {
+        if let Some(ref mut root) = self.root {
+            root.rehash_dirty();
+        }
     }
 
     /// Insert without recomputing Merkle hashes yet (pair with [`Self::finalize_hashes`] for bulk builds).
+    #[allow(clippy::needless_pass_by_value)]
     pub fn insert_deferred(&mut self, key: String, value: V) {
         let kh = hash_key_merkle(&key);
-        TrieNode::insert_in_place(&mut self.root, key, kh, Arc::new(value), 0, false);
+        TrieNode::insert_in_place(
+            &mut self.root,
+            &key,
+            kh,
+            Arc::new(value),
+            0,
+            InsertMode::DeferredBulk,
+        );
     }
 
     /// Insert an `Arc<V>` without recomputing Merkle hashes yet.
+    #[allow(clippy::needless_pass_by_value)]
     pub fn insert_deferred_arc(&mut self, key: String, value: Arc<V>) {
         let kh = hash_key_merkle(&key);
-        TrieNode::insert_in_place(&mut self.root, key, kh, value, 0, false);
+        TrieNode::insert_in_place(
+            &mut self.root,
+            &key,
+            kh,
+            value,
+            0,
+            InsertMode::DeferredBulk,
+        );
     }
 
     /// Compute every leaf and branch SHA-256 Merkle hash in a single bottom-up pass.
@@ -618,39 +862,35 @@ impl<V: MerkleValue> MerkleNodeMap<V> {
             return;
         };
         if root.len() < PARALLEL_MERKLE_THRESHOLD {
-            TrieNode::finalize_hashes(root);
+            root.finalize_hashes();
             return;
         }
-        let root_mut = Arc::make_mut(root);
-        if let TrieNode::Branch {
-            children,
-            len,
-            content_hash,
-        } = root_mut
-        {
+        if let TrieNode::Branch(branch_arc) = root {
+            let branch = Arc::make_mut(branch_arc);
             let workers = thread::available_parallelism()
                 .map_or(1, std::num::NonZeroUsize::get)
                 .min(16);
             if workers <= 1 {
-                for child in children.iter_mut().flatten() {
-                    TrieNode::finalize_hashes(child);
+                for child in branch.children.iter_mut().flatten() {
+                    child.finalize_hashes();
                 }
             } else {
                 let chunk_size = 16usize.div_ceil(workers);
                 thread::scope(|scope| {
-                    for chunk in children.chunks_mut(chunk_size) {
+                    for chunk in branch.children.chunks_mut(chunk_size) {
                         scope.spawn(move || {
                             for child in chunk.iter_mut().flatten() {
-                                TrieNode::finalize_hashes(child);
+                                child.finalize_hashes();
                             }
                         });
                     }
                 });
             }
-            *len = children.iter().flatten().map(|c| c.len()).sum();
-            *content_hash = compute_branch_hash(children);
+            branch.len = branch.children.iter().flatten().map(TrieNode::len).sum();
+            branch.content_hash = compute_branch_hash(&branch.children);
+            branch.dirty = false;
         } else {
-            TrieNode::finalize_hashes(root);
+            root.finalize_hashes();
         }
     }
 
@@ -670,13 +910,17 @@ impl<V: MerkleValue> MerkleNodeMap<V> {
     /// Remove `key` in `O(log_16 N)` with structural sharing.
     pub fn remove(&mut self, key: &str) -> bool {
         let kh = hash_key_merkle(key);
+        self.remove_with_hash(key, &kh)
+    }
+
+    pub(crate) fn remove_with_hash(&mut self, key: &str, kh: &[u8; 32]) -> bool {
         let Some(ref root) = self.root else {
             return false;
         };
-        if root.get(key, &kh, 0).is_none() {
+        if root.get(key, kh, 0).is_none() {
             return false;
         }
-        self.root = TrieNode::remove(root, key, &kh, 0);
+        self.root = root.remove(key, kh, 0);
         true
     }
 

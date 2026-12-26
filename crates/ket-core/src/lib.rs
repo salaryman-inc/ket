@@ -1734,4 +1734,440 @@ mod tests {
             .collect();
         assert_eq!(lean_ans, vec!["true", "false", "true"]);
     }
+
+    #[test]
+    #[allow(clippy::literal_string_with_formatting_args)]
+    fn differential_index_updates_match_fresh_graph_and_preserve_snapshot_isolation() {
+        let mut n0 = make_fn("n0", "m0", "alpha", "return 0;");
+        let mut n1 = make_fn("n1", "m0", "beta", "return @{n0}();");
+        n1.edges.push(Edge {
+            to: "n0".to_string(),
+            kind: EdgeKind::Calls,
+        });
+        let n2 = make_fn("n2", "m1", "gamma", "return 2;");
+        n0.file_path = Some("src/m0.ts".to_string());
+        let base = SemanticGraph::new([n0, n1, n2]);
+        let snapshot = base.clone();
+
+        let mut g = base;
+        g.apply_op(&GraphOp::MutateBody {
+            node_id: "n1".to_string(),
+            new_body: "return @{n2}();".to_string(),
+            new_edges: vec![Edge {
+                to: "n2".to_string(),
+                kind: EdgeKind::Calls,
+            }],
+        })
+        .unwrap();
+        g.apply_op(&GraphOp::RenameSymbol {
+            node_id: "n0".to_string(),
+            new_name: "alpha_renamed".to_string(),
+        })
+        .unwrap();
+        g.apply_op(&GraphOp::MoveNode {
+            node_id: "n2".to_string(),
+            target_module: "m0".to_string(),
+        })
+        .unwrap();
+        g.apply_op(&GraphOp::SetProjection {
+            node_id: "n1".to_string(),
+            projection: NodeProjection {
+                file_path: Some("src/custom.ts".to_string()),
+                exported: false,
+                ..NodeProjection::default()
+            },
+        })
+        .unwrap();
+
+        let rebuilt = SemanticGraph::new(g.nodes.values().cloned());
+        assert_eq!(g.merkle_root_hex(), rebuilt.merkle_root_hex());
+        assert_eq!(g.get_modules(), rebuilt.get_modules());
+        for m in ["m0", "m1"] {
+            let lhs: Vec<&str> = g
+                .get_nodes_by_module(m)
+                .into_iter()
+                .map(|n| n.id.as_str())
+                .collect();
+            let rhs: Vec<&str> = rebuilt
+                .get_nodes_by_module(m)
+                .into_iter()
+                .map(|n| n.id.as_str())
+                .collect();
+            assert_eq!(lhs, rhs);
+        }
+        for name in ["alpha", "alpha_renamed", "beta", "gamma"] {
+            let lhs: Vec<&str> = g
+                .find_by_name(name)
+                .into_iter()
+                .map(|n| n.id.as_str())
+                .collect();
+            let rhs: Vec<&str> = rebuilt
+                .find_by_name(name)
+                .into_iter()
+                .map(|n| n.id.as_str())
+                .collect();
+            assert_eq!(lhs, rhs);
+        }
+        for id in ["n0", "n1", "n2"] {
+            assert_eq!(g.incoming_referrers(id), rebuilt.incoming_referrers(id));
+        }
+        assert!(g.incoming_referrers("n0").is_empty());
+        assert_eq!(
+            g.incoming_referrers("n2"),
+            std::iter::once("n1".to_string()).collect()
+        );
+        assert_eq!(
+            snapshot.incoming_referrers("n0"),
+            std::iter::once("n1".to_string()).collect()
+        );
+        assert!(snapshot.incoming_referrers("n2").is_empty());
+        assert_eq!(snapshot.find_by_name("alpha").len(), 1);
+        assert!(snapshot.find_by_name("alpha_renamed").is_empty());
+        assert_eq!(snapshot.get_nodes_by_module("m1").len(), 1);
+    }
+
+    #[test]
+    #[allow(clippy::literal_string_with_formatting_args)]
+    fn multi_component_fast_path_matches_verified_apply_and_eager_hashing() {
+        let base = SemanticGraph::new((0..200).map(|i| {
+            let mut n = make_fn(
+                &format!("f{i}"),
+                &format!("m{}", i / 10),
+                &format!("f{i}"),
+                &format!("return {i};"),
+            );
+            if i % 10 != 0 {
+                n.edges.push(Edge {
+                    to: format!("f{}", i - 1),
+                    kind: EdgeKind::Calls,
+                });
+                n.body = format!("return @{{f{}}}() + 1;", i - 1);
+            }
+            n
+        }));
+
+        let patches = vec![
+            make_patch(
+                "p0",
+                "a0",
+                vec![GraphOp::MutateBody {
+                    node_id: "f0".to_string(),
+                    new_body: "return 1000;".to_string(),
+                    new_edges: vec![],
+                }],
+            ),
+            make_patch(
+                "p1",
+                "a1",
+                vec![GraphOp::ChangeContract {
+                    node_id: "f40".to_string(),
+                    new_contract: Contract {
+                        signature: "export function f40(x: number)".to_string(),
+                        behavior_tags: vec!["pure".to_string()],
+                    },
+                    new_body: "return 4000;".to_string(),
+                    new_edges: vec![],
+                }],
+            ),
+            make_patch(
+                "p2",
+                "a2",
+                vec![GraphOp::SetProjection {
+                    node_id: "f80".to_string(),
+                    projection: NodeProjection {
+                        file_path: Some("src/m8.ts".to_string()),
+                        order_rank: Some(99),
+                        exported: true,
+                        ..NodeProjection::default()
+                    },
+                }],
+            ),
+            make_patch(
+                "p3",
+                "a3",
+                vec![GraphOp::MutateBody {
+                    node_id: "f121".to_string(),
+                    new_body: "return @{f120}() + 2;".to_string(),
+                    new_edges: vec![Edge {
+                        to: "f120".to_string(),
+                        kind: EdgeKind::Calls,
+                    }],
+                }],
+            ),
+            make_patch(
+                "p4",
+                "a4",
+                vec![GraphOp::MutateBody {
+                    node_id: "f160".to_string(),
+                    new_body: "return 1600;".to_string(),
+                    new_edges: vec![],
+                }],
+            ),
+        ];
+
+        let mut fast_repo = KetRepo::new(base.clone(), vec![]);
+        fast_repo.pending_patches.clone_from(&patches);
+        let fast_report = fast_repo.solve(None);
+
+        let always_ok = |_g: &SemanticGraph, _ws: &[Witness]| VerificationResult {
+            ok: true,
+            type_errors: vec![],
+            witness_results: vec![],
+            timings: VerificationTimings {
+                projection_ms: 0.0,
+                typecheck_ms: 0.0,
+                witnesses_ms: 0.0,
+                total_ms: 0.0,
+            },
+        };
+        let mut verified_repo = KetRepo::new(base.clone(), vec![]);
+        verified_repo.pending_patches.clone_from(&patches);
+        let verified_report = verified_repo.solve(Some(&always_ok));
+
+        let applied = apply_patch_set(&base, &patches);
+        let mut eager = base.clone();
+        for p in &patches {
+            eager.apply_op(&p.mutates[0]).unwrap();
+        }
+        let rebuilt = SemanticGraph::new(eager.nodes.values().cloned());
+
+        assert_eq!(fast_report.advanced_patch_ids.len(), patches.len());
+        assert_eq!(
+            fast_report.advanced_patch_ids,
+            verified_report.advanced_patch_ids
+        );
+        assert_eq!(fast_report.new_frontier, verified_report.new_frontier);
+        assert_eq!(
+            fast_repo.graph.merkle_root_hex(),
+            verified_repo.graph.merkle_root_hex()
+        );
+        assert_eq!(
+            fast_repo.graph.merkle_root_hex(),
+            applied.graph.merkle_root_hex()
+        );
+        assert_eq!(fast_repo.graph.merkle_root_hex(), eager.merkle_root_hex());
+        assert_eq!(fast_repo.graph.merkle_root_hex(), rebuilt.merkle_root_hex());
+        assert_eq!(
+            fast_repo.graph.diff_node_ids(&base),
+            eager.diff_node_ids(&base)
+        );
+        assert_eq!(
+            fast_repo.dag.parents_by_patch,
+            verified_repo.dag.parents_by_patch
+        );
+        assert_eq!(
+            fast_repo.dag.last_body_writer_by_node,
+            verified_repo.dag.last_body_writer_by_node
+        );
+        assert_eq!(
+            fast_repo.last_writer_by_node,
+            verified_repo.last_writer_by_node
+        );
+        assert_eq!(fast_repo.landed_patches, verified_repo.landed_patches);
+        assert_eq!(fast_repo.frontier_tips, verified_repo.frontier_tips);
+        assert_eq!(
+            fast_repo.graph_at_frontier("F0").unwrap().merkle_root_hex(),
+            base.merkle_root_hex()
+        );
+    }
+
+    #[test]
+    #[allow(clippy::literal_string_with_formatting_args)]
+    fn fast_path_falls_back_cleanly_on_missing_dangling_stale_and_causal_conflicts() {
+        let base = SemanticGraph::new([
+            make_fn("n0", "m0", "f0", "return 0;"),
+            make_fn("n1", "m1", "f1", "return 1;"),
+            make_fn("n2", "m2", "f2", "return 2;"),
+            make_fn("n3", "m3", "f3", "return 3;"),
+            make_fn("n4", "m4", "f4", "return 4;"),
+        ]);
+        let mut repo = KetRepo::new(base.clone(), vec![]);
+        repo.submit_patch(make_patch(
+            "p_init",
+            "seed",
+            vec![GraphOp::MutateBody {
+                node_id: "n2".to_string(),
+                new_body: "return 20;".to_string(),
+                new_edges: vec![],
+            }],
+        ));
+        assert_eq!(repo.solve(None).new_frontier, "F1");
+
+        let mut p_ok = make_patch(
+            "p_ok",
+            "a0",
+            vec![GraphOp::MutateBody {
+                node_id: "n0".to_string(),
+                new_body: "return 10;".to_string(),
+                new_edges: vec![],
+            }],
+        );
+        p_ok.base_frontier = "F1".to_string();
+
+        let mut p_missing = make_patch(
+            "p_missing",
+            "a1",
+            vec![GraphOp::MutateBody {
+                node_id: "does_not_exist".to_string(),
+                new_body: "return 0;".to_string(),
+                new_edges: vec![],
+            }],
+        );
+        p_missing.base_frontier = "F1".to_string();
+
+        let mut p_dangling = make_patch(
+            "p_dangling",
+            "a2",
+            vec![GraphOp::MutateBody {
+                node_id: "n1".to_string(),
+                new_body: "return @{ghost}();".to_string(),
+                new_edges: vec![],
+            }],
+        );
+        p_dangling.base_frontier = "F1".to_string();
+
+        let p_stale = make_patch(
+            "p_stale",
+            "a3",
+            vec![GraphOp::MutateBody {
+                node_id: "n2".to_string(),
+                new_body: "return 21;".to_string(),
+                new_edges: vec![],
+            }],
+        );
+
+        let mut p_bad_assume = make_patch(
+            "p_bad_assume",
+            "a4",
+            vec![GraphOp::MutateBody {
+                node_id: "n3".to_string(),
+                new_body: "return 30;".to_string(),
+                new_edges: vec![],
+            }],
+        );
+        p_bad_assume.base_frontier = "F1".to_string();
+        p_bad_assume.assumes.push(Assumption::Contract {
+            node_id: "n4".to_string(),
+            expected_contract_hash: "wrong".to_string(),
+            expected_summary: "wrong".to_string(),
+        });
+
+        repo.submit_patch(p_ok);
+        repo.submit_patch(p_missing);
+        repo.submit_patch(p_dangling);
+        repo.submit_patch(p_stale);
+        repo.submit_patch(p_bad_assume);
+
+        let report = repo.solve(None);
+        assert_eq!(report.advanced_patch_ids, vec!["p_ok"]);
+        assert_eq!(report.new_frontier, "F2");
+        assert_eq!(report.still_pending_patch_ids.len(), 4);
+        assert_eq!(report.active_superpositions.len(), 1);
+        assert_eq!(report.active_causal_conflicts.len(), 1);
+        let rebuilt = SemanticGraph::new(repo.graph.nodes.values().cloned());
+        assert_eq!(repo.graph.merkle_root_hex(), rebuilt.merkle_root_hex());
+        assert_eq!(
+            repo.graph_at_frontier("F0").unwrap().merkle_root_hex(),
+            base.merkle_root_hex()
+        );
+    }
+
+    #[test]
+    #[allow(clippy::literal_string_with_formatting_args)]
+    fn partition_writer_table_spills_past_inline_capacity_with_order_independence() {
+        let mut nodes: Vec<SemanticNode> = (0..40)
+            .map(|i| make_fn(&format!("n{i}"), &format!("m{i}"), &format!("f{i}"), "1"))
+            .collect();
+        nodes.push(make_fn("hub", "shared", "hub", "0"));
+        let base = SemanticGraph::new(nodes);
+
+        let mut patches = Vec::new();
+        for i in 0..30 {
+            patches.push(make_patch(
+                &format!("p_clean_{i}"),
+                &format!("a{i}"),
+                vec![GraphOp::MutateBody {
+                    node_id: format!("n{i}"),
+                    new_body: format!("{}", i + 100),
+                    new_edges: vec![],
+                }],
+            ));
+        }
+        patches.push(make_patch(
+            "p_sup_a",
+            "sa",
+            vec![GraphOp::MutateBody {
+                node_id: "n30".to_string(),
+                new_body: "v1".to_string(),
+                new_edges: vec![],
+            }],
+        ));
+        patches.push(make_patch(
+            "p_sup_b",
+            "sb",
+            vec![GraphOp::MutateBody {
+                node_id: "n30".to_string(),
+                new_body: "v2".to_string(),
+                new_edges: vec![],
+            }],
+        ));
+        patches.push(make_patch(
+            "p_dup_a",
+            "da",
+            vec![GraphOp::AddNode {
+                node: make_fn("new_a", "shared", "clash", "1"),
+            }],
+        ));
+        patches.push(make_patch(
+            "p_dup_b",
+            "db",
+            vec![GraphOp::AddNode {
+                node: make_fn("new_b", "shared", "clash", "2"),
+            }],
+        ));
+        let mut p_query = make_patch(
+            "p_query",
+            "qa",
+            vec![GraphOp::MutateBody {
+                node_id: "n31".to_string(),
+                new_body: "summary".to_string(),
+                new_edges: vec![],
+            }],
+        );
+        p_query
+            .assumes
+            .push(base.assume_query(QueryKind::Callers, "hub"));
+        patches.push(p_query);
+        patches.push(make_patch(
+            "p_caller_writer",
+            "cw",
+            vec![GraphOp::MutateBody {
+                node_id: "n32".to_string(),
+                new_body: "@{hub}()".to_string(),
+                new_edges: vec![Edge {
+                    to: "hub".to_string(),
+                    kind: EdgeKind::Calls,
+                }],
+            }],
+        ));
+
+        let mut fwd_repo = KetRepo::new(base.clone(), vec![]);
+        fwd_repo.pending_patches.clone_from(&patches);
+        let fwd = fwd_repo.solve(None);
+
+        let mut rev_repo = KetRepo::new(base, vec![]);
+        rev_repo.pending_patches = patches.into_iter().rev().collect();
+        let rev = rev_repo.solve(None);
+
+        assert_eq!(fwd.advanced_patch_ids.len(), 31);
+        assert_eq!(rev.advanced_patch_ids.len(), 31);
+        assert_eq!(
+            fwd_repo.graph.merkle_root_hex(),
+            rev_repo.graph.merkle_root_hex()
+        );
+        assert_eq!(fwd.active_superpositions.len(), 1);
+        assert_eq!(rev.active_superpositions.len(), 1);
+        assert_eq!(fwd.active_causal_conflicts.len(), 1);
+        assert_eq!(rev.active_causal_conflicts.len(), 1);
+    }
 }

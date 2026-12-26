@@ -119,9 +119,7 @@ pub fn format_contract_summary(contract: &Contract) -> String {
     }
 }
 
-/// Extract all `@{nodeId}` references from template code (skipping `@{self}` and escaped `@@{`).
-pub fn extract_template_refs(code: &str) -> Vec<NodeId> {
-    let mut refs = BTreeSet::new();
+pub(crate) fn visit_template_refs<'a>(code: &'a str, mut f: impl FnMut(&'a str)) {
     let bytes = code.as_bytes();
     let mut i = 0;
     while i + 2 < bytes.len() {
@@ -136,7 +134,7 @@ pub fn extract_template_refs(code: &str) -> Vec<NodeId> {
                             .bytes()
                             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b':' || b == b'-')
                     {
-                        refs.insert(token.to_string());
+                        f(token);
                     }
                     i = i + 2 + rel_end + 1;
                     continue;
@@ -145,6 +143,41 @@ pub fn extract_template_refs(code: &str) -> Vec<NodeId> {
         }
         i += 1;
     }
+}
+
+pub(crate) fn has_any_template_ref(code: &str) -> bool {
+    let bytes = code.as_bytes();
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'@' && bytes[i + 1] == b'{' {
+            let escaped = i > 0 && bytes[i - 1] == b'@';
+            if !escaped {
+                if let Some(rel_end) = code[i + 2..].find('}') {
+                    let token = &code[i + 2..i + 2 + rel_end];
+                    if !token.is_empty()
+                        && token != "self"
+                        && token
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b':' || b == b'-')
+                    {
+                        return true;
+                    }
+                    i = i + 2 + rel_end + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Extract all `@{nodeId}` references from template code (skipping `@{self}` and escaped `@@{`).
+pub fn extract_template_refs(code: &str) -> Vec<NodeId> {
+    let mut refs = BTreeSet::new();
+    visit_template_refs(code, |token| {
+        refs.insert(token.to_string());
+    });
     refs.into_iter().collect()
 }
 
@@ -324,9 +357,9 @@ impl SemanticGraph {
                     for e in &n.edges {
                         set_insert(&mut map, &e.to, &n.id);
                     }
-                    for r in extract_template_refs(&n.body) {
-                        set_insert(&mut map, &r, &n.id);
-                    }
+                    visit_template_refs(&n.body, |r| {
+                        set_insert(&mut map, r, &n.id);
+                    });
                 }
                 map
             });
@@ -362,23 +395,27 @@ impl SemanticGraph {
     /// Insert or replace a node while maintaining persistent module, symbol-name,
     /// and reverse-edge indexes in `O(deg(v) log_16 N)`.
     pub fn upsert_node(&mut self, node: SemanticNode) {
-        if let Some(old) = self.nodes.get(&node.id).cloned() {
-            self.unindex_node(&old);
+        let kh = MerkleNodeMap::<SemanticNode>::key_hash(&node.id);
+        if let Some(old) = self.nodes.get_arc_with_hash(&node.id, &kh) {
+            self.update_indexes_for_replace(&old, &node);
+        } else {
+            self.index_node(&node);
         }
-        self.index_node(&node);
-        self.nodes.insert(node.id.clone(), node);
+        let id = node.id.clone();
+        self.nodes.insert_with_hash(&id, kh, node);
     }
 
     /// Remove a node by ID while updating all persistent indexes and reserving its ID tombstone.
     pub fn remove_node(&mut self, id: &str) -> bool {
-        let Some(old) = self.nodes.get(id).cloned() else {
+        let kh = MerkleNodeMap::<SemanticNode>::key_hash(id);
+        let Some(old) = self.nodes.get_arc_with_hash(id, &kh) else {
             return false;
         };
         self.unindex_node(&old);
         self.tombstones.mutate_entry(id, |slot| {
             *slot = Some(Arc::new(true));
         });
-        self.nodes.remove(id)
+        self.nodes.remove_with_hash(id, &kh)
     }
 
     /// Returns `true` if `id` was previously removed and reserved as a tombstone.
@@ -430,9 +467,9 @@ impl SemanticGraph {
         for e in &node.edges {
             set_insert(&mut self.reverse_edges, &e.to, &node.id);
         }
-        for r in extract_template_refs(&node.body) {
-            set_insert(&mut self.reverse_edges, &r, &node.id);
-        }
+        visit_template_refs(&node.body, |r| {
+            set_insert(&mut self.reverse_edges, r, &node.id);
+        });
     }
 
     fn unindex_node(&mut self, node: &SemanticNode) {
@@ -441,9 +478,58 @@ impl SemanticGraph {
         for e in &node.edges {
             set_remove(&mut self.reverse_edges, &e.to, &node.id);
         }
-        for r in extract_template_refs(&node.body) {
-            set_remove(&mut self.reverse_edges, &r, &node.id);
+        visit_template_refs(&node.body, |r| {
+            set_remove(&mut self.reverse_edges, r, &node.id);
+        });
+    }
+
+    fn update_reverse_edges_diff(&mut self, node_id: &str, old: &SemanticNode, new: &SemanticNode) {
+        if old.edges == new.edges && old.body == new.body {
+            return;
         }
+        if old.edges.is_empty()
+            && new.edges.is_empty()
+            && !has_any_template_ref(&old.body)
+            && !has_any_template_ref(&new.body)
+        {
+            return;
+        }
+        let mut old_refs: BTreeSet<&str> = BTreeSet::new();
+        for e in &old.edges {
+            old_refs.insert(e.to.as_str());
+        }
+        visit_template_refs(&old.body, |r| {
+            old_refs.insert(r);
+        });
+        let mut new_refs: BTreeSet<&str> = BTreeSet::new();
+        for e in &new.edges {
+            new_refs.insert(e.to.as_str());
+        }
+        visit_template_refs(&new.body, |r| {
+            new_refs.insert(r);
+        });
+        for removed in old_refs.difference(&new_refs) {
+            set_remove(&mut self.reverse_edges, removed, node_id);
+        }
+        for added in new_refs.difference(&old_refs) {
+            set_insert(&mut self.reverse_edges, added, node_id);
+        }
+    }
+
+    fn update_indexes_for_replace(&mut self, old: &SemanticNode, new: &SemanticNode) {
+        if old.module != new.module {
+            set_remove(&mut self.by_module, &old.module, &old.id);
+            set_insert(&mut self.by_module, &new.module, &new.id);
+        }
+        if old.name != new.name {
+            set_remove(&mut self.by_name, &old.name, &old.id);
+            set_insert(&mut self.by_name, &new.name, &new.id);
+        }
+        self.update_reverse_edges_diff(&old.id, old, new);
+    }
+
+    pub(crate) fn rehash_dirty(&mut self) {
+        self.nodes.rehash_dirty();
     }
 
     pub fn get_node(&self, id: &str) -> Option<&SemanticNode> {
@@ -692,22 +778,130 @@ impl SemanticGraph {
         Ok(())
     }
 
-    pub fn apply_op(&mut self, op: &GraphOp) -> Result<(), String> {
+    fn insert_node_with_mode(
+        &mut self,
+        node_id: &str,
+        kh: [u8; 32],
+        node: SemanticNode,
+        defer_merkle_hash: bool,
+    ) {
+        if defer_merkle_hash {
+            self.nodes.insert_dirty_with_hash(node_id, kh, node);
+        } else {
+            self.nodes.insert_with_hash(node_id, kh, node);
+        }
+    }
+
+    pub(crate) fn apply_body_or_proj_with_cached(
+        &mut self,
+        op: &GraphOp,
+        kh: [u8; 32],
+        old: &SemanticNode,
+        defer_merkle_hash: bool,
+    ) {
         match op {
-            GraphOp::SetProjection { node_id, projection } => {
-                let mut node = self.get_node(node_id).cloned()
+            GraphOp::SetProjection {
+                node_id,
+                projection,
+            } => {
+                let node = SemanticNode {
+                    id: old.id.clone(),
+                    module: old.module.clone(),
+                    kind: old.kind.clone(),
+                    name: old.name.clone(),
+                    language: old.language.clone(),
+                    file_path: projection.file_path.clone(),
+                    directive: projection.directive.clone(),
+                    order_rank: projection.order_rank,
+                    leading_trivia: projection.leading_trivia.clone(),
+                    previous_names: old.previous_names.clone(),
+                    exported: projection.exported,
+                    is_default_export: projection.is_default_export,
+                    contract: old.contract.clone(),
+                    body: old.body.clone(),
+                    edges: old.edges.clone(),
+                    external_imports: projection.external_imports.clone(),
+                };
+                self.insert_node_with_mode(node_id, kh, node, defer_merkle_hash);
+            }
+            GraphOp::MutateBody {
+                node_id,
+                new_body,
+                new_edges,
+            } => {
+                let node = SemanticNode {
+                    id: old.id.clone(),
+                    module: old.module.clone(),
+                    kind: old.kind.clone(),
+                    name: old.name.clone(),
+                    language: old.language.clone(),
+                    file_path: old.file_path.clone(),
+                    directive: old.directive.clone(),
+                    order_rank: old.order_rank,
+                    leading_trivia: old.leading_trivia.clone(),
+                    previous_names: old.previous_names.clone(),
+                    exported: old.exported,
+                    is_default_export: old.is_default_export,
+                    contract: old.contract.clone(),
+                    body: new_body.clone(),
+                    edges: new_edges.clone(),
+                    external_imports: old.external_imports.clone(),
+                };
+                self.update_reverse_edges_diff(node_id, old, &node);
+                self.insert_node_with_mode(node_id, kh, node, defer_merkle_hash);
+            }
+            GraphOp::ChangeContract {
+                node_id,
+                new_contract,
+                new_body,
+                new_edges,
+            } => {
+                let node = SemanticNode {
+                    id: old.id.clone(),
+                    module: old.module.clone(),
+                    kind: old.kind.clone(),
+                    name: old.name.clone(),
+                    language: old.language.clone(),
+                    file_path: old.file_path.clone(),
+                    directive: old.directive.clone(),
+                    order_rank: old.order_rank,
+                    leading_trivia: old.leading_trivia.clone(),
+                    previous_names: old.previous_names.clone(),
+                    exported: old.exported,
+                    is_default_export: old.is_default_export,
+                    contract: new_contract.clone(),
+                    body: new_body.clone(),
+                    edges: new_edges.clone(),
+                    external_imports: old.external_imports.clone(),
+                };
+                self.update_reverse_edges_diff(node_id, old, &node);
+                self.insert_node_with_mode(node_id, kh, node, defer_merkle_hash);
+            }
+            _ => unreachable!("apply_body_or_proj_with_cached called with unsupported op"),
+        }
+    }
+
+    pub fn apply_op(&mut self, op: &GraphOp) -> Result<(), String> {
+        self.apply_op_with_mode(op, false)
+    }
+
+    pub(crate) fn apply_op_with_mode(
+        &mut self,
+        op: &GraphOp,
+        defer_merkle_hash: bool,
+    ) -> Result<(), String> {
+        match op {
+            GraphOp::SetProjection { node_id, .. } => {
+                let kh = MerkleNodeMap::<SemanticNode>::key_hash(node_id);
+                let old = self
+                    .nodes
+                    .get_arc_with_hash(node_id, &kh)
                     .ok_or_else(|| format!("SetProjection on missing node {node_id}"))?;
-                node.file_path.clone_from(&projection.file_path);
-                node.directive.clone_from(&projection.directive);
-                node.order_rank = projection.order_rank;
-                node.leading_trivia.clone_from(&projection.leading_trivia);
-                node.exported = projection.exported;
-                node.is_default_export = projection.is_default_export;
-                node.external_imports.clone_from(&projection.external_imports);
-                self.upsert_node(node);
+                self.apply_body_or_proj_with_cached(op, kh, &old, defer_merkle_hash);
             }
             GraphOp::AddNode { node } => {
-                if self.nodes.contains_key(&node.id) {
+                let kh = MerkleNodeMap::<SemanticNode>::key_hash(&node.id);
+                if self.nodes.get_with_hash(&node.id, &kh).is_some() {
                     return Err(format!(
                         "AddNode collision: node {} already exists",
                         node.id
@@ -719,65 +913,69 @@ impl SemanticGraph {
                         node.id
                     ));
                 }
-                self.upsert_node(node.clone());
+                self.index_node(node);
+                self.insert_node_with_mode(&node.id, kh, node.clone(), defer_merkle_hash);
             }
             GraphOp::RemoveNode { node_id } => {
+                if defer_merkle_hash {
+                    self.nodes.rehash_dirty();
+                }
                 self.remove_node(node_id);
             }
-            GraphOp::MutateBody {
-                node_id,
-                new_body,
-                new_edges,
-            } => {
-                let mut node = self
-                    .get_node(node_id)
-                    .cloned()
+            GraphOp::MutateBody { node_id, .. } => {
+                let kh = MerkleNodeMap::<SemanticNode>::key_hash(node_id);
+                let old = self
+                    .nodes
+                    .get_arc_with_hash(node_id, &kh)
                     .ok_or_else(|| format!("MutateBody on missing node {node_id}"))?;
-                node.body.clone_from(new_body);
-                node.edges.clone_from(new_edges);
-                self.upsert_node(node);
+                self.apply_body_or_proj_with_cached(op, kh, &old, defer_merkle_hash);
             }
-            GraphOp::ChangeContract {
-                node_id,
-                new_contract,
-                new_body,
-                new_edges,
-            } => {
-                let mut node = self
-                    .get_node(node_id)
-                    .cloned()
+            GraphOp::ChangeContract { node_id, .. } => {
+                let kh = MerkleNodeMap::<SemanticNode>::key_hash(node_id);
+                let old = self
+                    .nodes
+                    .get_arc_with_hash(node_id, &kh)
                     .ok_or_else(|| format!("ChangeContract on missing node {node_id}"))?;
-                node.contract = new_contract.clone();
-                node.body.clone_from(new_body);
-                node.edges.clone_from(new_edges);
-                self.upsert_node(node);
+                self.apply_body_or_proj_with_cached(op, kh, &old, defer_merkle_hash);
             }
             GraphOp::RenameSymbol { node_id, new_name } => {
-                let mut node = self
-                    .get_node(node_id)
-                    .cloned()
+                let kh = MerkleNodeMap::<SemanticNode>::key_hash(node_id);
+                let old = self
+                    .nodes
+                    .get_arc_with_hash(node_id, &kh)
                     .ok_or_else(|| format!("RenameSymbol on missing node {node_id}"))?;
+                let mut node = (*old).clone();
                 if node.name != *new_name && !node.previous_names.contains(&node.name) {
                     node.previous_names.push(node.name.clone());
                 }
                 node.name.clone_from(new_name);
-                self.upsert_node(node);
+                if old.name != node.name {
+                    set_remove(&mut self.by_name, &old.name, node_id);
+                    set_insert(&mut self.by_name, &node.name, node_id);
+                }
+                self.insert_node_with_mode(node_id, kh, node, defer_merkle_hash);
             }
             GraphOp::MoveNode {
                 node_id,
                 target_module,
             } => {
-                let mut node = self
-                    .get_node(node_id)
-                    .cloned()
+                let kh = MerkleNodeMap::<SemanticNode>::key_hash(node_id);
+                let old = self
+                    .nodes
+                    .get_arc_with_hash(node_id, &kh)
                     .ok_or_else(|| format!("MoveNode on missing node {node_id}"))?;
                 let target_file_path = self
                     .get_nodes_by_module(target_module)
                     .into_iter()
                     .find_map(|n| n.file_path.clone());
+                let mut node = (*old).clone();
                 node.module.clone_from(target_module);
                 node.file_path = target_file_path;
-                self.upsert_node(node);
+                if old.module != node.module {
+                    set_remove(&mut self.by_module, &old.module, node_id);
+                    set_insert(&mut self.by_module, &node.module, node_id);
+                }
+                self.insert_node_with_mode(node_id, kh, node, defer_merkle_hash);
             }
             GraphOp::ResolveSuperposition {
                 node_id,
@@ -786,14 +984,31 @@ impl SemanticGraph {
                 unified_edges,
                 ..
             } => {
-                let mut node = self
-                    .get_node(node_id)
-                    .cloned()
+                let kh = MerkleNodeMap::<SemanticNode>::key_hash(node_id);
+                let old = self
+                    .nodes
+                    .get_arc_with_hash(node_id, &kh)
                     .ok_or_else(|| format!("ResolveSuperposition on missing node {node_id}"))?;
-                node.contract = unified_contract.clone();
-                node.body.clone_from(unified_body);
-                node.edges.clone_from(unified_edges);
-                self.upsert_node(node);
+                let node = SemanticNode {
+                    id: old.id.clone(),
+                    module: old.module.clone(),
+                    kind: old.kind.clone(),
+                    name: old.name.clone(),
+                    language: old.language.clone(),
+                    file_path: old.file_path.clone(),
+                    directive: old.directive.clone(),
+                    order_rank: old.order_rank,
+                    leading_trivia: old.leading_trivia.clone(),
+                    previous_names: old.previous_names.clone(),
+                    exported: old.exported,
+                    is_default_export: old.is_default_export,
+                    contract: unified_contract.clone(),
+                    body: unified_body.clone(),
+                    edges: unified_edges.clone(),
+                    external_imports: old.external_imports.clone(),
+                };
+                self.update_reverse_edges_diff(node_id, &old, &node);
+                self.insert_node_with_mode(node_id, kh, node, defer_merkle_hash);
             }
         }
         Ok(())
