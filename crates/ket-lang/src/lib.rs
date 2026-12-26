@@ -28,12 +28,21 @@ pub use registry::{
     PolyglotIngestSummary, PolyglotResourceLinkResult,
 };
 pub use rust_lang::RustLanguageAdapter;
-pub use sandbox::{run_sandboxed_witness, WitnessExecOutput, DEFAULT_WITNESS_TIMEOUT};
+pub use sandbox::{
+    aggregate_sandbox_telemetry, probe_sandbox_capabilities, probe_sandbox_capabilities_uncached,
+    run_sandboxed_witness, run_sandboxed_witness_with_policy, unsafe_unsandboxed_env_enabled,
+    SandboxBackend, SandboxCapabilities, SandboxPolicy, WitnessExecOutput,
+    DEFAULT_MAX_MEMORY_BYTES, DEFAULT_MAX_PROCESSES, DEFAULT_WITNESS_TIMEOUT,
+    UNSAFE_UNSANDBOXED_ENV,
+};
 pub use svelte::SvelteLanguageAdapter;
 pub use tauri_bridge::{
     extract_tauri_invoke_calls, is_rust_tauri_command_handler, link_tauri_commands,
 };
-pub use ts::{project_asset_nodes, verify_ts_syntax_and_witnesses, TypeScriptLanguageAdapter};
+pub use ts::{
+    project_asset_nodes, verify_ts_syntax_and_witnesses,
+    verify_ts_syntax_and_witnesses_with_sandbox, TypeScriptLanguageAdapter,
+};
 pub use warm::{is_graph_typecheck_cached_clean, WarmVerificationPool, WarmVerifier};
 
 use std::sync::Arc;

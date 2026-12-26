@@ -231,17 +231,26 @@ fn python_witness_imports_dependency_installed_only_in_project_venv() {
         .values()
         .find(|n| n.kind == NodeKind::Function)
         .unwrap();
-    let good = registry
-        .verify_polyglot_graph(
-            &graph,
-            &[Witness {
-                id: "venv".into(),
-                description: "virtual environment".into(),
-                target_nodes: vec![target.id.clone()],
-                code: "assert add_one(41) == 42".into(),
-            }],
-        )
+    let witness = Witness {
+        id: "venv".into(),
+        description: "virtual environment".into(),
+        target_nodes: vec![target.id.clone()],
+        code: "assert add_one(41) == 42".into(),
+    };
+    let mut good = registry
+        .verify_polyglot_graph(&graph, std::slice::from_ref(&witness))
         .unwrap();
+    if !good.ok
+        && good.sandbox.as_ref().is_some_and(|s| {
+            s.violations
+                .contains(&ket_core::SandboxViolationKind::SandboxUnavailable)
+        })
+    {
+        let opt_in = ket_lang::SandboxPolicy::default().with_unsafe_allow_unsandboxed(true);
+        good = registry
+            .verify_polyglot_graph_with_sandbox(&graph, std::slice::from_ref(&witness), &opt_in)
+            .unwrap();
+    }
     assert!(good.ok, "{good:?}");
     assert_eq!(good.witness_results.len(), 1);
     put(

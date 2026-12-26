@@ -16,7 +16,10 @@ use crate::cache::{
     witness_code_has_network_effect, CachedVerificationPayload, DeterminismTier, VerificationCache,
     VerificationCacheKey,
 };
-use crate::{asset_bytes, run_sandboxed_witness, verification::Workspace, LanguageRegistry};
+use crate::{
+    aggregate_sandbox_telemetry, asset_bytes, run_sandboxed_witness_with_policy,
+    verification::Workspace, LanguageRegistry, SandboxPolicy,
+};
 use cases::{build_evidence_plan, evaluate_suite_reports, EvidencePlan};
 use ket_core::{
     render_node_body, EdgeKind, NodeKind, SemanticGraph, VerificationResult, Witness, WitnessResult,
@@ -255,11 +258,11 @@ fn execute(
     root: &Path,
     command: &[String],
     selector: Option<&str>,
-    timeout: Duration,
+    policy: &SandboxPolicy,
 ) -> Result<crate::WitnessExecOutput, String> {
     let (program, args) = command.split_first().ok_or("Missing test command")?;
     let args: Vec<_> = args.iter().map(String::as_str).chain(selector).collect();
-    let out = run_sandboxed_witness(program, &args, root, timeout)
+    let out = run_sandboxed_witness_with_policy(program, &args, root, policy)
         .map_err(|e| format!("Cannot run {program}: {e}"))?;
     if out.timed_out || out.exit_code.is_none() {
         return Err(format!("{program}: {}", out.status_desc));
@@ -285,9 +288,9 @@ impl Runner {
         workspace: &Workspace,
         cmd: &[String],
         suite: &Suite,
-        timeout: Duration,
+        policy: &SandboxPolicy,
     ) -> Result<WitnessResult, String> {
-        let output = execute(&workspace.root, cmd, Some(&suite.selector), timeout)?;
+        let output = execute(&workspace.root, cmd, Some(&suite.selector), policy)?;
         if self == Self::Cargo {
             let ran = output.stdout.lines().any(|line| {
                 line.starts_with("test ")
@@ -313,6 +316,7 @@ impl Runner {
             passed: output.success,
             error: (!output.success)
                 .then(|| format!("{}: {}{}", output.status_desc, output.stdout, output.stderr)),
+            sandbox: Some(output.telemetry),
         })
     }
 
@@ -321,15 +325,19 @@ impl Runner {
         workspace: &Workspace,
         cmd: &[String],
         suite: &Suite,
-        timeout: Duration,
-    ) -> Result<Result<SuiteReport, SuiteReportError>, String> {
-        let report_dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        policy: &SandboxPolicy,
+    ) -> Result<(Result<SuiteReport, SuiteReportError>, ket_core::SandboxTelemetry), String> {
+        let report_dir = tempfile::Builder::new()
+            .prefix(".ket-report-")
+            .tempdir_in(&workspace.root)
+            .map_err(|e| e.to_string())?;
         let report_path = report_dir.path().join(report_file_name(self));
         let (program, args) = command_with_report_args(self, cmd, &report_path, &suite.selector)?;
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let output = run_sandboxed_witness(&program, &arg_refs, &workspace.root, timeout)
+        let output = run_sandboxed_witness_with_policy(&program, &arg_refs, &workspace.root, policy)
             .map_err(|e| format!("Cannot run {program}: {e}"))?;
-        Ok(parse_runner_report(self, &suite.path, &report_path, &output))
+        let parsed = parse_runner_report(self, &suite.path, &report_path, &output);
+        Ok((parsed, output.telemetry))
     }
 }
 
@@ -346,6 +354,7 @@ fn asset_source(graph: &SemanticGraph, node_id: &str) -> Result<Option<String>, 
 
 const SUITE_CONFIG_MARKERS: &[&str] = &["package.json", "Cargo.toml", "Cargo.lock", "pyproject.toml"];
 
+#[allow(clippy::too_many_arguments)]
 fn suite_cache_key_if_deterministic(
     cache: Option<&VerificationCache>,
     runner: Runner,
@@ -354,8 +363,13 @@ fn suite_cache_key_if_deterministic(
     graph: &SemanticGraph,
     suite: &Suite,
     code: &str,
+    policy: &SandboxPolicy,
 ) -> Option<VerificationCacheKey> {
     let cache = cache?;
+    if policy.unsafe_allow_unsandboxed || policy.allow_network {
+        cache.record_bypass();
+        return None;
+    }
     let subgraph = suite_subgraph_nodes(
         graph,
         &suite.node,
@@ -407,7 +421,7 @@ fn run_simple_suite_cached(
     graph: &SemanticGraph,
     suite: &Suite,
     workspace_slot: &mut Option<Workspace>,
-    timeout: Duration,
+    policy: &SandboxPolicy,
     result: &mut VerificationResult,
 ) -> Result<WitnessResult, String> {
     let tier = DeterminismTier::DeterministicUnit;
@@ -419,6 +433,7 @@ fn run_simple_suite_cached(
         graph,
         suite,
         &suite.witness.code,
+        policy,
     );
     if let (Some(c), Some(k)) = (cache, key.as_ref()) {
         if let Some(CachedVerificationPayload::SuiteWitness { result: cached }) = c.get(k, tier) {
@@ -430,7 +445,7 @@ fn run_simple_suite_cached(
     if workspace_slot.is_none() {
         *workspace_slot = Some(projected(registry, graph)?);
     }
-    let check = runner.run(workspace_slot.as_ref().unwrap(), cmd, suite, timeout)?;
+    let check = runner.run(workspace_slot.as_ref().unwrap(), cmd, suite, policy)?;
     if let (Some(c), Some(k)) = (cache, key.as_ref()) {
         c.put(
             k,
@@ -453,9 +468,9 @@ fn run_report_suite_cached(
     suite: &Suite,
     code: &str,
     workspace_slot: &mut Option<Workspace>,
-    timeout: Duration,
+    policy: &SandboxPolicy,
     result: &mut VerificationResult,
-) -> Result<Result<SuiteReport, SuiteReportError>, String> {
+) -> Result<(Result<SuiteReport, SuiteReportError>, Option<ket_core::SandboxTelemetry>), String> {
     let tier = DeterminismTier::DeterministicUnit;
     let key = suite_cache_key_if_deterministic(
         cache,
@@ -465,28 +480,33 @@ fn run_report_suite_cached(
         graph,
         suite,
         code,
+        policy,
     );
     if let (Some(c), Some(k)) = (cache, key.as_ref()) {
-        if let Some(CachedVerificationPayload::SuitePerCaseReport { report }) = c.get(k, tier) {
+        if let Some(CachedVerificationPayload::SuitePerCaseReport { report, telemetry }) =
+            c.get(k, tier)
+        {
             result.timings.cache_hits += 1;
-            return Ok(report);
+            return Ok((report, telemetry));
         }
         result.timings.cache_misses += 1;
     }
     if workspace_slot.is_none() {
         *workspace_slot = Some(projected(registry, graph)?);
     }
-    let report = runner.run_with_report(workspace_slot.as_ref().unwrap(), cmd, suite, timeout)?;
+    let (report, telemetry) =
+        runner.run_with_report(workspace_slot.as_ref().unwrap(), cmd, suite, policy)?;
     if let (Some(c), Some(k)) = (cache, key.as_ref()) {
         c.put(
             k,
             tier,
             CachedVerificationPayload::SuitePerCaseReport {
                 report: report.clone(),
+                telemetry: Some(telemetry.clone()),
             },
         );
     }
-    Ok(report)
+    Ok((report, Some(telemetry)))
 }
 
 impl TestPolicy {
@@ -499,7 +519,15 @@ impl TestPolicy {
         candidate: &SemanticGraph,
         result: &mut VerificationResult,
     ) -> Result<(), String> {
-        self.verify_suites_cached(registry, base, red_base, candidate, None, result)
+        self.verify_suites_cached_with_sandbox(
+            registry,
+            base,
+            red_base,
+            candidate,
+            None,
+            &SandboxPolicy::default(),
+            result,
+        )
     }
 
     /// Verify affected project test suites with optional content-addressed caching.
@@ -515,10 +543,58 @@ impl TestPolicy {
         cache: Option<&VerificationCache>,
         result: &mut VerificationResult,
     ) -> Result<(), String> {
+        self.verify_suites_cached_with_sandbox(
+            registry,
+            base,
+            red_base,
+            candidate,
+            cache,
+            &SandboxPolicy::default(),
+            result,
+        )
+    }
+
+    /// Compare against both cones and execute affected project suites under `policy`.
+    pub fn verify_suites_with_sandbox(
+        &self,
+        registry: &LanguageRegistry,
+        base: &SemanticGraph,
+        red_base: &SemanticGraph,
+        candidate: &SemanticGraph,
+        policy: &SandboxPolicy,
+        result: &mut VerificationResult,
+    ) -> Result<(), String> {
+        self.verify_suites_cached_with_sandbox(
+            registry,
+            base,
+            red_base,
+            candidate,
+            None,
+            policy,
+            result,
+        )
+    }
+
+    /// Verify affected project test suites under `policy` with optional content-addressed caching.
+    ///
+    /// Unsandboxed or network-enabled executions bypass the cache while deterministic sandboxed
+    /// runs cache base-frontier and candidate-frontier reports separately.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_suites_cached_with_sandbox(
+        &self,
+        registry: &LanguageRegistry,
+        base: &SemanticGraph,
+        red_base: &SemanticGraph,
+        candidate: &SemanticGraph,
+        cache: Option<&VerificationCache>,
+        policy: &SandboxPolicy,
+        result: &mut VerificationResult,
+    ) -> Result<(), String> {
         self.require_trust()?;
         if self.runners.is_empty() || !result.ok {
             return Ok(());
         }
+        let suite_policy = policy.clone().with_timeout(self.timeout());
         let start = Instant::now();
         let changed = base.diff_node_ids(candidate);
         let previous = discover_witnesses(base)?;
@@ -543,7 +619,7 @@ impl TestPolicy {
                 .filter(|(r, _)| r.language() == suite.language)
             {
                 if self.red_to_green && runner.supports_per_case_report() {
-                    self.verify_per_case_suite(
+                    Self::verify_per_case_suite(
                         registry,
                         *runner,
                         cmd,
@@ -552,6 +628,7 @@ impl TestPolicy {
                         red_base,
                         candidate,
                         cache,
+                        &suite_policy,
                         &mut green,
                         &mut old_base_workspace,
                         result,
@@ -580,7 +657,7 @@ impl TestPolicy {
                         &red,
                         suite,
                         &mut red_workspace,
-                        self.timeout(),
+                        &suite_policy,
                         result,
                     )?;
                     if check.passed {
@@ -601,7 +678,7 @@ impl TestPolicy {
                     candidate,
                     suite,
                     &mut green,
-                    self.timeout(),
+                    &suite_policy,
                     result,
                 )?;
                 result.ok &= check.passed;
@@ -611,12 +688,12 @@ impl TestPolicy {
         let ms = start.elapsed().as_secs_f64() * 1000.0;
         result.timings.witnesses_ms += ms;
         result.timings.total_ms += ms;
+        result.sandbox = aggregate_sandbox_telemetry(&result.witness_results);
         Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
     fn verify_per_case_suite(
-        &self,
         registry: &LanguageRegistry,
         runner: Runner,
         cmd: &[String],
@@ -625,12 +702,12 @@ impl TestPolicy {
         red_base: &SemanticGraph,
         candidate: &SemanticGraph,
         cache: Option<&VerificationCache>,
+        policy: &SandboxPolicy,
         green: &mut Option<Workspace>,
         old_base_workspace: &mut Option<Workspace>,
         result: &mut VerificationResult,
     ) -> Result<(), String> {
-        let timeout = self.timeout();
-        let green_report = match run_report_suite_cached(
+        let (green_parsed, green_telemetry) = run_report_suite_cached(
             cache,
             registry,
             runner,
@@ -639,9 +716,10 @@ impl TestPolicy {
             suite,
             &suite.witness.code,
             green,
-            timeout,
+            policy,
             result,
-        )? {
+        )?;
+        let green_report = match green_parsed {
             Ok(report) => report,
             Err(err) => {
                 result.ok = false;
@@ -650,6 +728,7 @@ impl TestPolicy {
                     description: format!("{runner:?} {}", suite.selector),
                     passed: false,
                     error: Some(format!("{err}")),
+                    sandbox: green_telemetry,
                 });
                 return Ok(());
             }
@@ -666,15 +745,18 @@ impl TestPolicy {
                 unchanged: true,
                 ..EvidencePlan::default()
             };
-            let (ok, cases) =
+            let (ok, mut cases) =
                 evaluate_suite_reports(runner, &suite.path, None, None, &green_report, &plan);
+            for c in &mut cases {
+                c.sandbox.clone_from(&green_telemetry);
+            }
             result.ok &= ok;
             result.witness_results.extend(cases);
             return Ok(());
         }
 
         let old_report = if let Some(ref old_code) = old_source {
-            match run_report_suite_cached(
+            let (old_parsed, old_telemetry) = run_report_suite_cached(
                 cache,
                 registry,
                 runner,
@@ -683,9 +765,10 @@ impl TestPolicy {
                 suite,
                 old_code,
                 old_base_workspace,
-                timeout,
+                policy,
                 result,
-            )? {
+            )?;
+            match old_parsed {
                 Ok(report) => Some(report),
                 Err(SuiteReportError::CollectionFailure(_)) => None,
                 Err(err) => {
@@ -697,6 +780,7 @@ impl TestPolicy {
                         error: Some(format!(
                             "Red-to-green rejected: baseline suite failed on the base frontier ({err})"
                         )),
+                        sandbox: old_telemetry,
                     });
                     return Ok(());
                 }
@@ -713,7 +797,7 @@ impl TestPolicy {
                 .clone(),
         );
         let mut red_workspace = None;
-        let red_report = match run_report_suite_cached(
+        let (red_parsed, red_telemetry) = run_report_suite_cached(
             cache,
             registry,
             runner,
@@ -722,9 +806,10 @@ impl TestPolicy {
             suite,
             &suite.witness.code,
             &mut red_workspace,
-            timeout,
+            policy,
             result,
-        )? {
+        )?;
+        let red_report = match red_parsed {
             Ok(report) => report,
             Err(err) => {
                 result.ok = false;
@@ -735,6 +820,7 @@ impl TestPolicy {
                     error: Some(format!(
                         "Red-to-green rejected on the base frontier: {err}"
                     )),
+                    sandbox: red_telemetry,
                 });
                 return Ok(());
             }
@@ -748,7 +834,7 @@ impl TestPolicy {
             old_report.as_ref(),
             &green_report,
         );
-        let (ok, cases) = evaluate_suite_reports(
+        let (ok, mut cases) = evaluate_suite_reports(
             runner,
             &suite.path,
             old_report.as_ref(),
@@ -756,6 +842,9 @@ impl TestPolicy {
             &green_report,
             &plan,
         );
+        for c in &mut cases {
+            c.sandbox.clone_from(&green_telemetry);
+        }
         result.ok &= ok;
         result.witness_results.extend(cases);
         Ok(())
@@ -767,10 +856,21 @@ impl TestPolicy {
         registry: &LanguageRegistry,
         graph: &SemanticGraph,
     ) -> Result<Option<String>, String> {
+        self.probe_with_sandbox(registry, graph, &SandboxPolicy::default())
+    }
+
+    /// Execute Loop-2 behavioral probes under `policy`.
+    pub fn probe_with_sandbox(
+        &self,
+        registry: &LanguageRegistry,
+        graph: &SemanticGraph,
+        policy: &SandboxPolicy,
+    ) -> Result<Option<String>, String> {
         self.require_trust()?;
+        let probe_policy = policy.clone().with_timeout(self.timeout());
         let workspace = projected(registry, graph)?;
         for (index, command) in self.probes.iter().enumerate() {
-            let output = execute(&workspace.root, command, None, self.timeout())?;
+            let output = execute(&workspace.root, command, None, &probe_policy)?;
             if !output.success {
                 return Ok(Some(format!(
                     "Loop-2 probe {} failed: {}",

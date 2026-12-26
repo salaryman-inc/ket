@@ -1,7 +1,9 @@
 use crate::registry::{
     BoundSymbol, LanguageAdapter, LanguageBindRequest, LanguageBindResult, LanguageIngestOutput,
 };
-use crate::sandbox::{run_sandboxed_witness, DEFAULT_WITNESS_TIMEOUT};
+use crate::sandbox::{
+    aggregate_sandbox_telemetry, run_sandboxed_witness_with_policy, SandboxPolicy,
+};
 use crate::tauri_bridge::extract_tauri_invoke_calls;
 use crate::ts_scope::{bind_ts_body_scoped, render_ts_node_capture_safe};
 use ket_core::{
@@ -1087,6 +1089,15 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
         graph: &SemanticGraph,
         witnesses: &[Witness],
     ) -> Result<VerificationResult, String> {
+        self.verify_with_sandbox(graph, witnesses, &SandboxPolicy::default())
+    }
+
+    fn verify_with_sandbox(
+        &self,
+        graph: &SemanticGraph,
+        witnesses: &[Witness],
+        policy: &SandboxPolicy,
+    ) -> Result<VerificationResult, String> {
         let t0 = Instant::now();
         let projected = self.project(graph)?;
         let workspace = ts_workspace(graph, &projected)?;
@@ -1100,12 +1111,13 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
 
         let t_wit = Instant::now();
         let witness_results = if type_errors.is_empty() {
-            run_ts_witnesses(graph, &workspace.sources, &projected, witnesses, "ts")?
+            run_ts_witnesses(graph, &workspace.sources, &projected, witnesses, "ts", policy)?
         } else {
             vec![]
         };
         let wit_ms = t_wit.elapsed().as_secs_f64() * 1000.0;
         let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let sandbox = aggregate_sandbox_telemetry(&witness_results);
 
         Ok(VerificationResult {
             ok: type_errors.is_empty() && witness_results.iter().all(|r| r.passed),
@@ -1118,6 +1130,7 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
                 total_ms,
                 ..VerificationTimings::default()
             },
+            sandbox,
         })
     }
 }
@@ -1267,6 +1280,15 @@ pub fn verify_ts_syntax_and_witnesses(
     graph: &SemanticGraph,
     witnesses: &[Witness],
 ) -> Result<VerificationResult, String> {
+    verify_ts_syntax_and_witnesses_with_sandbox(graph, witnesses, &SandboxPolicy::default())
+}
+
+/// Fast in-process TypeScript syntax verification plus Node.js witness execution under `policy`.
+pub fn verify_ts_syntax_and_witnesses_with_sandbox(
+    graph: &SemanticGraph,
+    witnesses: &[Witness],
+    policy: &SandboxPolicy,
+) -> Result<VerificationResult, String> {
     let t0 = Instant::now();
     let adapter = TypeScriptLanguageAdapter;
     let projected = adapter.project(graph)?;
@@ -1277,11 +1299,12 @@ pub fn verify_ts_syntax_and_witnesses(
     let type_ms = t_type.elapsed().as_secs_f64() * 1000.0;
     let t_wit = Instant::now();
     let witness_results = if type_errors.is_empty() {
-        run_ts_witnesses(graph, &workspace.sources, &projected, witnesses, "ts")?
+        run_ts_witnesses(graph, &workspace.sources, &projected, witnesses, "ts", policy)?
     } else {
         vec![]
     };
     let wit_ms = t_wit.elapsed().as_secs_f64() * 1000.0;
+    let sandbox = aggregate_sandbox_telemetry(&witness_results);
     Ok(VerificationResult {
         ok: type_errors.is_empty() && witness_results.iter().all(|r| r.passed),
         type_errors,
@@ -1293,6 +1316,7 @@ pub fn verify_ts_syntax_and_witnesses(
             total_ms: t0.elapsed().as_secs_f64() * 1000.0,
             ..VerificationTimings::default()
         },
+        sandbox,
     })
 }
 
@@ -1302,6 +1326,7 @@ pub(crate) fn run_ts_witnesses(
     projected: &[ProjectedModule],
     witnesses: &[Witness],
     lang: &str,
+    policy: &SandboxPolicy,
 ) -> Result<Vec<WitnessResult>, String> {
     let module_files: Vec<(ModuleName, String)> = projected
         .iter()
@@ -1312,7 +1337,7 @@ pub(crate) fn run_ts_witnesses(
             )
         })
         .collect();
-    run_ts_witnesses_for_files(graph, tmp_dir, &module_files, witnesses, lang)
+    run_ts_witnesses_for_files(graph, tmp_dir, &module_files, witnesses, lang, policy)
 }
 
 pub(crate) fn run_ts_witnesses_for_files(
@@ -1321,6 +1346,7 @@ pub(crate) fn run_ts_witnesses_for_files(
     module_files: &[(ModuleName, String)],
     witnesses: &[Witness],
     lang: &str,
+    policy: &SandboxPolicy,
 ) -> Result<Vec<WitnessResult>, String> {
     let matching: Vec<&Witness> = witnesses
         .iter()
@@ -1369,7 +1395,7 @@ pub(crate) fn run_ts_witnesses_for_files(
         let harness = tmp_dir.join(format!("__ket_witness_{idx}.mts"));
         fs::write(&harness, format!("{imports_header}\n{code}\n")).map_err(|e| e.to_string())?;
         let harness_str = harness.to_string_lossy().to_string();
-        let run = run_sandboxed_witness("node", &[&harness_str], tmp_dir, DEFAULT_WITNESS_TIMEOUT);
+        let run = run_sandboxed_witness_with_policy("node", &[&harness_str], tmp_dir, policy);
         let _ = fs::remove_file(&harness);
         match run {
             Ok(out) => {
@@ -1391,6 +1417,7 @@ pub(crate) fn run_ts_witnesses_for_files(
                     description: w.description.clone(),
                     passed,
                     error: err,
+                    sandbox: Some(out.telemetry),
                 });
             }
             Err(e) => {
@@ -1399,6 +1426,7 @@ pub(crate) fn run_ts_witnesses_for_files(
                     description: w.description.clone(),
                     passed: false,
                     error: Some(format!("Node.js runtime unavailable (fail-closed): {e}")),
+                    sandbox: None,
                 });
             }
         }

@@ -15,6 +15,17 @@ fn exec_out(exit_code: i32) -> WitnessExecOutput {
         status_desc: format!("exit code {exit_code}"),
         stdout: String::new(),
         stderr: String::new(),
+        telemetry: ket_core::SandboxTelemetry {
+            backend: "test".to_string(),
+            enforced: true,
+            network_isolated: true,
+            filesystem_isolated: true,
+            resource_limited: true,
+            allow_network: false,
+            unsafe_unsandboxed: false,
+            violations: Vec::new(),
+            detail: None,
+        },
     }
 }
 

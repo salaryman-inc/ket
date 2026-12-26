@@ -16,7 +16,9 @@ use crate::python::{
 };
 use crate::registry::{LanguageAdapter, LanguageRegistry};
 use crate::rust_lang::{cargo_command, locate_cargo_roots, run_cargo_witnesses, RustLanguageAdapter};
-use crate::sandbox::{run_sandboxed_witness, DEFAULT_WITNESS_TIMEOUT};
+use crate::sandbox::{
+    aggregate_sandbox_telemetry, run_sandboxed_witness_with_policy, SandboxPolicy,
+};
 use crate::svelte::{split_svelte_sfc, SvelteLanguageAdapter};
 use crate::ts::{
     check_projected_ts_syntax, ensure_ts_configs, run_ts_witnesses_for_files,
@@ -905,6 +907,7 @@ impl TsWarmState {
         witnesses: &[Witness],
         lang: &str,
         has_svelte: bool,
+        policy: &SandboxPolicy,
     ) -> Result<(Vec<WitnessResult>, f64, f64), String> {
         let t0 = Instant::now();
         self.sync_overlay(graph, has_svelte)?;
@@ -921,7 +924,8 @@ impl TsWarmState {
                 .map(|(m, (_, rel))| (m.clone(), rel.clone()))
                 .collect()
         };
-        let results = run_ts_witnesses_for_files(graph, &self.sources, &files, witnesses, lang)?;
+        let results =
+            run_ts_witnesses_for_files(graph, &self.sources, &files, witnesses, lang, policy)?;
         Ok((results, proj_ms, t_wit.elapsed().as_secs_f64() * 1000.0))
     }
 
@@ -931,6 +935,7 @@ impl TsWarmState {
         witnesses: &[Witness],
         has_ts: bool,
         has_svelte: bool,
+        policy: &SandboxPolicy,
     ) -> Result<VerificationResult, String> {
         let t0 = Instant::now();
         self.sync_overlay(graph, has_svelte)?;
@@ -995,6 +1000,7 @@ impl TsWarmState {
                     &ts_files,
                     witnesses,
                     "ts",
+                    policy,
                 )?);
             }
             if has_svelte {
@@ -1009,10 +1015,12 @@ impl TsWarmState {
                     &sv_files,
                     witnesses,
                     "svelte",
+                    policy,
                 )?);
             }
         }
         let wit_ms = t_wit.elapsed().as_secs_f64() * 1000.0;
+        let sandbox = aggregate_sandbox_telemetry(&witness_results);
 
         Ok(VerificationResult {
             ok: type_errors.is_empty() && witness_results.iter().all(|r| r.passed),
@@ -1025,6 +1033,7 @@ impl TsWarmState {
                 total_ms: t0.elapsed().as_secs_f64() * 1000.0,
                 ..VerificationTimings::default()
             },
+            sandbox,
         })
     }
 
@@ -1280,6 +1289,7 @@ impl RustWarmState {
         graph: &SemanticGraph,
         lib_header: &str,
         rs_witnesses: &[&Witness],
+        policy: &SandboxPolicy,
     ) -> Result<Vec<WitnessResult>, String> {
         let mut witness_results = Vec::new();
         if rs_witnesses.is_empty() {
@@ -1333,11 +1343,11 @@ impl RustWarmState {
 
         if compile_out.status.success() {
             let test_bin_str = test_bin.to_string_lossy().to_string();
-            let run_out = run_sandboxed_witness(
+            let run_out = run_sandboxed_witness_with_policy(
                 &test_bin_str,
                 &["--nocapture"],
                 &self.root,
-                DEFAULT_WITNESS_TIMEOUT,
+                policy,
             )
             .map_err(|e| e.to_string())?;
             let combined = format!("{}\n{}", run_out.stdout, run_out.stderr);
@@ -1353,6 +1363,7 @@ impl RustWarmState {
                     description: w.description.clone(),
                     passed: all_ok,
                     error: if all_ok { None } else { Some(err_msg.clone()) },
+                    sandbox: Some(run_out.telemetry.clone()),
                 });
             }
         } else {
@@ -1365,6 +1376,7 @@ impl RustWarmState {
                     description: w.description.clone(),
                     passed: false,
                     error: Some(format!("Rust witness compile failed: {err}")),
+                    sandbox: None,
                 });
             }
         }
@@ -1375,6 +1387,7 @@ impl RustWarmState {
         &mut self,
         graph: &SemanticGraph,
         witnesses: &[Witness],
+        policy: &SandboxPolicy,
     ) -> Result<(Vec<String>, Vec<WitnessResult>, f64, f64), String> {
         let t0 = Instant::now();
         let projected_dirty = self.sync_overlay(graph)?;
@@ -1402,6 +1415,7 @@ impl RustWarmState {
                 &files,
                 &roots,
                 &mut type_errors,
+                policy,
             )?;
             return Ok((
                 type_errors,
@@ -1424,7 +1438,12 @@ impl RustWarmState {
             .collect();
         let mut witness_results = Vec::new();
         for w in rs_witnesses {
-            witness_results.extend(self.run_standalone_witnesses(graph, &lib_header, &[w])?);
+            witness_results.extend(self.run_standalone_witnesses(
+                graph,
+                &lib_header,
+                &[w],
+                policy,
+            )?);
         }
         Ok((
             vec![],
@@ -1438,6 +1457,7 @@ impl RustWarmState {
         &mut self,
         graph: &SemanticGraph,
         witnesses: &[Witness],
+        policy: &SandboxPolicy,
     ) -> Result<VerificationResult, String> {
         let t0 = Instant::now();
         let projected_dirty = self.sync_overlay(graph)?;
@@ -1454,6 +1474,7 @@ impl RustWarmState {
                     total_ms: t0.elapsed().as_secs_f64() * 1000.0,
                     ..VerificationTimings::default()
                 },
+                sandbox: None,
             });
         }
 
@@ -1493,10 +1514,12 @@ impl RustWarmState {
                     &files,
                     &roots,
                     &mut type_errors,
+                    policy,
                 )?
             } else {
                 vec![]
             };
+            let sandbox = aggregate_sandbox_telemetry(&witness_results);
             return Ok(VerificationResult {
                 ok: type_errors.is_empty() && witness_results.iter().all(|w| w.passed),
                 type_errors,
@@ -1508,6 +1531,7 @@ impl RustWarmState {
                     total_ms: t0.elapsed().as_secs_f64() * 1000.0,
                     ..VerificationTimings::default()
                 },
+                sandbox,
             });
         }
 
@@ -1551,12 +1575,13 @@ impl RustWarmState {
             .collect();
 
         let witness_results = if type_errors.is_empty() && !rs_witnesses.is_empty() {
-            self.run_standalone_witnesses(graph, &lib_header, &rs_witnesses)?
+            self.run_standalone_witnesses(graph, &lib_header, &rs_witnesses, policy)?
         } else {
             Vec::new()
         };
 
         let wit_ms = t_wit.elapsed().as_secs_f64() * 1000.0;
+        let sandbox = aggregate_sandbox_telemetry(&witness_results);
 
         Ok(VerificationResult {
             ok: type_errors.is_empty() && witness_results.iter().all(|r| r.passed),
@@ -1569,6 +1594,7 @@ impl RustWarmState {
                 total_ms: t0.elapsed().as_secs_f64() * 1000.0,
                 ..VerificationTimings::default()
             },
+            sandbox,
         })
     }
 }
@@ -1695,6 +1721,7 @@ impl PyWarmState {
         &mut self,
         graph: &SemanticGraph,
         witnesses: &[Witness],
+        policy: &SandboxPolicy,
     ) -> Result<(Vec<WitnessResult>, f64, f64), String> {
         let t0 = Instant::now();
         self.sync_overlay(graph)?;
@@ -1713,6 +1740,7 @@ impl PyWarmState {
             &module_names,
             default_file,
             witnesses,
+            policy,
         )?;
         Ok((results, proj_ms, t_wit.elapsed().as_secs_f64() * 1000.0))
     }
@@ -1721,6 +1749,7 @@ impl PyWarmState {
         &mut self,
         graph: &SemanticGraph,
         witnesses: &[Witness],
+        policy: &SandboxPolicy,
     ) -> Result<VerificationResult, String> {
         let t0 = Instant::now();
         self.sync_overlay(graph)?;
@@ -1739,6 +1768,7 @@ impl PyWarmState {
                     total_ms: proj_ms,
                     ..VerificationTimings::default()
                 },
+                sandbox: None,
             });
         }
 
@@ -1805,11 +1835,13 @@ impl PyWarmState {
                 &module_names,
                 default_file,
                 witnesses,
+                policy,
             )?
         } else {
             vec![]
         };
         let wit_ms = t_wit.elapsed().as_secs_f64() * 1000.0;
+        let sandbox = aggregate_sandbox_telemetry(&witness_results);
 
         Ok(VerificationResult {
             ok: type_errors.is_empty() && witness_results.iter().all(|r| r.passed),
@@ -1822,6 +1854,7 @@ impl PyWarmState {
                 total_ms: t0.elapsed().as_secs_f64() * 1000.0,
                 ..VerificationTimings::default()
             },
+            sandbox,
         })
     }
 
@@ -1980,6 +2013,17 @@ impl WarmVerifier {
         graph: &SemanticGraph,
         witnesses: &[Witness],
     ) -> Result<VerificationResult, String> {
+        self.verify_with_sandbox(registry, graph, witnesses, &SandboxPolicy::default())
+    }
+
+    /// Incrementally verify `graph` and `witnesses` under `policy`.
+    pub fn verify_with_sandbox(
+        &mut self,
+        registry: &LanguageRegistry,
+        graph: &SemanticGraph,
+        witnesses: &[Witness],
+        policy: &SandboxPolicy,
+    ) -> Result<VerificationResult, String> {
         let present_langs = self.update_present_languages(graph);
 
         let mut type_errors = Vec::new();
@@ -2004,7 +2048,7 @@ impl WarmVerifier {
                 .ts
                 .as_mut()
                 .unwrap()
-                .verify(graph, witnesses, has_ts, has_svelte)?;
+                .verify(graph, witnesses, has_ts, has_svelte, policy)?;
             type_errors.extend(res.type_errors);
             witness_results.extend(res.witness_results);
             proj_ms += res.timings.projection_ms;
@@ -2024,7 +2068,7 @@ impl WarmVerifier {
             if needs_rebuild {
                 self.rust = Some(RustWarmState::create(graph)?);
             }
-            let res = self.rust.as_mut().unwrap().verify(graph, witnesses)?;
+            let res = self.rust.as_mut().unwrap().verify(graph, witnesses, policy)?;
             type_errors.extend(res.type_errors);
             witness_results.extend(res.witness_results);
             proj_ms += res.timings.projection_ms;
@@ -2044,7 +2088,11 @@ impl WarmVerifier {
             if needs_rebuild {
                 self.python = Some(PyWarmState::create(graph)?);
             }
-            let res = self.python.as_mut().unwrap().verify(graph, witnesses)?;
+            let res = self
+                .python
+                .as_mut()
+                .unwrap()
+                .verify(graph, witnesses, policy)?;
             type_errors.extend(res.type_errors);
             witness_results.extend(res.witness_results);
             proj_ms += res.timings.projection_ms;
@@ -2060,7 +2108,7 @@ impl WarmVerifier {
                 continue;
             }
             if let Ok(adapter) = registry.get_adapter(&lang) {
-                let res = adapter.verify(graph, witnesses)?;
+                let res = adapter.verify_with_sandbox(graph, witnesses, policy)?;
                 type_errors.extend(res.type_errors);
                 witness_results.extend(res.witness_results);
                 proj_ms += res.timings.projection_ms;
@@ -2070,6 +2118,7 @@ impl WarmVerifier {
             }
         }
 
+        let sandbox = aggregate_sandbox_telemetry(&witness_results);
         let ok = type_errors.is_empty() && witness_results.iter().all(|w| w.passed);
         Ok(VerificationResult {
             ok,
@@ -2082,6 +2131,7 @@ impl WarmVerifier {
                 total_ms,
                 ..VerificationTimings::default()
             },
+            sandbox,
         })
     }
 
@@ -2096,6 +2146,33 @@ impl WarmVerifier {
         graph: &SemanticGraph,
         witnesses: &[Witness],
         cache: &VerificationCache,
+    ) -> Result<VerificationResult, String> {
+        self.verify_cached_with_sandbox(
+            registry,
+            base,
+            base_known_clean,
+            graph,
+            witnesses,
+            cache,
+            &SandboxPolicy::default(),
+        )
+    }
+
+    /// Verify `graph` and `witnesses` under `policy` using the content-addressed
+    /// [`VerificationCache`] with warm incremental fallback on misses.
+    ///
+    /// Unsandboxed or network-enabled witness runs bypass the witness cache per the determinism
+    /// tier boundary while deterministic static typechecks continue to reuse cache entries.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_cached_with_sandbox(
+        &mut self,
+        registry: &LanguageRegistry,
+        base: Option<&SemanticGraph>,
+        base_known_clean: bool,
+        graph: &SemanticGraph,
+        witnesses: &[Witness],
+        cache: &VerificationCache,
+        policy: &SandboxPolicy,
     ) -> Result<VerificationResult, String> {
         let t_all = Instant::now();
         let present_langs = self.update_present_languages(graph);
@@ -2131,7 +2208,7 @@ impl WarmVerifier {
                         .ts
                         .as_mut()
                         .unwrap()
-                        .verify(graph, &[], has_ts, has_svelte)?;
+                        .verify(graph, &[], has_ts, has_svelte, policy)?;
                     Ok((res.type_errors, res.timings.projection_ms, res.timings.typecheck_ms))
                 },
             )?;
@@ -2152,13 +2229,14 @@ impl WarmVerifier {
                         witnesses,
                         &cfg_digest,
                         salt.as_deref(),
+                        policy,
                         |missed| {
                             self.ensure_ts_state(graph)?;
                             let (res, p, w) = self
                                 .ts
                                 .as_mut()
                                 .unwrap()
-                                .verify_witnesses_only(graph, missed, "ts", has_svelte)?;
+                                .verify_witnesses_only(graph, missed, "ts", has_svelte, policy)?;
                             Ok((Vec::new(), res, p, w))
                         },
                     )?;
@@ -2177,13 +2255,16 @@ impl WarmVerifier {
                         witnesses,
                         &cfg_digest,
                         salt.as_deref(),
+                        policy,
                         |missed| {
                             self.ensure_ts_state(graph)?;
                             let (res, p, w) = self
                                 .ts
                                 .as_mut()
                                 .unwrap()
-                                .verify_witnesses_only(graph, missed, "svelte", has_svelte)?;
+                                .verify_witnesses_only(
+                                    graph, missed, "svelte", has_svelte, policy,
+                                )?;
                             Ok((Vec::new(), res, p, w))
                         },
                     )?;
@@ -2213,7 +2294,7 @@ impl WarmVerifier {
                 salt.as_deref(),
                 || {
                     self.ensure_rust_state(graph)?;
-                    let res = self.rust.as_mut().unwrap().verify(graph, &[])?;
+                    let res = self.rust.as_mut().unwrap().verify(graph, &[], policy)?;
                     Ok((res.type_errors, res.timings.projection_ms, res.timings.typecheck_ms))
                 },
             )?;
@@ -2233,12 +2314,13 @@ impl WarmVerifier {
                     witnesses,
                     &cfg_digest,
                     salt.as_deref(),
+                    policy,
                     |missed| {
                         self.ensure_rust_state(graph)?;
                         self.rust
                             .as_mut()
                             .unwrap()
-                            .verify_witnesses_only(graph, missed)
+                            .verify_witnesses_only(graph, missed, policy)
                     },
                 )?;
                 proj_ms += wit.proj_ms;
@@ -2267,7 +2349,7 @@ impl WarmVerifier {
                 salt.as_deref(),
                 || {
                     self.ensure_py_state(graph)?;
-                    let res = self.python.as_mut().unwrap().verify(graph, &[])?;
+                    let res = self.python.as_mut().unwrap().verify(graph, &[], policy)?;
                     Ok((res.type_errors, res.timings.projection_ms, res.timings.typecheck_ms))
                 },
             )?;
@@ -2287,13 +2369,14 @@ impl WarmVerifier {
                     witnesses,
                     &cfg_digest,
                     salt.as_deref(),
+                    policy,
                     |missed| {
                         self.ensure_py_state(graph)?;
                         let (res, p, w) = self
                             .python
                             .as_mut()
                             .unwrap()
-                            .verify_witnesses_only(graph, missed)?;
+                            .verify_witnesses_only(graph, missed, policy)?;
                         Ok((Vec::new(), res, p, w))
                     },
                 )?;
@@ -2318,9 +2401,13 @@ impl WarmVerifier {
                 let any_wit_net = witnesses
                     .iter()
                     .any(|w| witness_code_has_network_effect(&w.code));
-                if has_net || any_wit_net {
+                if has_net
+                    || any_wit_net
+                    || policy.unsafe_allow_unsandboxed
+                    || policy.allow_network
+                {
                     cache.record_bypass();
-                    let res = adapter.verify(graph, witnesses)?;
+                    let res = adapter.verify_with_sandbox(graph, witnesses, policy)?;
                     type_errors.extend(res.type_errors);
                     witness_results.extend(res.witness_results);
                     proj_ms += res.timings.projection_ms;
@@ -2351,7 +2438,7 @@ impl WarmVerifier {
                         witness_results.extend(wrs);
                     } else {
                         cache_misses += 1;
-                        let res = adapter.verify(graph, witnesses)?;
+                        let res = adapter.verify_with_sandbox(graph, witnesses, policy)?;
                         cache.put(
                             &key,
                             tier,
@@ -2359,6 +2446,7 @@ impl WarmVerifier {
                                 ok: res.ok,
                                 type_errors: res.type_errors.clone(),
                                 witness_results: res.witness_results.clone(),
+                                sandbox: res.sandbox.clone(),
                             },
                         );
                         type_errors.extend(res.type_errors);
@@ -2371,6 +2459,7 @@ impl WarmVerifier {
             }
         }
 
+        let sandbox = aggregate_sandbox_telemetry(&witness_results);
         let ok = type_errors.is_empty() && witness_results.iter().all(|w| w.passed);
         Ok(VerificationResult {
             ok,
@@ -2384,6 +2473,7 @@ impl WarmVerifier {
                 cache_hits,
                 cache_misses,
             },
+            sandbox,
         })
     }
 
@@ -2576,6 +2666,7 @@ fn cached_witnesses_for_lang(
     witnesses: &[Witness],
     cfg_digest: &str,
     salt: Option<&str>,
+    policy: &SandboxPolicy,
     run_missed: impl FnOnce(&[Witness]) -> Result<(Vec<String>, Vec<WitnessResult>, f64, f64), String>,
 ) -> Result<CachedWitnessOutcome, String> {
     let relevant: Vec<&Witness> = witnesses
@@ -2609,7 +2700,7 @@ fn cached_witnesses_for_lang(
         let cone = witness_subgraph_nodes(graph, w, Some(closure_langs));
         let has_net = graph.has_effect_in_subgraph(&cone, &EdgeKind::EffectNet)
             || witness_code_has_network_effect(&w.code);
-        if has_net {
+        if has_net || policy.unsafe_allow_unsandboxed || policy.allow_network {
             cache.record_bypass();
             let idx = pending_witnesses.len();
             pending_witnesses.push(w.clone());
@@ -2793,11 +2884,23 @@ impl WarmVerificationPool {
         graph: &SemanticGraph,
         witnesses: &[Witness],
     ) -> Result<VerificationResult, String> {
+        self.verify_with_sandbox(registry, scope, graph, witnesses, &SandboxPolicy::default())
+    }
+
+    /// Verify `graph` and `witnesses` under `policy` using the warm session associated with `scope`.
+    pub fn verify_with_sandbox(
+        &self,
+        registry: &LanguageRegistry,
+        scope: &str,
+        graph: &SemanticGraph,
+        witnesses: &[Witness],
+        policy: &SandboxPolicy,
+    ) -> Result<VerificationResult, String> {
         let session = self.session(scope);
         let mut guard = session
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.verify(registry, graph, witnesses)
+        guard.verify_with_sandbox(registry, graph, witnesses, policy)
     }
 
     /// Verify `graph` and `witnesses` using both `cache` and the warm session for `scope`.
@@ -2812,11 +2915,45 @@ impl WarmVerificationPool {
         witnesses: &[Witness],
         cache: &VerificationCache,
     ) -> Result<VerificationResult, String> {
+        self.verify_cached_with_sandbox(
+            registry,
+            scope,
+            base,
+            base_known_clean,
+            graph,
+            witnesses,
+            cache,
+            &SandboxPolicy::default(),
+        )
+    }
+
+    /// Verify `graph` and `witnesses` under `policy` using both `cache` and the warm session
+    /// for `scope`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_cached_with_sandbox(
+        &self,
+        registry: &LanguageRegistry,
+        scope: &str,
+        base: Option<&SemanticGraph>,
+        base_known_clean: bool,
+        graph: &SemanticGraph,
+        witnesses: &[Witness],
+        cache: &VerificationCache,
+        policy: &SandboxPolicy,
+    ) -> Result<VerificationResult, String> {
         let session = self.session(scope);
         let mut guard = session
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.verify_cached(registry, base, base_known_clean, graph, witnesses, cache)
+        guard.verify_cached_with_sandbox(
+            registry,
+            base,
+            base_known_clean,
+            graph,
+            witnesses,
+            cache,
+            policy,
+        )
     }
 
     /// Clear all pooled sessions and shut down any running compiler workers.

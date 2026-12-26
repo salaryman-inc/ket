@@ -26,3 +26,4 @@ workspace = true
 
 [target."cfg(windows)".dependencies]
 junction = "1"
+win-custody = "0.1.7"

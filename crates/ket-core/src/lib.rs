@@ -1573,6 +1573,7 @@ mod tests {
                     total_ms: 0.0,
                     ..VerificationTimings::default()
                 },
+                sandbox: None,
             }
         };
 
@@ -1980,6 +1981,7 @@ mod tests {
                 total_ms: 0.0,
                 ..VerificationTimings::default()
             },
+            sandbox: None,
         };
         let mut verified_repo = KetRepo::new(base.clone(), vec![]);
         verified_repo.pending_patches.clone_from(&patches);
