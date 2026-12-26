@@ -1,7 +1,8 @@
 use crate::merkle::{MerkleNodeMap, MerkleValue, PersistentMap};
 use crate::types::{
     Assumption, Contract, Edge, EdgeKind, GraphOp, ModuleName, NodeId, NodeKind, QueryKind,
-    SemanticNode, Witness,
+    SemanticNode, SpanBindingMode, SuperpositionVariant, SymbolRefTarget, SymbolSpanKind,
+    SymbolSpanRef, Witness,
 };
 use crate::witness::{WitnessIndex, WitnessSelection};
 use serde::ser::SerializeMap;
@@ -59,6 +60,7 @@ impl MerkleValue for SemanticNode {
         for tag in &self.contract.behavior_tags {
             feed_str(&mut h, tag);
         }
+        feed_spans(&mut h, &self.contract.signature_spans);
         feed_str(&mut h, &self.body);
         h.update((self.edges.len() as u64).to_be_bytes());
         for e in &self.edges {
@@ -71,7 +73,43 @@ impl MerkleValue for SemanticNode {
             feed_str(&mut h, &ei.clause);
             h.update([u8::from(ei.is_type_only)]);
         }
+        h.update([u8::from(self.span_indexed)]);
+        feed_spans(&mut h, &self.symbol_spans);
         h.finalize().into()
+    }
+}
+
+fn feed_spans(h: &mut Sha256, spans: &[SymbolSpanRef]) {
+    h.update((spans.len() as u64).to_be_bytes());
+    for s in spans {
+        h.update((s.start as u64).to_be_bytes());
+        h.update((s.end as u64).to_be_bytes());
+        match &s.target {
+            SymbolRefTarget::SelfDecl => h.update([0u8]),
+            SymbolRefTarget::Node { node_id } => {
+                h.update([1u8]);
+                feed_str(h, node_id);
+            }
+        }
+        h.update([symbol_span_kind_code(s.kind), span_binding_mode_code(s.binding_mode)]);
+    }
+}
+
+const fn symbol_span_kind_code(kind: SymbolSpanKind) -> u8 {
+    match kind {
+        SymbolSpanKind::Declaration => 0,
+        SymbolSpanKind::Reference => 1,
+        SymbolSpanKind::TypeReference => 2,
+        SymbolSpanKind::ShorthandProperty => 3,
+        SymbolSpanKind::MarkupExpression => 4,
+    }
+}
+
+const fn span_binding_mode_code(mode: SpanBindingMode) -> u8 {
+    match mode {
+        SpanBindingMode::Direct => 0,
+        SpanBindingMode::ShorthandExpand => 1,
+        SpanBindingMode::QualifiedSegment => 2,
     }
 }
 
@@ -93,11 +131,20 @@ const fn edge_kind_code(kind: &EdgeKind) -> u8 {
 pub fn hash_contract(contract: &Contract) -> String {
     let mut tags = contract.behavior_tags.clone();
     tags.sort();
-    let canonical = serde_json::json!({
-        "signature": contract.signature.trim(),
-        "behaviorTags": tags,
-    })
-    .to_string();
+    let canonical = if contract.signature_spans.is_empty() {
+        serde_json::json!({
+            "signature": contract.signature.trim(),
+            "behaviorTags": tags,
+        })
+        .to_string()
+    } else {
+        serde_json::json!({
+            "signature": contract.signature.trim(),
+            "behaviorTags": tags,
+            "signatureSpans": &contract.signature_spans,
+        })
+        .to_string()
+    };
     let mut hasher = Sha384::new();
     hasher.update(canonical.as_bytes());
     hex::encode(hasher.finalize())
@@ -172,7 +219,7 @@ pub(crate) fn has_any_template_ref(code: &str) -> bool {
     false
 }
 
-/// Extract all `@{nodeId}` references from template code (skipping `@{self}` and escaped `@@{`).
+/// Extract all `@{nodeId}` references from legacy template code (skipping `@{self}` and escaped `@@{`).
 pub fn extract_template_refs(code: &str) -> Vec<NodeId> {
     let mut refs = BTreeSet::new();
     visit_template_refs(code, |token| {
@@ -181,7 +228,338 @@ pub fn extract_template_refs(code: &str) -> Vec<NodeId> {
     refs.into_iter().collect()
 }
 
-/// Resolve `@{self}` and `@{nodeId}` tokens back to concrete symbol names and unescape `@@{` -> `@{`.
+/// Visit every external `NodeId` referenced by a body (via `spans` when span-indexed, or legacy `@{nodeId}` otherwise).
+pub(crate) fn visit_body_refs<'a>(
+    body: &'a str,
+    spans: Option<&'a [SymbolSpanRef]>,
+    span_indexed: bool,
+    mut f: impl FnMut(&'a str),
+) {
+    if let Some(span_list) = spans {
+        if span_indexed || !span_list.is_empty() {
+            for s in span_list {
+                if let Some(id) = s.target_node_id() {
+                    f(id);
+                }
+            }
+            return;
+        }
+    } else if span_indexed {
+        return;
+    }
+    visit_template_refs(body, f);
+}
+
+/// Visit every external `NodeId` referenced by a `SemanticNode`'s body (span-indexed or legacy template).
+pub(crate) fn visit_node_refs<'a>(node: &'a SemanticNode, f: impl FnMut(&'a str)) {
+    visit_body_refs(&node.body, Some(&node.symbol_spans), node.span_indexed, f);
+}
+
+pub(crate) fn has_any_body_ref(
+    body: &str,
+    spans: Option<&[SymbolSpanRef]>,
+    span_indexed: bool,
+) -> bool {
+    if let Some(span_list) = spans {
+        if span_indexed || !span_list.is_empty() {
+            return span_list.iter().any(|s| s.target_node_id().is_some());
+        }
+    } else if span_indexed {
+        return false;
+    }
+    has_any_template_ref(body)
+}
+
+/// Extract all unique referenced `NodeId`s from a slice of `SymbolSpanRef`s.
+pub fn extract_span_refs(spans: &[SymbolSpanRef]) -> Vec<NodeId> {
+    let mut refs = BTreeSet::new();
+    for s in spans {
+        if let Some(id) = s.target_node_id() {
+            refs.insert(id.to_string());
+        }
+    }
+    refs.into_iter().collect()
+}
+
+/// Extract all unique referenced `NodeId`s from a `SemanticNode` body (span-indexed or legacy).
+pub fn extract_node_refs(node: &SemanticNode) -> Vec<NodeId> {
+    if node.is_span_indexed() {
+        extract_span_refs(&node.symbol_spans)
+    } else {
+        extract_template_refs(&node.body)
+    }
+}
+
+/// Extract all unique referenced `NodeId`s from a `Contract` signature (span-indexed or legacy).
+pub fn extract_contract_refs(contract: &Contract, span_indexed: bool) -> Vec<NodeId> {
+    if span_indexed || !contract.signature_spans.is_empty() {
+        extract_span_refs(&contract.signature_spans)
+    } else {
+        extract_template_refs(&contract.signature)
+    }
+}
+
+/// Normalize all `SelfDecl` spans (or legacy `@{self}` tokens) to a canonical placeholder
+/// so rename/move identity matchers compare body/signature structure independently of symbol names.
+pub fn normalize_self_spans(text: &str, spans: &[SymbolSpanRef], span_indexed: bool) -> String {
+    if !span_indexed && spans.is_empty() {
+        return text.replace("@{self}", "__ket_self__");
+    }
+    let mut self_spans: Vec<(usize, usize)> = spans
+        .iter()
+        .filter(|s| s.target == SymbolRefTarget::SelfDecl && s.start < s.end && s.end <= text.len())
+        .map(|s| (s.start, s.end))
+        .collect();
+    if self_spans.is_empty() {
+        return text.to_string();
+    }
+    self_spans.sort_by_key(|&(s, e)| (s, e));
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut cursor = 0usize;
+    for (s, e) in self_spans {
+        if s < cursor || !text.is_char_boundary(s) || !text.is_char_boundary(e) {
+            continue;
+        }
+        out.push_str(&text[cursor..s]);
+        out.push_str("__ket_self__");
+        cursor = e;
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+/// Remap `SymbolRefTarget::Node` IDs in-place using `id_map`.
+pub fn remap_symbol_spans(spans: &mut [SymbolSpanRef], id_map: &BTreeMap<NodeId, NodeId>) {
+    for span in spans {
+        if let SymbolRefTarget::Node { node_id } = &mut span.target {
+            if let Some(stable) = id_map.get(node_id.as_str()) {
+                node_id.clone_from(stable);
+            }
+        }
+    }
+}
+
+/// Normalize whitespace runs in `src` to single spaces while remapping every span inside `0..src.len()`
+/// to its exact byte range in the normalized output.
+pub fn normalize_ws_with_spans(src: &str, spans: &[SymbolSpanRef]) -> (String, Vec<SymbolSpanRef>) {
+    let len = src.len();
+    let mut byte_map = vec![0usize; len + 1];
+    let mut out = String::with_capacity(len);
+    let mut in_word = false;
+    let mut pending_space = false;
+
+    for (idx, ch) in src.char_indices() {
+        if ch.is_whitespace() {
+            byte_map[idx] = out.len();
+            if in_word {
+                pending_space = true;
+                in_word = false;
+            }
+        } else {
+            if pending_space {
+                out.push(' ');
+                pending_space = false;
+            }
+            let out_start = out.len();
+            out.push(ch);
+            let out_end = out.len();
+            for slot in &mut byte_map[idx..idx + ch.len_utf8()] {
+                *slot = out_start;
+            }
+            byte_map[idx + ch.len_utf8()] = out_end;
+            in_word = true;
+        }
+    }
+    byte_map[len] = out.len();
+
+    let mut mapped = Vec::with_capacity(spans.len());
+    for span in spans {
+        if span.end <= len && span.start < span.end {
+            let ns = byte_map[span.start];
+            let ne = byte_map[span.end];
+            if ns < ne && ne <= out.len() && out.is_char_boundary(ns) && out.is_char_boundary(ne) {
+                let mut cloned = span.clone();
+                cloned.start = ns;
+                cloned.end = ne;
+                mapped.push(cloned);
+            }
+        }
+    }
+    (out, mapped)
+}
+
+/// Render lossless source text by applying typed `SymbolSpanRef` projections against `graph`.
+///
+/// Untouched spans (where the resolved name equals `&code[start..end]`) incur zero mutation so
+/// original source bytes, inline comments, formatting, and literal `@{...}` text round-trip
+/// byte-for-byte.
+pub fn render_span_indexed(
+    code: &str,
+    spans: &[SymbolSpanRef],
+    graph: &SemanticGraph,
+    self_name: Option<&str>,
+) -> Result<String, String> {
+    if spans.is_empty() {
+        return Ok(code.to_string());
+    }
+
+    let mut ordered: Vec<&SymbolSpanRef> = spans.iter().collect();
+    ordered.sort_by_key(|s| (s.start, s.end));
+
+    let mut resolved_targets: Vec<(&SymbolSpanRef, &str)> = Vec::with_capacity(ordered.len());
+    let mut any_changed = false;
+    let mut prev_end = 0usize;
+
+    for span in ordered {
+        if span.start > span.end
+            || span.end > code.len()
+            || !code.is_char_boundary(span.start)
+            || !code.is_char_boundary(span.end)
+        {
+            return Err(format!(
+                "Invalid symbol span {}..{} for body of length {}",
+                span.start,
+                span.end,
+                code.len()
+            ));
+        }
+        if span.start < prev_end {
+            continue;
+        }
+        prev_end = span.end;
+
+        let target_name = match &span.target {
+            SymbolRefTarget::SelfDecl => {
+                self_name.ok_or_else(|| "SelfDecl span used outside a node body".to_string())?
+            }
+            SymbolRefTarget::Node { node_id } => {
+                let target = graph.get_node(node_id).ok_or_else(|| {
+                    format!("Dangling symbol reference {node_id} during projection")
+                })?;
+                target.name.as_str()
+            }
+        };
+
+        if &code[span.start..span.end] != target_name {
+            any_changed = true;
+        }
+        resolved_targets.push((span, target_name));
+    }
+
+    if !any_changed {
+        return Ok(code.to_string());
+    }
+
+    let mut out = String::with_capacity(code.len() + 16);
+    let mut cursor = 0usize;
+    for (span, target_name) in resolved_targets {
+        out.push_str(&code[cursor..span.start]);
+        let orig = &code[span.start..span.end];
+        match span.binding_mode {
+            SpanBindingMode::ShorthandExpand if orig != target_name => {
+                out.push_str(orig);
+                out.push_str(": ");
+                out.push_str(target_name);
+            }
+            SpanBindingMode::Direct
+            | SpanBindingMode::ShorthandExpand
+            | SpanBindingMode::QualifiedSegment => {
+                out.push_str(target_name);
+            }
+        }
+        cursor = span.end;
+    }
+    out.push_str(&code[cursor..]);
+    Ok(out)
+}
+
+/// Project a `SemanticNode`'s body using span-indexed projection (or legacy `@{...}` fallback).
+pub fn render_node_body(node: &SemanticNode, graph: &SemanticGraph) -> Result<String, String> {
+    if node.is_span_indexed() {
+        render_span_indexed(&node.body, &node.symbol_spans, graph, Some(&node.name))
+    } else {
+        resolve_template(&node.body, graph, Some(node))
+    }
+}
+
+/// Project a `Contract`'s signature using `signature_spans` when present (or legacy fallback).
+pub fn render_contract_signature(
+    contract: &Contract,
+    graph: &SemanticGraph,
+    self_node: Option<&SemanticNode>,
+) -> Result<String, String> {
+    if !contract.signature_spans.is_empty() {
+        render_span_indexed(
+            &contract.signature,
+            &contract.signature_spans,
+            graph,
+            self_node.map(|n| n.name.as_str()),
+        )
+    } else if self_node.is_some_and(SemanticNode::is_span_indexed) {
+        Ok(contract.signature.clone())
+    } else {
+        resolve_template(&contract.signature, graph, self_node)
+    }
+}
+
+/// Project a `Contract`'s signature with `SelfDecl` normalized to `self_placeholder` for rename-invariant comparison.
+pub fn render_contract_signature_normalized(
+    contract: &Contract,
+    graph: &SemanticGraph,
+    self_placeholder: &str,
+    span_indexed: bool,
+) -> Result<String, String> {
+    if !contract.signature_spans.is_empty() {
+        render_span_indexed(
+            &contract.signature,
+            &contract.signature_spans,
+            graph,
+            Some(self_placeholder),
+        )
+    } else if span_indexed {
+        Ok(contract.signature.clone())
+    } else {
+        let mut dummy = SemanticNode {
+            id: String::new(),
+            module: String::new(),
+            kind: NodeKind::Function,
+            name: self_placeholder.to_string(),
+            language: String::new(),
+            file_path: None,
+            directive: None,
+            order_rank: None,
+            leading_trivia: None,
+            previous_names: Vec::new(),
+            exported: false,
+            is_default_export: false,
+            contract: Contract::default(),
+            body: String::new(),
+            edges: Vec::new(),
+            external_imports: Vec::new(),
+            symbol_spans: Vec::new(),
+            span_indexed: false,
+        };
+        dummy.name = self_placeholder.to_string();
+        resolve_template(&contract.signature, graph, Some(&dummy))
+    }
+}
+
+/// Project a `SuperpositionVariant`'s body against `graph` and `base`.
+pub fn render_variant_body(
+    variant: &SuperpositionVariant,
+    graph: &SemanticGraph,
+    base: &SemanticNode,
+) -> Result<String, String> {
+    if let Some(spans) = &variant.symbol_spans {
+        render_span_indexed(&variant.body, spans, graph, Some(&base.name))
+    } else if base.is_span_indexed() && !has_any_template_ref(&variant.body) && !variant.body.contains("@{self}") {
+        Ok(variant.body.clone())
+    } else {
+        resolve_template(&variant.body, graph, Some(base))
+    }
+}
+
+/// Resolve legacy `@{self}` and `@{nodeId}` tokens back to concrete symbol names and unescape `@@{` -> `@{`.
 pub fn resolve_template(
     code: &str,
     graph: &SemanticGraph,
@@ -357,7 +735,7 @@ impl SemanticGraph {
                     for e in &n.edges {
                         set_insert(&mut map, &e.to, &n.id);
                     }
-                    visit_template_refs(&n.body, |r| {
+                    visit_node_refs(n, |r| {
                         set_insert(&mut map, r, &n.id);
                     });
                 }
@@ -467,7 +845,7 @@ impl SemanticGraph {
         for e in &node.edges {
             set_insert(&mut self.reverse_edges, &e.to, &node.id);
         }
-        visit_template_refs(&node.body, |r| {
+        visit_node_refs(node, |r| {
             set_insert(&mut self.reverse_edges, r, &node.id);
         });
     }
@@ -478,19 +856,23 @@ impl SemanticGraph {
         for e in &node.edges {
             set_remove(&mut self.reverse_edges, &e.to, &node.id);
         }
-        visit_template_refs(&node.body, |r| {
+        visit_node_refs(node, |r| {
             set_remove(&mut self.reverse_edges, r, &node.id);
         });
     }
 
     fn update_reverse_edges_diff(&mut self, node_id: &str, old: &SemanticNode, new: &SemanticNode) {
-        if old.edges == new.edges && old.body == new.body {
+        if old.edges == new.edges
+            && old.body == new.body
+            && old.symbol_spans == new.symbol_spans
+            && old.span_indexed == new.span_indexed
+        {
             return;
         }
         if old.edges.is_empty()
             && new.edges.is_empty()
-            && !has_any_template_ref(&old.body)
-            && !has_any_template_ref(&new.body)
+            && !has_any_body_ref(&old.body, Some(&old.symbol_spans), old.span_indexed)
+            && !has_any_body_ref(&new.body, Some(&new.symbol_spans), new.span_indexed)
         {
             return;
         }
@@ -498,14 +880,14 @@ impl SemanticGraph {
         for e in &old.edges {
             old_refs.insert(e.to.as_str());
         }
-        visit_template_refs(&old.body, |r| {
+        visit_node_refs(old, |r| {
             old_refs.insert(r);
         });
         let mut new_refs: BTreeSet<&str> = BTreeSet::new();
         for e in &new.edges {
             new_refs.insert(e.to.as_str());
         }
-        visit_template_refs(&new.body, |r| {
+        visit_node_refs(new, |r| {
             new_refs.insert(r);
         });
         for removed in old_refs.difference(&new_refs) {
@@ -623,7 +1005,8 @@ impl SemanticGraph {
     }
 
     /// Compute the forward transitive dependency closure of `seeds`, including
-    /// same-module siblings, outgoing graph edges, and `@{nodeId}` template references.
+    /// same-module siblings, outgoing graph edges, span-indexed references, and
+    /// legacy `@{nodeId}` template references.
     ///
     /// Missing seed IDs remain in the returned set so [`Self::subgraph_digest`] distinguishes
     /// absent targets from present ones.
@@ -654,7 +1037,7 @@ impl SemanticGraph {
                     queue.push_back(edge.to.clone());
                 }
             }
-            visit_template_refs(&node.body, |target| {
+            visit_node_refs(node, |target| {
                 if self.get_node(target).is_some() && closure.insert(target.to_string()) {
                     queue.push_back(target.to_string());
                 }
@@ -916,6 +1299,8 @@ impl SemanticGraph {
                     body: old.body.clone(),
                     edges: old.edges.clone(),
                     external_imports: projection.external_imports.clone(),
+                    symbol_spans: old.symbol_spans.clone(),
+                    span_indexed: old.span_indexed,
                 };
                 self.insert_node_with_mode(node_id, kh, node, defer_merkle_hash);
             }
@@ -923,7 +1308,12 @@ impl SemanticGraph {
                 node_id,
                 new_body,
                 new_edges,
+                new_symbol_spans,
             } => {
+                let (symbol_spans, span_indexed) = match new_symbol_spans {
+                    Some(spans) => (spans.clone(), true),
+                    None => (Vec::new(), false),
+                };
                 let node = SemanticNode {
                     id: old.id.clone(),
                     module: old.module.clone(),
@@ -941,6 +1331,8 @@ impl SemanticGraph {
                     body: new_body.clone(),
                     edges: new_edges.clone(),
                     external_imports: old.external_imports.clone(),
+                    symbol_spans,
+                    span_indexed,
                 };
                 self.update_reverse_edges_diff(node_id, old, &node);
                 self.insert_node_with_mode(node_id, kh, node, defer_merkle_hash);
@@ -950,7 +1342,12 @@ impl SemanticGraph {
                 new_contract,
                 new_body,
                 new_edges,
+                new_symbol_spans,
             } => {
+                let (symbol_spans, span_indexed) = match new_symbol_spans {
+                    Some(spans) => (spans.clone(), true),
+                    None => (Vec::new(), false),
+                };
                 let node = SemanticNode {
                     id: old.id.clone(),
                     module: old.module.clone(),
@@ -968,6 +1365,8 @@ impl SemanticGraph {
                     body: new_body.clone(),
                     edges: new_edges.clone(),
                     external_imports: old.external_imports.clone(),
+                    symbol_spans,
+                    span_indexed,
                 };
                 self.update_reverse_edges_diff(node_id, old, &node);
                 self.insert_node_with_mode(node_id, kh, node, defer_merkle_hash);
@@ -1077,6 +1476,7 @@ impl SemanticGraph {
                 unified_contract,
                 unified_body,
                 unified_edges,
+                unified_symbol_spans,
                 ..
             } => {
                 let kh = MerkleNodeMap::<SemanticNode>::key_hash(node_id);
@@ -1084,6 +1484,10 @@ impl SemanticGraph {
                     .nodes
                     .get_arc_with_hash(node_id, &kh)
                     .ok_or_else(|| format!("ResolveSuperposition on missing node {node_id}"))?;
+                let (symbol_spans, span_indexed) = match unified_symbol_spans {
+                    Some(spans) => (spans.clone(), true),
+                    None => (Vec::new(), false),
+                };
                 let node = SemanticNode {
                     id: old.id.clone(),
                     module: old.module.clone(),
@@ -1101,6 +1505,8 @@ impl SemanticGraph {
                     body: unified_body.clone(),
                     edges: unified_edges.clone(),
                     external_imports: old.external_imports.clone(),
+                    symbol_spans,
+                    span_indexed,
                 };
                 self.update_reverse_edges_diff(node_id, &old, &node);
                 self.insert_node_with_mode(node_id, kh, node, defer_merkle_hash);

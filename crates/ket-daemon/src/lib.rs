@@ -1508,10 +1508,13 @@ mod tests {
                 contract: ket_core::Contract {
                     signature: format!("export function f_{i}(): number"),
                     behavior_tags: vec![],
+                    signature_spans: vec![],
                 },
                 body: format!("export function @{{self}}(): number {{ return {i}; }}"),
                 edges: vec![],
                 external_imports: vec![],
+                symbol_spans: vec![],
+                span_indexed: false,
             });
         }
         let graph = SemanticGraph::new(nodes);
@@ -2144,10 +2147,13 @@ mod tests {
                             contract: ket_core::Contract {
                                 signature: "pub fn f0() -> usize".into(),
                                 behavior_tags: vec![],
+                                signature_spans: vec![],
                             },
                             body: "pub fn @{self}() -> usize { 0 }".into(),
                             edges: vec![],
                             external_imports: vec![],
+                            symbol_spans: vec![],
+                            span_indexed: false,
                         },
                     }
                 } else {
@@ -2155,6 +2161,7 @@ mod tests {
                         node_id: "f0".into(),
                         new_body: format!("pub fn @{{self}}() -> usize {{ {i} }}"),
                         new_edges: vec![],
+                        new_symbol_spans: None,
                     }
                 };
                 let mut p = ket_core::CausalPatch {
@@ -2264,10 +2271,13 @@ mod tests {
                 contract: Contract {
                     signature: format!("export function f_{i}(): number"),
                     behavior_tags: vec![],
+                    signature_spans: vec![],
                 },
                 body: format!("export function @{{self}}(): number {{ return {i}; }}"),
                 edges: vec![],
                 external_imports: vec![],
+                symbol_spans: vec![],
+                span_indexed: false,
             });
         }
         let binary_payload = vec![0x00, 0xff, 0x13, 0x37, 0x42];
@@ -2315,10 +2325,13 @@ mod tests {
             contract: Contract {
                 signature: "export function f_new(): number".into(),
                 behavior_tags: vec![],
+                signature_spans: vec![],
             },
             body: "export function @{self}(): number { return 777; }".into(),
             edges: vec![],
             external_imports: vec![],
+            symbol_spans: vec![],
+            span_indexed: false,
         });
         let (s2, cp2) = store
             .write_incremental_checkpoint_with_limit("F2", 2, 2, &g1, "F1", &cp1, &g2, 3)

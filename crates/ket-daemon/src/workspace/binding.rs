@@ -1,8 +1,9 @@
 //! Minimal, frontier-validated binding context construction for local agent signing.
 
 use ket_core::{
-    extract_template_refs, Assumption, BindingContext, BindingContextCacheHint, BindingSymbolStub,
-    EdgeKind, GraphOp, NodeId, NodeKind, SemanticGraph, BINDING_CONTEXT_VERSION,
+    extract_contract_refs, extract_span_refs, extract_template_refs, Assumption, BindingContext,
+    BindingContextCacheHint, BindingSymbolStub, Contract, EdgeKind, GraphOp, NodeId, NodeKind,
+    SemanticGraph, SymbolSpanRef, BINDING_CONTEXT_VERSION,
 };
 use ket_lang::BoundSymbol;
 use serde_json::Value;
@@ -43,20 +44,33 @@ fn python_import_modules(code: &str) -> Vec<String> {
     modules
 }
 
-fn collect_template_and_edge_stubs(
+fn collect_symbol_and_edge_stubs(
     graph: &SemanticGraph,
     body: &str,
-    signature: Option<&str>,
+    spans: Option<&[SymbolSpanRef]>,
+    span_indexed: bool,
+    contract: Option<&Contract>,
     edges: &[ket_core::Edge],
     stub_ids: &mut BTreeSet<NodeId>,
 ) {
-    for ref_id in extract_template_refs(body) {
+    let body_refs = if let Some(s) = spans {
+        if span_indexed || !s.is_empty() {
+            extract_span_refs(s)
+        } else {
+            extract_template_refs(body)
+        }
+    } else if span_indexed {
+        Vec::new()
+    } else {
+        extract_template_refs(body)
+    };
+    for ref_id in body_refs {
         if graph.get_node(&ref_id).is_some() {
             stub_ids.insert(ref_id);
         }
     }
-    if let Some(sig) = signature {
-        for ref_id in extract_template_refs(sig) {
+    if let Some(c) = contract {
+        for ref_id in extract_contract_refs(c, span_indexed) {
             if graph.get_node(&ref_id).is_some() {
                 stub_ids.insert(ref_id);
             }
@@ -100,17 +114,27 @@ pub(super) fn build_binding_context(
                 node_id,
                 new_body,
                 new_edges,
+                new_symbol_spans,
             } => {
                 if graph.get_node(node_id).is_some() {
                     target_ids.insert(node_id.clone());
                 }
-                collect_template_and_edge_stubs(graph, new_body, None, new_edges, &mut stub_ids);
+                collect_symbol_and_edge_stubs(
+                    graph,
+                    new_body,
+                    new_symbol_spans.as_deref(),
+                    new_symbol_spans.is_some(),
+                    None,
+                    new_edges,
+                    &mut stub_ids,
+                );
             }
             GraphOp::ChangeContract {
                 node_id,
                 new_contract,
                 new_body,
                 new_edges,
+                new_symbol_spans,
             } => {
                 if let Some(node) = graph.get_node(node_id) {
                     if node.kind == NodeKind::TauriCommand {
@@ -119,10 +143,12 @@ pub(super) fn build_binding_context(
                         target_ids.insert(node_id.clone());
                     }
                 }
-                collect_template_and_edge_stubs(
+                collect_symbol_and_edge_stubs(
                     graph,
                     new_body,
-                    Some(&new_contract.signature),
+                    new_symbol_spans.as_deref(),
+                    new_symbol_spans.is_some(),
+                    Some(new_contract),
                     new_edges,
                     &mut stub_ids,
                 );
@@ -141,15 +167,18 @@ pub(super) fn build_binding_context(
                 unified_contract,
                 unified_body,
                 unified_edges,
+                unified_symbol_spans,
                 ..
             } => {
                 if graph.get_node(node_id).is_some() {
                     target_ids.insert(node_id.clone());
                 }
-                collect_template_and_edge_stubs(
+                collect_symbol_and_edge_stubs(
                     graph,
                     unified_body,
-                    Some(&unified_contract.signature),
+                    unified_symbol_spans.as_deref(),
+                    unified_symbol_spans.is_some(),
+                    Some(unified_contract),
                     unified_edges,
                     &mut stub_ids,
                 );
@@ -169,10 +198,12 @@ pub(super) fn build_binding_context(
                 {
                     stub_ids.insert(sibling.id.clone());
                 }
-                collect_template_and_edge_stubs(
+                collect_symbol_and_edge_stubs(
                     graph,
                     &node.body,
-                    Some(&node.contract.signature),
+                    Some(&node.symbol_spans),
+                    node.is_span_indexed(),
+                    Some(&node.contract),
                     &node.edges,
                     &mut stub_ids,
                 );
@@ -205,7 +236,7 @@ pub(super) fn build_binding_context(
 
     for tid in &target_ids {
         if let Some(node) = graph.get_node(tid) {
-            for ref_id in extract_template_refs(&node.contract.signature) {
+            for ref_id in extract_contract_refs(&node.contract, node.is_span_indexed()) {
                 if graph.get_node(&ref_id).is_some() {
                     stub_ids.insert(ref_id);
                 }

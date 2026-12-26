@@ -23,8 +23,11 @@ pub use finality::{
     NarrativeEntry, NarrativeLedger,
 };
 pub use graph::{
-    extract_template_refs, format_contract_summary, hash_body, hash_contract, resolve_template,
-    SemanticGraph,
+    extract_contract_refs, extract_node_refs, extract_span_refs, extract_template_refs,
+    format_contract_summary, hash_body, hash_contract, normalize_self_spans,
+    normalize_ws_with_spans, remap_symbol_spans, render_contract_signature,
+    render_contract_signature_normalized, render_node_body, render_span_indexed,
+    render_variant_body, resolve_template, SemanticGraph,
 };
 pub use merkle::{MerkleNodeMap, MerkleValue, PersistentMap};
 pub use migration::{BilingualMigrationTracker, BilingualNode, MigrationStatus};
@@ -57,10 +60,13 @@ mod tests {
             contract: Contract {
                 signature: format!("export function {name}()"),
                 behavior_tags: vec![],
+                signature_spans: vec![],
             },
             body: body.to_string(),
             edges: vec![],
             external_imports: vec![],
+            symbol_spans: vec![],
+            span_indexed: false,
         }
     }
 
@@ -107,6 +113,7 @@ mod tests {
                 node_id: "fn_tax".to_string(),
                 new_body: "export function @{self}(x: number) { return x * 0.10; }".to_string(),
                 new_edges: vec![],
+                new_symbol_spans: None,
             }],
         );
         let ab = apply_patch_set(&base, &[p_rename.clone(), p_body.clone()]);
@@ -135,6 +142,7 @@ mod tests {
                 node_id: "fn_tax".to_string(),
                 new_body: "export function @{self}(x: number) { return x * 0.09; }".to_string(),
                 new_edges: vec![],
+                new_symbol_spans: None,
             }],
         ));
         repo.submit_patch(make_patch(
@@ -144,6 +152,7 @@ mod tests {
                 node_id: "fn_tax".to_string(),
                 new_body: "export function @{self}(x: number) { return x * 0.12; }".to_string(),
                 new_edges: vec![],
+                new_symbol_spans: None,
             }],
         ));
 
@@ -159,10 +168,12 @@ mod tests {
                 unified_contract: Contract {
                     signature: "export function computeTax()".to_string(),
                     behavior_tags: vec!["unified".to_string()],
+                signature_spans: vec![],
                 },
                 unified_body: "export function @{self}(x: number) { return x * 0.105; }".to_string(),
                 unified_edges: vec![],
                 supersedes: vec!["p1".to_string(), "p2".to_string()],
+                unified_symbol_spans: None,
             }],
         ));
         let resolved_report = repo.solve(None);
@@ -300,6 +311,7 @@ mod tests {
                             node_id: nid.to_string(),
                             new_body: b.to_string(),
                             new_edges: vec![],
+                new_symbol_spans: None,
                         },
                     ),
                     3 => (
@@ -309,9 +321,11 @@ mod tests {
                             new_contract: Contract {
                                 signature: nm.to_string(),
                                 behavior_tags: vec![],
+                signature_spans: vec![],
                             },
                             new_body: b.to_string(),
                             new_edges: vec![],
+                new_symbol_spans: None,
                         },
                     ),
                     4 => (
@@ -345,10 +359,12 @@ mod tests {
                             unified_contract: Contract {
                                 signature: nm.to_string(),
                                 behavior_tags: vec![],
+                signature_spans: vec![],
                             },
                             unified_body: b.to_string(),
                             unified_edges: vec![],
                             supersedes: vec![],
+                unified_symbol_spans: None,
                         },
                     ),
                 }
@@ -478,25 +494,30 @@ mod tests {
                     node_id: "n1".to_string(),
                     new_body: new_body.to_string(),
                     new_edges: vec![],
+                new_symbol_spans: None,
                 },
                 "ChangeContract" => GraphOp::ChangeContract {
                     node_id: "n1".to_string(),
                     new_contract: Contract {
                         signature: new_sig.clone(),
                         behavior_tags: vec![],
+                signature_spans: vec![],
                     },
                     new_body: new_body.to_string(),
                     new_edges: vec![],
+                new_symbol_spans: None,
                 },
                 _ => GraphOp::ResolveSuperposition {
                     node_id: "n1".to_string(),
                     unified_contract: Contract {
                         signature: new_sig.clone(),
                         behavior_tags: vec![],
+                signature_spans: vec![],
                     },
                     unified_body: new_body.to_string(),
                     unified_edges: vec![],
                     supersedes: vec![],
+                unified_symbol_spans: None,
                 },
             };
             let write_spec = if write_tag == "MutateBody" {
@@ -540,6 +561,7 @@ mod tests {
                         node_id: "n2".to_string(),
                         new_body: new_body.to_string(),
                         new_edges: vec![],
+                new_symbol_spans: None,
                     }],
                 ),
             ];
@@ -652,6 +674,7 @@ mod tests {
                         node_id: "fn_5000".to_string(),
                         new_body: "export function @{self}(x: number) { return x + 2; }".to_string(),
                         new_edges: vec![],
+                new_symbol_spans: None,
                     }],
                 ),
             ],
@@ -722,16 +745,19 @@ mod tests {
             node_id: "x".to_string(),
             new_body: "1".to_string(),
             new_edges: vec![],
+                new_symbol_spans: None,
         };
         let mutate_y_nine = GraphOp::MutateBody {
             node_id: "y".to_string(),
             new_body: "9".to_string(),
             new_edges: vec![],
+                new_symbol_spans: None,
         };
         let mutate_x_two = GraphOp::MutateBody {
             node_id: "x".to_string(),
             new_body: "2".to_string(),
             new_edges: vec![],
+                new_symbol_spans: None,
         };
         let resolve_x = GraphOp::ResolveSuperposition {
             node_id: "x".to_string(),
@@ -739,11 +765,13 @@ mod tests {
             unified_body: "3".to_string(),
             unified_edges: vec![],
             supersedes: vec!["A".to_string(), "B".to_string()],
+                unified_symbol_spans: None,
         };
         let concurrent_x = GraphOp::MutateBody {
             node_id: "x".to_string(),
             new_body: "4".to_string(),
             new_edges: vec![],
+                new_symbol_spans: None,
         };
 
         assert_eq!(
@@ -874,9 +902,11 @@ mod tests {
                 new_contract: Contract {
                     signature: "() => string".to_string(),
                     behavior_tags: vec![],
+                signature_spans: vec![],
                 },
                 new_body: "'1'".to_string(),
                 new_edges: vec![],
+                new_symbol_spans: None,
             }],
         );
         let mut patch_b = make_patch(
@@ -886,6 +916,7 @@ mod tests {
                 node_id: "y".to_string(),
                 new_body: "3".to_string(),
                 new_edges: vec![],
+                new_symbol_spans: None,
             }],
         );
         patch_b.assumes.push(base.assume_contract("x").unwrap());
@@ -937,6 +968,7 @@ mod tests {
                 node_id: "fn_a".to_string(),
                 new_body: "export function @{self}() { return @{fn_x}(); }".to_string(),
                 new_edges: vec![],
+                new_symbol_spans: None,
             }],
         );
         let mut dep_repo = KetRepo::new(dep_base, vec![]);
@@ -958,6 +990,7 @@ mod tests {
                 node_id: "summary".to_string(),
                 new_body: "empty".to_string(),
                 new_edges: vec![],
+                new_symbol_spans: None,
             }],
         );
         reader
@@ -1010,6 +1043,7 @@ mod tests {
                     to: "fn_helper".to_string(),
                     kind: EdgeKind::Calls,
                 }],
+                new_symbol_spans: None,
             }],
         ));
         let report = repo.solve(None);
@@ -1036,6 +1070,7 @@ mod tests {
                 node_id: "fn_a".to_string(),
                 new_body: "2".to_string(),
                 new_edges: vec![],
+                new_symbol_spans: None,
             }],
         );
         p1.assumes.push(util_assumption.clone());
@@ -1046,6 +1081,7 @@ mod tests {
                 node_id: "fn_a".to_string(),
                 new_body: "3".to_string(),
                 new_edges: vec![],
+                new_symbol_spans: None,
             }],
         );
         let mut p3 = make_patch(
@@ -1055,6 +1091,7 @@ mod tests {
                 node_id: "fn_b".to_string(),
                 new_body: "4".to_string(),
                 new_edges: vec![],
+                new_symbol_spans: None,
             }],
         );
         p3.assumes.push(util_assumption);
@@ -1109,6 +1146,7 @@ mod tests {
                 node_id: "fn_a".to_string(),
                 new_body: "2".to_string(),
                 new_edges: vec![],
+                new_symbol_spans: None,
             }],
         ));
         assert_eq!(repo.solve(None).new_frontier, "F1");
@@ -1120,6 +1158,7 @@ mod tests {
                 node_id: "fn_a".to_string(),
                 new_body: "3".to_string(),
                 new_edges: vec![],
+                new_symbol_spans: None,
             }],
         );
         repo.submit_patch(stale);
@@ -1136,6 +1175,7 @@ mod tests {
                 node_id: "fn_a".to_string(),
                 new_body: "3".to_string(),
                 new_edges: vec![],
+                new_symbol_spans: None,
             }],
         );
         deliberate.base_frontier = "F1".to_string();
@@ -1152,9 +1192,11 @@ mod tests {
                 new_contract: Contract {
                     signature: "export function a(x: number)".to_string(),
                     behavior_tags: vec![],
+                signature_spans: vec![],
                 },
                 new_body: "4".to_string(),
                 new_edges: vec![],
+                new_symbol_spans: None,
             }],
         );
         contract_break.base_frontier = "F2".to_string();
@@ -1168,6 +1210,7 @@ mod tests {
                 node_id: "fn_b".to_string(),
                 new_body: "calls a()".to_string(),
                 new_edges: vec![],
+                new_symbol_spans: None,
             }],
         );
         stale_reader.base_frontier = "F2".to_string();
@@ -1191,6 +1234,7 @@ mod tests {
                     node_id: "fn_a".to_string(),
                     new_body: "2".to_string(),
                     new_edges: vec![],
+                new_symbol_spans: None,
                 }],
             ),
         )
@@ -1204,6 +1248,7 @@ mod tests {
                     node_id: "fn_a".to_string(),
                     new_body: "3".to_string(),
                     new_edges: vec![],
+                new_symbol_spans: None,
                 }],
             ),
         )
@@ -1246,6 +1291,7 @@ mod tests {
                     node_id: "fn_new".to_string(),
                     new_body: "2".to_string(),
                     new_edges: vec![],
+                new_symbol_spans: None,
                 }],
             ),
         )
@@ -1537,6 +1583,7 @@ mod tests {
                 node_id: "n0".to_string(),
                 new_body: "return 1;".to_string(),
                 new_edges: vec![],
+                new_symbol_spans: None,
             }],
         );
         p1.removed_witnesses = vec!["w_global".to_string()];
@@ -1563,6 +1610,7 @@ mod tests {
                 node_id: "n2".to_string(),
                 new_body: "return 20;".to_string(),
                 new_edges: vec![],
+                new_symbol_spans: None,
             }],
         );
         p2.base_frontier = repo.frontier_id();
@@ -1597,6 +1645,7 @@ mod tests {
                 node_id: "fn_a".to_string(),
                 new_body: "2".to_string(),
                 new_edges: vec![],
+                new_symbol_spans: None,
             }],
         );
         assert!(mgr.land_in_env("prod", p.clone()).is_err());
@@ -1651,6 +1700,7 @@ mod tests {
                 node_id: "fn_a".to_string(),
                 new_body: "v1".to_string(),
                 new_edges: vec![],
+                new_symbol_spans: None,
             }],
         );
         let mut p2 = make_patch(
@@ -1660,6 +1710,7 @@ mod tests {
                 node_id: "fn_a".to_string(),
                 new_body: "v2".to_string(),
                 new_edges: vec![],
+                new_symbol_spans: None,
             }],
         );
         p2.parents = vec!["p1".to_string()];
@@ -1670,6 +1721,7 @@ mod tests {
                 node_id: "fn_b".to_string(),
                 new_body: "v3".to_string(),
                 new_edges: vec![],
+                new_symbol_spans: None,
             }],
         );
         p3_branch.parents = vec!["p1".to_string()];
@@ -1689,6 +1741,7 @@ mod tests {
                 node_id: "fn_a".to_string(),
                 new_body: "v4".to_string(),
                 new_edges: vec![],
+                new_symbol_spans: None,
             }],
         );
         stale_on_p3.base_frontier = "F3".to_string();
@@ -1758,6 +1811,7 @@ mod tests {
                 to: "n2".to_string(),
                 kind: EdgeKind::Calls,
             }],
+                new_symbol_spans: None,
         })
         .unwrap();
         g.apply_op(&GraphOp::RenameSymbol {
@@ -1855,6 +1909,7 @@ mod tests {
                     node_id: "f0".to_string(),
                     new_body: "return 1000;".to_string(),
                     new_edges: vec![],
+                new_symbol_spans: None,
                 }],
             ),
             make_patch(
@@ -1865,9 +1920,11 @@ mod tests {
                     new_contract: Contract {
                         signature: "export function f40(x: number)".to_string(),
                         behavior_tags: vec!["pure".to_string()],
+                signature_spans: vec![],
                     },
                     new_body: "return 4000;".to_string(),
                     new_edges: vec![],
+                new_symbol_spans: None,
                 }],
             ),
             make_patch(
@@ -1893,6 +1950,7 @@ mod tests {
                         to: "f120".to_string(),
                         kind: EdgeKind::Calls,
                     }],
+                new_symbol_spans: None,
                 }],
             ),
             make_patch(
@@ -1902,6 +1960,7 @@ mod tests {
                     node_id: "f160".to_string(),
                     new_body: "return 1600;".to_string(),
                     new_edges: vec![],
+                new_symbol_spans: None,
                 }],
             ),
         ];
@@ -1991,6 +2050,7 @@ mod tests {
                 node_id: "n2".to_string(),
                 new_body: "return 20;".to_string(),
                 new_edges: vec![],
+                new_symbol_spans: None,
             }],
         ));
         assert_eq!(repo.solve(None).new_frontier, "F1");
@@ -2002,6 +2062,7 @@ mod tests {
                 node_id: "n0".to_string(),
                 new_body: "return 10;".to_string(),
                 new_edges: vec![],
+                new_symbol_spans: None,
             }],
         );
         p_ok.base_frontier = "F1".to_string();
@@ -2013,6 +2074,7 @@ mod tests {
                 node_id: "does_not_exist".to_string(),
                 new_body: "return 0;".to_string(),
                 new_edges: vec![],
+                new_symbol_spans: None,
             }],
         );
         p_missing.base_frontier = "F1".to_string();
@@ -2024,6 +2086,7 @@ mod tests {
                 node_id: "n1".to_string(),
                 new_body: "return @{ghost}();".to_string(),
                 new_edges: vec![],
+                new_symbol_spans: None,
             }],
         );
         p_dangling.base_frontier = "F1".to_string();
@@ -2035,6 +2098,7 @@ mod tests {
                 node_id: "n2".to_string(),
                 new_body: "return 21;".to_string(),
                 new_edges: vec![],
+                new_symbol_spans: None,
             }],
         );
 
@@ -2045,6 +2109,7 @@ mod tests {
                 node_id: "n3".to_string(),
                 new_body: "return 30;".to_string(),
                 new_edges: vec![],
+                new_symbol_spans: None,
             }],
         );
         p_bad_assume.base_frontier = "F1".to_string();
@@ -2092,6 +2157,7 @@ mod tests {
                     node_id: format!("n{i}"),
                     new_body: format!("{}", i + 100),
                     new_edges: vec![],
+                new_symbol_spans: None,
                 }],
             ));
         }
@@ -2102,6 +2168,7 @@ mod tests {
                 node_id: "n30".to_string(),
                 new_body: "v1".to_string(),
                 new_edges: vec![],
+                new_symbol_spans: None,
             }],
         ));
         patches.push(make_patch(
@@ -2111,6 +2178,7 @@ mod tests {
                 node_id: "n30".to_string(),
                 new_body: "v2".to_string(),
                 new_edges: vec![],
+                new_symbol_spans: None,
             }],
         ));
         patches.push(make_patch(
@@ -2134,6 +2202,7 @@ mod tests {
                 node_id: "n31".to_string(),
                 new_body: "summary".to_string(),
                 new_edges: vec![],
+                new_symbol_spans: None,
             }],
         );
         p_query
@@ -2150,6 +2219,7 @@ mod tests {
                     to: "hub".to_string(),
                     kind: EdgeKind::Calls,
                 }],
+                new_symbol_spans: None,
             }],
         ));
 
@@ -2171,5 +2241,203 @@ mod tests {
         assert_eq!(rev.active_superpositions.len(), 1);
         assert_eq!(fwd.active_causal_conflicts.len(), 1);
         assert_eq!(rev.active_causal_conflicts.len(), 1);
+    }
+
+    #[test]
+    fn span_indexed_projection_preserves_literal_at_braces_and_commutes_with_rename() {
+        let mut dep = make_fn(
+            "fn_dep",
+            "m",
+            "compute",
+            "export function compute(): string { return \"@{self}:@{fn_dep}\"; }",
+        );
+        dep.span_indexed = true;
+        dep.symbol_spans = vec![SymbolSpanRef {
+            start: 16,
+            end: 23,
+            target: SymbolRefTarget::SelfDecl,
+            kind: SymbolSpanKind::Declaration,
+            binding_mode: SpanBindingMode::Direct,
+        }];
+        let mut caller = make_fn(
+            "fn_caller",
+            "m",
+            "render",
+            "export function render(): string { return `@{raw}:${compute()}`; }",
+        );
+        caller.span_indexed = true;
+        caller.edges = vec![Edge {
+            to: "fn_dep".to_string(),
+            kind: EdgeKind::Calls,
+        }];
+        caller.symbol_spans = vec![
+            SymbolSpanRef {
+                start: 16,
+                end: 22,
+                target: SymbolRefTarget::SelfDecl,
+                kind: SymbolSpanKind::Declaration,
+                binding_mode: SpanBindingMode::Direct,
+            },
+            SymbolSpanRef {
+                start: 52,
+                end: 59,
+                target: SymbolRefTarget::Node {
+                    node_id: "fn_dep".to_string(),
+                },
+                kind: SymbolSpanKind::Reference,
+                binding_mode: SpanBindingMode::Direct,
+            },
+        ];
+        let mut raw_stmt = make_fn(
+            "stmt_raw",
+            "m",
+            "__stmt_1__",
+            "console.log(\"@{self} @{fn_dep} @{dangling}\");",
+        );
+        raw_stmt.kind = NodeKind::Statement;
+        raw_stmt.span_indexed = true;
+        raw_stmt.symbol_spans = vec![];
+
+        let base = SemanticGraph::new([dep.clone(), caller.clone(), raw_stmt.clone()]);
+        assert_eq!(
+            render_node_body(base.get_node("fn_dep").unwrap(), &base).unwrap(),
+            dep.body
+        );
+        assert_eq!(
+            render_node_body(base.get_node("fn_caller").unwrap(), &base).unwrap(),
+            caller.body
+        );
+        assert_eq!(
+            render_node_body(base.get_node("stmt_raw").unwrap(), &base).unwrap(),
+            raw_stmt.body
+        );
+
+        let p_ren = make_patch(
+            "p_ren",
+            "a",
+            vec![GraphOp::RenameSymbol {
+                node_id: "fn_dep".to_string(),
+                new_name: "calculate".to_string(),
+            }],
+        );
+        let p_mut = make_patch(
+            "p_mut",
+            "b",
+            vec![GraphOp::MutateBody {
+                node_id: "fn_dep".to_string(),
+                new_body: "export function compute(): string { return \"@{self}:v2\"; }".to_string(),
+                new_edges: vec![],
+                new_symbol_spans: Some(vec![SymbolSpanRef {
+                    start: 16,
+                    end: 23,
+                    target: SymbolRefTarget::SelfDecl,
+                    kind: SymbolSpanKind::Declaration,
+                    binding_mode: SpanBindingMode::Direct,
+                }]),
+            }],
+        );
+
+        let ab = apply_patch_set(&base, &[p_ren.clone(), p_mut.clone()]);
+        let ba = apply_patch_set(&base, &[p_mut, p_ren]);
+        assert!(ab.structural_conflicts.is_empty());
+        assert!(ab.superpositions.is_empty());
+        assert_eq!(ab.graph, ba.graph);
+
+        let rendered_dep = render_node_body(ab.graph.get_node("fn_dep").unwrap(), &ab.graph).unwrap();
+        assert_eq!(
+            rendered_dep,
+            "export function calculate(): string { return \"@{self}:v2\"; }"
+        );
+        let rendered_caller =
+            render_node_body(ab.graph.get_node("fn_caller").unwrap(), &ab.graph).unwrap();
+        assert_eq!(
+            rendered_caller,
+            "export function render(): string { return `@{raw}:${calculate()}`; }"
+        );
+
+        let del_res = apply_patch_set(
+            &ab.graph,
+            &[make_patch(
+                "p_del",
+                "c",
+                vec![GraphOp::RemoveNode {
+                    node_id: "fn_dep".to_string(),
+                }],
+            )],
+        );
+        assert!(del_res
+            .structural_conflicts
+            .iter()
+            .any(|c| c.kind == StructuralConflictKind::DanglingReference && c.node_id == "fn_dep"));
+    }
+
+    #[test]
+    fn legacy_persisted_template_nodes_and_ops_deserialize_and_render_cleanly() {
+        let legacy_node_json = r#"{
+            "id": "fn_legacy_caller",
+            "module": "billing",
+            "kind": "function",
+            "name": "quote",
+            "language": "ts",
+            "exported": true,
+            "isDefaultExport": false,
+            "contract": {
+                "signature": "export function @{self}(x: number): number",
+                "behaviorTags": []
+            },
+            "body": "export function @{self}(x: number): number { return @{fn_legacy_tax}(x) + \"@@{raw}\".length; }",
+            "edges": [{"to": "fn_legacy_tax", "kind": "calls"}]
+        }"#;
+        let legacy_dep_json = r#"{
+            "id": "fn_legacy_tax",
+            "module": "billing",
+            "kind": "function",
+            "name": "salesTax",
+            "language": "ts",
+            "exported": true,
+            "isDefaultExport": false,
+            "contract": {
+                "signature": "export function @{self}(x: number): number",
+                "behaviorTags": []
+            },
+            "body": "export function @{self}(x: number): number { return x; }",
+            "edges": []
+        }"#;
+        let legacy_op_json = r#"{
+            "kind": "MutateBody",
+            "nodeId": "fn_legacy_tax",
+            "newBody": "export function @{self}(x: number): number { return x * 2; }",
+            "newEdges": []
+        }"#;
+
+        let caller: SemanticNode = serde_json::from_str(legacy_node_json).unwrap();
+        let dep: SemanticNode = serde_json::from_str(legacy_dep_json).unwrap();
+        let op: GraphOp = serde_json::from_str(legacy_op_json).unwrap();
+
+        assert!(!caller.is_span_indexed());
+        assert!(caller.symbol_spans.is_empty());
+        assert!(!serde_json::to_string(&op).unwrap().contains("newSymbolSpans"));
+        assert!(!serde_json::to_string(&caller).unwrap().contains("symbolSpans"));
+        assert!(!serde_json::to_string(&caller).unwrap().contains("spanIndexed"));
+
+        let base = SemanticGraph::new([dep, caller]);
+        assert!(base.incoming_referrers("fn_legacy_tax").contains("fn_legacy_caller"));
+        let applied = apply_patch_set(&base, &[make_patch("p_leg", "a", vec![op])]);
+        assert!(applied.structural_conflicts.is_empty());
+
+        let rendered_caller =
+            render_node_body(applied.graph.get_node("fn_legacy_caller").unwrap(), &applied.graph)
+                .unwrap();
+        assert_eq!(
+            rendered_caller,
+            "export function quote(x: number): number { return salesTax(x) + \"@{raw}\".length; }"
+        );
+        let rendered_sig = render_contract_signature(
+            &applied.graph.get_node("fn_legacy_caller").unwrap().contract,
+            &applied.graph,
+            applied.graph.get_node("fn_legacy_caller"),
+        )
+        .unwrap();
+        assert_eq!(rendered_sig, "export function quote(x: number): number");
     }
 }

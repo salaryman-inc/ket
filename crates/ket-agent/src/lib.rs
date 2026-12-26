@@ -4,9 +4,10 @@ mod client;
 pub use client::AgentClient;
 
 use ket_core::{
-    extract_template_refs, ActorType, Assumption, BindingContext, BindingContextCacheHint,
-    BindingSymbolStub, CausalPatch, EdgeKind, GraphOp, LandingAuthorization, NodeId, Principal,
-    SemanticGraph, SemanticNode, SuperpositionNode, BINDING_CONTEXT_VERSION,
+    extract_contract_refs, extract_span_refs, extract_template_refs, ActorType, Assumption,
+    BindingContext, BindingContextCacheHint, BindingSymbolStub, CausalPatch, EdgeKind, GraphOp,
+    LandingAuthorization, NodeId, Principal, SemanticGraph, SemanticNode, SuperpositionNode,
+    SymbolSpanRef, BINDING_CONTEXT_VERSION,
 };
 use ket_crypto::{patch_digest_sha512, sign_patch, ActorKeyPair, ShortLivedCert};
 use ket_lang::{create_default_language_registry, LanguageBindRequest};
@@ -492,7 +493,7 @@ impl AgentSigner {
             .transpose()?;
 
         if let Some(node) = target {
-            for ref_id in extract_template_refs(&node.contract.signature) {
+            for ref_id in extract_contract_refs(&node.contract, node.is_span_indexed()) {
                 if working.graph.get_node(&ref_id).is_none() {
                     return Err(format!(
                         "Incomplete binding context: missing signature symbol '{ref_id}' referenced by '{}'",
@@ -562,7 +563,7 @@ impl AgentSigner {
             {
                 return Err("Unexpected resolution target".into());
             }
-            let (unified_body, unified_edges, unified_contract) = bound
+            let (unified_body, unified_edges, unified_contract, unified_symbol_spans) = bound
                 .ops
                 .into_iter()
                 .find_map(|op| match op {
@@ -570,13 +571,22 @@ impl AgentSigner {
                         node_id,
                         new_body,
                         new_edges,
-                    } if node_id == node.id => Some((new_body, new_edges, sup.base.contract.clone())),
+                        new_symbol_spans,
+                    } if node_id == node.id => Some((
+                        new_body,
+                        new_edges,
+                        sup.base.contract.clone(),
+                        new_symbol_spans,
+                    )),
                     GraphOp::ChangeContract {
                         node_id,
                         new_body,
                         new_edges,
                         new_contract,
-                    } if node_id == node.id => Some((new_body, new_edges, new_contract)),
+                        new_symbol_spans,
+                    } if node_id == node.id => {
+                        Some((new_body, new_edges, new_contract, new_symbol_spans))
+                    }
                     _ => None,
                 })
                 .ok_or("Missing unified body")?;
@@ -596,6 +606,7 @@ impl AgentSigner {
                 unified_edges,
                 unified_contract,
                 supersedes: expected.parents.clone(),
+                unified_symbol_spans,
             }];
         } else {
             expected.goal_id = args["goalId"].as_str().map(String::from);
@@ -690,28 +701,44 @@ fn verify_patch_context_completeness(
     }
     for op in &patch.mutates {
         match op {
-            GraphOp::MutateBody { new_body, .. } => {
-                check_template_refs_present(graph, new_body)?;
+            GraphOp::MutateBody {
+                new_body,
+                new_symbol_spans,
+                ..
+            } => {
+                check_body_refs_present(graph, new_body, new_symbol_spans.as_deref(), new_symbol_spans.is_some())?;
             }
             GraphOp::ChangeContract {
                 new_contract,
                 new_body,
+                new_symbol_spans,
                 ..
             } => {
-                check_template_refs_present(graph, &new_contract.signature)?;
-                check_template_refs_present(graph, new_body)?;
+                check_contract_refs_present(graph, new_contract, new_symbol_spans.is_some())?;
+                check_body_refs_present(graph, new_body, new_symbol_spans.as_deref(), new_symbol_spans.is_some())?;
             }
             GraphOp::ResolveSuperposition {
                 unified_contract,
                 unified_body,
+                unified_symbol_spans,
                 ..
             } => {
-                check_template_refs_present(graph, &unified_contract.signature)?;
-                check_template_refs_present(graph, unified_body)?;
+                check_contract_refs_present(graph, unified_contract, unified_symbol_spans.is_some())?;
+                check_body_refs_present(
+                    graph,
+                    unified_body,
+                    unified_symbol_spans.as_deref(),
+                    unified_symbol_spans.is_some(),
+                )?;
             }
             GraphOp::AddNode { node } => {
-                check_template_refs_present(graph, &node.contract.signature)?;
-                check_template_refs_present(graph, &node.body)?;
+                check_contract_refs_present(graph, &node.contract, node.is_span_indexed())?;
+                check_body_refs_present(
+                    graph,
+                    &node.body,
+                    Some(&node.symbol_spans),
+                    node.is_span_indexed(),
+                )?;
             }
             GraphOp::RenameSymbol { .. }
             | GraphOp::MoveNode { .. }
@@ -722,8 +749,39 @@ fn verify_patch_context_completeness(
     Ok(())
 }
 
-fn check_template_refs_present(graph: &SemanticGraph, template: &str) -> Result<(), String> {
-    for ref_id in extract_template_refs(template) {
+fn check_body_refs_present(
+    graph: &SemanticGraph,
+    body: &str,
+    spans: Option<&[SymbolSpanRef]>,
+    span_indexed: bool,
+) -> Result<(), String> {
+    let refs = if let Some(s) = spans {
+        if span_indexed || !s.is_empty() {
+            extract_span_refs(s)
+        } else {
+            extract_template_refs(body)
+        }
+    } else if span_indexed {
+        Vec::new()
+    } else {
+        extract_template_refs(body)
+    };
+    for ref_id in refs {
+        if graph.get_node(&ref_id).is_none() {
+            return Err(format!(
+                "Incomplete binding context: missing referenced symbol '{ref_id}'"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_contract_refs_present(
+    graph: &SemanticGraph,
+    contract: &ket_core::Contract,
+    span_indexed: bool,
+) -> Result<(), String> {
+    for ref_id in extract_contract_refs(contract, span_indexed) {
         if graph.get_node(&ref_id).is_none() {
             return Err(format!(
                 "Incomplete binding context: missing referenced symbol '{ref_id}'"
@@ -764,10 +822,13 @@ mod tests {
             contract: Contract {
                 signature: "def @{self}():".into(),
                 behavior_tags: vec![],
+                signature_spans: vec![],
             },
             body: "def @{self}():\n    return 1".into(),
             edges: vec![],
             external_imports: vec![],
+            symbol_spans: vec![],
+            span_indexed: false,
         }
     }
 

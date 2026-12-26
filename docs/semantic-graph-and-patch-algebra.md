@@ -12,8 +12,9 @@ Instead of treating text files as the source of truth, Ket stores a **semantic g
 
 - **Nodes (`SemanticNode`):** Every top-level function, method, class, type, interface, constant, or statement block gets a **stable immutable ID** (a `NodeId`). Each node carries:
   - Its current display `name` and logical `module`
-  - Its **contract** (normalized public signature plus optional behavioral tags)
-  - Its **body** (the implementation)
+  - Its **contract** (normalized public signature with byte-indexed `signature_spans`, plus optional behavioral tags)
+  - Its **body** (lossless original source bytes — preserving inline comments, formatting, macros, and literal `@{...}` text with zero escaping)
+  - Its **symbol span table** (`symbol_spans: Vec<SymbolSpanRef>` — structured byte ranges distinguishing `SelfDecl` vs. external `NodeId` references, syntactic `SymbolSpanKind`, and `SpanBindingMode`)
   - Its **outgoing edges** (the other nodes and external imports it depends on)
   - Metadata needed to project clean files back to disk (language, file path, directives like `"use client"`, declaration order, leading comments/trivia, export style)
 - **Edges (`Edge`):** Typed directional links connecting one `NodeId` to another:
@@ -24,7 +25,7 @@ Instead of treating text files as the source of truth, Ket stores a **semantic g
 
 Because every node has a permanent ID that outlives its name and file location, **renaming a function or moving it to another file does not change its identity**. When Ket writes files back to disk (called **projection**), it generates the right import statements automatically from the graph's outgoing edges.
 
-> **Current representation note:** Today, node bodies store internal symbol references using `@{self}` and `@{nodeId}` placeholders internally, while agents and developers always read and write normal source code through language adapters. Replacing these string templates with lossless CST / span-indexed reference tables is tracked in **#39**.
+> **Lossless span-indexed projection:** Node bodies store exact lossless original source bytes alongside structured `SymbolSpanRef` byte-range tables (`symbol_spans` and `contract.signature_spans`) derived from real language parsers (`oxc_parser`, `syn`/`proc-macro2`, and scope-aware Svelte/Python parsers). Renames, cross-module import synthesis, and capture-avoiding alpha-renaming operate strictly over typed spans with zero `@{nodeId}` string interpolation or `@@{` escaping; untouched nodes round-trip byte-for-byte, while legacy pre-#39 persisted snapshots remain backward-compatible on deserialization.
 
 ## 2. Typed Patch Operations (Patch Algebra)
 

@@ -1,5 +1,5 @@
 use super::signer;
-use ket_core::{resolve_template, CausalPatch, GraphOp, SuperpositionNode};
+use ket_core::{render_variant_body, CausalPatch, GraphOp, SuperpositionNode};
 use ket_crypto::sign_patch;
 use ket_daemon::KetWorkspaceServer;
 use serde_json::json;
@@ -35,7 +35,7 @@ pub(super) fn matches(s: &SuperpositionNode, target: &str) -> bool {
 fn bodies(ws: &KetWorkspaceServer, s: &SuperpositionNode) -> Result<Vec<String>, String> {
     s.variants
         .iter()
-        .map(|v| resolve_template(&v.body, &ws.repo.graph, Some(&s.base)))
+        .map(|v| render_variant_body(v, &ws.repo.graph, &s.base))
         .collect()
 }
 

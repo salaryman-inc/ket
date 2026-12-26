@@ -4,8 +4,10 @@ mod files;
 pub use assets::{asset_bytes, asset_node, binary_asset_digest};
 pub use files::{project_files, ProjectIgnores};
 pub mod python;
+pub(crate) mod py_scope;
 pub mod registry;
 pub mod rust_lang;
+pub(crate) mod rust_scope;
 pub mod sandbox;
 pub mod svelte;
 pub mod tauri_bridge;
@@ -274,6 +276,7 @@ mod tests {
                         new_body: "pub fn @{self}(subtotal: i64) -> i64 {\n    subtotal * 10 / 100\n}"
                             .to_string(),
                         new_edges: vec![],
+                        new_symbol_spans: None,
                     }],
                 ),
             ],
@@ -748,6 +751,7 @@ export function price(fee = 2): number { return baseTax + fee; }
                     new_body: "export function @{self}(x: number): number { return \"bad\"; }"
                         .to_string(),
                     new_edges: vec![],
+                    new_symbol_spans: None,
                 }],
             )],
         );

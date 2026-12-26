@@ -1411,7 +1411,7 @@ pub fn config_and_asset_digest(
 }
 
 /// Expand `seeds` to the full local transitive dependency closure, including same-module
-/// siblings, outgoing edges, `@{nodeId}` template refs, and relative `external_imports`.
+/// siblings, outgoing edges, span-indexed refs, legacy `@{nodeId}` refs, and relative `external_imports`.
 pub fn expand_local_closure(graph: &SemanticGraph, seeds: &BTreeSet<NodeId>) -> BTreeSet<NodeId> {
     let mut closure = graph.forward_closure(seeds);
     let mut visited_specs = BTreeSet::new();
@@ -1818,6 +1818,8 @@ mod tests {
 
     #[test]
     fn subgraph_digest_detects_effect_net_and_transitive_dependency_changes() {
+        use ket_core::{SpanBindingMode, SymbolRefTarget, SymbolSpanKind, SymbolSpanRef};
+
         let leaf = SemanticNode {
             id: "leaf".into(),
             module: "m_leaf".into(),
@@ -1834,10 +1836,19 @@ mod tests {
             contract: Contract {
                 signature: "def leaf() -> int:".into(),
                 behavior_tags: vec![],
+                signature_spans: vec![],
             },
-            body: "def @{self}() -> int:\n    return 1".into(),
+            body: "def leaf() -> int:\n    return 1".into(),
             edges: vec![],
             external_imports: vec![],
+            symbol_spans: vec![SymbolSpanRef {
+                start: 4,
+                end: 8,
+                target: SymbolRefTarget::SelfDecl,
+                kind: SymbolSpanKind::Declaration,
+                binding_mode: SpanBindingMode::Direct,
+            }],
+            span_indexed: true,
         };
         let caller = SemanticNode {
             id: "caller".into(),
@@ -1855,13 +1866,33 @@ mod tests {
             contract: Contract {
                 signature: "def caller() -> int:".into(),
                 behavior_tags: vec![],
+                signature_spans: vec![],
             },
-            body: format!("def @{{self}}() -> int:\n    return @{{{}}}() + 1", "leaf"),
+            body: "def caller() -> int:\n    return leaf() + 1".into(),
             edges: vec![Edge {
                 to: "leaf".into(),
                 kind: EdgeKind::Calls,
             }],
             external_imports: vec![],
+            symbol_spans: vec![
+                SymbolSpanRef {
+                    start: 4,
+                    end: 10,
+                    target: SymbolRefTarget::SelfDecl,
+                    kind: SymbolSpanKind::Declaration,
+                    binding_mode: SpanBindingMode::Direct,
+                },
+                SymbolSpanRef {
+                    start: 32,
+                    end: 36,
+                    target: SymbolRefTarget::Node {
+                        node_id: "leaf".into(),
+                    },
+                    kind: SymbolSpanKind::Reference,
+                    binding_mode: SpanBindingMode::Direct,
+                },
+            ],
+            span_indexed: true,
         };
         let g1 = SemanticGraph::new([leaf.clone(), caller.clone()]);
         let w = Witness {
@@ -1875,8 +1906,17 @@ mod tests {
         let d1 = g1.subgraph_digest(&cone1);
         assert!(!g1.has_effect_in_subgraph(&cone1, &EdgeKind::EffectNet));
 
+        let mut caller_span_edited = caller.clone();
+        caller_span_edited.symbol_spans.pop();
+        let g_span = SemanticGraph::new([leaf.clone(), caller_span_edited]);
+        let d_span = g_span.subgraph_digest(&cone1);
+        assert_ne!(
+            d1, d_span,
+            "modifying symbol_spans alone must change subgraph_digest and bust the cache"
+        );
+
         let mut leaf2 = leaf;
-        leaf2.body = "def @{self}() -> int:\n    return 2".into();
+        leaf2.body = "def leaf() -> int:\n    return 2".into();
         leaf2.edges.push(Edge {
             to: "effect:net:requests.get".into(),
             kind: EdgeKind::EffectNet,

@@ -6,11 +6,11 @@ use std::path::Path;
 
 const BLOB: &str = "\0ket-blob:sha384:";
 
-/// Keep stable path IDs and the legacy escaping for text. Binary and large payloads
+/// Keep stable path IDs and store lossless text without escaping. Binary and large payloads
 /// travel inline in patches, but checkpoints store only the content address.
 pub fn asset_node(relative: &str, bytes: &[u8]) -> SemanticNode {
     let body = match std::str::from_utf8(bytes) {
-        Ok(text) if bytes.len() < 1024 * 1024 && !bytes.contains(&0) => text.replace("@{", "@@{"),
+        Ok(text) if bytes.len() < 1024 * 1024 && !bytes.contains(&0) => text.to_string(),
         _ => format!(
             "{BLOB}{}:{}",
             hex::encode(Sha384::digest(bytes)),
@@ -33,10 +33,13 @@ pub fn asset_node(relative: &str, bytes: &[u8]) -> SemanticNode {
         contract: Contract {
             signature: "asset".into(),
             behavior_tags: vec!["opaque_asset".into()],
+            signature_spans: vec![],
         },
         body,
         edges: vec![],
         external_imports: vec![],
+        symbol_spans: vec![],
+        span_indexed: true,
     }
 }
 
@@ -60,7 +63,11 @@ pub fn asset_bytes(node: &SemanticNode) -> Result<Vec<u8>, String> {
         }
         return Ok(bytes);
     }
-    Ok(node.body.replace("@@{", "@{").into_bytes())
+    if node.is_span_indexed() {
+        Ok(node.body.as_bytes().to_vec())
+    } else {
+        Ok(node.body.replace("@@{", "@{").into_bytes())
+    }
 }
 
 pub(crate) fn write_asset(out_dir: &Path, asset: &SemanticNode) -> Result<String, String> {

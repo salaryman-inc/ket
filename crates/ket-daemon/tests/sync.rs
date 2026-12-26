@@ -61,6 +61,7 @@ fn edit(ws: &mut KetWorkspaceServer, key: &ActorKeyPair, name: &str, num: usize)
         node_id: id,
         new_body: format!("export function @{{self}}(): number {{ return {num}; }}"),
         new_edges: node.edges.clone(),
+        new_symbol_spans: None,
     };
     assert!(ws
         .land_ops_patch_with_signer(
@@ -114,7 +115,12 @@ fn git_import_tracks_identity_through_rename_move_and_restart() {
     assert!(price.previous_names.iter().any(|n| n == "price"));
     assert!(price.body.contains("return 4"));
     let caller = ws.repo.graph.get_node("fn_app_bill").unwrap();
-    assert!(caller.body.contains("@{fn_lib_price}"));
+    assert!(caller.is_span_indexed());
+    assert!(caller
+        .symbol_spans
+        .iter()
+        .any(|s| s.target_node_id() == Some("fn_lib_price")));
+    assert!(!caller.body.contains("@{"));
     assert!(caller.edges.iter().any(|e| e.to == "fn_lib_price"));
     assert!(ws.log.entries[0].patch.intent.contains(&sha));
     drop(ws);

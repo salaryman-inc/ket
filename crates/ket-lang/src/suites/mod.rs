@@ -19,7 +19,7 @@ use crate::cache::{
 use crate::{asset_bytes, run_sandboxed_witness, verification::Workspace, LanguageRegistry};
 use cases::{build_evidence_plan, evaluate_suite_reports, EvidencePlan};
 use ket_core::{
-    resolve_template, EdgeKind, NodeKind, SemanticGraph, VerificationResult, Witness, WitnessResult,
+    render_node_body, EdgeKind, NodeKind, SemanticGraph, VerificationResult, Witness, WitnessResult,
 };
 use reports::{command_with_report_args, parse_runner_report, report_file_name};
 use serde::{Deserialize, Serialize};
@@ -203,7 +203,7 @@ fn discover(graph: &SemanticGraph) -> Result<Vec<Suite>, String> {
             let text = format!(
                 "{}\n{}",
                 node.leading_trivia.as_deref().unwrap_or_default(),
-                resolve_template(&node.body, graph, Some(node))?
+                render_node_body(node, graph)?
             );
             ("rs", crate::rust_lang::test_cases(&text))
         } else {

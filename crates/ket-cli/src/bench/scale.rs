@@ -86,6 +86,7 @@ fn nodes(report: &mut Report<'_>, size: usize) -> Result<()> {
                     node_id: format!("f{index}"),
                     new_body: body(index + 1),
                     new_edges: vec![],
+                    new_symbol_spans: None,
                 },
             )
         })
@@ -297,6 +298,7 @@ fn checkpoint_storage(report: &mut Report<'_>, size: usize, graph: &SemanticGrap
                 node_id: "f0".into(),
                 new_body: body(size + 99),
                 new_edges: vec![],
+                new_symbol_spans: None,
             },
         )],
     )
@@ -329,6 +331,7 @@ fn checkpoint_storage(report: &mut Report<'_>, size: usize, graph: &SemanticGrap
                 node_id: "f0".into(),
                 new_body: body(i + 1),
                 new_edges: vec![],
+                new_symbol_spans: None,
             },
         );
         let next_graph = apply_patch_set(&cur_graph, &[edit]).graph;
@@ -414,10 +417,13 @@ fn py_bench_graph(size: usize) -> SemanticGraph {
             contract: Contract {
                 signature: format!("def f{i}() -> int:"),
                 behavior_tags: vec![],
+                signature_spans: vec![],
             },
             body,
             edges,
             external_imports: vec![],
+            symbol_spans: vec![],
+            span_indexed: false,
         }
     }))
 }
@@ -454,10 +460,13 @@ fn ts_bench_graph(size: usize) -> SemanticGraph {
             contract: Contract {
                 signature: format!("export function f{i}(): number"),
                 behavior_tags: vec![],
+                signature_spans: vec![],
             },
             body,
             edges,
             external_imports: vec![],
+            symbol_spans: vec![],
+            span_indexed: false,
         }
     }))
 }
@@ -495,6 +504,7 @@ fn measure_verification_lang(
                 node_id: node_id.to_owned(),
                 new_body: make_body(i + 1),
                 new_edges: vec![],
+                new_symbol_spans: None,
             },
         );
         cur = apply_patch_set(&cur, &[edit]).graph;
@@ -825,6 +835,7 @@ fn history(report: &mut Report<'_>, count: usize) -> Result<()> {
                 node_id: "f0".into(),
                 new_body: body(i),
                 new_edges: vec![],
+                new_symbol_spans: None,
             }
         };
         let mut p = patch(i, op);

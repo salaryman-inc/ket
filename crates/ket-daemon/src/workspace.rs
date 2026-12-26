@@ -2994,21 +2994,33 @@ impl KetWorkspaceServer {
                     },
                 )?;
 
-                let (unified_body, unified_edges, unified_contract) = bound
+                let (unified_body, unified_edges, unified_contract, unified_symbol_spans) = bound
                     .ops
                     .iter()
                     .find_map(|op| match op {
                         GraphOp::MutateBody {
                             new_body,
                             new_edges,
+                            new_symbol_spans,
                             ..
-                        } => Some((new_body.clone(), new_edges.clone(), sup.base.contract.clone())),
+                        } => Some((
+                            new_body.clone(),
+                            new_edges.clone(),
+                            sup.base.contract.clone(),
+                            new_symbol_spans.clone(),
+                        )),
                         GraphOp::ChangeContract {
                             new_contract,
                             new_body,
                             new_edges,
+                            new_symbol_spans,
                             ..
-                        } => Some((new_body.clone(), new_edges.clone(), new_contract.clone())),
+                        } => Some((
+                            new_body.clone(),
+                            new_edges.clone(),
+                            new_contract.clone(),
+                            new_symbol_spans.clone(),
+                        )),
                         _ => None,
                     })
                     .ok_or_else(|| "Could not extract unified body for resolution".to_string())?;
@@ -3044,6 +3056,7 @@ impl KetWorkspaceServer {
                         unified_body,
                         unified_edges,
                         supersedes,
+                        unified_symbol_spans,
                     }],
                     witnesses: vec![],
                     principal: Some(Principal {

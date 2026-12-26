@@ -3,16 +3,17 @@ use crate::registry::{
 };
 use crate::sandbox::{run_sandboxed_witness, DEFAULT_WITNESS_TIMEOUT};
 use crate::tauri_bridge::extract_tauri_invoke_calls;
-use crate::ts_scope::{bind_ts_body_scoped, render_ts_template_capture_safe};
+use crate::ts_scope::{bind_ts_body_scoped, render_ts_node_capture_safe};
 use ket_core::{
+    normalize_ws_with_spans, render_contract_signature_normalized, render_span_indexed,
     resolve_template, Contract, Edge, EdgeKind, ExternalImport, GraphOp, ModuleName, NodeId,
-    NodeKind, ProjectedAsset, ProjectedModule, SemanticGraph, SemanticNode, VerificationResult,
-    VerificationTimings, Witness, WitnessResult,
+    NodeKind, ProjectedAsset, ProjectedModule, SemanticGraph, SemanticNode, SymbolSpanRef,
+    VerificationResult, VerificationTimings, Witness, WitnessResult,
 };
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     BindingPatternKind, Declaration, ExportDefaultDeclarationKind, ImportDeclarationSpecifier,
-    Statement,
+    Statement, TSModuleDeclarationName,
 };
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType};
@@ -35,6 +36,8 @@ pub(crate) struct ParsedTsDecl {
     pub text: String,
     pub leading_trivia: Option<String>,
     pub order_rank: i64,
+    pub start_offset: usize,
+    pub end_offset: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -181,6 +184,12 @@ fn decl_info(decl: &Declaration<'_>) -> Option<(NodeKind, String)> {
         Declaration::TSEnumDeclaration(e) => {
             Some((NodeKind::Type, e.id.name.as_str().to_string()))
         }
+        Declaration::TSModuleDeclaration(ns) => match &ns.id {
+            TSModuleDeclarationName::Identifier(id) => {
+                Some((NodeKind::Const, id.name.as_str().to_string()))
+            }
+            TSModuleDeclarationName::StringLiteral(_) => None,
+        },
         Declaration::VariableDeclaration(v) => v.declarations.first().and_then(|d| {
             if let BindingPatternKind::BindingIdentifier(ref id) = d.id.kind {
                 Some((NodeKind::Const, id.name.as_str().to_string()))
@@ -188,7 +197,16 @@ fn decl_info(decl: &Declaration<'_>) -> Option<(NodeKind, String)> {
                 None
             }
         }),
-        _ => None,
+        Declaration::TSImportEqualsDeclaration(_) => None,
+    }
+}
+
+const fn merged_decl_kind(existing: &NodeKind, incoming: &NodeKind) -> NodeKind {
+    match (existing, incoming) {
+        (NodeKind::Function, _) | (_, NodeKind::Function) => NodeKind::Function,
+        (NodeKind::Class, _) | (_, NodeKind::Class) => NodeKind::Class,
+        (NodeKind::Const, _) | (_, NodeKind::Const) => NodeKind::Const,
+        _ => NodeKind::Type,
     }
 }
 
@@ -319,6 +337,12 @@ pub(crate) fn parse_ts_with_oxc(file_name: &str, source: &str) -> ParsedTsFile {
             Statement::TSEnumDeclaration(e) => {
                 Some((NodeKind::Type, e.id.name.as_str().to_string(), false, false))
             }
+            Statement::TSModuleDeclaration(ns) => match &ns.id {
+                TSModuleDeclarationName::Identifier(id) => {
+                    Some((NodeKind::Const, id.name.as_str().to_string(), false, false))
+                }
+                TSModuleDeclarationName::StringLiteral(_) => None,
+            },
             Statement::VariableDeclaration(v) => v.declarations.first().and_then(|d| {
                 if let BindingPatternKind::BindingIdentifier(ref id) = d.id.kind {
                     Some((NodeKind::Const, id.name.as_str().to_string(), false, false))
@@ -346,6 +370,36 @@ pub(crate) fn parse_ts_with_oxc(file_name: &str, source: &str) -> ParsedTsFile {
             );
             (NodeKind::Statement, format!("__stmt_{seq}__"), is_exp, false)
         });
+
+        let can_merge = kind != NodeKind::Statement && !name.starts_with("__stmt_");
+        if can_merge {
+            if let Some(prev_idx) = out
+                .decls
+                .iter()
+                .position(|d| d.kind != NodeKind::Statement && d.name == name)
+            {
+                let is_contiguous = prev_idx + 1 == out.decls.len();
+                let prev = &mut out.decls[prev_idx];
+                prev.kind = merged_decl_kind(&prev.kind, &kind);
+                prev.exported = prev.exported || exported;
+                prev.is_default_export = prev.is_default_export || is_default_export;
+                if is_contiguous {
+                    prev.end_offset = s_end;
+                    prev.text = source[prev.start_offset..s_end].to_string();
+                } else {
+                    prev.text.push_str("\n\n");
+                    if let Some(trivia) = leading_trivia.as_deref() {
+                        prev.text.push_str(trivia);
+                        prev.text.push('\n');
+                    }
+                    prev.text.push_str(&source[s_start..s_end]);
+                    prev.end_offset = s_end;
+                }
+                prev_stmt_end = s_end;
+                continue;
+            }
+        }
+
         out.decls.push(ParsedTsDecl {
             kind,
             name,
@@ -354,6 +408,8 @@ pub(crate) fn parse_ts_with_oxc(file_name: &str, source: &str) -> ParsedTsFile {
             text: source[s_start..s_end].to_string(),
             leading_trivia,
             order_rank: seq * 100,
+            start_offset: s_start,
+            end_offset: s_end,
         });
         prev_stmt_end = s_end;
     }
@@ -361,25 +417,31 @@ pub(crate) fn parse_ts_with_oxc(file_name: &str, source: &str) -> ParsedTsFile {
     out
 }
 
-pub(crate) fn extract_ts_signature(kind: &NodeKind, template_body: &str) -> String {
+fn ts_signature_byte_end(kind: &NodeKind, body: &str) -> usize {
     if matches!(kind, NodeKind::Type) {
-        return template_body
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
+        return body.len();
     }
-    let bytes = template_body.as_bytes();
+    let bytes = body.as_bytes();
     let mut depth_paren = 0usize;
     let mut depth_angle = 0usize;
     let mut depth_bracket = 0usize;
     let mut i = 0usize;
+    let mut last_semi = None;
     while i < bytes.len() {
         let ch = bytes[i];
-        if ch == b'@' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
-            if let Some(rel) = template_body[i + 2..].find('}') {
-                i = i + 2 + rel + 1;
-                continue;
+        if ch == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
             }
+            continue;
+        }
+        if ch == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
         }
         if ch == b'"' || ch == b'\'' || ch == b'`' {
             i += 1;
@@ -408,22 +470,38 @@ pub(crate) fn extract_ts_signature(kind: &NodeKind, template_body: &str) -> Stri
             depth_angle += 1;
         } else if ch == b'>' && (i == 0 || bytes[i - 1] != b'=') {
             depth_angle = depth_angle.saturating_sub(1);
-        } else if (ch == b'{' || ch == b';')
-            && depth_paren == 0
-            && depth_angle == 0
-            && depth_bracket == 0
-        {
-            return template_body[..i]
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
+        } else if ch == b'{' && depth_paren == 0 && depth_angle == 0 && depth_bracket == 0 {
+            return i;
+        } else if ch == b';' && depth_paren == 0 && depth_angle == 0 && depth_bracket == 0 {
+            if matches!(kind, NodeKind::Function) {
+                last_semi = Some(i);
+            } else {
+                return i;
+            }
         }
         i += 1;
     }
-    template_body
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    last_semi.unwrap_or(body.len())
+}
+
+pub(crate) fn extract_ts_contract(
+    kind: &NodeKind,
+    body: &str,
+    body_spans: &[SymbolSpanRef],
+    behavior_tags: Vec<String>,
+) -> Contract {
+    let end = ts_signature_byte_end(kind, body);
+    let prefix_spans: Vec<SymbolSpanRef> = body_spans
+        .iter()
+        .filter(|s| s.end <= end)
+        .cloned()
+        .collect();
+    let (signature, signature_spans) = normalize_ws_with_spans(&body[..end], &prefix_spans);
+    Contract {
+        signature,
+        behavior_tags,
+        signature_spans,
+    }
 }
 
 fn normalize_ts_ws(s: &str) -> String {
@@ -435,7 +513,7 @@ pub(crate) fn bind_ts_body<F>(
     self_id: &str,
     self_name: &str,
     resolve_sym: F,
-) -> (String, Vec<Edge>, Vec<BoundSymbol>)
+) -> (Vec<SymbolSpanRef>, Vec<Edge>, Vec<BoundSymbol>)
 where
     F: Fn(&str) -> Option<(NodeId, ModuleName, NodeKind)>,
 {
@@ -475,7 +553,11 @@ pub fn project_asset_nodes(graph: &SemanticGraph) -> Vec<ProjectedAsset> {
         .map(|n| ProjectedAsset {
             node_id: n.id.clone(),
             file_path: n.file_path.clone().unwrap_or_else(|| n.name.clone()),
-            content: n.body.replace("@@{", "@{"),
+            content: if n.is_span_indexed() {
+                n.body.clone()
+            } else {
+                n.body.replace("@@{", "@{")
+            },
         })
         .collect()
 }
@@ -608,7 +690,7 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
                     |(id, _, _)| id.clone(),
                 );
 
-                let (template_body, edges, _) = bind_ts_body(&d.text, &self_id, &d.name, |ident| {
+                let (symbol_spans, edges, _) = bind_ts_body(&d.text, &self_id, &d.name, |ident| {
                     if let Some(v) = local_map.and_then(|m| m.get(ident)) {
                         return Some(v.clone());
                     }
@@ -616,7 +698,7 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
                 });
                 total_edges += edges.len();
 
-                let sig = extract_ts_signature(&d.kind, &template_body);
+                let contract = extract_ts_contract(&d.kind, &d.text, &symbol_spans, vec![]);
                 nodes.push(SemanticNode {
                     id: self_id,
                     module: module.clone(),
@@ -630,13 +712,12 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
                     previous_names: vec![],
                     exported: d.exported,
                     is_default_export: d.is_default_export,
-                    contract: Contract {
-                        signature: sig,
-                        behavior_tags: vec![],
-                    },
-                    body: template_body,
+                    contract,
+                    body: d.text,
                     edges,
                     external_imports: external_imports.clone(),
+                    symbol_spans,
+                    span_indexed: true,
                 });
             }
         }
@@ -685,7 +766,7 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
                 graph.allocate_unique_id(prefix, &input.module, &d.name)
             };
 
-            let (template_body, mut edges, bound) =
+            let (symbol_spans, mut edges, bound) =
                 bind_ts_body(&d.text, &node_id, &d.name, |ident| {
                     if existing.is_some_and(|node| {
                         node.external_imports.iter().any(|imp| {
@@ -749,7 +830,20 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
                 }
             }
 
-            let sig = extract_ts_signature(&d.kind, &template_body);
+            let new_contract = extract_ts_contract(
+                &d.kind,
+                &d.text,
+                &symbol_spans,
+                if let Some(ex) = existing {
+                    if input.behavior_tags.is_empty() {
+                        ex.contract.behavior_tags.clone()
+                    } else {
+                        input.behavior_tags.clone()
+                    }
+                } else {
+                    input.behavior_tags.clone()
+                },
+            );
 
             if let Some(ex) = existing {
                 let renamed = ex.name != d.name;
@@ -759,37 +853,53 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
                         new_name: d.name.clone(),
                     });
                 }
-                let mut norm_old_node = ex.clone();
-                norm_old_node.name = "__ket_self__".to_string();
-                let old_sig = resolve_template(&ex.contract.signature, graph, Some(&norm_old_node))
-                    .unwrap_or_else(|_| ex.contract.signature.clone());
-                let new_sig = resolve_template(&sig, graph, Some(&norm_old_node))
-                    .unwrap_or_else(|_| sig.clone());
+                let old_sig = render_contract_signature_normalized(
+                    &ex.contract,
+                    graph,
+                    "__ket_self__",
+                    ex.is_span_indexed(),
+                )
+                .unwrap_or_else(|_| ex.contract.signature.clone());
+                let new_sig = render_contract_signature_normalized(
+                    &new_contract,
+                    graph,
+                    "__ket_self__",
+                    true,
+                )
+                .unwrap_or_else(|_| new_contract.signature.clone());
                 let sig_changed = normalize_ts_ws(&old_sig) != normalize_ts_ws(&new_sig)
                     || (!input.behavior_tags.is_empty()
                         && ex.contract.behavior_tags != input.behavior_tags);
-                let body_changed = normalize_ts_ws(&ex.body) != normalize_ts_ws(&template_body)
+
+                let old_body_norm = if ex.is_span_indexed() {
+                    render_span_indexed(&ex.body, &ex.symbol_spans, graph, Some("__ket_self__"))
+                        .unwrap_or_else(|_| ex.body.clone())
+                } else {
+                    let mut norm = ex.clone();
+                    norm.name = "__ket_self__".to_string();
+                    resolve_template(&ex.body, graph, Some(&norm))
+                        .unwrap_or_else(|_| ex.body.clone())
+                };
+                let new_body_norm =
+                    render_span_indexed(&d.text, &symbol_spans, graph, Some("__ket_self__"))
+                        .unwrap_or_else(|_| d.text.clone());
+                let body_changed = normalize_ts_ws(&old_body_norm) != normalize_ts_ws(&new_body_norm)
                     || ex.edges != edges;
 
                 if sig_changed {
                     ops.push(GraphOp::ChangeContract {
                         node_id,
-                        new_contract: Contract {
-                            signature: sig,
-                            behavior_tags: if input.behavior_tags.is_empty() {
-                                ex.contract.behavior_tags.clone()
-                            } else {
-                                input.behavior_tags.clone()
-                            },
-                        },
-                        new_body: template_body,
+                        new_contract,
+                        new_body: d.text,
                         new_edges: edges,
+                        new_symbol_spans: Some(symbol_spans),
                     });
                 } else if body_changed || !renamed {
                     ops.push(GraphOp::MutateBody {
                         node_id,
-                        new_body: template_body,
+                        new_body: d.text,
                         new_edges: edges,
+                        new_symbol_spans: Some(symbol_spans),
                     });
                 }
             } else {
@@ -813,13 +923,12 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
                         previous_names: vec![],
                         exported: d.exported,
                         is_default_export: d.is_default_export,
-                        contract: Contract {
-                            signature: sig,
-                            behavior_tags: input.behavior_tags.clone(),
-                        },
-                        body: template_body,
+                        contract: new_contract,
+                        body: d.text,
                         edges,
                         external_imports: vec![],
+                        symbol_spans,
+                        span_indexed: true,
                     },
                 });
             }
@@ -919,7 +1028,7 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
                 sections.push(generated_imports.join("\n"));
             }
             for n in &ordered {
-                let rendered = render_ts_template_capture_safe(&n.body, graph, n)?;
+                let rendered = render_ts_node_capture_safe(n, graph)?;
                 if let Some(trivia) = n.leading_trivia.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     sections.push(format!("{trivia}\n{}", rendered.trim()));
                 } else {

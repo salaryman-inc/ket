@@ -65,7 +65,7 @@ impl ReadTracking {
         let node = graph
             .get_node(&node_id)
             .ok_or_else(|| format!("Node not found: {node_id}"))?;
-        let rendered = ket_core::resolve_template(&node.body, graph, Some(node))?;
+        let rendered = ket_core::render_node_body(node, graph)?;
         self.record(actor_id, node_id, frontier.to_owned());
         Ok(json!({
             "ok": true,

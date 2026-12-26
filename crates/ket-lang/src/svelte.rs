@@ -3,13 +3,15 @@ use crate::registry::{
 };
 use crate::tauri_bridge::extract_tauri_invoke_calls;
 use crate::ts::{
-    bind_ts_body, check_typescript, extract_ts_signature, parse_ts_with_oxc, run_ts_witnesses,
+    bind_ts_body, check_typescript, extract_ts_contract, parse_ts_with_oxc, run_ts_witnesses,
     ts_workspace, TypeScriptLanguageAdapter,
 };
+use crate::ts_scope::render_ts_node_capture_safe;
 use ket_core::{
-    resolve_template, Contract, Edge, EdgeKind, ExternalImport, GraphOp, ModuleName, NodeId,
-    NodeKind, ProjectedModule, SemanticGraph, SemanticNode, VerificationResult, VerificationTimings,
-    Witness,
+    render_contract_signature_normalized, render_node_body, render_span_indexed, resolve_template,
+    Contract, Edge, EdgeKind, ExternalImport, GraphOp, ModuleName, NodeId, NodeKind,
+    ProjectedModule, SemanticGraph, SemanticNode, SpanBindingMode, SymbolRefTarget, SymbolSpanKind,
+    SymbolSpanRef, VerificationResult, VerificationTimings, Witness,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -58,30 +60,177 @@ pub(crate) fn split_svelte_sfc(source: &str) -> ParsedSvelteSfc {
     }
 }
 
-fn replace_word_boundary(src: &str, needle: &str, replacement: &str) -> (String, bool) {
-    let mut out = String::with_capacity(src.len());
-    let mut found = false;
-    let bytes = src.as_bytes();
-    let nbytes = needle.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i..].starts_with(nbytes) {
-            let prev_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
-            let next_idx = i + nbytes.len();
-            let next_ok = next_idx == bytes.len()
-                || !(bytes[next_idx].is_ascii_alphanumeric() || bytes[next_idx] == b'_');
-            if prev_ok && next_ok {
-                out.push_str(replacement);
-                found = true;
-                i = next_idx;
+fn bind_svelte_markup(
+    markup: &str,
+    local_ids: &BTreeMap<String, (NodeId, ModuleName, NodeKind)>,
+) -> (Vec<SymbolSpanRef>, Vec<Edge>) {
+    let bytes = markup.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut spans = Vec::new();
+    let mut edge_seen = BTreeSet::new();
+    let mut edges = Vec::new();
+    let mut scopes: Vec<BTreeSet<String>> = Vec::new();
+
+    while i < len {
+        if bytes[i..].starts_with(b"<!--") {
+            if let Some(rel_end) = markup[i + 4..].find("-->") {
+                i = i + 4 + rel_end + 3;
                 continue;
             }
+            break;
         }
-        let ch = src[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
+        if bytes[i] == b'{' {
+            let expr_start = i + 1;
+            let mut depth = 1usize;
+            let mut p = expr_start;
+            while p < len && depth > 0 {
+                let b = bytes[p];
+                if b == b'"' || b == b'\'' || b == b'`' {
+                    p += 1;
+                    while p < len {
+                        if bytes[p] == b'\\' {
+                            p += 2;
+                            continue;
+                        }
+                        if bytes[p] == b {
+                            p += 1;
+                            break;
+                        }
+                        p += 1;
+                    }
+                    continue;
+                }
+                if b == b'{' {
+                    depth += 1;
+                } else if b == b'}' {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                p += 1;
+            }
+            let expr_end = p;
+            let expr = &markup[expr_start..expr_end];
+            let trimmed = expr.trim_start();
+            let trim_off = expr.len() - trimmed.len();
+
+            if trimmed.starts_with("/each") || trimmed.starts_with("/await") {
+                scopes.pop();
+                i = (expr_end + 1).min(len);
+                continue;
+            }
+
+            let mut scan_start = expr_start + trim_off;
+            let mut scan_end = expr_end;
+            let mut push_locals: Option<BTreeSet<String>> = None;
+
+            if let Some(after_each) = trimmed.strip_prefix("#each") {
+                let lead = expr_start + trim_off + "#each".len();
+                if let Some(as_pos) = after_each.find(" as ") {
+                    scan_start = lead;
+                    scan_end = lead + as_pos;
+                    let rhs = &after_each[as_pos + 4..];
+                    let mut locals = BTreeSet::new();
+                    for tok in rhs.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+                        if !tok.is_empty() {
+                            locals.insert(tok.to_string());
+                        }
+                    }
+                    push_locals = Some(locals);
+                }
+            } else if let Some(rest) = trimmed
+                .strip_prefix(":then")
+                .or_else(|| trimmed.strip_prefix(":catch"))
+            {
+                let mut locals = BTreeSet::new();
+                for tok in rest.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+                    if !tok.is_empty() {
+                        locals.insert(tok.to_string());
+                    }
+                }
+                scopes.pop();
+                scopes.push(locals);
+                i = (expr_end + 1).min(len);
+                continue;
+            } else if let Some(prefix) = ["#if", ":else if", "#await", "#key", "@html", "@const"]
+                .iter()
+                .find(|p| trimmed.starts_with(**p))
+            {
+                if *prefix == "#await" {
+                    push_locals = Some(BTreeSet::new());
+                }
+                scan_start = expr_start + trim_off + prefix.len();
+            } else if trimmed.starts_with('/') || trimmed.starts_with(':') {
+                i = (expr_end + 1).min(len);
+                continue;
+            }
+
+            let mut j = scan_start;
+            while j < scan_end {
+                let b = bytes[j];
+                if b == b'"' || b == b'\'' || b == b'`' {
+                    j += 1;
+                    while j < scan_end {
+                        if bytes[j] == b'\\' {
+                            j += 2;
+                            continue;
+                        }
+                        if bytes[j] == b {
+                            j += 1;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    continue;
+                }
+                if b.is_ascii_alphabetic() || b == b'_' || b == b'$' {
+                    let id_start = j;
+                    j += 1;
+                    while j < scan_end
+                        && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_' || bytes[j] == b'$')
+                    {
+                        j += 1;
+                    }
+                    let ident = &markup[id_start..j];
+                    let prev_non_ws = markup[scan_start..id_start].trim_end().as_bytes().last().copied();
+                    let is_prop = prev_non_ws == Some(b'.');
+                    let shadowed = scopes.iter().rev().any(|s| s.contains(ident));
+                    if !is_prop && !shadowed {
+                        if let Some((sym_id, _, _)) = local_ids.get(ident) {
+                            spans.push(SymbolSpanRef {
+                                start: id_start,
+                                end: j,
+                                target: SymbolRefTarget::Node {
+                                    node_id: sym_id.clone(),
+                                },
+                                kind: SymbolSpanKind::MarkupExpression,
+                                binding_mode: SpanBindingMode::Direct,
+                            });
+                            if edge_seen.insert(sym_id.clone()) {
+                                edges.push(Edge {
+                                    to: sym_id.clone(),
+                                    kind: EdgeKind::Reads,
+                                });
+                            }
+                        }
+                    }
+                    continue;
+                }
+                j += 1;
+            }
+
+            if let Some(locals) = push_locals {
+                scopes.push(locals);
+            }
+            i = (expr_end + 1).min(len);
+            continue;
+        }
+        i += 1;
     }
-    (out, found)
+
+    (spans, edges)
 }
 
 fn rel_posix(root: &Path, abs: &Path) -> String {
@@ -166,11 +315,11 @@ impl LanguageAdapter for SvelteLanguageAdapter {
 
             for d in parsed.decls {
                 let (self_id, _, _) = local_ids[&d.name].clone();
-                let (template_body, edges, _) =
+                let (symbol_spans, edges, _) =
                     bind_ts_body(&d.text, &self_id, &d.name, |ident| local_ids.get(ident).cloned());
                 total_edges += edges.len();
 
-                let sig = extract_ts_signature(&d.kind, &template_body);
+                let contract = extract_ts_contract(&d.kind, &d.text, &symbol_spans, vec![]);
                 nodes.push(SemanticNode {
                     id: self_id,
                     module: module.clone(),
@@ -184,30 +333,17 @@ impl LanguageAdapter for SvelteLanguageAdapter {
                     previous_names: vec![],
                     exported: d.exported,
                     is_default_export: d.is_default_export,
-                    contract: Contract {
-                        signature: sig,
-                        behavior_tags: vec![],
-                    },
-                    body: template_body,
+                    contract,
+                    body: d.text,
                     edges,
                     external_imports: external_imports.clone(),
+                    symbol_spans,
+                    span_indexed: true,
                 });
             }
 
             if !sfc.markup.is_empty() {
-                let mut markup_body = sfc.markup.replace("@{", "@@{");
-                let mut markup_edges = Vec::new();
-                for (sym_name, (sym_id, _, _)) in &local_ids {
-                    let (replaced, hit) =
-                        replace_word_boundary(&markup_body, sym_name, &format!("@{{{sym_id}}}"));
-                    if hit {
-                        markup_body = replaced;
-                        markup_edges.push(Edge {
-                            to: sym_id.clone(),
-                            kind: EdgeKind::Reads,
-                        });
-                    }
-                }
+                let (markup_spans, markup_edges) = bind_svelte_markup(&sfc.markup, &local_ids);
                 total_edges += markup_edges.len();
                 nodes.push(SemanticNode {
                     id: format!("sv_markup_{module}"),
@@ -225,10 +361,13 @@ impl LanguageAdapter for SvelteLanguageAdapter {
                     contract: Contract {
                         signature: "svelte:markup".to_string(),
                         behavior_tags: vec!["svelte_markup".to_string()],
+                        signature_spans: vec![],
                     },
-                    body: markup_body,
+                    body: sfc.markup,
                     edges: markup_edges,
                     external_imports: vec![],
+                    symbol_spans: markup_spans,
+                    span_indexed: true,
                 });
             }
 
@@ -249,10 +388,13 @@ impl LanguageAdapter for SvelteLanguageAdapter {
                     contract: Contract {
                         signature: "svelte:style".to_string(),
                         behavior_tags: vec!["svelte_style".to_string()],
+                        signature_spans: vec![],
                     },
-                    body: style.replace("@{", "@@{"),
+                    body: style,
                     edges: vec![],
                     external_imports: vec![],
+                    symbol_spans: vec![],
+                    span_indexed: true,
                 });
             }
         }
@@ -301,7 +443,7 @@ impl LanguageAdapter for SvelteLanguageAdapter {
                 graph.allocate_unique_id(prefix, &input.module, &d.name)
             };
 
-            let (template_body, mut edges, bound) =
+            let (symbol_spans, mut edges, bound) =
                 bind_ts_body(&d.text, &node_id, &d.name, |ident| {
                     let candidates = graph.find_by_name(ident);
                     let chosen = candidates
@@ -355,7 +497,20 @@ impl LanguageAdapter for SvelteLanguageAdapter {
                 }
             }
 
-            let sig = extract_ts_signature(&d.kind, &template_body);
+            let new_contract = extract_ts_contract(
+                &d.kind,
+                &d.text,
+                &symbol_spans,
+                if let Some(ex) = existing {
+                    if input.behavior_tags.is_empty() {
+                        ex.contract.behavior_tags.clone()
+                    } else {
+                        input.behavior_tags.clone()
+                    }
+                } else {
+                    input.behavior_tags.clone()
+                },
+            );
 
             if let Some(ex) = existing {
                 let renamed = ex.name != d.name;
@@ -365,29 +520,51 @@ impl LanguageAdapter for SvelteLanguageAdapter {
                         new_name: d.name.clone(),
                     });
                 }
-                let body_changed = ex.body.split_whitespace().collect::<Vec<_>>()
-                    != template_body.split_whitespace().collect::<Vec<_>>()
+                let old_sig = render_contract_signature_normalized(
+                    &ex.contract,
+                    graph,
+                    "__ket_self__",
+                    ex.is_span_indexed(),
+                )
+                .unwrap_or_else(|_| ex.contract.signature.clone());
+                let new_sig = render_contract_signature_normalized(
+                    &new_contract,
+                    graph,
+                    "__ket_self__",
+                    true,
+                )
+                .unwrap_or_else(|_| new_contract.signature.clone());
+                let old_body_norm = if ex.is_span_indexed() {
+                    render_span_indexed(&ex.body, &ex.symbol_spans, graph, Some("__ket_self__"))
+                        .unwrap_or_else(|_| ex.body.clone())
+                } else {
+                    let mut norm = ex.clone();
+                    norm.name = "__ket_self__".to_string();
+                    resolve_template(&ex.body, graph, Some(&norm))
+                        .unwrap_or_else(|_| ex.body.clone())
+                };
+                let new_body_norm =
+                    render_span_indexed(&d.text, &symbol_spans, graph, Some("__ket_self__"))
+                        .unwrap_or_else(|_| d.text.clone());
+                let body_changed = old_body_norm.split_whitespace().collect::<Vec<_>>()
+                    != new_body_norm.split_whitespace().collect::<Vec<_>>()
                     || ex.edges != edges;
-                let sig_changed = ex.contract.signature != sig;
+                let sig_changed = old_sig.split_whitespace().collect::<Vec<_>>()
+                    != new_sig.split_whitespace().collect::<Vec<_>>();
                 if sig_changed {
                     ops.push(GraphOp::ChangeContract {
                         node_id,
-                        new_contract: Contract {
-                            signature: sig,
-                            behavior_tags: if input.behavior_tags.is_empty() {
-                                ex.contract.behavior_tags.clone()
-                            } else {
-                                input.behavior_tags.clone()
-                            },
-                        },
-                        new_body: template_body,
+                        new_contract,
+                        new_body: d.text,
                         new_edges: edges,
+                        new_symbol_spans: Some(symbol_spans),
                     });
                 } else if body_changed || !renamed {
                     ops.push(GraphOp::MutateBody {
                         node_id,
-                        new_body: template_body,
+                        new_body: d.text,
                         new_edges: edges,
+                        new_symbol_spans: Some(symbol_spans),
                     });
                 }
             } else {
@@ -411,13 +588,12 @@ impl LanguageAdapter for SvelteLanguageAdapter {
                         previous_names: vec![],
                         exported: d.exported,
                         is_default_export: d.is_default_export,
-                        contract: Contract {
-                            signature: sig,
-                            behavior_tags: input.behavior_tags.clone(),
-                        },
-                        body: template_body,
+                        contract: new_contract,
+                        body: d.text,
                         edges,
                         external_imports: vec![],
+                        symbol_spans,
+                        span_indexed: true,
                     },
                 });
             }
@@ -485,7 +661,7 @@ impl LanguageAdapter for SvelteLanguageAdapter {
                 script_lines.push(imports.iter().cloned().collect::<Vec<_>>().join("\n"));
             }
             for n in &script_nodes {
-                let rendered = resolve_template(&n.body, graph, Some(n))?;
+                let rendered = render_ts_node_capture_safe(n, graph)?;
                 if let Some(trivia) = n.leading_trivia.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     script_lines.push(format!("{trivia}\n{}", rendered.trim()));
                 } else {
@@ -501,10 +677,10 @@ impl LanguageAdapter for SvelteLanguageAdapter {
                 ));
             }
             if let Some(mn) = markup_node {
-                sections.push(resolve_template(&mn.body, graph, Some(mn))?.trim().to_string());
+                sections.push(render_node_body(mn, graph)?.trim().to_string());
             }
             if let Some(sn) = style_node {
-                sections.push(resolve_template(&sn.body, graph, Some(sn))?.trim().to_string());
+                sections.push(render_node_body(sn, graph)?.trim().to_string());
             }
 
             out.push(ProjectedModule {
