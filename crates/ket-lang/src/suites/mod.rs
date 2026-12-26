@@ -1,9 +1,22 @@
 //! File witnesses are derived from each graph, never stored as executable inline
 //! code in a signed patch. This keeps selection correct across replay and deletion.
+
+mod cases;
+mod reports;
+#[cfg(test)]
+mod tests;
+
+pub use reports::{
+    parse_js_json_report, parse_pytest_junit_report, CaseOutcome, CaseResult, SuiteReport,
+    SuiteReportError,
+};
+
 use crate::{asset_bytes, run_sandboxed_witness, verification::Workspace, LanguageRegistry};
+use cases::{build_evidence_plan, evaluate_suite_reports, EvidencePlan};
 use ket_core::{
     resolve_template, NodeKind, SemanticGraph, VerificationResult, Witness, WitnessResult,
 };
+use reports::{command_with_report_args, parse_runner_report, report_file_name};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -72,6 +85,7 @@ pub fn standalone_test(path: &str) -> bool {
 struct Suite {
     witness: Witness,
     node: String,
+    path: String,
     selector: String,
     language: &'static str,
 }
@@ -212,6 +226,7 @@ fn discover(graph: &SemanticGraph) -> Result<Vec<Suite>, String> {
                 },
                 selector,
                 node: node.id.clone(),
+                path: path.to_owned(),
                 language,
             });
         }
@@ -256,6 +271,10 @@ impl Runner {
         }
     }
 
+    const fn supports_per_case_report(self) -> bool {
+        matches!(self, Self::Vitest | Self::Jest | Self::Pytest)
+    }
+
     fn run(
         self,
         workspace: &Workspace,
@@ -291,6 +310,33 @@ impl Runner {
                 .then(|| format!("{}: {}{}", output.status_desc, output.stdout, output.stderr)),
         })
     }
+
+    fn run_with_report(
+        self,
+        workspace: &Workspace,
+        cmd: &[String],
+        suite: &Suite,
+        timeout: Duration,
+    ) -> Result<Result<SuiteReport, SuiteReportError>, String> {
+        let report_dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let report_path = report_dir.path().join(report_file_name(self));
+        let (program, args) = command_with_report_args(self, cmd, &report_path, &suite.selector)?;
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let output = run_sandboxed_witness(&program, &arg_refs, &workspace.root, timeout)
+            .map_err(|e| format!("Cannot run {program}: {e}"))?;
+        Ok(parse_runner_report(self, &suite.path, &report_path, &output))
+    }
+}
+
+fn asset_source(graph: &SemanticGraph, node_id: &str) -> Result<Option<String>, String> {
+    let Some(node) = graph.get_node(node_id) else {
+        return Ok(None);
+    };
+    if node.kind != NodeKind::Asset {
+        return Ok(None);
+    }
+    let bytes = asset_bytes(node)?;
+    Ok(String::from_utf8(bytes).ok())
 }
 
 impl TestPolicy {
@@ -320,6 +366,7 @@ impl TestPolicy {
             .map(|w| &w.id)
             .collect();
         let mut green = None;
+        let mut old_base_workspace = None;
         for suite in suites
             .iter()
             .filter(|s| selected.contains(&s.witness.id) || changed.contains(&s.node))
@@ -329,6 +376,22 @@ impl TestPolicy {
                 .iter()
                 .filter(|(r, _)| r.language() == suite.language)
             {
+                if self.red_to_green && runner.supports_per_case_report() {
+                    self.verify_per_case_suite(
+                        registry,
+                        *runner,
+                        cmd,
+                        suite,
+                        &previous,
+                        red_base,
+                        candidate,
+                        &mut green,
+                        &mut old_base_workspace,
+                        result,
+                    )?;
+                    continue;
+                }
+
                 if self.red_to_green
                     && !previous
                         .iter()
@@ -364,6 +427,135 @@ impl TestPolicy {
         let ms = start.elapsed().as_secs_f64() * 1000.0;
         result.timings.witnesses_ms += ms;
         result.timings.total_ms += ms;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_per_case_suite(
+        &self,
+        registry: &LanguageRegistry,
+        runner: Runner,
+        cmd: &[String],
+        suite: &Suite,
+        previous: &[Witness],
+        red_base: &SemanticGraph,
+        candidate: &SemanticGraph,
+        green: &mut Option<Workspace>,
+        old_base_workspace: &mut Option<Workspace>,
+        result: &mut VerificationResult,
+    ) -> Result<(), String> {
+        let timeout = self.timeout();
+        if green.is_none() {
+            *green = Some(projected(registry, candidate)?);
+        }
+        let green_report = match runner.run_with_report(
+            green.as_ref().unwrap(),
+            cmd,
+            suite,
+            timeout,
+        )? {
+            Ok(report) => report,
+            Err(err) => {
+                result.ok = false;
+                result.witness_results.push(WitnessResult {
+                    witness_id: suite.witness.id.clone(),
+                    description: format!("{runner:?} {}", suite.selector),
+                    passed: false,
+                    error: Some(format!("{err}")),
+                });
+                return Ok(());
+            }
+        };
+
+        let old_source = asset_source(red_base, &suite.node)?;
+        let same_as_base = previous
+            .iter()
+            .any(|w| w.id == suite.witness.id && w.code == suite.witness.code);
+        let same_as_red = old_source.as_deref() == Some(suite.witness.code.as_str());
+
+        if same_as_base && same_as_red {
+            let plan = EvidencePlan {
+                unchanged: true,
+                ..EvidencePlan::default()
+            };
+            let (ok, cases) =
+                evaluate_suite_reports(runner, &suite.path, None, None, &green_report, &plan);
+            result.ok &= ok;
+            result.witness_results.extend(cases);
+            return Ok(());
+        }
+
+        let old_report = if old_source.is_some() {
+            if old_base_workspace.is_none() {
+                *old_base_workspace = Some(projected(registry, red_base)?);
+            }
+            match runner.run_with_report(
+                old_base_workspace.as_ref().unwrap(),
+                cmd,
+                suite,
+                timeout,
+            )? {
+                Ok(report) => Some(report),
+                Err(SuiteReportError::CollectionFailure(_)) => None,
+                Err(err) => {
+                    result.ok = false;
+                    result.witness_results.push(WitnessResult {
+                        witness_id: suite.witness.id.clone(),
+                        description: format!("{runner:?} {}", suite.selector),
+                        passed: false,
+                        error: Some(format!(
+                            "Red-to-green rejected: baseline suite failed on the base frontier ({err})"
+                        )),
+                    });
+                    return Ok(());
+                }
+            }
+        } else {
+            None
+        };
+
+        let mut red = red_base.clone();
+        red.upsert_node(
+            candidate
+                .get_node(&suite.node)
+                .ok_or("Missing test node")?
+                .clone(),
+        );
+        let red_workspace = projected(registry, &red)?;
+        let red_report = match runner.run_with_report(&red_workspace, cmd, suite, timeout)? {
+            Ok(report) => report,
+            Err(err) => {
+                result.ok = false;
+                result.witness_results.push(WitnessResult {
+                    witness_id: suite.witness.id.clone(),
+                    description: format!("{runner:?} {}", suite.selector),
+                    passed: false,
+                    error: Some(format!(
+                        "Red-to-green rejected on the base frontier: {err}"
+                    )),
+                });
+                return Ok(());
+            }
+        };
+
+        let plan = build_evidence_plan(
+            suite.language,
+            &suite.path,
+            old_source.as_deref(),
+            &suite.witness.code,
+            old_report.as_ref(),
+            &green_report,
+        );
+        let (ok, cases) = evaluate_suite_reports(
+            runner,
+            &suite.path,
+            old_report.as_ref(),
+            Some(&red_report),
+            &green_report,
+            &plan,
+        );
+        result.ok &= ok;
+        result.witness_results.extend(cases);
         Ok(())
     }
 
