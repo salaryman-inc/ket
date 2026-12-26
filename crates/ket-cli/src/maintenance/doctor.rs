@@ -47,6 +47,14 @@ pub(super) fn run(root: &Path) {
     }
 }
 
+fn configured_key_id(root: &Path) -> Option<String> {
+    let raw = fs::read(root.join(".ket/config.json")).ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+    let id = value.get("keyId")?.as_str()?;
+    ((16..=64).contains(&id.len()) && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        .then(|| id.to_string())
+}
+
 fn key_path(root: &Path, name: &str) -> PathBuf {
     if name == "human-key.json" {
         if let Some(path) = std::env::var_os("KET_SIGNING_KEY") {
@@ -57,7 +65,8 @@ fn key_path(root: &Path, name: &str) -> PathBuf {
         .map(PathBuf::from)
         .or_else(|| std::env::home_dir().map(|p| p.join(".ket")));
     if let (Some(home), Ok(path)) = (home, root.canonicalize()) {
-        let id = hex::encode(Sha256::digest(path.as_os_str().as_encoded_bytes()));
+        let id = configured_key_id(root)
+            .unwrap_or_else(|| hex::encode(Sha256::digest(path.as_os_str().as_encoded_bytes())));
         let key = home.join("keys").join(id).join(name);
         if key.exists() {
             return key;

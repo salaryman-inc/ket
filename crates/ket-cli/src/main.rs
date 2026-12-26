@@ -12,8 +12,8 @@ use ket_crypto::{
 use ket_daemon::server::DaemonClient;
 use ket_daemon::workspace::land_human_lens_with_daemon;
 use ket_daemon::{
-    export_frontier_to_git, init_ket_workspace, open_human_lens, serve_stdio,
-    sync_human_lens, write_atomic, KetHttpDaemon, KetWorkspaceServer, McpProfile,
+    export_frontier_to_git, init_ket_workspace_with_mode, open_human_lens, serve_stdio,
+    sync_human_lens, write_atomic, InitKeyMode, KetHttpDaemon, KetWorkspaceServer, McpProfile,
 };
 use ket_lang::create_default_language_registry;
 use std::fs;
@@ -49,8 +49,14 @@ enum Commands {
         src_dir: PathBuf,
         #[arg(long)]
         store: Option<PathBuf>,
-        #[arg(long, default_value = "human-local")]
-        actor: String,
+        #[arg(long)]
+        actor: Option<String>,
+        /// Generate a fresh key in a new bucket without disturbing an existing key at this path
+        #[arg(long, conflicts_with = "recover_key")]
+        new_identity: bool,
+        /// Recover an interrupted init by verifying and enrolling an existing private key file
+        #[arg(long, conflicts_with = "new_identity")]
+        recover_key: Option<PathBuf>,
     },
     /// Open a local IDE Lens workspace from the active Frontier
     Open {
@@ -179,6 +185,8 @@ fn run(cli: Cli) -> Result<(), String> {
             src_dir,
             store,
             actor,
+            new_identity,
+            recover_key,
         } => {
             let store_root = store.as_ref().unwrap_or(&src_dir);
             if store_root.join(".ket/config.json").exists() {
@@ -186,7 +194,15 @@ fn run(cli: Cli) -> Result<(), String> {
                     "Workspace already initialized. Refusing to replace keys or policies".into(),
                 );
             }
-            let (cfg, key, _kp) = init_ket_workspace(store_root, &actor)?;
+            let mode = if let Some(path) = recover_key {
+                InitKeyMode::RecoverKey(path)
+            } else if new_identity {
+                InitKeyMode::NewIdentity
+            } else {
+                InitKeyMode::Default
+            };
+            let (cfg, key, kp) =
+                init_ket_workspace_with_mode(store_root, actor.as_deref(), None, &mode)?;
             if store.is_none() {
                 let mut ws = KetWorkspaceServer::new(&src_dir, None, McpProfile::Full)?;
                 ws.with_snapshot(daily::initialize)?;
@@ -194,7 +210,7 @@ fn run(cli: Cli) -> Result<(), String> {
             println!("Initialized ket workspace in {}", store_root.display());
             println!("  config:  {}", cfg.display());
             println!("  keypair: {} (ML-DSA-87 local private key)", key.display());
-            println!("  actorId: {actor}");
+            println!("  actorId: {}", kp.actor_id);
         }
         Commands::Open {
             src_dir,

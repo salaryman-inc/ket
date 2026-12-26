@@ -396,3 +396,123 @@ fn isolated_key_home_leaves_preexisting_user_keys_and_env_untouched() {
         1
     );
 }
+
+#[test]
+fn interrupted_init_recovery_refuses_mismatch_and_preserves_key() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("project");
+    let home = tmp.path().join("private");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("m.py"), "def price():\n    return 1\n").unwrap();
+
+    ket(&root, &["init", "--actor", "alice"]);
+    let key_file = fs::read_dir(home.join("keys"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path()
+        .join("human-key.json");
+    let key_bytes = fs::read(&key_file).unwrap();
+
+    fs::remove_dir_all(root.join(".ket")).unwrap();
+
+    let blocked = run(&root, &["init", "--actor", "alice"], false);
+    assert!(
+        blocked.contains("--recover-key") && blocked.contains("--new-identity"),
+        "{blocked}"
+    );
+    assert!(!root.join(".ket/config.json").exists());
+    assert_eq!(fs::read(&key_file).unwrap(), key_bytes);
+
+    let key_str = key_file.to_str().unwrap();
+    let mismatch = run(
+        &root,
+        &["init", "--recover-key", key_str, "--actor", "bob"],
+        false,
+    );
+    assert!(mismatch.contains("Identity mismatch"), "{mismatch}");
+    assert!(!root.join(".ket/config.json").exists());
+    assert_eq!(fs::read(&key_file).unwrap(), key_bytes);
+
+    let recovered = ket(
+        &root,
+        &["init", "--recover-key", key_str, "--actor", "alice"],
+    );
+    assert!(recovered.contains("actorId: alice"), "{recovered}");
+    assert_eq!(fs::read(&key_file).unwrap(), key_bytes);
+
+    fs::write(root.join("m.py"), "def price():\n    return 5\n").unwrap();
+    assert!(ket(&root, &["land"]).contains("p_1_alice"));
+}
+
+#[test]
+fn moved_checkout_path_reuse_and_legacy_reconnect_preserve_both_identities() {
+    let tmp = tempfile::tempdir().unwrap();
+    let original = tmp.path().join("project");
+    let moved = tmp.path().join("project-moved");
+    let home = tmp.path().join("private");
+    fs::create_dir(&original).unwrap();
+    fs::write(original.join("m.py"), "def pay():\n    return 1\n").unwrap();
+
+    ket(&original, &["init", "--actor", "alice"]);
+    let alice_key = fs::read_dir(home.join("keys"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path()
+        .join("human-key.json");
+    let alice_bytes = fs::read(&alice_key).unwrap();
+
+    fs::rename(&original, &moved).unwrap();
+    fs::create_dir(&original).unwrap();
+    fs::write(original.join("n.py"), "def tax():\n    return 2\n").unwrap();
+
+    let reused_err = run(&original, &["init", "--actor", "bob"], false);
+    assert!(
+        reused_err.contains("--new-identity")
+            && reused_err.contains("reconnect-key")
+            && reused_err.contains("alice"),
+        "{reused_err}"
+    );
+    assert_eq!(fs::read(&alice_key).unwrap(), alice_bytes);
+    assert!(!original.join(".ket/config.json").exists());
+
+    ket(&original, &["init", "--new-identity", "--actor", "bob"]);
+    assert_eq!(fs::read(&alice_key).unwrap(), alice_bytes);
+    assert_eq!(fs::read_dir(home.join("keys")).unwrap().count(), 2);
+
+    fs::write(original.join("n.py"), "def tax():\n    return 9\n").unwrap();
+    assert!(ket(&original, &["land"]).contains("p_1_bob"));
+
+    fs::write(moved.join("m.py"), "def pay():\n    return 7\n").unwrap();
+    assert!(ket(&moved, &["land"]).contains("p_1_alice"));
+
+    let moved_cfg_path = moved.join(".ket/config.json");
+    let mut cfg = read(&moved_cfg_path);
+    cfg.as_object_mut().unwrap().remove("keyId");
+    fs::write(&moved_cfg_path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+
+    fs::write(moved.join("m.py"), "def pay():\n    return 8\n").unwrap();
+    let missing_err = run(&moved, &["land"], false);
+    assert!(missing_err.contains("reconnect-key"), "{missing_err}");
+
+    let bob_key = fs::read_dir(home.join("keys"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path().join("human-key.json"))
+        .find(|p| p != &alice_key)
+        .unwrap();
+    let wrong_key = run(
+        &moved,
+        &["actor", "reconnect-key", "--key", bob_key.to_str().unwrap()],
+        false,
+    );
+    assert!(wrong_key.contains("enrolled human"), "{wrong_key}");
+
+    let reconnected = ket(&moved, &["actor", "reconnect-key"]);
+    assert!(reconnected.contains("alice"), "{reconnected}");
+    assert_eq!(fs::read(&alice_key).unwrap(), alice_bytes);
+    assert!(ket(&moved, &["land"]).contains("p_2_alice"));
+}

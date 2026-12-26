@@ -59,6 +59,8 @@ pub struct PersistedKetConfig {
     pub trusted_ca_keys: BTreeMap<String, String>,
     #[serde(default)]
     pub revoked_cert_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_id: Option<String>,
 }
 
 impl PersistedKetConfig {
@@ -350,6 +352,7 @@ pub struct KetWorkspaceServer {
     pub(crate) read_tracking: ReadTracking,
     custom_verifier: Option<VerifierHook>,
     key_home_override: Option<PathBuf>,
+    key_id: Option<String>,
 }
 
 impl KetWorkspaceServer {
@@ -437,6 +440,7 @@ impl KetWorkspaceServer {
             read_tracking: ReadTracking::default(),
             custom_verifier: None,
             key_home_override: None,
+            key_id: None,
         };
 
         server.load_persisted_config()?;
@@ -1053,6 +1057,7 @@ impl KetWorkspaceServer {
             revoked_cert_ids: self.revoked_cert_ids.clone(),
             deploy_webhook_urls: self.deploy_webhook_urls.lock().unwrap().clone(),
             tests: self.tests.clone(),
+            key_id: self.key_id.clone(),
         };
         let mut env_state = self.envs.export_persisted_state();
         env_state
@@ -1109,6 +1114,12 @@ impl KetWorkspaceServer {
         }
         let cfg: PersistedKetConfig = schema::read(&cfg_path)?;
         cfg.validate_version()?;
+        if let Some(ref id) = cfg.key_id {
+            if !identity::is_valid_key_id(id) {
+                return Err("Invalid keyId in .ket/config.json".into());
+            }
+        }
+        self.key_id = cfg.key_id;
         self.persisted_actors.replace(cfg.public_keys.keys().cloned().collect());
         self.access = cfg.access;
         self.revoked_cert_ids = cfg.revoked_cert_ids;
@@ -2051,6 +2062,7 @@ pub mod maintenance;
 mod access;
 pub use access::{AccessControl, ActorRole};
 mod identity;
+pub use identity::InitKeyMode;
 mod lens;
 pub use lens::{
     human_lens_status, land_human_lens, land_human_lens_with_daemon, open_human_lens,
@@ -2069,6 +2081,15 @@ pub fn init_ket_workspace_in(
     actor_id: &str,
     key_home: Option<&Path>,
 ) -> Result<(PathBuf, PathBuf, ActorKeyPair), String> {
+    init_ket_workspace_with_mode(store_root, Some(actor_id), key_home, &InitKeyMode::Default)
+}
+
+pub fn init_ket_workspace_with_mode(
+    store_root: &Path,
+    actor_id: Option<&str>,
+    key_home: Option<&Path>,
+    mode: &InitKeyMode,
+) -> Result<(PathBuf, PathBuf, ActorKeyPair), String> {
     let ket_dir = store_root.join(".ket");
     let _lock = WorkspaceLock::acquire(&ket_dir)?;
     Transaction::recover(&ket_dir)?;
@@ -2076,11 +2097,12 @@ pub fn init_ket_workspace_in(
     if config_path.try_exists().map_err(|e| e.to_string())? {
         return Err("Workspace already initialized. Refusing to replace existing keys.".into());
     }
-    let (key_path, kp) = identity::init_signer(store_root, actor_id, key_home)?;
+    let (key_path, key_id, kp) = identity::init_signer(store_root, actor_id, key_home, mode)?;
+    let enrolled_actor = kp.actor_id.clone();
 
     let mut policies = BTreeMap::new();
     policies.insert(
-        actor_id.to_string(),
+        enrolled_actor.clone(),
         CapabilityPolicy {
             allowed_nodes: vec!["*".to_string()],
             allow_new_network_effect: true,
@@ -2089,10 +2111,10 @@ pub fn init_ket_workspace_in(
         },
     );
     let mut public_keys = BTreeMap::new();
-    public_keys.insert(actor_id.to_string(), kp.public_key_b64.clone());
+    public_keys.insert(enrolled_actor.clone(), kp.public_key_b64.clone());
 
     let mut human_actors = BTreeSet::new();
-    human_actors.insert(actor_id.to_string());
+    human_actors.insert(enrolled_actor);
 
     let cfg = PersistedKetConfig {
         version: 1,
@@ -2105,6 +2127,7 @@ pub fn init_ket_workspace_in(
         revoked_cert_ids: Vec::new(),
         deploy_webhook_urls: vec![],
         tests: TestPolicy::default(),
+        key_id,
     };
     write_atomic(
         &config_path,
