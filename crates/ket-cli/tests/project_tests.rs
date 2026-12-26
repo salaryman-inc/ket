@@ -9,9 +9,12 @@ use std::{
 };
 
 fn invoke(root: &Path, args: &[&str], trust: bool) -> Output {
+    let home = root.parent().unwrap().join("ket-home");
     Command::new(env!("CARGO_BIN_EXE_ket"))
         .args(args)
         .current_dir(root)
+        .env("KET_HOME", &home)
+        .env_remove("KET_SIGNING_KEY")
         .env("KET_TRUST_PROJECT_RUNNERS", if trust { "1" } else { "0" })
         .env("KET_TEST_SECRET", "must not leak")
         .output()
@@ -33,13 +36,22 @@ fn setup(root: &Path, policy: Value) {
 }
 
 fn open(root: &Path) -> KetWorkspaceServer {
-    KetWorkspaceServer::new(root, None, McpProfile::Full).unwrap()
+    KetWorkspaceServer::new(root, None, McpProfile::Full)
+        .unwrap()
+        .with_key_home(root.parent().unwrap().join("ket-home"))
+}
+
+fn project_dir() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("project");
+    fs::create_dir(&root).unwrap();
+    (dir, root)
 }
 
 #[test]
 fn selective_project_tests_require_trust_and_reject_vacuous_evidence() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
+    let (_dir, root) = project_dir();
+    let root = root.as_path();
     fs::write(root.join("pricing.py"), "def price():\n    return 1\n").unwrap();
     fs::write(root.join("tax.py"), "def tax():\n    return 0\n").unwrap();
     fs::write(
@@ -126,9 +138,9 @@ fn wait_until(mut condition: impl FnMut() -> bool) {
 
 #[test]
 fn asynchronous_rollback_preserves_concurrent_land_and_audit_after_restart() {
-    let dir = tempfile::tempdir().unwrap();
+    let (_dir, root) = project_dir();
     let gate = tempfile::tempdir().unwrap();
-    let root = dir.path();
+    let root = root.as_path();
     fs::write(root.join("a.py"), "def price():\n    return 1\n").unwrap();
     fs::write(root.join("b.py"), "def tax():\n    return 1\n").unwrap();
     let probe = r"from pathlib import Path
@@ -188,8 +200,8 @@ assert price() == 1";
 
 #[test]
 fn cargo_filters_real_inline_tests_and_rejects_vacuous_case() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
+    let (_dir, root) = project_dir();
+    let root = root.as_path();
     fs::create_dir(root.join("src")).unwrap();
     fs::write(
         root.join("Cargo.toml"),
@@ -244,8 +256,8 @@ fn ts_suite_imports_and_reverse_call_edges_select_only_dirty_files() {
 
 #[test]
 fn unavailable_probe_remains_tentative_and_retries_on_trusted_reopen() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
+    let (_dir, root) = project_dir();
+    let root = root.as_path();
     fs::write(root.join("a.py"), "def amount():\n    return 1\n").unwrap();
     setup(root, json!({"probes":[["ket-no-such-probe-executable"]]}));
     fs::write(root.join("a.py"), "def amount():\n    return 2\n").unwrap();

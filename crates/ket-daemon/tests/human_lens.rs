@@ -1,6 +1,6 @@
 use ket_core::{GraphOp, NodeKind};
 use ket_daemon::{
-    human_lens_status, init_ket_workspace, land_human_lens, open_human_lens, sync_human_lens,
+    human_lens_status, init_ket_workspace_in, land_human_lens, open_human_lens, sync_human_lens,
     KetWorkspaceServer, LocalLensManifest, McpProfile,
 };
 use ket_lang::verify_ts_syntax_and_witnesses;
@@ -11,8 +11,10 @@ use tempfile::{tempdir, TempDir};
 
 const SOURCE: &str = "export function a() { return 1; }\n\nexport function b() { return 2; }\n";
 
-fn server(root: &Path) -> KetWorkspaceServer {
-    let mut ws = KetWorkspaceServer::new(root, None, McpProfile::Full).unwrap();
+fn server(dir: &Path) -> KetWorkspaceServer {
+    let mut ws = KetWorkspaceServer::new(dir.join("project"), None, McpProfile::Full)
+        .unwrap()
+        .with_key_home(dir.join("ket-home"));
     ws.set_custom_verifier(Some(Arc::new(|graph, witnesses| {
         verify_ts_syntax_and_witnesses(graph, witnesses).unwrap()
     })));
@@ -32,15 +34,18 @@ fn open(ws: &KetWorkspaceServer) -> TempDir {
 }
 
 fn setup(extra: &[(&str, &str)]) -> (TempDir, KetWorkspaceServer, TempDir) {
-    let root = tempdir().unwrap();
-    fs::write(root.path().join("m.ts"), SOURCE).unwrap();
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("project");
+    let home = tmp.path().join("ket-home");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("m.ts"), SOURCE).unwrap();
     for (path, text) in extra {
-        fs::write(root.path().join(path), text).unwrap();
+        fs::write(root.join(path), text).unwrap();
     }
-    init_ket_workspace(root.path(), "dev").unwrap();
-    let ws = server(root.path());
+    init_ket_workspace_in(&root, "dev", Some(&home)).unwrap();
+    let ws = server(tmp.path());
     let lens = open(&ws);
-    (root, ws, lens)
+    (tmp, ws, lens)
 }
 
 fn land(ws: &mut KetWorkspaceServer, lens: &TempDir) -> Vec<String> {

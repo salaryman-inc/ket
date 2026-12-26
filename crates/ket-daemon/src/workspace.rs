@@ -332,6 +332,7 @@ pub struct KetWorkspaceServer {
     patch_counter: usize,
     pub(crate) read_tracking: ReadTracking,
     custom_verifier: Option<VerifierHook>,
+    key_home_override: Option<PathBuf>,
 }
 
 impl KetWorkspaceServer {
@@ -418,6 +419,7 @@ impl KetWorkspaceServer {
             patch_counter: 0,
             read_tracking: ReadTracking::default(),
             custom_verifier: None,
+            key_home_override: None,
         };
 
         server.load_persisted_config()?;
@@ -476,6 +478,15 @@ impl KetWorkspaceServer {
 
     pub fn set_custom_verifier(&mut self, verifier: Option<CustomVerifierFn>) {
         self.custom_verifier = verifier.map(VerifierHook);
+    }
+
+    pub fn set_key_home(&mut self, key_home: Option<PathBuf>) {
+        self.key_home_override = key_home;
+    }
+
+    pub fn with_key_home(mut self, key_home: impl Into<PathBuf>) -> Self {
+        self.key_home_override = Some(key_home.into());
+        self
     }
 
     /// A fresh ingest may assign different IDs to declarations added through a lens.
@@ -900,6 +911,7 @@ impl KetWorkspaceServer {
                 fresh.add_deploy_webhook(url);
             }
             fresh.custom_verifier = self.custom_verifier.take();
+            fresh.key_home_override = self.key_home_override.take();
             fresh.read_tracking = std::mem::take(&mut self.read_tracking);
             fresh.narrative = std::mem::take(&mut self.narrative);
             *self = fresh;
@@ -1975,6 +1987,14 @@ pub fn init_ket_workspace(
     store_root: &Path,
     actor_id: &str,
 ) -> Result<(PathBuf, PathBuf, ActorKeyPair), String> {
+    init_ket_workspace_in(store_root, actor_id, None)
+}
+
+pub fn init_ket_workspace_in(
+    store_root: &Path,
+    actor_id: &str,
+    key_home: Option<&Path>,
+) -> Result<(PathBuf, PathBuf, ActorKeyPair), String> {
     let ket_dir = store_root.join(".ket");
     let _lock = WorkspaceLock::acquire(&ket_dir)?;
     Transaction::recover(&ket_dir)?;
@@ -1982,7 +2002,7 @@ pub fn init_ket_workspace(
     if config_path.try_exists().map_err(|e| e.to_string())? {
         return Err("Workspace already initialized. Refusing to replace existing keys.".into());
     }
-    let (key_path, kp) = identity::init_signer(store_root, actor_id)?;
+    let (key_path, kp) = identity::init_signer(store_root, actor_id, key_home)?;
 
     let mut policies = BTreeMap::new();
     policies.insert(

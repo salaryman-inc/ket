@@ -1,12 +1,22 @@
 use ket_daemon::{KetWorkspaceServer, McpProfile};
 use serde_json::json;
+use std::ffi::OsStr;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+
+fn key_home(dir: &Path) -> PathBuf {
+    dir.ancestors()
+        .find(|p| p.file_name() == Some(OsStr::new("project")))
+        .and_then(Path::parent)
+        .map_or_else(|| dir.join(".test-ket-home"), |p| p.join("ket-home"))
+}
 
 fn invoke(dir: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_ket"))
         .current_dir(dir)
+        .env("KET_HOME", key_home(dir))
+        .env_remove("KET_SIGNING_KEY")
         .args(args)
         .output()
         .unwrap()
@@ -24,18 +34,31 @@ fn fails(dir: &Path, args: &[&str]) -> String {
     String::from_utf8(output.stderr).unwrap()
 }
 
-fn workspace() -> tempfile::TempDir {
+struct TestWorkspace {
+    _tmp: tempfile::TempDir,
+    root: PathBuf,
+}
+
+impl TestWorkspace {
+    fn path(&self) -> &Path {
+        &self.root
+    }
+}
+
+fn workspace() -> TestWorkspace {
     let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
+    let root = tmp.path().join("project");
     fs::create_dir_all(root.join("nested/deeper")).unwrap();
     fs::write(root.join("nested/a.py"), "def price():\r\n    return 0\r\n").unwrap();
     fs::write(root.join("b.py"), "def tax():\n    return 1\n").unwrap();
-    ket(root, &["init", "--actor", "alice"]);
-    tmp
+    ket(&root, &["init", "--actor", "alice"]);
+    TestWorkspace { _tmp: tmp, root }
 }
 
 fn server(dir: &Path) -> KetWorkspaceServer {
-    KetWorkspaceServer::new(dir, None, McpProfile::Full).unwrap()
+    KetWorkspaceServer::new(dir, None, McpProfile::Full)
+        .unwrap()
+        .with_key_home(key_home(dir))
 }
 
 #[test]
@@ -335,6 +358,8 @@ fn interactive_selection_lands_the_chosen_variant() {
     conflict(root);
     let mut child = Command::new(env!("CARGO_BIN_EXE_ket"))
         .current_dir(root)
+        .env("KET_HOME", key_home(root))
+        .env_remove("KET_SIGNING_KEY")
         .args(["resolve", "tax"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

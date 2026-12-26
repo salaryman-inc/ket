@@ -218,12 +218,17 @@ fn descriptor_lifetime_auth_origin_and_webhook_rejections() {
 
 #[test]
 fn background_refresh_streams_external_commits_and_rejects_replayed_lens_edits() {
-    use ket_daemon::{init_ket_workspace, land_human_lens, open_human_lens};
+    use ket_daemon::{init_ket_workspace_in, land_human_lens, open_human_lens};
 
     let (root, _) = workspace();
+    let key_home = tempfile::tempdir().unwrap();
     let lens = tempfile::tempdir().unwrap();
-    init_ket_workspace(root.path(), "dev").unwrap();
-    let open = || KetWorkspaceServer::new(root.path(), None, McpProfile::Full).unwrap();
+    init_ket_workspace_in(root.path(), "dev", Some(key_home.path())).unwrap();
+    let open = || {
+        KetWorkspaceServer::new(root.path(), None, McpProfile::Full)
+            .unwrap()
+            .with_key_home(key_home.path())
+    };
     let daemon = KetHttpDaemon::start(Arc::new(Mutex::new(open())), 0).unwrap();
     let mut stream = events(&daemon);
     assert!(next_event(&mut stream).contains("F0"));

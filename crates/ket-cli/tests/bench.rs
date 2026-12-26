@@ -4,8 +4,11 @@ use std::process::Command;
 
 fn run(args: &[&str]) -> (Value, String) {
     let dir = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_ket"))
         .current_dir(dir.path())
+        .env("KET_HOME", home.path())
+        .env_remove("KET_SIGNING_KEY")
         .args(["bench", "--out", "results", "--json"])
         .args(args)
         .output()
@@ -77,8 +80,11 @@ fn scale_ceiling_projection_witnesses_and_checkpoint() {
 
 #[test]
 fn zero_workloads_are_invalid() {
+    let home = tempfile::tempdir().unwrap();
     for arg in ["--samples", "--max-nodes", "--max-patches"] {
         let out = Command::new(env!("CARGO_BIN_EXE_ket"))
+            .env("KET_HOME", home.path())
+            .env_remove("KET_SIGNING_KEY")
             .args(["bench", arg, "0"])
             .output()
             .unwrap();

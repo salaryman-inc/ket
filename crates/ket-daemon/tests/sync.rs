@@ -1,7 +1,7 @@
 use ket_core::GraphOp;
 use ket_crypto::ActorKeyPair;
 use ket_daemon::{
-    export_frontier_to_git, git, init_ket_workspace, remote, KetWorkspaceServer, McpProfile,
+    export_frontier_to_git, git, init_ket_workspace_in, remote, KetWorkspaceServer, McpProfile,
 };
 use std::{fs, path::Path, process::Command, sync::Arc};
 use tempfile::{tempdir, TempDir};
@@ -27,7 +27,11 @@ fn run(dir: &Path, args: &[&str]) -> String {
 }
 
 fn open(dir: &Path) -> KetWorkspaceServer {
-    let mut ws = KetWorkspaceServer::new(dir, None, McpProfile::Full).unwrap();
+    let root = dir.join("project");
+    let _ = fs::create_dir_all(&root);
+    let mut ws = KetWorkspaceServer::new(&root, None, McpProfile::Full)
+        .unwrap()
+        .with_key_home(dir.join("ket-home"));
     ws.set_custom_verifier(Some(Arc::new(|graph, witnesses| {
         ket_lang::verify_ts_syntax_and_witnesses(graph, witnesses).unwrap()
     })));
@@ -36,13 +40,16 @@ fn open(dir: &Path) -> KetWorkspaceServer {
 
 fn fixture() -> (TempDir, KetWorkspaceServer, ActorKeyPair) {
     let dir = tempdir().unwrap();
-    fs::write(dir.path().join("lib.ts"),"export function price(): number { return 1; }\n\nexport function tax(): number { return 2; }\n").unwrap();
+    let root = dir.path().join("project");
+    let home = dir.path().join("ket-home");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("lib.ts"),"export function price(): number { return 1; }\n\nexport function tax(): number { return 2; }\n").unwrap();
     fs::write(
-        dir.path().join("app.ts"),
+        root.join("app.ts"),
         "import { price } from \"./lib\";\nexport function bill(): number { return price(); }\n",
     )
     .unwrap();
-    let (_, _, key) = init_ket_workspace(dir.path(), "dev").unwrap();
+    let (_, _, key) = init_ket_workspace_in(&root, "dev", Some(&home)).unwrap();
     let ws = open(dir.path());
     (dir, ws, key)
 }
@@ -282,7 +289,7 @@ fn native_sync_deduplicates_and_checks_signatures_history_and_blobs() {
     );
     assert_eq!(target.repo.graph, ws.repo.graph);
     assert!(!target.keys.has_private_key("dev"));
-    assert!(!copy.path().join(".ket/human-key.json").exists());
+    assert!(!copy.path().join("project/.ket/human-key.json").exists());
     drop(target);
     let mut target = open(copy.path());
     assert_eq!(
@@ -346,16 +353,19 @@ fn native_sync_deduplicates_and_checks_signatures_history_and_blobs() {
 #[test]
 fn native_sync_preserves_binary_blobs_and_batched_frontiers_after_restart() {
     let src = tempdir().unwrap();
+    let src_root = src.path().join("project");
+    let src_home = src.path().join("ket-home");
+    fs::create_dir(&src_root).unwrap();
     let remote = tempdir().unwrap();
     let replica = tempdir().unwrap();
     let bytes = [0xff, 0, 1, 2];
-    fs::write(src.path().join("image.bin"), bytes).unwrap();
+    fs::write(src_root.join("image.bin"), bytes).unwrap();
     fs::write(
-        src.path().join("m.ts"),
+        src_root.join("m.ts"),
         "export function a() { return 0; }\nexport function b() { return 0; }\n",
     )
     .unwrap();
-    init_ket_workspace(src.path(), "dev").unwrap();
+    init_ket_workspace_in(&src_root, "dev", Some(&src_home)).unwrap();
     let mut ws = open(src.path());
     ws.ensure_agent("bot").unwrap();
     for name in ["a", "b"] {

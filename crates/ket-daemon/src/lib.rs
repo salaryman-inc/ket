@@ -15,8 +15,8 @@ pub use workspace::canonical_client_edit_payload;
 pub use workspace::{
     canonical_human_cosign_payload,
     canonical_preview_approval_payload, export_frontier_to_git, human_lens_status, init_ket_workspace,
-    land_human_lens, open_human_lens, sync_human_lens, HttpPreviewWebhookHook, KetWorkspaceServer,
-    LocalLensManifest, McpProfile, PersistedKetConfig,
+    init_ket_workspace_in, land_human_lens, open_human_lens, sync_human_lens,
+    HttpPreviewWebhookHook, KetWorkspaceServer, LocalLensManifest, McpProfile, PersistedKetConfig,
 };
 
 #[cfg(test)]
@@ -92,19 +92,23 @@ mod tests {
     fn full_rust_daemon_human_ide_loop_5verb_agent_persistence_git_export_and_lms_release() {
         let sample_src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../sample-app/src");
         let store_tmp = tempfile::tempdir().unwrap();
+        let key_home = tempfile::tempdir().unwrap();
         let ide_tmp = tempfile::tempdir().unwrap();
         let git_tmp = tempfile::tempdir().unwrap();
 
-        let (cfg_path, key_path, _kp) = init_ket_workspace(store_tmp.path(), "human-dev").unwrap();
+        let (cfg_path, key_path, _kp) =
+            init_ket_workspace_in(store_tmp.path(), "human-dev", Some(key_home.path())).unwrap();
         assert!(cfg_path.exists());
         assert!(key_path.exists());
+        assert!(key_path.starts_with(key_home.path().canonicalize().unwrap()));
 
         let mut ws = KetWorkspaceServer::new(
             &sample_src,
             Some(store_tmp.path().to_path_buf()),
             McpProfile::Agent,
         )
-        .unwrap();
+        .unwrap()
+        .with_key_home(key_home.path());
         attach_oxc_fallback_if_no_tsc(&mut ws);
         ws.ensure_agent("agent-5verb").unwrap();
 
@@ -548,8 +552,10 @@ mod tests {
             )
             .unwrap()
         };
-        let (_, _, human) = init_ket_workspace(store.path(), "reviewer").unwrap();
-        let mut ws = open();
+        let key_home = tempfile::tempdir().unwrap();
+        let (_, _, human) =
+            init_ket_workspace_in(store.path(), "reviewer", Some(key_home.path())).unwrap();
+        let mut ws = open().with_key_home(key_home.path());
         attach_oxc_fallback_if_no_tsc(&mut ws);
         ws.ensure_agent("bot").unwrap();
         let edit = ws
