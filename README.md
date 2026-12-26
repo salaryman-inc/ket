@@ -232,6 +232,12 @@ cd spec && lake build
 cd .. && cargo test --workspace
 ```
 
+## Website
+
+Open [site/index.html](site/index.html) locally to try the interactive guide. The static site has no build step. It bundles Inter under the [SIL Open Font License](site/Inter-LICENSE.txt).
+
+To publish, select **GitHub Actions** under **Settings → Pages → Build and deployment**. The [Deploy website workflow](.github/workflows/pages.yml) publishes only `site/` when the site or workflow changes on `main`. Run it manually from the Actions tab if Pages was enabled after the push.
+
 ## License & Availability
 
 **Source Available — No License Granted (All Rights Reserved).**
