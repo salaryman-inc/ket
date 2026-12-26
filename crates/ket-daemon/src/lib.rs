@@ -13,10 +13,10 @@ pub use server::{serve_stdio, KetHttpDaemon};
 #[allow(deprecated)]
 pub use workspace::canonical_client_edit_payload;
 pub use workspace::{
-    canonical_human_cosign_payload,
-    canonical_preview_approval_payload, export_frontier_to_git, human_lens_status, init_ket_workspace,
-    init_ket_workspace_in, land_human_lens, open_human_lens, sync_human_lens,
-    HttpPreviewWebhookHook, KetWorkspaceServer, LocalLensManifest, McpProfile, PersistedKetConfig,
+    canonical_human_cosign_payload, canonical_preview_approval_payload, export_frontier_to_git,
+    human_lens_status, init_ket_workspace, init_ket_workspace_in, init_ket_workspace_with_mode,
+    land_human_lens, open_human_lens, sync_human_lens, HttpPreviewWebhookHook, InitKeyMode,
+    KetWorkspaceServer, LocalLensManifest, McpProfile, PersistedKetConfig,
 };
 
 #[cfg(test)]

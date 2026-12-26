@@ -8,7 +8,13 @@ Key files contain plaintext secrets. Ket restricts them to mode `0600` on Unix a
 
 The repository config holds public keys, issuer trust, revocation records and policy. Protect write access to the store. Operators with that access can change trust. Native sync transfers public audit keys and history. It leaves local policy and private keys in place.
 
-CLI land, resolve, revert, approvals, Git import and push use the local human signer. Set `KET_SIGNING_KEY` to an explicit key file for another enrolled human or after moving a checkout. Ket checks the key against the enrolled human identity. Older workspaces can still read `.ket/human-key.json` when no external key exists. Move that file to a private user directory, restrict access and set `KET_SIGNING_KEY`. Rotate any key that may have leaked.
+CLI land, resolve, revert, approvals, Git import and push use the local human signer. Set `KET_SIGNING_KEY` to an explicit key file for another enrolled human. New checkouts record an opaque `keyId` bucket identifier in `.ket/config.json` so moving a checkout preserves access to its enrolled key. For older checkouts moved to a new path, run `ket actor reconnect-key` (or `ket actor reconnect-key --key <path>`) to verify and bind the enrolled key without overwriting secrets.
+
+If `ket init` finds an existing key in the default bucket (from an interrupted `ket init` or a previously moved checkout at the same path), it refuses to overwrite or silently reuse it:
+- Recover an interrupted init with the existing key: `ket init --recover-key <path> --actor <actor>`
+- Initialize a distinct new project at the old path without disturbing the original key: `ket init --new-identity --actor <actor>`
+
+Ket checks the key against the enrolled human identity. Older workspaces can still read `.ket/human-key.json` when no external key exists. Move that file to a private user directory, restrict access and set `KET_SIGNING_KEY`. Rotate any key that may have leaked.
 
 ## Enroll a person or service
 

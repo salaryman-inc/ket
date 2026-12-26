@@ -63,6 +63,11 @@ pub(super) enum Actor {
     Revoke {
         actor: String,
     },
+    /// Verify and reconnect a moved checkout to its enrolled local human signing key
+    ReconnectKey {
+        #[arg(long)]
+        key: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -275,6 +280,10 @@ pub(super) fn run(command: Commands) -> Result<(), String> {
             Actor::Revoke { actor } => {
                 workspace(store)?.revoke_actor(&actor)?;
                 println!("Revoked {actor}");
+            }
+            Actor::ReconnectKey { key } => {
+                let (actor, path) = workspace(store)?.reconnect_local_key(key.as_deref())?;
+                println!("Reconnected local signing key for {actor} at {}", path.display());
             }
         },
         Commands::Cert { store, action } => match action {
