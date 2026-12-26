@@ -291,6 +291,23 @@ impl Checks<'_> {
     }
 }
 
+fn parse_explicit_parents(args: &Value) -> Result<Option<Vec<String>>, String> {
+    let Some(raw) = args.get("parents").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let arr = raw
+        .as_array()
+        .ok_or_else(|| "Invalid causal parents: expected an array of patch IDs".to_string())?;
+    let mut parents = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(id) = item.as_str() else {
+            return Err("Invalid causal parents: every parent ID must be a string".to_string());
+        };
+        parents.push(id.to_string());
+    }
+    Ok(Some(parents))
+}
+
 fn parse_witnesses_arg(args: &Value) -> Vec<Witness> {
     if let Some(arr) = args["witnesses"].as_array() {
         arr.iter()
@@ -531,6 +548,7 @@ impl KetWorkspaceServer {
                 ));
             }
             self.check_pending_authority(patch)?;
+            self.validate_causal_parents(patch)?;
         }
         let checks = Checks {
             registry: &self.registry,
@@ -740,6 +758,7 @@ impl KetWorkspaceServer {
             return Err(format!("No capability policy registered for actor {actor_id}"));
         };
         let patch_id = patch.id.clone();
+        self.validate_causal_parents(&patch)?;
         let decision = self.authorize_local(pol, &patch);
         if decision != AuthDecision::Allowed {
             self.metrics.record("security_rejected", None, &patch_id);
@@ -775,6 +794,51 @@ impl KetWorkspaceServer {
             }
         }
         Ok(None)
+    }
+
+    fn validate_causal_parents(&self, patch: &CausalPatch) -> Result<(), String> {
+        let mut seen = BTreeSet::new();
+        for parent in &patch.parents {
+            if parent.is_empty() {
+                return Err(format!(
+                    "Invalid causal parent of {}: parent ID cannot be empty",
+                    patch.id
+                ));
+            }
+            if parent == &patch.id {
+                return Err(format!(
+                    "Invalid causal parent {parent} of {}: self-reference is not permitted",
+                    patch.id
+                ));
+            }
+            if !seen.insert(parent.as_str()) {
+                return Err(format!(
+                    "Invalid causal parent {parent} of {}: duplicate parent ID",
+                    patch.id
+                ));
+            }
+            let in_history = self.log.entries.iter().any(|entry| entry.patch.id == *parent);
+            if in_history {
+                continue;
+            }
+            let permitted_superseded = patch.mutates.iter().any(|op| {
+                matches!(
+                    op,
+                    GraphOp::ResolveSuperposition { supersedes, .. }
+                        if supersedes.iter().any(|sid| sid == parent)
+                )
+            }) && self.envs.patch_catalog.contains_key(parent)
+                && self.repo.active_superpositions.iter().any(|sup| {
+                    sup.variants.iter().any(|variant| variant.patch_id == *parent)
+                });
+            if !permitted_superseded {
+                return Err(format!(
+                    "Invalid causal parent {parent} of {}: unknown patch ID",
+                    patch.id
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub fn add_deploy_webhook(&mut self, url: impl Into<String>) {
@@ -1476,14 +1540,10 @@ impl KetWorkspaceServer {
                     .graph_at_frontier(&effective_base_frontier)
                     .unwrap_or(&self.repo.graph)
                     .clone();
-                let parents = args["parents"].as_array().map_or_else(
-                    || self.repo.tip_patch_ids_at(&effective_base_frontier),
-                    |arr| {
-                        arr.iter()
-                            .filter_map(|v| v.as_str().map(String::from))
-                            .collect::<Vec<_>>()
-                    },
-                );
+                let parents = match parse_explicit_parents(args)? {
+                    Some(explicit) => explicit,
+                    None => self.repo.tip_patch_ids_at(&effective_base_frontier),
+                };
 
                 let adapter = self.registry.get_adapter(&lang)?;
                 let bound = adapter.bind_edit(
@@ -1532,6 +1592,8 @@ impl KetWorkspaceServer {
                     removed_witnesses,
                     human_co_signed,
                 };
+
+                self.validate_causal_parents(&patch)?;
 
                 let decision = effective_policy.authorize(self, &patch, target_env);
                 if decision != AuthDecision::Allowed {
@@ -1688,6 +1750,17 @@ impl KetWorkspaceServer {
                 let synth_id = format!("p_synth_{}", self.patch_counter + 1);
                 let supersedes: Vec<String> =
                     sup.variants.iter().map(|v| v.patch_id.clone()).collect();
+                let parents = match parse_explicit_parents(args)? {
+                    Some(explicit) => {
+                        if explicit != supersedes {
+                            return Err(format!(
+                                "Invalid causal parents for {synth_id}: resolution parents must match active superposition variants"
+                            ));
+                        }
+                        explicit
+                    }
+                    None => supersedes.clone(),
+                };
                 let mut synth_patch = CausalPatch {
                     id: synth_id.clone(),
                     author: synth_actor.to_string(),
@@ -1697,7 +1770,7 @@ impl KetWorkspaceServer {
                         .to_string(),
                     goal_id: None,
                     base_frontier: self.repo.frontier_id(),
-                    parents: supersedes.clone(),
+                    parents,
                     assumes: bound.assumes,
                     mutates: vec![GraphOp::ResolveSuperposition {
                         node_id: node_id.clone(),
@@ -1718,6 +1791,7 @@ impl KetWorkspaceServer {
                     removed_witnesses: vec![],
                     human_co_signed,
                 };
+                self.validate_causal_parents(&synth_patch)?;
                 let decision = policy.authorize(self, &synth_patch, "dev");
                 if decision != AuthDecision::Allowed {
                     let mut rejection = self.reject(synth_actor, "policy_denied");
