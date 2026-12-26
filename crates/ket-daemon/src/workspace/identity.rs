@@ -47,18 +47,27 @@ fn public_key_bucket_id(key: &ActorKeyPair) -> String {
     hex::encode(Sha256::digest(key.public_key_b64.as_bytes()))
 }
 
-fn bucket_dir(dir: &Path, canonical_root: &Path, bucket_id: &str) -> Result<PathBuf, String> {
+fn bucket_dir(
+    dir: &Path,
+    canonical_root: &Path,
+    bucket_id: &str,
+    create: bool,
+) -> Result<PathBuf, String> {
     if !is_valid_key_id(bucket_id) {
         return Err("Invalid workspace keyId in .ket/config.json".into());
     }
     let bucket = dir.join(bucket_id);
-    ensure_directory(&bucket)?;
+    if create {
+        ensure_directory(&bucket)?;
+    } else if !bucket.try_exists().map_err(|e| e.to_string())? {
+        return Ok(bucket);
+    }
     let bucket = bucket.canonicalize().map_err(|e| e.to_string())?;
     if bucket.parent() != Some(dir) || bucket.starts_with(canonical_root) {
         return Err("Unsafe key directory link".into());
     }
     #[cfg(unix)]
-    {
+    if create {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&bucket, fs::Permissions::from_mode(0o700))
             .map_err(|e| e.to_string())?;
@@ -71,13 +80,14 @@ fn key_dir(
     root: &Path,
     key_id: Option<&str>,
     key_home: Option<&Path>,
+    create: bool,
 ) -> Result<PathBuf, String> {
     let (dir, canonical_root) = keys_root(root, key_home)?;
     let id = match key_id {
         Some(id) => id.to_string(),
         None => path_bucket_id(&canonical_root),
     };
-    bucket_dir(&dir, &canonical_root, &id)
+    bucket_dir(&dir, &canonical_root, &id, create)
 }
 
 fn bucket_id_if_managed(keys_dir: &Path, canonical_key: &Path) -> Option<String> {
@@ -143,7 +153,7 @@ pub(super) fn init_signer(
                 ));
             }
             let key = ActorKeyPair::generate(actor)?;
-            let path = bucket_dir(&dir, &canonical_root, &bucket_id)?.join("human-key.json");
+            let path = bucket_dir(&dir, &canonical_root, &bucket_id, true)?.join("human-key.json");
             write_private(
                 &path,
                 ket_crypto::schema::encode(&key)?.as_bytes(),
@@ -158,7 +168,7 @@ pub(super) fn init_signer(
             }
             let key = ActorKeyPair::generate(actor)?;
             let bucket_id = public_key_bucket_id(&key);
-            let path = bucket_dir(&dir, &canonical_root, &bucket_id)?.join("human-key.json");
+            let path = bucket_dir(&dir, &canonical_root, &bucket_id, true)?.join("human-key.json");
             write_private(
                 &path,
                 ket_crypto::schema::encode(&key)?.as_bytes(),
@@ -202,7 +212,7 @@ pub(super) fn init_signer(
 impl KetWorkspaceServer {
     pub fn local_signer(&self) -> Result<ActorKeyPair, String> {
         let path = if let Some(home) = self.key_home_override.as_deref() {
-            let path = key_dir(&self.store_root, self.key_id.as_deref(), Some(home))?
+            let path = key_dir(&self.store_root, self.key_id.as_deref(), Some(home), false)?
                 .join("human-key.json");
             if path.try_exists().map_err(|e| e.to_string())? {
                 path
@@ -212,7 +222,7 @@ impl KetWorkspaceServer {
         } else if let Some(path) = env::var_os("KET_SIGNING_KEY") {
             PathBuf::from(path)
         } else {
-            let path = key_dir(&self.store_root, self.key_id.as_deref(), None)?
+            let path = key_dir(&self.store_root, self.key_id.as_deref(), None, false)?
                 .join("human-key.json");
             if path.try_exists().map_err(|e| e.to_string())? {
                 path
@@ -313,7 +323,7 @@ impl KetWorkspaceServer {
                 (id, canonical_key)
             } else {
                 let id = public_key_bucket_id(&key);
-                let dest = bucket_dir(&dir, &canonical_root, &id)?.join("human-key.json");
+                let dest = bucket_dir(&dir, &canonical_root, &id, true)?.join("human-key.json");
                 if dest.try_exists().map_err(|e| e.to_string())? {
                     let existing = ws.signer_at(&dest)?;
                     if existing.actor_id != key.actor_id
@@ -348,6 +358,7 @@ impl KetWorkspaceServer {
             &self.store_root,
             self.key_id.as_deref(),
             self.key_home_override.as_deref(),
+            true,
         )?
         .join("lms-release-key.json"))
     }

@@ -502,8 +502,9 @@ fn moved_checkout_path_reuse_and_legacy_reconnect_preserve_both_identities() {
         .unwrap()
         .filter_map(Result::ok)
         .map(|e| e.path().join("human-key.json"))
-        .find(|p| p != &alice_key)
+        .find(|p| p != &alice_key && p.exists())
         .unwrap();
+    assert_eq!(fs::read_dir(home.join("keys")).unwrap().count(), 2);
     let wrong_key = run(
         &moved,
         &["actor", "reconnect-key", "--key", bob_key.to_str().unwrap()],
