@@ -335,11 +335,18 @@ mod tests {
         assert_eq!(hooks[0]["kind"], "created");
         assert_eq!(hooks[0]["slug"], "promo-deal");
 
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
         let cb_resp: Value = serde_json::from_str(&http_post(
             &daemon,
             "/api/preview/deployment",
             &json!({
                 "slug": "promo-deal",
+                "deliveryId": "deliv-issue9-1",
+                "timestamp": now_unix,
+                "deploymentId": "dep-promo-1",
                 "previewUrl": "https://promo-deal.preview.kethub.dev",
                 "status": "ready",
                 "message": "Built in 4.2s"

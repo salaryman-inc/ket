@@ -78,6 +78,14 @@ pub struct PreviewEnvironment {
     pub preview_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deploy_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deploy_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deploy_timestamp: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deploy_rebase_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deploy_delivery_id: Option<String>,
     pub clean: bool,
     pub conflict_count: usize,
 }
@@ -269,6 +277,10 @@ impl EnvironmentManager {
             deploy_status: PreviewDeployStatus::Pending,
             preview_url: None,
             deploy_message: None,
+            deploy_id: None,
+            deploy_timestamp: None,
+            deploy_rebase_count: None,
+            deploy_delivery_id: None,
             clean: conflicts == 0,
             conflict_count: conflicts,
         };
@@ -369,6 +381,10 @@ impl EnvironmentManager {
             deploy_status: PreviewDeployStatus::Pending,
             preview_url: None,
             deploy_message: None,
+            deploy_id: None,
+            deploy_timestamp: None,
+            deploy_rebase_count: None,
+            deploy_delivery_id: None,
             clean: conflicts == 0,
             conflict_count: conflicts,
         };
