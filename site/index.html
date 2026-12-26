@@ -19,6 +19,7 @@
         <a class="brand" href="#top"><img src="./ket.svg" alt="" />ket</a>
         <nav aria-label="Main">
           <a href="#concepts">How it works</a>
+          <a href="#workflows">Beyond Git</a>
           <a href="#start">Quick start</a>
           <a href="https://github.com/salaryman-inc/ket/tree/main/docs">Docs ↗</a>
         </nav>
@@ -40,7 +41,8 @@
             <h1>Version control<br />for <span>AI agents.</span></h1>
             <p>
               Let multiple agents edit the same code at once. ket combines compatible changes and keeps
-              conflicting versions side by side for review.
+              conflicting versions side by side. Give each agent precise permissions and verify its work
+              before it lands.
             </p>
             <div class="actions">
               <a class="primary" href="#start">Get started <span>→</span></a>
@@ -136,6 +138,158 @@
           In quantum physics, a ket <b>|ψ⟩</b> describes a state that can hold multiple possibilities. In
           ket, resolving a conflict collapses the alternatives into one implementation.
         </aside>
+      </section>
+      <section id="workflows" class="wrap block">
+        <h2>Beyond a clean Git merge</h2>
+        <p class="lead">
+          A Git merge can succeed even if checkout now calls a function with the wrong arguments. Git
+          teams often catch that in CI. ket checks the assumptions behind each patch as it decides which
+          edits can land together.
+        </p>
+
+        <div class="comparison">
+          <div>
+            <small>Contract tracking</small>
+            <h3>Catch a broken caller across files</h3>
+            <p>
+              One agent changes <code>pay(amount)</code> to require a currency. Another adds
+              <code>pay(50)</code> in checkout. The lines never overlap, but the new caller depends on
+              the old signature. ket flags the mismatch and can still land an unrelated receipt fix.
+            </p>
+            <p>
+              <a
+                href="https://github.com/salaryman-inc/ket/blob/main/docs/semantic-graph-and-patch-algebra.md"
+                >How ket selects compatible patches ↗</a
+              >
+            </p>
+          </div>
+          <div>
+            <small>Live previews</small>
+            <h3>See what would ship today</h3>
+            <p>
+              A Git branch stays at its current commit when production moves. A ket preview groups
+              selected patches on top of <code>prod</code>. When production advances, ket reapplies those
+              patches and reports new conflicts. An independent reviewer can approve a clean preview for
+              promotion.
+            </p>
+            <p>
+              <a
+                href="https://github.com/salaryman-inc/ket/blob/main/docs/environments-previews-and-workflows.md"
+                >Create and promote a preview ↗</a
+              >
+            </p>
+          </div>
+        </div>
+
+        <div class="experiment" id="verification">
+          <div>
+            <small>01 / Verification</small>
+            <h3>Does the test actually catch the bug?</h3>
+            <p>
+              Suppose checkout accepts $501 despite a $500 limit. With <code>redToGreen</code> enabled,
+              ket runs the changed test against both versions. Each new or changed case must fail on the
+              original and pass on the fix. A test that always passes blocks the patch.
+            </p>
+            <p>
+              ket follows references to select affected tests. After fast checks pass, a patch settles
+              immediately unless you configure background checks called probes. Then it stays tentative
+              while they run.
+            </p>
+            <p>
+              <a href="https://github.com/salaryman-inc/ket#project-tests-and-behavioral-probes"
+                >Configure tests and probes ↗</a
+              >
+            </p>
+          </div>
+          <div class="simulator">
+            <h4>Try a payment limit test</h4>
+            <div class="options" role="group" aria-label="Verification scenario">
+              <button>Fix passes</button><button>Weak test</button><button>Probe fails</button
+              ><button>Timeout</button>
+            </div>
+            <div class="trace" aria-live="polite"></div>
+          </div>
+        </div>
+        <details>
+          <summary>What runs by default?</summary>
+          <p>
+            ket checks the proposed graph and runs applicable language checks. Project test commands and
+            probes are off by default. Configure them in <code>.ket/config.json</code> and set
+            <code>KET_TRUST_PROJECT_RUNNERS=1</code> for the process running ket. Only enable this for
+            trusted code. Commands run with your filesystem and network access. Dynamic imports and
+            generated tests can escape selective checks, so consider a full-suite probe.
+          </p>
+        </details>
+        <div class="experiment" id="permissions">
+          <div>
+            <small>02 / Permissions</small>
+            <h3>Allow pricing fixes. Require review for database writes.</h3>
+            <p>
+              A signed Git commit identifies a signer. ket also checks what that signer can do. Each
+              agent signs its patch locally. Its policy can limit edits to specific functions, modules
+              and environments, and require review when a patch introduces a tracked network or
+              database operation. These rules govern which changes can land. They do not sandbox
+              the agent’s process.
+            </p>
+            <p>
+              Give a helper a short-lived certificate with narrower permissions. A qualified reviewer can
+              co-sign a new database effect, but cannot expand the helper’s module scope. The reviewer
+              can be another agent.
+            </p>
+            <p>
+              <a href="https://github.com/salaryman-inc/ket/blob/main/ACCESS.md"
+                >Set up scoped access ↗</a
+              >
+            </p>
+          </div>
+          <div class="simulator">
+            <h4>Pricing agent · database changes need review</h4>
+            <div class="options" role="group" aria-label="Permission scenario">
+              <button>Fix rounding</button><button>Self-approve</button><button>Co-sign</button
+              ><button>Edit auth</button>
+            </div>
+            <div class="trace" aria-live="polite"></div>
+          </div>
+        </div>
+        <div class="experiment" id="recovery">
+          <div>
+            <small>03 / Recovery</small>
+            <h3>What if an agent’s key leaks?</h3>
+            <p>
+              Git revert applies the inverse of a commit. For a compromised actor, an authorized operator
+              can use <code>ket excise</code> to remove that actor’s patches and trace later work that
+              relied on them, even across authors.
+            </p>
+            <p>
+              ket rebuilds the accepted state by replaying independent work. The signed audit history
+              stays intact. Run <code>ket sync</code> to bring the rebuilt state into your files.
+            </p>
+            <p>
+              <a href="https://github.com/salaryman-inc/ket/blob/main/docs/security-and-delegation.md"
+                >How ket traces dependencies ↗</a
+              >
+            </p>
+          </div>
+          <div class="simulator">
+            <h4>Three patches from three agents</h4>
+            <div class="options" role="group" aria-label="Recovery scenario">
+              <button>Before</button><button>Trace dependencies</button><button>Excise agent A</button>
+            </div>
+            <div class="trace" aria-live="polite"></div>
+          </div>
+        </div>
+        <details>
+          <summary>What has ket proved formally?</summary>
+          <p>
+            The
+            <a href="https://github.com/salaryman-inc/ket/tree/main/spec/KetSpec"
+              >Lean 4 specification</a
+            >
+            proves properties of ket’s model, including when independent edits can be applied in either
+            order and how dependency tracking identifies affected patches. Differential tests compare the
+            Rust implementation with the model. Your application still needs its own tests.
+          </p>
+        </details>
       </section>
       <section id="start">
         <div class="wrap block">

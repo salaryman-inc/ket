@@ -290,8 +290,8 @@ circle {
     stroke-dashoffset: -175;
   }
 }
-.paused * {
-  animation-play-state: paused !important;
+.paused .signal {
+  animation-play-state: paused;
 }
 h3 {
   font-size: 22px;
@@ -567,4 +567,166 @@ footer .brand {
   #changes div {
     animation: none;
   }
+}
+
+#workflows {
+  border-top: 1px solid var(--edge);
+}
+.lead {
+  max-width: 740px;
+  text-align: center;
+  margin: -16px auto 48px;
+  font-size: 17px;
+}
+.comparison,
+.experiment {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 7%;
+  padding: 48px 0;
+  border-top: 1px solid var(--edge);
+}
+.experiment {
+  align-items: center;
+}
+#workflows h3 {
+  margin: 13px 0 18px;
+  font-size: clamp(24px, 2.3vw, 32px);
+  line-height: 1.2;
+}
+#workflows p + p {
+  margin-top: 14px;
+}
+#workflows details {
+  padding-bottom: 30px;
+}
+.simulator {
+  background: radial-gradient(ellipse at top left, #20173a, transparent 75%), #0e0e17;
+  border: 1px solid #332b49;
+  border-radius: 16px;
+  padding: clamp(18px, 2.4vw, 32px);
+}
+h4 {
+  font-size: 17px;
+  margin: 0 0 18px;
+  font-weight: 550;
+  letter-spacing: -0.02em;
+}
+.options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+.options button {
+  font-size: 13px;
+  padding: 9px 11px;
+  color: #c4c2d3;
+}
+.options button[aria-pressed="true"] {
+  border-color: #ac8aff;
+  color: white;
+  background: #52388e;
+}
+.trace {
+  margin-top: 22px;
+  font-size: 14px;
+}
+.trace div {
+  position: relative;
+  padding: 12px 0 12px 26px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  animation: appear 0.32s backwards;
+}
+.trace div:nth-child(2) {
+  animation-delay: 0.16s;
+}
+.trace div:nth-child(3) {
+  animation-delay: 0.32s;
+}
+.trace div::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  width: 9px;
+  height: 9px;
+  border: 2px solid var(--node);
+  background: #18122a;
+  border-radius: 50%;
+  box-shadow: 0 0 12px color-mix(in srgb, var(--node) 45%, transparent);
+}
+.trace div:nth-child(-n + 2)::after {
+  content: "";
+  position: absolute;
+  left: 6px;
+  top: calc(50% + 7px);
+  height: calc(100% - 14px);
+  width: 1px;
+  background: linear-gradient(var(--node), #504364);
+}
+.trace strong {
+  color: var(--node);
+  font-weight: 500;
+  text-align: right;
+}
+.ok {
+  --node: #70e5cd;
+}
+.expected {
+  --node: #ffc787;
+}
+.bad {
+  --node: #ff94aa;
+}
+.off {
+  --node: #acacbe;
+}
+.trace p {
+  border-top: 1px solid #332b49;
+  padding-top: 16px;
+  margin-top: 12px;
+  min-height: 115px;
+  animation: appear 0.32s 0.46s backwards;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 900px) {
+  .experiment,
+  .comparison {
+    grid-template-columns: 1fr;
+    gap: 26px;
+    padding: 34px 0;
+  }
+  .trace p {
+    min-height: 0;
+  }
+}
+@media (max-width: 510px) {
+  nav a:last-child {
+    display: none;
+  }
+  nav {
+    gap: 10px;
+  }
+  .trace {
+    font-size: 13px;
+  }
+}
+@media (max-width: 360px) {
+  nav a[href="#concepts"] {
+    display: none;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .trace div,
+  .trace p {
+    animation: none;
+  }
+}
+
+.paused .trace div,
+.paused .trace p,
+.paused #changes div {
+  animation: none;
 }
