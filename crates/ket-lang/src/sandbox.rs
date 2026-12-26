@@ -461,6 +461,18 @@ fn is_cpu_limit_violation(exit_code: Option<i32>, lower: &str) -> bool {
         || lower.contains("sigxcpu")
 }
 
+fn contains_token(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    haystack.match_indices(needle).any(|(start, matched)| {
+        let end = start + matched.len();
+        let left_ok =
+            start == 0 || (!bytes[start - 1].is_ascii_alphanumeric() && bytes[start - 1] != b'_');
+        let right_ok =
+            end == bytes.len() || (!bytes[end].is_ascii_alphanumeric() && bytes[end] != b'_');
+        left_ok && right_ok
+    })
+}
+
 fn is_memory_limit_violation(exit_code: Option<i32>, lower: &str) -> bool {
     let oom_code = matches!(
         exit_code,
@@ -472,7 +484,7 @@ fn is_memory_limit_violation(exit_code: Option<i32>, lower: &str) -> bool {
         || lower.contains("reached heap limit")
         || lower.contains("allocation failed")
         || lower.contains("memory allocation of")
-        || lower.contains("enomem")
+        || contains_token(lower, "enomem")
         || lower.contains("bad_alloc");
     oom_text || (oom_code && !lower.contains("assertionerror") && !lower.contains("test result:"))
 }
@@ -482,7 +494,7 @@ fn is_process_limit_violation(lower: &str) -> bool {
         || lower.contains("not enough quota")
         || lower.contains("resource temporarily unavailable")
         || lower.contains("blockingioerror")
-        || lower.contains("eagain")
+        || contains_token(lower, "eagain")
         || lower.contains("fork: retry")
         || lower.contains("cannot fork")
         || lower.contains("os error 11")
@@ -490,17 +502,17 @@ fn is_process_limit_violation(lower: &str) -> bool {
 }
 
 fn is_network_blocked_error(lower: &str) -> bool {
-    let net_marker = lower.contains("enetunreach")
-        || lower.contains("ehostunreach")
+    let net_marker = contains_token(lower, "enetunreach")
+        || contains_token(lower, "ehostunreach")
         || lower.contains("network is unreachable")
         || lower.contains("winerror 10013")
-        || lower.contains("wsaeacces")
-        || lower.contains("wsaenetunreach")
+        || contains_token(lower, "wsaeacces")
+        || contains_token(lower, "wsaenetunreach")
         || lower.contains("temporary failure in name resolution")
         || lower.contains("name or service not known")
         || lower.contains("getaddrinfo")
-        || lower.contains("eai_again")
-        || lower.contains("enotfound")
+        || contains_token(lower, "eai_again")
+        || contains_token(lower, "enotfound")
         || lower.contains("connect eacces")
         || lower.contains("connect eperm")
         || lower.contains("connect econnrefused")
@@ -518,11 +530,11 @@ fn is_network_blocked_error(lower: &str) -> bool {
         || lower.contains("permission denied")
         || lower.contains("access is denied")
         || lower.contains("operation not permitted")
-        || lower.contains("eacces")
-        || lower.contains("eperm")
+        || contains_token(lower, "eacces")
+        || contains_token(lower, "eperm")
         || lower.contains("connectionrefused")
         || lower.contains("timeouterror")
-        || lower.contains("etimedout")
+        || contains_token(lower, "etimedout")
         || lower.contains("timed out");
     has_socket_ctx && has_perm_err
 }
@@ -532,17 +544,17 @@ fn is_filesystem_blocked_error(lower: &str) -> bool {
         return false;
     }
     lower.contains("read-only file system")
-        || lower.contains("erofs")
+        || contains_token(lower, "erofs")
         || lower.contains("permissionerror")
         || lower.contains("permission denied")
         || lower.contains("access is denied")
         || lower.contains("winerror 5")
         || lower.contains("os error 5")
-        || lower.contains("eacces")
-        || lower.contains("eperm")
+        || contains_token(lower, "eacces")
+        || contains_token(lower, "eperm")
         || lower.contains("operation not permitted")
         || lower.contains("filenotfounderror")
-        || lower.contains("enoent")
+        || contains_token(lower, "enoent")
         || lower.contains("no such file or directory")
 }
 
@@ -2194,3 +2206,27 @@ mod win_impl {
 
 #[cfg(windows)]
 use win_impl::{execute_windows, probe_windows};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_not_found_error_is_filesystem_not_network() {
+        let stderr = "Traceback (most recent call last):\n  File \"<string>\", line 1, in <module>\nFileNotFoundError: [Errno 2] No such file or directory: '/tmp/.tmpxIkMlp/signer-key.json'\n";
+        let lower = stderr.to_ascii_lowercase();
+        assert!(!is_network_blocked_error(&lower));
+        assert!(is_filesystem_blocked_error(&lower));
+    }
+
+    #[test]
+    fn dns_enotfound_token_is_network_blocked() {
+        let node_err = "Error: getaddrinfo ENOTFOUND example.com".to_ascii_lowercase();
+        assert!(is_network_blocked_error(&node_err));
+        assert!(!is_filesystem_blocked_error(&node_err));
+
+        let code_err = "request failed with code: 'ENOTFOUND'".to_ascii_lowercase();
+        assert!(is_network_blocked_error(&code_err));
+        assert!(!is_filesystem_blocked_error(&code_err));
+    }
+}
