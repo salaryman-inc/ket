@@ -1,4 +1,5 @@
 pub mod algebra;
+pub mod binding;
 pub mod environments;
 pub mod finality;
 pub mod graph;
@@ -9,6 +10,9 @@ pub mod types;
 pub mod witness;
 
 pub use algebra::{apply_patch_set, classify_op_pair, ApplyPatchSetResult};
+pub use binding::{
+    BindingContext, BindingContextCacheHint, BindingSymbolStub, BINDING_CONTEXT_VERSION,
+};
 pub use environments::{
     ComposedPreviewResult, EnvironmentManager, EnvironmentState, PersistedEnvState,
     PreviewDeployEvent, PreviewDeployEventKind, PreviewDeployHook, PreviewDeployStatus,

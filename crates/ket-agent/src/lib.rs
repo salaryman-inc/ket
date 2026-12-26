@@ -4,18 +4,207 @@ mod client;
 pub use client::AgentClient;
 
 use ket_core::{
-    ActorType, CausalPatch, GraphOp, LandingAuthorization, Principal, SemanticGraph,
-    SuperpositionNode,
+    extract_template_refs, ActorType, Assumption, BindingContext, BindingContextCacheHint,
+    BindingSymbolStub, CausalPatch, EdgeKind, GraphOp, LandingAuthorization, NodeId, Principal,
+    SemanticGraph, SemanticNode, SuperpositionNode, BINDING_CONTEXT_VERSION,
 };
 use ket_crypto::{patch_digest_sha512, sign_patch, ActorKeyPair, ShortLivedCert};
 use ket_lang::{create_default_language_registry, LanguageBindRequest};
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
+
+const MAX_CACHED_FULL_NODES: usize = 256;
+const MAX_CACHED_STUBS: usize = 512;
+
+#[derive(Debug, Clone, Default)]
+struct BindingContextCache {
+    workspace_id: Option<String>,
+    frontier: Option<String>,
+    frontier_root: Option<String>,
+    full_nodes: BTreeMap<NodeId, SemanticNode>,
+    stubs: BTreeMap<NodeId, BindingSymbolStub>,
+    graph: SemanticGraph,
+}
+
+impl BindingContextCache {
+    fn hint(&self) -> Option<BindingContextCacheHint> {
+        let frontier = self.frontier.as_ref()?;
+        let frontier_root = self.frontier_root.as_ref()?;
+        if self.full_nodes.is_empty() && self.stubs.is_empty() {
+            return None;
+        }
+        Some(BindingContextCacheHint {
+            version: BINDING_CONTEXT_VERSION,
+            workspace_id: self.workspace_id.clone(),
+            frontier: frontier.clone(),
+            frontier_root: frontier_root.clone(),
+            full_node_ids: self.full_nodes.keys().cloned().collect(),
+            stub_node_ids: self.stubs.keys().cloned().collect(),
+        })
+    }
+
+    fn matches(&self, workspace_id: Option<&str>, frontier: &str, frontier_root: &str) -> bool {
+        self.workspace_id.as_deref() == workspace_id
+            && self.frontier.as_deref() == Some(frontier)
+            && self.frontier_root.as_deref() == Some(frontier_root)
+    }
+
+    fn fresh(workspace_id: Option<String>, frontier: String, frontier_root: String) -> Self {
+        Self {
+            workspace_id,
+            frontier: Some(frontier),
+            frontier_root: Some(frontier_root),
+            full_nodes: BTreeMap::new(),
+            stubs: BTreeMap::new(),
+            graph: SemanticGraph::default(),
+        }
+    }
+
+    fn apply_context(&mut self, context: BindingContext) -> Result<(), String> {
+        let mut seen_ids = BTreeSet::new();
+
+        for node in context.targets {
+            if node.id.is_empty() || node.name.is_empty() || node.language.is_empty() {
+                return Err("Incomplete binding context: malformed target node entry".into());
+            }
+            if !seen_ids.insert(node.id.clone()) {
+                return Err(format!(
+                    "Incomplete binding context: duplicate node '{}' in bindingContext",
+                    node.id
+                ));
+            }
+            if let Some(prev) = self.full_nodes.get(&node.id) {
+                if prev != &node {
+                    return Err(format!(
+                        "Inconsistent binding context: target node '{}' changed within frontier {}",
+                        node.id, context.frontier
+                    ));
+                }
+            } else if let Some(prev_stub) = self.stubs.get(&node.id) {
+                if BindingSymbolStub::from_node(&node) != *prev_stub {
+                    return Err(format!(
+                        "Inconsistent binding context: target node '{}' disagrees with cached stub",
+                        node.id
+                    ));
+                }
+                self.stubs.remove(&node.id);
+            }
+            self.full_nodes.insert(node.id.clone(), node.clone());
+            self.graph.upsert_node(node);
+        }
+
+        for stub in context.stubs {
+            if stub.id.is_empty() || stub.name.is_empty() || stub.language.is_empty() {
+                return Err("Incomplete binding context: malformed symbol stub entry".into());
+            }
+            if !seen_ids.insert(stub.id.clone()) {
+                return Err(format!(
+                    "Incomplete binding context: duplicate stub '{}' in bindingContext",
+                    stub.id
+                ));
+            }
+            if let Some(prev_full) = self.full_nodes.get(&stub.id) {
+                if BindingSymbolStub::from_node(prev_full) != stub {
+                    return Err(format!(
+                        "Inconsistent binding context: stub '{}' disagrees with cached node",
+                        stub.id
+                    ));
+                }
+                continue;
+            }
+            if let Some(prev_stub) = self.stubs.get(&stub.id) {
+                if prev_stub != &stub {
+                    return Err(format!(
+                        "Inconsistent binding context: stub '{}' changed within frontier {}",
+                        stub.id, context.frontier
+                    ));
+                }
+                continue;
+            }
+            let sem_node = stub.to_semantic_node();
+            self.stubs.insert(stub.id.clone(), stub);
+            self.graph.upsert_node(sem_node);
+        }
+
+        for id in context.omitted_target_ids {
+            if !seen_ids.insert(id.clone()) {
+                return Err(format!(
+                    "Incomplete binding context: duplicate omitted target '{id}'"
+                ));
+            }
+            if !self.full_nodes.contains_key(&id) {
+                return Err(format!(
+                    "Incomplete binding context: cached target node '{id}' is missing for frontier {}",
+                    context.frontier
+                ));
+            }
+        }
+
+        for id in context.omitted_stub_ids {
+            if !seen_ids.insert(id.clone()) {
+                return Err(format!(
+                    "Incomplete binding context: duplicate omitted stub '{id}'"
+                ));
+            }
+            if !self.full_nodes.contains_key(&id) && !self.stubs.contains_key(&id) {
+                return Err(format!(
+                    "Incomplete binding context: cached symbol stub '{id}' is missing for frontier {}",
+                    context.frontier
+                ));
+            }
+        }
+
+        self.trim(&seen_ids);
+        Ok(())
+    }
+
+    fn trim(&mut self, protected: &BTreeSet<NodeId>) {
+        let mut evicted = Vec::new();
+        if self.full_nodes.len() > MAX_CACHED_FULL_NODES {
+            let excess = self.full_nodes.len() - MAX_CACHED_FULL_NODES;
+            let victims: Vec<NodeId> = self
+                .full_nodes
+                .keys()
+                .filter(|id| !protected.contains(*id))
+                .take(excess)
+                .cloned()
+                .collect();
+            for id in victims {
+                self.full_nodes.remove(&id);
+                evicted.push(id);
+            }
+        }
+        if self.stubs.len() > MAX_CACHED_STUBS {
+            let excess = self.stubs.len() - MAX_CACHED_STUBS;
+            let victims: Vec<NodeId> = self
+                .stubs
+                .keys()
+                .filter(|id| !protected.contains(*id))
+                .take(excess)
+                .cloned()
+                .collect();
+            for id in victims {
+                self.stubs.remove(&id);
+                evicted.push(id);
+            }
+        }
+        if !evicted.is_empty() {
+            let nodes = self
+                .full_nodes
+                .values()
+                .cloned()
+                .chain(self.stubs.values().map(BindingSymbolStub::to_semantic_node));
+            self.graph = SemanticGraph::new(nodes);
+        }
+    }
+}
 
 /// A local signing capability bound to exactly one certificate subject.
 pub struct AgentSigner {
     key: ActorKeyPair,
     cert: ShortLivedCert,
+    cache: Mutex<BindingContextCache>,
 }
 
 impl std::fmt::Debug for AgentSigner {
@@ -39,7 +228,11 @@ impl AgentSigner {
         {
             return Err("Expected a matching ML-DSA-87 key and certificate".into());
         }
-        Ok(Self { key, cert })
+        Ok(Self {
+            key,
+            cert,
+            cache: Mutex::new(BindingContextCache::default()),
+        })
     }
 
     /// Forward one MCP request, preparing and signing writes. `send` must return
@@ -93,18 +286,34 @@ impl AgentSigner {
         if !args["clientSignature"].is_null()
             || !args["cert"].is_null()
             || args["prepareOnly"] == true
+            || !args["includeBindingContext"].is_null()
+            || !args["bindingContextVersion"].is_null()
+            || !args["bindingContextCache"].is_null()
         {
-            return Err("The proxy manages cert, clientSignature and prepareOnly".into());
+            return Err(
+                "The proxy manages cert, clientSignature, prepareOnly and binding context".into(),
+            );
         }
         args["cert"] = json!(self.cert);
         if !edit && !resolve {
             return send(&request);
         }
         for attempt in 0..3 {
+            let cache_hint = self.cache.lock().unwrap().hint();
             let args = &mut request["params"]["arguments"];
-            args.as_object_mut().unwrap().remove("clientSignature");
-            args["prepareOnly"] = json!(true);
-            args["includeBindingContext"] = json!(true);
+            let args_map = args.as_object_mut().unwrap();
+            args_map.remove("clientSignature");
+            args_map.insert("prepareOnly".into(), json!(true));
+            args_map.insert("includeBindingContext".into(), json!(true));
+            args_map.insert("bindingContextVersion".into(), json!(BINDING_CONTEXT_VERSION));
+            if let Some(hint) = cache_hint {
+                args_map.insert(
+                    "bindingContextCache".into(),
+                    serde_json::to_value(hint).map_err(|e| e.to_string())?,
+                );
+            } else {
+                args_map.remove("bindingContextCache");
+            }
             let response = send(&request)?;
             if !response["error"].is_null() || response["result"]["isError"] == true {
                 return Ok(response);
@@ -116,9 +325,14 @@ impl AgentSigner {
             let args = &mut request["params"]["arguments"];
             let mut patch: CausalPatch = serde_json::from_value(prepared["unsignedPatch"].take())
                 .map_err(|e| format!("Invalid unsigned patch: {e}"))?;
-            validate(args, &patch, &mut prepared, resolve)?;
-            args["clientSignature"] = json!(sign_patch(&mut patch, &self.key)?);
-            args["prepareOnly"] = json!(false);
+            let next_cache = self.validate(args, &patch, &mut prepared, resolve)?;
+            *self.cache.lock().unwrap() = next_cache;
+            let args_map = args.as_object_mut().unwrap();
+            args_map.remove("includeBindingContext");
+            args_map.remove("bindingContextVersion");
+            args_map.remove("bindingContextCache");
+            args_map.insert("clientSignature".into(), json!(sign_patch(&mut patch, &self.key)?));
+            args_map.insert("prepareOnly".into(), json!(false));
             let result = send(&request)?;
             if attempt == 2
                 || result["result"]["isError"] != true
@@ -129,6 +343,388 @@ impl AgentSigner {
         }
         Err("Stale preparation".into())
     }
+
+    fn validate(
+        &self,
+        args: &Value,
+        patch: &CausalPatch,
+        prepared: &mut Value,
+        resolve: bool,
+    ) -> Result<BindingContextCache, String> {
+        let actor = args["actorId"].as_str().ok_or("Missing actor")?;
+        let principal = Principal {
+            actor_id: actor.to_owned(),
+            actor_type: if resolve {
+                ActorType::Synthesizer
+            } else {
+                ActorType::Agent
+            },
+            delegated_by: "ket-operator".into(),
+            session_id: None,
+        };
+        let intent = if resolve {
+            args["rationale"]
+                .as_str()
+                .unwrap_or("Synthesize superposition")
+        } else {
+            args["intent"].as_str().unwrap_or("Semantic edit")
+        };
+        let sequence = if resolve {
+            patch.id.strip_prefix("p_synth_")
+        } else {
+            patch
+                .id
+                .strip_prefix("p_")
+                .and_then(|id| id.strip_suffix(&format!("_{actor}")))
+        }
+        .and_then(|id| id.parse::<u64>().ok())
+        .filter(|n| *n > 0)
+        .ok_or("Unexpected patch ID")?;
+        let mut expected = CausalPatch {
+            id: if resolve {
+                format!("p_synth_{sequence}")
+            } else {
+                format!("p_{sequence}_{actor}")
+            },
+            author: actor.to_owned(),
+            intent: intent.to_owned(),
+            goal_id: None,
+            base_frontier: prepared["baseFrontier"]
+                .as_str()
+                .ok_or("Missing base Frontier")?
+                .to_owned(),
+            parents: vec![],
+            assumes: vec![],
+            mutates: vec![],
+            witnesses: vec![],
+            principal: Some(principal),
+            signature: None,
+            read_deps: vec![],
+            removed_witnesses: vec![],
+            human_co_signed: args["humanCoSignerId"].is_string()
+                && args["humanCoSignature"].is_string(),
+            authorization: None,
+        };
+
+        let workspace_id = prepared["workspaceId"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+        let raw_ctx = prepared["bindingContext"].take();
+        if raw_ctx.is_null() {
+            return Err("Incomplete binding context: missing bindingContext".into());
+        }
+        let context: BindingContext = serde_json::from_value(raw_ctx)
+            .map_err(|e| format!("Incomplete binding context: malformed bindingContext: {e}"))?;
+        if context.version != BINDING_CONTEXT_VERSION {
+            return Err(format!(
+                "Unsupported binding context version {}: expected {BINDING_CONTEXT_VERSION}",
+                context.version
+            ));
+        }
+        if context.frontier != expected.base_frontier {
+            return Err(format!(
+                "Incomplete binding context: frontier mismatch (expected {}, got {})",
+                expected.base_frontier, context.frontier
+            ));
+        }
+        if context.frontier_root.len() != 64
+            || !context
+                .frontier_root
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit())
+        {
+            return Err("Incomplete binding context: missing or invalid frontierRoot".into());
+        }
+
+        let mut working = {
+            let guard = self.cache.lock().unwrap();
+            if guard.matches(
+                workspace_id.as_deref(),
+                &context.frontier,
+                &context.frontier_root,
+            ) {
+                guard.clone()
+            } else {
+                BindingContextCache::fresh(
+                    workspace_id.clone(),
+                    context.frontier.clone(),
+                    context.frontier_root.clone(),
+                )
+            }
+        };
+        working.apply_context(context)?;
+
+        let target = args["nodeId"]
+            .as_str()
+            .or_else(|| args["symbol"].as_str())
+            .map(|id| {
+                let node = working
+                    .graph
+                    .get_node(id)
+                    .or_else(|| {
+                        if let Some((module, name)) = id.split_once("::") {
+                            working
+                                .graph
+                                .find_by_module_and_name(module, name)
+                                .or_else(|| {
+                                    working
+                                        .graph
+                                        .get_nodes_by_module(module)
+                                        .into_iter()
+                                        .find(|n| n.previous_names.iter().any(|prev| prev == name))
+                                })
+                        } else {
+                            working.graph.find_by_name(id).into_iter().next()
+                        }
+                    })
+                    .ok_or_else(|| {
+                        format!("Incomplete binding context: missing edit target '{id}'")
+                    })?;
+                if !working.full_nodes.contains_key(&node.id) {
+                    return Err(format!(
+                        "Incomplete binding context: target node '{}' is missing full definition",
+                        node.id
+                    ));
+                }
+                Ok(node)
+            })
+            .transpose()?;
+
+        if let Some(node) = target {
+            for ref_id in extract_template_refs(&node.contract.signature) {
+                if working.graph.get_node(&ref_id).is_none() {
+                    return Err(format!(
+                        "Incomplete binding context: missing signature symbol '{ref_id}' referenced by '{}'",
+                        node.id
+                    ));
+                }
+            }
+            for edge in &node.edges {
+                if edge.kind == EdgeKind::Implements
+                    && !edge.to.starts_with("effect:")
+                    && working.graph.get_node(&edge.to).is_none()
+                {
+                    return Err(format!(
+                        "Incomplete binding context: missing implemented resource '{}' for '{}'",
+                        edge.to, node.id
+                    ));
+                }
+            }
+        }
+
+        verify_patch_context_completeness(&working.graph, patch)?;
+
+        let module = target
+            .map(|node| node.module.as_str())
+            .or_else(|| args["module"].as_str())
+            .ok_or("Missing module")?;
+        if args["module"].as_str().is_some_and(|m| m != module)
+            || args["baseFrontier"]
+                .as_str()
+                .is_some_and(|f| f != expected.base_frontier)
+        {
+            return Err("Unexpected module or base Frontier".into());
+        }
+        let lang = target.map_or_else(
+            || args["language"].as_str().unwrap_or("ts"),
+            |n| n.language.as_str(),
+        );
+        if args["nodeId"]
+            .as_str()
+            .is_some_and(|id| target.is_none_or(|node| node.id != id))
+            || args["language"]
+                .as_str()
+                .is_some_and(|language| language != lang)
+        {
+            return Err("Unexpected target node or language".into());
+        }
+        let bound = create_default_language_registry()
+            .get_adapter(lang)?
+            .bind_edit(
+                &working.graph,
+                &LanguageBindRequest {
+                    module: module.to_owned(),
+                    code: args["code"].as_str().ok_or("Missing code")?.to_owned(),
+                    target_node_id: target.map(|n| n.id.clone()),
+                    behavior_tags: vec![],
+                },
+            )?;
+        expected.assumes = bound.assumes;
+        if resolve {
+            let node = target.ok_or("Missing resolution target")?;
+            let sup: SuperpositionNode = serde_json::from_value(prepared["superposition"].take())
+                .map_err(|e| e.to_string())?;
+            if sup.node_id != node.id
+                || sup.base.id != node.id
+                || sup.base.module != module
+                || sup.base.language != lang
+            {
+                return Err("Unexpected resolution target".into());
+            }
+            let (unified_body, unified_edges, unified_contract) = bound
+                .ops
+                .into_iter()
+                .find_map(|op| match op {
+                    GraphOp::MutateBody {
+                        node_id,
+                        new_body,
+                        new_edges,
+                    } if node_id == node.id => Some((new_body, new_edges, sup.base.contract.clone())),
+                    GraphOp::ChangeContract {
+                        node_id,
+                        new_body,
+                        new_edges,
+                        new_contract,
+                    } if node_id == node.id => Some((new_body, new_edges, new_contract)),
+                    _ => None,
+                })
+                .ok_or("Missing unified body")?;
+            expected.parents = sup.variants.into_iter().map(|v| v.patch_id).collect();
+            if expected.parents.is_empty() {
+                return Err("Missing superposition variants".into());
+            }
+            if args
+                .get("parents")
+                .is_some_and(|parents| parents != &json!(expected.parents))
+            {
+                return Err("Unexpected resolution parents".into());
+            }
+            expected.mutates = vec![GraphOp::ResolveSuperposition {
+                node_id: node.id.clone(),
+                unified_body,
+                unified_edges,
+                unified_contract,
+                supersedes: expected.parents.clone(),
+            }];
+        } else {
+            expected.goal_id = args["goalId"].as_str().map(String::from);
+            expected.parents = serde_json::from_value(
+                args.get("parents")
+                    .unwrap_or_else(|| &prepared["tips"])
+                    .clone(),
+            )
+            .map_err(|e| e.to_string())?;
+            expected.read_deps =
+                serde_json::from_value(prepared["reads"].take()).map_err(|e| e.to_string())?;
+            expected.witnesses =
+                serde_json::from_value(args.get("witnesses").cloned().unwrap_or_else(|| json!([])))
+                    .map_err(|e| e.to_string())?;
+            expected.removed_witnesses = serde_json::from_value(
+                args.get("removedWitnesses")
+                    .cloned()
+                    .unwrap_or_else(|| json!([])),
+            )
+            .map_err(|e| e.to_string())?;
+            expected.mutates = bound.ops;
+        }
+        let mut unique_parents = BTreeSet::new();
+        for parent in &expected.parents {
+            if parent.is_empty()
+                || parent == &expected.id
+                || !unique_parents.insert(parent.as_str())
+            {
+                return Err("Invalid causal parent in prepared patch".into());
+            }
+        }
+        let target_env = if resolve {
+            "dev"
+        } else {
+            args["targetEnv"].as_str().unwrap_or("dev")
+        };
+        let solve_mode = if resolve {
+            "immediate"
+        } else {
+            args["solveMode"].as_str().unwrap_or_else(|| {
+                if args["solve"].as_bool() == Some(false) {
+                    "queue"
+                } else {
+                    "immediate"
+                }
+            })
+        };
+        if !matches!(solve_mode, "immediate" | "queue") {
+            return Err("Unsupported solveMode".into());
+        }
+        if let Some(workspace_id) = workspace_id {
+            expected.authorization = Some(LandingAuthorization {
+                version: 1,
+                patch_digest_sha512: patch_digest_sha512(&expected),
+                workspace_id,
+                target_env: target_env.to_owned(),
+                solve_mode: solve_mode.to_owned(),
+                human_cosigner_id: args["humanCoSignerId"].as_str().map(String::from),
+                human_cosignature: args["humanCoSignature"].as_str().map(String::from),
+            });
+        } else if patch.authorization.is_some() {
+            return Err("Missing workspaceId for landing authorization".into());
+        }
+        if expected.mutates.is_empty() || &expected != patch {
+            return Err("Prepared patch differs from the requested edit".into());
+        }
+        Ok(working)
+    }
+}
+
+fn verify_patch_context_completeness(
+    graph: &SemanticGraph,
+    patch: &CausalPatch,
+) -> Result<(), String> {
+    for assumption in &patch.assumes {
+        match assumption {
+            Assumption::Contract { node_id, .. } | Assumption::BehaviorTag { node_id, .. } => {
+                if graph.get_node(node_id).is_none() {
+                    return Err(format!(
+                        "Incomplete binding context: missing referenced symbol '{node_id}' required by patch assumptions"
+                    ));
+                }
+            }
+            Assumption::Query { .. } => {}
+        }
+    }
+    for op in &patch.mutates {
+        match op {
+            GraphOp::MutateBody { new_body, .. } => {
+                check_template_refs_present(graph, new_body)?;
+            }
+            GraphOp::ChangeContract {
+                new_contract,
+                new_body,
+                ..
+            } => {
+                check_template_refs_present(graph, &new_contract.signature)?;
+                check_template_refs_present(graph, new_body)?;
+            }
+            GraphOp::ResolveSuperposition {
+                unified_contract,
+                unified_body,
+                ..
+            } => {
+                check_template_refs_present(graph, &unified_contract.signature)?;
+                check_template_refs_present(graph, unified_body)?;
+            }
+            GraphOp::AddNode { node } => {
+                check_template_refs_present(graph, &node.contract.signature)?;
+                check_template_refs_present(graph, &node.body)?;
+            }
+            GraphOp::RenameSymbol { .. }
+            | GraphOp::MoveNode { .. }
+            | GraphOp::RemoveNode { .. }
+            | GraphOp::SetProjection { .. } => {}
+        }
+    }
+    Ok(())
+}
+
+fn check_template_refs_present(graph: &SemanticGraph, template: &str) -> Result<(), String> {
+    for ref_id in extract_template_refs(template) {
+        if graph.get_node(&ref_id).is_none() {
+            return Err(format!(
+                "Incomplete binding context: missing referenced symbol '{ref_id}'"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn tool_result(response: &Value) -> Result<Value, String> {
@@ -140,229 +736,118 @@ fn tool_result(response: &Value) -> Result<Value, String> {
     .map_err(|e| format!("Malformed tool response: {e}"))
 }
 
-fn validate(
-    args: &Value,
-    patch: &CausalPatch,
-    prepared: &mut Value,
-    resolve: bool,
-) -> Result<(), String> {
-    let actor = args["actorId"].as_str().ok_or("Missing actor")?;
-    let principal = Principal {
-        actor_id: actor.to_owned(),
-        actor_type: if resolve {
-            ActorType::Synthesizer
-        } else {
-            ActorType::Agent
-        },
-        delegated_by: "ket-operator".into(),
-        session_id: None,
-    };
-    let intent = if resolve {
-        args["rationale"]
-            .as_str()
-            .unwrap_or("Synthesize superposition")
-    } else {
-        args["intent"].as_str().unwrap_or("Semantic edit")
-    };
-    let sequence = if resolve {
-        patch.id.strip_prefix("p_synth_")
-    } else {
-        patch
-            .id
-            .strip_prefix("p_")
-            .and_then(|id| id.strip_suffix(&format!("_{actor}")))
-    }
-    .and_then(|id| id.parse::<u64>().ok())
-    .filter(|n| *n > 0)
-    .ok_or("Unexpected patch ID")?;
-    let mut expected = CausalPatch {
-        id: if resolve {
-            format!("p_synth_{sequence}")
-        } else {
-            format!("p_{sequence}_{actor}")
-        },
-        author: actor.to_owned(),
-        intent: intent.to_owned(),
-        goal_id: None,
-        base_frontier: prepared["baseFrontier"]
-            .as_str()
-            .ok_or("Missing base Frontier")?
-            .to_owned(),
-        parents: vec![],
-        assumes: vec![],
-        mutates: vec![],
-        witnesses: vec![],
-        principal: Some(principal),
-        signature: None,
-        read_deps: vec![],
-        removed_witnesses: vec![],
-        human_co_signed: args["humanCoSignerId"].is_string()
-            && args["humanCoSignature"].is_string(),
-        authorization: None,
-    };
-    let graph: SemanticGraph =
-        serde_json::from_value(prepared["bindingGraph"].take()).map_err(|e| e.to_string())?;
-    let target = args["nodeId"]
-        .as_str()
-        .or_else(|| args["symbol"].as_str())
-        .map(|id| {
-            graph
-                .get_node(id)
-                .or_else(|| {
-                    if let Some((module, name)) = id.split_once("::") {
-                        graph.find_by_module_and_name(module, name).or_else(|| {
-                            graph
-                                .get_nodes_by_module(module)
-                                .into_iter()
-                                .find(|n| n.previous_names.iter().any(|prev| prev == name))
-                        })
-                    } else {
-                        graph.find_by_name(id).into_iter().next()
-                    }
-                })
-                .ok_or("Unknown edit target")
-        })
-        .transpose()?;
-    let module = target
-        .map(|node| node.module.as_str())
-        .or_else(|| args["module"].as_str())
-        .ok_or("Missing module")?;
-    if args["module"].as_str().is_some_and(|m| m != module)
-        || args["baseFrontier"]
-            .as_str()
-            .is_some_and(|f| f != expected.base_frontier)
-    {
-        return Err("Unexpected module or base Frontier".into());
-    }
-    let lang = target.map_or_else(
-        || args["language"].as_str().unwrap_or("ts"),
-        |n| n.language.as_str(),
-    );
-    if args["nodeId"]
-        .as_str()
-        .is_some_and(|id| target.is_none_or(|node| node.id != id))
-        || args["language"]
-            .as_str()
-            .is_some_and(|language| language != lang)
-    {
-        return Err("Unexpected target node or language".into());
-    }
-    let bound = create_default_language_registry()
-        .get_adapter(lang)?
-        .bind_edit(
-            &graph,
-            &LanguageBindRequest {
-                module: module.to_owned(),
-                code: args["code"].as_str().ok_or("Missing code")?.to_owned(),
-                target_node_id: target.map(|n| n.id.clone()),
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ket_core::{Contract, NodeKind};
+
+    fn make_node(id: &str, module: &str, name: &str) -> SemanticNode {
+        SemanticNode {
+            id: id.into(),
+            module: module.into(),
+            kind: NodeKind::Function,
+            name: name.into(),
+            language: "py".into(),
+            file_path: Some(format!("{module}.py")),
+            directive: None,
+            order_rank: None,
+            leading_trivia: None,
+            previous_names: vec![],
+            exported: true,
+            is_default_export: false,
+            contract: Contract {
+                signature: "def @{self}():".into(),
                 behavior_tags: vec![],
             },
-        )?;
-    expected.assumes = bound.assumes;
-    if resolve {
-        let node = target.ok_or("Missing resolution target")?;
-        let sup: SuperpositionNode =
-            serde_json::from_value(prepared["superposition"].take()).map_err(|e| e.to_string())?;
-        if sup.node_id != node.id
-            || sup.base.id != node.id
-            || sup.base.module != module
-            || sup.base.language != lang
-        {
-            return Err("Unexpected resolution target".into());
+            body: "def @{self}():\n    return 1".into(),
+            edges: vec![],
+            external_imports: vec![],
         }
-        let (unified_body, unified_edges, unified_contract) = bound
-            .ops
-            .into_iter()
-            .find_map(|op| match op {
-                GraphOp::MutateBody {
-                    node_id,
-                    new_body,
-                    new_edges,
-                } if node_id == node.id => Some((new_body, new_edges, sup.base.contract.clone())),
-                GraphOp::ChangeContract {
-                    node_id,
-                    new_body,
-                    new_edges,
-                    new_contract,
-                } if node_id == node.id => Some((new_body, new_edges, new_contract)),
-                _ => None,
+    }
+
+    #[test]
+    fn binding_context_cache_bounds_entries_and_preserves_active_ids() {
+        let root = "a".repeat(64);
+        let mut cache = BindingContextCache::fresh(Some("ws".into()), "F0".into(), root.clone());
+        let batch: Vec<SemanticNode> = (0..(MAX_CACHED_FULL_NODES + 8))
+            .map(|i| make_node(&format!("n_{i:04}"), "m", &format!("f_{i}")))
+            .collect();
+        cache
+            .apply_context(BindingContext {
+                version: BINDING_CONTEXT_VERSION,
+                frontier: "F0".into(),
+                frontier_root: root.clone(),
+                targets: batch[..MAX_CACHED_FULL_NODES].to_vec(),
+                stubs: vec![],
+                omitted_target_ids: vec![],
+                omitted_stub_ids: vec![],
             })
-            .ok_or("Missing unified body")?;
-        expected.parents = sup.variants.into_iter().map(|v| v.patch_id).collect();
-        if args
-            .get("parents")
-            .is_some_and(|parents| parents != &json!(expected.parents))
-        {
-            return Err("Unexpected resolution parents".into());
+            .unwrap();
+        assert_eq!(cache.full_nodes.len(), MAX_CACHED_FULL_NODES);
+
+        cache
+            .apply_context(BindingContext {
+                version: BINDING_CONTEXT_VERSION,
+                frontier: "F0".into(),
+                frontier_root: root,
+                targets: batch[MAX_CACHED_FULL_NODES..].to_vec(),
+                stubs: vec![],
+                omitted_target_ids: vec![],
+                omitted_stub_ids: vec![],
+            })
+            .unwrap();
+        assert_eq!(cache.full_nodes.len(), MAX_CACHED_FULL_NODES);
+        for active in &batch[MAX_CACHED_FULL_NODES..] {
+            assert!(cache.full_nodes.contains_key(&active.id));
+            assert!(cache.graph.get_node(&active.id).is_some());
         }
-        expected.mutates = vec![GraphOp::ResolveSuperposition {
-            node_id: node.id.clone(),
-            unified_body,
-            unified_edges,
-            unified_contract,
-            supersedes: expected.parents.clone(),
-        }];
-    } else {
-        expected.goal_id = args["goalId"].as_str().map(String::from);
-        expected.parents = serde_json::from_value(
-            args.get("parents")
-                .unwrap_or_else(|| &prepared["tips"])
-                .clone(),
-        )
-        .map_err(|e| e.to_string())?;
-        expected.read_deps =
-            serde_json::from_value(prepared["reads"].take()).map_err(|e| e.to_string())?;
-        expected.witnesses =
-            serde_json::from_value(args.get("witnesses").cloned().unwrap_or_else(|| json!([])))
-                .map_err(|e| e.to_string())?;
-        expected.removed_witnesses = serde_json::from_value(
-            args.get("removedWitnesses")
-                .cloned()
-                .unwrap_or_else(|| json!([])),
-        )
-        .map_err(|e| e.to_string())?;
-        expected.mutates = bound.ops;
+        assert_eq!(cache.graph.nodes.len(), MAX_CACHED_FULL_NODES);
     }
-    let mut unique_parents = BTreeSet::new();
-    for parent in &expected.parents {
-        if parent.is_empty() || parent == &expected.id || !unique_parents.insert(parent.as_str()) {
-            return Err("Invalid causal parent in prepared patch".into());
-        }
+
+    #[test]
+    fn binding_context_rejects_duplicate_and_conflicting_stub_entries() {
+        let root = "b".repeat(64);
+        let node = make_node("fn_a", "m", "a");
+        let stub = BindingSymbolStub::from_node(&node);
+        let mut cache = BindingContextCache::fresh(Some("ws".into()), "F0".into(), root.clone());
+        let dup_err = cache
+            .apply_context(BindingContext {
+                version: BINDING_CONTEXT_VERSION,
+                frontier: "F0".into(),
+                frontier_root: root.clone(),
+                targets: vec![node.clone()],
+                stubs: vec![stub],
+                omitted_target_ids: vec![],
+                omitted_stub_ids: vec![],
+            })
+            .unwrap_err();
+        assert!(dup_err.contains("duplicate"), "{dup_err}");
+
+        let mut cache = BindingContextCache::fresh(Some("ws".into()), "F0".into(), root.clone());
+        cache
+            .apply_context(BindingContext {
+                version: BINDING_CONTEXT_VERSION,
+                frontier: "F0".into(),
+                frontier_root: root.clone(),
+                targets: vec![],
+                stubs: vec![BindingSymbolStub::from_node(&node)],
+                omitted_target_ids: vec![],
+                omitted_stub_ids: vec![],
+            })
+            .unwrap();
+        let mut altered = node;
+        altered.contract.signature = "def @{self}(x):".into();
+        let conflict = cache
+            .apply_context(BindingContext {
+                version: BINDING_CONTEXT_VERSION,
+                frontier: "F0".into(),
+                frontier_root: root,
+                targets: vec![altered],
+                stubs: vec![],
+                omitted_target_ids: vec![],
+                omitted_stub_ids: vec![],
+            })
+            .unwrap_err();
+        assert!(conflict.contains("Inconsistent binding context"), "{conflict}");
     }
-    let target_env = if resolve {
-        "dev"
-    } else {
-        args["targetEnv"].as_str().unwrap_or("dev")
-    };
-    let solve_mode = if resolve {
-        "immediate"
-    } else {
-        args["solveMode"].as_str().unwrap_or_else(|| {
-            if args["solve"].as_bool() == Some(false) {
-                "queue"
-            } else {
-                "immediate"
-            }
-        })
-    };
-    if !matches!(solve_mode, "immediate" | "queue") {
-        return Err("Unsupported solveMode".into());
-    }
-    if let Some(workspace_id) = prepared["workspaceId"].as_str().filter(|id| !id.is_empty()) {
-        expected.authorization = Some(LandingAuthorization {
-            version: 1,
-            patch_digest_sha512: patch_digest_sha512(&expected),
-            workspace_id: workspace_id.to_owned(),
-            target_env: target_env.to_owned(),
-            solve_mode: solve_mode.to_owned(),
-            human_cosigner_id: args["humanCoSignerId"].as_str().map(String::from),
-            human_cosignature: args["humanCoSignature"].as_str().map(String::from),
-        });
-    } else if patch.authorization.is_some() {
-        return Err("Missing workspaceId for landing authorization".into());
-    }
-    if expected.mutates.is_empty() || &expected != patch {
-        return Err("Prepared patch differs from the requested edit".into());
-    }
-    Ok(())
 }
