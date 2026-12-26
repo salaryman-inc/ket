@@ -952,7 +952,7 @@ fn read_linux_hard_limit(label: &str) -> Option<u64> {
     let raw = std::fs::read_to_string("/proc/self/limits").ok()?;
     for line in raw.lines() {
         if let Some(rest) = line.strip_prefix(label) {
-            let mut cols = rest.trim().split_whitespace();
+            let mut cols = rest.split_whitespace();
             let _soft = cols.next()?;
             let hard = cols.next()?;
             if hard == "unlimited" {
