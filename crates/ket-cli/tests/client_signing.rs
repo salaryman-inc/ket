@@ -31,8 +31,11 @@ fn workspace() -> (tempfile::TempDir, KetWorkspaceServer, ActorKeyPair, Value) {
 }
 
 fn ket(root: &Path, args: &[&str]) -> String {
+    let home = tempfile::tempdir().unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_ket"))
         .current_dir(root)
+        .env("KET_HOME", home.path())
+        .env_remove("KET_SIGNING_KEY")
         .args(args)
         .output()
         .unwrap();

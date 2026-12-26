@@ -11,9 +11,10 @@ use std::{
 };
 
 /// Bind automatic key selection to this checkout. Actor IDs never supply path components.
-fn key_dir(root: &Path) -> Result<PathBuf, String> {
-    let home = env::var_os("KET_HOME")
-        .map(PathBuf::from)
+fn key_dir(root: &Path, key_home: Option<&Path>) -> Result<PathBuf, String> {
+    let home = key_home
+        .map(Path::to_path_buf)
+        .or_else(|| env::var_os("KET_HOME").map(PathBuf::from))
         .or_else(|| env::home_dir().map(|dir| dir.join(".ket")))
         .filter(|p| p.is_absolute())
         .ok_or("Set KET_HOME to an absolute directory outside the workspace")?;
@@ -40,7 +41,11 @@ fn key_dir(root: &Path) -> Result<PathBuf, String> {
     Ok(bucket)
 }
 
-pub(super) fn init_signer(root: &Path, actor_id: &str) -> Result<(PathBuf, ActorKeyPair), String> {
+pub(super) fn init_signer(
+    root: &Path,
+    actor_id: &str,
+    key_home: Option<&Path>,
+) -> Result<(PathBuf, ActorKeyPair), String> {
     if actor_id.trim().is_empty() {
         return Err("Expected a nonempty actor ID".into());
     }
@@ -52,7 +57,7 @@ pub(super) fn init_signer(root: &Path, actor_id: &str) -> Result<(PathBuf, Actor
         );
     }
     let key = ActorKeyPair::generate(actor_id)?;
-    let path = key_dir(root)?.join("human-key.json");
+    let path = key_dir(root, key_home)?.join("human-key.json");
     write_private(
         &path,
         ket_crypto::schema::encode(&key)?.as_bytes(),
@@ -63,10 +68,17 @@ pub(super) fn init_signer(root: &Path, actor_id: &str) -> Result<(PathBuf, Actor
 
 impl KetWorkspaceServer {
     pub fn local_signer(&self) -> Result<ActorKeyPair, String> {
-        let path = if let Some(path) = env::var_os("KET_SIGNING_KEY") {
+        let path = if let Some(home) = self.key_home_override.as_deref() {
+            let path = key_dir(&self.store_root, Some(home))?.join("human-key.json");
+            if path.try_exists().map_err(|e| e.to_string())? {
+                path
+            } else {
+                self.store_root.join(".ket/human-key.json")
+            }
+        } else if let Some(path) = env::var_os("KET_SIGNING_KEY") {
             PathBuf::from(path)
         } else {
-            let path = key_dir(&self.store_root)?.join("human-key.json");
+            let path = key_dir(&self.store_root, None)?.join("human-key.json");
             if path.try_exists().map_err(|e| e.to_string())? {
                 path
             } else {
@@ -97,6 +109,7 @@ impl KetWorkspaceServer {
         if legacy.try_exists().map_err(|e| e.to_string())? {
             return Err("Found legacy LMS state. Move it outside the workspace and pass --key-file, or specify its existing path explicitly".into());
         }
-        Ok(key_dir(&self.store_root)?.join("lms-release-key.json"))
+        Ok(key_dir(&self.store_root, self.key_home_override.as_deref())?
+            .join("lms-release-key.json"))
     }
 }

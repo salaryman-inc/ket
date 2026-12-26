@@ -4,10 +4,13 @@ use std::process::Command;
 #[test]
 fn watch_reports_local_and_remote_changes_and_only_syncs_on_request() {
     let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("ket-home");
     let run = |args: &[&str]| {
         let output = Command::new(env!("CARGO_BIN_EXE_ket"))
             .args(args)
             .current_dir(tmp.path())
+            .env("KET_HOME", &home)
+            .env_remove("KET_SIGNING_KEY")
             .output()
             .unwrap();
         assert!(

@@ -1,5 +1,5 @@
 use ket_daemon::{
-    init_ket_workspace, open_human_lens, write_atomic, KetWorkspaceServer, McpProfile,
+    init_ket_workspace_in, open_human_lens, write_atomic, KetWorkspaceServer, McpProfile,
 };
 use serde_json::json;
 use std::fs::{self, File, OpenOptions};
@@ -9,21 +9,43 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-fn open(root: &Path) -> Result<KetWorkspaceServer, String> {
-    KetWorkspaceServer::new(root, None, McpProfile::Full)
+struct Fixture {
+    _tmp: tempfile::TempDir,
+    root: std::path::PathBuf,
+    home: std::path::PathBuf,
 }
 
-fn fixture() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+impl Fixture {
+    fn path(&self) -> &Path {
+        &self.root
+    }
+}
+
+fn open(root: &Path) -> Result<KetWorkspaceServer, String> {
+    Ok(
+        KetWorkspaceServer::new(root, None, McpProfile::Full)?
+            .with_key_home(root.parent().unwrap().join("ket-home")),
+    )
+}
+
+fn fixture() -> Fixture {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("project");
+    let home = tmp.path().join("ket-home");
+    fs::create_dir(&root).unwrap();
     for name in ["left", "right", "daemon"] {
         fs::write(
-            dir.path().join(format!("{name}.py")),
+            root.join(format!("{name}.py")),
             format!("def {name}():\n    return 0\n"),
         )
         .unwrap();
     }
-    init_ket_workspace(dir.path(), "human-local").unwrap();
-    dir
+    init_ket_workspace_in(&root, "human-local", Some(&home)).unwrap();
+    Fixture {
+        _tmp: tmp,
+        root,
+        home,
+    }
 }
 
 fn edit(ws: &mut KetWorkspaceServer, name: &str) {
@@ -67,6 +89,8 @@ fn persistence_concurrent_cli_lands_and_stale_daemon_preserve_every_edit() {
         .unwrap();
         children.push(
             Command::new(env!("CARGO_BIN_EXE_ket"))
+                .env("KET_HOME", &dir.home)
+                .env_remove("KET_SIGNING_KEY")
                 .arg("land")
                 .arg(lens.path())
                 .arg("--src")
@@ -232,6 +256,8 @@ fn persistence_simultaneous_stdio_daemons_refresh_without_a_log_advance() {
     let mut children = Vec::new();
     for _ in 0..2 {
         let mut child = Command::new(env!("CARGO_BIN_EXE_ket"))
+            .env("KET_HOME", &dir.home)
+            .env_remove("KET_SIGNING_KEY")
             .arg("serve")
             .arg(dir.path())
             .stdin(Stdio::piped())

@@ -345,3 +345,54 @@ fn persistence_lms_serializes_independent_workspaces_and_burns_failed_output() {
     ket(&root, &[&sign[..], &["last.json"]].concat());
     assert_eq!(read(&root.join("last.json"))["leafIndex"], 3);
 }
+
+#[test]
+fn isolated_key_home_leaves_preexisting_user_keys_and_env_untouched() {
+    use ket_daemon::{init_ket_workspace_in, land_human_lens, open_human_lens};
+
+    let existing_home = tempfile::tempdir().unwrap();
+    let existing_keys = existing_home.path().join("keys/preserved-checkout");
+    fs::create_dir_all(&existing_keys).unwrap();
+    let existing_key = existing_keys.join("human-key.json");
+    let sentinel = b"{\"actorId\":\"existing-user\",\"sentinel\":true}";
+    fs::write(&existing_key, sentinel).unwrap();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cli_root = tmp.path().join("cli-project");
+    let cli_home = tmp.path().join("cli-home");
+    fs::create_dir(&cli_root).unwrap();
+    fs::write(cli_root.join("m.py"), "def f():\n    return 1\n").unwrap();
+    let init = Command::new(env!("CARGO_BIN_EXE_ket"))
+        .current_dir(&cli_root)
+        .env("KET_HOME", &cli_home)
+        .env_remove("KET_SIGNING_KEY")
+        .args(["init", "--actor", "alice"])
+        .output()
+        .unwrap();
+    assert!(init.status.success(), "{init:?}");
+
+    let inproc_root = tmp.path().join("inproc-project");
+    let inproc_home = tmp.path().join("inproc-home");
+    let lens = tmp.path().join("lens");
+    fs::create_dir(&inproc_root).unwrap();
+    fs::write(inproc_root.join("m.py"), "def g():\n    return 1\n").unwrap();
+    let (_, key_path, _) =
+        init_ket_workspace_in(&inproc_root, "bob", Some(&inproc_home)).unwrap();
+    assert!(key_path.starts_with(inproc_home.canonicalize().unwrap()));
+    let mut ws = KetWorkspaceServer::new(&inproc_root, None, McpProfile::Full)
+        .unwrap()
+        .with_key_home(&inproc_home);
+    open_human_lens(&ws.registry, &ws.repo.graph, &lens, "F0").unwrap();
+    fs::write(lens.join("m.py"), "def g():\n    return 2\n").unwrap();
+    let (patches, _, _) = land_human_lens(&lens, &mut ws, "bob", "isolated").unwrap();
+    assert_eq!(patches.len(), 1);
+    assert!(ws.log.verify_integrity(Some(&ws.keys)).ok);
+
+    assert_eq!(fs::read(&existing_key).unwrap(), sentinel);
+    assert_eq!(
+        fs::read_dir(existing_home.path().join("keys"))
+            .unwrap()
+            .count(),
+        1
+    );
+}
