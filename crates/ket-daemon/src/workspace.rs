@@ -1,3 +1,4 @@
+mod binding;
 mod probes;
 mod read;
 mod webhook;
@@ -1959,8 +1960,8 @@ impl KetWorkspaceServer {
                     &bind_graph,
                     &LanguageBindRequest {
                         module,
-                        code,
-                        target_node_id,
+                        code: code.clone(),
+                        target_node_id: target_node_id.clone(),
                         behavior_tags: vec![],
                     },
                 )?;
@@ -2054,20 +2055,34 @@ impl KetWorkspaceServer {
 
                 if prepare_only {
                     patch.signature = None;
+                    let workspace_id = self.workspace_id();
                     if args["includeBindingContext"] == true {
+                        let binding_context = binding::build_binding_context(
+                            &bind_graph,
+                            &workspace_id,
+                            &patch.base_frontier,
+                            target_node_id.as_deref(),
+                            &patch.mutates,
+                            &patch.assumes,
+                            &bound.bound_symbols,
+                            &code,
+                            args,
+                        )?;
                         return Ok(json!({
-                            "ok": true, "unsignedPatch": patch, "bindingGraph": bind_graph,
+                            "ok": true,
+                            "unsignedPatch": patch,
+                            "bindingContext": binding_context,
                             "baseFrontier": patch.base_frontier,
                             "tips": self.repo.tip_patch_ids_at(&patch.base_frontier),
                             "reads": patch.read_deps,
-                            "workspaceId": self.workspace_id(),
+                            "workspaceId": workspace_id,
                             "authorization": auth,
                         }));
                     }
                     return Ok(json!({
                         "ok": true,
                         "unsignedPatch": patch,
-                        "workspaceId": self.workspace_id(),
+                        "workspaceId": workspace_id,
                         "authorization": auth,
                     }));
                 }
@@ -2167,7 +2182,7 @@ impl KetWorkspaceServer {
                     &self.repo.graph,
                     &LanguageBindRequest {
                         module: sup.base.module.clone(),
-                        code,
+                        code: code.clone(),
                         target_node_id: Some(node_id.clone()),
                         behavior_tags: vec![],
                     },
@@ -2257,18 +2272,34 @@ impl KetWorkspaceServer {
                 }
                 if prepare_only {
                     synth_patch.signature = None;
+                    let workspace_id = self.workspace_id();
                     if args["includeBindingContext"] == true {
+                        let frontier = self.repo.frontier_id();
+                        let binding_context = binding::build_binding_context(
+                            &self.repo.graph,
+                            &workspace_id,
+                            &frontier,
+                            Some(node_id.as_str()),
+                            &synth_patch.mutates,
+                            &synth_patch.assumes,
+                            &bound.bound_symbols,
+                            &code,
+                            args,
+                        )?;
                         return Ok(json!({
-                            "ok": true, "unsignedPatch": synth_patch, "bindingGraph": self.repo.graph,
-                            "baseFrontier": self.repo.frontier_id(), "superposition": sup,
-                            "workspaceId": self.workspace_id(),
+                            "ok": true,
+                            "unsignedPatch": synth_patch,
+                            "bindingContext": binding_context,
+                            "baseFrontier": frontier,
+                            "superposition": sup,
+                            "workspaceId": workspace_id,
                             "authorization": auth,
                         }));
                     }
                     return Ok(json!({
                         "ok": true,
                         "unsignedPatch": synth_patch,
-                        "workspaceId": self.workspace_id(),
+                        "workspaceId": workspace_id,
                         "authorization": auth,
                     }));
                 }

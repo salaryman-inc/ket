@@ -51,7 +51,7 @@ fn scale_ceiling_projection_witnesses_and_checkpoint() {
     assert!(md.contains("## Track B") && !md.contains("## Track A"));
     assert_eq!(md.matches("### Nodes\n").count(), 1);
     assert_eq!(report["schema_version"], 1);
-    assert_eq!(report["rows"].as_array().unwrap().len(), 8);
+    assert_eq!(report["rows"].as_array().unwrap().len(), 10);
     for n in [1000, 1001] {
         let solve = metrics(&report, "Nodes", "ket", n);
         for key in ["clone", "single_solve", "multi_solve", "apply"] {
@@ -66,6 +66,12 @@ fn scale_ceiling_projection_witnesses_and_checkpoint() {
         assert_eq!(cone["executed"], 5);
         assert_eq!(cone["examined_candidates"], 5);
         assert_eq!(cone["available"], n.div_ceil(50));
+        let prep = metrics(&report, "Signer preparation", "ket", n);
+        let full = prep["full_graph_bytes"].as_u64().unwrap();
+        let cold = prep["cold_bytes"].as_u64().unwrap();
+        let cached = prep["cached_bytes"].as_u64().unwrap();
+        assert!(full > cold * 50, "expected >50x reduction: {prep}");
+        assert!(cached < cold, "expected cached < cold: {prep}");
     }
     assert_eq!(
         metrics(&report, "History", "ket", 9)["checkpoint_entries"],

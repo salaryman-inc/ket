@@ -1,0 +1,101 @@
+//! Versioned, minimal binding context for local agent patch verification.
+
+use crate::types::{Contract, Edge, FrontierId, ModuleName, NodeId, NodeKind, SemanticNode};
+use serde::{Deserialize, Serialize};
+
+/// Current wire schema version for minimal binding contexts.
+pub const BINDING_CONTEXT_VERSION: u32 = 1;
+
+/// Contract-only symbol metadata needed to bind references without leaking bodies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BindingSymbolStub {
+    pub id: NodeId,
+    pub module: ModuleName,
+    pub kind: NodeKind,
+    pub name: String,
+    pub language: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directive: Option<String>,
+    #[serde(default)]
+    pub contract: Contract,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edges: Vec<Edge>,
+}
+
+impl BindingSymbolStub {
+    /// Extract minimal non-body symbol metadata from a graph node.
+    pub fn from_node(node: &SemanticNode) -> Self {
+        Self {
+            id: node.id.clone(),
+            module: node.module.clone(),
+            kind: node.kind.clone(),
+            name: node.name.clone(),
+            language: node.language.clone(),
+            file_path: node.file_path.clone(),
+            directive: node.directive.clone(),
+            contract: node.contract.clone(),
+            edges: if node.kind == NodeKind::TauriCommand {
+                node.edges.clone()
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    /// Build a bodyless `SemanticNode` suitable for local symbol resolution and contract assumptions.
+    pub fn to_semantic_node(&self) -> SemanticNode {
+        SemanticNode {
+            id: self.id.clone(),
+            module: self.module.clone(),
+            kind: self.kind.clone(),
+            name: self.name.clone(),
+            language: self.language.clone(),
+            file_path: self.file_path.clone(),
+            directive: self.directive.clone(),
+            order_rank: None,
+            leading_trivia: None,
+            previous_names: Vec::new(),
+            exported: false,
+            is_default_export: false,
+            contract: self.contract.clone(),
+            body: String::new(),
+            edges: self.edges.clone(),
+            external_imports: Vec::new(),
+        }
+    }
+}
+
+/// Client cache summary sent during patch preparation so the daemon can omit cached entries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BindingContextCacheHint {
+    pub version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    pub frontier: FrontierId,
+    pub frontier_root: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub full_node_ids: Vec<NodeId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stub_node_ids: Vec<NodeId>,
+}
+
+/// Versioned, frontier-validated minimal binding context returned during `prepareOnly`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BindingContext {
+    pub version: u32,
+    pub frontier: FrontierId,
+    pub frontier_root: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<SemanticNode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stubs: Vec<BindingSymbolStub>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub omitted_target_ids: Vec<NodeId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub omitted_stub_ids: Vec<NodeId>,
+}

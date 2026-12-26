@@ -1,5 +1,6 @@
 use ket_agent::AgentSigner;
-use ket_crypto::{issue_signed_cert, ActorKeyPair};
+use ket_core::{BindingContext, BINDING_CONTEXT_VERSION};
+use ket_crypto::{issue_signed_cert, sign_cert, ActorKeyPair, CertScope, ShortLivedCert};
 use ket_daemon::{KetWorkspaceServer, McpProfile};
 use serde_json::{json, Value};
 use std::fs;
@@ -321,6 +322,7 @@ fn fresh_preparation_after_racing_writer_but_no_replay_after_transport_loss() {
     request["params"]["arguments"]["solve"] = json!(false);
     let mut prepared = Vec::new();
     let mut signatures = Vec::new();
+    let mut contexts = Vec::new();
     signer.forward(request.clone(), |req| {
         assert!(!req.to_string().contains(&secret));
         let args = &req["params"]["arguments"];
@@ -336,10 +338,18 @@ fn fresh_preparation_after_racing_writer_but_no_replay_after_transport_loss() {
         let result = ws.call_tool("ket_land",args)?;
         if args["prepareOnly"] == true {
             prepared.push(result["unsignedPatch"]["id"].clone());
+            contexts.push(
+                serde_json::from_value::<BindingContext>(result["bindingContext"].clone()).unwrap(),
+            );
         }
         Ok(json!({"result":{"isError":result["ok"]==false,"content":[{"type":"text","text":result.to_string()}]}}))
     }).unwrap();
     assert_eq!(prepared, [json!("p_1_alice"), json!("p_2_alice")]);
+    assert_eq!(contexts.len(), 2);
+    assert_eq!(contexts[0].targets.len(), 1);
+    assert!(contexts[0].omitted_target_ids.is_empty());
+    assert!(contexts[1].targets.is_empty());
+    assert_eq!(contexts[1].omitted_target_ids.len(), 1);
     assert_eq!(signatures.len(), 2);
     assert_ne!(signatures[0], signatures[1]);
     assert_eq!(ws.repo.pending_patches.len(), 2);
@@ -407,4 +417,808 @@ fn agent_signer_rejects_altered_target_env_or_solve_mode_during_preparation() {
         assert!(err.contains("differs"), "{field}: {err}");
     }
     assert!(ws.log.entries.is_empty());
+}
+
+fn restricted_multi_module_fixture(
+    allowed_modules: Vec<String>,
+) -> (tempfile::TempDir, KetWorkspaceServer, AgentSigner, ActorKeyPair) {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(
+        root.path().join("billing.py"),
+        "from shared import tax\n\ndef pay(x: int) -> int:\n    return x + tax(x)\n\ndef refund(x: int) -> int:\n    return x - tax(x)\n\ndef unused_billing() -> int:\n    return 111\n",
+    )
+    .unwrap();
+    fs::write(
+        root.path().join("shared.py"),
+        "def tax(x: int) -> int:\n    secret = 'SHARED_TAX_SECRET_BODY'\n    return x * 8 // 100\n\ndef hidden_helper() -> int:\n    return 222\n",
+    )
+    .unwrap();
+    fs::write(
+        root.path().join("secrets.py"),
+        "def vault_key() -> str:\n    return 'TOP_SECRET_VAULT_TOKEN'\n",
+    )
+    .unwrap();
+    let mut ws = KetWorkspaceServer::new(root.path(), None, McpProfile::Full).unwrap();
+    let ca = ActorKeyPair::generate("issuer").unwrap();
+    ws.add_trusted_ca(&ca);
+    let key = ActorKeyPair::generate("alice").unwrap();
+    let cert = sign_cert(
+        &ca,
+        ShortLivedCert {
+            cert_id: "restricted-alice".into(),
+            actor_id: "alice".into(),
+            issuer_id: ca.actor_id.clone(),
+            not_before: 0,
+            not_after: u64::MAX,
+            subject_public_key_b64: key.public_key_b64.clone(),
+            allowed_nodes: vec!["*".into()],
+            scope: Some(CertScope {
+                allowed_modules,
+                allowed_envs: vec!["dev".into()],
+                allow_network_effects: false,
+                allow_db_effects: false,
+                require_human_approval: false,
+            }),
+            issuer_signature: None,
+        },
+    )
+    .unwrap();
+    let signer = AgentSigner::new(key, cert).unwrap();
+    (root, ws, signer, ca)
+}
+
+#[test]
+fn minimal_binding_context_omits_unrelated_modules_and_dependency_bodies() {
+    let (_root, mut ws, signer, _ca) = restricted_multi_module_fixture(vec!["billing".into()]);
+    let edit_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "ket_land",
+            "arguments": {
+                "symbol": "billing::pay",
+                "code": "def pay(x: int) -> int:\n    return x + tax(x) + 1\n"
+            }
+        }
+    });
+    let mut prepare_payload = Value::Null;
+    let res = signer
+        .forward(edit_req, |req| {
+            let args = &req["params"]["arguments"];
+            let result = ws.call_tool("ket_land", args)?;
+            if args["prepareOnly"] == true {
+                prepare_payload = result.clone();
+            }
+            Ok(json!({
+                "result": {
+                    "isError": result["ok"] == false,
+                    "content": [{"type": "text", "text": result.to_string()}]
+                }
+            }))
+        })
+        .unwrap();
+    let landed: Value =
+        serde_json::from_str(res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(landed["status"], "collapsed", "{landed}");
+    assert!(prepare_payload["bindingGraph"].is_null());
+    let ctx: BindingContext =
+        serde_json::from_value(prepare_payload["bindingContext"].clone()).unwrap();
+    assert_eq!(ctx.version, BINDING_CONTEXT_VERSION);
+    assert_eq!(ctx.frontier, "F0");
+    assert_eq!(ctx.frontier_root.len(), 64);
+    assert_eq!(ctx.targets.len(), 1);
+    assert_eq!(ctx.targets[0].id, "py_fn_billing_pay");
+    assert_eq!(ctx.stubs.len(), 1);
+    assert_eq!(ctx.stubs[0].id, "py_fn_shared_tax");
+
+    let wire = prepare_payload.to_string();
+    for forbidden in [
+        "vault_key",
+        "TOP_SECRET_VAULT_TOKEN",
+        "hidden_helper",
+        "unused_billing",
+        "SHARED_TAX_SECRET_BODY",
+        "refund",
+    ] {
+        assert!(
+            !wire.contains(forbidden),
+            "minimal binding context leaked unrelated content `{forbidden}`: {wire}"
+        );
+    }
+
+    let denied_req = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "ket_land",
+            "arguments": {
+                "symbol": "secrets::vault_key",
+                "code": "def vault_key() -> str:\n    return 'exfil'\n"
+            }
+        }
+    });
+    let mut denied_payload = Value::Null;
+    let denied = signer
+        .forward(denied_req, |req| {
+            let args = &req["params"]["arguments"];
+            let result = ws.call_tool("ket_land", args)?;
+            denied_payload = result.clone();
+            Ok(json!({
+                "result": {
+                    "isError": result["ok"] == false,
+                    "content": [{"type": "text", "text": result.to_string()}]
+                }
+            }))
+        })
+        .unwrap();
+    assert_eq!(denied["result"]["isError"], true);
+    assert_eq!(denied_payload["status"], "security_rejected");
+    assert_eq!(denied_payload["decision"]["reason"], "module_out_of_scope");
+    assert!(denied_payload["bindingContext"].is_null());
+    assert!(denied_payload["bindingGraph"].is_null());
+}
+
+#[test]
+fn frontier_cache_hits_on_same_frontier_and_invalidates_on_advance_and_root_change() {
+    let (_root, mut ws, signer, _ca) = restricted_multi_module_fixture(vec!["billing".into()]);
+    let run_edit = |ws: &mut KetWorkspaceServer, symbol: &str, code: &str, solve: bool| {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "ket_land",
+                "arguments": {
+                    "symbol": symbol,
+                    "code": code,
+                    "solve": solve
+                }
+            }
+        });
+        let mut sent_hint = Value::Null;
+        let mut prepare_bytes = 0usize;
+        let mut ctx_out: Option<BindingContext> = None;
+        let response = signer
+            .forward(req, |msg| {
+                let args = &msg["params"]["arguments"];
+                if args["prepareOnly"] == true {
+                    sent_hint = args["bindingContextCache"].clone();
+                } else {
+                    assert!(args["bindingContextCache"].is_null());
+                    assert!(args["includeBindingContext"].is_null());
+                }
+                let result = ws.call_tool("ket_land", args)?;
+                if args["prepareOnly"] == true {
+                    prepare_bytes = result["bindingContext"].to_string().len();
+                    ctx_out = Some(
+                        serde_json::from_value(result["bindingContext"].clone()).unwrap(),
+                    );
+                }
+                Ok(json!({
+                    "result": {
+                        "isError": result["ok"] == false,
+                        "content": [{"type": "text", "text": result.to_string()}]
+                    }
+                }))
+            })
+            .unwrap();
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        (sent_hint, prepare_bytes, ctx_out.unwrap())
+    };
+
+    let (hint1, bytes1, ctx1) = run_edit(
+        &mut ws,
+        "billing::pay",
+        "def pay(x: int) -> int:\n    return x + tax(x) + 1\n",
+        false,
+    );
+    assert!(hint1.is_null());
+    assert_eq!(ctx1.frontier, "F0");
+    assert_eq!(ctx1.targets.len(), 1);
+    assert_eq!(ctx1.stubs.len(), 1);
+    assert!(ctx1.omitted_target_ids.is_empty());
+    assert!(ctx1.omitted_stub_ids.is_empty());
+
+    let (hint2, bytes2, ctx2) = run_edit(
+        &mut ws,
+        "billing::refund",
+        "def refund(x: int) -> int:\n    return x - tax(x) - 1\n",
+        false,
+    );
+    assert_eq!(hint2["frontier"], "F0");
+    assert_eq!(ctx2.frontier, "F0");
+    assert_eq!(ctx2.targets.len(), 1);
+    assert_eq!(ctx2.targets[0].id, "py_fn_billing_refund");
+    assert!(ctx2.stubs.is_empty());
+    assert_eq!(ctx2.omitted_stub_ids, vec!["py_fn_shared_tax"]);
+
+    let (hint3, bytes3, ctx3) = run_edit(
+        &mut ws,
+        "billing::pay",
+        "def pay(x: int) -> int:\n    return x + tax(x) + 2\n",
+        false,
+    );
+    assert_eq!(hint3["frontier"], "F0");
+    assert!(ctx3.targets.is_empty());
+    assert!(ctx3.stubs.is_empty());
+    assert_eq!(ctx3.omitted_target_ids, vec!["py_fn_billing_pay"]);
+    assert_eq!(ctx3.omitted_stub_ids, vec!["py_fn_shared_tax"]);
+    assert!(
+        bytes3 < bytes2 && bytes3 < bytes1,
+        "{bytes1} {bytes2} {bytes3}"
+    );
+
+    ws.call_tool("ket_withdraw", &json!({"patchId": "p_3_alice"}))
+        .unwrap();
+    ws.call_tool("ket_solve", &json!({})).unwrap();
+    assert_eq!(ws.repo.frontier_id(), "F1");
+
+    let (hint4, _bytes4, ctx4) = run_edit(
+        &mut ws,
+        "billing::pay",
+        "def pay(x: int) -> int:\n    return x + tax(x) + 3\n",
+        false,
+    );
+    assert_eq!(hint4["frontier"], "F0");
+    assert_eq!(ctx4.frontier, "F1");
+    assert_ne!(ctx4.frontier_root, ctx1.frontier_root);
+    assert_eq!(ctx4.targets.len(), 1);
+    assert_eq!(ctx4.stubs.len(), 1);
+    assert!(ctx4.omitted_target_ids.is_empty());
+    assert!(ctx4.omitted_stub_ids.is_empty());
+
+    let (hint5, _bytes5, ctx5) = run_edit(
+        &mut ws,
+        "billing::pay",
+        "def pay(x: int) -> int:\n    return x + tax(x) + 4\n",
+        false,
+    );
+    assert_eq!(hint5["frontier"], "F1");
+    assert_eq!(hint5["frontierRoot"], ctx4.frontier_root);
+    assert!(ctx5.targets.is_empty());
+    assert!(ctx5.stubs.is_empty());
+    assert_eq!(ctx5.omitted_target_ids, vec!["py_fn_billing_pay"]);
+    assert_eq!(ctx5.omitted_stub_ids, vec!["py_fn_shared_tax"]);
+
+    let changed_root_req = json!({
+        "jsonrpc": "2.0",
+        "id": 9,
+        "method": "tools/call",
+        "params": {
+            "name": "ket_land",
+            "arguments": {
+                "symbol": "billing::pay",
+                "code": "def pay(x: int) -> int:\n    return x + tax(x) + 5\n",
+                "solve": false
+            }
+        }
+    });
+    let err = signer
+        .forward(changed_root_req, |msg| {
+            let args = &msg["params"]["arguments"];
+            let mut result = ws.call_tool("ket_land", args)?;
+            result["bindingContext"]["frontierRoot"] = json!("0".repeat(64));
+            Ok(json!({
+                "result": {
+                    "isError": false,
+                    "content": [{"type": "text", "text": result.to_string()}]
+                }
+            }))
+        })
+        .unwrap_err();
+    assert!(err.contains("Incomplete binding context"), "{err}");
+    assert!(err.contains("missing for frontier"), "{err}");
+}
+
+#[test]
+fn incomplete_and_inconsistent_binding_context_is_rejected_clearly() {
+    type Mutator = fn(&mut Value);
+    let (_root, mut ws, _signer, _ca) = restricted_multi_module_fixture(vec!["billing".into()]);
+    let request = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "ket_land",
+            "arguments": {
+                "symbol": "billing::pay",
+                "code": "def pay(x: int) -> int:\n    return x + tax(x) + 1\n"
+            }
+        }
+    });
+
+    let cases: Vec<(&str, Mutator, &str)> = vec![
+        (
+            "missing bindingContext",
+            |resp| {
+                resp.as_object_mut().unwrap().remove("bindingContext");
+            },
+            "missing bindingContext",
+        ),
+        (
+            "unsupported version",
+            |resp| {
+                resp["bindingContext"]["version"] = json!(99);
+            },
+            "Unsupported binding context version",
+        ),
+        (
+            "frontier mismatch",
+            |resp| {
+                resp["bindingContext"]["frontier"] = json!("F99");
+            },
+            "frontier mismatch",
+        ),
+        (
+            "invalid frontierRoot",
+            |resp| {
+                resp["bindingContext"]["frontierRoot"] = json!("not-a-sha256");
+            },
+            "frontierRoot",
+        ),
+        (
+            "missing target node",
+            |resp| {
+                resp["bindingContext"]["targets"] = json!([]);
+            },
+            "missing edit target",
+        ),
+        (
+            "target downgraded to stub",
+            |resp| {
+                let target = resp["bindingContext"]["targets"][0].clone();
+                resp["bindingContext"]["targets"] = json!([]);
+                resp["bindingContext"]["stubs"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({
+                        "id": target["id"],
+                        "module": target["module"],
+                        "kind": target["kind"],
+                        "name": target["name"],
+                        "language": target["language"],
+                        "contract": target["contract"]
+                    }));
+            },
+            "missing full definition",
+        ),
+        (
+            "missing referenced dependency stub",
+            |resp| {
+                resp["bindingContext"]["stubs"] = json!([]);
+            },
+            "missing referenced symbol",
+        ),
+        (
+            "uncached omitted target",
+            |resp| {
+                resp["bindingContext"]["targets"] = json!([]);
+                resp["bindingContext"]["omittedTargetIds"] = json!(["py_fn_billing_pay"]);
+            },
+            "missing for frontier",
+        ),
+        (
+            "uncached omitted stub",
+            |resp| {
+                resp["bindingContext"]["stubs"] = json!([]);
+                resp["bindingContext"]["omittedStubIds"] = json!(["py_fn_shared_tax"]);
+            },
+            "missing for frontier",
+        ),
+    ];
+
+    for (label, mutate, expected_err) in cases {
+        let (_tmp, mut case_ws, case_signer, _case_ca) =
+            restricted_multi_module_fixture(vec!["billing".into()]);
+        let err = case_signer
+            .forward(request.clone(), |msg| {
+                let args = &msg["params"]["arguments"];
+                assert_eq!(args["prepareOnly"], true);
+                let mut prepared = case_ws.call_tool("ket_land", args)?;
+                mutate(&mut prepared);
+                Ok(json!({
+                    "result": {
+                        "isError": false,
+                        "content": [{"type": "text", "text": prepared.to_string()}]
+                    }
+                }))
+            })
+            .unwrap_err();
+        assert!(
+            err.contains(expected_err),
+            "{label}: expected `{expected_err}` in `{err}`"
+        );
+        assert!(case_ws.log.entries.is_empty(), "{label}");
+        assert!(case_ws.repo.pending_patches.is_empty(), "{label}");
+    }
+
+    let (_tmp, mut warm_ws, warm_signer, _ca) =
+        restricted_multi_module_fixture(vec!["billing".into()]);
+    let mut queued_req = request;
+    queued_req["params"]["arguments"]["solve"] = json!(false);
+    warm_signer
+        .forward(queued_req.clone(), |msg| {
+            let args = &msg["params"]["arguments"];
+            let result = warm_ws.call_tool("ket_land", args)?;
+            Ok(json!({
+                "result": {
+                    "isError": result["ok"] == false,
+                    "content": [{"type": "text", "text": result.to_string()}]
+                }
+            }))
+        })
+        .unwrap();
+    let inconsistent = warm_signer
+        .forward(queued_req, |msg| {
+            let args = &msg["params"]["arguments"];
+            let mut prepared = warm_ws.call_tool("ket_land", args)?;
+            let mut forged = warm_ws
+                .repo
+                .graph
+                .get_node("py_fn_billing_pay")
+                .unwrap()
+                .clone();
+            forged.body = "def @{self}(x: int) -> int:\n    return 999\n".into();
+            prepared["bindingContext"]["omittedTargetIds"] = json!([]);
+            prepared["bindingContext"]["targets"] = json!([forged]);
+            Ok(json!({
+                "result": {
+                    "isError": false,
+                    "content": [{"type": "text", "text": prepared.to_string()}]
+                }
+            }))
+        })
+        .unwrap_err();
+    assert!(
+        inconsistent.contains("Inconsistent binding context"),
+        "{inconsistent}"
+    );
+
+    ws.ensure_agent("probe").unwrap();
+    let version_err = ws
+        .call_tool(
+            "ket_land",
+            &json!({
+                "actorId": "probe",
+                "symbol": "billing::pay",
+                "code": "def pay(x: int) -> int:\n    return x + tax(x) + 1\n",
+                "prepareOnly": true,
+                "includeBindingContext": true,
+                "bindingContextVersion": 42
+            }),
+        )
+        .unwrap_err();
+    assert!(
+        version_err.contains("Unsupported bindingContextVersion"),
+        "{version_err}"
+    );
+}
+
+#[test]
+fn restricted_module_client_resolves_superposition_with_minimal_context_and_checks_supersedes() {
+    let (_root, mut ws, alice, ca) = restricted_multi_module_fixture(vec!["billing".into()]);
+    let bob_key = ActorKeyPair::generate("bob").unwrap();
+    let bob_cert = sign_cert(
+        &ca,
+        ShortLivedCert {
+            cert_id: "restricted-bob".into(),
+            actor_id: "bob".into(),
+            issuer_id: ca.actor_id.clone(),
+            not_before: 0,
+            not_after: u64::MAX,
+            subject_public_key_b64: bob_key.public_key_b64.clone(),
+            allowed_nodes: vec!["*".into()],
+            scope: Some(CertScope {
+                allowed_modules: vec!["billing".into()],
+                allowed_envs: vec!["dev".into()],
+                allow_network_effects: false,
+                allow_db_effects: false,
+                require_human_approval: false,
+            }),
+            issuer_signature: None,
+        },
+    )
+    .unwrap();
+    let bob = AgentSigner::new(bob_key, bob_cert).unwrap();
+
+    for (signer, delta) in [(&alice, 1), (&bob, 2)] {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "ket_land",
+                "arguments": {
+                    "symbol": "billing::pay",
+                    "code": format!("def pay(x: int) -> int:\n    return x + tax(x) + {delta}\n"),
+                    "solve": false
+                }
+            }
+        });
+        signer
+            .forward(req, |msg| {
+                let args = &msg["params"]["arguments"];
+                let result = ws.call_tool("ket_land", args)?;
+                Ok(json!({
+                    "result": {
+                        "isError": result["ok"] == false,
+                        "content": [{"type": "text", "text": result.to_string()}]
+                    }
+                }))
+            })
+            .unwrap();
+    }
+    ws.call_tool("ket_solve", &json!({})).unwrap();
+    assert_eq!(ws.repo.active_superpositions.len(), 1);
+
+    let resolve_req = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "ket_resolve",
+            "arguments": {
+                "symbol": "billing::pay",
+                "code": "def pay(x: int) -> int:\n    return x + tax(x) + 3\n",
+                "rationale": "combine billing variants"
+            }
+        }
+    });
+
+    let tampered = bob
+        .forward(resolve_req.clone(), |msg| {
+            let args = &msg["params"]["arguments"];
+            let mut prepared = ws.call_tool("ket_resolve", args)?;
+            prepared["unsignedPatch"]["mutates"][0]["supersedes"] = json!(["p_1_alice"]);
+            Ok(json!({
+                "result": {
+                    "isError": false,
+                    "content": [{"type": "text", "text": prepared.to_string()}]
+                }
+            }))
+        })
+        .unwrap_err();
+    assert!(tampered.contains("differs"), "{tampered}");
+
+    let mut resolve_prepare = Value::Null;
+    let resolved = bob
+        .forward(resolve_req, |msg| {
+            let args = &msg["params"]["arguments"];
+            let result = ws.call_tool("ket_resolve", args)?;
+            if args["prepareOnly"] == true {
+                resolve_prepare = result.clone();
+            }
+            Ok(json!({
+                "result": {
+                    "isError": result["ok"] == false,
+                    "content": [{"type": "text", "text": result.to_string()}]
+                }
+            }))
+        })
+        .unwrap();
+    let body: Value =
+        serde_json::from_str(resolved["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(body["ok"], true, "{body}");
+    assert_eq!(body["remainingSuperpositions"], 0);
+    assert!(resolve_prepare["bindingGraph"].is_null());
+    let wire = resolve_prepare.to_string();
+    assert!(!wire.contains("TOP_SECRET_VAULT_TOKEN"));
+    assert!(!wire.contains("SHARED_TAX_SECRET_BODY"));
+    assert!(!wire.contains("hidden_helper"));
+    let ctx: BindingContext =
+        serde_json::from_value(resolve_prepare["bindingContext"].clone()).unwrap();
+    assert!(ctx.targets.is_empty());
+    assert!(ctx.stubs.is_empty());
+    assert_eq!(ctx.omitted_target_ids, vec!["py_fn_billing_pay"]);
+    assert_eq!(ctx.omitted_stub_ids, vec!["py_fn_shared_tax"]);
+    assert!(ws.log.verify_integrity(Some(&ws.keys)).ok);
+}
+
+#[test]
+fn excision_invalidates_frontier_cache_via_merkle_root_and_tauri_handler_binds_minimally() {
+    let (_root, mut ws, alice, ca) = restricted_multi_module_fixture(vec!["billing".into()]);
+    let mallory_key = ActorKeyPair::generate("mallory").unwrap();
+    let mallory_cert = sign_cert(
+        &ca,
+        ShortLivedCert {
+            cert_id: "mallory-cert".into(),
+            actor_id: "mallory".into(),
+            issuer_id: ca.actor_id.clone(),
+            not_before: 0,
+            not_after: u64::MAX,
+            subject_public_key_b64: mallory_key.public_key_b64.clone(),
+            allowed_nodes: vec!["*".into()],
+            scope: Some(CertScope {
+                allowed_modules: vec!["billing".into()],
+                allowed_envs: vec!["dev".into()],
+                allow_network_effects: false,
+                allow_db_effects: false,
+                require_human_approval: false,
+            }),
+            issuer_signature: None,
+        },
+    )
+    .unwrap();
+    let mallory = AgentSigner::new(mallory_key, mallory_cert).unwrap();
+
+    let bob_key = ActorKeyPair::generate("bob").unwrap();
+    let bob_cert = sign_cert(
+        &ca,
+        ShortLivedCert {
+            cert_id: "bob-cert".into(),
+            actor_id: "bob".into(),
+            issuer_id: ca.actor_id.clone(),
+            not_before: 0,
+            not_after: u64::MAX,
+            subject_public_key_b64: bob_key.public_key_b64.clone(),
+            allowed_nodes: vec!["*".into()],
+            scope: Some(CertScope {
+                allowed_modules: vec!["billing".into()],
+                allowed_envs: vec!["dev".into()],
+                allow_network_effects: false,
+                allow_db_effects: false,
+                require_human_approval: false,
+            }),
+            issuer_signature: None,
+        },
+    )
+    .unwrap();
+    let bob = AgentSigner::new(bob_key, bob_cert).unwrap();
+
+    let submit_edit =
+        |ws: &mut KetWorkspaceServer, signer: &AgentSigner, symbol: &str, code: &str, solve: bool| {
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "ket_land",
+                    "arguments": {"symbol": symbol, "code": code, "solve": solve}
+                }
+            });
+            let mut ctx_out: Option<BindingContext> = None;
+            let response = signer
+                .forward(req, |msg| {
+                    let args = &msg["params"]["arguments"];
+                    let result = ws.call_tool("ket_land", args)?;
+                    if args["prepareOnly"] == true {
+                        ctx_out = Some(
+                            serde_json::from_value(result["bindingContext"].clone()).unwrap(),
+                        );
+                    }
+                    Ok(json!({
+                        "result": {
+                            "isError": result["ok"] == false,
+                            "content": [{"type": "text", "text": result.to_string()}]
+                        }
+                    }))
+                })
+                .unwrap();
+            assert_eq!(response["result"]["isError"], false, "{response}");
+            ctx_out.unwrap()
+        };
+
+    let ctx_before = submit_edit(
+        &mut ws,
+        &mallory,
+        "billing::refund",
+        "def refund(x: int) -> int:\n    return x - tax(x) - 9\n",
+        true,
+    );
+    assert_eq!(ctx_before.frontier, "F0");
+    assert_eq!(ws.repo.frontier_id(), "F1");
+
+    let ctx_alice_f1 = submit_edit(
+        &mut ws,
+        &alice,
+        "billing::pay",
+        "def pay(x: int) -> int:\n    return x + tax(x) + 1\n",
+        false,
+    );
+    assert_eq!(ctx_alice_f1.frontier, "F1");
+    assert_eq!(ws.repo.frontier_id(), "F1");
+
+    ws.call_tool("ket_excise_actor", &json!({"actorId": "mallory"}))
+        .unwrap();
+    assert_eq!(ws.repo.frontier_id(), "F0");
+
+    let _ = submit_edit(
+        &mut ws,
+        &bob,
+        "billing::unused_billing",
+        "def unused_billing() -> int:\n    return 222\n",
+        true,
+    );
+    assert_eq!(ws.repo.frontier_id(), "F1");
+
+    let ctx_after_excise = submit_edit(
+        &mut ws,
+        &alice,
+        "billing::pay",
+        "def pay(x: int) -> int:\n    return x + tax(x) + 2\n",
+        true,
+    );
+    assert_eq!(ctx_after_excise.frontier, "F1");
+    assert_ne!(ctx_after_excise.frontier_root, ctx_alice_f1.frontier_root);
+    assert_eq!(ctx_after_excise.targets.len(), 1);
+    assert!(ctx_after_excise.omitted_target_ids.is_empty());
+
+    let tauri_dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(tauri_dir.path().join("src-tauri/src")).unwrap();
+    fs::write(
+        tauri_dir.path().join("src-tauri/src/pricing.rs"),
+        "pub fn compute_tax(subtotal: i64) -> i64 {\n    let _secret = \"TAX_IMPL_BODY\";\n    subtotal * 8 / 100\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        tauri_dir.path().join("src-tauri/src/commands.rs"),
+        "use crate::pricing::compute_tax;\n\n#[tauri::command]\npub fn quote_order(subtotal: i64) -> i64 {\n    subtotal + compute_tax(subtotal)\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        tauri_dir.path().join("src-tauri/src/secrets.rs"),
+        "pub fn secret_token() -> &'static str {\n    \"TAURI_SECRET_TOKEN\"\n}\n",
+    )
+    .unwrap();
+    let mut tauri_ws =
+        KetWorkspaceServer::new(tauri_dir.path(), None, McpProfile::Full).unwrap();
+    let tauri_ca = ActorKeyPair::generate("tauri-ca").unwrap();
+    tauri_ws.add_trusted_ca(&tauri_ca);
+    let tauri_key = ActorKeyPair::generate("rs-agent").unwrap();
+    let tauri_cert = sign_cert(
+        &tauri_ca,
+        ShortLivedCert {
+            cert_id: "tauri-agent".into(),
+            actor_id: "rs-agent".into(),
+            issuer_id: tauri_ca.actor_id.clone(),
+            not_before: 0,
+            not_after: u64::MAX,
+            subject_public_key_b64: tauri_key.public_key_b64.clone(),
+            allowed_nodes: vec!["*".into()],
+            scope: Some(CertScope {
+                allowed_modules: vec!["commands".into(), "__tauri__".into()],
+                allowed_envs: vec!["dev".into()],
+                allow_network_effects: false,
+                allow_db_effects: false,
+                require_human_approval: false,
+            }),
+            issuer_signature: None,
+        },
+    )
+    .unwrap();
+    let tauri_signer = AgentSigner::new(tauri_key, tauri_cert).unwrap();
+    let tauri_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "ket_land",
+            "arguments": {
+                "symbol": "commands::quote_order",
+                "code": "#[tauri::command]\npub fn quote_order(subtotal: i64, fee: i64) -> i64 {\n    subtotal + compute_tax(subtotal) + fee\n}",
+                "solve": false
+            }
+        }
+    });
+    let mut tauri_wire = String::new();
+    let res = tauri_signer
+        .forward(tauri_req, |msg| {
+            let args = &msg["params"]["arguments"];
+            let result = tauri_ws.call_tool("ket_land", args)?;
+            if args["prepareOnly"] == true {
+                tauri_wire = result.to_string();
+            }
+            Ok(json!({
+                "result": {
+                    "isError": result["ok"] == false,
+                    "content": [{"type": "text", "text": result.to_string()}]
+                }
+            }))
+        })
+        .unwrap();
+    assert_eq!(res["result"]["isError"], false, "{res}");
+    assert!(!tauri_wire.contains("TAURI_SECRET_TOKEN"));
+    assert!(!tauri_wire.contains("TAX_IMPL_BODY"));
 }

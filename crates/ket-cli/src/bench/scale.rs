@@ -1,15 +1,18 @@
 use super::vcs::{bytes, History, Repo};
 use super::{body, micros, node, patch, Report, Result, Track};
+use ket_agent::AgentSigner;
 use ket_core::{
-    apply_patch_set, CausalPatch, Edge, EdgeKind, GraphOp, KetRepo, SemanticGraph,
+    apply_patch_set, BindingContext, CausalPatch, Edge, EdgeKind, GraphOp, KetRepo, SemanticGraph,
     VerificationResult, VerificationTimings, Witness, WitnessIndex, WitnessResult,
 };
+use ket_crypto::{sign_cert, ActorKeyPair, CertScope, ShortLivedCert};
 use ket_daemon::{KetWorkspaceServer, McpProfile};
 use ket_lang::create_default_language_registry;
 use serde_json::json;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::Write;
 use std::process::Command;
 use std::time::Instant;
 
@@ -240,7 +243,7 @@ fn nodes(report: &mut Report<'_>, size: usize) -> Result<()> {
             },
         }
     };
-    let mut repo = KetRepo::new(graph, witnesses);
+    let mut repo = KetRepo::new(graph.clone(), witnesses);
     repo.pending_patches = edits;
     let solved = repo.solve(Some(&verifier));
     let ids = executed.into_inner();
@@ -262,6 +265,164 @@ fn nodes(report: &mut Report<'_>, size: usize) -> Result<()> {
             "executed": ids.len(),
             "selection_p50_us": p50,
             "selection_p99_us": p99
+        }),
+    );
+    signer_preparation(report, size, &graph)?;
+    Ok(())
+}
+
+struct ByteCounter(usize);
+
+impl Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn signer_preparation(report: &mut Report<'_>, size: usize, graph: &SemanticGraph) -> Result<()> {
+    let mut full_counter = ByteCounter(0);
+    serde_json::to_writer(&mut full_counter, graph)?;
+    let full_graph_bytes = full_counter.0;
+
+    let dir = tempfile::tempdir()?;
+    let mut ws = KetWorkspaceServer::new(dir.path(), None, McpProfile::Agent)?;
+    let ca = ActorKeyPair::generate("bench-ca")?;
+    let key = ActorKeyPair::generate("bench-agent")?;
+    let cert = sign_cert(
+        &ca,
+        ShortLivedCert {
+            cert_id: "bench-cert".into(),
+            actor_id: "bench-agent".into(),
+            issuer_id: ca.actor_id.clone(),
+            not_before: 0,
+            not_after: u64::MAX,
+            subject_public_key_b64: key.public_key_b64.clone(),
+            allowed_nodes: vec!["*".into()],
+            scope: Some(CertScope {
+                allowed_modules: vec!["m0".into()],
+                allowed_envs: vec!["dev".into()],
+                allow_network_effects: false,
+                allow_db_effects: false,
+                require_human_approval: false,
+            }),
+            issuer_signature: None,
+        },
+    )?;
+    ws.add_trusted_ca(&ca);
+    ws.genesis_graph = graph.clone();
+    ws.repo = KetRepo::new(graph.clone(), vec![]);
+
+    let target = if size > 1 { "f1" } else { "f0" };
+    let code = if size > 1 {
+        "pub fn f1() -> usize { f0() + 2 }"
+    } else {
+        "pub fn f0() -> usize { 1 }"
+    };
+    let request = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "ket_land",
+            "arguments": {
+                "symbol": target,
+                "code": code,
+                "solve": false
+            }
+        }
+    });
+
+    let mut run_prepare = |signer: &AgentSigner| -> Result<(usize, f64, BindingContext)> {
+        let mut transfer_bytes = 0usize;
+        let mut observed_ctx: Option<BindingContext> = None;
+        let start = Instant::now();
+        let response = signer.forward(request.clone(), |req| {
+            let args = &req["params"]["arguments"];
+            if args["prepareOnly"] == true {
+                let prepared = ws.call_tool("ket_land", args)?;
+                if prepared["ok"] != true {
+                    return Err(format!("unexpected prepare failure: {prepared}"));
+                }
+                let text = prepared.to_string();
+                transfer_bytes = text.len();
+                observed_ctx = Some(
+                    serde_json::from_value(prepared["bindingContext"].clone())
+                        .map_err(|e| e.to_string())?,
+                );
+                Ok(json!({
+                    "result": {
+                        "isError": false,
+                        "content": [{"type": "text", "text": text}]
+                    }
+                }))
+            } else {
+                Ok(json!({
+                    "result": {
+                        "isError": false,
+                        "content": [{"type": "text", "text": "{\"ok\":true,\"status\":\"queued\"}"}]
+                    }
+                }))
+            }
+        })?;
+        let elapsed_us = micros(start);
+        if response["result"]["isError"] == true {
+            return Err(format!("signer preparation failed: {response}").into());
+        }
+        let ctx = observed_ctx.ok_or("missing bindingContext in preparation response")?;
+        Ok((transfer_bytes, elapsed_us, ctx))
+    };
+
+    let mut cold_times = Vec::with_capacity(report.options.samples.get());
+    let mut cold_bytes = 0usize;
+    for _ in 0..report.options.samples.get() {
+        let signer = AgentSigner::new(key.clone(), cert.clone())?;
+        let (bytes_sent, elapsed_us, ctx) = run_prepare(&signer)?;
+        if ctx.targets.len() != 1 || (size > 1 && ctx.stubs.len() != 1) {
+            return Err("cold signer preparation did not produce minimal context".into());
+        }
+        cold_bytes = bytes_sent;
+        cold_times.push(elapsed_us);
+    }
+
+    let warm_signer = AgentSigner::new(key, cert)?;
+    let _ = run_prepare(&warm_signer)?;
+    let mut cached_times = Vec::with_capacity(report.options.samples.get());
+    let mut cached_bytes = 0usize;
+    for _ in 0..report.options.samples.get() {
+        let (bytes_sent, elapsed_us, ctx) = run_prepare(&warm_signer)?;
+        if !ctx.targets.is_empty()
+            || !ctx.stubs.is_empty()
+            || ctx.omitted_target_ids.len() != 1
+            || (size > 1 && ctx.omitted_stub_ids.len() != 1)
+        {
+            return Err("cached signer preparation did not hit frontier cache".into());
+        }
+        cached_bytes = bytes_sent;
+        cached_times.push(elapsed_us);
+    }
+
+    let [cold_p50, cold_p99] = percentiles(cold_times);
+    let [cached_p50, cached_p99] = percentiles(cached_times);
+    let reduction_ratio = full_graph_bytes as f64 / cold_bytes.max(1) as f64;
+    report.row(
+        Track::B,
+        "Signer preparation",
+        size,
+        "ket",
+        json!({
+            "full_graph_bytes": full_graph_bytes,
+            "cold_bytes": cold_bytes,
+            "cached_bytes": cached_bytes,
+            "reduction_ratio": reduction_ratio,
+            "cold_p50_us": cold_p50,
+            "cold_p99_us": cold_p99,
+            "cached_p50_us": cached_p50,
+            "cached_p99_us": cached_p99
         }),
     );
     Ok(())
