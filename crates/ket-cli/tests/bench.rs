@@ -51,7 +51,7 @@ fn scale_ceiling_projection_witnesses_and_checkpoint() {
     assert!(md.contains("## Track B") && !md.contains("## Track A"));
     assert_eq!(md.matches("### Nodes\n").count(), 1);
     assert_eq!(report["schema_version"], 1);
-    assert_eq!(report["rows"].as_array().unwrap().len(), 10);
+    assert!(report["rows"].as_array().unwrap().len() >= 16);
     for n in [1000, 1001] {
         let solve = metrics(&report, "Nodes", "ket", n);
         for key in ["clone", "single_solve", "multi_solve", "apply"] {
@@ -72,6 +72,24 @@ fn scale_ceiling_projection_witnesses_and_checkpoint() {
         let cached = prep["cached_bytes"].as_u64().unwrap();
         assert!(full > cold * 50, "expected >50x reduction: {prep}");
         assert!(cached < cold, "expected cached < cold: {prep}");
+        let cp = metrics(&report, "Checkpoint storage", "ket", n);
+        let full_bytes = cp["full_bytes"].as_u64().unwrap();
+        let delta_bytes = cp["delta_bytes"].as_u64().unwrap();
+        assert!(
+            full_bytes > delta_bytes * 10,
+            "expected >10x checkpoint write byte reduction: {cp}"
+        );
+        assert!(cp["delta_hydrate_us"].as_f64().unwrap() >= 0.0);
+        for sys in ["ket-py", "ket-rs"] {
+            let ver = metrics(&report, "Incremental verification", sys, n);
+            let cold_ms = ver["cold_ms"].as_f64().unwrap();
+            let warm_p50_ms = ver["warm_p50_ms"].as_f64().unwrap();
+            assert!(cold_ms > 0.0 && warm_p50_ms > 0.0, "{sys}: {ver}");
+            assert!(
+                warm_p50_ms <= ver["warm_p99_ms"].as_f64().unwrap(),
+                "{sys}: {ver}"
+            );
+        }
     }
     assert_eq!(
         metrics(&report, "History", "ket", 9)["checkpoint_entries"],

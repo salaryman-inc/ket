@@ -2,12 +2,15 @@ use super::{
     children, exists, history, io, read, ContentObjectStore, KetWorkspaceServer, KeyRegistry,
     PatchLogStore, Plan, Result, WorkspaceState,
 };
-use crate::{object_store::CheckpointPack, CheckpointPrefixCache, FrontierCheckpoint};
+use crate::{
+    object_store::{validate_checkpoint_label, CheckpointDeltaPack, CheckpointPack},
+    CheckpointPrefixCache, FrontierCheckpoint,
+};
 use ket_core::{hash_contract, CausalDag, SemanticGraph, WitnessIndex};
 use ket_crypto::schema;
 use sha2::{Digest, Sha384, Sha512};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub(super) fn inspect(
     root: &Path,
@@ -51,8 +54,7 @@ pub(super) fn inspect(
             count += 1;
         }
     }
-    let mut manifests = Vec::new();
-    let mut genesis = None;
+    let mut raw_manifests: BTreeMap<String, (PathBuf, FrontierCheckpoint)> = BTreeMap::new();
     for path in children(&checkpoints)? {
         let label = path
             .file_stem()
@@ -87,21 +89,87 @@ pub(super) fn inspect(
                 path.display()
             ));
         }
-        let graph =
-            graph_from_objects(&store, &cp).map_err(|e| format!("{}: {e}", path.display()))?;
-        check_pack(plan, &path.with_extension("pack"), &graph, &cp)?;
-        if label == "genesis" {
-            genesis = Some(graph);
-        }
-        manifests.push((label.to_owned(), cp));
+        raw_manifests.insert(label.to_owned(), (path, cp));
     }
-    history::check(
-        log,
-        state,
-        keys,
-        genesis.ok_or("Missing genesis checkpoint")?,
-        &manifests,
-    )?;
+
+    let mut graphs: BTreeMap<String, SemanticGraph> = BTreeMap::new();
+    let mut manifests = Vec::with_capacity(raw_manifests.len());
+    for (label, (path, cp)) in &raw_manifests {
+        let materialized = if let Some(base_label) = cp.base_checkpoint.as_deref() {
+            validate_checkpoint_label(base_label)?;
+            let (_, base_cp) = raw_manifests.get(base_label).ok_or_else(|| {
+                format!(
+                    "{}: Missing base checkpoint {base_label}",
+                    path.display()
+                )
+            })?;
+            if base_cp.base_checkpoint.is_some() {
+                return Err(format!(
+                    "{}: Nested base checkpoint {base_label} is invalid",
+                    path.display()
+                ));
+            }
+            if cp.delta_packs.is_empty() {
+                return Err(format!(
+                    "{}: Delta checkpoint has empty deltaPacks",
+                    path.display()
+                ));
+            }
+            for delta_label in &cp.delta_packs {
+                validate_checkpoint_label(delta_label)?;
+                if !raw_manifests.contains_key(delta_label) {
+                    return Err(format!(
+                        "{}: Missing delta checkpoint manifest {delta_label}",
+                        path.display()
+                    ));
+                }
+            }
+            let mut full = cp.clone();
+            let mut headers = base_cp.node_headers.clone();
+            for removed_id in &cp.removed_node_ids {
+                headers.remove(removed_id);
+            }
+            for (id, h) in &cp.node_headers {
+                headers.insert(id.clone(), h.clone());
+            }
+            full.node_headers = headers;
+            full.removed_node_ids.clear();
+            full
+        } else {
+            cp.clone()
+        };
+        let graph = graph_from_objects(&store, &materialized)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        graphs.insert(label.clone(), graph);
+        manifests.push((label.clone(), materialized));
+    }
+
+    for (label, (path, cp)) in &raw_manifests {
+        let graph = &graphs[label];
+        let pack_path = path.with_extension("pack");
+        if let Some(base_label) = cp.base_checkpoint.as_deref() {
+            let prev_label = if cp.delta_packs.len() <= 1 {
+                base_label
+            } else {
+                &cp.delta_packs[cp.delta_packs.len() - 2]
+            };
+            let prev_graph = graphs.get(prev_label).ok_or_else(|| {
+                format!(
+                    "{}: Missing predecessor checkpoint {prev_label}",
+                    path.display()
+                )
+            })?;
+            let expected_delta = expected_delta_pack(prev_graph, graph);
+            check_delta_pack(plan, &pack_path, &expected_delta)?;
+        } else {
+            check_pack(plan, &pack_path, graph, cp)?;
+        }
+    }
+
+    let genesis = graphs
+        .remove("genesis")
+        .ok_or("Missing genesis checkpoint")?;
+    history::check(log, state, keys, genesis, &manifests)?;
     if let Some((_, latest)) = manifests.iter().find(|(label, _)| label == "latest") {
         check_prefix_cache(
             plan,
@@ -282,5 +350,60 @@ fn check_pack(
         ));
     }
     plan.replace(path, original, schema::encode(&expected)?.into_bytes());
+    Ok(())
+}
+
+fn expected_delta_pack(prev: &SemanticGraph, next: &SemanticGraph) -> CheckpointDeltaPack {
+    let mut upserted = Vec::new();
+    let mut removed = Vec::new();
+    for id in prev.diff_node_ids(next) {
+        if let Some(node) = next.get_node(&id) {
+            upserted.push(ContentObjectStore::stored_node(node));
+        } else {
+            removed.push(id);
+        }
+    }
+    CheckpointDeltaPack {
+        base_merkle_root_hex: prev.merkle_root_hex(),
+        merkle_root_hex: next.merkle_root_hex(),
+        upserted,
+        removed,
+    }
+}
+
+fn check_delta_pack(
+    plan: &mut Plan,
+    path: &Path,
+    expected: &CheckpointDeltaPack,
+) -> Result<()> {
+    let original = if exists(path)? {
+        Some(read(path)?)
+    } else {
+        None
+    };
+    if let Some(data) = original.as_ref() {
+        match schema::current(data) {
+            Err(e) if e.is_data() => return Err(format!("{}: {e}", path.display())),
+            Ok(current) => {
+                if serde_json::from_slice::<CheckpointDeltaPack>(data)
+                    .is_ok_and(|pack| pack == *expected)
+                {
+                    if plan.migrate && !current {
+                        let updated = schema::upgrade(std::str::from_utf8(data).map_err(io)?)?;
+                        plan.replace(path, original, updated.into_bytes());
+                    }
+                    return Ok(());
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    if !plan.repair {
+        return Err(format!(
+            "Missing or inconsistent delta pack {}. Run ket fsck --repair.",
+            path.display()
+        ));
+    }
+    plan.replace(path, original, schema::encode(expected)?.into_bytes());
     Ok(())
 }

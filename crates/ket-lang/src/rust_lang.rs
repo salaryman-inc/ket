@@ -937,10 +937,19 @@ impl LanguageAdapter for RustLanguageAdapter {
     }
 
     fn project(&self, graph: &SemanticGraph) -> Result<Vec<ProjectedModule>, String> {
+        let modules: BTreeSet<ModuleName> = graph.get_modules().into_iter().collect();
+        self.project_modules(graph, &modules)
+    }
+
+    fn project_modules(
+        &self,
+        graph: &SemanticGraph,
+        modules: &BTreeSet<ModuleName>,
+    ) -> Result<Vec<ProjectedModule>, String> {
         let mut out = Vec::new();
-        for module in graph.get_modules() {
+        for module in modules {
             let mut rs_nodes: Vec<&SemanticNode> = graph
-                .get_nodes_by_module(&module)
+                .get_nodes_by_module(module)
                 .into_iter()
                 .filter(|n| n.language == "rs")
                 .collect();
@@ -959,7 +968,7 @@ impl LanguageAdapter for RustLanguageAdapter {
             for n in &rs_nodes {
                 for e in &n.edges {
                     if let Some(target) = graph.get_node(&e.to) {
-                        if target.language == "rs" && target.module != module {
+                        if target.language == "rs" && target.module != *module {
                             let rust_mod = target
                                 .module
                                 .rsplit_once("__src__")
@@ -1197,7 +1206,7 @@ impl LanguageAdapter for RustLanguageAdapter {
     }
 }
 
-fn cargo_command(action: &str, root: &Path) -> Command {
+pub(crate) fn cargo_command(action: &str, root: &Path) -> Command {
     let mut cmd = Command::new("cargo");
     cmd.current_dir(root)
         .args([action, "--workspace", "-j", "3", "--target-dir"])
@@ -1208,14 +1217,9 @@ fn cargo_command(action: &str, root: &Path) -> Command {
     cmd
 }
 
-fn verify_cargo(
-    graph: &SemanticGraph,
-    witnesses: &[Witness],
-    workspace: &crate::verification::Workspace,
-    files: &[std::path::PathBuf],
+pub(crate) fn locate_cargo_roots(
     manifests: &BTreeSet<std::path::PathBuf>,
-    start: Instant,
-) -> Result<VerificationResult, String> {
+) -> Result<BTreeSet<std::path::PathBuf>, String> {
     let mut roots = BTreeSet::new();
     for manifest in manifests {
         let dir = manifest.parent().ok_or("Missing Cargo manifest parent")?;
@@ -1234,26 +1238,22 @@ fn verify_cargo(
                 .to_owned(),
         );
     }
-    let projection_ms = start.elapsed().as_secs_f64() * 1000.0;
-    let t_type = Instant::now();
-    let mut type_errors = vec![];
-    for root in &roots {
-        let out = cargo_command("check", root)
-            .output()
-            .map_err(|e| format!("Failed to invoke cargo check: {e}"))?;
-        if !out.status.success() {
-            type_errors.push(format!(
-                "cargo check failed: {}{}",
-                String::from_utf8_lossy(&out.stderr),
-                String::from_utf8_lossy(&out.stdout)
-            ));
-        }
-    }
-    let typecheck_ms = t_type.elapsed().as_secs_f64() * 1000.0;
-    let t_wit = Instant::now();
+    Ok(roots)
+}
+
+pub(crate) fn run_cargo_witnesses(
+    graph: &SemanticGraph,
+    witnesses: &[Witness],
+    root_dir: &Path,
+    sources_dir: &Path,
+    files: &[std::path::PathBuf],
+    roots: &BTreeSet<std::path::PathBuf>,
+    type_errors: &mut Vec<String>,
+) -> Result<Vec<WitnessResult>, String> {
     let mut witness_results = vec![];
-    if type_errors.is_empty() {
-        let mut tests = vec![];
+    let mut tests = vec![];
+    let mut originals: BTreeMap<std::path::PathBuf, String> = BTreeMap::new();
+    let run_result: Result<(), String> = (|| {
         for (idx, witness) in witnesses.iter().enumerate() {
             let target = witness
                 .target_nodes
@@ -1265,17 +1265,18 @@ fn verify_cargo(
             }
             let file = target
                 .and_then(|n| n.file_path.as_ref())
-                .map_or_else(|| files[0].clone(), |rel| workspace.sources.join(rel));
+                .map_or_else(|| files[0].clone(), |rel| sources_dir.join(rel));
             let name = format!("__ket_project_witness_{idx}");
             let code = resolve_template(&witness.code, graph, None)?;
             let mut src = fs::read_to_string(&file).map_err(|e| e.to_string())?;
+            originals.entry(file.clone()).or_insert_with(|| src.clone());
             let _ = writeln!(src, "\n#[cfg(test)]\n#[test]\nfn {name}() {{\n{code}\n}}");
             fs::write(&file, src).map_err(|e| e.to_string())?;
             tests.push((name, witness));
         }
         if !tests.is_empty() {
             let mut executables = vec![];
-            for root in &roots {
+            for root in roots {
                 let out = cargo_command("test", root)
                     .args(["--no-run", "--message-format=json-render-diagnostics"])
                     .output()
@@ -1303,7 +1304,7 @@ fn verify_cargo(
                     let run = run_sandboxed_witness(
                         exe,
                         &[&name, "--nocapture"],
-                        &workspace.root,
+                        root_dir,
                         DEFAULT_WITNESS_TIMEOUT,
                     )
                     .map_err(|e| e.to_string())?;
@@ -1325,7 +1326,54 @@ fn verify_cargo(
                 });
             }
         }
+        Ok(())
+    })();
+    for (file, orig) in originals {
+        let _ = fs::write(&file, orig);
     }
+    run_result?;
+    Ok(witness_results)
+}
+
+fn verify_cargo(
+    graph: &SemanticGraph,
+    witnesses: &[Witness],
+    workspace: &crate::verification::Workspace,
+    files: &[std::path::PathBuf],
+    manifests: &BTreeSet<std::path::PathBuf>,
+    start: Instant,
+) -> Result<VerificationResult, String> {
+    let roots = locate_cargo_roots(manifests)?;
+    let projection_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let t_type = Instant::now();
+    let mut type_errors = vec![];
+    for root in &roots {
+        let out = cargo_command("check", root)
+            .output()
+            .map_err(|e| format!("Failed to invoke cargo check: {e}"))?;
+        if !out.status.success() {
+            type_errors.push(format!(
+                "cargo check failed: {}{}",
+                String::from_utf8_lossy(&out.stderr),
+                String::from_utf8_lossy(&out.stdout)
+            ));
+        }
+    }
+    let typecheck_ms = t_type.elapsed().as_secs_f64() * 1000.0;
+    let t_wit = Instant::now();
+    let witness_results = if type_errors.is_empty() {
+        run_cargo_witnesses(
+            graph,
+            witnesses,
+            &workspace.root,
+            &workspace.sources,
+            files,
+            &roots,
+            &mut type_errors,
+        )?
+    } else {
+        vec![]
+    };
     Ok(VerificationResult {
         ok: type_errors.is_empty() && witness_results.iter().all(|w| w.passed),
         type_errors,

@@ -2,12 +2,13 @@ use super::vcs::{bytes, History, Repo};
 use super::{body, micros, node, patch, Report, Result, Track};
 use ket_agent::AgentSigner;
 use ket_core::{
-    apply_patch_set, BindingContext, CausalPatch, Edge, EdgeKind, GraphOp, KetRepo, SemanticGraph,
-    VerificationResult, VerificationTimings, Witness, WitnessIndex, WitnessResult,
+    apply_patch_set, BindingContext, CausalPatch, Contract, Edge, EdgeKind, GraphOp, KetRepo,
+    NodeKind, SemanticGraph, SemanticNode, VerificationResult, VerificationTimings, Witness,
+    WitnessIndex, WitnessResult,
 };
 use ket_crypto::{sign_cert, ActorKeyPair, CertScope, ShortLivedCert};
-use ket_daemon::{KetWorkspaceServer, McpProfile};
-use ket_lang::create_default_language_registry;
+use ket_daemon::{ContentObjectStore, KetWorkspaceServer, McpProfile};
+use ket_lang::{create_default_language_registry, WarmVerificationPool};
 use serde_json::json;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -30,7 +31,7 @@ fn tiers(ceiling: usize, ladder: &[usize]) -> Vec<usize> {
 pub(super) fn run(report: &mut Report<'_>) -> Result<()> {
     for size in tiers(
         report.options.max_nodes.get(),
-        &[1_000, 10_000, 100_000, 1_000_000],
+        &[1_000, 10_000, 50_000, 100_000, 1_000_000],
     ) {
         nodes(report, size)?;
     }
@@ -268,6 +269,301 @@ fn nodes(report: &mut Report<'_>, size: usize) -> Result<()> {
         }),
     );
     signer_preparation(report, size, &graph)?;
+    checkpoint_storage(report, size, &graph)?;
+    if size <= 10_000 {
+        incremental_verification(report, size, &graph)?;
+    }
+    Ok(())
+}
+
+fn checkpoint_storage(report: &mut Report<'_>, size: usize, graph: &SemanticGraph) -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = ContentObjectStore::open(dir.path())?;
+
+    let _ = store.write_checkpoint("F0", 0, 0, graph)?;
+    let full_cp = store
+        .load_raw_checkpoint("F0")?
+        .ok_or("missing F0 checkpoint")?;
+
+    let full_edit_graph = apply_patch_set(
+        graph,
+        &[patch(
+            0,
+            GraphOp::MutateBody {
+                node_id: "f0".into(),
+                new_body: body(size + 99),
+                new_edges: vec![],
+            },
+        )],
+    )
+    .graph;
+    let start = Instant::now();
+    let full_stats = store.write_checkpoint("Ffull", 1, 1, &full_edit_graph)?;
+    let full_write_us = micros(start);
+    let full_edit_cp = store
+        .load_raw_checkpoint("Ffull")?
+        .ok_or("missing Ffull checkpoint")?;
+
+    let start = Instant::now();
+    let hydrated_full = ContentObjectStore::open(dir.path())?.hydrate_graph(&full_edit_cp)?;
+    let full_hydrate_us = micros(start);
+    if hydrated_full.merkle_root_hex() != full_edit_graph.merkle_root_hex() {
+        return Err("full checkpoint hydration mismatch".into());
+    }
+
+    let delta_samples = report.options.samples.get().clamp(1, 16);
+    let mut cur_graph = graph.clone();
+    let mut cur_label = "F0".to_string();
+    let mut cur_cp = full_cp;
+    let mut delta_writes = Vec::with_capacity(delta_samples);
+    let mut delta_bytes = 0usize;
+
+    for i in 1..=delta_samples {
+        let edit = patch(
+            i,
+            GraphOp::MutateBody {
+                node_id: "f0".into(),
+                new_body: body(i + 1),
+                new_edges: vec![],
+            },
+        );
+        let next_graph = apply_patch_set(&cur_graph, &[edit]).graph;
+        let fid = format!("F{i}");
+        let start = Instant::now();
+        let (stats, next_cp) = store.write_incremental_checkpoint(
+            &fid,
+            i,
+            i,
+            &cur_graph,
+            &cur_label,
+            &cur_cp,
+            &next_graph,
+        )?;
+        delta_writes.push(micros(start));
+        if !stats.is_delta || stats.delta_chain_len != i {
+            return Err("expected incremental delta checkpoint".into());
+        }
+        delta_bytes = stats.bytes_written;
+        cur_graph = next_graph;
+        cur_label = fid;
+        cur_cp = next_cp;
+    }
+
+    let start = Instant::now();
+    let fresh_store = ContentObjectStore::open(dir.path())?;
+    let raw_latest = fresh_store
+        .load_raw_checkpoint("latest")?
+        .ok_or("missing latest delta checkpoint")?;
+    let hydrated_delta = fresh_store.hydrate_graph(&raw_latest)?;
+    let delta_hydrate_us = micros(start);
+    if hydrated_delta.merkle_root_hex() != cur_graph.merkle_root_hex() {
+        return Err("delta checkpoint hydration mismatch".into());
+    }
+
+    let [delta_p50, delta_p99] = percentiles(delta_writes);
+    let bytes_reduction_ratio = full_stats.bytes_written as f64 / delta_bytes.max(1) as f64;
+    report.row(
+        Track::B,
+        "Checkpoint storage",
+        size,
+        "ket",
+        json!({
+            "full_write_us": full_write_us,
+            "full_bytes": full_stats.bytes_written,
+            "full_hydrate_us": full_hydrate_us,
+            "delta_write_p50_us": delta_p50,
+            "delta_write_p99_us": delta_p99,
+            "delta_bytes": delta_bytes,
+            "bytes_reduction_ratio": bytes_reduction_ratio,
+            "delta_hydrate_us": delta_hydrate_us
+        }),
+    );
+    Ok(())
+}
+
+fn py_bench_graph(size: usize) -> SemanticGraph {
+    SemanticGraph::new((0..size).map(|i| {
+        let module = format!("m{}", i / WIDTH);
+        let mut edges = Vec::new();
+        let body = if i.is_multiple_of(WIDTH) {
+            format!("def @{{self}}() -> int:\n    return {i}")
+        } else {
+            edges.push(Edge {
+                to: format!("py_f{}", i - 1),
+                kind: EdgeKind::Calls,
+            });
+            format!("def @{{self}}() -> int:\n    return @{{py_f{}}}() + 1", i - 1)
+        };
+        SemanticNode {
+            id: format!("py_f{i}"),
+            module: module.clone(),
+            kind: NodeKind::Function,
+            name: format!("f{i}"),
+            language: "py".into(),
+            file_path: Some(format!("{module}.py")),
+            directive: None,
+            order_rank: Some(i as i64),
+            leading_trivia: None,
+            previous_names: vec![],
+            exported: true,
+            is_default_export: false,
+            contract: Contract {
+                signature: format!("def f{i}() -> int:"),
+                behavior_tags: vec![],
+            },
+            body,
+            edges,
+            external_imports: vec![],
+        }
+    }))
+}
+
+fn ts_bench_graph(size: usize) -> SemanticGraph {
+    SemanticGraph::new((0..size).map(|i| {
+        let module = format!("m{}", i / WIDTH);
+        let mut edges = Vec::new();
+        let body = if i.is_multiple_of(WIDTH) {
+            format!("export function @{{self}}(): number {{ return {i}; }}")
+        } else {
+            edges.push(Edge {
+                to: format!("ts_f{}", i - 1),
+                kind: EdgeKind::Calls,
+            });
+            format!(
+                "export function @{{self}}(): number {{ return @{{ts_f{}}}() + 1; }}",
+                i - 1
+            )
+        };
+        SemanticNode {
+            id: format!("ts_f{i}"),
+            module: module.clone(),
+            kind: NodeKind::Function,
+            name: format!("f{i}"),
+            language: "ts".into(),
+            file_path: Some(format!("{module}.ts")),
+            directive: None,
+            order_rank: Some(i as i64),
+            leading_trivia: None,
+            previous_names: vec![],
+            exported: true,
+            is_default_export: false,
+            contract: Contract {
+                signature: format!("export function f{i}(): number"),
+                behavior_tags: vec![],
+            },
+            body,
+            edges,
+            external_imports: vec![],
+        }
+    }))
+}
+
+fn measure_verification_lang(
+    report: &mut Report<'_>,
+    size: usize,
+    system: &'static str,
+    scope: &str,
+    base_graph: &SemanticGraph,
+    node_id: &str,
+    make_body: impl Fn(usize) -> String,
+) -> Result<()> {
+    let registry = create_default_language_registry();
+    let cold_start = Instant::now();
+    let cold_res = registry.verify_polyglot_graph(base_graph, &[])?;
+    let cold_ms = cold_start.elapsed().as_secs_f64() * 1000.0;
+    if !cold_res.ok {
+        return Err(format!("cold verification failed for {system}: {:?}", cold_res.type_errors).into());
+    }
+
+    let pool = WarmVerificationPool::new();
+    let warmup = registry.verify_polyglot_graph_warm(&pool, scope, base_graph, &[])?;
+    if !warmup.ok {
+        return Err(format!("warm-up verification failed for {system}: {:?}", warmup.type_errors).into());
+    }
+
+    let samples = report.options.samples.get().clamp(1, 10);
+    let mut cur = base_graph.clone();
+    let mut warm_times = Vec::with_capacity(samples);
+    for i in 1..=samples {
+        let edit = patch(
+            i,
+            GraphOp::MutateBody {
+                node_id: node_id.to_owned(),
+                new_body: make_body(i + 1),
+                new_edges: vec![],
+            },
+        );
+        cur = apply_patch_set(&cur, &[edit]).graph;
+        let start = Instant::now();
+        let res = registry.verify_polyglot_graph_warm(&pool, scope, &cur, &[])?;
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        if !res.ok {
+            return Err(format!("warm verification failed for {system}: {:?}", res.type_errors).into());
+        }
+        warm_times.push(elapsed_ms);
+    }
+
+    let [warm_p50_ms, warm_p99_ms] = percentiles(warm_times);
+    let speedup = cold_ms / warm_p50_ms.max(0.001);
+    report.row(
+        Track::B,
+        "Incremental verification",
+        size,
+        system,
+        json!({
+            "cold_ms": cold_ms,
+            "warm_p50_ms": warm_p50_ms,
+            "warm_p99_ms": warm_p99_ms,
+            "speedup": speedup
+        }),
+    );
+    Ok(())
+}
+
+fn incremental_verification(
+    report: &mut Report<'_>,
+    size: usize,
+    rs_graph: &SemanticGraph,
+) -> Result<()> {
+    let py_graph = py_bench_graph(size);
+    measure_verification_lang(
+        report,
+        size,
+        "ket-py",
+        "bench-py",
+        &py_graph,
+        "py_f0",
+        |v| format!("def @{{self}}() -> int:\n    return {v}"),
+    )?;
+
+    measure_verification_lang(
+        report,
+        size,
+        "ket-rs",
+        "bench-rs",
+        rs_graph,
+        "f0",
+        body,
+    )?;
+
+    let probe = ts_bench_graph(1);
+    let registry = create_default_language_registry();
+    if registry
+        .verify_polyglot_graph(&probe, &[])
+        .is_ok_and(|res| res.ok)
+    {
+        let ts_graph = ts_bench_graph(size);
+        measure_verification_lang(
+            report,
+            size,
+            "ket-ts",
+            "bench-ts",
+            &ts_graph,
+            "ts_f0",
+            |v| format!("export function @{{self}}(): number {{ return {v}; }}"),
+        )?;
+    }
+
     Ok(())
 }
 

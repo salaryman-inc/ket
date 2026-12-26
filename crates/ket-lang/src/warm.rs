@@ -1,0 +1,2421 @@
+//! Warm incremental polyglot verification workspaces and compiler workers.
+//!
+//! Persists projected source overlays, dependency links, and incremental compiler state
+//! across verification calls so single-node edits sync only `O(k log N)` Merkle-dirty
+//! modules and assets while staying fail-closed with cold verification.
+
+use crate::files::output_path;
+use crate::python::{
+    python_interpreter_in, run_python_witnesses, PythonLanguageAdapter, CHECK_PROJECT_IMPORTS,
+};
+use crate::registry::{LanguageAdapter, LanguageRegistry};
+use crate::rust_lang::{cargo_command, locate_cargo_roots, run_cargo_witnesses, RustLanguageAdapter};
+use crate::sandbox::{run_sandboxed_witness, DEFAULT_WITNESS_TIMEOUT};
+use crate::svelte::{split_svelte_sfc, SvelteLanguageAdapter};
+use crate::ts::{
+    check_projected_ts_syntax, ensure_ts_configs, run_ts_witnesses_for_files,
+    TypeScriptLanguageAdapter,
+};
+use crate::verification::{
+    ancestors_in, configs_in, link_dependencies_in, Workspace,
+};
+use ket_core::{
+    resolve_template, ModuleName, NodeId, NodeKind, SemanticGraph, VerificationResult,
+    VerificationTimings, Witness, WitnessResult,
+};
+use serde::Deserialize;
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
+
+const MAX_POOLED_SCOPES: usize = 8;
+
+const TS_WORKER_SCRIPT: &str = r"
+const fs = require('fs');
+const path = require('path');
+const readline = require('readline');
+
+const ts = require(process.argv[1]);
+const configPath = path.resolve(process.argv[2]);
+const configDir = path.dirname(configPath);
+const caseSensitive = ts.sys.useCaseSensitiveFileNames;
+const norm = (p) => {
+  const resolved = path.resolve(p);
+  return caseSensitive ? resolved : resolved.toLowerCase();
+};
+
+const formatHost = {
+  getCanonicalFileName: (p) => (caseSensitive ? p : p.toLowerCase()),
+  getCurrentDirectory: () => configDir,
+  getNewLine: () => '\n',
+};
+
+const sfCache = new Map();
+let prevProgram = undefined;
+let parsedConfig = null;
+let cachedRootNames = [];
+let host = null;
+
+function createHost(options) {
+  const h = ts.createIncrementalCompilerHost(options, ts.sys);
+  const origGetSourceFile = h.getSourceFile.bind(h);
+  h.getSourceFile = (fileName, languageVersionOrOptions, onError, shouldCreateNewSourceFile) => {
+    const key = norm(fileName);
+    if (!shouldCreateNewSourceFile && sfCache.has(key)) {
+      return sfCache.get(key);
+    }
+    const sf = origGetSourceFile(fileName, languageVersionOrOptions, onError, shouldCreateNewSourceFile);
+    if (sf) {
+      sfCache.set(key, sf);
+    }
+    return sf;
+  };
+  return h;
+}
+
+function loadConfig() {
+  const read = ts.readConfigFile(configPath, ts.sys.readFile);
+  if (read.error) {
+    return { error: ts.formatDiagnostics([read.error], formatHost).trim() };
+  }
+  const parsed = ts.parseJsonConfigFileContent(
+    read.config,
+    ts.sys,
+    configDir,
+    { noEmit: true, allowImportingTsExtensions: true },
+    configPath
+  );
+  parsedConfig = parsed;
+  cachedRootNames = parsed.fileNames.slice();
+  return { parsed };
+}
+
+function runCheck(req) {
+  const needReload =
+    !parsedConfig ||
+    Boolean(req.reloadConfig) ||
+    (Array.isArray(req.added) && req.added.length > 0) ||
+    (Array.isArray(req.removed) && req.removed.length > 0);
+  if (needReload) {
+    const loaded = loadConfig();
+    if (loaded.error) {
+      return { ok: false, errors: [loaded.error] };
+    }
+    if (!host || req.reloadConfig) {
+      host = createHost(loaded.parsed.options);
+    }
+    if (req.reloadConfig) {
+      sfCache.clear();
+      prevProgram = undefined;
+    }
+  }
+  for (const p of req.changed || []) {
+    sfCache.delete(norm(p));
+  }
+  for (const p of req.added || []) {
+    sfCache.delete(norm(p));
+  }
+  for (const p of req.removed || []) {
+    sfCache.delete(norm(p));
+  }
+  const builder = ts.createSemanticDiagnosticsBuilderProgram(
+    cachedRootNames,
+    parsedConfig.options,
+    host,
+    prevProgram
+  );
+  prevProgram = builder;
+  const diags = [
+    ...(parsedConfig.errors || []),
+    ...builder.getConfigFileParsingDiagnostics(),
+    ...builder.getOptionsDiagnostics(),
+    ...builder.getGlobalDiagnostics(),
+    ...builder.getSyntacticDiagnostics(),
+    ...builder.getSemanticDiagnostics(),
+  ];
+  if (diags.length === 0) {
+    return { ok: true, errors: [] };
+  }
+  return { ok: false, errors: [ts.formatDiagnostics(diags, formatHost).trim()] };
+}
+
+process.stdout.write(JSON.stringify({ ready: true }) + '\n');
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  let req;
+  try {
+    req = JSON.parse(line);
+  } catch (e) {
+    process.stdout.write(JSON.stringify({ ok: false, fatal: String(e) }) + '\n');
+    return;
+  }
+  if (req.cmd === 'shutdown') {
+    process.exit(0);
+  }
+  try {
+    const res = runCheck(req);
+    process.stdout.write(JSON.stringify(res) + '\n');
+  } catch (e) {
+    process.stdout.write(
+      JSON.stringify({ ok: false, fatal: String(e && e.stack ? e.stack : e) }) + '\n'
+    );
+  }
+});
+rl.on('close', () => process.exit(0));
+";
+
+const PY_WORKER_SCRIPT: &str = r#"
+import ast, importlib, importlib.util, json, os, py_compile, sys, tempfile, tokenize
+
+base_path = list(sys.path)
+temp_dir = tempfile.mkdtemp(prefix='ket_py_warm_')
+pyc_path = os.path.join(temp_dir, 'check.pyc')
+
+def check_one(path, cwd, check_imports):
+    py_compile.compile(path, cfile=pyc_path, doraise=True)
+    if check_imports:
+        importlib.invalidate_caches()
+        sys.path[:] = [os.path.dirname(path), os.path.join(cwd, 'src')] + base_path
+        with tokenize.open(path) as source:
+            tree = ast.parse(source.read(), filename=path)
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Import):
+                names = [alias.name for alias in stmt.names]
+            elif isinstance(stmt, ast.ImportFrom) and not stmt.level:
+                names = [stmt.module]
+            else:
+                continue
+            for name in names:
+                package = name.partition('.')[0]
+                if importlib.util.find_spec(package) is None:
+                    raise ModuleNotFoundError(package)
+
+sys.stdout.write(json.dumps({"ready": True}) + "\n")
+sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    if req.get("cmd") == "shutdown":
+        break
+    cwd = req.get("cwd") or os.getcwd()
+    check_imports = bool(req.get("checkImports"))
+    errors = []
+    for path in req.get("files", []):
+        try:
+            check_one(path, cwd, check_imports)
+        except Exception as exc:
+            errors.append({"file": path, "error": f"{type(exc).__name__}: {exc}"})
+    sys.stdout.write(json.dumps({"ok": len(errors) == 0, "errors": errors}) + "\n")
+    sys.stdout.flush()
+"#;
+
+const PY_BATCH_SCRIPT: &str = r#"
+import ast, importlib.util, json, os, py_compile, sys, tempfile, tokenize
+
+check_imports = sys.argv[1] == "1"
+cwd = sys.argv[2]
+files = sys.argv[3:]
+base_path = list(sys.path)
+temp_dir = tempfile.mkdtemp(prefix='ket_py_batch_')
+pyc_path = os.path.join(temp_dir, 'check.pyc')
+errors = []
+
+for path in files:
+    try:
+        py_compile.compile(path, cfile=pyc_path, doraise=True)
+        if check_imports:
+            sys.path[:] = [os.path.dirname(path), os.path.join(cwd, 'src')] + base_path
+            with tokenize.open(path) as source:
+                tree = ast.parse(source.read(), filename=path)
+            for stmt in tree.body:
+                if isinstance(stmt, ast.Import):
+                    names = [alias.name for alias in stmt.names]
+                elif isinstance(stmt, ast.ImportFrom) and not stmt.level:
+                    names = [stmt.module]
+                else:
+                    continue
+                for name in names:
+                    package = name.partition('.')[0]
+                    if importlib.util.find_spec(package) is None:
+                        raise ModuleNotFoundError(package)
+    except Exception as exc:
+        errors.append({"file": path, "error": f"{type(exc).__name__}: {exc}"})
+
+sys.stdout.write(json.dumps({"ok": len(errors) == 0, "errors": errors}) + "\n")
+"#;
+
+fn global_npm_root() -> Option<&'static Path> {
+    static CACHE: OnceLock<Option<PathBuf>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let cmd = if cfg!(windows) { "npm.cmd" } else { "npm" };
+            let out = Command::new(cmd).args(["root", "-g"]).output().ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let text = String::from_utf8(out.stdout).ok()?;
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(trimmed))
+            }
+        })
+        .as_deref()
+}
+
+fn resolve_typescript_module(
+    root: &Path,
+    original: Option<&Path>,
+    config: &Path,
+) -> Option<PathBuf> {
+    if let Ok(custom) = std::env::var("KET_TSC_CMD") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            let custom_path = PathBuf::from(trimmed);
+            if let Some(parent) = custom_path.parent() {
+                for candidate in [
+                    parent.join("../lib/typescript.js"),
+                    parent.join("node_modules/typescript/lib/typescript.js"),
+                    parent.join("../node_modules/typescript/lib/typescript.js"),
+                ] {
+                    if candidate.is_file() {
+                        return Some(candidate);
+                    }
+                }
+            }
+            return None;
+        }
+    }
+
+    for base in ancestors_in(root, config) {
+        let candidate = base.join("node_modules/typescript/lib/typescript.js");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        if base.join("node_modules/typescript/bin/tsc").is_file() {
+            return None;
+        }
+    }
+    if let Some(orig) = original {
+        for base in orig.ancestors() {
+            let candidate = base.join("node_modules/typescript/lib/typescript.js");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+            if base.join("node_modules/typescript/bin/tsc").is_file() {
+                return None;
+            }
+        }
+    }
+    if let Ok(node_path) = std::env::var("NODE_PATH") {
+        for entry in std::env::split_paths(&node_path) {
+            let candidate = entry.join("typescript/lib/typescript.js");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    if let Some(global_root) = global_npm_root() {
+        let candidate = global_root.join("typescript/lib/typescript.js");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn is_config_asset_path(rel_path: &str) -> bool {
+    let lower = rel_path.to_ascii_lowercase();
+    let name = Path::new(&lower)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&lower);
+    name.starts_with("tsconfig")
+        || name == "package.json"
+        || name == "cargo.toml"
+        || name == "cargo.lock"
+        || name == "pyproject.toml"
+        || name.ends_with(".d.ts")
+        || Path::new(name)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+}
+
+struct GraphDelta {
+    dirty_lang_modules: BTreeMap<String, BTreeSet<ModuleName>>,
+    changed_assets: BTreeSet<NodeId>,
+    changed_ids: BTreeSet<NodeId>,
+    config_invalidated: bool,
+}
+
+fn compute_graph_delta(prev: &SemanticGraph, next: &SemanticGraph) -> GraphDelta {
+    let changed_ids = prev.diff_node_ids(next);
+    let mut dirty_lang_modules: BTreeMap<String, BTreeSet<ModuleName>> = BTreeMap::new();
+    let mut changed_assets = BTreeSet::new();
+    let mut config_invalidated = false;
+
+    for id in &changed_ids {
+        let old = prev.get_node(id);
+        let new = next.get_node(id);
+        let is_asset = old.is_some_and(|n| n.kind == NodeKind::Asset)
+            || new.is_some_and(|n| n.kind == NodeKind::Asset);
+        if is_asset {
+            changed_assets.insert(id.clone());
+            for node in old.into_iter().chain(new) {
+                let rel = node.file_path.as_deref().unwrap_or(&node.name);
+                if is_config_asset_path(rel) {
+                    config_invalidated = true;
+                }
+            }
+            continue;
+        }
+        for node in old.into_iter().chain(new) {
+            if node.kind != NodeKind::TauriCommand {
+                dirty_lang_modules
+                    .entry(node.language.clone())
+                    .or_default()
+                    .insert(node.module.clone());
+            }
+        }
+        let callers_need_reproject = match (old, new) {
+            (Some(o), Some(n)) => {
+                o.name != n.name
+                    || o.module != n.module
+                    || o.file_path != n.file_path
+                    || o.kind != n.kind
+            }
+            _ => true,
+        };
+        if callers_need_reproject {
+            let mut referrers = prev.incoming_referrers(id);
+            referrers.extend(next.incoming_referrers(id));
+            for ref_id in referrers {
+                for ref_node in prev.get_node(&ref_id).into_iter().chain(next.get_node(&ref_id)) {
+                    if !matches!(ref_node.kind, NodeKind::Asset | NodeKind::TauriCommand) {
+                        dirty_lang_modules
+                            .entry(ref_node.language.clone())
+                            .or_default()
+                            .insert(ref_node.module.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    GraphDelta {
+        dirty_lang_modules,
+        changed_assets,
+        changed_ids,
+        config_invalidated,
+    }
+}
+
+fn sync_assets_incremental(
+    sources: &Path,
+    graph: &SemanticGraph,
+    changed_assets: Option<&BTreeSet<NodeId>>,
+    written_assets: &mut BTreeMap<NodeId, PathBuf>,
+) -> Result<(), String> {
+    if let Some(changed) = changed_assets {
+        for id in changed {
+            if let Some(node) = graph.get_node(id).filter(|n| n.kind == NodeKind::Asset) {
+                let rel = node.file_path.as_deref().unwrap_or(&node.name);
+                let dest = output_path(sources, rel)?;
+                if let Some(old_path) = written_assets.get(id) {
+                    if old_path != &dest {
+                        let _ = fs::remove_file(old_path);
+                    }
+                }
+                crate::assets::write_asset(sources, node)?;
+                written_assets.insert(id.clone(), dest);
+            } else if let Some(old_path) = written_assets.remove(id) {
+                let _ = fs::remove_file(&old_path);
+            }
+        }
+    } else {
+        for node in graph.nodes.values().filter(|n| n.kind == NodeKind::Asset) {
+            let rel = node.file_path.as_deref().unwrap_or(&node.name);
+            let dest = output_path(sources, rel)?;
+            crate::assets::write_asset(sources, node)?;
+            written_assets.insert(node.id.clone(), dest);
+        }
+    }
+    Ok(())
+}
+
+fn remove_file_and_empty_parents(path: &Path, stop_at: &Path) {
+    let _ = fs::remove_file(path);
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        if dir == stop_at || !dir.starts_with(stop_at) {
+            break;
+        }
+        if fs::remove_dir(dir).is_err() {
+            break;
+        }
+        cur = dir.parent();
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct TsWorkerReply {
+    ok: bool,
+    #[serde(default)]
+    errors: Vec<String>,
+    #[serde(default)]
+    fatal: Option<String>,
+}
+
+struct TsWarmWorker {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    ts_module: PathBuf,
+    config_path: PathBuf,
+}
+
+impl std::fmt::Debug for TsWarmWorker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TsWarmWorker")
+            .field("ts_module", &self.ts_module)
+            .field("config_path", &self.config_path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TsWarmWorker {
+    fn spawn(ts_module: &Path, config_path: &Path, cwd: &Path) -> Option<Self> {
+        let mut child = Command::new("node")
+            .current_dir(cwd)
+            .args(["-e", TS_WORKER_SCRIPT])
+            .arg(ts_module)
+            .arg(config_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let stdin = child.stdin.take()?;
+        let stdout_pipe = child.stdout.take()?;
+        let mut stdout = BufReader::new(stdout_pipe);
+        let mut ready_line = String::new();
+        if stdout.read_line(&mut ready_line).ok()? == 0 {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        let parsed: serde_json::Value = serde_json::from_str(&ready_line).ok()?;
+        if parsed.get("ready").and_then(serde_json::Value::as_bool) != Some(true) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        Some(Self {
+            child,
+            stdin,
+            stdout,
+            ts_module: ts_module.to_path_buf(),
+            config_path: config_path.to_path_buf(),
+        })
+    }
+
+    fn check(
+        &mut self,
+        changed: &[PathBuf],
+        added: &[PathBuf],
+        removed: &[PathBuf],
+        reload_config: bool,
+    ) -> Result<Vec<String>, String> {
+        let req = json!({
+            "changed": changed.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>(),
+            "added": added.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>(),
+            "removed": removed.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>(),
+            "reloadConfig": reload_config,
+        });
+        writeln!(self.stdin, "{req}").map_err(|e| format!("ts worker write failed: {e}"))?;
+        self.stdin
+            .flush()
+            .map_err(|e| format!("ts worker flush failed: {e}"))?;
+        let mut line = String::new();
+        let n = self
+            .stdout
+            .read_line(&mut line)
+            .map_err(|e| format!("ts worker read failed: {e}"))?;
+        if n == 0 {
+            return Err("ts worker exited unexpectedly".into());
+        }
+        let reply: TsWorkerReply =
+            serde_json::from_str(&line).map_err(|e| format!("ts worker protocol error: {e}"))?;
+        if let Some(fatal) = reply.fatal {
+            return Err(format!("ts worker fatal error: {fatal}"));
+        }
+        if reply.ok {
+            Ok(Vec::new())
+        } else {
+            Ok(reply.errors)
+        }
+    }
+}
+
+impl Drop for TsWarmWorker {
+    fn drop(&mut self) {
+        let _ = writeln!(self.stdin, r#"{{"cmd":"shutdown"}}"#);
+        let _ = self.stdin.flush();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct PyCheckError {
+    file: String,
+    error: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct PyWorkerReply {
+    ok: bool,
+    #[serde(default)]
+    errors: Vec<PyCheckError>,
+}
+
+struct PyWarmWorker {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    interpreter: String,
+}
+
+impl std::fmt::Debug for PyWarmWorker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PyWarmWorker")
+            .field("interpreter", &self.interpreter)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PyWarmWorker {
+    fn spawn(interpreter: &str, cwd: &Path) -> Option<Self> {
+        let mut child = Command::new(interpreter)
+            .current_dir(cwd)
+            .args(["-B", "-c", PY_WORKER_SCRIPT])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let stdin = child.stdin.take()?;
+        let stdout_pipe = child.stdout.take()?;
+        let mut stdout = BufReader::new(stdout_pipe);
+        let mut ready_line = String::new();
+        if stdout.read_line(&mut ready_line).ok()? == 0 {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        let parsed: serde_json::Value = serde_json::from_str(&ready_line).ok()?;
+        if parsed.get("ready").and_then(serde_json::Value::as_bool) != Some(true) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        Some(Self {
+            child,
+            stdin,
+            stdout,
+            interpreter: interpreter.to_owned(),
+        })
+    }
+
+    fn check(
+        &mut self,
+        files: &[PathBuf],
+        cwd: &Path,
+        check_imports: bool,
+    ) -> Result<PyWorkerReply, String> {
+        let req = json!({
+            "cwd": cwd.to_string_lossy().into_owned(),
+            "checkImports": check_imports,
+            "files": files.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>(),
+        });
+        writeln!(self.stdin, "{req}").map_err(|e| format!("py worker write failed: {e}"))?;
+        self.stdin
+            .flush()
+            .map_err(|e| format!("py worker flush failed: {e}"))?;
+        let mut line = String::new();
+        let n = self
+            .stdout
+            .read_line(&mut line)
+            .map_err(|e| format!("py worker read failed: {e}"))?;
+        if n == 0 {
+            return Err("py worker exited unexpectedly".into());
+        }
+        serde_json::from_str(&line).map_err(|e| format!("py worker protocol error: {e}"))
+    }
+}
+
+impl Drop for PyWarmWorker {
+    fn drop(&mut self) {
+        let _ = writeln!(self.stdin, r#"{{"cmd":"shutdown"}}"#);
+        let _ = self.stdin.flush();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+struct TsWarmState {
+    _temp: tempfile::TempDir,
+    root: PathBuf,
+    sources: PathBuf,
+    original: Option<PathBuf>,
+    project_fingerprint: String,
+    linked_dirs: BTreeSet<PathBuf>,
+    last_graph: Option<SemanticGraph>,
+    written_ts: BTreeMap<ModuleName, (PathBuf, String)>,
+    written_svelte: BTreeMap<ModuleName, (PathBuf, String)>,
+    written_assets: BTreeMap<NodeId, PathBuf>,
+    syntax_errors: BTreeMap<(String, ModuleName), Vec<String>>,
+    cached_configs: BTreeSet<PathBuf>,
+    workers: BTreeMap<PathBuf, TsWarmWorker>,
+    has_svelte: bool,
+}
+
+impl std::fmt::Debug for TsWarmState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TsWarmState")
+            .field("root", &self.root)
+            .field("ts_modules", &self.written_ts.len())
+            .field("svelte_modules", &self.written_svelte.len())
+            .field("workers", &self.workers.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl TsWarmState {
+    const MARKERS: &'static [&'static str] = &["tsconfig.json", "package.json", "node_modules"];
+
+    fn create(graph: &SemanticGraph) -> Result<Self, String> {
+        let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let root = temp.path().to_owned();
+        let (sources, original, project_fingerprint) =
+            Workspace::prepare_overlay(&root, graph, Self::MARKERS)?;
+        Ok(Self {
+            _temp: temp,
+            root,
+            sources,
+            original,
+            project_fingerprint,
+            linked_dirs: BTreeSet::new(),
+            last_graph: None,
+            written_ts: BTreeMap::new(),
+            written_svelte: BTreeMap::new(),
+            written_assets: BTreeMap::new(),
+            syntax_errors: BTreeMap::new(),
+            cached_configs: BTreeSet::new(),
+            workers: BTreeMap::new(),
+            has_svelte: false,
+        })
+    }
+
+    fn verify(
+        &mut self,
+        graph: &SemanticGraph,
+        witnesses: &[Witness],
+        has_ts: bool,
+        has_svelte: bool,
+    ) -> Result<VerificationResult, String> {
+        let t0 = Instant::now();
+        let mut changed_files = Vec::new();
+        let mut added_files = Vec::new();
+        let mut removed_files = Vec::new();
+        let mut reload_config = if self.has_svelte == has_svelte {
+            false
+        } else {
+            self.has_svelte = has_svelte;
+            true
+        };
+
+        let (ts_dirty, sv_dirty, changed_assets_opt) = if let Some(prev) = &self.last_graph {
+            let delta = compute_graph_delta(prev, graph);
+            if delta.config_invalidated {
+                reload_config = true;
+            }
+            (
+                delta.dirty_lang_modules.get("ts").cloned().unwrap_or_default(),
+                delta
+                    .dirty_lang_modules
+                    .get("svelte")
+                    .cloned()
+                    .unwrap_or_default(),
+                Some(delta.changed_assets),
+            )
+        } else {
+            let all_mods: BTreeSet<ModuleName> = graph.get_modules().into_iter().collect();
+            (all_mods.clone(), all_mods, None)
+        };
+
+        sync_assets_incremental(
+            &self.sources,
+            graph,
+            changed_assets_opt.as_ref(),
+            &mut self.written_assets,
+        )?;
+
+        if !ts_dirty.is_empty() {
+            let projected = TypeScriptLanguageAdapter.project_modules(graph, &ts_dirty)?;
+            let mut returned_mods = BTreeSet::new();
+            for module in &projected {
+                returned_mods.insert(module.module_name.clone());
+                let rel = module
+                    .file_path
+                    .as_deref()
+                    .unwrap_or(&module.file_name)
+                    .to_string();
+                let dest = output_path(&self.sources, &rel)?;
+                if let Some(parent) = dest.parent() {
+                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                let prev_entry = self.written_ts.get(&module.module_name).cloned();
+                if let Some((old_path, _)) = &prev_entry {
+                    if old_path == &dest {
+                        changed_files.push(dest.clone());
+                    } else {
+                        remove_file_and_empty_parents(old_path, &self.sources);
+                        removed_files.push(old_path.clone());
+                        added_files.push(dest.clone());
+                    }
+                } else {
+                    added_files.push(dest.clone());
+                }
+                fs::write(&dest, &module.code).map_err(|e| e.to_string())?;
+                let syn_errs = check_projected_ts_syntax(std::slice::from_ref(module));
+                let key = ("ts".to_string(), module.module_name.clone());
+                if syn_errs.is_empty() {
+                    self.syntax_errors.remove(&key);
+                } else {
+                    self.syntax_errors.insert(key, syn_errs);
+                }
+                self.written_ts
+                    .insert(module.module_name.clone(), (dest, rel));
+            }
+            for dirty_mod in &ts_dirty {
+                if !returned_mods.contains(dirty_mod) {
+                    if let Some((old_path, _)) = self.written_ts.remove(dirty_mod) {
+                        remove_file_and_empty_parents(&old_path, &self.sources);
+                        removed_files.push(old_path);
+                    }
+                    self.syntax_errors
+                        .remove(&("ts".to_string(), dirty_mod.clone()));
+                }
+            }
+        }
+
+        if !sv_dirty.is_empty() {
+            let projected = SvelteLanguageAdapter.project_modules(graph, &sv_dirty)?;
+            let mut returned_mods = BTreeSet::new();
+            for mut module in projected {
+                let script = split_svelte_sfc(&module.code).script_content;
+                if script.is_empty() {
+                    continue;
+                }
+                returned_mods.insert(module.module_name.clone());
+                let base_rel = module.file_path.as_deref().unwrap_or(&module.file_name);
+                let rel = format!("{base_rel}.ts");
+                module.file_path = Some(rel.clone());
+                module.code = script;
+                let dest = output_path(&self.sources, &rel)?;
+                if let Some(parent) = dest.parent() {
+                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                let prev_entry = self.written_svelte.get(&module.module_name).cloned();
+                if let Some((old_path, _)) = &prev_entry {
+                    if old_path == &dest {
+                        changed_files.push(dest.clone());
+                    } else {
+                        remove_file_and_empty_parents(old_path, &self.sources);
+                        removed_files.push(old_path.clone());
+                        added_files.push(dest.clone());
+                    }
+                } else {
+                    added_files.push(dest.clone());
+                }
+                fs::write(&dest, &module.code).map_err(|e| e.to_string())?;
+                self.written_svelte
+                    .insert(module.module_name.clone(), (dest, rel));
+            }
+            for dirty_mod in &sv_dirty {
+                if !returned_mods.contains(dirty_mod) {
+                    if let Some((old_path, _)) = self.written_svelte.remove(dirty_mod) {
+                        remove_file_and_empty_parents(&old_path, &self.sources);
+                        removed_files.push(old_path);
+                    }
+                }
+            }
+        }
+
+        let newly_touched: Vec<PathBuf> = added_files.iter().chain(changed_files.iter()).cloned().collect();
+        if !newly_touched.is_empty() {
+            link_dependencies_in(
+                &self.root,
+                self.original.as_deref(),
+                &newly_touched,
+                &mut self.linked_dirs,
+            )?;
+        }
+
+        let proj_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let t_type = Instant::now();
+
+        let mut type_errors: Vec<String> = self
+            .syntax_errors
+            .values()
+            .flat_map(|v| v.iter().cloned())
+            .collect();
+
+        let has_any_files = !self.written_ts.is_empty() || !self.written_svelte.is_empty();
+        if has_any_files {
+            if self.cached_configs.is_empty()
+                || reload_config
+                || !added_files.is_empty()
+                || !removed_files.is_empty()
+            {
+                let all_files: Vec<PathBuf> = self
+                    .written_ts
+                    .values()
+                    .chain(self.written_svelte.values())
+                    .map(|(p, _)| p.clone())
+                    .collect();
+                self.cached_configs =
+                    ensure_ts_configs(graph, &self.root, &all_files, has_svelte)?;
+                self.workers
+                    .retain(|cfg, _| self.cached_configs.contains(cfg));
+            }
+            let configs: Vec<PathBuf> = self.cached_configs.iter().cloned().collect();
+            for config in configs {
+                let errs = self.check_ts_config(
+                    &config,
+                    &changed_files,
+                    &added_files,
+                    &removed_files,
+                    reload_config,
+                )?;
+                type_errors.extend(errs);
+            }
+        }
+        let type_ms = t_type.elapsed().as_secs_f64() * 1000.0;
+
+        let t_wit = Instant::now();
+        let mut witness_results = Vec::new();
+        if type_errors.is_empty() && !witnesses.is_empty() {
+            if has_ts {
+                let ts_files: Vec<(ModuleName, String)> = self
+                    .written_ts
+                    .iter()
+                    .map(|(m, (_, rel))| (m.clone(), rel.clone()))
+                    .collect();
+                witness_results.extend(run_ts_witnesses_for_files(
+                    graph,
+                    &self.sources,
+                    &ts_files,
+                    witnesses,
+                    "ts",
+                )?);
+            }
+            if has_svelte {
+                let sv_files: Vec<(ModuleName, String)> = self
+                    .written_svelte
+                    .iter()
+                    .map(|(m, (_, rel))| (m.clone(), rel.clone()))
+                    .collect();
+                witness_results.extend(run_ts_witnesses_for_files(
+                    graph,
+                    &self.sources,
+                    &sv_files,
+                    witnesses,
+                    "svelte",
+                )?);
+            }
+        }
+        let wit_ms = t_wit.elapsed().as_secs_f64() * 1000.0;
+        self.last_graph = Some(graph.clone());
+
+        Ok(VerificationResult {
+            ok: type_errors.is_empty() && witness_results.iter().all(|r| r.passed),
+            type_errors,
+            witness_results,
+            timings: VerificationTimings {
+                projection_ms: proj_ms,
+                typecheck_ms: type_ms,
+                witnesses_ms: wit_ms,
+                total_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            },
+        })
+    }
+
+    fn check_ts_config(
+        &mut self,
+        config: &Path,
+        changed: &[PathBuf],
+        added: &[PathBuf],
+        removed: &[PathBuf],
+        reload_config: bool,
+    ) -> Result<Vec<String>, String> {
+        let dir = config.parent().ok_or("No project directory")?;
+        if let Some(ts_module) =
+            resolve_typescript_module(&self.root, self.original.as_deref(), config)
+        {
+            if !self.workers.contains_key(config) {
+                if let Some(worker) = TsWarmWorker::spawn(&ts_module, config, dir) {
+                    self.workers.insert(config.to_path_buf(), worker);
+                }
+            }
+            if let Some(worker) = self.workers.get_mut(config) {
+                if let Ok(errs) = worker.check(changed, added, removed, reload_config) {
+                    return Ok(errs);
+                }
+                self.workers.remove(config);
+                if let Some(mut fresh) = TsWarmWorker::spawn(&ts_module, config, dir) {
+                    if let Ok(errs) = fresh.check(&[], &[], &[], true) {
+                        self.workers.insert(config.to_path_buf(), fresh);
+                        return Ok(errs);
+                    }
+                }
+            }
+        }
+
+        let buildinfo = self.root.join(".ket_warm.tsbuildinfo");
+        let local = ancestors_in(&self.root, config)
+            .map(|base| base.join("node_modules/typescript/bin/tsc"))
+            .find(|file| file.is_file());
+        let custom = std::env::var("KET_TSC_CMD")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
+        let mut cmd = if let Some(path) = custom {
+            Command::new(path.trim())
+        } else if let Some(tsc) = local {
+            let mut node = Command::new("node");
+            node.arg(tsc);
+            node
+        } else {
+            Command::new(if cfg!(windows) { "tsc.cmd" } else { "tsc" })
+        };
+        let buildinfo_str = buildinfo.to_string_lossy().into_owned();
+        let args = [
+            "--noEmit",
+            "--incremental",
+            "--tsBuildInfoFile",
+            &buildinfo_str,
+            "--allowImportingTsExtensions",
+            "-p",
+        ];
+        let result = cmd
+            .current_dir(dir)
+            .args(args)
+            .arg(config)
+            .output()
+            .or_else(|e| {
+                if std::env::var("KET_TSC_CMD").is_ok() || e.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(e);
+                }
+                Command::new(if cfg!(windows) { "npx.cmd" } else { "npx" })
+                    .current_dir(dir)
+                    .args(["--no-install", "tsc"])
+                    .args(args)
+                    .arg(config)
+                    .output()
+            });
+        match result {
+            Ok(out) if out.status.success() => Ok(Vec::new()),
+            Ok(out) => Ok(vec![format!(
+                "TypeScript compiler exited with status {}:\n{}{}",
+                out.status,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )]),
+            Err(e) => Ok(vec![format!(
+                "TypeScript compiler unavailable (fail-closed): {e}"
+            )]),
+        }
+    }
+}
+
+struct RustWarmState {
+    _temp: tempfile::TempDir,
+    root: PathBuf,
+    sources: PathBuf,
+    standalone_src: PathBuf,
+    incremental_dir: PathBuf,
+    project_fingerprint: String,
+    last_graph: Option<SemanticGraph>,
+    written_rs: BTreeMap<ModuleName, PathBuf>,
+    written_standalone: BTreeSet<ModuleName>,
+    written_assets: BTreeMap<NodeId, PathBuf>,
+    cached_cargo_roots: Option<BTreeSet<PathBuf>>,
+}
+
+impl std::fmt::Debug for RustWarmState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RustWarmState")
+            .field("root", &self.root)
+            .field("rs_modules", &self.written_rs.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl RustWarmState {
+    const MARKERS: &'static [&'static str] = &["Cargo.toml", "Cargo.lock"];
+
+    fn create(graph: &SemanticGraph) -> Result<Self, String> {
+        let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let root = temp.path().to_owned();
+        let (sources, _, project_fingerprint) =
+            Workspace::prepare_overlay(&root, graph, Self::MARKERS)?;
+        let standalone_src = root.join("__ket_standalone_src__");
+        let incremental_dir = root.join("__ket_rustc_inc__");
+        Ok(Self {
+            _temp: temp,
+            root,
+            sources,
+            standalone_src,
+            incremental_dir,
+            project_fingerprint,
+            last_graph: None,
+            written_rs: BTreeMap::new(),
+            written_standalone: BTreeSet::new(),
+            written_assets: BTreeMap::new(),
+            cached_cargo_roots: None,
+        })
+    }
+
+    fn verify(
+        &mut self,
+        graph: &SemanticGraph,
+        witnesses: &[Witness],
+    ) -> Result<VerificationResult, String> {
+        let t0 = Instant::now();
+        let (dirty_mods, changed_assets_opt) = if let Some(prev) = &self.last_graph {
+            let delta = compute_graph_delta(prev, graph);
+            if delta.config_invalidated {
+                self.cached_cargo_roots = None;
+            }
+            (
+                delta.dirty_lang_modules.get("rs").cloned().unwrap_or_default(),
+                Some(delta.changed_assets),
+            )
+        } else {
+            (graph.get_modules().into_iter().collect(), None)
+        };
+
+        sync_assets_incremental(
+            &self.sources,
+            graph,
+            changed_assets_opt.as_ref(),
+            &mut self.written_assets,
+        )?;
+
+        let mut projected_dirty = Vec::new();
+        if !dirty_mods.is_empty() {
+            projected_dirty = RustLanguageAdapter.project_modules(graph, &dirty_mods)?;
+            let mut returned_mods = BTreeSet::new();
+            for m in &projected_dirty {
+                returned_mods.insert(m.module_name.clone());
+                let dest = output_path(
+                    &self.sources,
+                    m.file_path.as_deref().unwrap_or(&m.file_name),
+                )?;
+                if let Some(parent) = dest.parent() {
+                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                if let Some(old) = self.written_rs.get(&m.module_name) {
+                    if old != &dest {
+                        remove_file_and_empty_parents(old, &self.sources);
+                    }
+                }
+                fs::write(&dest, &m.code).map_err(|e| e.to_string())?;
+                self.written_rs.insert(m.module_name.clone(), dest);
+            }
+            for dirty_mod in &dirty_mods {
+                if !returned_mods.contains(dirty_mod) {
+                    if let Some(old) = self.written_rs.remove(dirty_mod) {
+                        remove_file_and_empty_parents(&old, &self.sources);
+                    }
+                }
+            }
+        }
+
+        if self.written_rs.is_empty() {
+            self.last_graph = Some(graph.clone());
+            return Ok(VerificationResult {
+                ok: true,
+                type_errors: vec![],
+                witness_results: vec![],
+                timings: VerificationTimings {
+                    projection_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    typecheck_ms: 0.0,
+                    witnesses_ms: 0.0,
+                    total_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                },
+            });
+        }
+
+        let files: Vec<PathBuf> = self.written_rs.values().cloned().collect();
+        let manifests = configs_in(&self.root, &files, "Cargo.toml");
+        if !manifests.is_empty() {
+            let roots = if let Some(cached) = &self.cached_cargo_roots {
+                cached.clone()
+            } else {
+                let located = locate_cargo_roots(&manifests)?;
+                self.cached_cargo_roots = Some(located.clone());
+                located
+            };
+            let projection_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let t_type = Instant::now();
+            let mut type_errors = Vec::new();
+            for root in &roots {
+                let out = cargo_command("check", root)
+                    .output()
+                    .map_err(|e| format!("Failed to invoke cargo check: {e}"))?;
+                if !out.status.success() {
+                    type_errors.push(format!(
+                        "cargo check failed: {}{}",
+                        String::from_utf8_lossy(&out.stderr),
+                        String::from_utf8_lossy(&out.stdout)
+                    ));
+                }
+            }
+            let typecheck_ms = t_type.elapsed().as_secs_f64() * 1000.0;
+            let t_wit = Instant::now();
+            let witness_results = if type_errors.is_empty() && !witnesses.is_empty() {
+                run_cargo_witnesses(
+                    graph,
+                    witnesses,
+                    &self.root,
+                    &self.sources,
+                    &files,
+                    &roots,
+                    &mut type_errors,
+                )?
+            } else {
+                vec![]
+            };
+            self.last_graph = Some(graph.clone());
+            return Ok(VerificationResult {
+                ok: type_errors.is_empty() && witness_results.iter().all(|w| w.passed),
+                type_errors,
+                witness_results,
+                timings: VerificationTimings {
+                    projection_ms,
+                    typecheck_ms,
+                    witnesses_ms: t_wit.elapsed().as_secs_f64() * 1000.0,
+                    total_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                },
+            });
+        }
+
+        fs::create_dir_all(&self.standalone_src).map_err(|e| e.to_string())?;
+        fs::create_dir_all(&self.incremental_dir).map_err(|e| e.to_string())?;
+        let mut standalone_layout_changed = !self.standalone_src.join("lib.rs").is_file();
+
+        for m in &projected_dirty {
+            if m.module_name == "lib" || m.module_name == "main" {
+                continue;
+            }
+            let standalone: String = m
+                .code
+                .lines()
+                .filter(|line| !line.trim().starts_with("#[tauri::command"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            fs::write(
+                self.standalone_src.join(format!("{}.rs", m.module_name)),
+                standalone,
+            )
+            .map_err(|e| e.to_string())?;
+            if self.written_standalone.insert(m.module_name.clone()) {
+                standalone_layout_changed = true;
+            }
+        }
+        let stale_standalone: Vec<ModuleName> = self
+            .written_standalone
+            .iter()
+            .filter(|m| !self.written_rs.contains_key(*m))
+            .cloned()
+            .collect();
+        for m in stale_standalone {
+            let _ = fs::remove_file(self.standalone_src.join(format!("{m}.rs")));
+            self.written_standalone.remove(&m);
+            standalone_layout_changed = true;
+        }
+
+        let lib_path = self.standalone_src.join("lib.rs");
+        let lib_header = {
+            let mod_decls: Vec<String> = self
+                .written_standalone
+                .iter()
+                .map(|m| format!("pub mod {m};"))
+                .collect();
+            format!(
+                "#![allow(dead_code, unused_imports)]\n{}\n",
+                mod_decls.join("\n")
+            )
+        };
+        if standalone_layout_changed {
+            fs::write(&lib_path, &lib_header).map_err(|e| e.to_string())?;
+        }
+
+        let proj_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let t_type = Instant::now();
+        let rmeta_path = self.root.join("libket_verify.rmeta");
+        let inc_arg = format!("incremental={}", self.incremental_dir.display());
+        let output = Command::new("rustc")
+            .args([
+                "--crate-type",
+                "lib",
+                "--edition",
+                "2021",
+                "--emit=metadata",
+                "-C",
+                &inc_arg,
+                "-o",
+            ])
+            .arg(&rmeta_path)
+            .arg(&lib_path)
+            .output()
+            .map_err(|e| format!("Failed to invoke rustc: {e}"))?;
+
+        let mut type_errors = Vec::new();
+        if !output.status.success() {
+            type_errors.push(String::from_utf8_lossy(&output.stderr).trim().to_string());
+        }
+        let type_ms = t_type.elapsed().as_secs_f64() * 1000.0;
+
+        let t_wit = Instant::now();
+        let mut witness_results = Vec::new();
+        let rs_witnesses: Vec<&Witness> = witnesses
+            .iter()
+            .filter(|w| {
+                w.target_nodes.is_empty()
+                    || w.target_nodes
+                        .iter()
+                        .any(|id| graph.get_node(id).is_some_and(|n| n.language == "rs"))
+            })
+            .collect();
+
+        if type_errors.is_empty() && !rs_witnesses.is_empty() {
+            let mod_uses: String = self
+                .written_standalone
+                .iter()
+                .map(|m| format!("  use crate::{m}::*;"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let mut test_fns = Vec::new();
+            for (idx, w) in rs_witnesses.iter().enumerate() {
+                let code = resolve_template(&w.code, graph, None)?;
+                let safe: String = w
+                    .id
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || c == '_' {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+                test_fns.push(format!(
+                    "  #[test]\n  fn ket_witness_{idx}_{safe}() {{\n{code}\n  }}"
+                ));
+            }
+            let witness_lib_path = self.standalone_src.join("__ket_witness_lib__.rs");
+            fs::write(
+                &witness_lib_path,
+                format!(
+                    "{lib_header}\n#[cfg(test)]\nmod __ket_witnesses__ {{\n{mod_uses}\n{}\n}}\n",
+                    test_fns.join("\n\n")
+                ),
+            )
+            .map_err(|e| e.to_string())?;
+
+            let test_bin = self
+                .root
+                .join(if cfg!(windows) { "ket_test.exe" } else { "ket_test" });
+            let compile_out = Command::new("rustc")
+                .args(["--test", "--edition", "2021", "-C", &inc_arg, "-o"])
+                .arg(&test_bin)
+                .arg(&witness_lib_path)
+                .output()
+                .map_err(|e| e.to_string())?;
+            let _ = fs::remove_file(&witness_lib_path);
+
+            if compile_out.status.success() {
+                let test_bin_str = test_bin.to_string_lossy().to_string();
+                let run_out = run_sandboxed_witness(
+                    &test_bin_str,
+                    &["--nocapture"],
+                    &self.root,
+                    DEFAULT_WITNESS_TIMEOUT,
+                )
+                .map_err(|e| e.to_string())?;
+                let combined = format!("{}\n{}", run_out.stdout, run_out.stderr);
+                let all_ok = run_out.success && combined.contains("test result: ok");
+                let err_msg = if run_out.timed_out {
+                    run_out.status_desc
+                } else {
+                    combined
+                };
+                for w in rs_witnesses {
+                    witness_results.push(WitnessResult {
+                        witness_id: w.id.clone(),
+                        description: w.description.clone(),
+                        passed: all_ok,
+                        error: if all_ok { None } else { Some(err_msg.clone()) },
+                    });
+                }
+            } else {
+                let err = String::from_utf8_lossy(&compile_out.stderr)
+                    .trim()
+                    .to_string();
+                for w in rs_witnesses {
+                    witness_results.push(WitnessResult {
+                        witness_id: w.id.clone(),
+                        description: w.description.clone(),
+                        passed: false,
+                        error: Some(format!("Rust witness compile failed: {err}")),
+                    });
+                }
+            }
+        }
+
+        let wit_ms = t_wit.elapsed().as_secs_f64() * 1000.0;
+        self.last_graph = Some(graph.clone());
+
+        Ok(VerificationResult {
+            ok: type_errors.is_empty() && witness_results.iter().all(|r| r.passed),
+            type_errors,
+            witness_results,
+            timings: VerificationTimings {
+                projection_ms: proj_ms,
+                typecheck_ms: type_ms,
+                witnesses_ms: wit_ms,
+                total_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            },
+        })
+    }
+}
+
+struct PyWarmState {
+    _temp: tempfile::TempDir,
+    root: PathBuf,
+    sources: PathBuf,
+    original: Option<PathBuf>,
+    project_fingerprint: String,
+    last_graph: Option<SemanticGraph>,
+    written_py: BTreeMap<ModuleName, PathBuf>,
+    written_assets: BTreeMap<NodeId, PathBuf>,
+    failing_modules: BTreeSet<ModuleName>,
+    workers: BTreeMap<String, PyWarmWorker>,
+}
+
+impl std::fmt::Debug for PyWarmState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PyWarmState")
+            .field("root", &self.root)
+            .field("py_modules", &self.written_py.len())
+            .field("workers", &self.workers.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PyWarmState {
+    const MARKERS: &'static [&'static str] = &["pyproject.toml", ".venv"];
+
+    fn create(graph: &SemanticGraph) -> Result<Self, String> {
+        let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let root = temp.path().to_owned();
+        let (sources, original, project_fingerprint) =
+            Workspace::prepare_overlay(&root, graph, Self::MARKERS)?;
+        Ok(Self {
+            _temp: temp,
+            root,
+            sources,
+            original,
+            project_fingerprint,
+            last_graph: None,
+            written_py: BTreeMap::new(),
+            written_assets: BTreeMap::new(),
+            failing_modules: BTreeSet::new(),
+            workers: BTreeMap::new(),
+        })
+    }
+
+    fn verify(
+        &mut self,
+        graph: &SemanticGraph,
+        witnesses: &[Witness],
+    ) -> Result<VerificationResult, String> {
+        let t0 = Instant::now();
+        let (dirty_mods, mut check_mods, changed_assets_opt) = if let Some(prev) = &self.last_graph
+        {
+            let delta = compute_graph_delta(prev, graph);
+            let dirty = delta
+                .dirty_lang_modules
+                .get("py")
+                .cloned()
+                .unwrap_or_default();
+            let mut affected = dirty.clone();
+            affected.extend(self.failing_modules.iter().cloned());
+            if !delta.changed_ids.is_empty() {
+                for id in prev
+                    .dirty_cone(&delta.changed_ids)
+                    .into_iter()
+                    .chain(graph.dirty_cone(&delta.changed_ids))
+                {
+                    if let Some(node) = graph.get_node(&id).filter(|n| n.language == "py") {
+                        affected.insert(node.module.clone());
+                    }
+                }
+            }
+            (dirty, affected, Some(delta.changed_assets))
+        } else {
+            let all: BTreeSet<ModuleName> = graph.get_modules().into_iter().collect();
+            (all.clone(), all, None)
+        };
+
+        sync_assets_incremental(
+            &self.sources,
+            graph,
+            changed_assets_opt.as_ref(),
+            &mut self.written_assets,
+        )?;
+
+        if !dirty_mods.is_empty() {
+            let projected = PythonLanguageAdapter.project_modules(graph, &dirty_mods)?;
+            let mut returned_mods = BTreeSet::new();
+            for m in &projected {
+                returned_mods.insert(m.module_name.clone());
+                let dest = output_path(
+                    &self.sources,
+                    m.file_path.as_deref().unwrap_or(&m.file_name),
+                )?;
+                if let Some(parent) = dest.parent() {
+                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                if let Some(old) = self.written_py.get(&m.module_name) {
+                    if old != &dest {
+                        remove_file_and_empty_parents(old, &self.sources);
+                    }
+                }
+                fs::write(&dest, &m.code).map_err(|e| e.to_string())?;
+                self.written_py.insert(m.module_name.clone(), dest);
+            }
+            for dirty_mod in &dirty_mods {
+                if !returned_mods.contains(dirty_mod) {
+                    if let Some(old) = self.written_py.remove(dirty_mod) {
+                        remove_file_and_empty_parents(&old, &self.sources);
+                    }
+                    self.failing_modules.remove(dirty_mod);
+                    check_mods.remove(dirty_mod);
+                }
+            }
+        }
+
+        let proj_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if self.written_py.is_empty() {
+            self.last_graph = Some(graph.clone());
+            return Ok(VerificationResult {
+                ok: true,
+                type_errors: vec![],
+                witness_results: vec![],
+                timings: VerificationTimings {
+                    projection_ms: proj_ms,
+                    typecheck_ms: 0.0,
+                    witnesses_ms: 0.0,
+                    total_ms: proj_ms,
+                },
+            });
+        }
+
+        let t_type = Instant::now();
+        let mut type_errors = Vec::new();
+        let mut groups: BTreeMap<(String, PathBuf, bool), Vec<(ModuleName, PathBuf)>> =
+            BTreeMap::new();
+        for module in &check_mods {
+            let Some(file) = self.written_py.get(module) else {
+                continue;
+            };
+            let interpreter = python_interpreter_in(&self.root, self.original.as_deref(), file);
+            let project = ancestors_in(&self.root, file)
+                .find(|dir| dir.join("pyproject.toml").is_file())
+                .map(Path::to_path_buf);
+            let check_imports = project.is_some() || Path::new(&interpreter).is_absolute();
+            let cwd = project.unwrap_or_else(|| self.root.clone());
+            groups
+                .entry((interpreter, cwd, check_imports))
+                .or_default()
+                .push((module.clone(), file.clone()));
+        }
+
+        for ((interpreter, cwd, check_imports), items) in groups {
+            let paths: Vec<PathBuf> = items.iter().map(|(_, p)| p.clone()).collect();
+            let file_to_mod: BTreeMap<String, ModuleName> = items
+                .iter()
+                .map(|(m, p)| (p.to_string_lossy().into_owned(), m.clone()))
+                .collect();
+            match self.check_py_group(&interpreter, &cwd, check_imports, &paths) {
+                Ok(reply) => {
+                    for (m, _) in &items {
+                        self.failing_modules.remove(m);
+                    }
+                    if !reply.ok {
+                        for err in reply.errors {
+                            if let Some(m) = file_to_mod.get(&err.file) {
+                                self.failing_modules.insert(m.clone());
+                            }
+                            type_errors.push(format!("{}: {}", err.file, err.error));
+                        }
+                    }
+                }
+                Err(msg) => {
+                    for (m, _) in &items {
+                        self.failing_modules.insert(m.clone());
+                    }
+                    type_errors.push(msg);
+                    break;
+                }
+            }
+        }
+        let type_ms = t_type.elapsed().as_secs_f64() * 1000.0;
+
+        let t_wit = Instant::now();
+        let witness_results = if type_errors.is_empty() && !witnesses.is_empty() {
+            let module_names: Vec<ModuleName> = self.written_py.keys().cloned().collect();
+            let default_file = self.written_py.values().next().unwrap();
+            run_python_witnesses(
+                graph,
+                &self.root,
+                &self.sources,
+                self.original.as_deref(),
+                &module_names,
+                default_file,
+                witnesses,
+            )?
+        } else {
+            vec![]
+        };
+        let wit_ms = t_wit.elapsed().as_secs_f64() * 1000.0;
+        self.last_graph = Some(graph.clone());
+
+        Ok(VerificationResult {
+            ok: type_errors.is_empty() && witness_results.iter().all(|r| r.passed),
+            type_errors,
+            witness_results,
+            timings: VerificationTimings {
+                projection_ms: proj_ms,
+                typecheck_ms: type_ms,
+                witnesses_ms: wit_ms,
+                total_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            },
+        })
+    }
+
+    fn check_py_group(
+        &mut self,
+        interpreter: &str,
+        cwd: &Path,
+        check_imports: bool,
+        files: &[PathBuf],
+    ) -> Result<PyWorkerReply, String> {
+        let use_worker = std::env::var("KET_PYTHON_CMD")
+            .ok()
+            .is_none_or(|v| v.trim().is_empty());
+        if use_worker {
+            if !self.workers.contains_key(interpreter) {
+                if let Some(worker) = PyWarmWorker::spawn(interpreter, &self.root) {
+                    self.workers.insert(interpreter.to_owned(), worker);
+                }
+            }
+            if let Some(worker) = self.workers.get_mut(interpreter) {
+                if let Ok(reply) = worker.check(files, cwd, check_imports) {
+                    return Ok(reply);
+                }
+                self.workers.remove(interpreter);
+                if let Some(mut fresh) = PyWarmWorker::spawn(interpreter, &self.root) {
+                    if let Ok(reply) = fresh.check(files, cwd, check_imports) {
+                        self.workers.insert(interpreter.to_owned(), fresh);
+                        return Ok(reply);
+                    }
+                }
+            }
+        }
+
+        let out = Command::new(interpreter)
+            .current_dir(cwd)
+            .args([
+                "-B",
+                "-c",
+                PY_BATCH_SCRIPT,
+                if check_imports { "1" } else { "0" },
+            ])
+            .arg(cwd)
+            .args(files)
+            .output()
+            .map_err(|e| format!("Python interpreter unavailable (fail-closed): {e}"))?;
+        if let Ok(reply) = serde_json::from_slice::<PyWorkerReply>(&out.stdout) {
+            return Ok(reply);
+        }
+        if out.status.success() {
+            return Ok(PyWorkerReply {
+                ok: true,
+                errors: Vec::new(),
+            });
+        }
+
+        let mut errors = Vec::new();
+        for file in files {
+            let mut command = Command::new(interpreter);
+            if check_imports {
+                command.args(["-B", "-c", CHECK_PROJECT_IMPORTS]);
+            } else {
+                command.args(["-B", "-m", "py_compile"]);
+            }
+            let run = command.arg(file).current_dir(cwd).output();
+            match run {
+                Ok(o) if o.status.success() => {}
+                Ok(o) => {
+                    let msg = format!(
+                        "{}\n{}",
+                        String::from_utf8_lossy(&o.stdout),
+                        String::from_utf8_lossy(&o.stderr)
+                    )
+                    .trim()
+                    .to_string();
+                    errors.push(PyCheckError {
+                        file: file.to_string_lossy().into_owned(),
+                        error: if msg.is_empty() {
+                            format!("py_compile failed with status {}", o.status)
+                        } else {
+                            msg
+                        },
+                    });
+                }
+                Err(e) => {
+                    return Err(format!("Python interpreter unavailable (fail-closed): {e}"));
+                }
+            }
+        }
+        Ok(PyWorkerReply {
+            ok: errors.is_empty(),
+            errors,
+        })
+    }
+}
+
+/// Reusable warm polyglot verification session for a single workspace or environment scope.
+#[derive(Debug, Default)]
+pub struct WarmVerifier {
+    last_graph: Option<SemanticGraph>,
+    lang_counts: BTreeMap<String, usize>,
+    ts: Option<TsWarmState>,
+    rust: Option<RustWarmState>,
+    python: Option<PyWarmState>,
+}
+
+impl WarmVerifier {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Clear all cached warm workspaces and shut down persistent compiler workers.
+    pub fn reset(&mut self) {
+        self.last_graph = None;
+        self.lang_counts.clear();
+        self.ts = None;
+        self.rust = None;
+        self.python = None;
+    }
+
+    fn update_present_languages(&mut self, graph: &SemanticGraph) -> BTreeSet<String> {
+        if let Some(prev) = &self.last_graph {
+            for id in prev.diff_node_ids(graph) {
+                if let Some(old) = prev.get_node(&id) {
+                    if !matches!(old.kind, NodeKind::Asset | NodeKind::TauriCommand) {
+                        if let Some(count) = self.lang_counts.get_mut(&old.language) {
+                            *count = count.saturating_sub(1);
+                            if *count == 0 {
+                                self.lang_counts.remove(&old.language);
+                            }
+                        }
+                    }
+                }
+                if let Some(new) = graph.get_node(&id) {
+                    if !matches!(new.kind, NodeKind::Asset | NodeKind::TauriCommand) {
+                        *self.lang_counts.entry(new.language.clone()).or_insert(0) += 1;
+                    }
+                }
+            }
+        } else {
+            self.lang_counts.clear();
+            for node in graph.nodes.values() {
+                if !matches!(node.kind, NodeKind::Asset | NodeKind::TauriCommand) {
+                    *self.lang_counts.entry(node.language.clone()).or_insert(0) += 1;
+                }
+            }
+        }
+        self.last_graph = Some(graph.clone());
+        self.lang_counts.keys().cloned().collect()
+    }
+
+    /// Incrementally verify `graph` and `witnesses`, syncing only dirty modules and assets
+    /// and reusing warm compiler state across calls.
+    pub fn verify(
+        &mut self,
+        registry: &LanguageRegistry,
+        graph: &SemanticGraph,
+        witnesses: &[Witness],
+    ) -> Result<VerificationResult, String> {
+        let present_langs = self.update_present_languages(graph);
+
+        let mut type_errors = Vec::new();
+        let mut witness_results = Vec::new();
+        let mut proj_ms = 0.0;
+        let mut type_ms = 0.0;
+        let mut wit_ms = 0.0;
+        let mut total_ms = 0.0;
+
+        let has_ts = present_langs.contains("ts");
+        let has_svelte = present_langs.contains("svelte");
+        if has_ts || has_svelte {
+            let fp = Workspace::project_fingerprint(graph, TsWarmState::MARKERS)?;
+            let needs_rebuild = self
+                .ts
+                .as_ref()
+                .is_none_or(|state| state.project_fingerprint != fp);
+            if needs_rebuild {
+                self.ts = Some(TsWarmState::create(graph)?);
+            }
+            let res = self
+                .ts
+                .as_mut()
+                .unwrap()
+                .verify(graph, witnesses, has_ts, has_svelte)?;
+            type_errors.extend(res.type_errors);
+            witness_results.extend(res.witness_results);
+            proj_ms += res.timings.projection_ms;
+            type_ms += res.timings.typecheck_ms;
+            wit_ms += res.timings.witnesses_ms;
+            total_ms += res.timings.total_ms;
+        } else {
+            self.ts = None;
+        }
+
+        if present_langs.contains("rs") {
+            let fp = Workspace::project_fingerprint(graph, RustWarmState::MARKERS)?;
+            let needs_rebuild = self
+                .rust
+                .as_ref()
+                .is_none_or(|state| state.project_fingerprint != fp);
+            if needs_rebuild {
+                self.rust = Some(RustWarmState::create(graph)?);
+            }
+            let res = self.rust.as_mut().unwrap().verify(graph, witnesses)?;
+            type_errors.extend(res.type_errors);
+            witness_results.extend(res.witness_results);
+            proj_ms += res.timings.projection_ms;
+            type_ms += res.timings.typecheck_ms;
+            wit_ms += res.timings.witnesses_ms;
+            total_ms += res.timings.total_ms;
+        } else {
+            self.rust = None;
+        }
+
+        if present_langs.contains("py") {
+            let fp = Workspace::project_fingerprint(graph, PyWarmState::MARKERS)?;
+            let needs_rebuild = self
+                .python
+                .as_ref()
+                .is_none_or(|state| state.project_fingerprint != fp);
+            if needs_rebuild {
+                self.python = Some(PyWarmState::create(graph)?);
+            }
+            let res = self.python.as_mut().unwrap().verify(graph, witnesses)?;
+            type_errors.extend(res.type_errors);
+            witness_results.extend(res.witness_results);
+            proj_ms += res.timings.projection_ms;
+            type_ms += res.timings.typecheck_ms;
+            wit_ms += res.timings.witnesses_ms;
+            total_ms += res.timings.total_ms;
+        } else {
+            self.python = None;
+        }
+
+        for lang in present_langs {
+            if matches!(lang.as_str(), "ts" | "svelte" | "rs" | "py") {
+                continue;
+            }
+            if let Ok(adapter) = registry.get_adapter(&lang) {
+                let res = adapter.verify(graph, witnesses)?;
+                type_errors.extend(res.type_errors);
+                witness_results.extend(res.witness_results);
+                proj_ms += res.timings.projection_ms;
+                type_ms += res.timings.typecheck_ms;
+                wit_ms += res.timings.witnesses_ms;
+                total_ms += res.timings.total_ms;
+            }
+        }
+
+        let ok = type_errors.is_empty() && witness_results.iter().all(|w| w.passed);
+        Ok(VerificationResult {
+            ok,
+            type_errors,
+            witness_results,
+            timings: VerificationTimings {
+                projection_ms: proj_ms,
+                typecheck_ms: type_ms,
+                witnesses_ms: wit_ms,
+                total_ms,
+            },
+        })
+    }
+}
+
+type SessionEntry = (u64, Arc<Mutex<WarmVerifier>>);
+
+/// Thread-safe pool of [`WarmVerifier`] sessions keyed by workspace or environment scope.
+#[derive(Debug, Default)]
+pub struct WarmVerificationPool {
+    sessions: Mutex<BTreeMap<String, SessionEntry>>,
+    clock: Mutex<u64>,
+}
+
+impl WarmVerificationPool {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Return the warm verifier session for `scope`, evicting the least-recently-used scope
+    /// if the pool exceeds `MAX_POOLED_SCOPES`.
+    pub fn session(&self, scope: &str) -> Arc<Mutex<WarmVerifier>> {
+        let tick = {
+            let mut clk = self
+                .clock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *clk += 1;
+            *clk
+        };
+        let mut map = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((last_used, verifier)) = map.get_mut(scope) {
+            *last_used = tick;
+            return Arc::clone(verifier);
+        }
+        if map.len() >= MAX_POOLED_SCOPES {
+            if let Some(evict_key) = map
+                .iter()
+                .min_by_key(|(_, (used, _))| *used)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&evict_key);
+            }
+        }
+        let verifier = Arc::new(Mutex::new(WarmVerifier::new()));
+        map.insert(scope.to_owned(), (tick, Arc::clone(&verifier)));
+        verifier
+    }
+
+    /// Verify `graph` and `witnesses` using the warm session associated with `scope`.
+    pub fn verify(
+        &self,
+        registry: &LanguageRegistry,
+        scope: &str,
+        graph: &SemanticGraph,
+        witnesses: &[Witness],
+    ) -> Result<VerificationResult, String> {
+        let session = self.session(scope);
+        let mut guard = session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.verify(registry, graph, witnesses)
+    }
+
+    /// Clear all pooled sessions and shut down any running compiler workers.
+    pub fn clear(&self) {
+        let mut map = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::create_default_language_registry;
+    use ket_core::{apply_patch_set, CausalPatch, GraphOp};
+
+    fn make_patch(id: &str, ops: Vec<GraphOp>) -> CausalPatch {
+        CausalPatch {
+            id: id.to_string(),
+            author: "tester".to_string(),
+            intent: id.to_string(),
+            goal_id: None,
+            base_frontier: "F0".to_string(),
+            parents: vec![],
+            assumes: vec![],
+            mutates: ops,
+            witnesses: vec![],
+            principal: None,
+            signature: None,
+            read_deps: vec![],
+            removed_witnesses: vec![],
+            human_co_signed: false,
+            authorization: None,
+        }
+    }
+
+    #[test]
+    fn warm_python_verification_tracks_dirty_cone_deletes_stale_files_and_matches_cold() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(
+            root.join("a.py"),
+            "def base_val(x: int) -> int:\n    return x + 1\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("b.py"),
+            "from a import base_val\n\ndef compute(x: int) -> int:\n    return base_val(x) * 2\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("c.py"),
+            "def leaf() -> int:\n    return 7\n",
+        )
+        .unwrap();
+
+        let reg = create_default_language_registry();
+        let base = reg.ingest_polyglot_repo(root).unwrap().graph;
+        let pool = WarmVerificationPool::new();
+        let compute_id = base
+            .find_by_module_and_name("b", "compute")
+            .unwrap()
+            .id
+            .clone();
+        let base_val_id = base
+            .find_by_module_and_name("a", "base_val")
+            .unwrap()
+            .id
+            .clone();
+        let leaf_id = base.find_by_module_and_name("c", "leaf").unwrap().id.clone();
+
+        let witness = Witness {
+            id: "w_py".into(),
+            description: "compute returns (x+1)*2".into(),
+            target_nodes: vec![compute_id.clone()],
+            code: format!("assert @{{{compute_id}}}(5) == 12"),
+        };
+
+        let warm_ok = reg
+            .verify_polyglot_graph_warm(&pool, "py", &base, std::slice::from_ref(&witness))
+            .unwrap();
+        let cold_ok = reg
+            .verify_polyglot_graph(&base, std::slice::from_ref(&witness))
+            .unwrap();
+        assert!(warm_ok.ok && cold_ok.ok, "warm={warm_ok:?} cold={cold_ok:?}");
+        assert_eq!(warm_ok.witness_results.len(), 1);
+        assert!(warm_ok.witness_results[0].passed);
+
+        let broken_a = apply_patch_set(
+            &base,
+            &[make_patch(
+                "p_bad_a",
+                vec![GraphOp::MutateBody {
+                    node_id: base_val_id.clone(),
+                    new_body: "def @{self}(x: int) -> int:\n    return (".into(),
+                    new_edges: vec![],
+                }],
+            )],
+        )
+        .graph;
+        let warm_bad = reg
+            .verify_polyglot_graph_warm(&pool, "py", &broken_a, &[])
+            .unwrap();
+        let cold_bad = reg.verify_polyglot_graph(&broken_a, &[]).unwrap();
+        assert!(!warm_bad.ok && !cold_bad.ok);
+
+        let broken_a_edit_c = apply_patch_set(
+            &broken_a,
+            &[make_patch(
+                "p_c",
+                vec![GraphOp::MutateBody {
+                    node_id: leaf_id,
+                    new_body: "def @{self}() -> int:\n    return 9".into(),
+                    new_edges: vec![],
+                }],
+            )],
+        )
+        .graph;
+        let still_bad = reg
+            .verify_polyglot_graph_warm(&pool, "py", &broken_a_edit_c, &[])
+            .unwrap();
+        assert!(
+            !still_bad.ok,
+            "warm python verifier must stay fail-closed when another module remains broken"
+        );
+
+        let renamed = apply_patch_set(
+            &base,
+            &[make_patch(
+                "p_ren",
+                vec![GraphOp::RenameSymbol {
+                    node_id: base_val_id.clone(),
+                    new_name: "calc_base".into(),
+                }],
+            )],
+        )
+        .graph;
+        let warm_ren = reg
+            .verify_polyglot_graph_warm(&pool, "py", &renamed, std::slice::from_ref(&witness))
+            .unwrap();
+        assert!(warm_ren.ok, "renamed warm verify failed: {warm_ren:?}");
+
+        let deleted_a = apply_patch_set(
+            &base,
+            &[make_patch(
+                "p_del_a",
+                vec![GraphOp::RemoveNode {
+                    node_id: base_val_id,
+                }],
+            )],
+        )
+        .graph;
+        let warm_del = reg.verify_polyglot_graph_warm(&pool, "py", &deleted_a, &[]);
+        let cold_del = reg.verify_polyglot_graph(&deleted_a, &[]);
+        assert!(
+            warm_del.is_err() || !warm_del.as_ref().unwrap().ok,
+            "deleted callee must fail closed: warm={warm_del:?} cold={cold_del:?}"
+        );
+        assert!(cold_del.is_err() || !cold_del.as_ref().unwrap().ok);
+
+        let session = pool.session("py");
+        let guard = session.lock().unwrap();
+        let py_state = guard.python.as_ref().unwrap();
+        assert!(
+            !py_state.sources.join("_ket_witness_0.py").exists(),
+            "temporary witness harness must be cleaned up"
+        );
+    }
+
+    #[test]
+    fn warm_rust_standalone_and_cargo_verification_catch_signature_breaks_and_deletions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("src/pricing.rs"),
+            "pub fn compute_tax(subtotal: i64) -> i64 {\n    subtotal * 8 / 100\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/checkout.rs"),
+            "use crate::pricing::compute_tax;\n\npub fn total(subtotal: i64) -> i64 {\n    subtotal + compute_tax(subtotal)\n}\n",
+        )
+        .unwrap();
+
+        let reg = create_default_language_registry();
+        let base = reg.ingest_polyglot_repo(root).unwrap().graph;
+        let pool = WarmVerificationPool::new();
+        let tax_id = base
+            .find_by_module_and_name("pricing", "compute_tax")
+            .unwrap()
+            .id
+            .clone();
+        let total_id = base
+            .find_by_module_and_name("checkout", "total")
+            .unwrap()
+            .id
+            .clone();
+
+        let witness = Witness {
+            id: "w_rs".into(),
+            description: "total includes 8% tax".into(),
+            target_nodes: vec![total_id.clone()],
+            code: format!("assert_eq!(@{{{total_id}}}(1000), 1080);"),
+        };
+
+        let warm1 = reg
+            .verify_polyglot_graph_warm(&pool, "rs", &base, std::slice::from_ref(&witness))
+            .unwrap();
+        assert!(warm1.ok, "initial warm rust verify failed: {warm1:?}");
+
+        let broken_sig = apply_patch_set(
+            &base,
+            &[make_patch(
+                "p_sig",
+                vec![GraphOp::ChangeContract {
+                    node_id: tax_id.clone(),
+                    new_contract: ket_core::Contract {
+                        signature: "pub fn @{self}(subtotal: i64, rate: i64) -> i64".into(),
+                        behavior_tags: vec![],
+                    },
+                    new_body: "pub fn @{self}(subtotal: i64, rate: i64) -> i64 {\n    subtotal * rate / 100\n}".into(),
+                    new_edges: vec![],
+                }],
+            )],
+        )
+        .graph;
+        let warm_sig = reg
+            .verify_polyglot_graph_warm(&pool, "rs", &broken_sig, &[])
+            .unwrap();
+        let cold_sig = reg.verify_polyglot_graph(&broken_sig, &[]).unwrap();
+        assert!(!warm_sig.ok && !cold_sig.ok);
+
+        let renamed = apply_patch_set(
+            &base,
+            &[make_patch(
+                "p_ren",
+                vec![GraphOp::RenameSymbol {
+                    node_id: tax_id.clone(),
+                    new_name: "sales_tax".into(),
+                }],
+            )],
+        )
+        .graph;
+        let warm_ren = reg
+            .verify_polyglot_graph_warm(&pool, "rs", &renamed, std::slice::from_ref(&witness))
+            .unwrap();
+        assert!(warm_ren.ok, "warm rust rename failed: {warm_ren:?}");
+
+        let deleted = apply_patch_set(
+            &base,
+            &[make_patch(
+                "p_del",
+                vec![GraphOp::RemoveNode { node_id: tax_id }],
+            )],
+        )
+        .graph;
+        let warm_del = reg.verify_polyglot_graph_warm(&pool, "rs", &deleted, &[]);
+        assert!(warm_del.is_err() || !warm_del.as_ref().unwrap().ok);
+
+        let cargo_tmp = tempfile::tempdir().unwrap();
+        let croot = cargo_tmp.path();
+        fs::create_dir_all(croot.join("src")).unwrap();
+        fs::write(
+            croot.join("Cargo.toml"),
+            "[package]\nname='warm_crate'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .unwrap();
+        fs::write(
+            croot.join("src/lib.rs"),
+            "mod helper;\nuse crate::helper::one;\npub fn answer() -> i32 { 41 + one() }\n",
+        )
+        .unwrap();
+        fs::write(croot.join("src/helper.rs"), "pub fn one() -> i32 { 1 }\n").unwrap();
+
+        let cargo_graph = reg.ingest_polyglot_repo(croot).unwrap().graph;
+        let ans_id = cargo_graph
+            .find_by_module_and_name("lib", "answer")
+            .unwrap()
+            .id
+            .clone();
+        let one_id = cargo_graph
+            .find_by_module_and_name("helper", "one")
+            .unwrap()
+            .id
+            .clone();
+        let cw = Witness {
+            id: "w_cargo".into(),
+            description: "answer is 42".into(),
+            target_nodes: vec![ans_id.clone()],
+            code: "assert_eq!(answer(), 42);".into(),
+        };
+        let c_warm1 = reg
+            .verify_polyglot_graph_warm(&pool, "cargo", &cargo_graph, std::slice::from_ref(&cw))
+            .unwrap();
+        assert!(c_warm1.ok, "warm cargo failed: {c_warm1:?}");
+
+        let cargo_bad = apply_patch_set(
+            &cargo_graph,
+            &[make_patch(
+                "p_cbad",
+                vec![GraphOp::MutateBody {
+                    node_id: one_id.clone(),
+                    new_body: "pub fn @{self}() -> i32 { \"bad\" }".into(),
+                    new_edges: vec![],
+                }],
+            )],
+        )
+        .graph;
+        let c_bad = reg
+            .verify_polyglot_graph_warm(&pool, "cargo", &cargo_bad, &[])
+            .unwrap();
+        assert!(!c_bad.ok);
+
+        let cargo_fixed = apply_patch_set(
+            &cargo_graph,
+            &[make_patch(
+                "p_cfix",
+                vec![GraphOp::MutateBody {
+                    node_id: one_id,
+                    new_body: "pub fn @{self}() -> i32 { 2 }".into(),
+                    new_edges: vec![],
+                }],
+            )],
+        )
+        .graph;
+        let cw2 = Witness {
+            id: "w_cargo_43".into(),
+            description: "answer is 43".into(),
+            target_nodes: vec![ans_id],
+            code: "assert_eq!(answer(), 43);".into(),
+        };
+        let c_warm2 = reg
+            .verify_polyglot_graph_warm(&pool, "cargo", &cargo_fixed, std::slice::from_ref(&cw2))
+            .unwrap();
+        assert!(c_warm2.ok, "warm cargo second edit failed: {c_warm2:?}");
+        assert!(!croot.join("target").exists());
+    }
+
+    #[test]
+    fn warm_typescript_verification_agrees_with_cold_on_errors_renames_and_deletions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(
+            root.join("math.ts"),
+            "export function add(a: number, b: number): number {\n  return a + b;\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("app.ts"),
+            "import { add } from \"./math.ts\";\n\nexport function run(): number {\n  return add(20, 22);\n}\n",
+        )
+        .unwrap();
+
+        let reg = create_default_language_registry();
+        let base = reg.ingest_polyglot_repo(root).unwrap().graph;
+        let pool = WarmVerificationPool::new();
+        let cold_base = reg.verify_polyglot_graph(&base, &[]).unwrap();
+        let warm_base = reg.verify_polyglot_graph_warm(&pool, "ts", &base, &[]).unwrap();
+        assert_eq!(warm_base.ok, cold_base.ok);
+
+        if !cold_base.ok {
+            assert!(!warm_base.type_errors.is_empty());
+            return;
+        }
+
+        let add_id = base.find_by_module_and_name("math", "add").unwrap().id.clone();
+        let run_id = base.find_by_module_and_name("app", "run").unwrap().id.clone();
+        let witness = Witness {
+            id: "w_ts".into(),
+            description: "run returns 42".into(),
+            target_nodes: vec![run_id.clone()],
+            code: format!("if (@{{{run_id}}}() !== 42) {{ throw new Error('bad'); }}"),
+        };
+        let warm_wit = reg
+            .verify_polyglot_graph_warm(&pool, "ts", &base, std::slice::from_ref(&witness))
+            .unwrap();
+        assert!(warm_wit.ok, "{warm_wit:?}");
+        assert_eq!(warm_wit.witness_results.len(), 1);
+        assert!(warm_wit.witness_results[0].passed);
+
+        let broken_body = apply_patch_set(
+            &base,
+            &[make_patch(
+                "p_bad_body",
+                vec![GraphOp::MutateBody {
+                    node_id: add_id.clone(),
+                    new_body: "export function @{self}(a: number, b: number): number { return \"bad\"; }".into(),
+                    new_edges: vec![],
+                }],
+            )],
+        )
+        .graph;
+        let warm_bad = reg
+            .verify_polyglot_graph_warm(&pool, "ts", &broken_body, &[])
+            .unwrap();
+        assert!(!warm_bad.ok);
+        assert!(warm_bad.type_errors.join("\n").contains("TS2322"), "{warm_bad:?}");
+
+        let broken_sig = apply_patch_set(
+            &base,
+            &[make_patch(
+                "p_bad_sig",
+                vec![GraphOp::ChangeContract {
+                    node_id: add_id.clone(),
+                    new_contract: ket_core::Contract {
+                        signature: "export function @{self}(a: number, b: number, c: number): number".into(),
+                        behavior_tags: vec![],
+                    },
+                    new_body: "export function @{self}(a: number, b: number, c: number): number { return a + b + c; }".into(),
+                    new_edges: vec![],
+                }],
+            )],
+        )
+        .graph;
+        let warm_sig = reg
+            .verify_polyglot_graph_warm(&pool, "ts", &broken_sig, &[])
+            .unwrap();
+        assert!(!warm_sig.ok);
+        assert!(warm_sig.type_errors.join("\n").contains("TS2554"), "{warm_sig:?}");
+
+        let renamed = apply_patch_set(
+            &base,
+            &[make_patch(
+                "p_ren_ts",
+                vec![GraphOp::RenameSymbol {
+                    node_id: add_id.clone(),
+                    new_name: "sum".into(),
+                }],
+            )],
+        )
+        .graph;
+        let warm_ren = reg
+            .verify_polyglot_graph_warm(&pool, "ts", &renamed, std::slice::from_ref(&witness))
+            .unwrap();
+        assert!(warm_ren.ok, "{warm_ren:?}");
+
+        let deleted = apply_patch_set(
+            &base,
+            &[make_patch(
+                "p_del_ts",
+                vec![GraphOp::RemoveNode { node_id: add_id }],
+            )],
+        )
+        .graph;
+        let warm_del = reg.verify_polyglot_graph_warm(&pool, "ts", &deleted, &[]);
+        assert!(warm_del.is_err() || !warm_del.as_ref().unwrap().ok);
+
+        let session = pool.session("ts");
+        let guard = session.lock().unwrap();
+        let ts_state = guard.ts.as_ref().unwrap();
+        assert!(
+            !ts_state.sources.join("__ket_witness_0.mts").exists(),
+            "temporary TS witness harness must be cleaned up"
+        );
+    }
+
+    #[test]
+    fn local_bin_tsc_without_lib_does_not_bypass_to_global_typescript() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("node_modules/typescript/bin")).unwrap();
+        fs::write(root.join("node_modules/typescript/bin/tsc"), "process.exit(0);\n").unwrap();
+        let config = root.join("tsconfig.json");
+        fs::write(&config, "{}").unwrap();
+        assert_eq!(resolve_typescript_module(root, Some(root), &config), None);
+    }
+}

@@ -7,7 +7,8 @@ pub mod workspace;
 
 pub use ket_crypto::persistence::write_atomic;
 pub use object_store::{
-    CheckpointPrefixCache, CheckpointWriteStats, ContentObjectStore, FrontierCheckpoint, NodeHeader,
+    CheckpointDeltaPack, CheckpointPrefixCache, CheckpointWriteStats, ContentObjectStore,
+    FrontierCheckpoint, NodeHeader, DEFAULT_MAX_DELTA_CHAIN_LEN,
 };
 pub use server::{serve_stdio, KetHttpDaemon};
 #[allow(deprecated)]
@@ -2230,5 +2231,164 @@ mod tests {
         run_case(10_000, 5, true);
         run_case(100_000, 0, false);
         run_case(100_000, 5, false);
+    }
+
+    #[test]
+    fn delta_packed_checkpoints_write_only_k_nodes_compact_and_fall_back_on_corruption() {
+        use ket_core::{Contract, NodeKind, SemanticNode};
+        let store_dir = tempfile::tempdir().unwrap();
+        let store = ContentObjectStore::open(store_dir.path()).unwrap();
+
+        let mut nodes = Vec::new();
+        for i in 0..64 {
+            nodes.push(SemanticNode {
+                id: format!("fn_m_{i}"),
+                module: format!("m{}", i / 8),
+                kind: NodeKind::Function,
+                name: format!("f_{i}"),
+                language: "ts".to_string(),
+                file_path: Some(format!("m{}.ts", i / 8)),
+                directive: None,
+                order_rank: Some((i64::from(i) + 1) * 100),
+                leading_trivia: None,
+                previous_names: vec![],
+                exported: true,
+                is_default_export: false,
+                contract: Contract {
+                    signature: format!("export function f_{i}(): number"),
+                    behavior_tags: vec![],
+                },
+                body: format!("export function @{{self}}(): number {{ return {i}; }}"),
+                edges: vec![],
+                external_imports: vec![],
+            });
+        }
+        let binary_payload = vec![0x00, 0xff, 0x13, 0x37, 0x42];
+        let asset = ket_lang::asset_node("logo.bin", &binary_payload);
+        let asset_id = asset.id.clone();
+        nodes.push(asset);
+
+        let g0 = SemanticGraph::new(nodes);
+        let full_stats = store.write_checkpoint("F0", 0, 0, &g0).unwrap();
+        assert!(!full_stats.is_delta);
+        assert_eq!(full_stats.delta_chain_len, 0);
+        let cp0 = store.load_raw_checkpoint("F0").unwrap().unwrap();
+
+        let mut g1 = g0.clone();
+        let mut n0 = g1.get_node("fn_m_0").unwrap().clone();
+        n0.body = "export function @{self}(): number { return 1000; }".into();
+        g1.upsert_node(n0);
+        let (s1, cp1) = store
+            .write_incremental_checkpoint_with_limit("F1", 1, 1, &g0, "F0", &cp0, &g1, 3)
+            .unwrap();
+        assert!(s1.is_delta);
+        assert_eq!(s1.delta_chain_len, 1);
+        assert_eq!(s1.new_blobs_written, 1);
+        assert!(
+            s1.bytes_written * 5 < full_stats.bytes_written,
+            "delta write ({}) should be much smaller than full write ({})",
+            s1.bytes_written,
+            full_stats.bytes_written
+        );
+
+        let mut g2 = g1.clone();
+        g2.upsert_node(SemanticNode {
+            id: "fn_m_new".into(),
+            module: "m0".into(),
+            kind: NodeKind::Function,
+            name: "f_new".into(),
+            language: "ts".into(),
+            file_path: Some("m0.ts".into()),
+            directive: None,
+            order_rank: Some(9999),
+            leading_trivia: None,
+            previous_names: vec![],
+            exported: true,
+            is_default_export: false,
+            contract: Contract {
+                signature: "export function f_new(): number".into(),
+                behavior_tags: vec![],
+            },
+            body: "export function @{self}(): number { return 777; }".into(),
+            edges: vec![],
+            external_imports: vec![],
+        });
+        let (s2, cp2) = store
+            .write_incremental_checkpoint_with_limit("F2", 2, 2, &g1, "F1", &cp1, &g2, 3)
+            .unwrap();
+        assert!(s2.is_delta);
+        assert_eq!(s2.delta_chain_len, 2);
+        assert_eq!(s2.new_blobs_written, 1);
+
+        let mut g3 = g2.clone();
+        assert!(g3.remove_node("fn_m_1"));
+        let (s3, cp3) = store
+            .write_incremental_checkpoint_with_limit("F3", 3, 3, &g2, "F2", &cp2, &g3, 3)
+            .unwrap();
+        assert!(s3.is_delta);
+        assert_eq!(s3.delta_chain_len, 3);
+        assert_eq!(s3.new_blobs_written, 0);
+
+        let raw_latest = store.load_raw_checkpoint("latest").unwrap().unwrap();
+        assert_eq!(raw_latest.base_checkpoint.as_deref(), Some("F0"));
+        assert_eq!(raw_latest.delta_packs, vec!["F1", "F2", "F3"]);
+        let hydrated_delta = store.hydrate_graph(&raw_latest).unwrap();
+        assert_eq!(hydrated_delta.merkle_root_hex(), g3.merkle_root_hex());
+        assert!(hydrated_delta.get_node("fn_m_1").is_none());
+        assert!(hydrated_delta.get_node("fn_m_new").is_some());
+        assert_eq!(
+            ket_lang::asset_bytes(hydrated_delta.get_node(&asset_id).unwrap()).unwrap(),
+            binary_payload
+        );
+
+        let subset = store
+            .hydrate_subset(
+                &raw_latest,
+                &["fn_m_0".into(), "fn_m_1".into(), "fn_m_5".into(), "fn_m_new".into()],
+            )
+            .unwrap();
+        assert!(subset.get_node("fn_m_0").unwrap().body.contains("1000"));
+        assert!(subset.get_node("fn_m_1").is_none());
+        assert!(subset.get_node("fn_m_5").is_some());
+        assert!(subset.get_node("fn_m_new").is_some());
+
+        let mut g4 = g3.clone();
+        let mut n2 = g4.get_node("fn_m_2").unwrap().clone();
+        n2.body = "export function @{self}(): number { return 2000; }".into();
+        g4.upsert_node(n2);
+        let (s4, cp4) = store
+            .write_incremental_checkpoint_with_limit("F4", 4, 4, &g3, "F3", &cp3, &g4, 3)
+            .unwrap();
+        assert!(!s4.is_delta, "exceeding chain limit must compact to a full base pack");
+        assert_eq!(s4.delta_chain_len, 0);
+        assert!(cp4.base_checkpoint.is_none());
+
+        let mut g5 = g4.clone();
+        let mut n3 = g5.get_node("fn_m_3").unwrap().clone();
+        n3.body = "export function @{self}(): number { return 3000; }".into();
+        g5.upsert_node(n3);
+        let (s5, cp5) = store
+            .write_incremental_checkpoint_with_limit("F5", 5, 5, &g4, "F4", &cp4, &g5, 3)
+            .unwrap();
+        assert!(s5.is_delta);
+        assert_eq!(cp5.base_checkpoint.as_deref(), Some("F4"));
+        assert_eq!(cp5.delta_packs, vec!["F5"]);
+
+        let f5_pack = store_dir.path().join(".ket/checkpoints/F5.pack");
+        let latest_pack = store_dir.path().join(".ket/checkpoints/latest.pack");
+        let orig_f5_pack = fs::read(&f5_pack).unwrap();
+        fs::write(&f5_pack, b"corrupt-delta-pack").unwrap();
+        fs::write(&latest_pack, b"corrupt-latest-pack").unwrap();
+        let hydrated_fallback = store.hydrate_graph(&cp5).unwrap();
+        assert_eq!(hydrated_fallback.merkle_root_hex(), g5.merkle_root_hex());
+
+        fs::write(&f5_pack, &orig_f5_pack).unwrap();
+        fs::remove_file(store_dir.path().join(".ket/checkpoints/F4.pack")).unwrap();
+        let hydrated_no_base_pack = store.hydrate_graph(&cp5).unwrap();
+        assert_eq!(hydrated_no_base_pack.merkle_root_hex(), g5.merkle_root_hex());
+
+        fs::write(&f5_pack, r#"{"schemaVersion":99,"merkleRootHex":"x"}"#).unwrap();
+        let future_err = store.hydrate_graph(&cp5).unwrap_err();
+        assert!(future_err.contains("schemaVersion"), "{future_err}");
     }
 }

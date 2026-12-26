@@ -16,14 +16,14 @@ use std::fs;
 use std::path::Path;
 use std::time::Instant;
 
-struct ParsedSvelteSfc {
-    script_open_tag: String,
-    script_content: String,
-    markup: String,
-    style_tag: Option<String>,
+pub(crate) struct ParsedSvelteSfc {
+    pub(crate) script_open_tag: String,
+    pub(crate) script_content: String,
+    pub(crate) markup: String,
+    pub(crate) style_tag: Option<String>,
 }
 
-fn split_svelte_sfc(source: &str) -> ParsedSvelteSfc {
+pub(crate) fn split_svelte_sfc(source: &str) -> ParsedSvelteSfc {
     let mut remainder = source.to_string();
     let mut script_open_tag = "<script lang=\"ts\">".to_string();
     let mut script_content = String::new();
@@ -431,10 +431,19 @@ impl LanguageAdapter for SvelteLanguageAdapter {
     }
 
     fn project(&self, graph: &SemanticGraph) -> Result<Vec<ProjectedModule>, String> {
+        let modules: BTreeSet<ModuleName> = graph.get_modules().into_iter().collect();
+        self.project_modules(graph, &modules)
+    }
+
+    fn project_modules(
+        &self,
+        graph: &SemanticGraph,
+        modules: &BTreeSet<ModuleName>,
+    ) -> Result<Vec<ProjectedModule>, String> {
         let mut out = Vec::new();
-        for module in graph.get_modules() {
+        for module in modules {
             let mut sv_nodes: Vec<&SemanticNode> = graph
-                .get_nodes_by_module(&module)
+                .get_nodes_by_module(module)
                 .into_iter()
                 .filter(|n| n.language == "svelte")
                 .collect();

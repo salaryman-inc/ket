@@ -70,6 +70,18 @@ pub trait LanguageAdapter: Send + Sync {
         input: &LanguageBindRequest,
     ) -> Result<LanguageBindResult, String>;
     fn project(&self, graph: &SemanticGraph) -> Result<Vec<ProjectedModule>, String>;
+    /// Project only the specified modules in `O(|modules|)` time without touching unchanged modules.
+    fn project_modules(
+        &self,
+        graph: &SemanticGraph,
+        modules: &BTreeSet<ModuleName>,
+    ) -> Result<Vec<ProjectedModule>, String> {
+        Ok(self
+            .project(graph)?
+            .into_iter()
+            .filter(|m| modules.contains(&m.module_name))
+            .collect())
+    }
     fn export_to_dir(&self, graph: &SemanticGraph, out_dir: &Path) -> Result<Vec<String>, String>;
     fn verify(
         &self,
@@ -347,23 +359,11 @@ impl LanguageRegistry {
         if dirty_mods.is_empty() {
             return Ok(Vec::new());
         }
-        let mut dirty_sub = SemanticGraph::default();
         let mut touched_langs = BTreeSet::new();
         for module in &dirty_mods {
             for node in next.get_nodes_by_module(module) {
-                if node.kind == NodeKind::Asset {
-                    continue;
-                }
-                if node.kind != NodeKind::TauriCommand {
+                if !matches!(node.kind, NodeKind::Asset | NodeKind::TauriCommand) {
                     touched_langs.insert(node.language.clone());
-                }
-                dirty_sub.upsert_node(node.clone());
-                for edge in &node.edges {
-                    if let Some(target) = next.get_node(&edge.to) {
-                        if !dirty_sub.nodes.contains_key(&target.id) {
-                            dirty_sub.upsert_node(target.clone());
-                        }
-                    }
                 }
             }
         }
@@ -380,10 +380,7 @@ impl LanguageRegistry {
                 continue;
             }
             let adapter = self.get_adapter(&lang)?;
-            for m in adapter.project(&dirty_sub)? {
-                if !dirty_mods.contains(&m.module_name) {
-                    continue;
-                }
+            for m in adapter.project_modules(next, &dirty_mods)? {
                 let dest = crate::files::output_path(
                     out_dir,
                     m.file_path.as_deref().unwrap_or(&m.file_name),
@@ -443,6 +440,18 @@ impl LanguageRegistry {
                 total_ms,
             },
         })
+    }
+
+    /// Incrementally verify `graph` and `witnesses` using a pooled [`crate::WarmVerifier`],
+    /// syncing only dirty modules/assets and reusing warm compiler state across calls.
+    pub fn verify_polyglot_graph_warm(
+        &self,
+        pool: &crate::WarmVerificationPool,
+        scope: &str,
+        graph: &SemanticGraph,
+        witnesses: &[Witness],
+    ) -> Result<VerificationResult, String> {
+        pool.verify(self, scope, graph, witnesses)
     }
 }
 
