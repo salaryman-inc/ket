@@ -894,3 +894,74 @@ fn persistence_fsck_validates_and_repairs_prefix_cache_without_hiding_manifest_t
     assert_eq!(fs::read(&prefix).unwrap(), expected_prefix);
     ket(root, &["fsck"], true);
 }
+
+#[test]
+fn persistence_fsck_repairs_and_migrates_delta_packed_checkpoints() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("project");
+    fs::create_dir(&root).unwrap();
+    for i in 0..24 {
+        fs::write(
+            root.join(format!("m{i}.py")),
+            format!("def f{i}():\n    return {i}\n"),
+        )
+        .unwrap();
+    }
+    ket(&root, &["init"], true);
+    let mut ws = KetWorkspaceServer::new(&root, None, McpProfile::Full)
+        .unwrap()
+        .with_key_home(tmp.path().join("ket-home"));
+    ws.ensure_agent("bot").unwrap();
+    for (idx, val) in [(0, 100), (1, 200)] {
+        let res = ws
+            .call_tool(
+                "ket_land",
+                &json!({
+                    "actorId": "bot",
+                    "module": format!("m{idx}"),
+                    "symbol": format!("f{idx}"),
+                    "language": "py",
+                    "code": format!("def f{idx}():\n    return {val}\n"),
+                }),
+            )
+            .unwrap();
+        assert_eq!(res["status"], "collapsed", "{res}");
+        ws.persist_all().unwrap();
+    }
+    let expected_root = ws.repo.graph.merkle_root_hex();
+    drop(ws);
+
+    let latest_manifest = json_file(&root.join(".ket/checkpoints/latest.json"));
+    assert_eq!(latest_manifest["baseCheckpoint"], json!("genesis"));
+    assert_eq!(latest_manifest["deltaPacks"], json!(["F1", "F2"]));
+
+    ket(&root, &["fsck"], true);
+
+    let f2_pack = root.join(".ket/checkpoints/F2.pack");
+    let orig_f2 = fs::read(&f2_pack).unwrap();
+    fs::write(&f2_pack, b"broken-delta").unwrap();
+    assert!(ket(&root, &["fsck"], false).contains("delta pack"));
+    ket(&root, &["fsck", "--repair"], true);
+    assert_eq!(fs::read(&f2_pack).unwrap(), orig_f2);
+    ket(&root, &["fsck"], true);
+
+    for rel in [
+        ".ket/checkpoints/F1.pack",
+        ".ket/checkpoints/F2.pack",
+        ".ket/checkpoints/latest.pack",
+        ".ket/checkpoints/latest.json",
+    ] {
+        let p = root.join(rel);
+        let raw = fs::read_to_string(&p).unwrap();
+        let legacy = raw.replace("\"schemaVersion\":1,", "");
+        assert_ne!(legacy, raw, "{rel}");
+        fs::write(&p, legacy).unwrap();
+    }
+    ket(&root, &["migrate"], true);
+    ket(&root, &["fsck"], true);
+
+    let reopened = KetWorkspaceServer::new(&root, None, McpProfile::Full)
+        .unwrap()
+        .with_key_home(tmp.path().join("ket-home"));
+    assert_eq!(reopened.repo.graph.merkle_root_hex(), expected_root);
+}

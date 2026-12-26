@@ -15,9 +15,12 @@ use ket_crypto::schema;
 use ket_lang::{asset_bytes, asset_node, binary_asset_digest};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha384, Sha512};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+
+/// Maximum delta packs chained onto a base checkpoint pack before automatic compaction.
+pub const DEFAULT_MAX_DELTA_CHAIN_LEN: usize = 32;
 
 /// Compact indexed header stored inside a [`FrontierCheckpoint`] so tooling can resolve
 /// symbol names, modules, and contract hashes without hydrating full node bodies.
@@ -47,6 +50,15 @@ pub struct FrontierCheckpoint {
     /// Binds this checkpoint to the verified historical prefix cache stored in `latest.prefix`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefix_cache_sha512: Option<String>,
+    /// Optional base checkpoint label when this manifest stores a delta over a full base pack.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_checkpoint: Option<String>,
+    /// Ordered delta pack labels to apply on top of `base_checkpoint`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delta_packs: Vec<String>,
+    /// Node IDs removed since `base_checkpoint` when stored in compact delta manifest form.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_node_ids: Vec<NodeId>,
     pub node_headers: BTreeMap<NodeId, NodeHeader>,
 }
 
@@ -201,14 +213,32 @@ impl CheckpointPrefixCache {
 }
 
 /// Compact single-file sequential snapshot pack avoiding `O(N)` per-blob file opens on hydration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CheckpointPack {
     pub(crate) merkle_root_hex: String,
     pub(crate) nodes: Vec<SemanticNode>,
 }
 
-/// Statistics returned after writing an incremental Frontier checkpoint.
+/// Append-only incremental delta pack storing only the `k` upserted and removed nodes
+/// between `base_merkle_root_hex` and `merkle_root_hex`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckpointDeltaPack {
+    pub base_merkle_root_hex: String,
+    pub merkle_root_hex: String,
+    pub upserted: Vec<SemanticNode>,
+    pub removed: Vec<NodeId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum StoredCheckpointPack {
+    Full(CheckpointPack),
+    Delta(CheckpointDeltaPack),
+}
+
+/// Statistics returned after writing a Frontier checkpoint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CheckpointWriteStats {
@@ -216,6 +246,23 @@ pub struct CheckpointWriteStats {
     pub new_blobs_written: usize,
     pub deduplicated_blobs: usize,
     pub merkle_root_hex: String,
+    #[serde(default)]
+    pub is_delta: bool,
+    #[serde(default)]
+    pub delta_chain_len: usize,
+    #[serde(default)]
+    pub bytes_written: usize,
+}
+
+pub(crate) fn validate_checkpoint_label(label: &str) -> Result<(), String> {
+    if label.is_empty()
+        || !label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err("Invalid checkpoint name".into());
+    }
+    Ok(())
 }
 
 /// Content-addressed `.ket/objects/` and `.ket/checkpoints/` store.
@@ -294,11 +341,21 @@ impl ContentObjectStore {
         &self,
         node: &SemanticNode,
     ) -> Result<(String, bool), String> {
+        let (hash, is_new, _) = self.put_node_blob_with_bytes_locked(node)?;
+        Ok((hash, is_new))
+    }
+
+    fn put_node_blob_with_bytes_locked(
+        &self,
+        node: &SemanticNode,
+    ) -> Result<(String, bool, usize), String> {
+        let mut bytes_written = 0usize;
         if let Some(hash) = binary_asset_digest(node) {
             let bytes = asset_bytes(node)?;
             let path = self.blob_path(hash).with_extension("bin");
             if !path.exists() {
                 write_atomic(&path, &bytes)?;
+                bytes_written += bytes.len();
             }
         }
         let bytes = serde_json::to_vec(&Self::stored_node(node)).map_err(|e| e.to_string())?;
@@ -307,10 +364,11 @@ impl ContentObjectStore {
         let hash = hex::encode(h.finalize());
         let path = self.blob_path(&hash);
         if path.exists() {
-            return Ok((hash, false));
+            return Ok((hash, false, bytes_written));
         }
         write_atomic(&path, &bytes)?;
-        Ok((hash, true))
+        bytes_written += bytes.len();
+        Ok((hash, true, bytes_written))
     }
 
     /// Demand-driven read of a single `SemanticNode` blob by its `SHA-384` content hash.
@@ -328,26 +386,92 @@ impl ContentObjectStore {
         self.hydrate_asset(node)
     }
 
+    fn try_read_stored_pack(
+        &self,
+        pack_name: &str,
+    ) -> Result<Option<StoredCheckpointPack>, String> {
+        validate_checkpoint_label(pack_name)?;
+        let path = self.checkpoints_dir.join(format!("{pack_name}.pack"));
+        if !path.try_exists().map_err(|e| e.to_string())? {
+            return Ok(None);
+        }
+        let raw = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if let Err(e) = schema::current(&raw) {
+            if e.is_data() {
+                return Err(format!("{}: {e}", path.display()));
+            }
+            return Ok(None);
+        }
+        Ok(serde_json::from_slice::<StoredCheckpointPack>(&raw).ok())
+    }
+
     fn try_read_pack(
         &self,
         pack_name: &str,
         expected_merkle_root: &str,
     ) -> Result<Option<Vec<SemanticNode>>, String> {
-        if !pack_name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-        {
-            return Err("Invalid checkpoint name".into());
-        }
-        let path = self.checkpoints_dir.join(format!("{pack_name}.pack"));
-        if !path.try_exists().map_err(|e| e.to_string())? {
+        let Some(StoredCheckpointPack::Full(pack)) = self.try_read_stored_pack(pack_name)? else {
             return Ok(None);
-        }
-        let pack: CheckpointPack = schema::read(&path)?;
+        };
         Ok((pack.merkle_root_hex == expected_merkle_root).then_some(pack.nodes))
     }
 
-    /// Write an incremental Frontier checkpoint, deduplicating unchanged blobs and writing a
+    fn try_read_delta_chain(
+        &self,
+        base_label: &str,
+        delta_packs: &[String],
+        frontier_id: &str,
+        expected_merkle_root: &str,
+    ) -> Result<Option<Vec<SemanticNode>>, String> {
+        let base_stored = self.try_read_stored_pack(base_label)?;
+        let mut loaded_deltas = Vec::with_capacity(delta_packs.len());
+        for (idx, label) in delta_packs.iter().enumerate() {
+            let mut stored = self.try_read_stored_pack(label)?;
+            if stored.is_none() && idx + 1 == delta_packs.len() && label == frontier_id {
+                stored = self.try_read_stored_pack("latest")?;
+            }
+            loaded_deltas.push(stored);
+        }
+        let Some(StoredCheckpointPack::Full(base_pack)) = base_stored else {
+            return Ok(None);
+        };
+        let mut cur_root = base_pack.merkle_root_hex;
+        let mut delta_map: HashMap<NodeId, Option<SemanticNode>> = HashMap::new();
+        for stored in loaded_deltas {
+            let Some(StoredCheckpointPack::Delta(delta)) = stored else {
+                return Ok(None);
+            };
+            if delta.base_merkle_root_hex != cur_root {
+                return Ok(None);
+            }
+            cur_root = delta.merkle_root_hex;
+            for id in delta.removed {
+                delta_map.insert(id, None);
+            }
+            for node in delta.upserted {
+                delta_map.insert(node.id.clone(), Some(node));
+            }
+        }
+        if cur_root != expected_merkle_root {
+            return Ok(None);
+        }
+        let mut merged = Vec::with_capacity(base_pack.nodes.len() + delta_map.len());
+        for node in base_pack.nodes {
+            match delta_map.remove(&node.id) {
+                Some(Some(updated)) => merged.push(updated),
+                Some(None) => {}
+                None => merged.push(node),
+            }
+        }
+        for (_, entry) in delta_map {
+            if let Some(added) = entry {
+                merged.push(added);
+            }
+        }
+        Ok(Some(merged))
+    }
+
+    /// Write a full Frontier checkpoint, deduplicating unchanged blobs and writing a
     /// single-file sequential pack for `O(1)`-file-open cold hydration.
     pub fn write_checkpoint(
         &self,
@@ -365,6 +489,63 @@ impl ContentObjectStore {
             graph,
             None,
             None,
+        )
+    }
+
+    /// Write an `O(k log N)` incremental delta-packed Frontier checkpoint relative to
+    /// `(prev_graph, prev_checkpoint_label, prev_checkpoint)`, automatically compacting
+    /// into a fresh full base pack when the delta chain length or cumulative changed
+    /// nodes exceeds bounded thresholds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_incremental_checkpoint(
+        &self,
+        frontier_id: &str,
+        frontier_index: usize,
+        log_entry_count: usize,
+        prev_graph: &SemanticGraph,
+        prev_checkpoint_label: &str,
+        prev_checkpoint: &FrontierCheckpoint,
+        graph: &SemanticGraph,
+    ) -> Result<(CheckpointWriteStats, FrontierCheckpoint), String> {
+        let _lock = WorkspaceLock::acquire(&self.root)?;
+        self.write_checkpoint_delta_locked(
+            None,
+            frontier_id,
+            frontier_index,
+            log_entry_count,
+            graph,
+            None,
+            None,
+            Some((prev_graph, prev_checkpoint_label, prev_checkpoint)),
+            DEFAULT_MAX_DELTA_CHAIN_LEN,
+        )
+    }
+
+    /// Write an incremental delta-packed Frontier checkpoint with an explicit compaction
+    /// chain limit (useful for testing automatic compaction).
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_incremental_checkpoint_with_limit(
+        &self,
+        frontier_id: &str,
+        frontier_index: usize,
+        log_entry_count: usize,
+        prev_graph: &SemanticGraph,
+        prev_checkpoint_label: &str,
+        prev_checkpoint: &FrontierCheckpoint,
+        graph: &SemanticGraph,
+        max_delta_chain_len: usize,
+    ) -> Result<(CheckpointWriteStats, FrontierCheckpoint), String> {
+        let _lock = WorkspaceLock::acquire(&self.root)?;
+        self.write_checkpoint_delta_locked(
+            None,
+            frontier_id,
+            frontier_index,
+            log_entry_count,
+            graph,
+            None,
+            None,
+            Some((prev_graph, prev_checkpoint_label, prev_checkpoint)),
+            max_delta_chain_len,
         )
     }
 
@@ -403,12 +584,171 @@ impl ContentObjectStore {
         history_hash: Option<String>,
         prefix_cache: Option<&CheckpointPrefixCache>,
     ) -> Result<CheckpointWriteStats, String> {
+        let (stats, _) = self.write_checkpoint_delta_locked(
+            name,
+            frontier_id,
+            frontier_index,
+            log_entry_count,
+            graph,
+            history_hash,
+            prefix_cache,
+            None,
+            DEFAULT_MAX_DELTA_CHAIN_LEN,
+        )?;
+        Ok(stats)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn write_checkpoint_delta_locked(
+        &self,
+        name: Option<&str>,
+        frontier_id: &str,
+        frontier_index: usize,
+        log_entry_count: usize,
+        graph: &SemanticGraph,
+        history_hash: Option<String>,
+        prefix_cache: Option<&CheckpointPrefixCache>,
+        prev: Option<(&SemanticGraph, &str, &FrontierCheckpoint)>,
+        max_delta_chain_len: usize,
+    ) -> Result<(CheckpointWriteStats, FrontierCheckpoint), String> {
+        let merkle_root_hex = graph.merkle_root_hex();
+        let prefix_encoded = if name.is_none() {
+            prefix_cache.map(schema::encode).transpose()?
+        } else {
+            None
+        };
+        let prefix_cache_sha512 = prefix_encoded
+            .as_ref()
+            .map(|encoded| hex::encode(Sha512::digest(encoded.as_bytes())));
+
+        if name.is_none() && max_delta_chain_len > 0 {
+            if let Some((prev_graph, prev_label, prev_cp)) = prev {
+                let (base_label, prev_deltas) = if let Some(base) = &prev_cp.base_checkpoint {
+                    (base.clone(), prev_cp.delta_packs.clone())
+                } else {
+                    (prev_label.to_string(), Vec::new())
+                };
+                let base_manifest_ok =
+                    self.checkpoints_dir.join(format!("{base_label}.json")).is_file();
+                let base_pack_ok =
+                    self.checkpoints_dir.join(format!("{base_label}.pack")).is_file();
+                let label_fresh = base_label != frontier_id
+                    && !prev_deltas.iter().any(|d| d == frontier_id)
+                    && validate_checkpoint_label(&base_label).is_ok()
+                    && validate_checkpoint_label(frontier_id).is_ok();
+                let prev_matches = prev_graph.merkle_root_hex() == prev_cp.merkle_root_hex;
+                let chain_within_limit = prev_deltas.len() < max_delta_chain_len;
+
+                if base_manifest_ok
+                    && base_pack_ok
+                    && label_fresh
+                    && prev_matches
+                    && chain_within_limit
+                {
+                    let changed_ids = prev_graph.diff_node_ids(graph);
+                    let mut delta_headers = if prev_cp.base_checkpoint.is_some() {
+                        prev_cp.node_headers.clone()
+                    } else {
+                        BTreeMap::new()
+                    };
+                    let mut delta_removed: BTreeSet<NodeId> =
+                        if prev_cp.base_checkpoint.is_some() {
+                            prev_cp.removed_node_ids.iter().cloned().collect()
+                        } else {
+                            BTreeSet::new()
+                        };
+                    let est_cumulative =
+                        delta_headers.len() + delta_removed.len() + changed_ids.len();
+                    if est_cumulative * 4 < graph.nodes.len() {
+                        let mut new_blobs_written = 0usize;
+                        let mut bytes_written = 0usize;
+                        let mut upserted = Vec::with_capacity(changed_ids.len());
+                        let mut removed = Vec::new();
+                        for id in &changed_ids {
+                            if let Some(node) = graph.get_node(id) {
+                                let (blob_hash, is_new, blob_bytes) =
+                                    self.put_node_blob_with_bytes_locked(node)?;
+                                if is_new {
+                                    new_blobs_written += 1;
+                                }
+                                bytes_written += blob_bytes;
+                                delta_removed.remove(id);
+                                delta_headers.insert(
+                                    node.id.clone(),
+                                    NodeHeader {
+                                        id: node.id.clone(),
+                                        module: node.module.clone(),
+                                        name: node.name.clone(),
+                                        kind: node.kind.clone(),
+                                        language: node.language.clone(),
+                                        contract_hash: hash_contract(&node.contract),
+                                        blob_hash,
+                                    },
+                                );
+                                upserted.push(Self::stored_node(node));
+                            } else {
+                                delta_headers.remove(id);
+                                delta_removed.insert(id.clone());
+                                removed.push(id.clone());
+                            }
+                        }
+
+                        let mut delta_packs = prev_deltas;
+                        delta_packs.push(frontier_id.to_string());
+                        let delta_chain_len = delta_packs.len();
+                        let delta_pack = CheckpointDeltaPack {
+                            base_merkle_root_hex: prev_graph.merkle_root_hex(),
+                            merkle_root_hex: merkle_root_hex.clone(),
+                            upserted,
+                            removed,
+                        };
+                        let pack_encoded = schema::encode(&delta_pack)?;
+                        let checkpoint = FrontierCheckpoint {
+                            frontier_id: frontier_id.to_string(),
+                            frontier_index,
+                            merkle_root_hex: merkle_root_hex.clone(),
+                            log_entry_count,
+                            history_hash,
+                            prefix_cache_sha512,
+                            base_checkpoint: Some(base_label),
+                            delta_packs,
+                            removed_node_ids: delta_removed.into_iter().collect(),
+                            node_headers: delta_headers,
+                        };
+                        let encoded = schema::encode(&checkpoint)?;
+                        bytes_written += self.publish_checkpoint_files(
+                            None,
+                            frontier_id,
+                            &encoded,
+                            &pack_encoded,
+                            prefix_encoded.as_deref(),
+                        )?;
+                        let stats = CheckpointWriteStats {
+                            total_nodes: graph.nodes.len(),
+                            new_blobs_written,
+                            deduplicated_blobs: graph
+                                .nodes
+                                .len()
+                                .saturating_sub(new_blobs_written),
+                            merkle_root_hex,
+                            is_delta: true,
+                            delta_chain_len,
+                            bytes_written,
+                        };
+                        return Ok((stats, checkpoint));
+                    }
+                }
+            }
+        }
+
         let mut node_headers = BTreeMap::new();
         let mut new_blobs_written = 0usize;
         let mut deduplicated_blobs = 0usize;
+        let mut bytes_written = 0usize;
 
         for node in graph.nodes.values() {
-            let (blob_hash, is_new) = self.put_node_blob_locked(node)?;
+            let (blob_hash, is_new, blob_bytes) = self.put_node_blob_with_bytes_locked(node)?;
+            bytes_written += blob_bytes;
             if is_new {
                 new_blobs_written += 1;
             } else {
@@ -428,15 +768,6 @@ impl ContentObjectStore {
             );
         }
 
-        let merkle_root_hex = graph.merkle_root_hex();
-        let prefix_encoded = if name.is_none() {
-            prefix_cache.map(schema::encode).transpose()?
-        } else {
-            None
-        };
-        let prefix_cache_sha512 = prefix_encoded
-            .as_ref()
-            .map(|encoded| hex::encode(Sha512::digest(encoded.as_bytes())));
         let checkpoint = FrontierCheckpoint {
             frontier_id: frontier_id.to_string(),
             frontier_index,
@@ -445,13 +776,47 @@ impl ContentObjectStore {
             node_headers,
             history_hash,
             prefix_cache_sha512,
+            base_checkpoint: None,
+            delta_packs: Vec::new(),
+            removed_node_ids: Vec::new(),
         };
         let encoded = schema::encode(&checkpoint)?;
         let pack = schema::encode(&CheckpointPack {
             merkle_root_hex: merkle_root_hex.clone(),
             nodes: graph.nodes.values().map(Self::stored_node).collect(),
         })?;
-        let publish = |label: &str| -> Result<(), String> {
+        bytes_written += self.publish_checkpoint_files(
+            name,
+            frontier_id,
+            &encoded,
+            &pack,
+            prefix_encoded.as_deref(),
+        )?;
+
+        Ok((
+            CheckpointWriteStats {
+                total_nodes: graph.nodes.len(),
+                new_blobs_written,
+                deduplicated_blobs,
+                merkle_root_hex,
+                is_delta: false,
+                delta_chain_len: 0,
+                bytes_written,
+            },
+            checkpoint,
+        ))
+    }
+
+    fn publish_checkpoint_files(
+        &self,
+        name: Option<&str>,
+        frontier_id: &str,
+        encoded_manifest: &str,
+        encoded_pack: &str,
+        prefix_encoded: Option<&str>,
+    ) -> Result<usize, String> {
+        let mut bytes_written = 0usize;
+        let publish = |label: &str| -> Result<usize, String> {
             let manifest = self.checkpoints_dir.join(format!("{label}.json"));
             let archive = self.checkpoints_dir.join(format!("{label}.pack"));
             for path in [&manifest, &archive] {
@@ -460,31 +825,27 @@ impl ContentObjectStore {
                     schema::current(&raw).map_err(|e| format!("{}: {e}", path.display()))?;
                 }
             }
-            write_atomic(&archive, pack.as_bytes())?;
-            write_atomic(&manifest, encoded.as_bytes())
+            write_atomic(&archive, encoded_pack.as_bytes())?;
+            write_atomic(&manifest, encoded_manifest.as_bytes())?;
+            Ok(encoded_pack.len() + encoded_manifest.len())
         };
-        publish(name.unwrap_or(frontier_id))?;
+        bytes_written += publish(name.unwrap_or(frontier_id))?;
         if name.is_none() {
             let prefix_path = self.checkpoints_dir.join("latest.prefix");
             if prefix_path.try_exists().map_err(|e| e.to_string())? {
                 let raw = fs::read(&prefix_path).map_err(|e| e.to_string())?;
                 schema::current(&raw).map_err(|e| format!("{}: {e}", prefix_path.display()))?;
             }
-            if let Some(encoded_prefix) = &prefix_encoded {
+            if let Some(encoded_prefix) = prefix_encoded {
                 write_atomic(&prefix_path, encoded_prefix.as_bytes())?;
+                bytes_written += encoded_prefix.len();
             } else if prefix_path.try_exists().map_err(|e| e.to_string())? {
                 fs::remove_file(&prefix_path)
                     .map_err(|e| format!("{}: {e}", prefix_path.display()))?;
             }
-            publish("latest")?;
+            bytes_written += publish("latest")?;
         }
-
-        Ok(CheckpointWriteStats {
-            total_nodes: graph.nodes.len(),
-            new_blobs_written,
-            deduplicated_blobs,
-            merkle_root_hex,
-        })
+        Ok(bytes_written)
     }
 
     /// Validate `latest.prefix`'s `schemaVersion` if the file exists, failing closed on
@@ -533,13 +894,52 @@ impl ContentObjectStore {
         }
     }
 
-    /// Read a named [`FrontierCheckpoint`] manifest without hydrating node bodies.
-    pub fn load_named_checkpoint(&self, name: &str) -> Result<Option<FrontierCheckpoint>, String> {
+    /// Read a raw [`FrontierCheckpoint`] manifest from disk without materializing base headers.
+    pub fn load_raw_checkpoint(&self, name: &str) -> Result<Option<FrontierCheckpoint>, String> {
+        validate_checkpoint_label(name)?;
         let path = self.checkpoints_dir.join(format!("{name}.json"));
         if !path.exists() {
             return Ok(None);
         }
         schema::read(&path).map(Some)
+    }
+
+    /// Resolve the complete `node_headers` map for a full or delta [`FrontierCheckpoint`].
+    pub fn resolve_headers(
+        &self,
+        checkpoint: &FrontierCheckpoint,
+    ) -> Result<BTreeMap<NodeId, NodeHeader>, String> {
+        let Some(base_label) = checkpoint.base_checkpoint.as_deref() else {
+            return Ok(checkpoint.node_headers.clone());
+        };
+        let base = self
+            .load_raw_checkpoint(base_label)?
+            .ok_or_else(|| format!("Missing base checkpoint manifest {base_label}"))?;
+        if base.base_checkpoint.is_some() {
+            return Err(format!(
+                "Nested base checkpoint {base_label} is not allowed"
+            ));
+        }
+        let mut headers = base.node_headers;
+        for id in &checkpoint.removed_node_ids {
+            headers.remove(id);
+        }
+        for (id, header) in &checkpoint.node_headers {
+            headers.insert(id.clone(), header.clone());
+        }
+        Ok(headers)
+    }
+
+    /// Read a named [`FrontierCheckpoint`] manifest without hydrating node bodies.
+    pub fn load_named_checkpoint(&self, name: &str) -> Result<Option<FrontierCheckpoint>, String> {
+        let Some(mut cp) = self.load_raw_checkpoint(name)? else {
+            return Ok(None);
+        };
+        if cp.base_checkpoint.is_some() {
+            cp.node_headers = self.resolve_headers(&cp)?;
+            cp.removed_node_ids.clear();
+        }
+        Ok(Some(cp))
     }
 
     /// Read the latest [`FrontierCheckpoint`] header manifest without hydrating node bodies.
@@ -548,28 +948,48 @@ impl ContentObjectStore {
     }
 
     /// Hydrate a full [`SemanticGraph`] from a [`FrontierCheckpoint`] using a single-file
-    /// sequential pack when available (falling back to `.ket/objects/` blobs) and verify its
-    /// Merkle root.
+    /// sequential pack or base+delta pack chain when available (falling back to `.ket/objects/`
+    /// blobs if any pack or delta is missing or corrupt) and verify its Merkle root.
     pub fn hydrate_graph(&self, checkpoint: &FrontierCheckpoint) -> Result<SemanticGraph, String> {
-        let mut packed_nodes = None;
-        for label in [&*checkpoint.frontier_id, "latest", "genesis"] {
-            packed_nodes = self.try_read_pack(label, &checkpoint.merkle_root_hex)?;
-            if packed_nodes.is_some() {
-                break;
+        let packed_nodes = if let Some(base_label) = checkpoint.base_checkpoint.as_deref() {
+            if checkpoint.delta_packs.is_empty() {
+                None
+            } else {
+                self.try_read_delta_chain(
+                    base_label,
+                    &checkpoint.delta_packs,
+                    &checkpoint.frontier_id,
+                    &checkpoint.merkle_root_hex,
+                )?
+            }
+        } else {
+            let mut found = None;
+            for label in [&*checkpoint.frontier_id, "latest", "genesis"] {
+                found = self.try_read_pack(label, &checkpoint.merkle_root_hex)?;
+                if found.is_some() {
+                    break;
+                }
+            }
+            found
+        };
+
+        if let Some(ns) = packed_nodes {
+            let hydrated = ns
+                .into_iter()
+                .map(|n| self.hydrate_asset(n))
+                .collect::<Result<Vec<_>, _>>()?;
+            let graph = SemanticGraph::new(hydrated);
+            if graph.merkle_root_hex() == checkpoint.merkle_root_hex {
+                return Ok(graph);
             }
         }
-        let nodes = if let Some(ns) = packed_nodes {
-            ns.into_iter()
-                .map(|n| self.hydrate_asset(n))
-                .collect::<Result<Vec<_>, _>>()?
-        } else {
-            let mut loaded = Vec::with_capacity(checkpoint.node_headers.len());
-            for header in checkpoint.node_headers.values() {
-                loaded.push(self.get_node_blob(&header.blob_hash)?);
-            }
-            loaded
-        };
-        let graph = SemanticGraph::new(nodes);
+
+        let headers = self.resolve_headers(checkpoint)?;
+        let mut loaded = Vec::with_capacity(headers.len());
+        for header in headers.values() {
+            loaded.push(self.get_node_blob(&header.blob_hash)?);
+        }
+        let graph = SemanticGraph::new(loaded);
         if graph.merkle_root_hex() != checkpoint.merkle_root_hex {
             return Err(format!(
                 "Checkpoint Merkle root mismatch: expected {}, got {}",
@@ -587,10 +1007,30 @@ impl ContentObjectStore {
         node_ids: &[NodeId],
     ) -> Result<SemanticGraph, String> {
         let mut graph = SemanticGraph::default();
+        let removed: BTreeSet<&str> = checkpoint
+            .removed_node_ids
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let mut unresolved = Vec::new();
         for id in node_ids {
+            if removed.contains(id.as_str()) {
+                continue;
+            }
             if let Some(header) = checkpoint.node_headers.get(id) {
                 let node = self.get_node_blob(&header.blob_hash)?;
                 graph.upsert_node(node);
+            } else if checkpoint.base_checkpoint.is_some() {
+                unresolved.push(id);
+            }
+        }
+        if !unresolved.is_empty() {
+            let headers = self.resolve_headers(checkpoint)?;
+            for id in unresolved {
+                if let Some(header) = headers.get(id) {
+                    let node = self.get_node_blob(&header.blob_hash)?;
+                    graph.upsert_node(node);
+                }
             }
         }
         Ok(graph)

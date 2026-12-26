@@ -11,6 +11,7 @@ pub mod tauri_bridge;
 pub mod ts;
 pub(crate) mod ts_scope;
 mod verification;
+pub mod warm;
 pub mod suites;
 
 pub use python::PythonLanguageAdapter;
@@ -26,6 +27,7 @@ pub use tauri_bridge::{
     extract_tauri_invoke_calls, is_rust_tauri_command_handler, link_tauri_commands,
 };
 pub use ts::{project_asset_nodes, verify_ts_syntax_and_witnesses, TypeScriptLanguageAdapter};
+pub use warm::{WarmVerificationPool, WarmVerifier};
 
 use std::sync::Arc;
 

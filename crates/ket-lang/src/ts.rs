@@ -833,10 +833,19 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
     }
 
     fn project(&self, graph: &SemanticGraph) -> Result<Vec<ProjectedModule>, String> {
+        let modules: BTreeSet<ModuleName> = graph.get_modules().into_iter().collect();
+        self.project_modules(graph, &modules)
+    }
+
+    fn project_modules(
+        &self,
+        graph: &SemanticGraph,
+        modules: &BTreeSet<ModuleName>,
+    ) -> Result<Vec<ProjectedModule>, String> {
         let mut out = Vec::new();
-        for module in graph.get_modules() {
+        for module in modules {
             let raw_nodes: Vec<&SemanticNode> = graph
-                .get_nodes_by_module(&module)
+                .get_nodes_by_module(module)
                 .into_iter()
                 .filter(|n| n.language == "ts" && n.kind != NodeKind::Asset)
                 .collect();
@@ -856,7 +865,7 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
             for n in &ordered {
                 for e in &n.edges {
                     if let Some(target) = graph.get_node(&e.to) {
-                        if target.language == "ts" && target.module != module {
+                        if target.language == "ts" && target.module != *module {
                             let target_fp = target
                                 .file_path
                                 .clone()
@@ -1016,24 +1025,16 @@ pub(crate) fn ts_workspace(
     Ok(workspace)
 }
 
-pub(crate) fn check_typescript(
+pub(crate) fn ensure_ts_configs(
     graph: &SemanticGraph,
-    workspace: &crate::verification::Workspace,
-    projected: &[ProjectedModule],
+    root: &Path,
+    files: &[PathBuf],
     svelte: bool,
-) -> Result<Vec<String>, String> {
-    let files: Vec<_> = projected
-        .iter()
-        .map(|m| {
-            workspace
-                .sources
-                .join(m.file_path.as_deref().unwrap_or(&m.file_name))
-        })
-        .collect();
-    let mut configs = workspace.configs(&files, "tsconfig.json");
+) -> Result<BTreeSet<PathBuf>, String> {
+    let mut configs = crate::verification::configs_in(root, files, "tsconfig.json");
     if configs.is_empty() {
-        let standalone = !workspace.root.join("package.json").exists()
-            && !workspace.root.join("node_modules").exists();
+        let standalone =
+            !root.join("package.json").exists() && !root.join("node_modules").exists();
         if standalone {
             let mut shims = String::new();
             if svelte {
@@ -1049,16 +1050,40 @@ pub(crate) fn check_typescript(
             for spec in builtins {
                 let _ = writeln!(shims, "declare module \"{spec}\";");
             }
+            let shim_path = root.join("__ket_shims__.d.ts");
             if !shims.is_empty() {
-                fs::write(workspace.root.join("__ket_shims__.d.ts"), shims)
-                    .map_err(|e| e.to_string())?;
+                if fs::read_to_string(&shim_path).ok().as_deref() != Some(shims.as_str()) {
+                    fs::write(&shim_path, shims).map_err(|e| e.to_string())?;
+                }
+            } else if shim_path.exists() {
+                let _ = fs::remove_file(&shim_path);
             }
         }
-        let config = workspace.root.join("tsconfig.json");
-        fs::write(&config, r#"{"compilerOptions":{"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext","strict":true,"noEmit":true,"allowImportingTsExtensions":true,"skipLibCheck":true,"jsx":"preserve"}}"#)
-            .map_err(|e| e.to_string())?;
+        let config = root.join("tsconfig.json");
+        let default_cfg = r#"{"compilerOptions":{"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext","strict":true,"noEmit":true,"allowImportingTsExtensions":true,"skipLibCheck":true,"jsx":"preserve"}}"#;
+        if fs::read_to_string(&config).ok().as_deref() != Some(default_cfg) {
+            fs::write(&config, default_cfg).map_err(|e| e.to_string())?;
+        }
         configs.insert(config);
     }
+    Ok(configs)
+}
+
+pub(crate) fn check_typescript(
+    graph: &SemanticGraph,
+    workspace: &crate::verification::Workspace,
+    projected: &[ProjectedModule],
+    svelte: bool,
+) -> Result<Vec<String>, String> {
+    let files: Vec<_> = projected
+        .iter()
+        .map(|m| {
+            workspace
+                .sources
+                .join(m.file_path.as_deref().unwrap_or(&m.file_name))
+        })
+        .collect();
+    let configs = ensure_ts_configs(graph, &workspace.root, &files, svelte)?;
 
     let mut errors = Vec::new();
     for config in configs {
@@ -1113,7 +1138,7 @@ pub(crate) fn check_typescript(
     Ok(errors)
 }
 
-fn check_projected_ts_syntax(projected: &[ProjectedModule]) -> Vec<String> {
+pub(crate) fn check_projected_ts_syntax(projected: &[ProjectedModule]) -> Vec<String> {
     let mut errors = Vec::new();
     for m in projected {
         let fname = m.file_path.as_deref().unwrap_or(&m.file_name);
@@ -1167,6 +1192,25 @@ pub(crate) fn run_ts_witnesses(
     witnesses: &[Witness],
     lang: &str,
 ) -> Result<Vec<WitnessResult>, String> {
+    let module_files: Vec<(ModuleName, String)> = projected
+        .iter()
+        .map(|m| {
+            (
+                m.module_name.clone(),
+                m.file_path.as_deref().unwrap_or(&m.file_name).to_string(),
+            )
+        })
+        .collect();
+    run_ts_witnesses_for_files(graph, tmp_dir, &module_files, witnesses, lang)
+}
+
+pub(crate) fn run_ts_witnesses_for_files(
+    graph: &SemanticGraph,
+    tmp_dir: &Path,
+    module_files: &[(ModuleName, String)],
+    witnesses: &[Witness],
+    lang: &str,
+) -> Result<Vec<WitnessResult>, String> {
     let matching: Vec<&Witness> = witnesses
         .iter()
         .filter(|w| {
@@ -1182,11 +1226,10 @@ pub(crate) fn run_ts_witnesses(
 
     let mut import_lines = Vec::new();
     let mut imported_names = BTreeSet::new();
-    for m in projected {
-        let p = m.file_path.as_deref().unwrap_or(&m.file_name);
-        let rel_path = format!("./{p}");
+    for (module_name, rel) in module_files {
+        let rel_path = format!("./{rel}");
         let mut names = Vec::new();
-        for node in graph.get_nodes_by_module(&m.module_name) {
+        for node in graph.get_nodes_by_module(module_name) {
             if node.language == lang
                 && node.exported
                 && !node.is_default_export
@@ -1216,6 +1259,7 @@ pub(crate) fn run_ts_witnesses(
         fs::write(&harness, format!("{imports_header}\n{code}\n")).map_err(|e| e.to_string())?;
         let harness_str = harness.to_string_lossy().to_string();
         let run = run_sandboxed_witness("node", &[&harness_str], tmp_dir, DEFAULT_WITNESS_TIMEOUT);
+        let _ = fs::remove_file(&harness);
         match run {
             Ok(out) => {
                 let passed = out.success;

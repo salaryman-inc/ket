@@ -854,10 +854,19 @@ impl LanguageAdapter for PythonLanguageAdapter {
     }
 
     fn project(&self, graph: &SemanticGraph) -> Result<Vec<ProjectedModule>, String> {
+        let modules: BTreeSet<ModuleName> = graph.get_modules().into_iter().collect();
+        self.project_modules(graph, &modules)
+    }
+
+    fn project_modules(
+        &self,
+        graph: &SemanticGraph,
+        modules: &BTreeSet<ModuleName>,
+    ) -> Result<Vec<ProjectedModule>, String> {
         let mut out = Vec::new();
-        for module in graph.get_modules() {
+        for module in modules {
             let mut py_nodes: Vec<&SemanticNode> = graph
-                .get_nodes_by_module(&module)
+                .get_nodes_by_module(module)
                 .into_iter()
                 .filter(|n| n.language == "py")
                 .collect();
@@ -887,7 +896,7 @@ impl LanguageAdapter for PythonLanguageAdapter {
                 }
                 for edge in &n.edges {
                     if let Some(target) = graph.get_node(&edge.to) {
-                        if target.language == "py" && target.module != module {
+                        if target.language == "py" && target.module != *module {
                             let py_mod = target.module.replace("__", ".");
                             by_from_mod
                                 .entry(py_mod)
@@ -1105,7 +1114,7 @@ impl LanguageAdapter for PythonLanguageAdapter {
     }
 }
 
-const CHECK_PROJECT_IMPORTS: &str = r"
+pub(crate) const CHECK_PROJECT_IMPORTS: &str = r"
 import ast, importlib.util, os, py_compile, sys, tokenize
 path = sys.argv[1]
 py_compile.compile(path, doraise=True)
@@ -1125,18 +1134,22 @@ for stmt in tree.body:
             raise ModuleNotFoundError(package)
 ";
 
-fn python_interpreter(workspace: &crate::verification::Workspace, file: &Path) -> String {
+pub(crate) fn python_interpreter_in(
+    root: &Path,
+    original: Option<&Path>,
+    file: &Path,
+) -> String {
     if let Ok(custom) = std::env::var("KET_PYTHON_CMD") {
         if !custom.trim().is_empty() {
             return custom.trim().to_owned();
         }
     }
-    if let Some(root) = &workspace.original {
-        for dir in workspace.ancestors(file) {
-            let Ok(relative) = dir.strip_prefix(&workspace.root) else {
+    if let Some(orig) = original {
+        for dir in crate::verification::ancestors_in(root, file) {
+            let Ok(relative) = dir.strip_prefix(root) else {
                 continue;
             };
-            let venv = root.join(relative).join(".venv");
+            let venv = orig.join(relative).join(".venv");
             if venv.is_dir() {
                 for executable in ["Scripts/python.exe", "bin/python", "bin/python3"] {
                     let path = venv.join(executable);
@@ -1153,4 +1166,94 @@ fn python_interpreter(workspace: &crate::verification::Workspace, file: &Path) -
     } else {
         "python3".into()
     }
+}
+
+fn python_interpreter(workspace: &crate::verification::Workspace, file: &Path) -> String {
+    python_interpreter_in(&workspace.root, workspace.original.as_deref(), file)
+}
+
+pub(crate) fn run_python_witnesses(
+    graph: &SemanticGraph,
+    root: &Path,
+    sources: &Path,
+    original: Option<&Path>,
+    module_names: &[ModuleName],
+    default_file: &Path,
+    witnesses: &[Witness],
+) -> Result<Vec<WitnessResult>, String> {
+    let py_witnesses: Vec<&Witness> = witnesses
+        .iter()
+        .filter(|w| {
+            w.target_nodes.is_empty()
+                || w.target_nodes
+                    .iter()
+                    .any(|id| graph.get_node(id).is_some_and(|n| n.language == "py"))
+        })
+        .collect();
+    if py_witnesses.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut import_lines = Vec::new();
+    for module_name in module_names {
+        let py_mod = module_name.replace("__", ".");
+        import_lines.push(format!("from {py_mod} import *"));
+    }
+    let imports_header = format!(
+        "import sys, os\nsys.path.insert(0, os.path.join(os.getcwd(), 'src'))\n{}",
+        import_lines.join("\n")
+    );
+    let mut witness_results = Vec::with_capacity(py_witnesses.len());
+    for (idx, w) in py_witnesses.iter().enumerate() {
+        let code = resolve_template(&w.code, graph, None)?;
+        let harness = sources.join(format!("_ket_witness_{idx}.py"));
+        fs::write(&harness, format!("{imports_header}\n{code}\n")).map_err(|e| e.to_string())?;
+        let harness_str = harness.to_string_lossy().to_string();
+        let target = w
+            .target_nodes
+            .iter()
+            .filter_map(|id| graph.get_node(id))
+            .find(|n| n.language == "py")
+            .and_then(|n| n.file_path.as_ref())
+            .map_or_else(|| default_file.to_path_buf(), |rel| sources.join(rel));
+        let interpreter = python_interpreter_in(root, original, &target);
+        let run = run_sandboxed_witness(
+            &interpreter,
+            &["-B", &harness_str],
+            root,
+            DEFAULT_WITNESS_TIMEOUT,
+        );
+        let _ = fs::remove_file(&harness);
+        match run {
+            Ok(out) => {
+                let passed = out.success;
+                let err = if passed {
+                    None
+                } else {
+                    let combined = format!("{}\n{}", out.stdout, out.stderr)
+                        .trim()
+                        .to_string();
+                    Some(if out.timed_out || combined.is_empty() {
+                        out.status_desc
+                    } else {
+                        combined
+                    })
+                };
+                witness_results.push(WitnessResult {
+                    witness_id: w.id.clone(),
+                    description: w.description.clone(),
+                    passed,
+                    error: err,
+                });
+            }
+            Err(e) => {
+                witness_results.push(WitnessResult {
+                    witness_id: w.id.clone(),
+                    description: w.description.clone(),
+                    passed: false,
+                    error: Some(format!("Python interpreter unavailable (fail-closed): {e}")),
+                });
+            }
+        }
+    }
+    Ok(witness_results)
 }

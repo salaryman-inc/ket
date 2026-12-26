@@ -8,7 +8,9 @@ pub use webhook::{
     HttpPreviewWebhookHook, WebhookConfig,
 };
 
-use crate::object_store::{CheckpointPrefixCache, ContentObjectStore};
+use crate::object_store::{
+    CheckpointPrefixCache, ContentObjectStore, FrontierCheckpoint, DEFAULT_MAX_DELTA_CHAIN_LEN,
+};
 use crate::transaction::{bytes_digest, combine_revision, file_digest, revision, Transaction};
 use crate::write_atomic;
 use ket_core::{
@@ -27,7 +29,7 @@ use ket_crypto::{
 };
 use ket_lang::suites::TestPolicy;
 use ket_lang::{
-    create_default_language_registry, LanguageBindRequest, LanguageRegistry,
+    create_default_language_registry, LanguageBindRequest, LanguageRegistry, WarmVerificationPool,
 };
 pub use probes::{finality_events, run_probe_worker, use_probe_process};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -238,6 +240,13 @@ struct PersistedLogDigest {
     tip_hash: String,
 }
 
+#[derive(Debug, Clone)]
+struct LastCheckpointState {
+    graph: SemanticGraph,
+    label: String,
+    checkpoint: FrontierCheckpoint,
+}
+
 fn read_optional_bytes(path: &Path) -> Result<Option<Vec<u8>>, String> {
     match fs::read(path) {
         Ok(bytes) => Ok(Some(bytes)),
@@ -284,6 +293,8 @@ impl std::fmt::Debug for VerifierHook {
 
 fn run_verifier(
     registry: &LanguageRegistry,
+    warm: &WarmVerificationPool,
+    scope: &str,
     custom: Option<&VerifierHook>,
     graph: &SemanticGraph,
     witnesses: &[Witness],
@@ -291,7 +302,7 @@ fn run_verifier(
     if let Some(hook) = custom {
         return (hook.0)(graph, witnesses);
     }
-    match registry.verify_polyglot_graph(graph, witnesses) {
+    match registry.verify_polyglot_graph_warm(warm, scope, graph, witnesses) {
         Ok(res) => res,
         Err(err) => VerificationResult {
             ok: false,
@@ -309,6 +320,8 @@ fn run_verifier(
 
 struct Checks<'a> {
     registry: &'a LanguageRegistry,
+    warm: &'a WarmVerificationPool,
+    scope: &'a str,
     custom: Option<&'a VerifierHook>,
     tests: &'a TestPolicy,
 }
@@ -337,7 +350,14 @@ impl Checks<'_> {
                 }
             }
         };
-        let mut result = run_verifier(self.registry, self.custom, graph, witnesses);
+        let mut result = run_verifier(
+            self.registry,
+            self.warm,
+            self.scope,
+            self.custom,
+            graph,
+            witnesses,
+        );
         if self.tests.red_to_green && result.ok {
             for w in patches.iter().flat_map(|patch| &patch.witnesses) {
                 if !result
@@ -392,6 +412,8 @@ impl Checks<'_> {
                 }
                 let red = run_verifier(
                     self.registry,
+                    self.warm,
+                    "red_base",
                     self.custom,
                     snapshot,
                     std::slice::from_ref(w),
@@ -474,10 +496,12 @@ pub struct KetWorkspaceServer {
     webhook_max_age_secs: u64,
     persisted_actors: RefCell<BTreeSet<String>>,
     last_persisted_log: RefCell<Option<PersistedLogDigest>>,
+    last_checkpoint: RefCell<Option<LastCheckpointState>>,
     pending_certs: BTreeMap<String, (ShortLivedCert, String)>,
     disk_revision: Cell<Option<[u8; 64]>>,
     patch_counter: usize,
     pub(crate) read_tracking: ReadTracking,
+    warm_verifiers: WarmVerificationPool,
     custom_verifier: Option<VerifierHook>,
     key_home_override: Option<PathBuf>,
     key_id: Option<String>,
@@ -550,19 +574,28 @@ impl KetWorkspaceServer {
         timings.revision_us = elapsed_us(rev_start);
 
         let cp_start = Instant::now();
-        let genesis_graph = if let Some(genesis_cp) = object_store.load_named_checkpoint("genesis")?
-        {
-            object_store
-                .hydrate_graph(&genesis_cp)?
-                .with_project_root(&source_dir)
-        } else {
-            let ingested = registry.ingest_polyglot_repo(&source_dir)?;
-            object_store.write_checkpoint_locked(
-                Some("genesis"), "F0", 0, 0, &ingested.graph, None, None,
-            )?;
-            ingested.graph
-        };
-        let latest_cp = object_store.load_latest_checkpoint()?;
+        let (genesis_graph, genesis_cp) =
+            if let Some(genesis_cp) = object_store.load_raw_checkpoint("genesis")? {
+                let graph = object_store
+                    .hydrate_graph(&genesis_cp)?
+                    .with_project_root(&source_dir);
+                (graph, genesis_cp)
+            } else {
+                let ingested = registry.ingest_polyglot_repo(&source_dir)?;
+                let (_, genesis_cp) = object_store.write_checkpoint_delta_locked(
+                    Some("genesis"),
+                    "F0",
+                    0,
+                    0,
+                    &ingested.graph,
+                    None,
+                    None,
+                    None,
+                    DEFAULT_MAX_DELTA_CHAIN_LEN,
+                )?;
+                (ingested.graph, genesis_cp)
+            };
+        let latest_cp = object_store.load_raw_checkpoint("latest")?;
         timings.checkpoint_hydrate_us = elapsed_us(cp_start);
 
         let empty_excised = BTreeSet::new();
@@ -656,6 +689,7 @@ impl KetWorkspaceServer {
         timings.revision_us += elapsed_us(rev_combine_start);
 
         let repo = KetRepo::new(genesis_graph.clone(), vec![]);
+        let genesis_graph_for_cp = genesis_graph.clone();
         let mut envs = EnvironmentManager::new(genesis_graph.clone());
         let webhook_urls = Arc::new(Mutex::new(Vec::new()));
         let webhook_secrets = Arc::new(Mutex::new(BTreeMap::new()));
@@ -698,10 +732,16 @@ impl KetWorkspaceServer {
                 .unwrap_or(DEFAULT_WEBHOOK_MAX_AGE_SECS),
             persisted_actors: RefCell::default(),
             last_persisted_log: RefCell::default(),
+            last_checkpoint: RefCell::new(Some(LastCheckpointState {
+                graph: genesis_graph_for_cp,
+                label: "genesis".to_string(),
+                checkpoint: genesis_cp,
+            })),
             pending_certs: BTreeMap::new(),
             disk_revision: Cell::new(Some(disk_rev)),
             patch_counter: 0,
             read_tracking: ReadTracking::default(),
+            warm_verifiers: WarmVerificationPool::new(),
             custom_verifier: None,
             key_home_override: None,
             key_id: None,
@@ -735,6 +775,12 @@ impl KetWorkspaceServer {
                 server.repo.last_writer_by_node = last_writer_by_node;
                 server.repo.registered_witnesses = registered_witnesses;
                 server.checkpoint_replayed_from = cp.log_entry_count;
+                let cp_label = cp.frontier_id.clone();
+                server.last_checkpoint.replace(Some(LastCheckpointState {
+                    graph: server.repo.graph.clone(),
+                    label: cp_label,
+                    checkpoint: cp,
+                }));
             } else if cp.history_hash.as_ref() == Some(&server.history_hash(cp.log_entry_count)) {
                 let hydrate_start = Instant::now();
                 server.repo.graph = server
@@ -745,8 +791,15 @@ impl KetWorkspaceServer {
                 server.repo.frontier_index = cp.frontier_index;
                 server.repo.record_current_snapshot();
                 server.checkpoint_replayed_from = cp.log_entry_count;
+                let cp_log_count = cp.log_entry_count;
+                let cp_label = cp.frontier_id.clone();
+                server.last_checkpoint.replace(Some(LastCheckpointState {
+                    graph: server.repo.graph.clone(),
+                    label: cp_label,
+                    checkpoint: cp,
+                }));
                 let dag_start = Instant::now();
-                server.hydrate_dag_from_log(cp.log_entry_count);
+                server.hydrate_dag_from_log(cp_log_count);
                 timings.dag_restore_us = elapsed_us(dag_start);
             }
         }
@@ -857,6 +910,8 @@ impl KetWorkspaceServer {
     pub fn verify_graph(&self, graph: &SemanticGraph, witnesses: &[Witness]) -> VerificationResult {
         Checks {
             registry: &self.registry,
+            warm: &self.warm_verifiers,
+            scope: "repo",
             custom: self.custom_verifier.as_ref(),
             tests: &self.tests,
         }
@@ -913,6 +968,8 @@ impl KetWorkspaceServer {
         };
         let mut result = run_verifier(
             &self.registry,
+            &self.warm_verifiers,
+            "env",
             self.custom_verifier.as_ref(),
             &candidate_graph,
             &affected,
@@ -952,6 +1009,8 @@ impl KetWorkspaceServer {
         }
         let checks = Checks {
             registry: &self.registry,
+            warm: &self.warm_verifiers,
+            scope: "repo",
             custom: self.custom_verifier.as_ref(),
             tests: &self.tests,
         };
@@ -1536,6 +1595,7 @@ impl KetWorkspaceServer {
                 fresh.add_deploy_webhook_with_secret(url, secret);
             }
             fresh.webhook_max_age_secs = self.webhook_max_age_secs;
+            fresh.warm_verifiers = std::mem::take(&mut self.warm_verifiers);
             fresh.custom_verifier = self.custom_verifier.take();
             fresh.key_home_override = self.key_home_override.take();
             fresh.read_tracking = std::mem::take(&mut self.read_tracking);
@@ -1699,15 +1759,27 @@ impl KetWorkspaceServer {
         } else {
             None
         };
-        self.object_store.write_checkpoint_locked(
+        let frontier_id = self.repo.frontier_id();
+        let prev_state = self.last_checkpoint.borrow().clone();
+        let prev_ref = prev_state
+            .as_ref()
+            .map(|s| (&s.graph, s.label.as_str(), &s.checkpoint));
+        let (_, written_cp) = self.object_store.write_checkpoint_delta_locked(
             None,
-            &self.repo.frontier_id(),
+            &frontier_id,
             self.repo.frontier_index,
             count,
             &self.repo.graph,
             Some(history_hash),
             prefix_cache.as_ref(),
+            prev_ref,
+            DEFAULT_MAX_DELTA_CHAIN_LEN,
         )?;
+        self.last_checkpoint.replace(Some(LastCheckpointState {
+            graph: self.repo.graph.clone(),
+            label: frontier_id,
+            checkpoint: written_cp,
+        }));
         Ok(())
     }
 
@@ -2205,6 +2277,8 @@ impl KetWorkspaceServer {
                         .select_witnesses_for_patches(&dry_res.graph, std::slice::from_ref(&dry_patch));
                     let checks = Checks {
                         registry: &self.registry,
+                        warm: &self.warm_verifiers,
+                        scope: "repo",
                         custom: self.custom_verifier.as_ref(),
                         tests: &self.tests,
                     };

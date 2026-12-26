@@ -222,10 +222,13 @@ pub fn push(ws: &KetWorkspaceServer, remote: &Path) -> Result<Transfer> {
         .object_store
         .load_named_checkpoint("genesis")?
         .ok_or("missing genesis")?;
-    let checkpoint = ws
+    let mut checkpoint = ws
         .object_store
         .load_latest_checkpoint()?
         .ok_or("missing checkpoint")?;
+    checkpoint.base_checkpoint = None;
+    checkpoint.delta_packs.clear();
+    checkpoint.removed_node_ids.clear();
     let audit = ws
         .log
         .entries
