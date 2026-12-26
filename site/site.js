@@ -89,3 +89,101 @@ for (const block of document.querySelectorAll("pre")) {
   };
   block.append(button);
 }
+
+// Illustrative traces only. No signing keys, daemon or project commands are used.
+const scenarios = {
+  verification: [
+    [
+      ["Reject $501 on base", "Fails", "expected"],
+      ["Reject $501 with fix", "Passes", "ok"],
+      ["Integration probe", "Passes", "ok"],
+      "Settled. The test reproduced the bug, the fix corrected it and the background check passed.",
+    ],
+    [
+      ["Accept $100 on base", "Passes", "bad"],
+      ["Accept $100 with fix", "Passes", "ok"],
+      ["Integration probe", "Skipped", "off"],
+      "Blocked. Both versions accept $100. This test tells us nothing about the $500 limit.",
+    ],
+    [
+      ["Red-to-green check", "Passes", "ok"],
+      ["Payment fix", "Tentative", "expected"],
+      ["Integration probe", "Failed", "bad"],
+      "Rolled back. A nonzero exit removes the fix. ket replays unrelated work and drops later tentative changes only if they can’t replay.",
+    ],
+    [
+      ["Red-to-green check", "Passes", "ok"],
+      ["Payment fix", "Tentative", "expected"],
+      ["Integration probe", "Timed out", "expected"],
+      "Still tentative. A timeout or missing executable leaves the result unknown. ket retries when the workspace next opens with trusted runners.",
+    ],
+  ],
+  permissions: [
+    [
+      ["Pricing agent", "Signed", "ok"],
+      ["Edit pricing", "In scope", "ok"],
+      ["New database access", "None", "ok"],
+      "Authorized. The rounding fix can proceed to verification without a second signature.",
+    ],
+    [
+      ["Edit pricing", "In scope", "ok"],
+      ["Add database write", "Review", "expected"],
+      ["Author co-signs", "Denied", "bad"],
+      "Blocked. Even an agent that can review other patches cannot approve its own escalation.",
+    ],
+    [
+      ["Edit pricing", "In scope", "ok"],
+      ["Add database write", "Review", "expected"],
+      ["Database reviewer", "Co-signed", "ok"],
+      "Authorized. A different signer with canApproveEffects and scope over pricing approves this change. The agent’s standing permissions stay the same.",
+    ],
+    [
+      ["Pricing agent", "Signed", "ok"],
+      ["Edit login in auth", "Denied", "bad"],
+      ["Reviewer approval", "Insufficient", "off"],
+      "Blocked. The author can only edit pricing. A second signature cannot grant access to the auth module.",
+    ],
+  ],
+  recovery: [
+    [
+      ["A · Change fee()", "Landed", "ok"],
+      ["B · Use fee() in total()", "Landed", "ok"],
+      ["C · Fix receipt typo", "Landed", "ok"],
+      "Agent A’s key is compromised. B built on A’s fee calculation. C edited independent text.",
+    ],
+    [
+      ["A · Change fee()", "Compromised", "bad"],
+      ["B · Use fee() in total()", "Depends on A", "expected"],
+      ["C · Fix receipt typo", "Independent", "ok"],
+      "The patch history connects B to A through a recorded read of fee(). C has no dependency on either patch.",
+    ],
+    [
+      ["A · Change fee()", "Removed", "bad"],
+      ["B · Use fee() in total()", "Removed", "bad"],
+      ["C · Fix receipt typo", "Replayed", "ok"],
+      "The original fee calculation returns. B’s dependent change is gone, and the receipt still has C’s correction.",
+    ],
+  ],
+};
+
+for (const panel of document.querySelectorAll(".experiment")) {
+  const buttons = panel.querySelectorAll("button");
+  const trace = panel.querySelector(".trace");
+  function select(index) {
+    buttons.forEach((button, i) => button.setAttribute("aria-pressed", String(i === index)));
+    const example = scenarios[panel.id][index];
+    const rows = example.slice(0, -1).map(([label, status, tone]) => {
+      const row = document.createElement("div");
+      row.className = tone;
+      const value = document.createElement("strong");
+      value.textContent = status;
+      row.append(label, value);
+      return row;
+    });
+    const outcome = document.createElement("p");
+    outcome.textContent = example.at(-1);
+    trace.replaceChildren(...rows, outcome);
+  }
+  buttons.forEach((button, index) => button.addEventListener("click", () => select(index)));
+  select(0);
+}
