@@ -1,0 +1,71 @@
+# Ket North Star Vision
+
+> **Thesis:** Stop retrofitting 2005 file-and-branch version control onto fleets of autonomous coding agents. Make the repository a **live, verified, post-quantum-signed semantic graph** where independent edits commute mathematically, real conflicts isolate into witness-guided superpositions, any workflow can be safely delegated to permissioned agents, and software evolves continuously from first edit to production.
+
+This document lays out the **North Star architecture** Ket is building toward — combining the original paradigm-shift vision, what is already working in the Rust + Lean 4 engine today, and the roadmap tracked in open GitHub issues.
+
+---
+
+## 1. The Four Shifts That Define the North Star
+
+Git was designed in 2005 for humans mailing text diffs on a mailing list. When dozens of autonomous agents and humans build software together at high velocity, four foundational shifts unlock an order-of-magnitude leap in safety and throughput:
+
+1. **From text files to a lossless semantic graph:** Code lives as stable-ID functions, types, polyglot resources, and typed edges. Files, imports, and formatting are lossless projections — never a source of false merge conflicts.
+2. **From 3-way line diffs to algebraic patches and first-class superpositions:** Independent edits commute mathematically in milliseconds. True collisions on the same symbol become typed `A ⊕ B` superpositions that never block unrelated work and collapse through witness-guided synthesis that preserves *both* sides' guarantees.
+3. **From branches and serial merge queues to continuous verified Frontiers & live Lenses:** Every green connected component advances in parallel, breaking cross-module refactors land atomically as entangled components, and previews rebase and compose automatically over live production.
+4. **From spoofable branch permissions and human bottlenecks to cryptographic capability delegation:** Every principal — human, coding agent, reviewer agent, security agent, release agent, or orchestrator — authenticates with post-quantum `ML-DSA-87` keys or attenuated short-lived certificates. Security is enforced by **least-privilege capabilities** and **separation of duties (`approver != author`)**, so *as little as possible depends on a human in the loop* while remaining provably fail-closed and surgically reversible.
+
+---
+
+## 2. Today vs. North Star
+
+| Pillar | Working Today | North Star Target (Open Issues) |
+| --- | --- | --- |
+| **Syntax & Projection** | Native `oxc_parser` TS/TSX (+ scope-safe binder), Rust, Svelte, Python; internal `@{nodeId}` templates. | **Lossless CST / span-indexed reference tables (#39):** Byte-for-byte comment/trivia/formatting preservation and clean handling of Rust macros, TS overloads/namespaces, and Python decorators across every Tier-1 adapter. |
+| **Verification Speed** | Warm incremental overlays (`WarmVerificationPool`), dirty-cone witness indexing, delta-packed checkpoints, 100k–1M node low-latency solving. | **Content-addressed verification cache (#98):** Keyed on `(verifier fingerprint, witness/suite hash, dirty-cone Merkle hash)` caching both passing verdicts and failing counterexamples across retries, preview rebases, and promotions — with zero weakening of per-case red-to-green. |
+| **Behavioral Assurance** | Loop-1 typecheck + inline witnesses + per-case red-to-green (Vitest, Jest, pytest, Cargo) + Loop-2 async probes with automatic rollback. | **Stateful model-checking & property-based finality probes (#99):** First-class Quint/TLA+, `fast-check`, `hypothesis`, `proptest`, and `kani` probes emitting shortest shrunk counterexample traces on rollback and pinning them automatically as millisecond Loop-1 regression witnesses (with `protected_witnesses` locks). |
+| **Execution Isolation** | Static `EffectNet`/`EffectDb` detection, env scrubbing, wall-clock timeouts, explicit `KET_TRUST_PROJECT_RUNNERS=1` opt-in. | **OS-level sandbox & runtime effect enforcement (#40) + deterministic effect cassettes:** Kernel-enforced network/FS/CPU/memory isolation (Landlock/namespaces, Seatbelt, Windows AppContainer/Job Objects) paired with deterministic outbound effect recording so untrusted agent code and witnesses can run safely by default. |
+| **Polyglot & Language Ecosystem** | Built-in TS/TSX, Rust, Svelte, Python; initial-ingest Tauri IPC bridge; `SHA-512` plugin digest pinning; `BilingualMigrationTracker` in `ket-core` + Lean 4. | **Live polyglot resource graph & Tier-2 plugin ABI (#55) + Blood language (#100, #101):** Incremental re-linking on every edit across Tauri, OpenAPI, GraphQL, SQL/Prisma, and env/route resources; sandboxed `SHA-512`-pinned Tier-2 plugins (Go, Java, C#, Blood #100); and first-class Tier-1 Blood integration (#101) leveraging compiler-checked `needs`/`provide` effects, `where` refinements, and `verify.spec` model checking. |
+| **Dependencies & Migrations** | Formal Lean 4 specs (`Dependencies.lean`, `Migration.lean`) and `BilingualMigrationTracker` core state machine. | **Graph-native subgraph dependencies & live bilingual strangler migrations (#55 + future):** Pull only the minimal `Closure(used)` subgraph from an upstream Settled Frontier (eliminating SemVer false lockouts, diamond hell, and unreachable CVEs while blocking upstream `EffectNet` supply-chain attacks), and run node-by-node cross-language migrations (`TS ⊕ Rust/Python`) with automated cross-language differential fuzzing and bottom-up cutover. |
+| **Identity, Delegation & Releases** | Pure `ML-DSA-87` client-side signing, capability-based delegation & separation of duties (#102), attenuated cert sub-delegation + cascading revocation, `M/T/C` causal taint excision, H=4 demo LMS releases. | **Standards-compliant LMS/HSS releases (#58) + OIDC/SPIFFE short-lived CA (#59):** Multi-level RFC 8554 / NIST SP 800-208 LMS/HSS release signing (thousands+ releases, official KAT vectors, pinned trust roots) and automatic OIDC/workload-identity cert issuance with CRL distribution across autonomous agent fleets. |
+| **Human & Agent Experience** | CLI, local IDE lens, 5-verb MCP agent profile, `ket agent-proxy`, SSE + Streamable HTTP, minimal frontier-cached binding context. | **Interactive Web Review UI & `ket-lsp` IDE extension (#56) + cross-platform installers (#57):** Live SSE Frontier & preview dashboard, side-by-side superposition collapse UI, signed approval workflows for any authorized principal, inline VS Code/Cursor/Neovim conflict diagnostics via `ket-lsp`, multi-OS CI, and 5-minute onboarding with prebuilt binaries. |
+| **Team & Cloud Scale** | Single-repo durable local daemon + Git bridge + native filesystem `push`/`pull`. | **Hosted multi-tenant `ket-server` (#59):** Shared Frontier hub backed by pluggable object storage + metadata DB, org-wide capability policy inheritance, OpenTelemetry observability, and exportable SLSA/audit provenance bundles — while keeping zero-trust client-side signing and offline local lenses intact. |
+
+---
+
+## 3. How the Pieces Fit Together in the North Star
+
+Picture a 50-agent + human engineering team operating at the North Star:
+
+1. **Delegated Autonomy Without Human Bottlenecks:**
+   - An organization's root policy delegates scoped capabilities through short-lived OIDC/SPIFFE certificates (#59) and attenuated sub-delegation (#102).
+   - **Orchestrator agents** (`canIssueCerts`) spin up short-lived, module-scoped **coding agents** for individual tasks.
+   - **Security/policy agents** (`canApproveEffects`) automatically audit and co-sign legitimate network/DB additions while blocking exfiltration.
+   - **Verifier agents** (`allowProtectedWitnessEdits` / `canApproveProtectedWitnesses`) maintain domain invariants and model-checking specs (#99).
+   - **QA & release agents** (`canApprovePreviews`, `canApproveEnvs: ["staging", "prod"]`) run composed preview checks, approve clean previews, promote to `prod`, and attest releases with RFC 8554 LMS/HSS (#58).
+   - Humans step in **only when genuinely needed** — for product direction, true specification conflicts where competing witnesses are mutually unsatisfiable, or high-level policy updates — using the interactive Web Review UI and `ket-lsp` (#56) plus intent-grouped Narrative Views (`ket_story`).
+
+2. **Monotonically Stronger Codebases:**
+   - Every routine edit hits warm incremental overlays and the content-addressed verification cache (#98) inside an OS-enforced sandbox (#40), landing in milliseconds.
+   - Background stateful model checkers and property-based probes (#99) continuously search for subtle multi-step interleavings and edge-case bugs.
+   - Whenever a probe catches a regression, Ket automatically excises the tentative patch (leaving unrelated work untouched), attaches the shortest shrunk counterexample trace, and pins it as a permanent Loop-1 deterministic witness — so **no caught bug class can ever regress again**.
+
+3. **One Graph Across Every Language, Boundary & Dependency:**
+   - Frontend components, backend services, database columns, HTTP/IPC routes, and even imported upstream library slices live in one lossless, span-indexed semantic graph (#39, #55).
+   - Effect-typed languages like **Blood** (#100, #101) plug directly into Ket's capability and finality layers — turning compiler-checked `needs`/`provide` clauses, `where` refinements, and `verify.spec` models into native VCS guarantees.
+   - Cross-language migrations happen incrementally node-by-node behind bilingual superpositions without freezing feature development.
+
+4. **Mathematically Grounded Core:**
+   - Every new layer — from lossless CST projection and verification caching to attenuated delegation and subgraph dependencies — stays anchored to the deterministic, machine-checked Lean 4 kernel (`spec/KetSpec/`) and differential conformance oracle so speed and scale never compromise correctness.
+
+---
+
+## 4. Guiding Design Principles
+
+As Ket evolves toward this North Star, every change is held to five non-negotiable standards:
+
+1. **Deterministic core, untrusted edges:** Zero LLM calls on the happy path. Any AI synthesizer, reviewer, or coding agent is treated as an untrusted proposer whose output must pass the deterministic algebra, capability, compiler, and witness referee.
+2. **Fail closed, never silently drop work:** Missing compilers, missing reports, digest mismatches, scope escalations, or corrupt history always fail explicitly — and conflict resolution must conserve every unrelated edit.
+3. **Delegatable by default, separated by duty:** Never hardcode "human-only" where a capability-bearing independent principal (`approver != author`) can be delegated safely.
+4. **Zero-trust cryptography:** Servers and relays never hold client private keys; history and release attestations remain independently verifiable offline.
+5. **Prove what matters:** Formalize core invariants in Lean 4 and differentially test the Rust engine against the compiled oracle so implementation and specification never drift apart.

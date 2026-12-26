@@ -1,0 +1,86 @@
+# Security, Identity & Capability Delegation
+
+Git's security model relies on coarse branch permissions and spoofable author metadata, and squashes or rebases routinely destroy provenance. When autonomous coding agents are writing, testing, and reviewing code at machine speed, security must be **cryptographic**, **fine-grained**, and **delegatable without creating human bottlenecks**.
+
+Ket's security design follows three core principles:
+
+1. **Zero-trust client-side cryptography:** The daemon holds *only* public keys and cannot forge patches for any actor.
+2. **Capabilities and separation of duties — not "human-only" gates:** Any action in Ket (co-signing escalations, approving previews, promoting to `prod`, landing local lenses, syncing remotes, excising compromised actors, or minting sub-delegated certificates) can be performed by **any** active principal — human, agent, or CI — that has been explicitly granted the matching capability, while strictly enforcing **separation of duties (`approver != author`)**.
+3. **Fail-closed defaults & surgical recovery:** New principals start with least privilege, every change is recorded in an immutable hash-chained audit log, and a compromised actor's work (plus everything causally tainted by it) can be excised cleanly without breaking unrelated work.
+
+## 1. Post-Quantum Cryptographic Suite
+
+Ket uses post-quantum primitives natively across identities, audit trails, and release attestations (`crates/ket-crypto/src/lib.rs`):
+
+| Surface | Algorithm | Purpose |
+| --- | --- | --- |
+| **Patch, approval & certificate signatures** | **ML-DSA-87** (NIST FIPS 204, Category 5) | Stateless post-quantum signatures for every `CausalPatch`, `LandingAuthorization`, preview approval, sync `HEAD`, and `ShortLivedCert`. |
+| **Audit log chain & patch digests** | **SHA-512** | Hash-chains `.ket/log.jsonl` entries, signs detached `LogTipAttestation`s, and binds `LandingAuthorization` digests. |
+| **Content-addressed blobs & contracts** | **SHA-384** | Addresses immutable semantic node objects, binary assets, and contract digests (Merkle trie internal nodes use `SHA-256`). |
+| **Offline release attestations** | Stateful **LMS** | Signs frozen Frontier release manifests (`ket release sign` / `ket release verify`) with atomic locked leaf reservation so a one-time leaf can never be reused across crashes. *(Currently a custom H=4 demo profile with 16 leaves; upgrading to standards-compliant RFC 8554 / NIST SP 800-208 LMS/HSS with KAT vectors is tracked in **#58**.)* |
+
+### True Client-Side Signing & Binding Authorization
+
+Private keys live strictly outside the repository (under `~/.ket/keys/<bucket>/signer-key.json`, or `KET_HOME` / `KET_SIGNING_KEY`, protected with `0600` on Unix and a current-user ACL on Windows). Legacy `human-key.json` paths continue to work seamlessly.
+
+Remote and agent edits follow a two-step zero-trust signing protocol:
+
+1. **Prepare (`prepareOnly: true`):** The daemon binds the edit, returns the complete `unsignedPatch`, a `LandingAuthorization` envelope (binding `workspaceId`, `targetEnv`, `solveMode`, and `patchDigestSha512`), and a minimal frontier-validated `bindingContext` (only target nodes + dependency signature stubs, so agents never receive unrelated secret files). Preparation never mutates state or reserves a patch ID.
+2. **Verify locally & sign:** The client (or `ket agent-proxy`) independently re-binds the source locally against `bindingContext`, confirms the prepared patch matches the requested edit, signs the full patch with its local `ML-DSA-87` key, and submits it (`prepareOnly: false`).
+
+Altering `targetEnv`, `solveMode`, `parents`, `workspaceId`, `intent`, or code after signing fails signature verification immediately.
+
+## 2. Capability-Based Authorization & Separation of Duties
+
+Rather than checking whether a signer is a human vs. an agent, Ket enforces an explicit **`CapabilityPolicy`** (and optional **`CertScope`** on short-lived certificates) on every principal:
+
+| Capability | What It Authorizes |
+| --- | --- |
+| `allowedNodes` / `allowedModules` / `allowedEnvs` | Restricts which nodes, modules, and environments the principal may touch. Co-signing never widens scope. |
+| `allowNewNetworkEffect` / `allowNewDbEffect` | Allows introducing new `EffectNet` / `EffectDb` edges directly without an independent co-signer. |
+| `allowProtectedWitnessEdits` | Allows modifying or removing `protectedWitnesses` directly (e.g., for a dedicated verifier/maintainer agent). |
+| `requireApproval` | Requires an independent authorized co-signer on every patch submitted by this principal. |
+| `canApproveEffects` | Authorizes co-signing *another* actor's `EffectNet` / `EffectDb` escalation within this approver's node/module scope. |
+| `canApproveProtectedWitnesses` | Authorizes co-signing *another* actor's edit to protected witnesses within scope. |
+| `canApprovePreviews` | Authorizes approving a `preview:<slug>` authored by *another* actor (`ket_preview_approve`). |
+| `canApproveEnvs` | Lists environments (e.g., `["staging", "prod"]` or `["*"]`) this principal can co-sign direct landings into or approve preview promotions for. |
+| `canIssueCerts` | Authorizes minting attenuated short-lived certificates for other actors. |
+| `canLandLens` | Authorizes landing local filesystem lens edits (`ket land`) with this principal's signing key. |
+| `canSyncRemote` | Authorizes `ket push`, `ket git-import`, and `ket recover-legacy apply`. |
+| `canExciseActors` | Authorizes excising a compromised actor (`ket_excise_actor`). |
+| `canManagePolicy` | Authorizes managing actor enrollment and policies. |
+
+### How Least Privilege & Separation of Duties Work Together
+
+- **No self-approval or self-cosigning:** Even an actor holding `canApproveEffects` or `canApprovePreviews` **cannot** co-sign its own patch (`cosigner_id == author_id`) or approve its own preview (`approver_id == preview.author`).
+- **Capability-matched co-signing:** Co-signing is not a blank check. A `qa-bot` with only `canApprovePreviews: true, canApproveEnvs: ["staging"]` cannot co-sign a `coder-bot`'s `EffectNet` addition, and cannot approve a preview targeting `prod`. A `sec-bot` with `canApproveEffects: true` can co-sign the network effect, while a `release-bot` with `canApprovePreviews: true, canApproveEnvs: ["prod"]` can approve and promote the preview to `prod` — with zero human bottleneck required.
+- **Bootstrap operator:** `ket init` creates one initial operator key with full capabilities (which can belong to a person or an automation bootstrap) that delegates narrow, task-specific capabilities to specialized agents and collaborators.
+- **No-bypass pending re-checks:** Queued patches and co-signer approvals are re-verified against current policies, active certificates, and revocations right before solving.
+
+## 3. Short-Lived Certificates & Attenuated Sub-Delegation
+
+Instead of enrolling every ephemeral worker agent permanently, any active principal holding `canIssueCerts` can mint a signed **`ShortLivedCert`** (TTL 1s–86400s) with an explicit `CertScope`:
+
+- **Strict attenuation (`verify_cert_attenuation`):** When an orchestrator agent granted `canIssueCerts` mints a child certificate for a worker agent (`--issuer-key` + `--issuer-cert`), Ket verifies that:
+  - The child's `allowedNodes`, `allowedModules`, `allowedEnvs`, and `canApproveEnvs` are subsets of the issuer's authority.
+  - No boolean capability can be `true` on the child unless held by the issuer (and its parent cert, if cert-authenticated).
+  - An approval-gated issuer cannot mint an ungated child.
+  - The child's validity window (`notBefore..notAfter`) fits strictly inside the issuer's certificate TTL.
+- **Cert-authenticated approvers:** Even reviewer, security, and release agents can authenticate with short-lived scoped certificates (`cosignerCert` / `approverCert`) rather than permanent static keys.
+- **Cascading revocation:** Revoking an actor (`ket actor revoke <id>`) removes its active policy, withdraws its pending patches, strips its preview approvals, revokes its active cert, and **transitively revokes every child certificate it issued** across the delegation chain. Its public audit key is retained solely to verify historical log entries.
+
+## 4. Post-Compromise Causal Taint Tracing & Surgical Excision
+
+If an agent or operator key is compromised after landing malicious work while innocent work continued landing concurrently:
+
+1. **Transitive taint closure (`partition_for_excision`):** Starting from every patch authored by the compromised actor, Ket traverses the immutable audit log along:
+   - Explicit `parents` edges
+   - Superposition `supersedes` edges
+   - Node write/read/assumption dependencies (`read_deps`, `assumes`, mutated nodes, and referencing edges)
+2. **Clean partition into `M / T / C`:**
+   - **Malicious (`M`):** Patches authored by the compromised actor.
+   - **Tainted (`T`):** Innocent patches that read, depended on, or merged with `M`.
+   - **Clean (`C`):** All unrelated patches with zero causal overlap with `M`.
+3. **Algebraic Frontier rebuild (`ket excise <actor>`):** Ket excises `M ∪ T`, rebuilds the Frontier cleanly from genesis by replaying `C` in causal order, updates all environment heads and previews, and preserves the immutable audit log for forensics. Because unrelated patches commute mathematically, **100% of independent work survives with zero revert conflicts**.
+
+This taint-closure completeness property — proving zero tainted patches can ever escape into `C` — is machine-checked in Lean 4 (`spec/KetSpec/Security.lean`).
