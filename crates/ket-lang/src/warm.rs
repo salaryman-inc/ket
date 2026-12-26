@@ -4,6 +4,12 @@
 //! across verification calls so single-node edits sync only `O(k log N)` Merkle-dirty
 //! modules and assets while staying fail-closed with cold verification.
 
+use crate::cache::{
+    changed_touches_langs_or_assets, config_and_asset_digest, dirty_cone_for_langs,
+    full_language_subgraph_digest, hash_inline_witness, hash_typecheck_spec, hash_witness_batch,
+    verifier_fingerprint_for_lang, witness_code_has_network_effect, witness_subgraph_nodes,
+    CachedVerificationPayload, DeterminismTier, VerificationCache, VerificationCacheKey,
+};
 use crate::files::output_path;
 use crate::python::{
     python_interpreter_in, run_python_witnesses, PythonLanguageAdapter, CHECK_PROJECT_IMPORTS,
@@ -20,7 +26,7 @@ use crate::verification::{
     ancestors_in, configs_in, link_dependencies_in, Workspace,
 };
 use ket_core::{
-    resolve_template, ModuleName, NodeId, NodeKind, SemanticGraph, VerificationResult,
+    resolve_template, EdgeKind, ModuleName, NodeId, NodeKind, SemanticGraph, VerificationResult,
     VerificationTimings, Witness, WitnessResult,
 };
 use serde::Deserialize;
@@ -332,6 +338,13 @@ fn resolve_typescript_module(
         }
     }
     None
+}
+
+pub(crate) fn resolve_typescript_module_for_graph(graph: &SemanticGraph) -> Option<PathBuf> {
+    let orig = graph.project_root();
+    let root = orig.unwrap_or_else(|| Path::new("."));
+    let config = root.join("tsconfig.json");
+    resolve_typescript_module(root, orig, &config)
 }
 
 fn is_config_asset_path(rel_path: &str) -> bool {
@@ -688,6 +701,10 @@ struct TsWarmState {
     cached_configs: BTreeSet<PathBuf>,
     workers: BTreeMap<PathBuf, TsWarmWorker>,
     has_svelte: bool,
+    pending_changed: Vec<PathBuf>,
+    pending_added: Vec<PathBuf>,
+    pending_removed: Vec<PathBuf>,
+    pending_reload: bool,
 }
 
 impl std::fmt::Debug for TsWarmState {
@@ -724,17 +741,14 @@ impl TsWarmState {
             cached_configs: BTreeSet::new(),
             workers: BTreeMap::new(),
             has_svelte: false,
+            pending_changed: Vec::new(),
+            pending_added: Vec::new(),
+            pending_removed: Vec::new(),
+            pending_reload: false,
         })
     }
 
-    fn verify(
-        &mut self,
-        graph: &SemanticGraph,
-        witnesses: &[Witness],
-        has_ts: bool,
-        has_svelte: bool,
-    ) -> Result<VerificationResult, String> {
-        let t0 = Instant::now();
+    fn sync_overlay(&mut self, graph: &SemanticGraph, has_svelte: bool) -> Result<(), String> {
         let mut changed_files = Vec::new();
         let mut added_files = Vec::new();
         let mut removed_files = Vec::new();
@@ -863,7 +877,11 @@ impl TsWarmState {
             }
         }
 
-        let newly_touched: Vec<PathBuf> = added_files.iter().chain(changed_files.iter()).cloned().collect();
+        let newly_touched: Vec<PathBuf> = added_files
+            .iter()
+            .chain(changed_files.iter())
+            .cloned()
+            .collect();
         if !newly_touched.is_empty() {
             link_dependencies_in(
                 &self.root,
@@ -872,6 +890,54 @@ impl TsWarmState {
                 &mut self.linked_dirs,
             )?;
         }
+
+        self.pending_changed.extend(changed_files);
+        self.pending_added.extend(added_files);
+        self.pending_removed.extend(removed_files);
+        self.pending_reload |= reload_config;
+        self.last_graph = Some(graph.clone());
+        Ok(())
+    }
+
+    fn verify_witnesses_only(
+        &mut self,
+        graph: &SemanticGraph,
+        witnesses: &[Witness],
+        lang: &str,
+        has_svelte: bool,
+    ) -> Result<(Vec<WitnessResult>, f64, f64), String> {
+        let t0 = Instant::now();
+        self.sync_overlay(graph, has_svelte)?;
+        let proj_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let t_wit = Instant::now();
+        let files: Vec<(ModuleName, String)> = if lang == "svelte" {
+            self.written_svelte
+                .iter()
+                .map(|(m, (_, rel))| (m.clone(), rel.clone()))
+                .collect()
+        } else {
+            self.written_ts
+                .iter()
+                .map(|(m, (_, rel))| (m.clone(), rel.clone()))
+                .collect()
+        };
+        let results = run_ts_witnesses_for_files(graph, &self.sources, &files, witnesses, lang)?;
+        Ok((results, proj_ms, t_wit.elapsed().as_secs_f64() * 1000.0))
+    }
+
+    fn verify(
+        &mut self,
+        graph: &SemanticGraph,
+        witnesses: &[Witness],
+        has_ts: bool,
+        has_svelte: bool,
+    ) -> Result<VerificationResult, String> {
+        let t0 = Instant::now();
+        self.sync_overlay(graph, has_svelte)?;
+        let changed_files = std::mem::take(&mut self.pending_changed);
+        let added_files = std::mem::take(&mut self.pending_added);
+        let removed_files = std::mem::take(&mut self.pending_removed);
+        let reload_config = std::mem::take(&mut self.pending_reload);
 
         let proj_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let t_type = Instant::now();
@@ -947,7 +1013,6 @@ impl TsWarmState {
             }
         }
         let wit_ms = t_wit.elapsed().as_secs_f64() * 1000.0;
-        self.last_graph = Some(graph.clone());
 
         Ok(VerificationResult {
             ok: type_errors.is_empty() && witness_results.iter().all(|r| r.passed),
@@ -958,6 +1023,7 @@ impl TsWarmState {
                 typecheck_ms: type_ms,
                 witnesses_ms: wit_ms,
                 total_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                ..VerificationTimings::default()
             },
         })
     }
@@ -1098,12 +1164,7 @@ impl RustWarmState {
         })
     }
 
-    fn verify(
-        &mut self,
-        graph: &SemanticGraph,
-        witnesses: &[Witness],
-    ) -> Result<VerificationResult, String> {
-        let t0 = Instant::now();
+    fn sync_overlay(&mut self, graph: &SemanticGraph) -> Result<Vec<ket_core::ProjectedModule>, String> {
         let (dirty_mods, changed_assets_opt) = if let Some(prev) = &self.last_graph {
             let delta = compute_graph_delta(prev, graph);
             if delta.config_invalidated {
@@ -1153,81 +1214,19 @@ impl RustWarmState {
                 }
             }
         }
+        self.last_graph = Some(graph.clone());
+        Ok(projected_dirty)
+    }
 
-        if self.written_rs.is_empty() {
-            self.last_graph = Some(graph.clone());
-            return Ok(VerificationResult {
-                ok: true,
-                type_errors: vec![],
-                witness_results: vec![],
-                timings: VerificationTimings {
-                    projection_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                    typecheck_ms: 0.0,
-                    witnesses_ms: 0.0,
-                    total_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                },
-            });
-        }
-
-        let files: Vec<PathBuf> = self.written_rs.values().cloned().collect();
-        let manifests = configs_in(&self.root, &files, "Cargo.toml");
-        if !manifests.is_empty() {
-            let roots = if let Some(cached) = &self.cached_cargo_roots {
-                cached.clone()
-            } else {
-                let located = locate_cargo_roots(&manifests)?;
-                self.cached_cargo_roots = Some(located.clone());
-                located
-            };
-            let projection_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            let t_type = Instant::now();
-            let mut type_errors = Vec::new();
-            for root in &roots {
-                let out = cargo_command("check", root)
-                    .output()
-                    .map_err(|e| format!("Failed to invoke cargo check: {e}"))?;
-                if !out.status.success() {
-                    type_errors.push(format!(
-                        "cargo check failed: {}{}",
-                        String::from_utf8_lossy(&out.stderr),
-                        String::from_utf8_lossy(&out.stdout)
-                    ));
-                }
-            }
-            let typecheck_ms = t_type.elapsed().as_secs_f64() * 1000.0;
-            let t_wit = Instant::now();
-            let witness_results = if type_errors.is_empty() && !witnesses.is_empty() {
-                run_cargo_witnesses(
-                    graph,
-                    witnesses,
-                    &self.root,
-                    &self.sources,
-                    &files,
-                    &roots,
-                    &mut type_errors,
-                )?
-            } else {
-                vec![]
-            };
-            self.last_graph = Some(graph.clone());
-            return Ok(VerificationResult {
-                ok: type_errors.is_empty() && witness_results.iter().all(|w| w.passed),
-                type_errors,
-                witness_results,
-                timings: VerificationTimings {
-                    projection_ms,
-                    typecheck_ms,
-                    witnesses_ms: t_wit.elapsed().as_secs_f64() * 1000.0,
-                    total_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                },
-            });
-        }
-
+    fn sync_standalone_sources(
+        &mut self,
+        projected_dirty: &[ket_core::ProjectedModule],
+    ) -> Result<(PathBuf, String), String> {
         fs::create_dir_all(&self.standalone_src).map_err(|e| e.to_string())?;
         fs::create_dir_all(&self.incremental_dir).map_err(|e| e.to_string())?;
         let mut standalone_layout_changed = !self.standalone_src.join("lib.rs").is_file();
 
-        for m in &projected_dirty {
+        for m in projected_dirty {
             if m.module_name == "lib" || m.module_name == "main" {
                 continue;
             }
@@ -1273,6 +1272,246 @@ impl RustWarmState {
         if standalone_layout_changed {
             fs::write(&lib_path, &lib_header).map_err(|e| e.to_string())?;
         }
+        Ok((lib_path, lib_header))
+    }
+
+    fn run_standalone_witnesses(
+        &self,
+        graph: &SemanticGraph,
+        lib_header: &str,
+        rs_witnesses: &[&Witness],
+    ) -> Result<Vec<WitnessResult>, String> {
+        let mut witness_results = Vec::new();
+        if rs_witnesses.is_empty() {
+            return Ok(witness_results);
+        }
+        let inc_arg = format!("incremental={}", self.incremental_dir.display());
+        let mod_uses: String = self
+            .written_standalone
+            .iter()
+            .map(|m| format!("  use crate::{m}::*;"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut test_fns = Vec::new();
+        for (idx, w) in rs_witnesses.iter().enumerate() {
+            let code = resolve_template(&w.code, graph, None)?;
+            let safe: String = w
+                .id
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '_' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            test_fns.push(format!(
+                "  #[test]\n  fn ket_witness_{idx}_{safe}() {{\n{code}\n  }}"
+            ));
+        }
+        let witness_lib_path = self.standalone_src.join("__ket_witness_lib__.rs");
+        fs::write(
+            &witness_lib_path,
+            format!(
+                "{lib_header}\n#[cfg(test)]\nmod __ket_witnesses__ {{\n{mod_uses}\n{}\n}}\n",
+                test_fns.join("\n\n")
+            ),
+        )
+        .map_err(|e| e.to_string())?;
+
+        let test_bin = self
+            .root
+            .join(if cfg!(windows) { "ket_test.exe" } else { "ket_test" });
+        let compile_out = Command::new("rustc")
+            .args(["--test", "--edition", "2021", "-C", &inc_arg, "-o"])
+            .arg(&test_bin)
+            .arg(&witness_lib_path)
+            .output()
+            .map_err(|e| e.to_string())?;
+        let _ = fs::remove_file(&witness_lib_path);
+
+        if compile_out.status.success() {
+            let test_bin_str = test_bin.to_string_lossy().to_string();
+            let run_out = run_sandboxed_witness(
+                &test_bin_str,
+                &["--nocapture"],
+                &self.root,
+                DEFAULT_WITNESS_TIMEOUT,
+            )
+            .map_err(|e| e.to_string())?;
+            let combined = format!("{}\n{}", run_out.stdout, run_out.stderr);
+            let all_ok = run_out.success && combined.contains("test result: ok");
+            let err_msg = if run_out.timed_out {
+                run_out.status_desc
+            } else {
+                combined
+            };
+            for w in rs_witnesses {
+                witness_results.push(WitnessResult {
+                    witness_id: w.id.clone(),
+                    description: w.description.clone(),
+                    passed: all_ok,
+                    error: if all_ok { None } else { Some(err_msg.clone()) },
+                });
+            }
+        } else {
+            let err = String::from_utf8_lossy(&compile_out.stderr)
+                .trim()
+                .to_string();
+            for w in rs_witnesses {
+                witness_results.push(WitnessResult {
+                    witness_id: w.id.clone(),
+                    description: w.description.clone(),
+                    passed: false,
+                    error: Some(format!("Rust witness compile failed: {err}")),
+                });
+            }
+        }
+        Ok(witness_results)
+    }
+
+    fn verify_witnesses_only(
+        &mut self,
+        graph: &SemanticGraph,
+        witnesses: &[Witness],
+    ) -> Result<(Vec<String>, Vec<WitnessResult>, f64, f64), String> {
+        let t0 = Instant::now();
+        let projected_dirty = self.sync_overlay(graph)?;
+        if self.written_rs.is_empty() || witnesses.is_empty() {
+            return Ok((vec![], vec![], t0.elapsed().as_secs_f64() * 1000.0, 0.0));
+        }
+        let files: Vec<PathBuf> = self.written_rs.values().cloned().collect();
+        let manifests = configs_in(&self.root, &files, "Cargo.toml");
+        if !manifests.is_empty() {
+            let roots = if let Some(cached) = &self.cached_cargo_roots {
+                cached.clone()
+            } else {
+                let located = locate_cargo_roots(&manifests)?;
+                self.cached_cargo_roots = Some(located.clone());
+                located
+            };
+            let proj_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let t_wit = Instant::now();
+            let mut type_errors = Vec::new();
+            let results = run_cargo_witnesses(
+                graph,
+                witnesses,
+                &self.root,
+                &self.sources,
+                &files,
+                &roots,
+                &mut type_errors,
+            )?;
+            return Ok((
+                type_errors,
+                results,
+                proj_ms,
+                t_wit.elapsed().as_secs_f64() * 1000.0,
+            ));
+        }
+        let (_, lib_header) = self.sync_standalone_sources(&projected_dirty)?;
+        let proj_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let t_wit = Instant::now();
+        let rs_witnesses: Vec<&Witness> = witnesses
+            .iter()
+            .filter(|w| {
+                w.target_nodes.is_empty()
+                    || w.target_nodes
+                        .iter()
+                        .any(|id| graph.get_node(id).is_some_and(|n| n.language == "rs"))
+            })
+            .collect();
+        let mut witness_results = Vec::new();
+        for w in rs_witnesses {
+            witness_results.extend(self.run_standalone_witnesses(graph, &lib_header, &[w])?);
+        }
+        Ok((
+            vec![],
+            witness_results,
+            proj_ms,
+            t_wit.elapsed().as_secs_f64() * 1000.0,
+        ))
+    }
+
+    fn verify(
+        &mut self,
+        graph: &SemanticGraph,
+        witnesses: &[Witness],
+    ) -> Result<VerificationResult, String> {
+        let t0 = Instant::now();
+        let projected_dirty = self.sync_overlay(graph)?;
+
+        if self.written_rs.is_empty() {
+            return Ok(VerificationResult {
+                ok: true,
+                type_errors: vec![],
+                witness_results: vec![],
+                timings: VerificationTimings {
+                    projection_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    typecheck_ms: 0.0,
+                    witnesses_ms: 0.0,
+                    total_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    ..VerificationTimings::default()
+                },
+            });
+        }
+
+        let files: Vec<PathBuf> = self.written_rs.values().cloned().collect();
+        let manifests = configs_in(&self.root, &files, "Cargo.toml");
+        if !manifests.is_empty() {
+            let roots = if let Some(cached) = &self.cached_cargo_roots {
+                cached.clone()
+            } else {
+                let located = locate_cargo_roots(&manifests)?;
+                self.cached_cargo_roots = Some(located.clone());
+                located
+            };
+            let projection_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let t_type = Instant::now();
+            let mut type_errors = Vec::new();
+            for root in &roots {
+                let out = cargo_command("check", root)
+                    .output()
+                    .map_err(|e| format!("Failed to invoke cargo check: {e}"))?;
+                if !out.status.success() {
+                    type_errors.push(format!(
+                        "cargo check failed: {}{}",
+                        String::from_utf8_lossy(&out.stderr),
+                        String::from_utf8_lossy(&out.stdout)
+                    ));
+                }
+            }
+            let typecheck_ms = t_type.elapsed().as_secs_f64() * 1000.0;
+            let t_wit = Instant::now();
+            let witness_results = if type_errors.is_empty() && !witnesses.is_empty() {
+                run_cargo_witnesses(
+                    graph,
+                    witnesses,
+                    &self.root,
+                    &self.sources,
+                    &files,
+                    &roots,
+                    &mut type_errors,
+                )?
+            } else {
+                vec![]
+            };
+            return Ok(VerificationResult {
+                ok: type_errors.is_empty() && witness_results.iter().all(|w| w.passed),
+                type_errors,
+                witness_results,
+                timings: VerificationTimings {
+                    projection_ms,
+                    typecheck_ms,
+                    witnesses_ms: t_wit.elapsed().as_secs_f64() * 1000.0,
+                    total_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    ..VerificationTimings::default()
+                },
+            });
+        }
+
+        let (lib_path, lib_header) = self.sync_standalone_sources(&projected_dirty)?;
 
         let proj_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let t_type = Instant::now();
@@ -1301,7 +1540,6 @@ impl RustWarmState {
         let type_ms = t_type.elapsed().as_secs_f64() * 1000.0;
 
         let t_wit = Instant::now();
-        let mut witness_results = Vec::new();
         let rs_witnesses: Vec<&Witness> = witnesses
             .iter()
             .filter(|w| {
@@ -1312,93 +1550,13 @@ impl RustWarmState {
             })
             .collect();
 
-        if type_errors.is_empty() && !rs_witnesses.is_empty() {
-            let mod_uses: String = self
-                .written_standalone
-                .iter()
-                .map(|m| format!("  use crate::{m}::*;"))
-                .collect::<Vec<_>>()
-                .join("\n");
-            let mut test_fns = Vec::new();
-            for (idx, w) in rs_witnesses.iter().enumerate() {
-                let code = resolve_template(&w.code, graph, None)?;
-                let safe: String = w
-                    .id
-                    .chars()
-                    .map(|c| {
-                        if c.is_ascii_alphanumeric() || c == '_' {
-                            c
-                        } else {
-                            '_'
-                        }
-                    })
-                    .collect();
-                test_fns.push(format!(
-                    "  #[test]\n  fn ket_witness_{idx}_{safe}() {{\n{code}\n  }}"
-                ));
-            }
-            let witness_lib_path = self.standalone_src.join("__ket_witness_lib__.rs");
-            fs::write(
-                &witness_lib_path,
-                format!(
-                    "{lib_header}\n#[cfg(test)]\nmod __ket_witnesses__ {{\n{mod_uses}\n{}\n}}\n",
-                    test_fns.join("\n\n")
-                ),
-            )
-            .map_err(|e| e.to_string())?;
-
-            let test_bin = self
-                .root
-                .join(if cfg!(windows) { "ket_test.exe" } else { "ket_test" });
-            let compile_out = Command::new("rustc")
-                .args(["--test", "--edition", "2021", "-C", &inc_arg, "-o"])
-                .arg(&test_bin)
-                .arg(&witness_lib_path)
-                .output()
-                .map_err(|e| e.to_string())?;
-            let _ = fs::remove_file(&witness_lib_path);
-
-            if compile_out.status.success() {
-                let test_bin_str = test_bin.to_string_lossy().to_string();
-                let run_out = run_sandboxed_witness(
-                    &test_bin_str,
-                    &["--nocapture"],
-                    &self.root,
-                    DEFAULT_WITNESS_TIMEOUT,
-                )
-                .map_err(|e| e.to_string())?;
-                let combined = format!("{}\n{}", run_out.stdout, run_out.stderr);
-                let all_ok = run_out.success && combined.contains("test result: ok");
-                let err_msg = if run_out.timed_out {
-                    run_out.status_desc
-                } else {
-                    combined
-                };
-                for w in rs_witnesses {
-                    witness_results.push(WitnessResult {
-                        witness_id: w.id.clone(),
-                        description: w.description.clone(),
-                        passed: all_ok,
-                        error: if all_ok { None } else { Some(err_msg.clone()) },
-                    });
-                }
-            } else {
-                let err = String::from_utf8_lossy(&compile_out.stderr)
-                    .trim()
-                    .to_string();
-                for w in rs_witnesses {
-                    witness_results.push(WitnessResult {
-                        witness_id: w.id.clone(),
-                        description: w.description.clone(),
-                        passed: false,
-                        error: Some(format!("Rust witness compile failed: {err}")),
-                    });
-                }
-            }
-        }
+        let witness_results = if type_errors.is_empty() && !rs_witnesses.is_empty() {
+            self.run_standalone_witnesses(graph, &lib_header, &rs_witnesses)?
+        } else {
+            Vec::new()
+        };
 
         let wit_ms = t_wit.elapsed().as_secs_f64() * 1000.0;
-        self.last_graph = Some(graph.clone());
 
         Ok(VerificationResult {
             ok: type_errors.is_empty() && witness_results.iter().all(|r| r.passed),
@@ -1409,6 +1567,7 @@ impl RustWarmState {
                 typecheck_ms: type_ms,
                 witnesses_ms: wit_ms,
                 total_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                ..VerificationTimings::default()
             },
         })
     }
@@ -1424,6 +1583,7 @@ struct PyWarmState {
     written_py: BTreeMap<ModuleName, PathBuf>,
     written_assets: BTreeMap<NodeId, PathBuf>,
     failing_modules: BTreeSet<ModuleName>,
+    pending_check_mods: BTreeSet<ModuleName>,
     workers: BTreeMap<String, PyWarmWorker>,
 }
 
@@ -1455,16 +1615,12 @@ impl PyWarmState {
             written_py: BTreeMap::new(),
             written_assets: BTreeMap::new(),
             failing_modules: BTreeSet::new(),
+            pending_check_mods: BTreeSet::new(),
             workers: BTreeMap::new(),
         })
     }
 
-    fn verify(
-        &mut self,
-        graph: &SemanticGraph,
-        witnesses: &[Witness],
-    ) -> Result<VerificationResult, String> {
-        let t0 = Instant::now();
+    fn sync_overlay(&mut self, graph: &SemanticGraph) -> Result<(), String> {
         let (dirty_mods, mut check_mods, changed_assets_opt) = if let Some(prev) = &self.last_graph
         {
             let delta = compute_graph_delta(prev, graph);
@@ -1525,14 +1681,53 @@ impl PyWarmState {
                         remove_file_and_empty_parents(&old, &self.sources);
                     }
                     self.failing_modules.remove(dirty_mod);
+                    self.pending_check_mods.remove(dirty_mod);
                     check_mods.remove(dirty_mod);
                 }
             }
         }
+        self.pending_check_mods.extend(check_mods);
+        self.last_graph = Some(graph.clone());
+        Ok(())
+    }
+
+    fn verify_witnesses_only(
+        &mut self,
+        graph: &SemanticGraph,
+        witnesses: &[Witness],
+    ) -> Result<(Vec<WitnessResult>, f64, f64), String> {
+        let t0 = Instant::now();
+        self.sync_overlay(graph)?;
+        let proj_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if self.written_py.is_empty() || witnesses.is_empty() {
+            return Ok((vec![], proj_ms, 0.0));
+        }
+        let t_wit = Instant::now();
+        let module_names: Vec<ModuleName> = self.written_py.keys().cloned().collect();
+        let default_file = self.written_py.values().next().unwrap();
+        let results = run_python_witnesses(
+            graph,
+            &self.root,
+            &self.sources,
+            self.original.as_deref(),
+            &module_names,
+            default_file,
+            witnesses,
+        )?;
+        Ok((results, proj_ms, t_wit.elapsed().as_secs_f64() * 1000.0))
+    }
+
+    fn verify(
+        &mut self,
+        graph: &SemanticGraph,
+        witnesses: &[Witness],
+    ) -> Result<VerificationResult, String> {
+        let t0 = Instant::now();
+        self.sync_overlay(graph)?;
+        let check_mods = std::mem::take(&mut self.pending_check_mods);
 
         let proj_ms = t0.elapsed().as_secs_f64() * 1000.0;
         if self.written_py.is_empty() {
-            self.last_graph = Some(graph.clone());
             return Ok(VerificationResult {
                 ok: true,
                 type_errors: vec![],
@@ -1542,6 +1737,7 @@ impl PyWarmState {
                     typecheck_ms: 0.0,
                     witnesses_ms: 0.0,
                     total_ms: proj_ms,
+                    ..VerificationTimings::default()
                 },
             });
         }
@@ -1614,7 +1810,6 @@ impl PyWarmState {
             vec![]
         };
         let wit_ms = t_wit.elapsed().as_secs_f64() * 1000.0;
-        self.last_graph = Some(graph.clone());
 
         Ok(VerificationResult {
             ok: type_errors.is_empty() && witness_results.iter().all(|r| r.passed),
@@ -1625,6 +1820,7 @@ impl PyWarmState {
                 typecheck_ms: type_ms,
                 witnesses_ms: wit_ms,
                 total_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                ..VerificationTimings::default()
             },
         })
     }
@@ -1884,9 +2080,662 @@ impl WarmVerifier {
                 typecheck_ms: type_ms,
                 witnesses_ms: wit_ms,
                 total_ms,
+                ..VerificationTimings::default()
             },
         })
     }
+
+    /// Verify `graph` and `witnesses` using the content-addressed [`VerificationCache`] with
+    /// warm incremental fallback on misses.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_cached(
+        &mut self,
+        registry: &LanguageRegistry,
+        base: Option<&SemanticGraph>,
+        base_known_clean: bool,
+        graph: &SemanticGraph,
+        witnesses: &[Witness],
+        cache: &VerificationCache,
+    ) -> Result<VerificationResult, String> {
+        let t_all = Instant::now();
+        let present_langs = self.update_present_languages(graph);
+        let changed_ids = base.map_or_default(|b| b.diff_node_ids(graph));
+        let salt = cache.fingerprint_salt();
+
+        let mut type_errors = Vec::new();
+        let mut witness_results = Vec::new();
+        let mut proj_ms = 0.0;
+        let mut type_ms = 0.0;
+        let mut wit_ms = 0.0;
+        let mut cache_hits = 0u32;
+        let mut cache_misses = 0u32;
+
+        let has_ts = present_langs.contains("ts");
+        let has_svelte = present_langs.contains("svelte");
+        if has_ts || has_svelte {
+            let langs: &[&str] = &["ts", "svelte"];
+            let cfg_digest = config_and_asset_digest(graph, TsWarmState::MARKERS, None);
+            let tc_outcome = cached_typecheck_for_lang(
+                cache,
+                "ts+svelte",
+                langs,
+                base,
+                base_known_clean,
+                &changed_ids,
+                graph,
+                &cfg_digest,
+                salt.as_deref(),
+                || {
+                    self.ensure_ts_state(graph)?;
+                    let res = self
+                        .ts
+                        .as_mut()
+                        .unwrap()
+                        .verify(graph, &[], has_ts, has_svelte)?;
+                    Ok((res.type_errors, res.timings.projection_ms, res.timings.typecheck_ms))
+                },
+            )?;
+            proj_ms += tc_outcome.proj_ms;
+            type_ms += tc_outcome.type_ms;
+            cache_hits += tc_outcome.hits;
+            cache_misses += tc_outcome.misses;
+            let ts_ok = tc_outcome.type_errors.is_empty();
+            type_errors.extend(tc_outcome.type_errors);
+
+            if ts_ok && !witnesses.is_empty() {
+                if has_ts {
+                    let wit = cached_witnesses_for_lang(
+                        cache,
+                        "ts",
+                        langs,
+                        graph,
+                        witnesses,
+                        &cfg_digest,
+                        salt.as_deref(),
+                        |missed| {
+                            self.ensure_ts_state(graph)?;
+                            let (res, p, w) = self
+                                .ts
+                                .as_mut()
+                                .unwrap()
+                                .verify_witnesses_only(graph, missed, "ts", has_svelte)?;
+                            Ok((Vec::new(), res, p, w))
+                        },
+                    )?;
+                    proj_ms += wit.proj_ms;
+                    wit_ms += wit.wit_ms;
+                    cache_hits += wit.hits;
+                    cache_misses += wit.misses;
+                    witness_results.extend(wit.results);
+                }
+                if has_svelte {
+                    let wit = cached_witnesses_for_lang(
+                        cache,
+                        "svelte",
+                        langs,
+                        graph,
+                        witnesses,
+                        &cfg_digest,
+                        salt.as_deref(),
+                        |missed| {
+                            self.ensure_ts_state(graph)?;
+                            let (res, p, w) = self
+                                .ts
+                                .as_mut()
+                                .unwrap()
+                                .verify_witnesses_only(graph, missed, "svelte", has_svelte)?;
+                            Ok((Vec::new(), res, p, w))
+                        },
+                    )?;
+                    proj_ms += wit.proj_ms;
+                    wit_ms += wit.wit_ms;
+                    cache_hits += wit.hits;
+                    cache_misses += wit.misses;
+                    witness_results.extend(wit.results);
+                }
+            }
+        } else {
+            self.ts = None;
+        }
+
+        if present_langs.contains("rs") {
+            let langs: &[&str] = &["rs"];
+            let cfg_digest = config_and_asset_digest(graph, RustWarmState::MARKERS, None);
+            let tc_outcome = cached_typecheck_for_lang(
+                cache,
+                "rs",
+                langs,
+                base,
+                base_known_clean,
+                &changed_ids,
+                graph,
+                &cfg_digest,
+                salt.as_deref(),
+                || {
+                    self.ensure_rust_state(graph)?;
+                    let res = self.rust.as_mut().unwrap().verify(graph, &[])?;
+                    Ok((res.type_errors, res.timings.projection_ms, res.timings.typecheck_ms))
+                },
+            )?;
+            proj_ms += tc_outcome.proj_ms;
+            type_ms += tc_outcome.type_ms;
+            cache_hits += tc_outcome.hits;
+            cache_misses += tc_outcome.misses;
+            let rs_ok = tc_outcome.type_errors.is_empty();
+            type_errors.extend(tc_outcome.type_errors);
+
+            if rs_ok && !witnesses.is_empty() {
+                let wit = cached_witnesses_for_lang(
+                    cache,
+                    "rs",
+                    langs,
+                    graph,
+                    witnesses,
+                    &cfg_digest,
+                    salt.as_deref(),
+                    |missed| {
+                        self.ensure_rust_state(graph)?;
+                        self.rust
+                            .as_mut()
+                            .unwrap()
+                            .verify_witnesses_only(graph, missed)
+                    },
+                )?;
+                proj_ms += wit.proj_ms;
+                wit_ms += wit.wit_ms;
+                cache_hits += wit.hits;
+                cache_misses += wit.misses;
+                type_errors.extend(wit.extra_errors);
+                witness_results.extend(wit.results);
+            }
+        } else {
+            self.rust = None;
+        }
+
+        if present_langs.contains("py") {
+            let langs: &[&str] = &["py"];
+            let cfg_digest = config_and_asset_digest(graph, PyWarmState::MARKERS, None);
+            let tc_outcome = cached_typecheck_for_lang(
+                cache,
+                "py",
+                langs,
+                base,
+                base_known_clean,
+                &changed_ids,
+                graph,
+                &cfg_digest,
+                salt.as_deref(),
+                || {
+                    self.ensure_py_state(graph)?;
+                    let res = self.python.as_mut().unwrap().verify(graph, &[])?;
+                    Ok((res.type_errors, res.timings.projection_ms, res.timings.typecheck_ms))
+                },
+            )?;
+            proj_ms += tc_outcome.proj_ms;
+            type_ms += tc_outcome.type_ms;
+            cache_hits += tc_outcome.hits;
+            cache_misses += tc_outcome.misses;
+            let py_ok = tc_outcome.type_errors.is_empty();
+            type_errors.extend(tc_outcome.type_errors);
+
+            if py_ok && !witnesses.is_empty() {
+                let wit = cached_witnesses_for_lang(
+                    cache,
+                    "py",
+                    langs,
+                    graph,
+                    witnesses,
+                    &cfg_digest,
+                    salt.as_deref(),
+                    |missed| {
+                        self.ensure_py_state(graph)?;
+                        let (res, p, w) = self
+                            .python
+                            .as_mut()
+                            .unwrap()
+                            .verify_witnesses_only(graph, missed)?;
+                        Ok((Vec::new(), res, p, w))
+                    },
+                )?;
+                proj_ms += wit.proj_ms;
+                wit_ms += wit.wit_ms;
+                cache_hits += wit.hits;
+                cache_misses += wit.misses;
+                witness_results.extend(wit.results);
+            }
+        } else {
+            self.python = None;
+        }
+
+        for lang in present_langs {
+            if matches!(lang.as_str(), "ts" | "svelte" | "rs" | "py") {
+                continue;
+            }
+            if let Ok(adapter) = registry.get_adapter(&lang) {
+                let langs_arr = [lang.as_str()];
+                let (sub_digest, has_net) =
+                    full_language_subgraph_digest(graph, &lang, &langs_arr);
+                let any_wit_net = witnesses
+                    .iter()
+                    .any(|w| witness_code_has_network_effect(&w.code));
+                if has_net || any_wit_net {
+                    cache.record_bypass();
+                    let res = adapter.verify(graph, witnesses)?;
+                    type_errors.extend(res.type_errors);
+                    witness_results.extend(res.witness_results);
+                    proj_ms += res.timings.projection_ms;
+                    type_ms += res.timings.typecheck_ms;
+                    wit_ms += res.timings.witnesses_ms;
+                } else {
+                    let tier = DeterminismTier::DeterministicUnit;
+                    let key = VerificationCacheKey {
+                        verifier_fingerprint: verifier_fingerprint_for_lang(
+                            "adapter",
+                            &lang,
+                            graph,
+                            tier,
+                            salt.as_deref(),
+                        ),
+                        witness_or_suite_hash: hash_witness_batch(&lang, witnesses),
+                        transitive_subgraph_digest: sub_digest,
+                        config_and_asset_digest: config_and_asset_digest(graph, &[], None),
+                    };
+                    if let Some(CachedVerificationPayload::FullVerification {
+                        type_errors: errs,
+                        witness_results: wrs,
+                        ..
+                    }) = cache.get(&key, tier)
+                    {
+                        cache_hits += 1;
+                        type_errors.extend(errs);
+                        witness_results.extend(wrs);
+                    } else {
+                        cache_misses += 1;
+                        let res = adapter.verify(graph, witnesses)?;
+                        cache.put(
+                            &key,
+                            tier,
+                            CachedVerificationPayload::FullVerification {
+                                ok: res.ok,
+                                type_errors: res.type_errors.clone(),
+                                witness_results: res.witness_results.clone(),
+                            },
+                        );
+                        type_errors.extend(res.type_errors);
+                        witness_results.extend(res.witness_results);
+                        proj_ms += res.timings.projection_ms;
+                        type_ms += res.timings.typecheck_ms;
+                        wit_ms += res.timings.witnesses_ms;
+                    }
+                }
+            }
+        }
+
+        let ok = type_errors.is_empty() && witness_results.iter().all(|w| w.passed);
+        Ok(VerificationResult {
+            ok,
+            type_errors,
+            witness_results,
+            timings: VerificationTimings {
+                projection_ms: proj_ms,
+                typecheck_ms: type_ms,
+                witnesses_ms: wit_ms,
+                total_ms: t_all.elapsed().as_secs_f64() * 1000.0,
+                cache_hits,
+                cache_misses,
+            },
+        })
+    }
+
+    fn ensure_ts_state(&mut self, graph: &SemanticGraph) -> Result<(), String> {
+        let fp = Workspace::project_fingerprint(graph, TsWarmState::MARKERS)?;
+        let needs_rebuild = self
+            .ts
+            .as_ref()
+            .is_none_or(|state| state.project_fingerprint != fp);
+        if needs_rebuild {
+            self.ts = Some(TsWarmState::create(graph)?);
+        }
+        Ok(())
+    }
+
+    fn ensure_rust_state(&mut self, graph: &SemanticGraph) -> Result<(), String> {
+        let fp = Workspace::project_fingerprint(graph, RustWarmState::MARKERS)?;
+        let needs_rebuild = self
+            .rust
+            .as_ref()
+            .is_none_or(|state| state.project_fingerprint != fp);
+        if needs_rebuild {
+            self.rust = Some(RustWarmState::create(graph)?);
+        }
+        Ok(())
+    }
+
+    fn ensure_py_state(&mut self, graph: &SemanticGraph) -> Result<(), String> {
+        let fp = Workspace::project_fingerprint(graph, PyWarmState::MARKERS)?;
+        let needs_rebuild = self
+            .python
+            .as_ref()
+            .is_none_or(|state| state.project_fingerprint != fp);
+        if needs_rebuild {
+            self.python = Some(PyWarmState::create(graph)?);
+        }
+        Ok(())
+    }
+}
+
+struct CachedTypecheckOutcome {
+    type_errors: Vec<String>,
+    proj_ms: f64,
+    type_ms: f64,
+    hits: u32,
+    misses: u32,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cached_typecheck_for_lang(
+    cache: &VerificationCache,
+    lang_group: &str,
+    langs: &[&str],
+    base: Option<&SemanticGraph>,
+    base_known_clean: bool,
+    changed_ids: &BTreeSet<NodeId>,
+    graph: &SemanticGraph,
+    cfg_digest: &str,
+    salt: Option<&str>,
+    run_warm: impl FnOnce() -> Result<(Vec<String>, f64, f64), String>,
+) -> Result<CachedTypecheckOutcome, String> {
+    let tier = DeterminismTier::DeterministicTypecheck;
+    if base_known_clean {
+        if let Some(prev) = base {
+            if !changed_ids.is_empty()
+                && !changed_touches_langs_or_assets(prev, graph, changed_ids, langs)
+            {
+                return Ok(CachedTypecheckOutcome {
+                    type_errors: Vec::new(),
+                    proj_ms: 0.0,
+                    type_ms: 0.0,
+                    hits: 1,
+                    misses: 0,
+                });
+            }
+        }
+    }
+
+    let (full_digest, full_has_net) = full_language_subgraph_digest(graph, lang_group, langs);
+    let fp = verifier_fingerprint_for_lang("typecheck", lang_group, graph, tier, salt);
+    let full_key = VerificationCacheKey {
+        verifier_fingerprint: fp.clone(),
+        witness_or_suite_hash: hash_typecheck_spec(lang_group, "full"),
+        transitive_subgraph_digest: full_digest,
+        config_and_asset_digest: cfg_digest.to_owned(),
+    };
+
+    let dirty_info = base.and_then(|prev| {
+        if changed_ids.is_empty() || !changed_touches_langs_or_assets(prev, graph, changed_ids, langs)
+        {
+            return None;
+        }
+        let cone = dirty_cone_for_langs(prev, graph, changed_ids, langs);
+        let cone_has_net = graph.has_effect_in_subgraph(&cone, &EdgeKind::EffectNet);
+        let cone_key = VerificationCacheKey {
+            verifier_fingerprint: fp,
+            witness_or_suite_hash: hash_typecheck_spec(lang_group, "dirty_cone"),
+            transitive_subgraph_digest: graph.subgraph_digest(&cone),
+            config_and_asset_digest: cfg_digest.to_owned(),
+        };
+        Some((cone_key, cone_has_net))
+    });
+
+    let bypass_net = if base_known_clean {
+        dirty_info
+            .as_ref()
+            .map_or(full_has_net, |(_, cone_net)| *cone_net)
+    } else {
+        full_has_net
+    };
+    if bypass_net {
+        cache.record_bypass();
+        let (errs, proj_ms, type_ms) = run_warm()?;
+        return Ok(CachedTypecheckOutcome {
+            type_errors: errs,
+            proj_ms,
+            type_ms,
+            hits: 0,
+            misses: 0,
+        });
+    }
+
+    if let Some(CachedVerificationPayload::Typecheck { type_errors }) = cache.get(&full_key, tier) {
+        return Ok(CachedTypecheckOutcome {
+            type_errors,
+            proj_ms: 0.0,
+            type_ms: 0.0,
+            hits: 1,
+            misses: 0,
+        });
+    }
+
+    if base_known_clean {
+        if let Some((ref cone_key, false)) = dirty_info {
+            if let Some(CachedVerificationPayload::Typecheck { type_errors }) =
+                cache.get(cone_key, tier)
+            {
+                return Ok(CachedTypecheckOutcome {
+                    type_errors,
+                    proj_ms: 0.0,
+                    type_ms: 0.0,
+                    hits: 1,
+                    misses: 0,
+                });
+            }
+        }
+    }
+
+    let (errs, proj_ms, type_ms) = run_warm()?;
+    let payload = CachedVerificationPayload::Typecheck {
+        type_errors: errs.clone(),
+    };
+    if !full_has_net {
+        cache.put(&full_key, tier, payload.clone());
+    }
+    if let Some((ref cone_key, false)) = dirty_info {
+        if base_known_clean || errs.is_empty() {
+            cache.put(cone_key, tier, payload);
+        }
+    }
+    Ok(CachedTypecheckOutcome {
+        type_errors: errs,
+        proj_ms,
+        type_ms,
+        hits: 0,
+        misses: 1,
+    })
+}
+
+struct CachedWitnessOutcome {
+    extra_errors: Vec<String>,
+    results: Vec<WitnessResult>,
+    proj_ms: f64,
+    wit_ms: f64,
+    hits: u32,
+    misses: u32,
+}
+
+enum WitnessSlot {
+    Hit(WitnessResult),
+    Miss(usize, Option<VerificationCacheKey>),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cached_witnesses_for_lang(
+    cache: &VerificationCache,
+    sub_lang: &str,
+    closure_langs: &[&str],
+    graph: &SemanticGraph,
+    witnesses: &[Witness],
+    cfg_digest: &str,
+    salt: Option<&str>,
+    run_missed: impl FnOnce(&[Witness]) -> Result<(Vec<String>, Vec<WitnessResult>, f64, f64), String>,
+) -> Result<CachedWitnessOutcome, String> {
+    let relevant: Vec<&Witness> = witnesses
+        .iter()
+        .filter(|w| {
+            w.target_nodes.is_empty()
+                || w.target_nodes
+                    .iter()
+                    .any(|id| graph.get_node(id).is_some_and(|n| n.language == sub_lang))
+        })
+        .collect();
+    if relevant.is_empty() {
+        return Ok(CachedWitnessOutcome {
+            extra_errors: Vec::new(),
+            results: Vec::new(),
+            proj_ms: 0.0,
+            wit_ms: 0.0,
+            hits: 0,
+            misses: 0,
+        });
+    }
+
+    let tier = DeterminismTier::DeterministicUnit;
+    let fp = verifier_fingerprint_for_lang("witness", sub_lang, graph, tier, salt);
+    let mut slots = Vec::with_capacity(relevant.len());
+    let mut pending_witnesses = Vec::new();
+    let mut hit_count = 0u32;
+    let mut miss_count = 0u32;
+
+    for w in relevant {
+        let cone = witness_subgraph_nodes(graph, w, Some(closure_langs));
+        let has_net = graph.has_effect_in_subgraph(&cone, &EdgeKind::EffectNet)
+            || witness_code_has_network_effect(&w.code);
+        if has_net {
+            cache.record_bypass();
+            let idx = pending_witnesses.len();
+            pending_witnesses.push(w.clone());
+            slots.push(WitnessSlot::Miss(idx, None));
+            continue;
+        }
+        let key = VerificationCacheKey {
+            verifier_fingerprint: fp.clone(),
+            witness_or_suite_hash: hash_inline_witness(sub_lang, w),
+            transitive_subgraph_digest: graph.subgraph_digest(&cone),
+            config_and_asset_digest: cfg_digest.to_owned(),
+        };
+        if let Some(CachedVerificationPayload::InlineWitness { result }) = cache.get(&key, tier) {
+            hit_count += 1;
+            slots.push(WitnessSlot::Hit(result));
+        } else {
+            miss_count += 1;
+            let idx = pending_witnesses.len();
+            pending_witnesses.push(w.clone());
+            slots.push(WitnessSlot::Miss(idx, Some(key)));
+        }
+    }
+
+    if pending_witnesses.is_empty() {
+        let results = slots
+            .into_iter()
+            .filter_map(|s| match s {
+                WitnessSlot::Hit(r) => Some(r),
+                WitnessSlot::Miss(_, _) => None,
+            })
+            .collect();
+        return Ok(CachedWitnessOutcome {
+            extra_errors: Vec::new(),
+            results,
+            proj_ms: 0.0,
+            wit_ms: 0.0,
+            hits: hit_count,
+            misses: miss_count,
+        });
+    }
+
+    let (extra_errors, fresh_results, proj_ms, wit_ms) = run_missed(&pending_witnesses)?;
+    let mut results = Vec::with_capacity(slots.len());
+    for slot in slots {
+        match slot {
+            WitnessSlot::Hit(r) => results.push(r),
+            WitnessSlot::Miss(idx, key_opt) => {
+                if let Some(res) = fresh_results.get(idx).cloned() {
+                    if extra_errors.is_empty() {
+                        if let Some(key) = key_opt {
+                            cache.put(
+                                &key,
+                                tier,
+                                CachedVerificationPayload::InlineWitness {
+                                    result: res.clone(),
+                                },
+                            );
+                        }
+                    }
+                    results.push(res);
+                }
+            }
+        }
+    }
+    Ok(CachedWitnessOutcome {
+        extra_errors,
+        results,
+        proj_ms,
+        wit_ms,
+        hits: hit_count,
+        misses: miss_count,
+    })
+}
+
+/// Returns `true` when every code language group present in `graph` already has a verified
+/// positive full-graph typecheck entry in `cache`.
+pub fn is_graph_typecheck_cached_clean(graph: &SemanticGraph, cache: &VerificationCache) -> bool {
+    let mut has_ts_or_svelte = false;
+    let mut has_rs = false;
+    let mut has_py = false;
+    let mut has_other = false;
+    for node in graph.nodes.values() {
+        if matches!(node.kind, NodeKind::Asset | NodeKind::TauriCommand) {
+            continue;
+        }
+        match node.language.as_str() {
+            "ts" | "svelte" => has_ts_or_svelte = true,
+            "rs" => has_rs = true,
+            "py" => has_py = true,
+            _ => has_other = true,
+        }
+    }
+    if has_other {
+        return false;
+    }
+    let tier = DeterminismTier::DeterministicTypecheck;
+    let salt = cache.fingerprint_salt();
+    let check_group = |lang_group: &str, langs: &[&str], markers: &[&str]| -> bool {
+        let (full_digest, has_net) = full_language_subgraph_digest(graph, lang_group, langs);
+        if has_net {
+            return false;
+        }
+        let key = VerificationCacheKey {
+            verifier_fingerprint: verifier_fingerprint_for_lang(
+                "typecheck",
+                lang_group,
+                graph,
+                tier,
+                salt.as_deref(),
+            ),
+            witness_or_suite_hash: hash_typecheck_spec(lang_group, "full"),
+            transitive_subgraph_digest: full_digest,
+            config_and_asset_digest: config_and_asset_digest(graph, markers, None),
+        };
+        cache.has_positive_entry(&key, tier)
+    };
+    if has_ts_or_svelte && !check_group("ts+svelte", &["ts", "svelte"], TsWarmState::MARKERS) {
+        return false;
+    }
+    if has_rs && !check_group("rs", &["rs"], RustWarmState::MARKERS) {
+        return false;
+    }
+    if has_py && !check_group("py", &["py"], PyWarmState::MARKERS) {
+        return false;
+    }
+    true
 }
 
 type SessionEntry = (u64, Arc<Mutex<WarmVerifier>>);
@@ -1949,6 +2798,25 @@ impl WarmVerificationPool {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.verify(registry, graph, witnesses)
+    }
+
+    /// Verify `graph` and `witnesses` using both `cache` and the warm session for `scope`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_cached(
+        &self,
+        registry: &LanguageRegistry,
+        scope: &str,
+        base: Option<&SemanticGraph>,
+        base_known_clean: bool,
+        graph: &SemanticGraph,
+        witnesses: &[Witness],
+        cache: &VerificationCache,
+    ) -> Result<VerificationResult, String> {
+        let session = self.session(scope);
+        let mut guard = session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.verify_cached(registry, base, base_known_clean, graph, witnesses, cache)
     }
 
     /// Clear all pooled sessions and shut down any running compiler workers.

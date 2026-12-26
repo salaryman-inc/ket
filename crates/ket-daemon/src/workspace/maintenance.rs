@@ -265,8 +265,30 @@ fn inspect(root: &Path, mut plan: Plan, tip: Option<&Path>) -> Result<String> {
     let (objects, checkpoints) = objects::inspect(root, &mut plan, &log, state.as_ref(), &keys)?;
     let result = plan.publish(root)?;
     let tip_status = if attested { "verified" } else { "not supplied" };
+    let cache_note = if plan.migrate {
+        String::new()
+    } else {
+        let cache_report = ket_lang::inspect_cache_dir(&dir.join("cache"), plan.repair);
+        if cache_report.present {
+            if cache_report.pruned_entries > 0 {
+                format!(
+                    " Verification cache: {} valid, {} corrupt ({} pruned; non-authoritative).",
+                    cache_report.valid_entries,
+                    cache_report.corrupt_entries,
+                    cache_report.pruned_entries
+                )
+            } else {
+                format!(
+                    " Verification cache: {} valid, {} corrupt (non-authoritative).",
+                    cache_report.valid_entries, cache_report.corrupt_entries
+                )
+            }
+        } else {
+            String::new()
+        }
+    };
     Ok(format!(
-        "OK. Objects {objects}, checkpoints {checkpoints}, signed entries {}. Tip attestation {tip_status}. {result}",
+        "OK. Objects {objects}, checkpoints {checkpoints}, signed entries {}. Tip attestation {tip_status}.{cache_note} {result}",
         log.entries.len()
     ))
 }

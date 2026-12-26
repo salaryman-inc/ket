@@ -1,4 +1,5 @@
 mod assets;
+pub mod cache;
 mod files;
 pub use assets::{asset_bytes, asset_node, binary_asset_digest};
 pub use files::{project_files, ProjectIgnores};
@@ -14,6 +15,10 @@ mod verification;
 pub mod warm;
 pub mod suites;
 
+pub use cache::{
+    inspect_cache_dir, CacheInspection, CachedVerificationPayload, DeterminismTier,
+    VerificationCache, VerificationCacheConfig, VerificationCacheKey, VerificationCacheStats,
+};
 pub use python::PythonLanguageAdapter;
 pub use registry::{
     verify_external_plugin_digest, BoundSymbol, ExternalLanguagePluginPin, LanguageAdapter,
@@ -27,7 +32,7 @@ pub use tauri_bridge::{
     extract_tauri_invoke_calls, is_rust_tauri_command_handler, link_tauri_commands,
 };
 pub use ts::{project_asset_nodes, verify_ts_syntax_and_witnesses, TypeScriptLanguageAdapter};
-pub use warm::{WarmVerificationPool, WarmVerifier};
+pub use warm::{is_graph_typecheck_cached_clean, WarmVerificationPool, WarmVerifier};
 
 use std::sync::Arc;
 

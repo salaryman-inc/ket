@@ -1007,6 +1007,7 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
                 typecheck_ms: type_ms,
                 witnesses_ms: wit_ms,
                 total_ms,
+                ..VerificationTimings::default()
             },
         })
     }
@@ -1181,6 +1182,7 @@ pub fn verify_ts_syntax_and_witnesses(
             typecheck_ms: type_ms,
             witnesses_ms: wit_ms,
             total_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            ..VerificationTimings::default()
         },
     })
 }

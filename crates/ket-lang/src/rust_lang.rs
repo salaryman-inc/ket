@@ -1046,6 +1046,7 @@ impl LanguageAdapter for RustLanguageAdapter {
                     typecheck_ms: 0.0,
                     witnesses_ms: 0.0,
                     total_ms: 0.0,
+                    ..VerificationTimings::default()
                 },
             });
         }
@@ -1201,6 +1202,7 @@ impl LanguageAdapter for RustLanguageAdapter {
                 typecheck_ms: type_ms,
                 witnesses_ms: wit_ms,
                 total_ms,
+                ..VerificationTimings::default()
             },
         })
     }
@@ -1383,6 +1385,7 @@ fn verify_cargo(
             typecheck_ms,
             witnesses_ms: t_wit.elapsed().as_secs_f64() * 1000.0,
             total_ms: start.elapsed().as_secs_f64() * 1000.0,
+            ..VerificationTimings::default()
         },
     })
 }

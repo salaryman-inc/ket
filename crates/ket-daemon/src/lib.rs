@@ -61,6 +61,7 @@ mod tests {
                                 typecheck_ms: 0.0,
                                 witnesses_ms: 0.0,
                                 total_ms: 0.0,
+                                ..VerificationTimings::default()
                             },
                         }
                     })
@@ -1631,6 +1632,7 @@ mod tests {
                     typecheck_ms: 0.0,
                     witnesses_ms: 0.0,
                     total_ms: 0.0,
+                    ..ket_core::VerificationTimings::default()
                 },
             }
         })));

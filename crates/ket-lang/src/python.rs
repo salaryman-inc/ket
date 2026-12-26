@@ -974,6 +974,7 @@ impl LanguageAdapter for PythonLanguageAdapter {
                     typecheck_ms: 0.0,
                     witnesses_ms: 0.0,
                     total_ms: proj_ms,
+                    ..VerificationTimings::default()
                 },
             });
         }
@@ -1109,6 +1110,7 @@ impl LanguageAdapter for PythonLanguageAdapter {
                 typecheck_ms: type_ms,
                 witnesses_ms: wit_ms,
                 total_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                ..VerificationTimings::default()
             },
         })
     }

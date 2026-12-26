@@ -11,10 +11,15 @@ pub use reports::{
     SuiteReportError,
 };
 
+use crate::cache::{
+    config_and_asset_digest, hash_suite_spec, suite_subgraph_nodes, verifier_fingerprint_for_suite,
+    witness_code_has_network_effect, CachedVerificationPayload, DeterminismTier, VerificationCache,
+    VerificationCacheKey,
+};
 use crate::{asset_bytes, run_sandboxed_witness, verification::Workspace, LanguageRegistry};
 use cases::{build_evidence_plan, evaluate_suite_reports, EvidencePlan};
 use ket_core::{
-    resolve_template, NodeKind, SemanticGraph, VerificationResult, Witness, WitnessResult,
+    resolve_template, EdgeKind, NodeKind, SemanticGraph, VerificationResult, Witness, WitnessResult,
 };
 use reports::{command_with_report_args, parse_runner_report, report_file_name};
 use serde::{Deserialize, Serialize};
@@ -339,6 +344,151 @@ fn asset_source(graph: &SemanticGraph, node_id: &str) -> Result<Option<String>, 
     Ok(String::from_utf8(bytes).ok())
 }
 
+const SUITE_CONFIG_MARKERS: &[&str] = &["package.json", "Cargo.toml", "Cargo.lock", "pyproject.toml"];
+
+fn suite_cache_key_if_deterministic(
+    cache: Option<&VerificationCache>,
+    runner: Runner,
+    cmd: &[String],
+    mode: &str,
+    graph: &SemanticGraph,
+    suite: &Suite,
+    code: &str,
+) -> Option<VerificationCacheKey> {
+    let cache = cache?;
+    let subgraph = suite_subgraph_nodes(
+        graph,
+        &suite.node,
+        &suite.path,
+        suite.language,
+        code,
+        &suite.witness.target_nodes,
+    );
+    if graph.has_effect_in_subgraph(&subgraph, &EdgeKind::EffectNet)
+        || witness_code_has_network_effect(code)
+    {
+        cache.record_bypass();
+        return None;
+    }
+    let tier = DeterminismTier::DeterministicUnit;
+    let salt = cache.fingerprint_salt();
+    Some(VerificationCacheKey {
+        verifier_fingerprint: verifier_fingerprint_for_suite(
+            runner,
+            cmd,
+            graph,
+            tier,
+            salt.as_deref(),
+        ),
+        witness_or_suite_hash: hash_suite_spec(
+            runner,
+            cmd,
+            mode,
+            &suite.witness.id,
+            &suite.path,
+            &suite.selector,
+            code,
+        ),
+        transitive_subgraph_digest: graph.subgraph_digest(&subgraph),
+        config_and_asset_digest: config_and_asset_digest(
+            graph,
+            SUITE_CONFIG_MARKERS,
+            Some(&suite.node),
+        ),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_simple_suite_cached(
+    cache: Option<&VerificationCache>,
+    registry: &LanguageRegistry,
+    runner: Runner,
+    cmd: &[String],
+    graph: &SemanticGraph,
+    suite: &Suite,
+    workspace_slot: &mut Option<Workspace>,
+    timeout: Duration,
+    result: &mut VerificationResult,
+) -> Result<WitnessResult, String> {
+    let tier = DeterminismTier::DeterministicUnit;
+    let key = suite_cache_key_if_deterministic(
+        cache,
+        runner,
+        cmd,
+        "simple",
+        graph,
+        suite,
+        &suite.witness.code,
+    );
+    if let (Some(c), Some(k)) = (cache, key.as_ref()) {
+        if let Some(CachedVerificationPayload::SuiteWitness { result: cached }) = c.get(k, tier) {
+            result.timings.cache_hits += 1;
+            return Ok(cached);
+        }
+        result.timings.cache_misses += 1;
+    }
+    if workspace_slot.is_none() {
+        *workspace_slot = Some(projected(registry, graph)?);
+    }
+    let check = runner.run(workspace_slot.as_ref().unwrap(), cmd, suite, timeout)?;
+    if let (Some(c), Some(k)) = (cache, key.as_ref()) {
+        c.put(
+            k,
+            tier,
+            CachedVerificationPayload::SuiteWitness {
+                result: check.clone(),
+            },
+        );
+    }
+    Ok(check)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_report_suite_cached(
+    cache: Option<&VerificationCache>,
+    registry: &LanguageRegistry,
+    runner: Runner,
+    cmd: &[String],
+    graph: &SemanticGraph,
+    suite: &Suite,
+    code: &str,
+    workspace_slot: &mut Option<Workspace>,
+    timeout: Duration,
+    result: &mut VerificationResult,
+) -> Result<Result<SuiteReport, SuiteReportError>, String> {
+    let tier = DeterminismTier::DeterministicUnit;
+    let key = suite_cache_key_if_deterministic(
+        cache,
+        runner,
+        cmd,
+        "per_case_report",
+        graph,
+        suite,
+        code,
+    );
+    if let (Some(c), Some(k)) = (cache, key.as_ref()) {
+        if let Some(CachedVerificationPayload::SuitePerCaseReport { report }) = c.get(k, tier) {
+            result.timings.cache_hits += 1;
+            return Ok(report);
+        }
+        result.timings.cache_misses += 1;
+    }
+    if workspace_slot.is_none() {
+        *workspace_slot = Some(projected(registry, graph)?);
+    }
+    let report = runner.run_with_report(workspace_slot.as_ref().unwrap(), cmd, suite, timeout)?;
+    if let (Some(c), Some(k)) = (cache, key.as_ref()) {
+        c.put(
+            k,
+            tier,
+            CachedVerificationPayload::SuitePerCaseReport {
+                report: report.clone(),
+            },
+        );
+    }
+    Ok(report)
+}
+
 impl TestPolicy {
     /// Compare against both cones so deleting a dependency still runs its callers.
     pub fn verify_suites(
@@ -347,6 +497,22 @@ impl TestPolicy {
         base: &SemanticGraph,
         red_base: &SemanticGraph,
         candidate: &SemanticGraph,
+        result: &mut VerificationResult,
+    ) -> Result<(), String> {
+        self.verify_suites_cached(registry, base, red_base, candidate, None, result)
+    }
+
+    /// Verify affected project test suites with optional content-addressed caching.
+    ///
+    /// Base-frontier and candidate-frontier executions are cached separately under their exact
+    /// subgraph digests so per-case red-to-green proof obligations remain strictly sound.
+    pub fn verify_suites_cached(
+        &self,
+        registry: &LanguageRegistry,
+        base: &SemanticGraph,
+        red_base: &SemanticGraph,
+        candidate: &SemanticGraph,
+        cache: Option<&VerificationCache>,
         result: &mut VerificationResult,
     ) -> Result<(), String> {
         self.require_trust()?;
@@ -385,6 +551,7 @@ impl TestPolicy {
                         &previous,
                         red_base,
                         candidate,
+                        cache,
                         &mut green,
                         &mut old_base_workspace,
                         result,
@@ -404,8 +571,18 @@ impl TestPolicy {
                             .ok_or("Missing test node")?
                             .clone(),
                     );
-                    let workspace = projected(registry, &red)?;
-                    let mut check = runner.run(&workspace, cmd, suite, self.timeout())?;
+                    let mut red_workspace = None;
+                    let mut check = run_simple_suite_cached(
+                        cache,
+                        registry,
+                        *runner,
+                        cmd,
+                        &red,
+                        suite,
+                        &mut red_workspace,
+                        self.timeout(),
+                        result,
+                    )?;
                     if check.passed {
                         check.passed = false;
                         check.error = Some(
@@ -416,10 +593,17 @@ impl TestPolicy {
                         continue;
                     }
                 }
-                if green.is_none() {
-                    green = Some(projected(registry, candidate)?);
-                }
-                let check = runner.run(green.as_ref().unwrap(), cmd, suite, self.timeout())?;
+                let check = run_simple_suite_cached(
+                    cache,
+                    registry,
+                    *runner,
+                    cmd,
+                    candidate,
+                    suite,
+                    &mut green,
+                    self.timeout(),
+                    result,
+                )?;
                 result.ok &= check.passed;
                 result.witness_results.push(check);
             }
@@ -440,19 +624,23 @@ impl TestPolicy {
         previous: &[Witness],
         red_base: &SemanticGraph,
         candidate: &SemanticGraph,
+        cache: Option<&VerificationCache>,
         green: &mut Option<Workspace>,
         old_base_workspace: &mut Option<Workspace>,
         result: &mut VerificationResult,
     ) -> Result<(), String> {
         let timeout = self.timeout();
-        if green.is_none() {
-            *green = Some(projected(registry, candidate)?);
-        }
-        let green_report = match runner.run_with_report(
-            green.as_ref().unwrap(),
+        let green_report = match run_report_suite_cached(
+            cache,
+            registry,
+            runner,
             cmd,
+            candidate,
             suite,
+            &suite.witness.code,
+            green,
             timeout,
+            result,
         )? {
             Ok(report) => report,
             Err(err) => {
@@ -485,15 +673,18 @@ impl TestPolicy {
             return Ok(());
         }
 
-        let old_report = if old_source.is_some() {
-            if old_base_workspace.is_none() {
-                *old_base_workspace = Some(projected(registry, red_base)?);
-            }
-            match runner.run_with_report(
-                old_base_workspace.as_ref().unwrap(),
+        let old_report = if let Some(ref old_code) = old_source {
+            match run_report_suite_cached(
+                cache,
+                registry,
+                runner,
                 cmd,
+                red_base,
                 suite,
+                old_code,
+                old_base_workspace,
                 timeout,
+                result,
             )? {
                 Ok(report) => Some(report),
                 Err(SuiteReportError::CollectionFailure(_)) => None,
@@ -521,8 +712,19 @@ impl TestPolicy {
                 .ok_or("Missing test node")?
                 .clone(),
         );
-        let red_workspace = projected(registry, &red)?;
-        let red_report = match runner.run_with_report(&red_workspace, cmd, suite, timeout)? {
+        let mut red_workspace = None;
+        let red_report = match run_report_suite_cached(
+            cache,
+            registry,
+            runner,
+            cmd,
+            &red,
+            suite,
+            &suite.witness.code,
+            &mut red_workspace,
+            timeout,
+            result,
+        )? {
             Ok(report) => report,
             Err(err) => {
                 result.ok = false;

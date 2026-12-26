@@ -23,15 +23,26 @@ Running an entire repository's test suite on every small edit does not scale to 
   - Rust projects run `cargo check --workspace` (with `--locked` when `Cargo.lock` exists), falling back to `rustc` for standalone fixtures.
   - Python uses the project's `.venv` when present (overridable via `KET_PYTHON_CMD`).
 
-## 2. Warm Incremental Verification
+## 2. Warm Incremental Verification & Content-Addressed Verification Cache
 
-Cold-compiling a whole project from scratch on every agent edit adds seconds of unnecessary overhead. Ket maintains a **`WarmVerificationPool`** (`crates/ket-lang/src/warm.rs`):
+Cold-compiling a whole project from scratch on every agent edit adds seconds of unnecessary overhead, and agents frequently retry edits, rebase previews over unrelated advances, or promote already-checked changes. Ket combines two complementary acceleration layers:
 
-- Instead of exporting the entire repository to a brand-new temp directory every time, Ket keeps a warm overlay directory per workspace.
-- On each check, it uses the Merkle trie diff (`O(k log N)`) to write **only** the newly modified or added files and delete removed files.
-- Compilers reuse their native incremental state (such as `tsc --incremental --tsBuildInfoFile`, Cargo's build directory, and Python bytecode) while guaranteeing identical verdicts to a cold check.
-
-> **Next step (#98):** Today, even warm verification still re-runs the compiler/test runner if an agent retries or reverts to an identical subgraph. Issue **#98** will add a content-addressed verification cache keyed by `(verifier fingerprint, witness/suite hash, dirty-cone Merkle hash)` to return both passing verdicts and cached failure diagnostics instantaneously.
+1. **Warm incremental overlays (`WarmVerificationPool`, `crates/ket-lang/src/warm.rs`):**
+   - Instead of exporting the entire repository to a brand-new temp directory every time, Ket keeps a warm overlay directory per workspace.
+   - On each check, it uses the Merkle trie diff (`O(k log N)`) to write **only** the newly modified or added files and delete removed files.
+   - Compilers reuse their native incremental state (persistent TypeScript builder program / `--tsBuildInfoFile`, Cargo's build directory, `rustc` incremental state, and persistent Python worker) while guaranteeing identical verdicts to a cold check.
+2. **Content-addressed verification cache (`VerificationCache`, `crates/ket-lang/src/cache.rs`):**
+   - Keys every cached verdict on the four-part content address `(verifier_fingerprint, witness_or_suite_hash, transitive_subgraph_digest, config_and_asset_digest)`:
+     - **Target nodes & transitive dependency cone:** Every node's full semantic Merkle digest (edges, contracts, bodies, language, file path, directives, exports, and external imports) across the transitive closure and same-module siblings.
+     - **Witness / suite definition & runner config:** Inline witness body/targets or selected test suite source, selector, and runner argv.
+     - **Config & lockfile assets:** Content digests of `tsconfig.json`, `Cargo.toml`, `Cargo.lock`, `package.json`, `pyproject.toml`, type definitions, and other non-test assets.
+     - **Verifier & sandbox fingerprint:** Compiler/interpreter/runner binary digest and `--version` output (e.g. `tsc`, `rustc`, `cargo`, `python`, or configured test runner scripts) plus determinism/sandbox tier.
+   - **Positive and negative caching:** Exact hits skip redundant typecheck, inline witness, and selected test-suite execution across `ket_check`, `ket_land`, preview auto-rebase, and promotion gates — returning both passing verdicts and cached compiler/test failure diagnostics immediately when an agent regenerates a semantically identical subgraph.
+   - **Strict safety & determinism boundaries:**
+     - **Red-to-green stays strictly sound:** Base-Frontier and candidate-Frontier outcomes are cached separately under their exact subgraph digests, and per-case red-on-base / green-on-candidate evaluation always runs on the reports.
+     - **Determinism tier scoping:** Caches deterministic typechecks and sandboxed local unit witnesses/suites by default, supports seed-keyed bounded-TTL entries, and **never** caches across external-network effects (`EffectNet`), transient infrastructure errors/timeouts, or Loop-2 behavioral probes.
+     - **Non-authoritative local artifact:** Stored under `.ket/cache/` as a bounded LRU / size-capped store completely ignored by `log.jsonl` consensus, backups, migrations, and native sync. `ket fsck` reports cache health non-fatally (and `--repair` prunes corrupt cache entries) without ever failing repository integrity if `.ket/cache/` is deleted or corrupted.
+   - **Observability & benchmarks:** `VerificationTimings` reports `cacheHits` / `cacheMisses`, `ket_metrics` exposes cache hit/miss/eviction counters, and `ket bench` measures cold vs. warm vs. cache-hit verification latency.
 
 ## 3. Strict Per-Case Red-to-Green Evidence
 

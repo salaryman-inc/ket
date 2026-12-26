@@ -8,7 +8,10 @@ use ket_core::{
 };
 use ket_crypto::{sign_cert, ActorKeyPair, CertScope, ShortLivedCert};
 use ket_daemon::{ContentObjectStore, KetWorkspaceServer, McpProfile};
-use ket_lang::{create_default_language_registry, WarmVerificationPool};
+use ket_lang::{
+    create_default_language_registry, VerificationCache, VerificationCacheConfig,
+    WarmVerificationPool,
+};
 use serde_json::json;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -241,6 +244,7 @@ fn nodes(report: &mut Report<'_>, size: usize) -> Result<()> {
                 typecheck_ms: 0.0,
                 witnesses_ms: ms,
                 total_ms: ms,
+                ..VerificationTimings::default()
             },
         }
     };
@@ -504,7 +508,48 @@ fn measure_verification_lang(
     }
 
     let [warm_p50_ms, warm_p99_ms] = percentiles(warm_times);
+    let cache_dir = tempfile::tempdir()?;
+    let cache = VerificationCache::open(cache_dir.path(), VerificationCacheConfig::default());
+    let seed = registry.verify_polyglot_graph_cached(
+        &pool,
+        scope,
+        Some(base_graph),
+        true,
+        &cur,
+        &[],
+        &cache,
+    )?;
+    if !seed.ok {
+        return Err(
+            format!("cache-seed verification failed for {system}: {:?}", seed.type_errors).into(),
+        );
+    }
+
+    let mut cache_hit_times = Vec::with_capacity(samples);
+    for _ in 0..samples {
+        let start = Instant::now();
+        let res = registry.verify_polyglot_graph_cached(
+            &pool,
+            scope,
+            Some(base_graph),
+            true,
+            &cur,
+            &[],
+            &cache,
+        )?;
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        if !res.ok || res.timings.cache_hits == 0 || res.timings.cache_misses != 0 {
+            return Err(format!(
+                "expected verification cache hit for {system}: {res:?}"
+            )
+            .into());
+        }
+        cache_hit_times.push(elapsed_ms);
+    }
+
+    let [cache_hit_p50_ms, cache_hit_p99_ms] = percentiles(cache_hit_times);
     let speedup = cold_ms / warm_p50_ms.max(0.001);
+    let cache_hit_speedup = cold_ms / cache_hit_p50_ms.max(0.001);
     report.row(
         Track::B,
         "Incremental verification",
@@ -514,7 +559,10 @@ fn measure_verification_lang(
             "cold_ms": cold_ms,
             "warm_p50_ms": warm_p50_ms,
             "warm_p99_ms": warm_p99_ms,
-            "speedup": speedup
+            "cache_hit_p50_ms": cache_hit_p50_ms,
+            "cache_hit_p99_ms": cache_hit_p99_ms,
+            "speedup": speedup,
+            "cache_hit_speedup": cache_hit_speedup
         }),
     );
     Ok(())
