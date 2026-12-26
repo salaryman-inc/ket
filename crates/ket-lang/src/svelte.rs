@@ -550,6 +550,7 @@ impl LanguageAdapter for SvelteLanguageAdapter {
                     typecheck_ms: 0.0,
                     witnesses_ms: 0.0,
                     total_ms: 0.0,
+                    ..VerificationTimings::default()
                 },
             });
         }
@@ -591,6 +592,7 @@ impl LanguageAdapter for SvelteLanguageAdapter {
                 typecheck_ms: type_ms,
                 witnesses_ms: wit_ms,
                 total_ms,
+                ..VerificationTimings::default()
             },
         })
     }

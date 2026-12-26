@@ -622,6 +622,101 @@ impl SemanticGraph {
         cone
     }
 
+    /// Compute the forward transitive dependency closure of `seeds`, including
+    /// same-module siblings, outgoing graph edges, and `@{nodeId}` template references.
+    ///
+    /// Missing seed IDs remain in the returned set so [`Self::subgraph_digest`] distinguishes
+    /// absent targets from present ones.
+    pub fn forward_closure(&self, seeds: &BTreeSet<NodeId>) -> BTreeSet<NodeId> {
+        let mut closure = BTreeSet::new();
+        let mut queue = VecDeque::new();
+        let mut expanded_modules = BTreeSet::new();
+        for id in seeds {
+            if closure.insert(id.clone()) {
+                queue.push_back(id.clone());
+            }
+        }
+        while let Some(cur) = queue.pop_front() {
+            let Some(node) = self.get_node(&cur) else {
+                continue;
+            };
+            if !matches!(node.kind, NodeKind::Asset | NodeKind::TauriCommand)
+                && expanded_modules.insert(node.module.clone())
+            {
+                for sibling in self.get_nodes_by_module(&node.module) {
+                    if closure.insert(sibling.id.clone()) {
+                        queue.push_back(sibling.id.clone());
+                    }
+                }
+            }
+            for edge in &node.edges {
+                if self.get_node(&edge.to).is_some() && closure.insert(edge.to.clone()) {
+                    queue.push_back(edge.to.clone());
+                }
+            }
+            visit_template_refs(&node.body, |target| {
+                if self.get_node(target).is_some() && closure.insert(target.to_string()) {
+                    queue.push_back(target.to_string());
+                }
+            });
+        }
+        closure
+    }
+
+    /// Compute the verification cone for `seeds` relative to an optional `base` graph:
+    /// reverse dependents in both `self` and `base`, remaining siblings of deleted nodes,
+    /// and the full forward transitive dependency closure in `self`.
+    pub fn verification_cone(
+        &self,
+        base: Option<&Self>,
+        seeds: &BTreeSet<NodeId>,
+    ) -> BTreeSet<NodeId> {
+        let mut affected = self.dirty_cone(seeds);
+        if let Some(prev) = base {
+            for id in prev.dirty_cone(seeds) {
+                affected.insert(id.clone());
+                if self.get_node(&id).is_none() {
+                    if let Some(old_node) = prev.get_node(&id) {
+                        if !matches!(old_node.kind, NodeKind::Asset | NodeKind::TauriCommand) {
+                            for sibling in self.get_nodes_by_module(&old_node.module) {
+                                affected.insert(sibling.id.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.forward_closure(&affected)
+    }
+
+    /// Compute a canonical SHA-256 content digest over `node_ids`, hashing every semantic
+    /// field of present nodes via [`MerkleValue::merkle_digest`] and explicitly tagging
+    /// missing IDs.
+    pub fn subgraph_digest(&self, node_ids: &BTreeSet<NodeId>) -> String {
+        let mut h = Sha256::new();
+        h.update(b"ket-subgraph-v1:");
+        h.update((node_ids.len() as u64).to_be_bytes());
+        for id in node_ids {
+            if let Some(node) = self.get_node(id) {
+                h.update([1u8]);
+                feed_str(&mut h, id);
+                h.update(node.merkle_digest());
+            } else {
+                h.update([0u8]);
+                feed_str(&mut h, id);
+            }
+        }
+        hex::encode(h.finalize())
+    }
+
+    /// Returns `true` if any live node in `node_ids` carries an outgoing edge of `effect`.
+    pub fn has_effect_in_subgraph(&self, node_ids: &BTreeSet<NodeId>, effect: &EdgeKind) -> bool {
+        node_ids
+            .iter()
+            .filter_map(|id| self.get_node(id))
+            .any(|node| node.edges.iter().any(|edge| &edge.kind == effect))
+    }
+
     /// Select witnesses whose `target_nodes` intersect the dirty reverse-dependency cone,
     /// plus global witnesses (`target_nodes.is_empty()`).
     pub fn select_affected_witnesses<'a>(

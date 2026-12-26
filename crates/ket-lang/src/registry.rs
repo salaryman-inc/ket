@@ -438,6 +438,7 @@ impl LanguageRegistry {
                 typecheck_ms: type_ms,
                 witnesses_ms: wit_ms,
                 total_ms,
+                ..ket_core::VerificationTimings::default()
             },
         })
     }
@@ -452,6 +453,23 @@ impl LanguageRegistry {
         witnesses: &[Witness],
     ) -> Result<VerificationResult, String> {
         pool.verify(self, scope, graph, witnesses)
+    }
+
+    /// Verify `graph` and `witnesses` using both the content-addressed [`crate::VerificationCache`]
+    /// and a pooled [`crate::WarmVerifier`], returning cached positive/negative verdicts on exact
+    /// hits and falling back to warm incremental verification on misses.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_polyglot_graph_cached(
+        &self,
+        pool: &crate::WarmVerificationPool,
+        scope: &str,
+        base: Option<&SemanticGraph>,
+        base_known_clean: bool,
+        graph: &SemanticGraph,
+        witnesses: &[Witness],
+        cache: &crate::VerificationCache,
+    ) -> Result<VerificationResult, String> {
+        pool.verify_cached(self, scope, base, base_known_clean, graph, witnesses, cache)
     }
 }
 

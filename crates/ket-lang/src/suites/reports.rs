@@ -2,13 +2,14 @@
 
 use super::Runner;
 use crate::WitnessExecOutput;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 
 /// Outcome of an individual test case extracted from a runner report.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CaseOutcome {
     Passed,
     Failed,
@@ -18,7 +19,8 @@ pub enum CaseOutcome {
 }
 
 /// Normalized result for one test case with a stable suite-relative case ID.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CaseResult {
     pub id: String,
     pub case_key: String,
@@ -29,7 +31,8 @@ pub struct CaseResult {
 }
 
 /// Parsed per-case results for one suite execution.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SuiteReport {
     pub cases: Vec<CaseResult>,
     pub suite_errors: Vec<String>,
@@ -42,7 +45,8 @@ impl SuiteReport {
 }
 
 /// Distinct failure modes when collecting or parsing a runner report.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "message", rename_all = "snake_case")]
 pub enum SuiteReportError {
     MissingReport(String),
     InvalidReport(String),

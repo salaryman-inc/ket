@@ -14,11 +14,11 @@ use crate::object_store::{
 use crate::transaction::{bytes_digest, combine_revision, file_digest, revision, Transaction};
 use crate::write_atomic;
 use ket_core::{
-    apply_patch_set, ActorType, Assumption, CausalPatch, EnvironmentManager, EnvironmentState,
-    FinalityController, FrontierId, GraphOp, KetRepo, LandingAuthorization, MetricsTracker,
-    NarrativeEntry, NarrativeLedger, NodeId, PatchId, PersistedEnvState, PreviewDeployStatus,
-    PreviewEnvironment, Principal, SemanticGraph, SolveReport, VerificationResult,
-    VerificationTimings, Witness,
+    apply_patch_set, ActorType, Assumption, CausalPatch, EdgeKind, EnvironmentManager,
+    EnvironmentState, FinalityController, FrontierId, GraphOp, KetRepo, LandingAuthorization,
+    MetricsTracker, NarrativeEntry, NarrativeLedger, NodeId, PatchId, PersistedEnvState,
+    PreviewDeployStatus, PreviewEnvironment, Principal, SemanticGraph, SolveReport,
+    VerificationResult, VerificationTimings, Witness,
 };
 use ket_crypto::persistence::{read_json_lines_with_bytes, WorkspaceLock};
 use ket_crypto::schema;
@@ -28,9 +28,15 @@ use ket_crypto::{
     KeyRegistry, LmsReleaseAttestation, LmsReleaseKeyPair, PatchLogStore, ReleaseManifest,
     ShortLivedCert,
 };
+use ket_lang::cache::{
+    config_and_asset_digest, hash_witness_batch, verifier_fingerprint_for_custom,
+    witness_code_has_network_effect, witness_subgraph_nodes, CachedVerificationPayload,
+    DeterminismTier, VerificationCacheKey,
+};
 use ket_lang::suites::TestPolicy;
 use ket_lang::{
-    create_default_language_registry, LanguageBindRequest, LanguageRegistry, WarmVerificationPool,
+    create_default_language_registry, is_graph_typecheck_cached_clean, LanguageBindRequest,
+    LanguageRegistry, VerificationCache, VerificationCacheConfig, WarmVerificationPool,
 };
 pub use probes::{finality_events, run_probe_worker, use_probe_process};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -304,29 +310,210 @@ impl std::fmt::Debug for VerifierHook {
     }
 }
 
+const CUSTOM_CACHE_MARKERS: &[&str] = &[
+    "tsconfig.json",
+    "package.json",
+    "Cargo.toml",
+    "Cargo.lock",
+    "pyproject.toml",
+];
+
+#[allow(clippy::too_many_arguments)]
+fn run_custom_verifier_cached(
+    hook: &VerifierHook,
+    custom_fp: &str,
+    cache: &VerificationCache,
+    verified_clean_roots: &RefCell<BTreeSet<String>>,
+    base: Option<&SemanticGraph>,
+    base_known_clean: bool,
+    graph: &SemanticGraph,
+    witnesses: &[Witness],
+) -> VerificationResult {
+    let t0 = Instant::now();
+    let tier = DeterminismTier::DeterministicUnit;
+    let salt = cache.fingerprint_salt();
+    let cfg_digest = config_and_asset_digest(graph, CUSTOM_CACHE_MARKERS, None);
+    let full_has_net = graph
+        .nodes
+        .values()
+        .any(|n| n.edges.iter().any(|e| e.kind == EdgeKind::EffectNet))
+        || witnesses
+            .iter()
+            .any(|w| witness_code_has_network_effect(&w.code));
+
+    let changed = base.map_or_default(|b| b.diff_node_ids(graph));
+    let all_targets_bounded = witnesses.iter().all(|w| !w.target_nodes.is_empty());
+    let fp = verifier_fingerprint_for_custom(custom_fp, tier, salt.as_deref());
+
+    let full_key = VerificationCacheKey {
+        verifier_fingerprint: fp.clone(),
+        witness_or_suite_hash: hash_witness_batch("custom:full", witnesses),
+        transitive_subgraph_digest: graph.merkle_root_hex(),
+        config_and_asset_digest: cfg_digest.clone(),
+    };
+
+    let cone_info = base.and_then(|prev| {
+        if changed.is_empty() || !all_targets_bounded {
+            return None;
+        }
+        let mut cone = graph.verification_cone(Some(prev), &changed);
+        for w in witnesses {
+            cone.extend(witness_subgraph_nodes(graph, w, None));
+        }
+        let cone_has_net = graph.has_effect_in_subgraph(&cone, &EdgeKind::EffectNet)
+            || witnesses
+                .iter()
+                .any(|w| witness_code_has_network_effect(&w.code));
+        let cone_key = VerificationCacheKey {
+            verifier_fingerprint: fp,
+            witness_or_suite_hash: hash_witness_batch("custom:dirty_cone", witnesses),
+            transitive_subgraph_digest: graph.subgraph_digest(&cone),
+            config_and_asset_digest: cfg_digest,
+        };
+        Some((cone_key, cone_has_net))
+    });
+
+    let bypass_net = if base_known_clean {
+        cone_info
+            .as_ref()
+            .map_or(full_has_net, |(_, cone_net)| *cone_net)
+    } else {
+        full_has_net
+    };
+    if bypass_net {
+        cache.record_bypass();
+        let res = (hook.0)(graph, witnesses);
+        if res.ok {
+            verified_clean_roots
+                .borrow_mut()
+                .insert(graph.merkle_root_hex());
+        }
+        return res;
+    }
+
+    if let Some(CachedVerificationPayload::FullVerification {
+        ok,
+        type_errors,
+        witness_results,
+    }) = cache.get(&full_key, tier)
+    {
+        if ok {
+            verified_clean_roots
+                .borrow_mut()
+                .insert(graph.merkle_root_hex());
+        }
+        return VerificationResult {
+            ok,
+            type_errors,
+            witness_results,
+            timings: VerificationTimings {
+                total_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                cache_hits: 1,
+                cache_misses: 0,
+                ..VerificationTimings::default()
+            },
+        };
+    }
+
+    if base_known_clean {
+        if let Some((ref cone_key, false)) = cone_info {
+            if let Some(CachedVerificationPayload::FullVerification {
+                ok,
+                type_errors,
+                witness_results,
+            }) = cache.get(cone_key, tier)
+            {
+                if ok {
+                    verified_clean_roots
+                        .borrow_mut()
+                        .insert(graph.merkle_root_hex());
+                }
+                return VerificationResult {
+                    ok,
+                    type_errors,
+                    witness_results,
+                    timings: VerificationTimings {
+                        total_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                        cache_hits: 1,
+                        cache_misses: 0,
+                        ..VerificationTimings::default()
+                    },
+                };
+            }
+        }
+    }
+
+    let mut res = (hook.0)(graph, witnesses);
+    res.timings.cache_misses += 1;
+    let payload = CachedVerificationPayload::FullVerification {
+        ok: res.ok,
+        type_errors: res.type_errors.clone(),
+        witness_results: res.witness_results.clone(),
+    };
+    if !full_has_net {
+        cache.put(&full_key, tier, payload.clone());
+    }
+    if let Some((ref cone_key, false)) = cone_info {
+        if base_known_clean || res.ok {
+            cache.put(cone_key, tier, payload);
+        }
+    }
+    if res.ok {
+        verified_clean_roots
+            .borrow_mut()
+            .insert(graph.merkle_root_hex());
+    }
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_verifier(
     registry: &LanguageRegistry,
     warm: &WarmVerificationPool,
+    cache: &VerificationCache,
+    verified_clean_roots: &RefCell<BTreeSet<String>>,
     scope: &str,
     custom: Option<&VerifierHook>,
+    custom_fp: &str,
+    base: Option<&SemanticGraph>,
+    base_known_clean: bool,
     graph: &SemanticGraph,
     witnesses: &[Witness],
 ) -> VerificationResult {
     if let Some(hook) = custom {
-        return (hook.0)(graph, witnesses);
+        return run_custom_verifier_cached(
+            hook,
+            custom_fp,
+            cache,
+            verified_clean_roots,
+            base,
+            base_known_clean,
+            graph,
+            witnesses,
+        );
     }
-    match registry.verify_polyglot_graph_warm(warm, scope, graph, witnesses) {
-        Ok(res) => res,
+    match registry.verify_polyglot_graph_cached(
+        warm,
+        scope,
+        base,
+        base_known_clean,
+        graph,
+        witnesses,
+        cache,
+    ) {
+        Ok(res) => {
+            if res.ok {
+                verified_clean_roots
+                    .borrow_mut()
+                    .insert(graph.merkle_root_hex());
+            }
+            res
+        }
         Err(err) => VerificationResult {
             ok: false,
             type_errors: vec![format!("Verification failed (fail-closed): {err}")],
             witness_results: vec![],
-            timings: VerificationTimings {
-                projection_ms: 0.0,
-                typecheck_ms: 0.0,
-                witnesses_ms: 0.0,
-                total_ms: 0.0,
-            },
+            timings: VerificationTimings::default(),
         },
     }
 }
@@ -334,12 +521,27 @@ fn run_verifier(
 struct Checks<'a> {
     registry: &'a LanguageRegistry,
     warm: &'a WarmVerificationPool,
+    cache: &'a VerificationCache,
+    verified_clean_roots: &'a RefCell<BTreeSet<String>>,
     scope: &'a str,
     custom: Option<&'a VerifierHook>,
+    custom_fp: &'a str,
     tests: &'a TestPolicy,
 }
 
 impl Checks<'_> {
+    fn is_clean(&self, graph: &SemanticGraph) -> bool {
+        let root = graph.merkle_root_hex();
+        if self.verified_clean_roots.borrow().contains(&root) {
+            return true;
+        }
+        if self.custom.is_none() && is_graph_typecheck_cached_clean(graph, self.cache) {
+            self.verified_clean_roots.borrow_mut().insert(root);
+            return true;
+        }
+        false
+    }
+
     fn verify(
         &self,
         repo: &KetRepo,
@@ -354,20 +556,21 @@ impl Checks<'_> {
                     ok: false,
                     type_errors: vec![reason],
                     witness_results: vec![],
-                    timings: VerificationTimings {
-                        projection_ms: 0.,
-                        typecheck_ms: 0.,
-                        witnesses_ms: 0.,
-                        total_ms: 0.,
-                    },
+                    timings: VerificationTimings::default(),
                 }
             }
         };
+        let base_known_clean = self.is_clean(&repo.graph);
         let mut result = run_verifier(
             self.registry,
             self.warm,
+            self.cache,
+            self.verified_clean_roots,
             self.scope,
             self.custom,
+            self.custom_fp,
+            Some(&repo.graph),
+            base_known_clean,
             graph,
             witnesses,
         );
@@ -385,10 +588,14 @@ impl Checks<'_> {
                 }
             }
         }
-        if let Err(error) =
-            self.tests
-                .verify_suites(self.registry, &repo.graph, base, graph, &mut result)
-        {
+        if let Err(error) = self.tests.verify_suites_cached(
+            self.registry,
+            &repo.graph,
+            base,
+            graph,
+            Some(self.cache),
+            &mut result,
+        ) {
             result.ok = false;
             result.type_errors.push(error);
         }
@@ -426,8 +633,13 @@ impl Checks<'_> {
                 let red = run_verifier(
                     self.registry,
                     self.warm,
+                    self.cache,
+                    self.verified_clean_roots,
                     "red_base",
                     self.custom,
+                    self.custom_fp,
+                    None,
+                    false,
                     snapshot,
                     std::slice::from_ref(w),
                 );
@@ -516,7 +728,10 @@ pub struct KetWorkspaceServer {
     patch_counter: usize,
     pub(crate) read_tracking: ReadTracking,
     warm_verifiers: WarmVerificationPool,
+    pub verification_cache: VerificationCache,
+    verified_clean_roots: RefCell<BTreeSet<String>>,
     custom_verifier: Option<VerifierHook>,
+    custom_verifier_fingerprint: String,
     key_home_override: Option<PathBuf>,
     key_id: Option<String>,
 }
@@ -712,6 +927,8 @@ impl KetWorkspaceServer {
             webhook_secrets.clone(),
         )));
 
+        let verification_cache =
+            VerificationCache::open(ket_dir.join("cache"), VerificationCacheConfig::default());
         let mut server = Self {
             source_dir,
             store_root,
@@ -757,7 +974,10 @@ impl KetWorkspaceServer {
             patch_counter: 0,
             read_tracking: ReadTracking::default(),
             warm_verifiers: WarmVerificationPool::new(),
+            verification_cache,
+            verified_clean_roots: RefCell::default(),
             custom_verifier: None,
+            custom_verifier_fingerprint: "custom-verifier-v1".to_string(),
             key_home_override: None,
             key_id: None,
         };
@@ -890,6 +1110,24 @@ impl KetWorkspaceServer {
         self.custom_verifier = verifier.map(VerifierHook);
     }
 
+    pub fn set_custom_verifier_fingerprint(&mut self, fingerprint: impl Into<String>) {
+        self.custom_verifier_fingerprint = fingerprint.into();
+    }
+
+    fn is_graph_known_clean(&self, graph: &SemanticGraph) -> bool {
+        let root = graph.merkle_root_hex();
+        if self.verified_clean_roots.borrow().contains(&root) {
+            return true;
+        }
+        if self.custom_verifier.is_none()
+            && is_graph_typecheck_cached_clean(graph, &self.verification_cache)
+        {
+            self.verified_clean_roots.borrow_mut().insert(root);
+            return true;
+        }
+        false
+    }
+
     pub fn set_key_home(&mut self, key_home: Option<PathBuf>) {
         self.key_home_override = key_home;
     }
@@ -926,11 +1164,35 @@ impl KetWorkspaceServer {
         Checks {
             registry: &self.registry,
             warm: &self.warm_verifiers,
+            cache: &self.verification_cache,
+            verified_clean_roots: &self.verified_clean_roots,
             scope: "repo",
             custom: self.custom_verifier.as_ref(),
+            custom_fp: &self.custom_verifier_fingerprint,
             tests: &self.tests,
         }
         .verify(&self.repo, graph, witnesses, &[])
+    }
+
+    /// Verify a Preview Lens (including after auto-rebase) against its current base environment.
+    pub fn verify_preview(&self, slug: &str) -> Result<VerificationResult, String> {
+        let pv = self
+            .envs
+            .previews
+            .get(slug)
+            .ok_or_else(|| format!("Unknown preview: {slug}"))?;
+        let base_env = self
+            .envs
+            .environments
+            .get(&pv.base_env)
+            .ok_or_else(|| format!("Unknown base environment: {}", pv.base_env))?;
+        let mut merged_ids = base_env.patch_ids.clone();
+        for pid in &pv.patch_ids {
+            if !merged_ids.contains(pid) {
+                merged_ids.push(pid.clone());
+            }
+        }
+        self.verify_env_transition(&base_env.patch_ids, &merged_ids)
     }
 
     fn verify_env_transition(
@@ -981,25 +1243,37 @@ impl KetWorkspaceServer {
             }
             by_id.into_values().collect()
         };
+        let base_known_clean = self.is_graph_known_clean(&base_graph);
         let mut result = run_verifier(
             &self.registry,
             &self.warm_verifiers,
+            &self.verification_cache,
+            &self.verified_clean_roots,
             "env",
             self.custom_verifier.as_ref(),
+            &self.custom_verifier_fingerprint,
+            Some(&base_graph),
+            base_known_clean,
             &candidate_graph,
             &affected,
         );
         if result.ok && !self.tests.runners.is_empty() {
-            if let Err(err) = self.tests.verify_suites(
+            if let Err(err) = self.tests.verify_suites_cached(
                 &self.registry,
                 &base_graph,
                 &base_graph,
                 &candidate_graph,
+                Some(&self.verification_cache),
                 &mut result,
             ) {
                 result.ok = false;
                 result.type_errors.push(err);
             }
+        }
+        if result.ok {
+            self.verified_clean_roots
+                .borrow_mut()
+                .insert(candidate_graph.merkle_root_hex());
         }
         Ok(result)
     }
@@ -1025,8 +1299,11 @@ impl KetWorkspaceServer {
         let checks = Checks {
             registry: &self.registry,
             warm: &self.warm_verifiers,
+            cache: &self.verification_cache,
+            verified_clean_roots: &self.verified_clean_roots,
             scope: "repo",
             custom: self.custom_verifier.as_ref(),
+            custom_fp: &self.custom_verifier_fingerprint,
             tests: &self.tests,
         };
         Ok(self
@@ -1682,7 +1959,12 @@ impl KetWorkspaceServer {
             }
             fresh.webhook_max_age_secs = self.webhook_max_age_secs;
             fresh.warm_verifiers = std::mem::take(&mut self.warm_verifiers);
+            fresh.verification_cache = self.verification_cache.clone();
+            fresh.verified_clean_roots = std::mem::take(&mut self.verified_clean_roots);
             fresh.custom_verifier = self.custom_verifier.take();
+            fresh
+                .custom_verifier_fingerprint
+                .clone_from(&self.custom_verifier_fingerprint);
             fresh.key_home_override = self.key_home_override.take();
             fresh.read_tracking = std::mem::take(&mut self.read_tracking);
             fresh.narrative = std::mem::take(&mut self.narrative);
@@ -2377,8 +2659,11 @@ impl KetWorkspaceServer {
                     let checks = Checks {
                         registry: &self.registry,
                         warm: &self.warm_verifiers,
+                        cache: &self.verification_cache,
+                        verified_clean_roots: &self.verified_clean_roots,
                         scope: "repo",
                         custom: self.custom_verifier.as_ref(),
+                        custom_fp: &self.custom_verifier_fingerprint,
                         tests: &self.tests,
                     };
                     Some(checks.verify(&self.repo, &dry_res.graph, &targeted, &[dry_patch]))
@@ -3170,6 +3455,7 @@ impl KetWorkspaceServer {
             "ket_metrics" => Ok(json!({
                 "ok": true,
                 "summary": self.metrics.summarize(),
+                "verificationCache": self.verification_cache.stats(),
             })),
             other => Err(format!("Unknown ket tool: {other}")),
         }

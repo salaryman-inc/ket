@@ -1525,6 +1525,7 @@ mod tests {
                     typecheck_ms: 0.0,
                     witnesses_ms: 0.0,
                     total_ms: 0.0,
+                    ..VerificationTimings::default()
                 },
             }
         };
@@ -1918,6 +1919,7 @@ mod tests {
                 typecheck_ms: 0.0,
                 witnesses_ms: 0.0,
                 total_ms: 0.0,
+                ..VerificationTimings::default()
             },
         };
         let mut verified_repo = KetRepo::new(base.clone(), vec![]);

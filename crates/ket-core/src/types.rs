@@ -430,13 +430,17 @@ pub struct WitnessResult {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VerificationTimings {
     pub projection_ms: f64,
     pub typecheck_ms: f64,
     pub witnesses_ms: f64,
     pub total_ms: f64,
+    #[serde(default)]
+    pub cache_hits: u32,
+    #[serde(default)]
+    pub cache_misses: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

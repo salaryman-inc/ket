@@ -1,0 +1,1890 @@
+//! Content-addressed verification cache keyed by verifier fingerprint, witness/suite hash,
+//! transitive dependency subgraph Merkle digest, and config/asset digest.
+//!
+//! Stores both positive verdicts and negative diagnostics in a non-authoritative, bounded
+//! LRU local store under `.ket/cache/` (or in-memory for standalone benchmarks/tests).
+//! Strictly excludes non-deterministic tiers, external-network effects (`EffectNet`),
+//! transient infrastructure errors/timeouts, and Loop-2 probes.
+
+use crate::python::python_interpreter_in;
+use crate::suites::{standalone_test, CaseOutcome, Runner, SuiteReport, SuiteReportError};
+use crate::verification::resolve_project_dir;
+use crate::warm::resolve_typescript_module_for_graph;
+use ket_core::{
+    extract_template_refs, EdgeKind, MerkleValue, NodeId, NodeKind, SemanticGraph, Witness,
+    WitnessResult,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const CACHE_SCHEMA_VERSION: u32 = 1;
+const SANDBOX_TIER_TAG: &str = "ket-sandbox-scrubbed-v1";
+const SMALL_FILE_HASH_THRESHOLD: u64 = 512 * 1024;
+const SMALL_CONFIG_DIRECT_READ_THRESHOLD: u64 = 64 * 1024;
+
+/// Default maximum disk/memory cache budget (64 MiB).
+pub const DEFAULT_CACHE_MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// Default maximum number of cached entries before LRU eviction.
+pub const DEFAULT_CACHE_MAX_ENTRIES: usize = 4_096;
+/// Default bounded TTL (seconds) for seed-keyed verification entries.
+pub const DEFAULT_SEEDED_TTL_SECS: u64 = 3_600;
+
+/// Determinism and sandbox tier governing whether and how a verification entry may be cached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "tier", rename_all = "snake_case")]
+pub enum DeterminismTier {
+    /// Deterministic static typecheck or syntax check (cached by default).
+    DeterministicTypecheck,
+    /// Sandboxed local unit witness or selected test suite without network effects (cached by default).
+    DeterministicUnit,
+    /// Seed-keyed verification with bounded TTL.
+    SeededBounded { seed: u64 },
+    /// Non-deterministic, unsandboxed, or external-network verification (never cached).
+    NonDeterministic,
+}
+
+impl DeterminismTier {
+    /// Returns `true` when this tier is permitted to read from and write to the verification cache.
+    pub const fn is_cacheable(self) -> bool {
+        !matches!(self, Self::NonDeterministic)
+    }
+
+    /// Stable canonical tag included in `verifier_fingerprint`.
+    pub fn tag(self) -> String {
+        match self {
+            Self::DeterministicTypecheck => "deterministic_typecheck".to_owned(),
+            Self::DeterministicUnit => "deterministic_unit".to_owned(),
+            Self::SeededBounded { seed } => format!("seeded_bounded:{seed}"),
+            Self::NonDeterministic => "non_deterministic".to_owned(),
+        }
+    }
+}
+
+/// Configuration for the bounded local verification cache.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerificationCacheConfig {
+    pub max_bytes: u64,
+    pub max_entries: usize,
+    pub default_ttl_secs: Option<u64>,
+    pub seeded_ttl_secs: u64,
+    pub enabled: bool,
+}
+
+impl Default for VerificationCacheConfig {
+    fn default() -> Self {
+        Self {
+            max_bytes: DEFAULT_CACHE_MAX_BYTES,
+            max_entries: DEFAULT_CACHE_MAX_ENTRIES,
+            default_ttl_secs: None,
+            seeded_ttl_secs: DEFAULT_SEEDED_TTL_SECS,
+            enabled: true,
+        }
+    }
+}
+
+/// Deterministic four-part content-addressed key for verification cache entries.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerificationCacheKey {
+    pub verifier_fingerprint: String,
+    pub witness_or_suite_hash: String,
+    pub transitive_subgraph_digest: String,
+    pub config_and_asset_digest: String,
+}
+
+impl VerificationCacheKey {
+    /// Compute the canonical SHA-256 hex address of this four-part key.
+    pub fn digest_hex(&self) -> String {
+        let mut h = Sha256::new();
+        h.update(b"ket-vcache-key-v1:");
+        feed_str(&mut h, &self.verifier_fingerprint);
+        feed_str(&mut h, &self.witness_or_suite_hash);
+        feed_str(&mut h, &self.transitive_subgraph_digest);
+        feed_str(&mut h, &self.config_and_asset_digest);
+        hex::encode(h.finalize())
+    }
+}
+
+/// Cached positive or negative verification payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CachedVerificationPayload {
+    Typecheck {
+        type_errors: Vec<String>,
+    },
+    InlineWitness {
+        result: WitnessResult,
+    },
+    SuiteWitness {
+        result: WitnessResult,
+    },
+    SuitePerCaseReport {
+        report: Result<SuiteReport, SuiteReportError>,
+    },
+    FullVerification {
+        ok: bool,
+        type_errors: Vec<String>,
+        witness_results: Vec<WitnessResult>,
+    },
+}
+
+impl CachedVerificationPayload {
+    /// Returns `true` if this payload represents a passing verdict.
+    pub fn is_positive(&self) -> bool {
+        match self {
+            Self::Typecheck { type_errors } => type_errors.is_empty(),
+            Self::InlineWitness { result } | Self::SuiteWitness { result } => result.passed,
+            Self::SuitePerCaseReport { report } => report.as_ref().is_ok_and(|rep| {
+                rep.suite_errors.is_empty()
+                    && rep
+                        .cases
+                        .iter()
+                        .all(|c| matches!(c.outcome, CaseOutcome::Passed | CaseOutcome::Skipped))
+            }),
+            Self::FullVerification { ok, .. } => *ok,
+        }
+    }
+
+    /// Returns `false` for transient infrastructure failures (timeouts, missing executables,
+    /// spawn errors) so they are never persisted into the cache.
+    pub fn is_cacheable_outcome(&self) -> bool {
+        match self {
+            Self::Typecheck { type_errors } => {
+                !type_errors.iter().any(|e| is_transient_error(e))
+            }
+            Self::InlineWitness { result } | Self::SuiteWitness { result } => {
+                result.passed
+                    || !result
+                        .error
+                        .as_deref()
+                        .is_some_and(is_transient_error)
+            }
+            Self::SuitePerCaseReport { report } => match report {
+                Ok(rep) => !rep
+                    .cases
+                    .iter()
+                    .any(|c| c.outcome == CaseOutcome::TimedOut),
+                Err(SuiteReportError::CollectionFailure(_)) => true,
+                Err(_) => false,
+            },
+            Self::FullVerification {
+                type_errors,
+                witness_results,
+                ..
+            } => {
+                !type_errors.iter().any(|e| is_transient_error(e))
+                    && !witness_results.iter().any(|w| {
+                        !w.passed && w.error.as_deref().is_some_and(is_transient_error)
+                    })
+            }
+        }
+    }
+}
+
+fn is_transient_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("timed out")
+        || lower.contains("unavailable (fail-closed)")
+        || lower.contains("failed to invoke")
+        || lower.contains("cannot run ")
+        || lower.contains("interpreter unavailable")
+        || lower.contains("compiler unavailable")
+}
+
+/// Runtime observability metrics for [`VerificationCache`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerificationCacheStats {
+    pub hits: u64,
+    pub positive_hits: u64,
+    pub negative_hits: u64,
+    pub misses: u64,
+    pub bypassed_non_deterministic: u64,
+    pub evictions: u64,
+    pub corrupt_entries_ignored: u64,
+    pub stored_entries: usize,
+    pub stored_bytes: u64,
+}
+
+/// Non-fatal health report returned by [`inspect_cache_dir`] for `ket fsck`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheInspection {
+    pub present: bool,
+    pub valid_entries: usize,
+    pub corrupt_entries: usize,
+    pub pruned_entries: usize,
+    pub total_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CacheDiskEntry {
+    schema_version: u32,
+    key_digest: String,
+    key: VerificationCacheKey,
+    tier: DeterminismTier,
+    created_at_unix: u64,
+    last_accessed_unix: u64,
+    access_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expires_at_unix: Option<u64>,
+    payload: CachedVerificationPayload,
+    payload_sha256: String,
+}
+
+#[derive(Debug, Clone)]
+struct IndexMeta {
+    size_bytes: u64,
+    last_accessed_unix: u64,
+    access_seq: u64,
+    expires_at_unix: Option<u64>,
+    path: Option<PathBuf>,
+    in_memory: Option<CacheDiskEntry>,
+}
+
+#[derive(Debug)]
+struct CacheInner {
+    dir: Option<PathBuf>,
+    config: VerificationCacheConfig,
+    fingerprint_salt: Option<String>,
+    clock_override: Option<u64>,
+    seq: u64,
+    total_bytes: u64,
+    entries: BTreeMap<String, IndexMeta>,
+    stats: VerificationCacheStats,
+}
+
+/// Thread-safe, cloneable handle to a bounded local verification cache.
+#[derive(Debug, Clone)]
+pub struct VerificationCache {
+    inner: Arc<Mutex<CacheInner>>,
+}
+
+impl Default for VerificationCache {
+    fn default() -> Self {
+        Self::in_memory(VerificationCacheConfig::default())
+    }
+}
+
+impl VerificationCache {
+    /// Open a disk-backed verification cache rooted at `dir` (typically `.ket/cache`).
+    ///
+    /// Lazily creates `dir` on first write and gracefully ignores missing or corrupt files.
+    pub fn open(dir: impl AsRef<Path>, config: VerificationCacheConfig) -> Self {
+        let dir = dir.as_ref().to_path_buf();
+        let mut inner = CacheInner {
+            dir: Some(dir.clone()),
+            config,
+            fingerprint_salt: None,
+            clock_override: None,
+            seq: 0,
+            total_bytes: 0,
+            entries: BTreeMap::new(),
+            stats: VerificationCacheStats::default(),
+        };
+        inner.load_index_from_disk(&dir);
+        Self {
+            inner: Arc::new(Mutex::new(inner)),
+        }
+    }
+
+    /// Create an in-memory bounded verification cache (used for tests and benchmarks).
+    pub fn in_memory(config: VerificationCacheConfig) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(CacheInner {
+                dir: None,
+                config,
+                fingerprint_salt: None,
+                clock_override: None,
+                seq: 0,
+                total_bytes: 0,
+                entries: BTreeMap::new(),
+                stats: VerificationCacheStats::default(),
+            })),
+        }
+    }
+
+    /// Optional on-disk root directory of this cache.
+    pub fn dir(&self) -> Option<PathBuf> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.dir.clone()
+    }
+
+    /// Return the active cache configuration.
+    pub fn config(&self) -> VerificationCacheConfig {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.config.clone()
+    }
+
+    /// Update the cache configuration and enforce bounds immediately.
+    pub fn set_config(&self, config: VerificationCacheConfig) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.config = config;
+        guard.evict_if_needed();
+    }
+
+    /// Set an optional verifier fingerprint salt (e.g. for policy rotation or tests).
+    pub fn set_fingerprint_salt(&self, salt: Option<String>) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.fingerprint_salt = salt;
+    }
+
+    /// Read the active verifier fingerprint salt, if any.
+    pub fn fingerprint_salt(&self) -> Option<String> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.fingerprint_salt.clone()
+    }
+
+    /// Override the wall-clock Unix timestamp (seconds) used for TTL checks (for deterministic tests).
+    pub fn set_clock_override(&self, now_unix: Option<u64>) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.clock_override = now_unix;
+    }
+
+    /// Snapshot current cache hit/miss/eviction/size statistics.
+    pub fn stats(&self) -> VerificationCacheStats {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut s = guard.stats.clone();
+        s.stored_entries = guard.entries.len();
+        s.stored_bytes = guard.total_bytes;
+        s
+    }
+
+    /// Record a cache bypass caused by a non-deterministic tier or external-network effect.
+    pub fn record_bypass(&self) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.stats.bypassed_non_deterministic += 1;
+    }
+
+    /// Remove all entries from memory and from the backing `.ket/cache/v1` directory.
+    pub fn clear(&self) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.entries.clear();
+        guard.total_bytes = 0;
+        if let Some(dir) = &guard.dir {
+            let _ = fs::remove_dir_all(dir.join("v1"));
+        }
+    }
+
+    /// Look up a cached verification payload for `(key, tier)`.
+    ///
+    /// Corrupt, mismatched, expired, or deleted disk entries are treated cleanly as cache misses.
+    pub fn get(
+        &self,
+        key: &VerificationCacheKey,
+        tier: DeterminismTier,
+    ) -> Option<CachedVerificationPayload> {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !guard.config.enabled {
+            return None;
+        }
+        if !tier.is_cacheable() {
+            guard.stats.bypassed_non_deterministic += 1;
+            return None;
+        }
+        let digest = key.digest_hex();
+        let now = guard.now_unix();
+
+        let disk_path = guard.dir.as_ref().map(|root| entry_path(root, &digest));
+        let entry = if let Some(ref path) = disk_path {
+            match read_and_validate_disk_entry(path, &digest, key, tier) {
+                DiskReadOutcome::Valid(entry, size_bytes) => {
+                    if entry.expires_at_unix.is_some_and(|exp| now >= exp) {
+                        let _ = fs::remove_file(path);
+                        guard.remove_index_entry(&digest);
+                        guard.stats.misses += 1;
+                        return None;
+                    }
+                    guard.seq += 1;
+                    let seq = guard.seq;
+                    guard.upsert_index_meta(
+                        digest,
+                        IndexMeta {
+                            size_bytes,
+                            last_accessed_unix: now,
+                            access_seq: seq,
+                            expires_at_unix: entry.expires_at_unix,
+                            path: Some(path.clone()),
+                            in_memory: None,
+                        },
+                    );
+                    touch_mtime(path);
+                    *entry
+                }
+                DiskReadOutcome::Missing => {
+                    guard.remove_index_entry(&digest);
+                    guard.stats.misses += 1;
+                    return None;
+                }
+                DiskReadOutcome::Corrupt => {
+                    let _ = fs::remove_file(path);
+                    guard.remove_index_entry(&digest);
+                    guard.stats.corrupt_entries_ignored += 1;
+                    guard.stats.misses += 1;
+                    return None;
+                }
+            }
+        } else {
+            let Some(meta) = guard.entries.get(&digest).cloned() else {
+                guard.stats.misses += 1;
+                return None;
+            };
+            if meta.expires_at_unix.is_some_and(|exp| now >= exp) {
+                guard.remove_index_entry(&digest);
+                guard.stats.misses += 1;
+                return None;
+            }
+            let Some(entry) = meta.in_memory else {
+                guard.remove_index_entry(&digest);
+                guard.stats.misses += 1;
+                return None;
+            };
+            if entry.key != *key
+                || entry.tier != tier
+                || !verify_payload_digest(&entry.payload, &entry.payload_sha256)
+            {
+                guard.remove_index_entry(&digest);
+                guard.stats.corrupt_entries_ignored += 1;
+                guard.stats.misses += 1;
+                return None;
+            }
+            guard.seq += 1;
+            let seq = guard.seq;
+            if let Some(m) = guard.entries.get_mut(&digest) {
+                m.last_accessed_unix = now;
+                m.access_seq = seq;
+            }
+            entry
+        };
+
+        guard.stats.hits += 1;
+        if entry.payload.is_positive() {
+            guard.stats.positive_hits += 1;
+        } else {
+            guard.stats.negative_hits += 1;
+        }
+        Some(entry.payload)
+    }
+
+    /// Store a deterministic verification payload under `(key, tier)` and enforce LRU bounds.
+    pub fn put(
+        &self,
+        key: &VerificationCacheKey,
+        tier: DeterminismTier,
+        payload: CachedVerificationPayload,
+    ) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !guard.config.enabled || !tier.is_cacheable() || !payload.is_cacheable_outcome() {
+            return;
+        }
+        let Ok(payload_sha256) = compute_payload_digest(&payload) else {
+            return;
+        };
+        let digest = key.digest_hex();
+        let now = guard.now_unix();
+        guard.seq += 1;
+        let seq = guard.seq;
+        let expires_at_unix = match tier {
+            DeterminismTier::SeededBounded { .. } => {
+                Some(now.saturating_add(guard.config.seeded_ttl_secs))
+            }
+            DeterminismTier::DeterministicTypecheck | DeterminismTier::DeterministicUnit => guard
+                .config
+                .default_ttl_secs
+                .map(|ttl| now.saturating_add(ttl)),
+            DeterminismTier::NonDeterministic => return,
+        };
+        let entry = CacheDiskEntry {
+            schema_version: CACHE_SCHEMA_VERSION,
+            key_digest: digest.clone(),
+            key: key.clone(),
+            tier,
+            created_at_unix: now,
+            last_accessed_unix: now,
+            access_seq: seq,
+            expires_at_unix,
+            payload,
+            payload_sha256,
+        };
+        let Ok(bytes) = serde_json::to_vec(&entry) else {
+            return;
+        };
+        let size_bytes = bytes.len() as u64;
+        if guard.config.max_entries == 0 || size_bytes > guard.config.max_bytes {
+            return;
+        }
+
+        if let Some(root) = guard.dir.clone() {
+            if is_symlink_path(&root) {
+                return;
+            }
+            let path = entry_path(&root, &digest);
+            if write_cache_file_atomic(&path, &bytes).is_err() {
+                return;
+            }
+            guard.upsert_index_meta(
+                digest,
+                IndexMeta {
+                    size_bytes,
+                    last_accessed_unix: now,
+                    access_seq: seq,
+                    expires_at_unix,
+                    path: Some(path),
+                    in_memory: None,
+                },
+            );
+        } else {
+            guard.upsert_index_meta(
+                digest,
+                IndexMeta {
+                    size_bytes,
+                    last_accessed_unix: now,
+                    access_seq: seq,
+                    expires_at_unix,
+                    path: None,
+                    in_memory: Some(entry),
+                },
+            );
+        }
+
+        guard.evict_if_needed();
+    }
+
+    /// Return `true` when `key` currently has a valid positive entry in the cache without
+    /// modifying hit/miss counters.
+    pub fn has_positive_entry(
+        &self,
+        key: &VerificationCacheKey,
+        tier: DeterminismTier,
+    ) -> bool {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !guard.config.enabled || !tier.is_cacheable() {
+            return false;
+        }
+        let digest = key.digest_hex();
+        let now = guard.now_unix();
+        if let Some(root) = &guard.dir {
+            let path = entry_path(root, &digest);
+            match read_and_validate_disk_entry(&path, &digest, key, tier) {
+                DiskReadOutcome::Valid(entry, _) => {
+                    entry.expires_at_unix.is_none_or(|exp| now < exp)
+                        && entry.payload.is_positive()
+                }
+                _ => false,
+            }
+        } else {
+            guard.entries.get(&digest).is_some_and(|meta| {
+                meta.expires_at_unix.is_none_or(|exp| now < exp)
+                    && meta.in_memory.as_ref().is_some_and(|entry| {
+                        entry.key == *key
+                            && entry.tier == tier
+                            && entry.payload.is_positive()
+                    })
+            })
+        }
+    }
+}
+
+impl CacheInner {
+    fn now_unix(&self) -> u64 {
+        self.clock_override.unwrap_or_else(current_unix_secs)
+    }
+
+    fn load_index_from_disk(&mut self, root: &Path) {
+        if is_symlink_path(root) {
+            return;
+        }
+        let v1 = root.join("v1");
+        if is_symlink_path(&v1) || !v1.is_dir() {
+            return;
+        }
+        let Ok(shards) = fs::read_dir(&v1) else {
+            return;
+        };
+        let now = self.now_unix();
+        for shard_entry in shards.flatten() {
+            let shard = shard_entry.path();
+            if is_symlink_path(&shard) || !shard.is_dir() {
+                continue;
+            }
+            let Ok(files) = fs::read_dir(&shard) else {
+                continue;
+            };
+            for file_entry in files.flatten() {
+                let path = file_entry.path();
+                if is_symlink_path(&path)
+                    || path.extension().and_then(|e| e.to_str()) != Some("json")
+                {
+                    continue;
+                }
+                let Ok(meta) = fs::metadata(&path) else {
+                    continue;
+                };
+                if !meta.is_file() {
+                    continue;
+                }
+                let Ok(raw) = fs::read(&path) else {
+                    self.stats.corrupt_entries_ignored += 1;
+                    continue;
+                };
+                let Ok(entry) = serde_json::from_slice::<CacheDiskEntry>(&raw) else {
+                    self.stats.corrupt_entries_ignored += 1;
+                    continue;
+                };
+                if !validate_entry_internal(&entry, &path) {
+                    self.stats.corrupt_entries_ignored += 1;
+                    continue;
+                }
+                if entry.expires_at_unix.is_some_and(|exp| now >= exp) {
+                    let _ = fs::remove_file(&path);
+                    continue;
+                }
+                let file_mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_secs());
+                let last_accessed = entry.last_accessed_unix.max(file_mtime);
+                self.seq = self.seq.max(entry.access_seq);
+                let size_bytes = raw.len() as u64;
+                self.upsert_index_meta(
+                    entry.key_digest,
+                    IndexMeta {
+                        size_bytes,
+                        last_accessed_unix: last_accessed,
+                        access_seq: entry.access_seq,
+                        expires_at_unix: entry.expires_at_unix,
+                        path: Some(path),
+                        in_memory: None,
+                    },
+                );
+            }
+        }
+        self.evict_if_needed();
+    }
+
+    fn upsert_index_meta(&mut self, digest: String, meta: IndexMeta) {
+        let size_bytes = meta.size_bytes;
+        if let Some(old) = self.entries.insert(digest, meta) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.size_bytes);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(size_bytes);
+    }
+
+    fn remove_index_entry(&mut self, digest: &str) {
+        if let Some(old) = self.entries.remove(digest) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.size_bytes);
+        }
+    }
+
+    fn evict_if_needed(&mut self) {
+        while (self.total_bytes > self.config.max_bytes
+            || self.entries.len() > self.config.max_entries)
+            && !self.entries.is_empty()
+        {
+            let Some(victim_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(k, m)| (m.last_accessed_unix, m.access_seq, (*k).as_str()))
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(victim) = self.entries.remove(&victim_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(victim.size_bytes);
+                if let Some(path) = victim.path {
+                    let _ = fs::remove_file(path);
+                }
+                self.stats.evictions += 1;
+            }
+        }
+    }
+}
+
+enum DiskReadOutcome {
+    Valid(Box<CacheDiskEntry>, u64),
+    Missing,
+    Corrupt,
+}
+
+fn read_and_validate_disk_entry(
+    path: &Path,
+    expected_digest: &str,
+    expected_key: &VerificationCacheKey,
+    expected_tier: DeterminismTier,
+) -> DiskReadOutcome {
+    if is_symlink_path(path) {
+        return DiskReadOutcome::Corrupt;
+    }
+    let raw = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return DiskReadOutcome::Missing,
+        Err(_) => return DiskReadOutcome::Corrupt,
+    };
+    let Ok(entry) = serde_json::from_slice::<CacheDiskEntry>(&raw) else {
+        return DiskReadOutcome::Corrupt;
+    };
+    if entry.schema_version != CACHE_SCHEMA_VERSION
+        || entry.key_digest != expected_digest
+        || entry.key != *expected_key
+        || entry.tier != expected_tier
+        || entry.key.digest_hex() != expected_digest
+        || !verify_payload_digest(&entry.payload, &entry.payload_sha256)
+    {
+        return DiskReadOutcome::Corrupt;
+    }
+    DiskReadOutcome::Valid(Box::new(entry), raw.len() as u64)
+}
+
+fn validate_entry_internal(entry: &CacheDiskEntry, path: &Path) -> bool {
+    let expected_stem = path.file_stem().and_then(|s| s.to_str());
+    entry.schema_version == CACHE_SCHEMA_VERSION
+        && expected_stem == Some(entry.key_digest.as_str())
+        && entry.key.digest_hex() == entry.key_digest
+        && verify_payload_digest(&entry.payload, &entry.payload_sha256)
+}
+
+/// Non-fatally inspect a `.ket/cache` directory for `ket fsck`.
+///
+/// Never fails repository integrity even if `.ket/cache` is deleted, replaced, or contains
+/// corrupted entries. When `prune_corrupt` is `true`, corrupt files are deleted best-effort.
+pub fn inspect_cache_dir(dir: &Path, prune_corrupt: bool) -> CacheInspection {
+    let mut report = CacheInspection::default();
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return report;
+    };
+    if meta.is_symlink() || !meta.is_dir() {
+        report.present = true;
+        report.corrupt_entries = 1;
+        return report;
+    }
+    report.present = true;
+    let v1 = dir.join("v1");
+    let Ok(v1_meta) = fs::symlink_metadata(&v1) else {
+        return report;
+    };
+    if v1_meta.is_symlink() || !v1_meta.is_dir() {
+        report.corrupt_entries += 1;
+        return report;
+    }
+    let Ok(shards) = fs::read_dir(&v1) else {
+        return report;
+    };
+    for shard_entry in shards.flatten() {
+        let shard = shard_entry.path();
+        if is_symlink_path(&shard) || !shard.is_dir() {
+            report.corrupt_entries += 1;
+            continue;
+        }
+        let Ok(files) = fs::read_dir(&shard) else {
+            continue;
+        };
+        for file_entry in files.flatten() {
+            let path = file_entry.path();
+            if is_symlink_path(&path) {
+                report.corrupt_entries += 1;
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(raw) = fs::read(&path) else {
+                report.corrupt_entries += 1;
+                continue;
+            };
+            let valid = serde_json::from_slice::<CacheDiskEntry>(&raw)
+                .is_ok_and(|entry| validate_entry_internal(&entry, &path));
+            if valid {
+                report.valid_entries += 1;
+                report.total_bytes = report.total_bytes.saturating_add(raw.len() as u64);
+            } else {
+                report.corrupt_entries += 1;
+                if prune_corrupt && fs::remove_file(&path).is_ok() {
+                    report.pruned_entries += 1;
+                }
+            }
+        }
+    }
+    report
+}
+
+fn entry_path(root: &Path, digest: &str) -> PathBuf {
+    let shard = digest.get(..2).unwrap_or("00");
+    root.join("v1").join(shard).join(format!("{digest}.json"))
+}
+
+fn is_symlink_path(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink())
+}
+
+fn write_cache_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = path.parent().ok_or("Missing cache entry parent directory")?;
+    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".tmp-vcache-")
+        .tempfile_in(parent)
+        .map_err(|e| e.to_string())?;
+    std::io::Write::write_all(&mut tmp, bytes).map_err(|e| e.to_string())?;
+    tmp.persist(path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn touch_mtime(path: &Path) {
+    if let Ok(file) = fs::OpenOptions::new().write(true).open(path) {
+        let _ = file.set_modified(SystemTime::now());
+    }
+}
+
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn compute_payload_digest(payload: &CachedVerificationPayload) -> Result<String, String> {
+    let bytes = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
+    Ok(hex::encode(Sha256::digest(&bytes)))
+}
+
+fn verify_payload_digest(payload: &CachedVerificationPayload, expected: &str) -> bool {
+    compute_payload_digest(payload).is_ok_and(|actual| actual == expected)
+}
+
+fn feed_str(h: &mut Sha256, s: &str) {
+    h.update((s.len() as u64).to_be_bytes());
+    h.update(s.as_bytes());
+}
+
+type ToolProbeKey = (String, u64, Option<(u64, u32)>, Option<String>, Vec<String>);
+
+fn tool_probe_cache() -> &'static Mutex<BTreeMap<ToolProbeKey, String>> {
+    static CACHE: OnceLock<Mutex<BTreeMap<ToolProbeKey, String>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+type FileHashCacheKey = (PathBuf, u64, Option<(u64, u32)>);
+
+fn file_hash_cache() -> &'static Mutex<BTreeMap<FileHashCacheKey, String>> {
+    static CACHE: OnceLock<Mutex<BTreeMap<FileHashCacheKey, String>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+type FullLangCacheKey = (String, String);
+
+fn full_lang_digest_cache() -> &'static Mutex<BTreeMap<FullLangCacheKey, (String, bool)>> {
+    static CACHE: OnceLock<Mutex<BTreeMap<FullLangCacheKey, (String, bool)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn mtime_tuple(meta: &fs::Metadata) -> Option<(u64, u32)> {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| (d.as_secs(), d.subsec_nanos()))
+}
+
+fn file_content_sha256(path: &Path) -> Option<String> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let len = meta.len();
+    if len <= SMALL_CONFIG_DIRECT_READ_THRESHOLD {
+        let bytes = fs::read(path).ok()?;
+        return Some(hex::encode(Sha256::digest(&bytes)));
+    }
+    let key = (path.to_path_buf(), len, mtime_tuple(&meta));
+    {
+        let cache = file_hash_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(hit) = cache.get(&key) {
+            return Some(hit.clone());
+        }
+    }
+    let bytes = fs::read(path).ok()?;
+    let digest = hex::encode(Sha256::digest(&bytes));
+    let mut cache = file_hash_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if cache.len() > 2_048 {
+        cache.clear();
+    }
+    cache.insert(key, digest.clone());
+    Some(digest)
+}
+
+fn resolve_executable(program: &str, cwd: Option<&Path>) -> Option<PathBuf> {
+    let candidate = Path::new(program);
+    if candidate.components().count() > 1 {
+        if candidate.is_file() {
+            return Some(candidate.to_path_buf());
+        }
+        if let Some(base) = cwd {
+            let joined = base.join(candidate);
+            if joined.is_file() {
+                return Some(joined);
+            }
+        }
+        return None;
+    }
+    let extensions: &[&str] = if cfg!(windows) {
+        if candidate.extension().is_some() {
+            &[""]
+        } else {
+            &[".exe", ".cmd", ".bat", ""]
+        }
+    } else {
+        &[""]
+    };
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        for ext in extensions {
+            let full = dir.join(format!("{program}{ext}"));
+            if let Ok(meta) = fs::metadata(&full) {
+                #[cfg(windows)]
+                if meta.len() == 0 && dir.ends_with("Microsoft/WindowsApps") {
+                    continue;
+                }
+                if meta.is_file() {
+                    return Some(full);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn probe_tool_fingerprint(program: &str, version_args: &[&str], cwd: Option<&Path>) -> String {
+    let resolved = resolve_executable(program, cwd);
+    let (id_str, len, mtime, small_digest) = if let Some(ref exe) = resolved {
+        let meta = fs::metadata(exe).ok();
+        let len = meta.as_ref().map_or(0, fs::Metadata::len);
+        let mtime = meta.as_ref().and_then(mtime_tuple);
+        let small_digest = if len <= SMALL_FILE_HASH_THRESHOLD {
+            fs::read(exe)
+                .ok()
+                .map(|b| hex::encode(Sha256::digest(&b)))
+        } else {
+            None
+        };
+        (exe.to_string_lossy().into_owned(), len, mtime, small_digest)
+    } else {
+        (program.to_owned(), 0, None, None)
+    };
+
+    let args_vec: Vec<String> = version_args.iter().map(|s| (*s).to_owned()).collect();
+    let probe_key = (
+        id_str.clone(),
+        len,
+        mtime,
+        small_digest.clone(),
+        args_vec,
+    );
+
+    let cached_fp = tool_probe_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&probe_key)
+        .cloned();
+    if let Some(cached) = cached_fp {
+        return cached;
+    }
+
+    let version_text = if version_args.is_empty() {
+        String::new()
+    } else {
+        let mut cmd = Command::new(resolved.as_deref().unwrap_or_else(|| Path::new(program)));
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
+        }
+        match cmd.args(version_args).output() {
+            Ok(out) => {
+                let combined = format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&out.stdout).trim(),
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+                let first_lines: String = combined
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .take(4)
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                format!("exit={:?}:{first_lines}", out.status.code())
+            }
+            Err(e) => format!("err={}", e.kind()),
+        }
+    };
+
+    let mut h = Sha256::new();
+    h.update(b"ket-tool-fp-v1:");
+    feed_str(&mut h, program);
+    feed_str(&mut h, &id_str);
+    h.update(len.to_be_bytes());
+    if let Some((secs, nanos)) = mtime {
+        h.update([1u8]);
+        h.update(secs.to_be_bytes());
+        h.update(nanos.to_be_bytes());
+    } else {
+        h.update([0u8]);
+    }
+    if let Some(ref d) = small_digest {
+        h.update([1u8]);
+        feed_str(&mut h, d);
+    } else {
+        h.update([0u8]);
+    }
+    feed_str(&mut h, &version_text);
+    let fp = hex::encode(h.finalize());
+
+    let mut cache = tool_probe_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if cache.len() > 256 {
+        cache.clear();
+    }
+    cache.insert(probe_key, fp.clone());
+    fp
+}
+
+/// Compute a deterministic verifier fingerprint for a language typecheck or inline witness runner.
+pub fn verifier_fingerprint_for_lang(
+    kind: &str,
+    lang: &str,
+    graph: &SemanticGraph,
+    tier: DeterminismTier,
+    salt: Option<&str>,
+) -> String {
+    let mut h = Sha256::new();
+    h.update(b"ket-verifier-fp-v1:");
+    feed_str(&mut h, kind);
+    feed_str(&mut h, lang);
+    feed_str(&mut h, &tier.tag());
+    feed_str(&mut h, SANDBOX_TIER_TAG);
+    if let Some(s) = salt {
+        h.update([1u8]);
+        feed_str(&mut h, s);
+    } else {
+        h.update([0u8]);
+    }
+
+    let cwd = graph.project_root();
+    match lang {
+        "ts" | "svelte" | "ts+svelte" => {
+            feed_str(&mut h, &probe_tool_fingerprint("node", &["--version"], cwd));
+            if let Ok(custom) = std::env::var("KET_TSC_CMD") {
+                let trimmed = custom.trim();
+                if trimmed.is_empty() {
+                    feed_default_ts_fingerprint(&mut h, graph, cwd);
+                } else {
+                    feed_str(&mut h, "ket_tsc_cmd");
+                    feed_str(
+                        &mut h,
+                        &probe_tool_fingerprint(trimmed, &["--version"], cwd),
+                    );
+                }
+            } else {
+                feed_default_ts_fingerprint(&mut h, graph, cwd);
+            }
+        }
+        "rs" => {
+            feed_str(
+                &mut h,
+                &probe_tool_fingerprint("rustc", &["--version", "--verbose"], cwd),
+            );
+            let has_cargo_manifest = graph
+                .get_nodes_by_module("__assets__")
+                .iter()
+                .any(|n| {
+                    n.file_path
+                        .as_deref()
+                        .unwrap_or(&n.name)
+                        .ends_with("Cargo.toml")
+                })
+                || cwd.is_some_and(|root| {
+                    resolve_project_dir(root, &["Cargo.toml", "Cargo.lock"])
+                        .join("Cargo.toml")
+                        .is_file()
+                });
+            if has_cargo_manifest {
+                feed_str(&mut h, &probe_tool_fingerprint("cargo", &["--version"], cwd));
+            }
+        }
+        "py" => {
+            let interpreter = resolve_python_for_graph(graph);
+            feed_str(
+                &mut h,
+                &probe_tool_fingerprint(&interpreter, &["--version"], cwd),
+            );
+        }
+        other => {
+            feed_str(&mut h, "adapter");
+            feed_str(&mut h, other);
+        }
+    }
+
+    hex::encode(h.finalize())
+}
+
+fn feed_default_ts_fingerprint(h: &mut Sha256, graph: &SemanticGraph, cwd: Option<&Path>) {
+    if let Some(ts_mod) = resolve_typescript_module_for_graph(graph) {
+        feed_str(h, "ts_module");
+        feed_str(h, &ts_mod.to_string_lossy());
+        if let Some(pkg_json) = ts_mod
+            .parent()
+            .and_then(Path::parent)
+            .map(|p| p.join("package.json"))
+        {
+            if let Some(d) = file_content_sha256(&pkg_json) {
+                feed_str(h, &d);
+            }
+        } else if let Ok(meta) = fs::metadata(&ts_mod) {
+            h.update(meta.len().to_be_bytes());
+        }
+    } else {
+        let tsc = if cfg!(windows) { "tsc.cmd" } else { "tsc" };
+        feed_str(h, &probe_tool_fingerprint(tsc, &["--version"], cwd));
+    }
+}
+
+fn resolve_python_for_graph(graph: &SemanticGraph) -> String {
+    if let Some(root) = graph.project_root() {
+        let project = resolve_project_dir(root, &["pyproject.toml", ".venv"]);
+        let sample = root.join("__probe__.py");
+        python_interpreter_in(&project, Some(&project), &sample)
+    } else {
+        let empty = Path::new(".");
+        python_interpreter_in(empty, None, empty)
+    }
+}
+
+/// Compute a deterministic verifier fingerprint for a configured project test suite runner.
+pub fn verifier_fingerprint_for_suite(
+    runner: Runner,
+    cmd: &[String],
+    graph: &SemanticGraph,
+    tier: DeterminismTier,
+    salt: Option<&str>,
+) -> String {
+    let mut h = Sha256::new();
+    h.update(b"ket-suite-verifier-fp-v1:");
+    feed_str(&mut h, &format!("{runner:?}"));
+    feed_str(&mut h, &tier.tag());
+    feed_str(&mut h, SANDBOX_TIER_TAG);
+    if let Some(s) = salt {
+        h.update([1u8]);
+        feed_str(&mut h, s);
+    } else {
+        h.update([0u8]);
+    }
+    let cwd = graph.project_root();
+    if let Some((program, args)) = cmd.split_first() {
+        feed_str(
+            &mut h,
+            &probe_tool_fingerprint(program, &["--version"], cwd),
+        );
+        for arg in args {
+            feed_str(&mut h, arg);
+            let direct = Path::new(arg);
+            let resolved = if direct.is_file() {
+                Some(direct.to_path_buf())
+            } else {
+                cwd.map(|r| r.join(arg)).filter(|p| p.is_file())
+            };
+            if let Some(file) = resolved {
+                if let Some(digest) = file_content_sha256(&file) {
+                    h.update([1u8]);
+                    feed_str(&mut h, &digest);
+                }
+            }
+        }
+    }
+    if runner == Runner::Cargo {
+        feed_str(
+            &mut h,
+            &probe_tool_fingerprint("rustc", &["--version", "--verbose"], cwd),
+        );
+    }
+    hex::encode(h.finalize())
+}
+
+/// Compute a deterministic verifier fingerprint for a custom verifier callback.
+pub fn verifier_fingerprint_for_custom(
+    custom_fp: &str,
+    tier: DeterminismTier,
+    salt: Option<&str>,
+) -> String {
+    let mut h = Sha256::new();
+    h.update(b"ket-custom-verifier-fp-v1:");
+    feed_str(&mut h, custom_fp);
+    feed_str(&mut h, &tier.tag());
+    feed_str(&mut h, SANDBOX_TIER_TAG);
+    if let Some(s) = salt {
+        h.update([1u8]);
+        feed_str(&mut h, s);
+    } else {
+        h.update([0u8]);
+    }
+    hex::encode(h.finalize())
+}
+
+/// Canonical hash of a typecheck target scope (`"full"` vs `"dirty_cone"`).
+pub fn hash_typecheck_spec(lang_group: &str, scope_kind: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(b"ket-typecheck-spec-v1:");
+    feed_str(&mut h, lang_group);
+    feed_str(&mut h, scope_kind);
+    hex::encode(h.finalize())
+}
+
+/// Canonical hash of an inline witness definition.
+pub fn hash_inline_witness(lang: &str, witness: &Witness) -> String {
+    let mut h = Sha256::new();
+    h.update(b"ket-inline-witness-v1:");
+    feed_str(&mut h, lang);
+    feed_str(&mut h, &witness.id);
+    feed_str(&mut h, &witness.description);
+    feed_str(&mut h, &witness.code);
+    let mut targets = witness.target_nodes.clone();
+    targets.sort();
+    h.update((targets.len() as u64).to_be_bytes());
+    for t in &targets {
+        feed_str(&mut h, t);
+    }
+    hex::encode(h.finalize())
+}
+
+/// Canonical hash of a witness batch (used for custom verifiers and Tier-2 adapters).
+pub fn hash_witness_batch(scope_kind: &str, witnesses: &[Witness]) -> String {
+    let mut h = Sha256::new();
+    h.update(b"ket-witness-batch-v1:");
+    feed_str(&mut h, scope_kind);
+    h.update((witnesses.len() as u64).to_be_bytes());
+    for w in witnesses {
+        feed_str(&mut h, &hash_inline_witness("*", w));
+    }
+    hex::encode(h.finalize())
+}
+
+/// Canonical hash of a selected project test suite and its runner command configuration.
+pub fn hash_suite_spec(
+    runner: Runner,
+    cmd: &[String],
+    mode: &str,
+    suite_id: &str,
+    suite_path: &str,
+    selector: &str,
+    code: &str,
+) -> String {
+    let mut h = Sha256::new();
+    h.update(b"ket-suite-spec-v1:");
+    feed_str(&mut h, &format!("{runner:?}"));
+    feed_str(&mut h, mode);
+    feed_str(&mut h, suite_id);
+    feed_str(&mut h, suite_path);
+    feed_str(&mut h, selector);
+    feed_str(&mut h, code);
+    h.update((cmd.len() as u64).to_be_bytes());
+    for arg in cmd {
+        feed_str(&mut h, arg);
+    }
+    hex::encode(h.finalize())
+}
+
+/// Compute the canonical SHA-256 digest of relevant config/lockfile/asset files in `graph`
+/// and its external `project_root` (if any).
+///
+/// When `active_suite_node` is `Some(node_id)`, unrelated standalone test files are excluded
+/// so editing test file B does not invalidate test file A's cache entries.
+pub fn config_and_asset_digest(
+    graph: &SemanticGraph,
+    markers: &[&str],
+    active_suite_node: Option<&str>,
+) -> String {
+    let mut h = Sha256::new();
+    h.update(b"ket-config-assets-v1:");
+
+    let assets = graph.get_nodes_by_module("__assets__");
+    for node in assets {
+        if node.kind != NodeKind::Asset {
+            continue;
+        }
+        let rel = node.file_path.as_deref().unwrap_or(&node.name);
+        if let Some(active_id) = active_suite_node {
+            if node.id != active_id && standalone_test(rel) {
+                continue;
+            }
+        }
+        h.update([1u8]);
+        feed_str(&mut h, &node.id);
+        feed_str(&mut h, rel);
+        h.update(node.merkle_digest());
+    }
+
+    if let Some(source) = graph.project_root() {
+        if let Ok(abs_source) = std::path::absolute(source) {
+            let project = resolve_project_dir(&abs_source, markers);
+            if project != abs_source {
+                if let Ok(files) = crate::project_files(&project) {
+                    for file in files {
+                        if file.starts_with(&abs_source) {
+                            continue;
+                        }
+                        if let Ok(rel) = file.strip_prefix(&project) {
+                            let rel_str = rel.to_string_lossy().replace('\\', "/");
+                            if active_suite_node.is_some() && standalone_test(&rel_str) {
+                                continue;
+                            }
+                            if let Some(digest) = file_content_sha256(&file) {
+                                h.update([2u8]);
+                                feed_str(&mut h, &rel_str);
+                                feed_str(&mut h, &digest);
+                            }
+                        }
+                    }
+                }
+            }
+            for env_meta in [
+                "node_modules/.package-lock.json",
+                "node_modules/typescript/package.json",
+                ".venv/pyvenv.cfg",
+            ] {
+                for base_dir in [&project, &abs_source] {
+                    let candidate = base_dir.join(env_meta);
+                    if let Some(digest) = file_content_sha256(&candidate) {
+                        h.update([3u8]);
+                        feed_str(&mut h, env_meta);
+                        feed_str(&mut h, &digest);
+                    }
+                }
+            }
+        }
+    }
+
+    hex::encode(h.finalize())
+}
+
+/// Expand `seeds` to the full local transitive dependency closure, including same-module
+/// siblings, outgoing edges, `@{nodeId}` template refs, and relative `external_imports`.
+pub fn expand_local_closure(graph: &SemanticGraph, seeds: &BTreeSet<NodeId>) -> BTreeSet<NodeId> {
+    let mut closure = graph.forward_closure(seeds);
+    let mut visited_specs = BTreeSet::new();
+    let mut extra_seeds = BTreeSet::new();
+
+    loop {
+        extra_seeds.clear();
+        for id in &closure {
+            let Some(node) = graph.get_node(id) else {
+                continue;
+            };
+            let base_path = node.file_path.as_deref().unwrap_or(&node.module);
+            for imp in &node.external_imports {
+                if !imp.specifier.starts_with('.') {
+                    continue;
+                }
+                let key = (base_path.to_owned(), imp.specifier.clone());
+                if !visited_specs.insert(key) {
+                    continue;
+                }
+                if let Some(rel) = resolve_relative_specifier(base_path, &imp.specifier) {
+                    let stem = strip_known_ext(&rel);
+                    let mod_name = crate::ts::file_to_ts_module(Path::new(""), Path::new(stem));
+                    for candidate_mod in [mod_name.clone(), format!("{mod_name}__index")] {
+                        for target in graph.get_nodes_by_module(&candidate_mod) {
+                            if !closure.contains(&target.id) {
+                                extra_seeds.insert(target.id.clone());
+                            }
+                        }
+                    }
+                    for asset_rel in [rel.clone(), format!("{rel}.ts"), format!("{rel}.js")] {
+                        if let Some(asset) = graph.find_by_module_and_name("__assets__", &asset_rel)
+                        {
+                            if !closure.contains(&asset.id) {
+                                extra_seeds.insert(asset.id.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if extra_seeds.is_empty() {
+            break;
+        }
+        closure.extend(graph.forward_closure(&extra_seeds));
+    }
+    closure
+}
+
+fn resolve_relative_specifier(base_path: &str, specifier: &str) -> Option<String> {
+    let mut parts: Vec<&str> = base_path.split('/').collect();
+    if parts.len() > 1 {
+        parts.pop();
+    } else {
+        parts.clear();
+    }
+    for part in specifier.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            _ => parts.push(part),
+        }
+    }
+    Some(parts.join("/"))
+}
+
+fn strip_known_ext(path: &str) -> &str {
+    for ext in [".tsx", ".ts", ".jsx", ".js", ".mjs", ".cjs", ".py", ".rs"] {
+        if let Some(stem) = path.strip_suffix(ext) {
+            return stem;
+        }
+    }
+    path
+}
+
+/// Compute the transitive subgraph node set relevant to an inline `witness`.
+pub fn witness_subgraph_nodes(
+    graph: &SemanticGraph,
+    witness: &Witness,
+    langs: Option<&[&str]>,
+) -> BTreeSet<NodeId> {
+    if witness.target_nodes.is_empty() {
+        return graph
+            .nodes
+            .values()
+            .filter(|n| {
+                !matches!(n.kind, NodeKind::Asset)
+                    && langs.is_none_or(|ls| {
+                        ls.contains(&n.language.as_str()) || n.kind == NodeKind::TauriCommand
+                    })
+            })
+            .map(|n| n.id.clone())
+            .collect();
+    }
+    let mut seeds: BTreeSet<NodeId> = witness.target_nodes.iter().cloned().collect();
+    seeds.extend(extract_template_refs(&witness.code));
+    expand_local_closure(graph, &seeds)
+}
+
+/// Compute the transitive subgraph node set relevant to a project test `suite`.
+pub fn suite_subgraph_nodes(
+    graph: &SemanticGraph,
+    suite_node_id: &str,
+    suite_path: &str,
+    suite_lang: &str,
+    source_code: &str,
+    target_nodes: &[NodeId],
+) -> BTreeSet<NodeId> {
+    let mut seeds: BTreeSet<NodeId> = target_nodes.iter().cloned().collect();
+    seeds.insert(suite_node_id.to_owned());
+    if suite_lang == "ts" {
+        for imp in crate::ts::parse_ts_with_oxc(suite_path, source_code).imports {
+            if !imp.specifier.starts_with('.') {
+                continue;
+            }
+            if let Some(rel) = resolve_relative_specifier(suite_path, &imp.specifier) {
+                let stem = strip_known_ext(&rel);
+                let module = crate::ts::file_to_ts_module(Path::new(""), Path::new(stem));
+                for cand in [module.clone(), format!("{module}__index")] {
+                    for node in graph.get_nodes_by_module(&cand) {
+                        seeds.insert(node.id.clone());
+                    }
+                }
+            }
+        }
+    } else if suite_lang == "py" {
+        let (imports, _) = crate::python::parse_py_imports(source_code);
+        for (_, (module, _)) in imports {
+            let mod_key = module.replace('.', "__");
+            for node in graph.get_nodes_by_module(&mod_key) {
+                seeds.insert(node.id.clone());
+            }
+        }
+    }
+    expand_local_closure(graph, &seeds)
+}
+
+/// Compute the full-language subgraph digest and whether any node in it carries `EdgeKind::EffectNet`.
+///
+/// Memoized by `(graph.merkle_root_hex(), lang_group)` so repeated lookups on large graphs are `O(1)`.
+pub fn full_language_subgraph_digest(
+    graph: &SemanticGraph,
+    lang_group: &str,
+    langs: &[&str],
+) -> (String, bool) {
+    let key = (graph.merkle_root_hex(), lang_group.to_owned());
+    let cached = full_lang_digest_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&key)
+        .cloned();
+    if let Some(hit) = cached {
+        return hit;
+    }
+
+    let include_tauri = langs.contains(&"rs") || langs.contains(&"svelte");
+    let mut ids = BTreeSet::new();
+    let mut has_net = false;
+    for node in graph.nodes.values() {
+        let matched = if node.kind == NodeKind::TauriCommand {
+            include_tauri
+        } else {
+            node.kind != NodeKind::Asset && langs.contains(&node.language.as_str())
+        };
+        if matched {
+            if !has_net && node.edges.iter().any(|e| e.kind == EdgeKind::EffectNet) {
+                has_net = true;
+            }
+            ids.insert(node.id.clone());
+        }
+    }
+    let digest = graph.subgraph_digest(&ids);
+    let result = (digest, has_net);
+    let mut cache = full_lang_digest_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if cache.len() > 1_024 {
+        cache.clear();
+    }
+    cache.insert(key, result.clone());
+    result
+}
+
+/// Compute the dirty-cone subgraph node set restricted to `langs` for an incremental transition
+/// from `base` to `candidate`.
+pub fn dirty_cone_for_langs(
+    base: &SemanticGraph,
+    candidate: &SemanticGraph,
+    changed_ids: &BTreeSet<NodeId>,
+    langs: &[&str],
+) -> BTreeSet<NodeId> {
+    let include_tauri = langs.contains(&"rs") || langs.contains(&"svelte");
+    let cone = candidate.verification_cone(Some(base), changed_ids);
+    let expanded = expand_local_closure(candidate, &cone);
+    expanded
+        .into_iter()
+        .filter(|id| {
+            let node_opt = candidate.get_node(id).or_else(|| base.get_node(id));
+            let Some(node) = node_opt else {
+                return true;
+            };
+            if node.kind == NodeKind::TauriCommand {
+                include_tauri
+            } else {
+                node.kind != NodeKind::Asset && langs.contains(&node.language.as_str())
+            }
+        })
+        .collect()
+}
+
+/// Returns `true` if any node in `changed_ids` belongs to `langs` or is a `NodeKind::Asset`.
+pub fn changed_touches_langs_or_assets(
+    base: &SemanticGraph,
+    candidate: &SemanticGraph,
+    changed_ids: &BTreeSet<NodeId>,
+    langs: &[&str],
+) -> bool {
+    let include_tauri = langs.contains(&"rs") || langs.contains(&"svelte");
+    changed_ids.iter().any(|id| {
+        base.get_node(id)
+            .into_iter()
+            .chain(candidate.get_node(id))
+            .any(|node| match node.kind {
+                NodeKind::Asset => true,
+                NodeKind::TauriCommand => include_tauri,
+                _ => langs.contains(&node.language.as_str()),
+            })
+    })
+}
+
+/// Detect direct outbound network API invocations in inline witness or test suite code so
+/// external-network checks are never cached.
+pub fn witness_code_has_network_effect(code: &str) -> bool {
+    const PATTERNS: &[&str] = &[
+        "fetch(",
+        "XMLHttpRequest",
+        "new WebSocket(",
+        "http.request(",
+        "https.request(",
+        "http.get(",
+        "https.get(",
+        "requests.get(",
+        "requests.post(",
+        "requests.put(",
+        "requests.delete(",
+        "requests.request(",
+        "urllib.request",
+        "httpx.",
+        "aiohttp.",
+        "reqwest::",
+        "ureq::",
+        "TcpStream::",
+        "UdpSocket::",
+    ];
+    PATTERNS.iter().any(|pat| code.contains(pat))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ket_core::{Contract, Edge, SemanticNode};
+
+    fn dummy_key(tag: &str) -> VerificationCacheKey {
+        VerificationCacheKey {
+            verifier_fingerprint: format!("fp-{tag}"),
+            witness_or_suite_hash: format!("wit-{tag}"),
+            transitive_subgraph_digest: format!("sub-{tag}"),
+            config_and_asset_digest: format!("cfg-{tag}"),
+        }
+    }
+
+    #[test]
+    fn disk_cache_enforces_lru_bounds_ttl_and_recovers_from_corruption() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = VerificationCache::open(
+            dir.path(),
+            VerificationCacheConfig {
+                max_bytes: 1024 * 1024,
+                max_entries: 2,
+                default_ttl_secs: None,
+                seeded_ttl_secs: 60,
+                enabled: true,
+            },
+        );
+        cache.set_clock_override(Some(1_000));
+
+        let k1 = dummy_key("1");
+        let k2 = dummy_key("2");
+        let k3 = dummy_key("3");
+
+        cache.put(
+            &k1,
+            DeterminismTier::DeterministicTypecheck,
+            CachedVerificationPayload::Typecheck {
+                type_errors: vec![],
+            },
+        );
+        cache.put(
+            &k2,
+            DeterminismTier::DeterministicTypecheck,
+            CachedVerificationPayload::Typecheck {
+                type_errors: vec!["err-2".into()],
+            },
+        );
+        assert!(cache
+            .get(&k1, DeterminismTier::DeterministicTypecheck)
+            .is_some());
+
+        cache.put(
+            &k3,
+            DeterminismTier::DeterministicTypecheck,
+            CachedVerificationPayload::Typecheck {
+                type_errors: vec![],
+            },
+        );
+        assert!(cache
+            .get(&k1, DeterminismTier::DeterministicTypecheck)
+            .is_some());
+        assert!(cache
+            .get(&k2, DeterminismTier::DeterministicTypecheck)
+            .is_none());
+        assert!(cache
+            .get(&k3, DeterminismTier::DeterministicTypecheck)
+            .is_some());
+        assert_eq!(cache.stats().evictions, 1);
+
+        let k_seeded = dummy_key("seeded");
+        let seeded_tier = DeterminismTier::SeededBounded { seed: 42 };
+        cache.put(
+            &k_seeded,
+            seeded_tier,
+            CachedVerificationPayload::Typecheck {
+                type_errors: vec![],
+            },
+        );
+        assert!(cache.get(&k_seeded, seeded_tier).is_some());
+        cache.set_clock_override(Some(1_061));
+        assert!(cache.get(&k_seeded, seeded_tier).is_none());
+
+        let k3_path = entry_path(dir.path(), &k3.digest_hex());
+        fs::write(&k3_path, b"{corrupt json").unwrap();
+        let insp = inspect_cache_dir(dir.path(), false);
+        assert!(insp.present);
+        assert_eq!(insp.corrupt_entries, 1);
+        assert!(cache
+            .get(&k3, DeterminismTier::DeterministicTypecheck)
+            .is_none());
+        assert!(cache.stats().corrupt_entries_ignored >= 1);
+
+        cache.put(
+            &dummy_key("net"),
+            DeterminismTier::NonDeterministic,
+            CachedVerificationPayload::Typecheck {
+                type_errors: vec![],
+            },
+        );
+        assert!(cache
+            .get(&dummy_key("net"), DeterminismTier::NonDeterministic)
+            .is_none());
+        assert!(cache.stats().bypassed_non_deterministic >= 1);
+    }
+
+    #[test]
+    fn transient_errors_are_never_cached_while_deterministic_failures_are() {
+        let cache = VerificationCache::in_memory(VerificationCacheConfig::default());
+        let k_timeout = dummy_key("timeout");
+        cache.put(
+            &k_timeout,
+            DeterminismTier::DeterministicUnit,
+            CachedVerificationPayload::InlineWitness {
+                result: WitnessResult {
+                    witness_id: "w1".into(),
+                    description: "t".into(),
+                    passed: false,
+                    error: Some("Witness timed out after 10000ms".into()),
+                },
+            },
+        );
+        assert!(cache
+            .get(&k_timeout, DeterminismTier::DeterministicUnit)
+            .is_none());
+
+        let k_fail = dummy_key("fail");
+        cache.put(
+            &k_fail,
+            DeterminismTier::DeterministicUnit,
+            CachedVerificationPayload::InlineWitness {
+                result: WitnessResult {
+                    witness_id: "w2".into(),
+                    description: "t".into(),
+                    passed: false,
+                    error: Some("AssertionError: expected 42".into()),
+                },
+            },
+        );
+        let hit = cache
+            .get(&k_fail, DeterminismTier::DeterministicUnit)
+            .expect("deterministic failure must hit negative cache");
+        assert!(!hit.is_positive());
+        assert_eq!(cache.stats().negative_hits, 1);
+    }
+
+    #[test]
+    fn subgraph_digest_detects_effect_net_and_transitive_dependency_changes() {
+        let leaf = SemanticNode {
+            id: "leaf".into(),
+            module: "m_leaf".into(),
+            kind: NodeKind::Function,
+            name: "leaf".into(),
+            language: "py".into(),
+            file_path: Some("m_leaf.py".into()),
+            directive: None,
+            order_rank: None,
+            leading_trivia: None,
+            previous_names: vec![],
+            exported: true,
+            is_default_export: false,
+            contract: Contract {
+                signature: "def leaf() -> int:".into(),
+                behavior_tags: vec![],
+            },
+            body: "def @{self}() -> int:\n    return 1".into(),
+            edges: vec![],
+            external_imports: vec![],
+        };
+        let caller = SemanticNode {
+            id: "caller".into(),
+            module: "m_caller".into(),
+            kind: NodeKind::Function,
+            name: "caller".into(),
+            language: "py".into(),
+            file_path: Some("m_caller.py".into()),
+            directive: None,
+            order_rank: None,
+            leading_trivia: None,
+            previous_names: vec![],
+            exported: true,
+            is_default_export: false,
+            contract: Contract {
+                signature: "def caller() -> int:".into(),
+                behavior_tags: vec![],
+            },
+            body: format!("def @{{self}}() -> int:\n    return @{{{}}}() + 1", "leaf"),
+            edges: vec![Edge {
+                to: "leaf".into(),
+                kind: EdgeKind::Calls,
+            }],
+            external_imports: vec![],
+        };
+        let g1 = SemanticGraph::new([leaf.clone(), caller.clone()]);
+        let w = Witness {
+            id: "w1".into(),
+            description: "caller".into(),
+            code: "assert caller() == 2".into(),
+            target_nodes: vec!["caller".into()],
+        };
+        let cone1 = witness_subgraph_nodes(&g1, &w, Some(&["py"]));
+        assert!(cone1.contains("caller") && cone1.contains("leaf"));
+        let d1 = g1.subgraph_digest(&cone1);
+        assert!(!g1.has_effect_in_subgraph(&cone1, &EdgeKind::EffectNet));
+
+        let mut leaf2 = leaf;
+        leaf2.body = "def @{self}() -> int:\n    return 2".into();
+        leaf2.edges.push(Edge {
+            to: "effect:net:requests.get".into(),
+            kind: EdgeKind::EffectNet,
+        });
+        let g2 = SemanticGraph::new([leaf2, caller]);
+        let cone2 = witness_subgraph_nodes(&g2, &w, Some(&["py"]));
+        let d2 = g2.subgraph_digest(&cone2);
+        assert_ne!(d1, d2);
+        assert!(g2.has_effect_in_subgraph(&cone2, &EdgeKind::EffectNet));
+    }
+}

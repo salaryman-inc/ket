@@ -84,10 +84,21 @@ fn scale_ceiling_projection_witnesses_and_checkpoint() {
             let ver = metrics(&report, "Incremental verification", sys, n);
             let cold_ms = ver["cold_ms"].as_f64().unwrap();
             let warm_p50_ms = ver["warm_p50_ms"].as_f64().unwrap();
+            let cache_hit_p50_ms = ver["cache_hit_p50_ms"].as_f64().unwrap();
+            let cache_hit_p99_ms = ver["cache_hit_p99_ms"].as_f64().unwrap();
+            let cache_hit_speedup = ver["cache_hit_speedup"].as_f64().unwrap();
             assert!(cold_ms > 0.0 && warm_p50_ms > 0.0, "{sys}: {ver}");
             assert!(
                 warm_p50_ms <= ver["warm_p99_ms"].as_f64().unwrap(),
                 "{sys}: {ver}"
+            );
+            assert!(
+                cache_hit_p50_ms >= 0.0 && cache_hit_p50_ms <= cache_hit_p99_ms,
+                "{sys}: {ver}"
+            );
+            assert!(
+                cache_hit_p50_ms < cold_ms && cache_hit_speedup > 1.0,
+                "{sys}: expected cache hit faster than cold: {ver}"
             );
         }
     }

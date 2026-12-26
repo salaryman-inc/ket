@@ -389,7 +389,12 @@ fn copy_dir_excluding_secrets(src: &Path, dst: &Path) -> Result<()> {
         let lossy = name.to_string_lossy();
         if matches!(
             lossy.as_ref(),
-            "signer-key.json" | "human-key.json" | "lms-release-key.json" | "daemon.json" | "lock"
+            "signer-key.json"
+                | "human-key.json"
+                | "lms-release-key.json"
+                | "daemon.json"
+                | "lock"
+                | "cache"
         ) {
             continue;
         }
