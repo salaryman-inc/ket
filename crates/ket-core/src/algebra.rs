@@ -1,7 +1,8 @@
-use crate::graph::{visit_template_refs, SemanticGraph};
+use crate::graph::{visit_body_refs, visit_node_refs, SemanticGraph};
 use crate::types::{
     CausalConflict, CausalPatch, Edge, EdgeKind, GraphOp, PairRelation, PatchId,
     StructuralConflict, StructuralConflictKind, SuperpositionNode, SuperpositionVariant,
+    SymbolSpanRef,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -84,9 +85,15 @@ const fn is_effect_edge(kind: &EdgeKind) -> bool {
     )
 }
 
-pub(crate) fn has_dangling_target(graph: &SemanticGraph, body: &str, edges: &[Edge]) -> bool {
+pub(crate) fn has_dangling_target(
+    graph: &SemanticGraph,
+    body: &str,
+    spans: Option<&[SymbolSpanRef]>,
+    span_indexed: bool,
+    edges: &[Edge],
+) -> bool {
     let mut dangling = false;
-    visit_template_refs(body, |r| {
+    visit_body_refs(body, spans, span_indexed, |r| {
         if !dangling && !graph.nodes.contains_key(r) {
             dangling = true;
         }
@@ -376,6 +383,7 @@ pub fn apply_patch_set(base: &SemanticGraph, patches: &[CausalPatch]) -> ApplyPa
                 GraphOp::MutateBody {
                     new_body,
                     new_edges,
+                    new_symbol_spans,
                     ..
                 } => {
                     variants.push(SuperpositionVariant {
@@ -387,12 +395,14 @@ pub fn apply_patch_set(base: &SemanticGraph, patches: &[CausalPatch]) -> ApplyPa
                         body: new_body.clone(),
                         edges: new_edges.clone(),
                         witnesses: p.witnesses.clone(),
+                        symbol_spans: new_symbol_spans.clone(),
                     });
                 }
                 GraphOp::ChangeContract {
                     new_contract,
                     new_body,
                     new_edges,
+                    new_symbol_spans,
                     ..
                 } => {
                     variants.push(SuperpositionVariant {
@@ -404,12 +414,14 @@ pub fn apply_patch_set(base: &SemanticGraph, patches: &[CausalPatch]) -> ApplyPa
                         body: new_body.clone(),
                         edges: new_edges.clone(),
                         witnesses: p.witnesses.clone(),
+                        symbol_spans: new_symbol_spans.clone(),
                     });
                 }
                 GraphOp::ResolveSuperposition {
                     unified_contract,
                     unified_body,
                     unified_edges,
+                    unified_symbol_spans,
                     ..
                 } => {
                     variants.push(SuperpositionVariant {
@@ -421,6 +433,7 @@ pub fn apply_patch_set(base: &SemanticGraph, patches: &[CausalPatch]) -> ApplyPa
                         body: unified_body.clone(),
                         edges: unified_edges.clone(),
                         witnesses: p.witnesses.clone(),
+                        symbol_spans: unified_symbol_spans.clone(),
                     });
                 }
                 _ => {}
@@ -445,17 +458,17 @@ pub fn apply_patch_set(base: &SemanticGraph, patches: &[CausalPatch]) -> ApplyPa
         for deleted_id in &deleted_ids {
             for referrer_id in graph.incoming_referrers(deleted_id) {
                 if let Some(ref_node) = graph.get_node(&referrer_id) {
-                    let mut has_template_ref = false;
-                    visit_template_refs(&ref_node.body, |r| {
+                    let mut has_body_ref = false;
+                    visit_node_refs(ref_node, |r| {
                         if r == *deleted_id {
-                            has_template_ref = true;
+                            has_body_ref = true;
                         }
                     });
                     let has_edge_ref = ref_node
                         .edges
                         .iter()
                         .any(|e| e.to == *deleted_id && !is_effect_edge(&e.kind));
-                    if has_template_ref || has_edge_ref {
+                    if has_body_ref || has_edge_ref {
                         structural_conflicts.push(StructuralConflict {
                             kind: StructuralConflictKind::DanglingReference,
                             node_id: (*deleted_id).to_string(),
@@ -477,26 +490,44 @@ pub fn apply_patch_set(base: &SemanticGraph, patches: &[CausalPatch]) -> ApplyPa
         if !needs_full_dangling_scan {
             for &(_, op) in &indexed_ops {
                 let target_and_refs = match op {
-                    GraphOp::AddNode { node } => Some((node.body.as_str(), node.edges.as_slice())),
+                    GraphOp::AddNode { node } => Some((
+                        node.body.as_str(),
+                        Some(node.symbol_spans.as_slice()),
+                        node.span_indexed,
+                        node.edges.as_slice(),
+                    )),
                     GraphOp::MutateBody {
                         new_body,
                         new_edges,
+                        new_symbol_spans,
                         ..
                     }
                     | GraphOp::ChangeContract {
                         new_body,
                         new_edges,
+                        new_symbol_spans,
                         ..
-                    } => Some((new_body.as_str(), new_edges.as_slice())),
+                    } => Some((
+                        new_body.as_str(),
+                        new_symbol_spans.as_deref(),
+                        new_symbol_spans.is_some(),
+                        new_edges.as_slice(),
+                    )),
                     GraphOp::ResolveSuperposition {
                         unified_body,
                         unified_edges,
+                        unified_symbol_spans,
                         ..
-                    } => Some((unified_body.as_str(), unified_edges.as_slice())),
+                    } => Some((
+                        unified_body.as_str(),
+                        unified_symbol_spans.as_deref(),
+                        unified_symbol_spans.is_some(),
+                        unified_edges.as_slice(),
+                    )),
                     _ => None,
                 };
-                if let Some((body, edges)) = target_and_refs {
-                    if has_dangling_target(&graph, body, edges) {
+                if let Some((body, spans, span_indexed, edges)) = target_and_refs {
+                    if has_dangling_target(&graph, body, spans, span_indexed, edges) {
                         needs_full_dangling_scan = true;
                         break;
                     }
@@ -521,7 +552,7 @@ pub fn apply_patch_set(base: &SemanticGraph, patches: &[CausalPatch]) -> ApplyPa
             for mod_id in &modified_ids {
                 if let Some(node) = graph.get_node(mod_id) {
                     let mut dangling_targets: BTreeSet<String> = BTreeSet::new();
-                    visit_template_refs(&node.body, |r| {
+                    visit_node_refs(node, |r| {
                         if !graph.nodes.contains_key(r) {
                             dangling_targets.insert(r.to_string());
                         }

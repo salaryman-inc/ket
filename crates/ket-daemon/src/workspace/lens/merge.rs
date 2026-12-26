@@ -1,5 +1,5 @@
 use super::{digest, Hashes};
-use ket_core::{resolve_template, GraphOp, SemanticGraph};
+use ket_core::{render_node_body, GraphOp, SemanticGraph};
 use ket_lang::{LanguageBindRequest, LanguageRegistry};
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -43,7 +43,7 @@ fn declarations(
         let GraphOp::AddNode { node } = op else {
             return None;
         };
-        let text = resolve_template(&node.body, &empty, Some(&node)).ok()?;
+        let text = render_node_body(&node, &empty).ok()?;
         let mut matches = code[cursor..range.end].match_indices(&text);
         let start = cursor + matches.next()?.0;
         if matches.next().is_some() || result.contains_key(&node.name) {

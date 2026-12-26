@@ -64,6 +64,8 @@ impl BindingSymbolStub {
             body: String::new(),
             edges: self.edges.clone(),
             external_imports: Vec::new(),
+            symbol_spans: Vec::new(),
+            span_indexed: true,
         }
     }
 }

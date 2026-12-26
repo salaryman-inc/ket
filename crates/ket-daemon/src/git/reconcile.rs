@@ -1,5 +1,8 @@
 use super::Result;
-use ket_core::{GraphOp, NodeId, NodeKind, SemanticGraph, SemanticNode};
+use ket_core::{
+    normalize_self_spans, remap_symbol_spans, GraphOp, NodeId, NodeKind, SemanticGraph,
+    SemanticNode, SymbolRefTarget,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 type IdMap = BTreeMap<NodeId, NodeId>;
@@ -9,25 +12,48 @@ fn candidates<'a>(
     graph: &'a SemanticGraph,
     excluded: &BTreeSet<String>,
     pass: usize,
-) -> BTreeMap<(&'a str, u8, &'a str, &'a str), Option<&'a str>> {
+) -> BTreeMap<(String, u8, String, String), Option<&'a str>> {
     let mut index = BTreeMap::new();
     for n in graph.nodes.values() {
         if excluded.contains(&n.id) {
             continue;
         }
         let (first, second) = match pass {
-            0 => (n.module.as_str(), n.name.as_str()),
+            0 => (n.module.clone(), n.name.clone()),
             _ if n.kind == NodeKind::Asset => continue,
-            1 => ("", n.name.as_str()),
-            2 => ("", n.body.as_str()),
-            3 => (n.module.as_str(), n.contract.signature.as_str()),
-            4 if n.kind == NodeKind::Function && n.contract.signature.contains("@{self}") => {
-                ("", n.contract.signature.as_str())
+            1 => (String::new(), n.name.clone()),
+            2 => (
+                String::new(),
+                normalize_self_spans(&n.body, &n.symbol_spans, n.is_span_indexed()),
+            ),
+            3 => (
+                n.module.clone(),
+                normalize_self_spans(
+                    &n.contract.signature,
+                    &n.contract.signature_spans,
+                    n.is_span_indexed(),
+                ),
+            ),
+            4 if n.kind == NodeKind::Function
+                && (n.contract.signature.contains("@{self}")
+                    || n.contract
+                        .signature_spans
+                        .iter()
+                        .any(|s| s.target == SymbolRefTarget::SelfDecl)) =>
+            {
+                (
+                    String::new(),
+                    normalize_self_spans(
+                        &n.contract.signature,
+                        &n.contract.signature_spans,
+                        n.is_span_indexed(),
+                    ),
+                )
             }
             _ => continue,
         };
         index
-            .entry((n.language.as_str(), n.kind.rank(), first, second))
+            .entry((n.language.clone(), n.kind.rank(), first, second))
             .and_modify(|v| *v = None)
             .or_insert(Some(n.id.as_str()));
     }
@@ -88,8 +114,13 @@ pub(crate) fn align(
     SemanticGraph::new(incoming.nodes.values().map(|n| {
         let mut node = n.clone();
         node.id.clone_from(&ids[&n.id]);
-        node.body = remap_tokens(&n.body, &ids);
-        node.contract.signature = remap_tokens(&n.contract.signature, &ids);
+        if node.is_span_indexed() {
+            remap_symbol_spans(&mut node.symbol_spans, &ids);
+            remap_symbol_spans(&mut node.contract.signature_spans, &ids);
+        } else {
+            node.body = remap_tokens(&n.body, &ids);
+            node.contract.signature = remap_tokens(&n.contract.signature, &ids);
+        }
         for edge in &mut node.edges {
             if let Some(stable) = ids.get(&edge.to) {
                 edge.to.clone_from(stable);
@@ -106,7 +137,11 @@ pub(super) struct Delta {
 }
 
 fn body_equal(a: &SemanticNode, b: &SemanticNode) -> bool {
-    a.body == b.body && a.edges == b.edges && a.contract == b.contract
+    a.body == b.body
+        && a.edges == b.edges
+        && a.contract == b.contract
+        && a.symbol_spans == b.symbol_spans
+        && a.span_indexed == b.span_indexed
 }
 
 fn same(a: &SemanticNode, b: &SemanticNode) -> bool {
@@ -176,6 +211,7 @@ pub(super) fn delta(
                 new_contract: new.contract.clone(),
                 new_body: new.body.clone(),
                 new_edges: new.edges.clone(),
+                new_symbol_spans: new.is_span_indexed().then(|| new.symbol_spans.clone()),
             };
             if body_equal(old, cur) {
                 delta.clean.push(op);

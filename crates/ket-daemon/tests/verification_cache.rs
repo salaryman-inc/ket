@@ -459,7 +459,8 @@ fn edits_to_target_dep_witness_config_or_fingerprint_produce_distinct_keys() {
         .find_by_module_and_name("leaf", "rate")
         .unwrap()
         .clone();
-    leaf.body = "def @{self}() -> int:\n    return 25".into();
+    leaf.body = "def rate() -> int:\n    return 25".into();
+    leaf.symbol_spans.clear();
     dep_edited.upsert_node(leaf);
     let r_dep_changed = ws.verify_graph(&dep_edited, std::slice::from_ref(&witness_ok));
     assert!(
@@ -470,7 +471,8 @@ fn edits_to_target_dep_witness_config_or_fingerprint_produce_distinct_keys() {
 
     let mut target_edited = ws.repo.graph.clone();
     let mut tax = target_edited.get_node(&tax_id).unwrap().clone();
-    tax.body = "def @{self}(subtotal: int) -> int:\n    return subtotal * 0".into();
+    tax.body = "def compute_tax(subtotal: int) -> int:\n    return subtotal * 0".into();
+    tax.symbol_spans.clear();
     target_edited.upsert_node(tax);
     let r_target_changed = ws.verify_graph(&target_edited, std::slice::from_ref(&witness_ok));
     assert!(
@@ -646,7 +648,8 @@ fn per_case_red_to_green_remains_sound_when_base_or_candidate_hits_cache() {
         .find_by_module_and_name("calc", "add")
         .unwrap()
         .clone();
-    add_node.body = "def @{self}(a: int, b: int) -> int:\n    return a + b".into();
+    add_node.body = "def add(a: int, b: int) -> int:\n    return a + b".into();
+    add_node.symbol_spans.clear();
     fixed_candidate.upsert_node(add_node);
     let mut real_test = fixed_candidate.get_node(&test_node_id).unwrap().clone();
     real_test.body = "from calc import add\n\ndef test_existing():\n    assert add(2, 0) == 2\n\ndef test_sum():\n    assert add(2, 3) == 5\n".into();

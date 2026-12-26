@@ -207,10 +207,13 @@ fn node(i: usize, module: &str) -> SemanticNode {
         contract: Contract {
             signature: format!("pub fn f{i}() -> usize"),
             behavior_tags: vec![],
+            signature_spans: vec![],
         },
         body: body(i),
         edges: vec![],
         external_imports: vec![],
+        symbol_spans: vec![],
+        span_indexed: false,
     }
 }
 

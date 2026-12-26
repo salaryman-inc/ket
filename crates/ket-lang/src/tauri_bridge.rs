@@ -1,7 +1,7 @@
 use crate::registry::PolyglotResourceLinkResult;
 use ket_core::{
-    format_contract_summary, hash_contract, resolve_template, Assumption, Contract, Edge, EdgeKind,
-    NodeId, NodeKind, SemanticGraph, SemanticNode,
+    format_contract_summary, hash_contract, render_contract_signature, Assumption, Contract, Edge,
+    EdgeKind, NodeId, NodeKind, SemanticGraph, SemanticNode,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -97,7 +97,7 @@ pub fn link_tauri_commands(graph: &SemanticGraph) -> PolyglotResourceLinkResult 
         if !is_rust_tauri_command_handler(node) {
             continue;
         }
-        let resolved_sig = resolve_template(&node.contract.signature, graph, Some(node))
+        let resolved_sig = render_contract_signature(&node.contract, graph, Some(node))
             .unwrap_or_else(|_| node.contract.signature.clone());
         let tauri_id: NodeId = format!("tauri_cmd_{}", node.name);
 
@@ -123,6 +123,7 @@ pub fn link_tauri_commands(graph: &SemanticGraph) -> PolyglotResourceLinkResult 
                         "tauri_ipc".to_string(),
                         format!("rust_handler:{}", node.id),
                     ],
+                    signature_spans: vec![],
                 },
                 body: format!(
                     "// Tauri IPC Command Contract ({})\n// {}",
@@ -131,6 +132,8 @@ pub fn link_tauri_commands(graph: &SemanticGraph) -> PolyglotResourceLinkResult 
                 ),
                 edges: vec![],
                 external_imports: vec![],
+                symbol_spans: vec![],
+                span_indexed: true,
             };
             added_nodes.push(n.clone());
             n

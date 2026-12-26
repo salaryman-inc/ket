@@ -128,7 +128,8 @@ export function total(): number { return dep(widget + value + other); }
         .find(|n| n.name == "total")
         .unwrap()
         .clone();
-    function.body = "export function @{self}(): number { return dep('bad'); }".into();
+    function.body = "export function total(): number { return dep('bad'); }".into();
+    function.symbol_spans.clear();
     graph.upsert_node(function);
     let bad = adapter.verify(&graph, &[]).unwrap();
     assert!(!bad.ok, "{bad:?}");
@@ -185,7 +186,8 @@ fn cargo_uses_real_workspace_lock_and_path_dependency_for_checks_and_witnesses()
         .unwrap();
     assert!(good.ok, "{good:?}");
     assert_eq!(good.witness_results.len(), 1);
-    function.body = "pub fn @{self}() -> i32 { support::missing() }".into();
+    function.body = "pub fn answer() -> i32 { support::missing() }".into();
+    function.symbol_spans.clear();
     graph.upsert_node(function);
     let bad = registry.verify_polyglot_graph(&graph, &[]).unwrap();
     assert!(

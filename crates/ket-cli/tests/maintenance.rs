@@ -561,6 +561,7 @@ fn legacy_request_signed_history_inspection_backup_and_explicit_resigning() {
         node_id: "py_fn_test_price".into(),
         new_body: "def @{self}():\n    return 3".into(),
         new_edges: vec![],
+        new_symbol_spans: None,
     }];
     dependent_patch.signature = None;
     let digest = ket_crypto::patch_digest_sha512(&dependent_patch);
@@ -578,6 +579,7 @@ fn legacy_request_signed_history_inspection_backup_and_explicit_resigning() {
         node_id: "py_fn_test_price".into(),
         new_body: "def @{self}():\n    return 99".into(),
         new_edges: vec![],
+        new_symbol_spans: None,
     }];
     forged_patch.signature = Some("not-a-valid-signature".into());
     ws.log.append(forged_patch).unwrap();

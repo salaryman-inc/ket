@@ -96,7 +96,18 @@ fn summarize(base: &SemanticGraph, ops: &[GraphOp]) {
                 .filter(|old| {
                     old.language == node.language
                         && old.kind == node.kind
-                        && old.body.split_whitespace().eq(node.body.split_whitespace())
+                        && ket_core::normalize_self_spans(
+                            &old.body,
+                            &old.symbol_spans,
+                            old.is_span_indexed(),
+                        )
+                        .split_whitespace()
+                        .eq(ket_core::normalize_self_spans(
+                            &node.body,
+                            &node.symbol_spans,
+                            node.is_span_indexed(),
+                        )
+                        .split_whitespace())
                 });
             if let Some(old) = candidates.next() {
                 if candidates.next().is_none() && !paired.contains(&old.id) {

@@ -67,6 +67,9 @@ oxc_allocator = "0.72"
 oxc_ast = "0.72"
 oxc_parser = "0.72"
 oxc_span = "0.72"
+proc-macro2 = { version = "1", features = ["span-locations"] }
+quote = "1"
+syn = { version = "2", features = ["full", "visit"] }
 ket-core = { path = "crates/ket-core" }
 ket-agent = { path = "crates/ket-agent" }
 ket-crypto = { path = "crates/ket-crypto" }

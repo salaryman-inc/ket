@@ -51,6 +51,7 @@ fn asset_edit(
             node_id: old.id.clone(),
             new_body: node.body,
             new_edges: vec![],
+            new_symbol_spans: Some(vec![]),
         }
     } else {
         if graph.is_tombstoned(&node.id) || graph.get_node(&node.id).is_some() {
@@ -122,13 +123,38 @@ fn plan_file(
         seen.insert(op.target_node_id().to_owned());
         match &mut op {
             GraphOp::MutateBody {
-                node_id, new_body, ..
+                node_id,
+                new_body,
+                new_symbol_spans,
+                ..
             }
             | GraphOp::ChangeContract {
-                node_id, new_body, ..
+                node_id,
+                new_body,
+                new_symbol_spans,
+                ..
             } => {
                 let unchanged = graph.get_node(node_id).is_some_and(|n| {
+                    let same_rendered = ket_core::render_node_body(n, graph)
+                        .ok()
+                        .zip(
+                            new_symbol_spans
+                                .as_deref()
+                                .map(|spans| {
+                                    ket_core::render_span_indexed(
+                                        new_body,
+                                        spans,
+                                        graph,
+                                        Some(&n.name),
+                                    )
+                                })
+                                .transpose()
+                                .ok()
+                                .flatten(),
+                        )
+                        .is_some_and(|(old_r, new_r)| old_r == new_r);
                     n.body == *new_body
+                        || same_rendered
                         || previous.and_then(|p| p.get(&n.name)).is_some_and(|hash| {
                             local.as_ref().and_then(|map| map.get(&n.name)) == Some(hash)
                         })
@@ -230,6 +256,7 @@ fn detect_moves(edits: &mut Vec<Edit>, graph: &SemanticGraph) {
                 GraphOp::RemoveNode { node_id } if retained_ids.contains(&node_id) => {}
                 GraphOp::AddNode { node } if moves.contains_key(&node.id) => {
                     let old = moves[&node.id];
+                    let is_span = node.is_span_indexed();
                     batch.ops.push(GraphOp::MoveNode {
                         node_id: old.id.clone(),
                         target_module: node.module,
@@ -237,17 +264,22 @@ fn detect_moves(edits: &mut Vec<Edit>, graph: &SemanticGraph) {
                     if old.contract.signature != node.contract.signature {
                         let mut new_contract = old.contract.clone();
                         new_contract.signature = node.contract.signature;
+                        new_contract.signature_spans = node.contract.signature_spans;
+                        let new_spans = is_span.then_some(node.symbol_spans);
                         batch.ops.push(GraphOp::ChangeContract {
                             node_id: old.id.clone(),
                             new_contract,
                             new_body: node.body,
                             new_edges: node.edges,
+                            new_symbol_spans: new_spans,
                         });
                     } else if old.body != node.body || old.edges != node.edges {
+                        let new_spans = is_span.then_some(node.symbol_spans);
                         batch.ops.push(GraphOp::MutateBody {
                             node_id: old.id.clone(),
                             new_body: node.body,
                             new_edges: node.edges,
+                            new_symbol_spans: new_spans,
                         });
                     }
                 }

@@ -1,22 +1,22 @@
-//! Scope-aware TypeScript/TSX AST binder and lexical-capture-safe template projector.
+//! Scope-aware TypeScript/TSX AST binder and lexical-capture-safe span-indexed projector.
 
 use crate::registry::BoundSymbol;
 use ket_core::{
-    resolve_template, Edge, EdgeKind, ModuleName, NodeId, NodeKind, SemanticGraph, SemanticNode,
+    render_span_indexed, resolve_template, Edge, EdgeKind, ModuleName, NodeId, NodeKind,
+    SemanticGraph, SemanticNode, SpanBindingMode, SymbolRefTarget, SymbolSpanKind, SymbolSpanRef,
 };
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     Argument, ArrayExpressionElement, AssignmentTarget, BindingPattern, BindingPatternKind,
     BlockStatement, Class, ClassElement, Declaration, ExportDefaultDeclarationKind, Expression,
     ForStatementInit, FormalParameters, Function, FunctionBody, JSXAttributeItem,
-    JSXAttributeValue, JSXChild, JSXElementName, ObjectPropertyKind, PropertyKey, Statement,
-    TSInterfaceHeritage, TSSignature, TSType, TSTypeName, VariableDeclaration,
+    JSXAttributeValue, JSXChild, JSXElementName, ModuleExportName, ObjectPropertyKind,
+    PropertyKey, Statement, TSInterfaceHeritage, TSModuleDeclaration, TSModuleDeclarationBody,
+    TSModuleDeclarationName, TSSignature, TSType, TSTypeName, VariableDeclaration,
 };
 use oxc_parser::Parser;
 use oxc_span::SourceType;
 use std::collections::{BTreeMap, BTreeSet};
-
-const SELF_TOKEN: &str = concat!("@{", "self}");
 
 const TS_NET_DIRECT_SINKS: &[&str] = &[
     "fetch",
@@ -121,7 +121,7 @@ struct BindCollector<'a, F> {
     allow_self_bind: bool,
     resolve_sym: F,
     scopes: Vec<BTreeSet<String>>,
-    replacements: Vec<(usize, usize, String)>,
+    spans: Vec<SymbolSpanRef>,
     edges_map: BTreeMap<(NodeId, String), Edge>,
     bound: Vec<BoundSymbol>,
 }
@@ -214,6 +214,16 @@ where
         }
     }
 
+    fn push_self_decl(&mut self, start: usize, end: usize) {
+        self.spans.push(SymbolSpanRef {
+            start,
+            end,
+            target: SymbolRefTarget::SelfDecl,
+            kind: SymbolSpanKind::Declaration,
+            binding_mode: SpanBindingMode::Direct,
+        });
+    }
+
     fn record_ref(
         &mut self,
         start: usize,
@@ -221,29 +231,43 @@ where
         name: &str,
         is_callee: bool,
         is_type_pos: bool,
-        shorthand_key: Option<&str>,
+        is_shorthand: bool,
     ) {
         if self.is_shadowed(name) {
             return;
         }
+        let span_kind = if is_shorthand {
+            SymbolSpanKind::ShorthandProperty
+        } else if is_type_pos {
+            SymbolSpanKind::TypeReference
+        } else {
+            SymbolSpanKind::Reference
+        };
+        let binding_mode = if is_shorthand {
+            SpanBindingMode::ShorthandExpand
+        } else {
+            SpanBindingMode::Direct
+        };
         if self.allow_self_bind && name == self.self_name {
-            let rep = if let Some(key) = shorthand_key {
-                format!("{key}: @{{self}}")
-            } else {
-                SELF_TOKEN.to_string()
-            };
-            self.replacements.push((start, end, rep));
+            self.spans.push(SymbolSpanRef {
+                start,
+                end,
+                target: SymbolRefTarget::SelfDecl,
+                kind: span_kind,
+                binding_mode,
+            });
             return;
         }
         if let Some((tid, tmod, tkind)) = (self.resolve_sym)(name) {
             if tid == self.self_id {
                 if self.allow_self_bind {
-                    let rep = if let Some(key) = shorthand_key {
-                        format!("{key}: @{{self}}")
-                    } else {
-                        SELF_TOKEN.to_string()
-                    };
-                    self.replacements.push((start, end, rep));
+                    self.spans.push(SymbolSpanRef {
+                        start,
+                        end,
+                        target: SymbolRefTarget::SelfDecl,
+                        kind: span_kind,
+                        binding_mode,
+                    });
                 }
                 return;
             }
@@ -254,12 +278,15 @@ where
             } else {
                 EdgeKind::Reads
             };
-            let rep = if let Some(key) = shorthand_key {
-                format!("{key}: @{{{tid}}}")
-            } else {
-                format!("@{{{tid}}}")
-            };
-            self.replacements.push((start, end, rep));
+            self.spans.push(SymbolSpanRef {
+                start,
+                end,
+                target: SymbolRefTarget::Node {
+                    node_id: tid.clone(),
+                },
+                kind: span_kind,
+                binding_mode,
+            });
             self.edges_map.insert(
                 (tid.clone(), format!("{edge_kind:?}")),
                 Edge {
@@ -276,11 +303,111 @@ where
         }
     }
 
+    fn visit_ts_module_decl(&mut self, ns: &TSModuleDeclaration<'_>, is_top: bool) {
+        if is_top && self.allow_self_bind {
+            if let TSModuleDeclarationName::Identifier(id) = &ns.id {
+                if id.name.as_str() == self.self_name {
+                    self.push_self_decl(id.span.start as usize, id.span.end as usize);
+                }
+            }
+        }
+        if let Some(body) = &ns.body {
+            self.visit_ts_module_body(body);
+        }
+    }
+
+    fn visit_ts_module_body(&mut self, body: &TSModuleDeclarationBody<'_>) {
+        match body {
+            TSModuleDeclarationBody::TSModuleDeclaration(inner) => {
+                self.visit_ts_module_decl(inner, false);
+            }
+            TSModuleDeclarationBody::TSModuleBlock(block) => {
+                self.scopes.push(BTreeSet::new());
+                self.precollect_block_decls(&block.body);
+                for stmt in &block.body {
+                    match stmt {
+                        Statement::ExportNamedDeclaration(exp) => {
+                            if let Some(decl) = &exp.declaration {
+                                self.visit_inner_declaration(decl);
+                            }
+                        }
+                        other => self.visit_statement(other),
+                    }
+                }
+                self.scopes.pop();
+            }
+        }
+    }
+
+    fn visit_inner_declaration(&mut self, decl: &Declaration<'_>) {
+        match decl {
+            Declaration::FunctionDeclaration(f) => self.visit_function(f, false),
+            Declaration::ClassDeclaration(c) => self.visit_class(c, false),
+            Declaration::VariableDeclaration(v) => self.visit_var_decl(v, false),
+            Declaration::TSTypeAliasDeclaration(t) => {
+                self.scopes.push(BTreeSet::new());
+                if let Some(tp) = &t.type_parameters {
+                    for p in &tp.params {
+                        self.bind_name(p.name.name.as_str());
+                        if let Some(c) = &p.constraint {
+                            self.visit_ts_type(c);
+                        }
+                        if let Some(d) = &p.default {
+                            self.visit_ts_type(d);
+                        }
+                    }
+                }
+                self.visit_ts_type(&t.type_annotation);
+                self.scopes.pop();
+            }
+            Declaration::TSInterfaceDeclaration(i) => {
+                self.scopes.push(BTreeSet::new());
+                if let Some(tp) = &i.type_parameters {
+                    for p in &tp.params {
+                        self.bind_name(p.name.name.as_str());
+                        if let Some(c) = &p.constraint {
+                            self.visit_ts_type(c);
+                        }
+                    }
+                }
+                for ext in &i.extends {
+                    self.visit_interface_heritage(ext);
+                }
+                for sig in &i.body.body {
+                    self.visit_ts_signature(sig);
+                }
+                self.scopes.pop();
+            }
+            Declaration::TSEnumDeclaration(e) => {
+                for m in &e.body.members {
+                    if let Some(init) = &m.initializer {
+                        self.visit_expression(init, false);
+                    }
+                }
+            }
+            Declaration::TSModuleDeclaration(ns) => self.visit_ts_module_decl(ns, false),
+            Declaration::TSImportEqualsDeclaration(_) => {}
+        }
+    }
+
     fn visit_top_statement(&mut self, stmt: &Statement<'_>) {
         match stmt {
             Statement::ExportNamedDeclaration(exp) => {
                 if let Some(decl) = &exp.declaration {
                     self.visit_top_declaration(decl);
+                } else if exp.source.is_none() {
+                    for spec in &exp.specifiers {
+                        if let ModuleExportName::IdentifierReference(id) = &spec.local {
+                            self.record_ref(
+                                id.span.start as usize,
+                                id.span.end as usize,
+                                id.name.as_str(),
+                                false,
+                                exp.export_kind.is_type() || spec.export_kind.is_type(),
+                                false,
+                            );
+                        }
+                    }
                 }
             }
             Statement::ExportDefaultDeclaration(exp) => match &exp.declaration {
@@ -300,11 +427,7 @@ where
             Statement::ClassDeclaration(c) => self.visit_class(c, true),
             Statement::TSTypeAliasDeclaration(t) => {
                 if self.allow_self_bind && t.id.name.as_str() == self.self_name {
-                    self.replacements.push((
-                        t.id.span.start as usize,
-                        t.id.span.end as usize,
-                        SELF_TOKEN.to_string(),
-                    ));
+                    self.push_self_decl(t.id.span.start as usize, t.id.span.end as usize);
                 }
                 self.scopes.push(BTreeSet::new());
                 if let Some(tp) = &t.type_parameters {
@@ -323,11 +446,7 @@ where
             }
             Statement::TSInterfaceDeclaration(i) => {
                 if self.allow_self_bind && i.id.name.as_str() == self.self_name {
-                    self.replacements.push((
-                        i.id.span.start as usize,
-                        i.id.span.end as usize,
-                        SELF_TOKEN.to_string(),
-                    ));
+                    self.push_self_decl(i.id.span.start as usize, i.id.span.end as usize);
                 }
                 self.scopes.push(BTreeSet::new());
                 if let Some(tp) = &i.type_parameters {
@@ -348,11 +467,7 @@ where
             }
             Statement::TSEnumDeclaration(e) => {
                 if self.allow_self_bind && e.id.name.as_str() == self.self_name {
-                    self.replacements.push((
-                        e.id.span.start as usize,
-                        e.id.span.end as usize,
-                        SELF_TOKEN.to_string(),
-                    ));
+                    self.push_self_decl(e.id.span.start as usize, e.id.span.end as usize);
                 }
                 for m in &e.body.members {
                     if let Some(init) = &m.initializer {
@@ -360,6 +475,7 @@ where
                     }
                 }
             }
+            Statement::TSModuleDeclaration(ns) => self.visit_ts_module_decl(ns, true),
             Statement::VariableDeclaration(v) => self.visit_var_decl(v, true),
             other => self.visit_statement(other),
         }
@@ -372,11 +488,7 @@ where
             Declaration::VariableDeclaration(v) => self.visit_var_decl(v, true),
             Declaration::TSTypeAliasDeclaration(t) => {
                 if self.allow_self_bind && t.id.name.as_str() == self.self_name {
-                    self.replacements.push((
-                        t.id.span.start as usize,
-                        t.id.span.end as usize,
-                        SELF_TOKEN.to_string(),
-                    ));
+                    self.push_self_decl(t.id.span.start as usize, t.id.span.end as usize);
                 }
                 self.scopes.push(BTreeSet::new());
                 if let Some(tp) = &t.type_parameters {
@@ -395,11 +507,7 @@ where
             }
             Declaration::TSInterfaceDeclaration(i) => {
                 if self.allow_self_bind && i.id.name.as_str() == self.self_name {
-                    self.replacements.push((
-                        i.id.span.start as usize,
-                        i.id.span.end as usize,
-                        SELF_TOKEN.to_string(),
-                    ));
+                    self.push_self_decl(i.id.span.start as usize, i.id.span.end as usize);
                 }
                 self.scopes.push(BTreeSet::new());
                 if let Some(tp) = &i.type_parameters {
@@ -420,11 +528,7 @@ where
             }
             Declaration::TSEnumDeclaration(e) => {
                 if self.allow_self_bind && e.id.name.as_str() == self.self_name {
-                    self.replacements.push((
-                        e.id.span.start as usize,
-                        e.id.span.end as usize,
-                        SELF_TOKEN.to_string(),
-                    ));
+                    self.push_self_decl(e.id.span.start as usize, e.id.span.end as usize);
                 }
                 for m in &e.body.members {
                     if let Some(init) = &m.initializer {
@@ -432,7 +536,8 @@ where
                     }
                 }
             }
-            _ => {}
+            Declaration::TSModuleDeclaration(ns) => self.visit_ts_module_decl(ns, true),
+            Declaration::TSImportEqualsDeclaration(_) => {}
         }
     }
 
@@ -442,11 +547,7 @@ where
                 if let BindingPatternKind::BindingIdentifier(ref id) = d.id.kind {
                     if id.name.as_str() == self.self_name {
                         let s = id.span.start as usize;
-                        self.replacements.push((
-                            s,
-                            s + id.name.len(),
-                            SELF_TOKEN.to_string(),
-                        ));
+                        self.push_self_decl(s, s + id.name.len());
                     }
                 }
                 if let Some(ann) = &d.id.type_annotation {
@@ -466,11 +567,7 @@ where
             if self.allow_self_bind {
                 if let Some(id) = &f.id {
                     if id.name.as_str() == self.self_name {
-                        self.replacements.push((
-                            id.span.start as usize,
-                            id.span.end as usize,
-                            SELF_TOKEN.to_string(),
-                        ));
+                        self.push_self_decl(id.span.start as usize, id.span.end as usize);
                     }
                 }
             }
@@ -520,11 +617,7 @@ where
             if self.allow_self_bind {
                 if let Some(id) = &c.id {
                     if id.name.as_str() == self.self_name {
-                        self.replacements.push((
-                            id.span.start as usize,
-                            id.span.end as usize,
-                            SELF_TOKEN.to_string(),
-                        ));
+                        self.push_self_decl(id.span.start as usize, id.span.end as usize);
                     }
                 }
             }
@@ -826,7 +919,7 @@ where
                     id.name.as_str(),
                     false,
                     false,
-                    None,
+                    false,
                 );
             }
             AssignmentTarget::StaticMemberExpression(m) => {
@@ -860,7 +953,7 @@ where
                     id.name.as_str(),
                     is_callee,
                     false,
-                    None,
+                    false,
                 );
             }
             Expression::CallExpression(call) => {
@@ -945,7 +1038,7 @@ where
                                         id.name.as_str(),
                                         false,
                                         false,
-                                        Some(id.name.as_str()),
+                                        true,
                                     );
                                     continue;
                                 }
@@ -990,7 +1083,7 @@ where
                         id.name.as_str(),
                         false,
                         false,
-                        None,
+                        false,
                     );
                 }
                 oxc_ast::ast::SimpleAssignmentTarget::StaticMemberExpression(m) => {
@@ -1082,7 +1175,7 @@ where
                 id.name.as_str(),
                 true,
                 false,
-                None,
+                false,
             );
             if let Some(closing) = &el.closing_element {
                 if let JSXElementName::IdentifierReference(cid) = &closing.name {
@@ -1092,7 +1185,7 @@ where
                         cid.name.as_str(),
                         true,
                         false,
-                        None,
+                        false,
                     );
                 }
             }
@@ -1143,7 +1236,7 @@ where
                     id.name.as_str(),
                     false,
                     true,
-                    None,
+                    false,
                 );
             }
             TSTypeName::QualifiedName(qn) => self.visit_ts_type_name(&qn.left),
@@ -1216,18 +1309,24 @@ where
                 }
                 self.scopes.pop();
             }
+            TSType::TSTypeQuery(q) => {
+                if let Some(tn) = q.expr_name.as_ts_type_name() {
+                    self.visit_ts_type_name(tn);
+                }
+            }
             _ => {}
         }
     }
 }
 
-/// Bind a TypeScript/TSX declaration body using `oxc_parser` AST scope analysis.
+/// Bind a TypeScript/TSX declaration body using `oxc_parser` AST scope analysis,
+/// producing lossless byte-indexed `SymbolSpanRef` spans without mutating source text.
 pub(crate) fn bind_ts_body_scoped<F>(
     body: &str,
     self_id: &str,
     self_name: &str,
     resolve_sym: F,
-) -> (String, Vec<Edge>, Vec<BoundSymbol>)
+) -> (Vec<SymbolSpanRef>, Vec<Edge>, Vec<BoundSymbol>)
 where
     F: Fn(&str) -> Option<(NodeId, ModuleName, NodeKind)>,
 {
@@ -1241,7 +1340,7 @@ where
         allow_self_bind,
         resolve_sym,
         scopes: vec![BTreeSet::new()],
-        replacements: Vec::new(),
+        spans: Vec::new(),
         edges_map: BTreeMap::new(),
         bound: Vec::new(),
     };
@@ -1250,19 +1349,21 @@ where
         collector.visit_top_statement(stmt);
     }
 
-    collector.replacements.sort_by_key(|(s, e, _)| (*s, *e));
-    let mut out = String::with_capacity(body.len());
-    let mut cursor = 0usize;
-    for (s, e, rep) in collector.replacements {
-        if s < cursor || e > body.len() {
-            continue;
+    collector.spans.sort_by_key(|s| (s.start, s.end));
+    let mut deduped: Vec<SymbolSpanRef> = Vec::with_capacity(collector.spans.len());
+    let mut prev_end = 0usize;
+    for span in collector.spans {
+        if span.start >= prev_end && span.end <= body.len() && span.start < span.end {
+            prev_end = span.end;
+            deduped.push(span);
         }
-        out.push_str(&body[cursor..s].replace("@{", "@@{"));
-        out.push_str(&rep);
-        cursor = e;
     }
-    out.push_str(&body[cursor..].replace("@{", "@@{"));
-    (out, collector.edges_map.into_values().collect(), collector.bound)
+
+    (
+        deduped,
+        collector.edges_map.into_values().collect(),
+        collector.bound,
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -1374,8 +1475,41 @@ impl CaptureChecker<'_> {
                                 }
                             }
                         }
+                        Declaration::TSModuleDeclaration(ns) => {
+                            if let Some(TSModuleDeclarationBody::TSModuleBlock(b)) = &ns.body {
+                                self.scopes.push(BTreeMap::new());
+                                for s in &b.body {
+                                    self.visit_stmt(s);
+                                }
+                                self.scopes.pop();
+                            }
+                        }
                         _ => {}
                     }
+                }
+            }
+            Statement::ExportDefaultDeclaration(e) => match &e.declaration {
+                ExportDefaultDeclarationKind::FunctionDeclaration(f) => self.visit_function(f),
+                ExportDefaultDeclarationKind::ClassDeclaration(c) => {
+                    for el in &c.body.body {
+                        if let ClassElement::MethodDefinition(m) = el {
+                            self.visit_function(&m.value);
+                        }
+                    }
+                }
+                _ => {
+                    if let Some(expr) = e.declaration.as_expression() {
+                        self.visit_expr(expr);
+                    }
+                }
+            },
+            Statement::TSModuleDeclaration(ns) => {
+                if let Some(TSModuleDeclarationBody::TSModuleBlock(b)) = &ns.body {
+                    self.scopes.push(BTreeMap::new());
+                    for s in &b.body {
+                        self.visit_stmt(s);
+                    }
+                    self.scopes.pop();
                 }
             }
             Statement::FunctionDeclaration(f) => self.visit_function(f),
@@ -1547,8 +1681,177 @@ impl CaptureChecker<'_> {
     }
 }
 
-/// Project a TS node template body while alpha-renaming any local binding that would
-/// lexically capture a resolved external/module symbol reference.
+fn apply_ts_capture_avoidance(
+    sentinel_code: String,
+    sentinel_targets: &BTreeMap<String, String>,
+    sentinel_replacements: &BTreeMap<String, String>,
+) -> String {
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, &sentinel_code, SourceType::tsx()).parse();
+    let mut checker = CaptureChecker {
+        sentinel_targets,
+        scopes: Vec::new(),
+        bindings: Vec::new(),
+        captured_bindings: BTreeSet::new(),
+        all_identifiers: BTreeSet::new(),
+    };
+    for stmt in &parsed.program.body {
+        checker.visit_stmt(stmt);
+    }
+
+    if checker.captured_bindings.is_empty() {
+        let mut final_out = sentinel_code;
+        for (sentinel, replacement) in sentinel_replacements {
+            final_out = final_out.replace(sentinel, replacement);
+        }
+        return final_out;
+    }
+
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    let mut used = checker.all_identifiers;
+    for target in sentinel_targets.values() {
+        used.insert(target.clone());
+    }
+    for bid in checker.captured_bindings {
+        let info = &checker.bindings[bid];
+        let mut suffix = 1usize;
+        let fresh = loop {
+            let cand = format!("{}_{suffix}", info.name);
+            if !used.contains(&cand) {
+                used.insert(cand.clone());
+                break cand;
+            }
+            suffix += 1;
+        };
+        for &(s, e, shorthand) in &info.spans {
+            let rep = if shorthand {
+                format!("{}: {fresh}", info.name)
+            } else {
+                fresh.clone()
+            };
+            edits.push((s, e, rep));
+        }
+    }
+
+    edits.sort_by_key(|(s, e, _)| (*s, *e));
+    let mut rewritten = String::with_capacity(sentinel_code.len() + 32);
+    let mut cursor = 0usize;
+    for (s, e, rep) in edits {
+        if s < cursor || e > sentinel_code.len() {
+            continue;
+        }
+        rewritten.push_str(&sentinel_code[cursor..s]);
+        rewritten.push_str(&rep);
+        cursor = e;
+    }
+    rewritten.push_str(&sentinel_code[cursor..]);
+    for (sentinel, replacement) in sentinel_replacements {
+        rewritten = rewritten.replace(sentinel, replacement);
+    }
+    rewritten
+}
+
+/// Project a TS/Svelte script node using lossless `SymbolSpanRef` projection with
+/// capture-avoiding alpha-renaming, falling back cleanly for legacy `@{...}` nodes.
+pub(crate) fn render_ts_node_capture_safe(
+    node: &SemanticNode,
+    graph: &SemanticGraph,
+) -> Result<String, String> {
+    if !node.is_span_indexed() {
+        return render_ts_template_capture_safe(&node.body, graph, node);
+    }
+    if node.symbol_spans.is_empty() {
+        return Ok(node.body.clone());
+    }
+
+    let code = &node.body;
+    let mut ordered: Vec<&SymbolSpanRef> = node.symbol_spans.iter().collect();
+    ordered.sort_by_key(|s| (s.start, s.end));
+
+    let mut any_external_renamed = false;
+    for span in &ordered {
+        if span.start > span.end
+            || span.end > code.len()
+            || !code.is_char_boundary(span.start)
+            || !code.is_char_boundary(span.end)
+        {
+            return Err(format!(
+                "Invalid symbol span {}..{} for node {}",
+                span.start, span.end, node.id
+            ));
+        }
+        if let SymbolRefTarget::Node { node_id } = &span.target {
+            let target = graph.get_node(node_id).ok_or_else(|| {
+                format!("Dangling symbol reference {node_id} during projection")
+            })?;
+            if &code[span.start..span.end] != target.name.as_str() {
+                any_external_renamed = true;
+            }
+        }
+    }
+
+    if !any_external_renamed {
+        return render_span_indexed(code, &node.symbol_spans, graph, Some(&node.name));
+    }
+
+    let mut sentinel_code = String::with_capacity(code.len() + 32);
+    let mut sentinel_targets: BTreeMap<String, String> = BTreeMap::new();
+    let mut sentinel_replacements: BTreeMap<String, String> = BTreeMap::new();
+    let mut cursor = 0usize;
+    let mut seq = 0usize;
+
+    for span in ordered {
+        if span.start < cursor {
+            continue;
+        }
+        sentinel_code.push_str(&code[cursor..span.start]);
+        let orig = &code[span.start..span.end];
+        match &span.target {
+            SymbolRefTarget::SelfDecl => {
+                match span.binding_mode {
+                    SpanBindingMode::ShorthandExpand if orig != node.name => {
+                        sentinel_code.push_str(orig);
+                        sentinel_code.push_str(": ");
+                        sentinel_code.push_str(&node.name);
+                    }
+                    _ => sentinel_code.push_str(&node.name),
+                }
+            }
+            SymbolRefTarget::Node { node_id } => {
+                let target = graph.get_node(node_id).ok_or_else(|| {
+                    format!("Dangling symbol reference {node_id} during projection")
+                })?;
+                if span.binding_mode == SpanBindingMode::ShorthandExpand && orig == target.name {
+                    sentinel_code.push_str(orig);
+                } else {
+                    let sentinel = format!("__ket_ref_{seq}__");
+                    seq += 1;
+                    sentinel_targets.insert(sentinel.clone(), target.name.clone());
+                    sentinel_replacements.insert(sentinel.clone(), target.name.clone());
+                    if span.binding_mode == SpanBindingMode::ShorthandExpand {
+                        sentinel_code.push_str(orig);
+                        sentinel_code.push_str(": ");
+                    }
+                    sentinel_code.push_str(&sentinel);
+                }
+            }
+        }
+        cursor = span.end;
+    }
+    sentinel_code.push_str(&code[cursor..]);
+
+    if sentinel_targets.is_empty() {
+        return Ok(sentinel_code);
+    }
+
+    Ok(apply_ts_capture_avoidance(
+        sentinel_code,
+        &sentinel_targets,
+        &sentinel_replacements,
+    ))
+}
+
+/// Legacy fallback projector for pre-#39 `@{nodeId}` template bodies.
 pub(crate) fn render_ts_template_capture_safe(
     template_body: &str,
     graph: &SemanticGraph,
@@ -1603,67 +1906,10 @@ pub(crate) fn render_ts_template_capture_safe(
         return resolve_template(template_body, graph, Some(self_node));
     }
 
-    let allocator = Allocator::default();
-    let parsed = Parser::new(&allocator, &sentinel_code, SourceType::tsx()).parse();
-    let mut checker = CaptureChecker {
-        sentinel_targets: &sentinel_targets,
-        scopes: Vec::new(),
-        bindings: Vec::new(),
-        captured_bindings: BTreeSet::new(),
-        all_identifiers: BTreeSet::new(),
-    };
-    for stmt in &parsed.program.body {
-        checker.visit_stmt(stmt);
-    }
-
-    if checker.captured_bindings.is_empty() {
-        let mut final_out = sentinel_code;
-        for (sentinel, target_name) in sentinel_targets {
-            final_out = final_out.replace(&sentinel, &target_name);
-        }
-        return Ok(final_out);
-    }
-
-    let mut edits: Vec<(usize, usize, String)> = Vec::new();
-    let mut used = checker.all_identifiers;
-    for target in sentinel_targets.values() {
-        used.insert(target.clone());
-    }
-    for bid in checker.captured_bindings {
-        let info = &checker.bindings[bid];
-        let mut suffix = 1usize;
-        let fresh = loop {
-            let cand = format!("{}_{suffix}", info.name);
-            if !used.contains(&cand) {
-                used.insert(cand.clone());
-                break cand;
-            }
-            suffix += 1;
-        };
-        for &(s, e, shorthand) in &info.spans {
-            let rep = if shorthand {
-                format!("{}: {fresh}", info.name)
-            } else {
-                fresh.clone()
-            };
-            edits.push((s, e, rep));
-        }
-    }
-
-    edits.sort_by_key(|(s, e, _)| (*s, *e));
-    let mut rewritten = String::with_capacity(sentinel_code.len() + 32);
-    let mut cursor = 0usize;
-    for (s, e, rep) in edits {
-        if s < cursor || e > sentinel_code.len() {
-            continue;
-        }
-        rewritten.push_str(&sentinel_code[cursor..s]);
-        rewritten.push_str(&rep);
-        cursor = e;
-    }
-    rewritten.push_str(&sentinel_code[cursor..]);
-    for (sentinel, target_name) in sentinel_targets {
-        rewritten = rewritten.replace(&sentinel, &target_name);
-    }
-    Ok(rewritten)
+    let replacements = sentinel_targets.clone();
+    Ok(apply_ts_capture_avoidance(
+        sentinel_code,
+        &sentinel_targets,
+        &replacements,
+    ))
 }

@@ -62,7 +62,7 @@ fn dispatch(
         }),
         _ => {
             let node = node.ok_or_else(|| (-32002, "Node no longer exists".to_owned()))?;
-            let code = ket_core::resolve_template(&node.body, &view.graph, Some(node))
+            let code = ket_core::render_node_body(node, &view.graph)
                 .map_err(|e| (-32000, e))?;
             json!({"frontier":view.frontier,"node":node,"code":code})
         }

@@ -74,12 +74,85 @@ pub struct ExternalImport {
     pub is_type_only: bool,
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// Target of a resolved identifier span inside lossless source text.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SymbolRefTarget {
+    /// The node's own declaration identifier or recursive self-reference.
+    SelfDecl,
+    /// A reference to another semantic node in the graph by its stable `NodeId`.
+    Node {
+        #[serde(rename = "nodeId")]
+        node_id: NodeId,
+    },
+}
+
+/// Syntactic role of a resolved identifier span inside a node body or signature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SymbolSpanKind {
+    /// Declaration identifier site (e.g. `fn foo`, `export class Foo`, `def foo`).
+    Declaration,
+    /// Value/expression identifier or call site.
+    #[default]
+    Reference,
+    /// Type-position identifier reference.
+    TypeReference,
+    /// Shorthand object or struct property (`{ foo }`) that expands if renamed.
+    ShorthandProperty,
+    /// Template/markup expression interpolation (e.g. Svelte `{foo}`).
+    MarkupExpression,
+}
+
+/// How an identifier span rewrites during projection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpanBindingMode {
+    /// Standard lexical identifier replacement with `target.name`.
+    #[default]
+    Direct,
+    /// Shorthand property: preserves `{ key }` verbatim if unchanged, expands to `{ key: target.name }` if renamed.
+    ShorthandExpand,
+    /// Qualified path segment replacement (e.g. `module::ident` or `Type::method`).
+    QualifiedSegment,
+}
+
+/// Byte-indexed symbol reference inside lossless source text.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SymbolSpanRef {
+    pub start: usize,
+    pub end: usize,
+    pub target: SymbolRefTarget,
+    #[serde(default)]
+    pub kind: SymbolSpanKind,
+    #[serde(default)]
+    pub binding_mode: SpanBindingMode,
+}
+
+impl SymbolSpanRef {
+    /// Return the referenced external `NodeId`, or `None` for `SelfDecl`.
+    pub const fn target_node_id(&self) -> Option<&str> {
+        match &self.target {
+            SymbolRefTarget::SelfDecl => None,
+            SymbolRefTarget::Node { node_id } => Some(node_id.as_str()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Contract {
     pub signature: String,
     #[serde(default)]
     pub behavior_tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signature_spans: Vec<SymbolSpanRef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,6 +185,13 @@ pub struct SemanticNode {
     pub edges: Vec<Edge>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub external_imports: Vec<ExternalImport>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub symbol_spans: Vec<SymbolSpanRef>,
+    /// When `true`, `body` stores lossless raw source bytes and `symbol_spans` is authoritative
+    /// (even when empty, so literal `@{...}` text is never interpolated). Defaults to `false`
+    /// for backward compatibility with pre-#39 persisted snapshots.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub span_indexed: bool,
 }
 
 fn default_ts_lang() -> String {
@@ -141,6 +221,8 @@ pub struct SuperpositionVariant {
     pub edges: Vec<Edge>,
     #[serde(default)]
     pub witnesses: Vec<Witness>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol_spans: Option<Vec<SymbolSpanRef>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -165,6 +247,11 @@ pub struct NodeProjection {
 }
 
 impl SemanticNode {
+    /// Returns `true` when this node uses lossless span-indexed projection rather than legacy `@{...}` templates.
+    pub const fn is_span_indexed(&self) -> bool {
+        self.span_indexed || !self.symbol_spans.is_empty()
+    }
+
     pub fn projection(&self) -> NodeProjection {
         NodeProjection {
             file_path: self.file_path.clone(),
@@ -200,6 +287,8 @@ pub enum GraphOp {
         new_body: String,
         #[serde(rename = "newEdges")]
         new_edges: Vec<Edge>,
+        #[serde(default, rename = "newSymbolSpans", skip_serializing_if = "Option::is_none")]
+        new_symbol_spans: Option<Vec<SymbolSpanRef>>,
     },
     ChangeContract {
         #[serde(rename = "nodeId")]
@@ -210,6 +299,8 @@ pub enum GraphOp {
         new_body: String,
         #[serde(rename = "newEdges")]
         new_edges: Vec<Edge>,
+        #[serde(default, rename = "newSymbolSpans", skip_serializing_if = "Option::is_none")]
+        new_symbol_spans: Option<Vec<SymbolSpanRef>>,
     },
     RenameSymbol {
         #[serde(rename = "nodeId")]
@@ -233,6 +324,12 @@ pub enum GraphOp {
         #[serde(rename = "unifiedEdges")]
         unified_edges: Vec<Edge>,
         supersedes: Vec<PatchId>,
+        #[serde(
+            default,
+            rename = "unifiedSymbolSpans",
+            skip_serializing_if = "Option::is_none"
+        )]
+        unified_symbol_spans: Option<Vec<SymbolSpanRef>>,
     },
 }
 

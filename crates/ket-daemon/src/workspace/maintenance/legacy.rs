@@ -129,12 +129,15 @@ fn matches_legacy_request_signature(
     for op in &patch.mutates {
         if let Some(node) = after_graph.get_node(op.target_node_id()) {
             modules.insert(node.module.clone());
-            let mut rendered = node.body.replace("@{self}", &node.name);
-            for edge in &node.edges {
-                if let Some(target) = after_graph.get_node(&edge.to) {
-                    rendered = rendered.replace(&format!("@{{{}}}", edge.to), &target.name);
+            let rendered = ket_core::render_node_body(node, after_graph).unwrap_or_else(|_| {
+                let mut r = node.body.replace("@{self}", &node.name);
+                for edge in &node.edges {
+                    if let Some(target) = after_graph.get_node(&edge.to) {
+                        r = r.replace(&format!("@{{{}}}", edge.to), &target.name);
+                    }
                 }
-            }
+                r
+            });
             candidates.push((node.module.clone(), rendered.clone()));
             candidates.push((node.module.clone(), rendered.trim_end().to_string()));
             candidates.push((node.module.clone(), format!("{}\n", rendered.trim_end())));

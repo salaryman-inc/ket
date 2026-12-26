@@ -1,11 +1,15 @@
 use crate::registry::{
-    BoundSymbol, LanguageAdapter, LanguageBindRequest, LanguageBindResult, LanguageIngestOutput,
+    LanguageAdapter, LanguageBindRequest, LanguageBindResult, LanguageIngestOutput,
+};
+use crate::rust_scope::{
+    bind_rust_body_scoped, extract_rust_contract, parse_rust_source_syn,
+    render_rust_node_capture_safe, ParsedRustFile, ParsedRustItem,
 };
 use crate::sandbox::{run_sandboxed_witness, DEFAULT_WITNESS_TIMEOUT};
 use ket_core::{
-    resolve_template, Contract, Edge, EdgeKind, ExternalImport, GraphOp, ModuleName, NodeId,
-    NodeKind, ProjectedModule, SemanticGraph, SemanticNode, VerificationResult, VerificationTimings,
-    Witness, WitnessResult,
+    render_contract_signature_normalized, render_span_indexed, resolve_template, Contract, Edge,
+    EdgeKind, ExternalImport, GraphOp, ModuleName, NodeId, NodeKind, ProjectedModule,
+    SemanticGraph, SemanticNode, VerificationResult, VerificationTimings, Witness, WitnessResult,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -16,32 +20,6 @@ use std::thread;
 use std::time::Instant;
 
 const PARALLEL_FILE_THRESHOLD: usize = 16;
-
-const RUST_KEYWORDS: &[&str] = &[
-    "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum",
-    "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod",
-    "move", "mut", "pub", "ref", "return", "self", "Self", "static", "struct", "super",
-    "trait", "true", "type", "unsafe", "use", "where", "while", "bool", "char", "str",
-    "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize",
-    "f32", "f64", "String", "Vec", "Option", "Result", "Some", "None", "Ok", "Err", "Box",
-];
-
-#[derive(Debug, Clone)]
-struct ParsedRustItem {
-    kind: NodeKind,
-    name: String,
-    exported: bool,
-    body: String,
-    leading_trivia: Option<String>,
-    order_rank: i64,
-}
-
-#[derive(Debug, Default)]
-struct ParsedRustFile {
-    internal_imports: BTreeMap<String, (String, String)>,
-    external_imports: Vec<ExternalImport>,
-    items: Vec<ParsedRustItem>,
-}
 
 fn rel_posix(root: &Path, abs: &Path) -> String {
     abs.strip_prefix(root)
@@ -256,6 +234,13 @@ const fn read_balanced(bytes: &[u8], start: usize, open: u8, close: u8) -> usize
 }
 
 fn parse_rust_source(source: &str) -> ParsedRustFile {
+    if let Ok(parsed) = parse_rust_source_syn(source) {
+        return parsed;
+    }
+    parse_rust_source_fallback(source)
+}
+
+fn parse_rust_source_fallback(source: &str) -> ParsedRustFile {
     let mut out = ParsedRustFile::default();
     let bytes = source.as_bytes();
     let len = bytes.len();
@@ -409,6 +394,7 @@ fn parse_rust_source(source: &str) -> ParsedRustFile {
 
         if let Some((kind, name, exported)) = parse_rust_item_header(raw_item) {
             seq += 1;
+            let allow_self_bind = kind != NodeKind::Statement;
             out.items.push(ParsedRustItem {
                 kind,
                 name,
@@ -420,6 +406,7 @@ fn parse_rust_source(source: &str) -> ParsedRustFile {
                     Some(pending_trivia.join("\n"))
                 },
                 order_rank: seq * 100,
+                allow_self_bind,
             });
         }
         pending_trivia.clear();
@@ -447,159 +434,6 @@ pub(super) fn test_cases(source: &str) -> Vec<(String, String)> {
         }
     }
     tests
-}
-
-fn bind_rust_body<F>(
-    body: &str,
-    self_id: &str,
-    self_name: &str,
-    resolve_sym: F,
-) -> (String, Vec<Edge>, Vec<BoundSymbol>)
-where
-    F: Fn(&str) -> Option<(NodeId, ModuleName, NodeKind)>,
-{
-    let bytes = body.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-    let mut last_word = String::new();
-    let mut replaced_self = false;
-    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
-    let mut edges_map: BTreeMap<(NodeId, String), Edge> = BTreeMap::new();
-    let mut bound = Vec::new();
-
-    while i < len {
-        if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
-            while i < len && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-            i = read_block_comment(bytes, i);
-            continue;
-        }
-        if bytes[i] == b'"' {
-            i = read_string_literal(bytes, i);
-            continue;
-        }
-        if bytes[i] == b'\''
-            && i + 2 < len
-            && (bytes[i + 2] == b'\'' || (bytes[i + 1] == b'\\' && i + 3 < len && bytes[i + 3] == b'\''))
-        {
-            i += if bytes[i + 1] == b'\\' { 4 } else { 3 };
-            continue;
-        }
-        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
-            let start = i;
-            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
-            let word = &body[start..i];
-            let prev_ws = body[..start].trim_end();
-            let prev_char = prev_ws.as_bytes().last().copied().unwrap_or(0);
-            let qualified = prev_ws.ends_with("::");
-            let next_ws = body[i..].trim_start();
-            let next_char = next_ws.as_bytes().first().copied().unwrap_or(0);
-
-            if !RUST_KEYWORDS.contains(&word) {
-                if !replaced_self
-                    && word == self_name
-                    && matches!(
-                        last_word.as_str(),
-                        "fn" | "struct" | "enum" | "trait" | "type" | "const" | "static"
-                    )
-                {
-                    replacements.push((start, i, "@{self}".to_string()));
-                    replaced_self = true;
-                } else if prev_char != b'.'
-                    && (next_char != b':' || next_ws.starts_with("::"))
-                    && (!qualified || next_char != b':')
-                {
-                    let rs_net = matches!(
-                        word,
-                        "reqwest"
-                            | "hyper"
-                            | "ureq"
-                            | "surf"
-                            | "TcpStream"
-                            | "TcpListener"
-                            | "UdpSocket"
-                    );
-                    let rs_db = matches!(
-                        word,
-                        "sqlx"
-                            | "diesel"
-                            | "rusqlite"
-                            | "postgres"
-                            | "tokio_postgres"
-                            | "sea_orm"
-                            | "mongodb"
-                            | "redis"
-                    );
-                    if rs_net {
-                        let target = format!("effect:net:{word}");
-                        edges_map.insert(
-                            (target.clone(), "EffectNet".to_string()),
-                            Edge {
-                                to: target,
-                                kind: EdgeKind::EffectNet,
-                            },
-                        );
-                    } else if rs_db {
-                        let target = format!("effect:db:{word}");
-                        edges_map.insert(
-                            (target.clone(), "EffectDb".to_string()),
-                            Edge {
-                                to: target,
-                                kind: EdgeKind::EffectDb,
-                            },
-                        );
-                    }
-                    if let Some((tid, tmod, tkind)) = resolve_sym(word) {
-                        if tid != self_id {
-                            let edge_kind = if next_char == b'(' {
-                                EdgeKind::Calls
-                            } else if tkind == NodeKind::Type {
-                                EdgeKind::UsesType
-                            } else {
-                                EdgeKind::Reads
-                            };
-                            replacements.push((start, i, format!("@{{{tid}}}")));
-                            edges_map.insert(
-                                (tid.clone(), format!("{edge_kind:?}")),
-                                Edge {
-                                    to: tid.clone(),
-                                    kind: edge_kind.clone(),
-                                },
-                            );
-                            bound.push(BoundSymbol {
-                                identifier: word.to_string(),
-                                resolved_node_id: tid,
-                                resolved_module: tmod,
-                                edge_kind,
-                            });
-                        }
-                    }
-                }
-            }
-            last_word = word.to_string();
-            continue;
-        }
-        i += 1;
-    }
-
-    let mut out = String::with_capacity(body.len());
-    let mut cursor = 0;
-    for (s, e, rep) in replacements {
-        if s < cursor {
-            continue;
-        }
-        out.push_str(&body[cursor..s].replace("@{", "@@{"));
-        out.push_str(&rep);
-        cursor = e;
-    }
-    out.push_str(&body[cursor..].replace("@{", "@@{"));
-    (out, edges_map.into_values().collect(), bound)
 }
 
 #[derive(Debug, Default)]
@@ -702,8 +536,21 @@ impl LanguageAdapter for RustLanguageAdapter {
 
             for item in parsed.items {
                 let (self_id, _, _) = local_map[&item.name].clone();
-                let (template_body, edges, _) =
-                    bind_rust_body(&item.body, &self_id, &item.name, |ident| {
+                let (symbol_spans, edges, _) = bind_rust_body_scoped(
+                    &item.body,
+                    &self_id,
+                    &item.name,
+                    item.allow_self_bind,
+                    |ident, mod_hint| {
+                        if let Some(mh) = mod_hint {
+                            if let Some(v) = global_lookup.get(&format!("{prefix}{mh}::{ident}")) {
+                                return Some(v.clone());
+                            }
+                            if let Some(v) = global_lookup.get(&format!("{mh}::{ident}")) {
+                                return Some(v.clone());
+                            }
+                            return None;
+                        }
                         if let Some(v) = local_map.get(ident) {
                             return Some(v.clone());
                         }
@@ -711,12 +558,19 @@ impl LanguageAdapter for RustLanguageAdapter {
                             return global_lookup.get(&format!("{prefix}{im}::{isym}")).cloned();
                         }
                         None
-                    });
+                    },
+                );
                 total_edges += edges.len();
                 let is_tauri_cmd = item
                     .leading_trivia
                     .as_deref()
                     .is_some_and(|t| t.contains("tauri::command"));
+                let behavior_tags = if is_tauri_cmd {
+                    vec!["tauri_command".to_string()]
+                } else {
+                    vec![]
+                };
+                let contract = extract_rust_contract(&item.body, &symbol_spans, behavior_tags);
 
                 nodes.push(SemanticNode {
                     id: self_id,
@@ -731,17 +585,12 @@ impl LanguageAdapter for RustLanguageAdapter {
                     previous_names: vec![],
                     exported: item.exported,
                     is_default_export: false,
-                    contract: Contract {
-                        signature: extract_rust_signature(&template_body),
-                        behavior_tags: if is_tauri_cmd {
-                            vec!["tauri_command".to_string()]
-                        } else {
-                            vec![]
-                        },
-                    },
-                    body: template_body,
+                    contract,
+                    body: item.body,
                     edges,
                     external_imports: parsed.external_imports.clone(),
+                    symbol_spans,
+                    span_indexed: true,
                 });
             }
         }
@@ -790,16 +639,28 @@ impl LanguageAdapter for RustLanguageAdapter {
                 graph.allocate_unique_id(prefix, &input.module, &item.name)
             };
 
-            let (template_body, edges, bound) =
-                bind_rust_body(&item.body, &node_id, &item.name, |ident| {
+            let (symbol_spans, edges, bound) = bind_rust_body_scoped(
+                &item.body,
+                &node_id,
+                &item.name,
+                item.allow_self_bind,
+                |ident, mod_hint| {
                     let candidates = graph.find_by_name(ident);
+                    if let Some(mh) = mod_hint {
+                        let matched = candidates.into_iter().find(|n| {
+                            n.language == "rs"
+                                && (n.module == mh || n.module.ends_with(&format!("__src__{mh}")))
+                        });
+                        return matched.map(|t| (t.id.clone(), t.module.clone(), t.kind.clone()));
+                    }
                     let chosen = candidates
                         .iter()
                         .copied()
                         .find(|n| n.language == "rs" && n.module == input.module)
                         .or_else(|| candidates.into_iter().find(|n| n.language == "rs"));
                     chosen.map(|t| (t.id.clone(), t.module.clone(), t.kind.clone()))
-                });
+                },
+            );
 
             for b in bound {
                 if let Ok(a) = graph.assume_contract(&b.resolved_node_id) {
@@ -808,7 +669,19 @@ impl LanguageAdapter for RustLanguageAdapter {
                 bound_symbols.push(b);
             }
 
-            let new_sig = extract_rust_signature(&template_body);
+            let new_contract = extract_rust_contract(
+                &item.body,
+                &symbol_spans,
+                if let Some(ex) = existing {
+                    if input.behavior_tags.is_empty() {
+                        ex.contract.behavior_tags.clone()
+                    } else {
+                        input.behavior_tags.clone()
+                    }
+                } else {
+                    input.behavior_tags.clone()
+                },
+            );
 
             if let Some(ex) = existing {
                 let preserved_res: Vec<Edge> = ex
@@ -835,33 +708,57 @@ impl LanguageAdapter for RustLanguageAdapter {
                     });
                 }
 
-                let old_resolved = resolve_template(&ex.contract.signature, graph, Some(ex))
-                    .unwrap_or_else(|_| ex.contract.signature.clone());
-                let mut renamed_node = ex.clone();
-                renamed_node.name.clone_from(&item.name);
-                let new_resolved = resolve_template(&new_sig, graph, Some(&renamed_node))
-                    .unwrap_or_else(|_| new_sig.clone());
-                let sig_changed = old_resolved != new_resolved;
+                let old_resolved = render_contract_signature_normalized(
+                    &ex.contract,
+                    graph,
+                    "__ket_self__",
+                    ex.is_span_indexed(),
+                )
+                .unwrap_or_else(|_| ex.contract.signature.clone());
+                let new_resolved_norm = render_contract_signature_normalized(
+                    &new_contract,
+                    graph,
+                    "__ket_self__",
+                    true,
+                )
+                .unwrap_or_else(|_| new_contract.signature.clone());
+                let sig_changed = old_resolved != new_resolved_norm;
+                let new_resolved = render_span_indexed(
+                    &new_contract.signature,
+                    &new_contract.signature_spans,
+                    graph,
+                    Some(&item.name),
+                )
+                .unwrap_or_else(|_| new_contract.signature.clone());
+
+                let old_body_norm = if ex.is_span_indexed() {
+                    render_span_indexed(&ex.body, &ex.symbol_spans, graph, Some("__ket_self__"))
+                        .unwrap_or_else(|_| ex.body.clone())
+                } else {
+                    let mut norm = ex.clone();
+                    norm.name = "__ket_self__".to_string();
+                    resolve_template(&ex.body, graph, Some(&norm))
+                        .unwrap_or_else(|_| ex.body.clone())
+                };
+                let new_body_norm =
+                    render_span_indexed(&item.body, &symbol_spans, graph, Some("__ket_self__"))
+                        .unwrap_or_else(|_| item.body.clone());
+                let body_changed = old_body_norm != new_body_norm || ex.edges != merged_edges;
 
                 if sig_changed {
                     ops.push(GraphOp::ChangeContract {
                         node_id,
-                        new_contract: Contract {
-                            signature: new_sig,
-                            behavior_tags: if input.behavior_tags.is_empty() {
-                                ex.contract.behavior_tags.clone()
-                            } else {
-                                input.behavior_tags.clone()
-                            },
-                        },
-                        new_body: template_body,
+                        new_contract,
+                        new_body: item.body,
                         new_edges: merged_edges,
+                        new_symbol_spans: Some(symbol_spans),
                     });
-                } else {
+                } else if body_changed || !renamed {
                     ops.push(GraphOp::MutateBody {
                         node_id,
-                        new_body: template_body,
+                        new_body: item.body,
                         new_edges: merged_edges,
+                        new_symbol_spans: Some(symbol_spans),
                     });
                 }
 
@@ -889,9 +786,11 @@ impl LanguageAdapter for RustLanguageAdapter {
                                 new_contract: Contract {
                                     signature: format!("tauri::command {new_resolved}"),
                                     behavior_tags: tags,
+                                    signature_spans: vec![],
                                 },
                                 new_body: format!("// Tauri IPC Command Contract\n// {new_resolved}"),
                                 new_edges: tauri_node.edges.clone(),
+                                new_symbol_spans: Some(vec![]),
                             });
                         }
                     }
@@ -917,13 +816,12 @@ impl LanguageAdapter for RustLanguageAdapter {
                         previous_names: vec![],
                         exported: item.exported,
                         is_default_export: false,
-                        contract: Contract {
-                            signature: new_sig,
-                            behavior_tags: input.behavior_tags.clone(),
-                        },
-                        body: template_body,
+                        contract: new_contract,
+                        body: item.body,
                         edges,
                         external_imports: vec![],
+                        symbol_spans,
+                        span_indexed: true,
                     },
                 });
             }
@@ -995,7 +893,7 @@ impl LanguageAdapter for RustLanguageAdapter {
                 blocks.push(generated_imports.join("\n"));
             }
             for n in &rs_nodes {
-                let rendered = resolve_template(&n.body, graph, Some(n))?;
+                let rendered = render_rust_node_capture_safe(n, graph)?;
                 if let Some(trivia) = n.leading_trivia.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     blocks.push(format!("{trivia}\n{}", rendered.trim()));
                 } else {

@@ -2915,6 +2915,7 @@ mod tests {
                     node_id: base_val_id.clone(),
                     new_body: "def @{self}(x: int) -> int:\n    return (".into(),
                     new_edges: vec![],
+                    new_symbol_spans: None,
                 }],
             )],
         )
@@ -2933,6 +2934,7 @@ mod tests {
                     node_id: leaf_id,
                     new_body: "def @{self}() -> int:\n    return 9".into(),
                     new_edges: vec![],
+                    new_symbol_spans: None,
                 }],
             )],
         )
@@ -3039,9 +3041,11 @@ mod tests {
                     new_contract: ket_core::Contract {
                         signature: "pub fn @{self}(subtotal: i64, rate: i64) -> i64".into(),
                         behavior_tags: vec![],
+                        signature_spans: vec![],
                     },
                     new_body: "pub fn @{self}(subtotal: i64, rate: i64) -> i64 {\n    subtotal * rate / 100\n}".into(),
                     new_edges: vec![],
+                    new_symbol_spans: None,
                 }],
             )],
         )
@@ -3124,6 +3128,7 @@ mod tests {
                     node_id: one_id.clone(),
                     new_body: "pub fn @{self}() -> i32 { \"bad\" }".into(),
                     new_edges: vec![],
+                    new_symbol_spans: None,
                 }],
             )],
         )
@@ -3141,6 +3146,7 @@ mod tests {
                     node_id: one_id,
                     new_body: "pub fn @{self}() -> i32 { 2 }".into(),
                     new_edges: vec![],
+                    new_symbol_spans: None,
                 }],
             )],
         )
@@ -3208,6 +3214,7 @@ mod tests {
                     node_id: add_id.clone(),
                     new_body: "export function @{self}(a: number, b: number): number { return \"bad\"; }".into(),
                     new_edges: vec![],
+                    new_symbol_spans: None,
                 }],
             )],
         )
@@ -3227,9 +3234,11 @@ mod tests {
                     new_contract: ket_core::Contract {
                         signature: "export function @{self}(a: number, b: number, c: number): number".into(),
                         behavior_tags: vec![],
+                        signature_spans: vec![],
                     },
                     new_body: "export function @{self}(a: number, b: number, c: number): number { return a + b + c; }".into(),
                     new_edges: vec![],
+                    new_symbol_spans: None,
                 }],
             )],
         )

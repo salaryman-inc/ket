@@ -243,6 +243,7 @@ fn inverse(before: &SemanticGraph, patch: &CausalPatch) -> Result<Vec<GraphOp>, 
                 node_id,
                 new_body: old.body.clone(),
                 new_edges: old.edges.clone(),
+                new_symbol_spans: old.is_span_indexed().then(|| old.symbol_spans.clone()),
             },
             GraphOp::ChangeContract { .. } | GraphOp::ResolveSuperposition { .. } => {
                 GraphOp::ChangeContract {
@@ -250,6 +251,7 @@ fn inverse(before: &SemanticGraph, patch: &CausalPatch) -> Result<Vec<GraphOp>, 
                     new_contract: old.contract.clone(),
                     new_body: old.body.clone(),
                     new_edges: old.edges.clone(),
+                    new_symbol_spans: old.is_span_indexed().then(|| old.symbol_spans.clone()),
                 }
             }
             GraphOp::AddNode { .. } => unreachable!(),

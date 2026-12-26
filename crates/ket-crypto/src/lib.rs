@@ -1839,6 +1839,7 @@ mod tests {
                 node_id: target.to_string(),
                 new_body: "body".to_string(),
                 new_edges: vec![],
+                new_symbol_spans: None,
             }],
             witnesses: vec![],
             principal: Some(Principal {
@@ -2013,6 +2014,7 @@ mod tests {
                 node_id: target.to_string(),
                 new_body: "body".to_string(),
                 new_edges: edges.clone(),
+                new_symbol_spans: None,
             }];
             p.removed_witnesses = rem_w.into_iter().map(String::from).collect();
             p.co_signed = cosign;
@@ -2028,10 +2030,12 @@ mod tests {
                 unified_contract: ket_core::Contract {
                     signature: "sig".to_string(),
                     behavior_tags: vec![],
+                    signature_spans: vec![],
                 },
                 unified_body: "body".to_string(),
                 unified_edges: edges,
                 supersedes: vec!["a".to_string(), "b".to_string()],
+                unified_symbol_spans: None,
             }];
             rust_ans.push(authorize_patch(&pol, &p).as_oracle_str());
         }

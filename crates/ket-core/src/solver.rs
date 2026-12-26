@@ -1,5 +1,5 @@
 use crate::algebra::{apply_patch_set, has_dangling_target};
-use crate::graph::{visit_template_refs, SemanticGraph};
+use crate::graph::{visit_body_refs, visit_node_refs, SemanticGraph};
 use crate::merkle::MerkleNodeMap;
 use crate::types::{
     Assumption, CausalConflict, CausalPatch, ComponentOutcome, ComponentReport, FrontierId,
@@ -512,17 +512,39 @@ impl KetRepo {
                             readers.push((PartitionKey::Node(edge.to.as_str()), idx));
                         }
                     }
-                    let body_opt = match op {
-                        GraphOp::AddNode { node } => Some(node.body.as_str()),
-                        GraphOp::MutateBody { new_body, .. }
-                        | GraphOp::ChangeContract { new_body, .. } => Some(new_body.as_str()),
-                        GraphOp::ResolveSuperposition { unified_body, .. } => {
-                            Some(unified_body.as_str())
+                    let body_and_spans = match op {
+                        GraphOp::AddNode { node } => Some((
+                            node.body.as_str(),
+                            Some(node.symbol_spans.as_slice()),
+                            node.span_indexed,
+                        )),
+                        GraphOp::MutateBody {
+                            new_body,
+                            new_symbol_spans,
+                            ..
                         }
+                        | GraphOp::ChangeContract {
+                            new_body,
+                            new_symbol_spans,
+                            ..
+                        } => Some((
+                            new_body.as_str(),
+                            new_symbol_spans.as_deref(),
+                            new_symbol_spans.is_some(),
+                        )),
+                        GraphOp::ResolveSuperposition {
+                            unified_body,
+                            unified_symbol_spans,
+                            ..
+                        } => Some((
+                            unified_body.as_str(),
+                            unified_symbol_spans.as_deref(),
+                            unified_symbol_spans.is_some(),
+                        )),
                         _ => None,
                     };
-                    if let Some(body) = body_opt {
-                        visit_template_refs(body, |r| {
+                    if let Some((body, spans, span_indexed)) = body_and_spans {
+                        visit_body_refs(body, spans, span_indexed, |r| {
                             if deleted_in_batch.contains(r) {
                                 readers.push((PartitionKey::Node(r), idx));
                             }
@@ -811,15 +833,22 @@ impl KetRepo {
                 node_id,
                 new_body,
                 new_edges,
+                new_symbol_spans,
             }
             | GraphOp::ChangeContract {
                 node_id,
                 new_body,
                 new_edges,
+                new_symbol_spans,
                 ..
             } => (
                 node_id.as_str(),
-                Some((new_body.as_str(), new_edges.as_slice())),
+                Some((
+                    new_body.as_str(),
+                    new_symbol_spans.as_deref(),
+                    new_symbol_spans.is_some(),
+                    new_edges.as_slice(),
+                )),
             ),
             _ => return false,
         };
@@ -827,8 +856,8 @@ impl KetRepo {
         let Some(old) = self.graph.nodes.get_arc_with_hash(node_id, &kh) else {
             return false;
         };
-        if let Some((body, edges)) = body_and_edges {
-            if has_dangling_target(&self.graph, body, edges) {
+        if let Some((body, spans, span_indexed, edges)) = body_and_edges {
+            if has_dangling_target(&self.graph, body, spans, span_indexed, edges) {
                 return false;
             }
         }
@@ -1104,6 +1133,7 @@ impl KetRepo {
                         node_id,
                         new_body,
                         new_edges,
+                        new_symbol_spans,
                     } => {
                         let dag_head = self
                             .dag
@@ -1114,6 +1144,7 @@ impl KetRepo {
                                 bn.body != cur_node.body
                                     || bn.contract != cur_node.contract
                                     || bn.edges != cur_node.edges
+                                    || bn.symbol_spans != cur_node.symbol_spans
                             });
                             if dag_head.is_some() || snapshot_diverged {
                                 let head_writer =
@@ -1141,6 +1172,9 @@ impl KetRepo {
                                             body: cur_node.body.clone(),
                                             edges: cur_node.edges.clone(),
                                             witnesses: vec![],
+                                            symbol_spans: cur_node
+                                                .is_span_indexed()
+                                                .then(|| cur_node.symbol_spans.clone()),
                                         },
                                         SuperpositionVariant {
                                             patch_id: p.id.clone(),
@@ -1151,6 +1185,7 @@ impl KetRepo {
                                             body: new_body.clone(),
                                             edges: new_edges.clone(),
                                             witnesses: p.witnesses.clone(),
+                                            symbol_spans: new_symbol_spans.clone(),
                                         },
                                     ],
                                 });
@@ -1162,6 +1197,7 @@ impl KetRepo {
                         new_contract,
                         new_body,
                         new_edges,
+                        new_symbol_spans,
                     } => {
                         let dag_head = self
                             .dag
@@ -1172,6 +1208,7 @@ impl KetRepo {
                                 bn.body != cur_node.body
                                     || bn.contract != cur_node.contract
                                     || bn.edges != cur_node.edges
+                                    || bn.symbol_spans != cur_node.symbol_spans
                             });
                             if dag_head.is_some() || snapshot_diverged {
                                 let head_writer =
@@ -1199,6 +1236,9 @@ impl KetRepo {
                                             body: cur_node.body.clone(),
                                             edges: cur_node.edges.clone(),
                                             witnesses: vec![],
+                                            symbol_spans: cur_node
+                                                .is_span_indexed()
+                                                .then(|| cur_node.symbol_spans.clone()),
                                         },
                                         SuperpositionVariant {
                                             patch_id: p.id.clone(),
@@ -1209,6 +1249,7 @@ impl KetRepo {
                                             body: new_body.clone(),
                                             edges: new_edges.clone(),
                                             witnesses: p.witnesses.clone(),
+                                            symbol_spans: new_symbol_spans.clone(),
                                         },
                                     ],
                                 });
@@ -1428,35 +1469,57 @@ impl KetRepo {
                     let mut matched_specific = false;
                     for p in &clean_subset {
                         let touches_conflict_node = p.mutates.iter().any(|op| {
-                            let mut has_template = false;
+                            let mut has_body_ref = false;
                             match op {
                                 GraphOp::AddNode { node } => {
-                                    visit_template_refs(&node.body, |r| {
+                                    visit_node_refs(node, |r| {
                                         if r == sc.node_id {
-                                            has_template = true;
+                                            has_body_ref = true;
                                         }
                                     });
                                 }
-                                GraphOp::MutateBody { new_body, .. }
-                                | GraphOp::ChangeContract { new_body, .. } => {
-                                    visit_template_refs(new_body, |r| {
-                                        if r == sc.node_id {
-                                            has_template = true;
-                                        }
-                                    });
+                                GraphOp::MutateBody {
+                                    new_body,
+                                    new_symbol_spans,
+                                    ..
                                 }
-                                GraphOp::ResolveSuperposition { unified_body, .. } => {
-                                    visit_template_refs(unified_body, |r| {
-                                        if r == sc.node_id {
-                                            has_template = true;
-                                        }
-                                    });
+                                | GraphOp::ChangeContract {
+                                    new_body,
+                                    new_symbol_spans,
+                                    ..
+                                } => {
+                                    visit_body_refs(
+                                        new_body,
+                                        new_symbol_spans.as_deref(),
+                                        new_symbol_spans.is_some(),
+                                        |r| {
+                                            if r == sc.node_id {
+                                                has_body_ref = true;
+                                            }
+                                        },
+                                    );
+                                }
+                                GraphOp::ResolveSuperposition {
+                                    unified_body,
+                                    unified_symbol_spans,
+                                    ..
+                                } => {
+                                    visit_body_refs(
+                                        unified_body,
+                                        unified_symbol_spans.as_deref(),
+                                        unified_symbol_spans.is_some(),
+                                        |r| {
+                                            if r == sc.node_id {
+                                                has_body_ref = true;
+                                            }
+                                        },
+                                    );
                                 }
                                 _ => {}
                             }
                             op.target_node_id() == sc.node_id
                                 || op.edges().iter().any(|e| e.to == sc.node_id)
-                                || has_template
+                                || has_body_ref
                         });
                         if touches_conflict_node {
                             held_ids.insert(p.id.clone());

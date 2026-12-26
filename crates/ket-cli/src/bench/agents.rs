@@ -65,6 +65,7 @@ fn mutation(i: usize) -> CausalPatch {
             node_id: format!("f{i}"),
             new_body: body(1000 + i),
             new_edges: vec![],
+            new_symbol_spans: None,
         },
     )
 }
@@ -293,6 +294,7 @@ fn silent(report: &mut Report<'_>, system: System) -> Result<()> {
             new_contract: contract,
             new_body: "pub fn @{self}(x: usize) -> usize { x }".into(),
             new_edges: vec![],
+            new_symbol_spans: None,
         },
     );
     let mut caller = node(1, "helpers");
