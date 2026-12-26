@@ -9,8 +9,9 @@ pub mod types;
 
 pub use algebra::{apply_patch_set, classify_op_pair, ApplyPatchSetResult};
 pub use environments::{
-    EnvironmentManager, EnvironmentState, PersistedEnvState, PreviewDeployEvent,
-    PreviewDeployEventKind, PreviewDeployHook, PreviewDeployStatus, PreviewEnvironment,
+    ComposedPreviewResult, EnvironmentManager, EnvironmentState, PersistedEnvState,
+    PreviewDeployEvent, PreviewDeployEventKind, PreviewDeployHook, PreviewDeployStatus,
+    PreviewEnvironment,
 };
 pub use finality::{
     FinalityController, FinalityRecord, FinalityState, MetricEvent, MetricsSummary, MetricsTracker,

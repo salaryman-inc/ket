@@ -19,7 +19,7 @@ futures-util = { version = "0.3", default-features = false }
 hmac = "0.12"
 rand_core.workspace = true
 subtle = "2"
-ureq = { version = "3", default-features = false, features = ["json"] }
+ureq = { version = "3", default-features = false, features = ["json", "rustls"] }
 
 [lints]
 workspace = true

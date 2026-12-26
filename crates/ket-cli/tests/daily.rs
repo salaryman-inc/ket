@@ -504,3 +504,146 @@ fn revert_git_move_restores_original_path_and_binary_asset() {
         .find_by_module_and_name("__assets__", "icon.bin")
         .is_none());
 }
+
+#[test]
+fn preview_combine_auto_rebase_and_verified_promotion_gate() {
+    let tmp = workspace();
+    let root = tmp.path();
+
+    fs::write(root.join("nested/a.py"), "def price():\n    return 10\n").unwrap();
+    ket(root, &["land"]);
+    fs::write(root.join("b.py"), "def tax():\n    return 20\n").unwrap();
+    ket(root, &["land"]);
+
+    ket(root, &["preview", "create", "feat-a", "--base", "staging", "p_1_alice"]);
+    ket(root, &["preview", "create", "feat-b", "--base", "staging", "p_2_alice"]);
+    ket(root, &["preview", "create", "dev-watch", "--base", "dev", "p_1_alice"]);
+
+    let combined = ket(root, &["preview", "combine", "bundle", "feat-a", "feat-b"]);
+    assert!(combined.contains("preview:bundle"), "{combined}");
+    assert!(combined.contains("conflicts=0"), "{combined}");
+
+    let ws_before = server(root);
+    let pv = &ws_before.envs.previews["bundle"];
+    assert!(pv.clean);
+    assert_eq!(pv.base_env, "staging");
+    assert_eq!(pv.patch_ids, vec!["p_1_alice", "p_2_alice"]);
+    assert_eq!(pv.rebase_count, 0);
+    drop(ws_before);
+
+    fs::write(root.join("nested/a.py"), "def price():\n    return 15\n").unwrap();
+    ket(root, &["land"]);
+    let ws_after_dev = server(root);
+    assert_eq!(ws_after_dev.envs.previews["dev-watch"].rebase_count, 1);
+    assert_eq!(ws_after_dev.envs.previews["dev-watch"].base_frontier, "dev@F3");
+    assert_eq!(ws_after_dev.envs.previews["bundle"].rebase_count, 0);
+    drop(ws_after_dev);
+
+    ket(root, &["promote", "dev", "staging"]);
+    let ws_after_staging = server(root);
+    assert_eq!(ws_after_staging.envs.previews["bundle"].rebase_count, 1);
+    assert_eq!(
+        ws_after_staging.envs.previews["bundle"].base_frontier,
+        "staging@F1"
+    );
+    assert_eq!(ws_after_staging.envs.previews["feat-a"].rebase_count, 1);
+
+    let mut ws = ws_after_staging;
+    ws.ensure_agent("bot-a").unwrap();
+    ws.ensure_agent("bot-b").unwrap();
+
+    let tax_id = ws.repo.graph.find_by_name("tax")[0].id.clone();
+    let witnessed = ws
+        .call_tool(
+            "ket_land",
+            &json!({
+                "actorId": "bot-a",
+                "symbol": "tax",
+                "code": "def tax():\n    return 20\n",
+                "witnesses": [{
+                    "id": "w-promote-gate",
+                    "description": "tax must equal 20",
+                    "targetNodes": [tax_id],
+                    "code": "assert tax() == 20"
+                }]
+            }),
+        )
+        .unwrap();
+    assert_eq!(witnessed["ok"], true, "{witnessed}");
+    let promote_witness = ws
+        .call_tool(
+            "ket_promote",
+            &json!({"fromEnv": "dev", "toEnv": "staging", "promotedBy": "alice"}),
+        )
+        .unwrap();
+    assert_eq!(promote_witness["ok"], true, "{promote_witness}");
+    assert_eq!(promote_witness["verification"]["ok"], true, "{promote_witness}");
+    assert_eq!(ws.envs.environments["staging"].frontier_index, 2);
+
+    let c1 = ws
+        .call_tool(
+            "ket_land",
+            &json!({
+                "actorId": "bot-a",
+                "symbol": "tax",
+                "baseFrontier": "F0",
+                "solve": false,
+                "code": "def tax():\n    return 101\n"
+            }),
+        )
+        .unwrap();
+    let c2 = ws
+        .call_tool(
+            "ket_land",
+            &json!({
+                "actorId": "bot-b",
+                "symbol": "tax",
+                "baseFrontier": "F0",
+                "solve": false,
+                "code": "def tax():\n    return 202\n"
+            }),
+        )
+        .unwrap();
+    let p1 = c1["patchId"].as_str().unwrap();
+    let p2 = c2["patchId"].as_str().unwrap();
+    ws.call_tool(
+        "ket_preview_create",
+        &json!({"slug": "conf-a", "author": "bot-a", "baseEnv": "prod", "patchIds": [p1]}),
+    )
+    .unwrap();
+    ws.call_tool(
+        "ket_preview_create",
+        &json!({"slug": "conf-b", "author": "bot-b", "baseEnv": "prod", "patchIds": [p2]}),
+    )
+    .unwrap();
+    let conflict_combine = ws
+        .call_tool(
+            "ket_preview_combine",
+            &json!({"slug": "conf-merged", "author": "alice", "sourceSlugs": ["conf-a", "conf-b"]}),
+        )
+        .unwrap();
+    assert_eq!(conflict_combine["preview"]["clean"], false, "{conflict_combine}");
+    assert!(
+        !conflict_combine["superpositions"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "{conflict_combine}"
+    );
+    let promote_conflict = ws.call_tool(
+        "ket_promote",
+        &json!({"previewSlug": "conf-merged", "toEnv": "staging", "promotedBy": "alice"}),
+    );
+    assert!(promote_conflict.is_err());
+
+    let blocked = ws
+        .call_tool(
+            "ket_promote",
+            &json!({"previewSlug": "conf-a", "toEnv": "staging", "promotedBy": "alice"}),
+        )
+        .unwrap();
+    assert_eq!(blocked["ok"], false, "{blocked}");
+    assert_eq!(blocked["status"], "verification_failed", "{blocked}");
+    assert_eq!(ws.envs.environments["staging"].frontier_index, 2);
+    assert!(ws.envs.previews.contains_key("conf-a"));
+}

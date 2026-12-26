@@ -1,6 +1,8 @@
 use crate::algebra::apply_patch_set;
 use crate::graph::SemanticGraph;
-use crate::types::{CausalPatch, FrontierId, PatchId};
+use crate::types::{
+    CausalConflict, CausalPatch, FrontierId, PatchId, StructuralConflict, SuperpositionNode,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -78,6 +80,16 @@ pub struct PreviewEnvironment {
     pub deploy_message: Option<String>,
     pub clean: bool,
     pub conflict_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComposedPreviewResult {
+    pub preview: PreviewEnvironment,
+    pub source_slugs: Vec<String>,
+    pub structural_conflicts: Vec<StructuralConflict>,
+    pub superpositions: Vec<SuperpositionNode>,
+    pub causal_conflicts: Vec<CausalConflict>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -193,9 +205,7 @@ impl EnvironmentManager {
             .get(env_name)
             .ok_or_else(|| format!("Unknown environment: {env_name}"))?
             .frontier_label();
-        if env_name == "prod" {
-            self.refresh_all_previews();
-        }
+        self.refresh_all_previews();
         Ok(label)
     }
 
@@ -276,6 +286,174 @@ impl EnvironmentManager {
         Ok(pv)
     }
 
+    /// Algebraically combine two or more previews onto a shared base environment,
+    /// surfacing any cross-preview superpositions or causal/structural conflicts.
+    pub fn compose_previews(
+        &mut self,
+        slug: &str,
+        author: &str,
+        source_slugs: &[String],
+        base_env_override: Option<&str>,
+    ) -> Result<ComposedPreviewResult, String> {
+        if slug.trim().is_empty() {
+            return Err("Composed preview slug cannot be empty".into());
+        }
+        if self.previews.contains_key(slug) {
+            return Err(format!("Preview {slug} already exists"));
+        }
+        if source_slugs.len() < 2 {
+            return Err("Combining previews requires at least two source preview slugs".into());
+        }
+        let mut unique_sources = BTreeSet::new();
+        let mut sources = Vec::with_capacity(source_slugs.len());
+        for src in source_slugs {
+            if !unique_sources.insert(src.as_str()) {
+                return Err(format!("Duplicate source preview slug: {src}"));
+            }
+            let pv = self
+                .previews
+                .get(src)
+                .cloned()
+                .ok_or_else(|| format!("Unknown source preview: {src}"))?;
+            sources.push(pv);
+        }
+
+        let base_env_name = if let Some(name) = base_env_override {
+            name.to_string()
+        } else {
+            let first = sources[0].base_env.clone();
+            if sources.iter().any(|pv| pv.base_env != first) {
+                return Err(
+                    "Source previews have different base environments; specify --base / baseEnv explicitly"
+                        .into(),
+                );
+            }
+            first
+        };
+        let env = self
+            .environments
+            .get(&base_env_name)
+            .ok_or_else(|| format!("Unknown base environment: {base_env_name}"))?
+            .clone();
+
+        let mut combined_ids = Vec::new();
+        let mut seen_ids = BTreeSet::new();
+        for pv in &sources {
+            for pid in &pv.patch_ids {
+                if seen_ids.insert(pid.clone()) {
+                    combined_ids.push(pid.clone());
+                }
+            }
+        }
+
+        let base_env_graph = self.materialize_graph(&env.patch_ids)?;
+        let base_set: BTreeSet<&str> = env.patch_ids.iter().map(String::as_str).collect();
+        let combined_patches: Vec<CausalPatch> = combined_ids
+            .iter()
+            .filter(|id| !base_set.contains(id.as_str()))
+            .filter_map(|id| self.patch_catalog.get(id).cloned())
+            .collect();
+        let res = apply_patch_set(&base_env_graph, &combined_patches);
+        let conflicts = res.structural_conflicts.len()
+            + res.superpositions.len()
+            + res.causal_conflicts.len();
+
+        let pv = PreviewEnvironment {
+            slug: slug.to_string(),
+            author: author.to_string(),
+            base_env: base_env_name,
+            base_frontier: env.frontier_label(),
+            patch_ids: combined_ids.clone(),
+            rebase_count: 0,
+            approved_by: vec![],
+            deploy_status: PreviewDeployStatus::Pending,
+            preview_url: None,
+            deploy_message: None,
+            clean: conflicts == 0,
+            conflict_count: conflicts,
+        };
+        self.previews.insert(slug.to_string(), pv.clone());
+        self.emit_event(PreviewDeployEvent {
+            kind: PreviewDeployEventKind::Created,
+            slug: pv.slug.clone(),
+            base_env: pv.base_env.clone(),
+            base_frontier: pv.base_frontier.clone(),
+            patch_ids: combined_ids,
+            rebase_count: 0,
+            git_ref: Some(format!("refs/ket/previews/{slug}")),
+            preview_url: None,
+        });
+        Ok(ComposedPreviewResult {
+            preview: pv,
+            source_slugs: source_slugs.to_vec(),
+            structural_conflicts: res.structural_conflicts,
+            superpositions: res.superpositions,
+            causal_conflicts: res.causal_conflicts,
+        })
+    }
+
+    /// Compute the merged patch list for promoting a preview without mutating environment state.
+    pub fn preview_promotion_plan(
+        &self,
+        slug: &str,
+        to_env: &str,
+    ) -> Result<(Vec<PatchId>, Vec<PatchId>), String> {
+        let pv = self
+            .previews
+            .get(slug)
+            .ok_or_else(|| format!("Unknown preview: {slug}"))?;
+        let target = self
+            .environments
+            .get(to_env)
+            .ok_or_else(|| format!("Unknown target environment: {to_env}"))?;
+        if !pv.clean || pv.conflict_count > 0 {
+            return Err(format!(
+                "Cannot promote preview:{slug} with {} unresolved conflict(s)",
+                pv.conflict_count
+            ));
+        }
+        if target.require_human_approval && pv.approved_by.is_empty() {
+            return Err(format!(
+                "Promotion to {to_env} requires human approval on preview:{slug}"
+            ));
+        }
+        let mut merged_ids = target.patch_ids.clone();
+        for pid in &pv.patch_ids {
+            if !merged_ids.contains(pid) {
+                merged_ids.push(pid.clone());
+            }
+        }
+        Ok((target.patch_ids.clone(), merged_ids))
+    }
+
+    /// Compute the merged patch list for promoting an environment without mutating state.
+    pub fn env_promotion_plan(
+        &self,
+        from_env: &str,
+        to_env: &str,
+    ) -> Result<(Vec<PatchId>, Vec<PatchId>), String> {
+        let src = self
+            .environments
+            .get(from_env)
+            .ok_or_else(|| format!("Unknown source environment: {from_env}"))?;
+        let dst = self
+            .environments
+            .get(to_env)
+            .ok_or_else(|| format!("Unknown target environment: {to_env}"))?;
+        if dst.require_human_approval {
+            return Err(format!(
+                "Promoting {from_env} -> {to_env} requires human approval; use approved preview promotion"
+            ));
+        }
+        let mut merged_ids = dst.patch_ids.clone();
+        for pid in &src.patch_ids {
+            if !merged_ids.contains(pid) {
+                merged_ids.push(pid.clone());
+            }
+        }
+        Ok((dst.patch_ids.clone(), merged_ids))
+    }
+
     /// Record live deployment URL and health status reported by `KetHub` or CI.
     pub fn set_preview_deployment(
         &mut self,
@@ -327,6 +505,12 @@ impl EnvironmentManager {
             .ok_or_else(|| format!("Unknown target environment: {to_env}"))?
             .clone();
 
+        if !pv.clean || pv.conflict_count > 0 {
+            return Err(format!(
+                "Cannot promote preview:{slug} with {} unresolved conflict(s)",
+                pv.conflict_count
+            ));
+        }
         if target.require_human_approval && pv.approved_by.is_empty() {
             return Err(format!(
                 "Promotion to {to_env} requires human approval on preview:{slug}"
@@ -362,9 +546,7 @@ impl EnvironmentManager {
         });
 
         let _ = promoted_by;
-        if to_env == "prod" {
-            self.refresh_all_previews();
-        }
+        self.refresh_all_previews();
         Ok(updated)
     }
 
@@ -399,9 +581,7 @@ impl EnvironmentManager {
             env.frontier_index += 1;
             env.clone()
         };
-        if to_env == "prod" {
-            self.refresh_all_previews();
-        }
+        self.refresh_all_previews();
         Ok(updated)
     }
 
