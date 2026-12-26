@@ -257,12 +257,31 @@ fn persistence_doctor_reports_missing_tools_busy_lock_and_stale_daemon_without_s
         "busy",
         "stale",
         "sandbox",
+        "Witness sandbox backend:",
+        "sandbox primitives:",
+        "network=",
+        "filesystem=",
+        "resource_limits=",
+        "kill_on_close=",
     ] {
         assert!(report.contains(text), "{report}");
     }
     #[cfg(unix)]
     assert!(report.contains("chmod 600"));
     assert!(!report.contains("never-display"));
+
+    for sub in ["check", "land", "serve", "serve-http"] {
+        let help = Command::new(env!("CARGO_BIN_EXE_ket"))
+            .args([sub, "--help"])
+            .output()
+            .unwrap();
+        assert!(help.status.success(), "{sub} --help failed");
+        let stdout = String::from_utf8_lossy(&help.stdout);
+        assert!(
+            stdout.contains("--unsafe-unsandboxed-witnesses"),
+            "missing --unsafe-unsandboxed-witnesses on `ket {sub}`:\n{stdout}"
+        );
+    }
 }
 
 #[test]

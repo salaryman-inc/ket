@@ -5,7 +5,9 @@ use crate::rust_scope::{
     bind_rust_body_scoped, extract_rust_contract, parse_rust_source_syn,
     render_rust_node_capture_safe, ParsedRustFile, ParsedRustItem,
 };
-use crate::sandbox::{run_sandboxed_witness, DEFAULT_WITNESS_TIMEOUT};
+use crate::sandbox::{
+    aggregate_sandbox_telemetry, run_sandboxed_witness_with_policy, SandboxPolicy,
+};
 use ket_core::{
     render_contract_signature_normalized, render_span_indexed, resolve_template, Contract, Edge,
     EdgeKind, ExternalImport, GraphOp, ModuleName, NodeId, NodeKind, ProjectedModule,
@@ -932,6 +934,15 @@ impl LanguageAdapter for RustLanguageAdapter {
         graph: &SemanticGraph,
         witnesses: &[Witness],
     ) -> Result<VerificationResult, String> {
+        self.verify_with_sandbox(graph, witnesses, &SandboxPolicy::default())
+    }
+
+    fn verify_with_sandbox(
+        &self,
+        graph: &SemanticGraph,
+        witnesses: &[Witness],
+        policy: &SandboxPolicy,
+    ) -> Result<VerificationResult, String> {
         let t0 = Instant::now();
         let projected = self.project(graph)?;
         if projected.is_empty() {
@@ -946,6 +957,7 @@ impl LanguageAdapter for RustLanguageAdapter {
                     total_ms: 0.0,
                     ..VerificationTimings::default()
                 },
+                sandbox: None,
             });
         }
 
@@ -953,7 +965,7 @@ impl LanguageAdapter for RustLanguageAdapter {
         let files = workspace.write(&projected)?;
         let manifests = workspace.configs(&files, "Cargo.toml");
         if !manifests.is_empty() {
-            return verify_cargo(graph, witnesses, &workspace, &files, &manifests, t0);
+            return verify_cargo(graph, witnesses, &workspace, &files, &manifests, t0, policy);
         }
 
         let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
@@ -1053,11 +1065,11 @@ impl LanguageAdapter for RustLanguageAdapter {
 
             if compile_out.status.success() {
                 let test_bin_str = test_bin.to_string_lossy().to_string();
-                let run_out = run_sandboxed_witness(
+                let run_out = run_sandboxed_witness_with_policy(
                     &test_bin_str,
                     &["--nocapture"],
                     tmp.path(),
-                    DEFAULT_WITNESS_TIMEOUT,
+                    policy,
                 )
                 .map_err(|e| e.to_string())?;
                 let combined = format!("{}\n{}", run_out.stdout, run_out.stderr);
@@ -1073,6 +1085,7 @@ impl LanguageAdapter for RustLanguageAdapter {
                         description: w.description.clone(),
                         passed: all_ok,
                         error: if all_ok { None } else { Some(err_msg.clone()) },
+                        sandbox: Some(run_out.telemetry.clone()),
                     });
                 }
             } else {
@@ -1083,6 +1096,7 @@ impl LanguageAdapter for RustLanguageAdapter {
                         description: w.description.clone(),
                         passed: false,
                         error: Some(format!("Rust witness compile failed: {err}")),
+                        sandbox: None,
                     });
                 }
             }
@@ -1090,6 +1104,7 @@ impl LanguageAdapter for RustLanguageAdapter {
 
         let wit_ms = t_wit.elapsed().as_secs_f64() * 1000.0;
         let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let sandbox = aggregate_sandbox_telemetry(&witness_results);
 
         Ok(VerificationResult {
             ok: type_errors.is_empty() && witness_results.iter().all(|r| r.passed),
@@ -1102,6 +1117,7 @@ impl LanguageAdapter for RustLanguageAdapter {
                 total_ms,
                 ..VerificationTimings::default()
             },
+            sandbox,
         })
     }
 }
@@ -1141,6 +1157,7 @@ pub(crate) fn locate_cargo_roots(
     Ok(roots)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_cargo_witnesses(
     graph: &SemanticGraph,
     witnesses: &[Witness],
@@ -1149,6 +1166,7 @@ pub(crate) fn run_cargo_witnesses(
     files: &[std::path::PathBuf],
     roots: &BTreeSet<std::path::PathBuf>,
     type_errors: &mut Vec<String>,
+    policy: &SandboxPolicy,
 ) -> Result<Vec<WitnessResult>, String> {
     let mut witness_results = vec![];
     let mut tests = vec![];
@@ -1200,14 +1218,16 @@ pub(crate) fn run_cargo_witnesses(
             }
             for (name, w) in tests {
                 let mut failure = Some(format!("Cargo did not run {name}"));
+                let mut last_telemetry = None;
                 for exe in &executables {
-                    let run = run_sandboxed_witness(
+                    let run = run_sandboxed_witness_with_policy(
                         exe,
                         &[&name, "--nocapture"],
                         root_dir,
-                        DEFAULT_WITNESS_TIMEOUT,
+                        policy,
                     )
                     .map_err(|e| e.to_string())?;
+                    last_telemetry = Some(run.telemetry);
                     if !run.success {
                         failure =
                             Some(format!("{}: {}{}", run.status_desc, run.stdout, run.stderr));
@@ -1223,6 +1243,7 @@ pub(crate) fn run_cargo_witnesses(
                     description: w.description.clone(),
                     passed: failure.is_none(),
                     error: failure,
+                    sandbox: last_telemetry,
                 });
             }
         }
@@ -1242,6 +1263,7 @@ fn verify_cargo(
     files: &[std::path::PathBuf],
     manifests: &BTreeSet<std::path::PathBuf>,
     start: Instant,
+    policy: &SandboxPolicy,
 ) -> Result<VerificationResult, String> {
     let roots = locate_cargo_roots(manifests)?;
     let projection_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -1270,10 +1292,12 @@ fn verify_cargo(
             files,
             &roots,
             &mut type_errors,
+            policy,
         )?
     } else {
         vec![]
     };
+    let sandbox = aggregate_sandbox_telemetry(&witness_results);
     Ok(VerificationResult {
         ok: type_errors.is_empty() && witness_results.iter().all(|w| w.passed),
         type_errors,
@@ -1285,5 +1309,6 @@ fn verify_cargo(
             total_ms: start.elapsed().as_secs_f64() * 1000.0,
             ..VerificationTimings::default()
         },
+        sandbox,
     })
 }

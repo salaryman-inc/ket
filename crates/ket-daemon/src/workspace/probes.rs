@@ -51,6 +51,9 @@ impl KetWorkspaceServer {
             let mut worker = Command::new(exe);
             #[cfg(windows)]
             std::os::windows::process::CommandExt::inherit_handles(&mut worker, false);
+            if self.unsafe_unsandboxed_witnesses {
+                worker.env(ket_lang::UNSAFE_UNSANDBOXED_ENV, "1");
+            }
             let spawn = worker
                 .args(["probe-worker", "--"])
                 .arg(&source)
@@ -185,7 +188,9 @@ pub fn run_probe_worker(source: &Path, store: &Path) -> Result<(), String> {
                 prefix.replay_committed_patch(entry.patch.clone())?;
             }
         }
-        let outcome = tests.probe(&ws.registry, &prefix.graph);
+        let probe_policy = ket_lang::SandboxPolicy::default()
+            .with_unsafe_allow_unsandboxed(ws.unsafe_unsandboxed_witnesses);
+        let outcome = tests.probe_with_sandbox(&ws.registry, &prefix.graph, &probe_policy);
         let _lock = ws.lock_current()?;
         if !ws.tentative(&id)
             || ws.tests != tests

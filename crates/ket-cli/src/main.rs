@@ -15,7 +15,9 @@ use ket_daemon::{
     export_frontier_to_git, init_ket_workspace_with_mode, open_human_lens, serve_stdio,
     sync_human_lens, write_atomic, InitKeyMode, KetHttpDaemon, KetWorkspaceServer, McpProfile,
 };
-use ket_lang::create_default_language_registry;
+use ket_lang::{
+    create_default_language_registry, unsafe_unsandboxed_env_enabled, SandboxPolicy,
+};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -76,6 +78,9 @@ enum Commands {
         message: String,
         #[arg(long)]
         actor: Option<String>,
+        /// Allow witnesses to execute without full OS-level isolation if host primitives are unavailable
+        #[arg(long)]
+        unsafe_unsandboxed_witnesses: bool,
     },
     /// Sync local IDE Lens with latest Frontier while preserving uncommitted edits
     Sync {
@@ -89,7 +94,12 @@ enum Commands {
     #[command(hide = true)]
     ProbeWorker { source: PathBuf, store: PathBuf },
     /// Typecheck the projected project, including its installed dependencies
-    Check { dir: PathBuf },
+    Check {
+        dir: PathBuf,
+        /// Allow witnesses to execute without full OS-level isolation if host primitives are unavailable
+        #[arg(long)]
+        unsafe_unsandboxed_witnesses: bool,
+    },
     /// Export unified `SemanticGraph` to disk
     Export { src_dir: PathBuf, out_dir: PathBuf },
     /// Export verified Frontier to a Git commit
@@ -108,6 +118,9 @@ enum Commands {
         src_dir: PathBuf,
         #[arg(long, default_value = "full")]
         profile: String,
+        /// Allow witnesses to execute without full OS-level isolation if host primitives are unavailable
+        #[arg(long)]
+        unsafe_unsandboxed_witnesses: bool,
     },
     /// Connect a stdio MCP host to a loopback daemon and sign edits locally
     AgentProxy(agent_proxy::Options),
@@ -124,6 +137,9 @@ enum Commands {
         webhook_url: Option<String>,
         #[arg(long)]
         webhook_secret: Option<String>,
+        /// Allow witnesses to execute without full OS-level isolation if host primitives are unavailable
+        #[arg(long)]
+        unsafe_unsandboxed_witnesses: bool,
     },
     #[command(flatten)]
     Daily(daily::Command),
@@ -241,10 +257,14 @@ fn run(cli: Cli) -> Result<(), String> {
             store,
             message,
             actor,
+            unsafe_unsandboxed_witnesses,
         } => {
             let work_dir = daily::work_dir(work_dir.or_else(|| src.clone()))?;
             let src_dir = src.unwrap_or_else(|| work_dir.clone());
-            let mut ws = KetWorkspaceServer::new(&src_dir, store, McpProfile::Full)?;
+            let mut ws = KetWorkspaceServer::new(&src_dir, store, McpProfile::Full)?
+                .with_unsafe_unsandboxed_witnesses(
+                    unsafe_unsandboxed_witnesses || unsafe_unsandboxed_env_enabled(),
+                );
             let actor = match actor {
                 Some(id) => id,
                 None => daily::signer(&ws)?.actor_id,
@@ -296,14 +316,22 @@ fn run(cli: Cli) -> Result<(), String> {
                 preserved.len()
             );
         }
-        Commands::Check { dir } => {
+        Commands::Check {
+            dir,
+            unsafe_unsandboxed_witnesses,
+        } => {
+            let allow_unsandboxed =
+                unsafe_unsandboxed_witnesses || unsafe_unsandboxed_env_enabled();
             let result = if dir.join(".ket/config.json").is_file() {
-                let mut ws = KetWorkspaceServer::new(&dir, None, McpProfile::Full)?;
+                let mut ws = KetWorkspaceServer::new(&dir, None, McpProfile::Full)?
+                    .with_unsafe_unsandboxed_witnesses(allow_unsandboxed);
                 ws.with_snapshot(KetWorkspaceServer::check_project)?
             } else {
                 let registry = create_default_language_registry();
                 let project = registry.ingest_polyglot_repo(&dir)?;
-                registry.verify_polyglot_graph(&project.graph, &[])?
+                let policy = SandboxPolicy::default()
+                    .with_unsafe_allow_unsandboxed(allow_unsandboxed);
+                registry.verify_polyglot_graph_with_sandbox(&project.graph, &[], &policy)?
             };
             for witness in &result.witness_results {
                 println!(
@@ -430,8 +458,15 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
             }
         },
-        Commands::Serve { src_dir, profile } => {
-            let mut ws = KetWorkspaceServer::new(&src_dir, None, parse_profile(&profile))?;
+        Commands::Serve {
+            src_dir,
+            profile,
+            unsafe_unsandboxed_witnesses,
+        } => {
+            let mut ws = KetWorkspaceServer::new(&src_dir, None, parse_profile(&profile))?
+                .with_unsafe_unsandboxed_witnesses(
+                    unsafe_unsandboxed_witnesses || unsafe_unsandboxed_env_enabled(),
+                );
             serve_stdio(&mut ws)?;
         }
         Commands::ServeHttp {
@@ -441,8 +476,12 @@ fn run(cli: Cli) -> Result<(), String> {
             profile,
             webhook_url,
             webhook_secret,
+            unsafe_unsandboxed_witnesses,
         } => {
-            let mut ws = KetWorkspaceServer::new(&src_dir, store, parse_profile(&profile))?;
+            let mut ws = KetWorkspaceServer::new(&src_dir, store, parse_profile(&profile))?
+                .with_unsafe_unsandboxed_witnesses(
+                    unsafe_unsandboxed_witnesses || unsafe_unsandboxed_env_enabled(),
+                );
             let secret = webhook_secret.or_else(|| std::env::var("KET_WEBHOOK_SECRET").ok());
             if let Some(u) = webhook_url {
                 if let Some(ref s) = secret {

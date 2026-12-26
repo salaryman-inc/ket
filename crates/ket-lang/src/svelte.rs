@@ -714,6 +714,15 @@ impl LanguageAdapter for SvelteLanguageAdapter {
         graph: &SemanticGraph,
         witnesses: &[Witness],
     ) -> Result<VerificationResult, String> {
+        self.verify_with_sandbox(graph, witnesses, &crate::SandboxPolicy::default())
+    }
+
+    fn verify_with_sandbox(
+        &self,
+        graph: &SemanticGraph,
+        witnesses: &[Witness],
+        policy: &crate::SandboxPolicy,
+    ) -> Result<VerificationResult, String> {
         let t0 = Instant::now();
         let projected = self.project(graph)?;
         if projected.is_empty() {
@@ -728,6 +737,7 @@ impl LanguageAdapter for SvelteLanguageAdapter {
                     total_ms: 0.0,
                     ..VerificationTimings::default()
                 },
+                sandbox: None,
             });
         }
         let mut scripts = Vec::new();
@@ -753,12 +763,20 @@ impl LanguageAdapter for SvelteLanguageAdapter {
         let type_ms = t_type.elapsed().as_secs_f64() * 1000.0;
         let t_wit = Instant::now();
         let witness_results = if type_errors.is_empty() {
-            run_ts_witnesses(graph, &workspace.sources, &scripts, witnesses, "svelte")?
+            run_ts_witnesses(
+                graph,
+                &workspace.sources,
+                &scripts,
+                witnesses,
+                "svelte",
+                policy,
+            )?
         } else {
             vec![]
         };
         let wit_ms = t_wit.elapsed().as_secs_f64() * 1000.0;
         let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let sandbox = crate::aggregate_sandbox_telemetry(&witness_results);
         Ok(VerificationResult {
             ok: type_errors.is_empty() && witness_results.iter().all(|r| r.passed),
             type_errors,
@@ -770,6 +788,7 @@ impl LanguageAdapter for SvelteLanguageAdapter {
                 total_ms,
                 ..VerificationTimings::default()
             },
+            sandbox,
         })
     }
 }

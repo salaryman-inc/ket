@@ -10,7 +10,7 @@ use ket_crypto::sign_patch;
 use ket_daemon::workspace::maintenance;
 use ket_daemon::{init_ket_workspace_in, remote, KetWorkspaceServer, McpProfile};
 use ket_lang::suites::Runner;
-use ket_lang::VerificationCacheConfig;
+use ket_lang::{SandboxPolicy, VerificationCacheConfig};
 use serde_json::json;
 use std::fs;
 use std::path::Path;
@@ -95,6 +95,7 @@ fn attach_counting_verifier(ws: &mut KetWorkspaceServer) -> Arc<AtomicUsize> {
                             description: w.description.clone(),
                             passed,
                             error: (!passed).then(|| format!("Witness {} failed", w.id)),
+                            sandbox: None,
                         }
                     })
                     .collect()
@@ -106,6 +107,7 @@ fn attach_counting_verifier(ws: &mut KetWorkspaceServer) -> Arc<AtomicUsize> {
                 type_errors,
                 witness_results,
                 timings: VerificationTimings::default(),
+                sandbox: None,
             }
         },
     )));
@@ -518,13 +520,7 @@ fn python_executable() -> String {
     panic!("python interpreter required for suite test");
 }
 
-fn write_counting_pytest_runner(script_path: &Path, counter_path: &Path) {
-    let counter_lit = counter_path.to_string_lossy().replace('\\', "/");
-    let script = format!(
-        r#"import importlib.util, os, sys, xml.etree.ElementTree as ET
-
-with open("{counter_lit}", "a", encoding="utf-8") as f:
-    f.write("run\n")
+const SANDBOXED_PYTEST_RUNNER: &str = r#"import importlib.util, os, sys, xml.etree.ElementTree as ET
 
 junit = None
 target = None
@@ -555,10 +551,7 @@ for name in sorted(dir(mod)):
 
 ET.ElementTree(suite).write(junit, encoding="utf-8", xml_declaration=True)
 sys.exit(1 if failures else 0)
-"#
-    );
-    fs::write(script_path, script).unwrap();
-}
+"#;
 
 fn invocation_count(counter_path: &Path) -> usize {
     fs::read_to_string(counter_path).map_or(0, |s| s.lines().count())
@@ -580,11 +573,6 @@ fn per_case_red_to_green_remains_sound_when_base_or_candidate_hits_cache() {
     )
     .unwrap();
 
-    let runner_dir = tempfile::tempdir().unwrap();
-    let runner_script = runner_dir.path().join("fake_pytest.py");
-    let counter_file = runner_dir.path().join("invocations.log");
-    write_counting_pytest_runner(&runner_script, &counter_file);
-
     let mut ws = KetWorkspaceServer::new(dir.path(), None, McpProfile::Full).unwrap();
     ws.ensure_agent("agent-a").unwrap();
     ws.tests.red_to_green = true;
@@ -592,7 +580,8 @@ fn per_case_red_to_green_remains_sound_when_base_or_candidate_hits_cache() {
         Runner::Pytest,
         vec![
             python_executable(),
-            runner_script.to_string_lossy().into_owned(),
+            "-c".into(),
+            SANDBOXED_PYTEST_RUNNER.into(),
         ],
     );
 
@@ -618,10 +607,14 @@ fn per_case_red_to_green_remains_sound_when_base_or_candidate_hits_cache() {
             .is_some_and(|e| e.contains("already passes on the base frontier"))),
         "{vac1:?}"
     );
-    let runs_after_vac1 = invocation_count(&counter_file);
+    let misses_after_vac1 = ws.verification_cache.stats().misses;
     assert_eq!(
-        runs_after_vac1, 2,
-        "vacuous test does not change production code, so red graph equals green graph and hits cache"
+        vac1.timings.cache_misses, 3,
+        "vacuous test compiles once (typecheck miss) + runs green and old_base (2 suite misses) while red hits green: {vac1:?}"
+    );
+    assert_eq!(
+        vac1.timings.cache_hits, 1,
+        "vacuous test red graph equals green graph and must hit cache: {vac1:?}"
     );
 
     let vac2 = ws.verify_graph(&vacuous_candidate, &[]);
@@ -637,11 +630,11 @@ fn per_case_red_to_green_remains_sound_when_base_or_candidate_hits_cache() {
         "{vac2:?}"
     );
     assert_eq!(
-        invocation_count(&counter_file),
-        runs_after_vac1,
+        ws.verification_cache.stats().misses,
+        misses_after_vac1,
         "second vacuous check must hit cache without re-running pytest"
     );
-    assert!(vac2.timings.cache_hits >= 3);
+    assert!(vac2.timings.cache_hits >= 3 && vac2.timings.cache_misses == 0);
 
     let mut fixed_candidate = ws.repo.graph.clone();
     let mut add_node = fixed_candidate
@@ -657,18 +650,21 @@ fn per_case_red_to_green_remains_sound_when_base_or_candidate_hits_cache() {
 
     let ok1 = ws.verify_graph(&fixed_candidate, &[]);
     assert!(ok1.ok, "real red-to-green fix must pass: {ok1:?}");
-    let runs_after_ok1 = invocation_count(&counter_file);
+    let misses_after_ok1 = ws.verification_cache.stats().misses;
     assert_eq!(
-        runs_after_ok1,
-        runs_after_vac1 + 2,
-        "old_base report must hit cache while new green + red reports run"
+        ok1.timings.cache_hits, 1,
+        "old_base report must hit cache while new green + red reports run: {ok1:?}"
+    );
+    assert_eq!(
+        ok1.timings.cache_misses, 3,
+        "typecheck + green + red must miss cache: {ok1:?}"
     );
 
     let ok2 = ws.verify_graph(&fixed_candidate, &[]);
     assert!(ok2.ok, "cached real red-to-green fix must pass: {ok2:?}");
     assert_eq!(
-        invocation_count(&counter_file),
-        runs_after_ok1,
+        ws.verification_cache.stats().misses,
+        misses_after_ok1,
         "repeated real red-to-green check must hit cache for all three reports"
     );
     assert!(ok2.timings.cache_hits >= 3 && ok2.timings.cache_misses == 0);
@@ -711,12 +707,66 @@ fn effect_net_and_probes_bypass_verification_cache() {
         python_executable(),
         probe_script.to_string_lossy().into_owned(),
     ]);
-    assert_eq!(ws.tests.probe(&ws.registry, &ws.repo.graph).unwrap(), None);
-    assert_eq!(ws.tests.probe(&ws.registry, &ws.repo.graph).unwrap(), None);
+    let probe_policy = SandboxPolicy::default().with_unsafe_allow_unsandboxed(true);
+    assert_eq!(
+        ws.tests
+            .probe_with_sandbox(&ws.registry, &ws.repo.graph, &probe_policy)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        ws.tests
+            .probe_with_sandbox(&ws.registry, &ws.repo.graph, &probe_policy)
+            .unwrap(),
+        None
+    );
     assert_eq!(
         invocation_count(&probe_counter),
         2,
         "Loop-2 probes must never be cached"
+    );
+}
+
+#[test]
+fn unsandboxed_witnesses_bypass_verification_cache() {
+    let dir = make_py_repo();
+    let mut ws = KetWorkspaceServer::new(dir.path(), None, McpProfile::Full).unwrap();
+    ws.set_unsafe_unsandboxed_witnesses(true);
+    let tax_id = ws
+        .repo
+        .graph
+        .find_by_module_and_name("pricing", "compute_tax")
+        .unwrap()
+        .id
+        .clone();
+    let witness = Witness {
+        id: "w_unsafe_bypass".into(),
+        description: "tax is 10%".into(),
+        target_nodes: vec![tax_id],
+        code: "assert compute_tax(100) == 10".into(),
+    };
+
+    let r1 = ws.verify_graph(&ws.repo.graph, std::slice::from_ref(&witness));
+    assert!(r1.ok, "{r1:?}");
+    assert!(
+        r1.sandbox
+            .as_ref()
+            .is_some_and(|s| s.unsafe_unsandboxed && !s.enforced),
+        "expected unsandboxed telemetry: {:?}",
+        r1.sandbox
+    );
+    let bypasses_after_first = ws.verification_cache.stats().bypassed_non_deterministic;
+    assert!(bypasses_after_first >= 1);
+
+    let r2 = ws.verify_graph(&ws.repo.graph, std::slice::from_ref(&witness));
+    assert!(r2.ok, "{r2:?}");
+    assert!(
+        ws.verification_cache.stats().bypassed_non_deterministic > bypasses_after_first,
+        "repeated unsandboxed witness must bypass cache instead of hitting it"
+    );
+    assert_eq!(
+        r2.timings.cache_hits, 1,
+        "only static typecheck should hit cache while unsandboxed witness bypasses: {r2:?}"
     );
 }
 

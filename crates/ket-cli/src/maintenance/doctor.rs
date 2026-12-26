@@ -19,7 +19,6 @@ pub(super) fn run(root: &Path) {
             println!("WARN {name} missing. Install {package} and add it to PATH.");
         }
     }
-    println!("Witness sandbox uses a scrubbed environment and a timeout. Run untrusted projects in an isolated VM.");
     isolation();
     let dir = root.join(".ket");
     if !dir.is_dir() {
@@ -160,22 +159,32 @@ fn executable(name: &str) -> Option<PathBuf> {
 }
 
 fn isolation() {
-    #[cfg(target_os = "linux")]
-    if executable("bwrap").is_some() {
-        println!("bubblewrap found. Verify user namespace policy before relying on OS isolation.");
-    } else {
-        println!("OS sandbox helper bwrap missing. Install bubblewrap for manual isolation.");
+    let caps = ket_lang::probe_sandbox_capabilities_uncached();
+    let status = |ok: bool| if ok { "available" } else { "unavailable" };
+    println!(
+        "Witness sandbox backend: {} (os={}, full_isolation={})",
+        caps.backend,
+        caps.os,
+        caps.full_isolation()
+    );
+    println!(
+        "  sandbox primitives: network={}, filesystem={}, resource_limits={}, kill_on_close={}",
+        status(caps.network_isolation),
+        status(caps.filesystem_isolation),
+        status(caps.resource_limits),
+        status(caps.kill_on_close),
+    );
+    for detail in &caps.details {
+        println!("  sandbox detail: {detail}");
     }
-    #[cfg(target_os = "macos")]
-    println!(
-        "OS sandbox-exec present: {}. Check macOS sandbox policy.",
-        Path::new("/usr/bin/sandbox-exec").is_file()
-    );
-    #[cfg(windows)]
-    println!(
-        "Windows Sandbox launcher present: {}. Check Windows optional features.",
-        executable("WindowsSandbox").is_some()
-    );
+    if !caps.full_isolation() {
+        println!(
+            "WARN OS witness sandbox is incomplete and will fail closed by default. \
+             Enable OS isolation primitives or explicitly pass --unsafe-unsandboxed-witnesses \
+             (or {}=1).",
+            ket_lang::UNSAFE_UNSANDBOXED_ENV
+        );
+    }
 }
 
 fn lock_status(path: &Path) -> String {

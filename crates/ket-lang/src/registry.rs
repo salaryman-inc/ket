@@ -89,6 +89,16 @@ pub trait LanguageAdapter: Send + Sync {
         witnesses: &[Witness],
     ) -> Result<VerificationResult, String>;
 
+    fn verify_with_sandbox(
+        &self,
+        graph: &SemanticGraph,
+        witnesses: &[Witness],
+        policy: &crate::SandboxPolicy,
+    ) -> Result<VerificationResult, String> {
+        let _ = policy;
+        self.verify(graph, witnesses)
+    }
+
     fn extract_resources(&self, _graph: &SemanticGraph) -> PolyglotResourceLinkResult {
         PolyglotResourceLinkResult::default()
     }
@@ -401,6 +411,16 @@ impl LanguageRegistry {
         graph: &SemanticGraph,
         witnesses: &[Witness],
     ) -> Result<VerificationResult, String> {
+        self.verify_polyglot_graph_with_sandbox(graph, witnesses, &crate::SandboxPolicy::default())
+    }
+
+    /// Run language verifiers across all languages present in `graph` under `policy`.
+    pub fn verify_polyglot_graph_with_sandbox(
+        &self,
+        graph: &SemanticGraph,
+        witnesses: &[Witness],
+        policy: &crate::SandboxPolicy,
+    ) -> Result<VerificationResult, String> {
         let mut present_langs = BTreeSet::new();
         for node in graph.nodes.values() {
             if !matches!(node.kind, NodeKind::Asset | NodeKind::TauriCommand) {
@@ -419,7 +439,7 @@ impl LanguageRegistry {
                 continue;
             }
             let adapter = self.get_adapter(&lang)?;
-            let res = adapter.verify(graph, witnesses)?;
+            let res = adapter.verify_with_sandbox(graph, witnesses, policy)?;
             type_errors.extend(res.type_errors);
             witness_results.extend(res.witness_results);
             proj_ms += res.timings.projection_ms;
@@ -428,6 +448,7 @@ impl LanguageRegistry {
             total_ms += res.timings.total_ms;
         }
 
+        let sandbox = crate::aggregate_sandbox_telemetry(&witness_results);
         let ok = type_errors.is_empty() && witness_results.iter().all(|w| w.passed);
         Ok(VerificationResult {
             ok,
@@ -440,6 +461,7 @@ impl LanguageRegistry {
                 total_ms,
                 ..ket_core::VerificationTimings::default()
             },
+            sandbox,
         })
     }
 
@@ -452,7 +474,25 @@ impl LanguageRegistry {
         graph: &SemanticGraph,
         witnesses: &[Witness],
     ) -> Result<VerificationResult, String> {
-        pool.verify(self, scope, graph, witnesses)
+        self.verify_polyglot_graph_warm_with_sandbox(
+            pool,
+            scope,
+            graph,
+            witnesses,
+            &crate::SandboxPolicy::default(),
+        )
+    }
+
+    /// Incrementally verify `graph` and `witnesses` under `policy` using a pooled [`crate::WarmVerifier`].
+    pub fn verify_polyglot_graph_warm_with_sandbox(
+        &self,
+        pool: &crate::WarmVerificationPool,
+        scope: &str,
+        graph: &SemanticGraph,
+        witnesses: &[Witness],
+        policy: &crate::SandboxPolicy,
+    ) -> Result<VerificationResult, String> {
+        pool.verify_with_sandbox(self, scope, graph, witnesses, policy)
     }
 
     /// Verify `graph` and `witnesses` using both the content-addressed [`crate::VerificationCache`]
@@ -469,7 +509,42 @@ impl LanguageRegistry {
         witnesses: &[Witness],
         cache: &crate::VerificationCache,
     ) -> Result<VerificationResult, String> {
-        pool.verify_cached(self, scope, base, base_known_clean, graph, witnesses, cache)
+        self.verify_polyglot_graph_cached_with_sandbox(
+            pool,
+            scope,
+            base,
+            base_known_clean,
+            graph,
+            witnesses,
+            cache,
+            &crate::SandboxPolicy::default(),
+        )
+    }
+
+    /// Verify `graph` and `witnesses` under `policy` using both [`crate::VerificationCache`]
+    /// and a pooled [`crate::WarmVerifier`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_polyglot_graph_cached_with_sandbox(
+        &self,
+        pool: &crate::WarmVerificationPool,
+        scope: &str,
+        base: Option<&SemanticGraph>,
+        base_known_clean: bool,
+        graph: &SemanticGraph,
+        witnesses: &[Witness],
+        cache: &crate::VerificationCache,
+        policy: &crate::SandboxPolicy,
+    ) -> Result<VerificationResult, String> {
+        pool.verify_cached_with_sandbox(
+            self,
+            scope,
+            base,
+            base_known_clean,
+            graph,
+            witnesses,
+            cache,
+            policy,
+        )
     }
 }
 

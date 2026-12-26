@@ -63,6 +63,7 @@ mod tests {
                                 total_ms: 0.0,
                                 ..VerificationTimings::default()
                             },
+                            sandbox: None,
                         }
                     })
                 },
@@ -1637,6 +1638,7 @@ mod tests {
                     total_ms: 0.0,
                     ..ket_core::VerificationTimings::default()
                 },
+                sandbox: None,
             }
         })));
         ws.ensure_agent("alice").unwrap();

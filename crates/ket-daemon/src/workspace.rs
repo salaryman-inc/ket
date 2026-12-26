@@ -35,8 +35,9 @@ use ket_lang::cache::{
 };
 use ket_lang::suites::TestPolicy;
 use ket_lang::{
-    create_default_language_registry, is_graph_typecheck_cached_clean, LanguageBindRequest,
-    LanguageRegistry, VerificationCache, VerificationCacheConfig, WarmVerificationPool,
+    create_default_language_registry, is_graph_typecheck_cached_clean,
+    unsafe_unsandboxed_env_enabled, LanguageBindRequest, LanguageRegistry, SandboxPolicy,
+    VerificationCache, VerificationCacheConfig, WarmVerificationPool,
 };
 pub use probes::{finality_events, run_probe_worker, use_probe_process};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -328,6 +329,7 @@ fn run_custom_verifier_cached(
     base_known_clean: bool,
     graph: &SemanticGraph,
     witnesses: &[Witness],
+    policy: &SandboxPolicy,
 ) -> VerificationResult {
     let t0 = Instant::now();
     let tier = DeterminismTier::DeterministicUnit;
@@ -380,7 +382,7 @@ fn run_custom_verifier_cached(
     } else {
         full_has_net
     };
-    if bypass_net {
+    if bypass_net || policy.unsafe_allow_unsandboxed || policy.allow_network {
         cache.record_bypass();
         let res = (hook.0)(graph, witnesses);
         if res.ok {
@@ -395,6 +397,7 @@ fn run_custom_verifier_cached(
         ok,
         type_errors,
         witness_results,
+        sandbox,
     }) = cache.get(&full_key, tier)
     {
         if ok {
@@ -412,6 +415,7 @@ fn run_custom_verifier_cached(
                 cache_misses: 0,
                 ..VerificationTimings::default()
             },
+            sandbox,
         };
     }
 
@@ -421,6 +425,7 @@ fn run_custom_verifier_cached(
                 ok,
                 type_errors,
                 witness_results,
+                sandbox,
             }) = cache.get(cone_key, tier)
             {
                 if ok {
@@ -438,6 +443,7 @@ fn run_custom_verifier_cached(
                         cache_misses: 0,
                         ..VerificationTimings::default()
                     },
+                    sandbox,
                 };
             }
         }
@@ -449,6 +455,7 @@ fn run_custom_verifier_cached(
         ok: res.ok,
         type_errors: res.type_errors.clone(),
         witness_results: res.witness_results.clone(),
+        sandbox: res.sandbox.clone(),
     };
     if !full_has_net {
         cache.put(&full_key, tier, payload.clone());
@@ -479,6 +486,7 @@ fn run_verifier(
     base_known_clean: bool,
     graph: &SemanticGraph,
     witnesses: &[Witness],
+    policy: &SandboxPolicy,
 ) -> VerificationResult {
     if let Some(hook) = custom {
         return run_custom_verifier_cached(
@@ -490,9 +498,10 @@ fn run_verifier(
             base_known_clean,
             graph,
             witnesses,
+            policy,
         );
     }
-    match registry.verify_polyglot_graph_cached(
+    match registry.verify_polyglot_graph_cached_with_sandbox(
         warm,
         scope,
         base,
@@ -500,6 +509,7 @@ fn run_verifier(
         graph,
         witnesses,
         cache,
+        policy,
     ) {
         Ok(res) => {
             if res.ok {
@@ -514,8 +524,90 @@ fn run_verifier(
             type_errors: vec![format!("Verification failed (fail-closed): {err}")],
             witness_results: vec![],
             timings: VerificationTimings::default(),
+            sandbox: None,
         },
     }
+}
+
+fn patch_introduces_or_touches_network_effect(
+    graph: &SemanticGraph,
+    patch: &CausalPatch,
+) -> bool {
+    if patch
+        .mutates
+        .iter()
+        .any(|op| op.edges().iter().any(|e| e.kind == EdgeKind::EffectNet))
+    {
+        return true;
+    }
+    for op in &patch.mutates {
+        if graph
+            .get_node(op.target_node_id())
+            .is_some_and(|n| n.edges.iter().any(|e| e.kind == EdgeKind::EffectNet))
+        {
+            return true;
+        }
+    }
+    for w in &patch.witnesses {
+        if w.target_nodes.iter().any(|id| {
+            graph
+                .get_node(id)
+                .is_some_and(|n| n.edges.iter().any(|e| e.kind == EdgeKind::EffectNet))
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
+fn effective_allow_network_for_patch(
+    policies: &BTreeMap<String, CapabilityPolicy>,
+    pending_certs: &BTreeMap<String, (ShortLivedCert, String)>,
+    override_allow_network: Option<bool>,
+    patch: &CausalPatch,
+) -> bool {
+    if patch.co_signed {
+        return true;
+    }
+    if let Some(allow) = override_allow_network {
+        return allow;
+    }
+    if let Some((cert, _)) = pending_certs.get(&patch.id) {
+        let base = policies
+            .get(&cert.actor_id)
+            .is_some_and(|p| p.allow_new_network_effect);
+        return match &cert.scope {
+            Some(scope) => base && scope.allow_network_effects,
+            None => base,
+        };
+    }
+    policies
+        .get(&patch.author)
+        .is_some_and(|p| p.allow_new_network_effect)
+}
+
+fn compute_sandbox_policy(
+    graph: &SemanticGraph,
+    patches: &[CausalPatch],
+    policies: &BTreeMap<String, CapabilityPolicy>,
+    pending_certs: &BTreeMap<String, (ShortLivedCert, String)>,
+    override_allow_network: Option<bool>,
+    unsafe_unsandboxed: bool,
+) -> SandboxPolicy {
+    let allow_network = if patches.is_empty() {
+        false
+    } else {
+        let has_net = patches
+            .iter()
+            .any(|p| patch_introduces_or_touches_network_effect(graph, p));
+        let all_authorized = patches.iter().all(|p| {
+            effective_allow_network_for_patch(policies, pending_certs, override_allow_network, p)
+        });
+        has_net && all_authorized
+    };
+    SandboxPolicy::default()
+        .with_allow_network(allow_network)
+        .with_unsafe_allow_unsandboxed(unsafe_unsandboxed)
 }
 
 struct Checks<'a> {
@@ -527,6 +619,10 @@ struct Checks<'a> {
     custom: Option<&'a VerifierHook>,
     custom_fp: &'a str,
     tests: &'a TestPolicy,
+    policies: &'a BTreeMap<String, CapabilityPolicy>,
+    pending_certs: &'a BTreeMap<String, (ShortLivedCert, String)>,
+    override_allow_network: Option<bool>,
+    unsafe_unsandboxed: bool,
 }
 
 impl Checks<'_> {
@@ -542,6 +638,17 @@ impl Checks<'_> {
         false
     }
 
+    fn sandbox_policy(&self, graph: &SemanticGraph, patches: &[CausalPatch]) -> SandboxPolicy {
+        compute_sandbox_policy(
+            graph,
+            patches,
+            self.policies,
+            self.pending_certs,
+            self.override_allow_network,
+            self.unsafe_unsandboxed,
+        )
+    }
+
     fn verify(
         &self,
         repo: &KetRepo,
@@ -549,7 +656,8 @@ impl Checks<'_> {
         witnesses: &[Witness],
         patches: &[CausalPatch],
     ) -> VerificationResult {
-        let base = match self.red_base(repo, patches) {
+        let policy = self.sandbox_policy(graph, patches);
+        let base = match self.red_base(repo, patches, &policy) {
             Ok(graph) => graph,
             Err(reason) => {
                 return VerificationResult {
@@ -557,6 +665,7 @@ impl Checks<'_> {
                     type_errors: vec![reason],
                     witness_results: vec![],
                     timings: VerificationTimings::default(),
+                    sandbox: None,
                 }
             }
         };
@@ -573,6 +682,7 @@ impl Checks<'_> {
             base_known_clean,
             graph,
             witnesses,
+            &policy,
         );
         if self.tests.red_to_green && result.ok {
             for w in patches.iter().flat_map(|patch| &patch.witnesses) {
@@ -588,12 +698,13 @@ impl Checks<'_> {
                 }
             }
         }
-        if let Err(error) = self.tests.verify_suites_cached(
+        if let Err(error) = self.tests.verify_suites_cached_with_sandbox(
             self.registry,
             &repo.graph,
             base,
             graph,
             Some(self.cache),
+            &policy,
             &mut result,
         ) {
             result.ok = false;
@@ -606,6 +717,7 @@ impl Checks<'_> {
         &self,
         repo: &'r KetRepo,
         patches: &[CausalPatch],
+        policy: &SandboxPolicy,
     ) -> Result<&'r SemanticGraph, String> {
         self.tests.require_trust()?;
         if !self.tests.red_to_green {
@@ -642,6 +754,7 @@ impl Checks<'_> {
                     false,
                     snapshot,
                     std::slice::from_ref(w),
+                    policy,
                 );
                 if !red.type_errors.is_empty()
                     || !red.witness_results.iter().any(|r| {
@@ -734,6 +847,7 @@ pub struct KetWorkspaceServer {
     custom_verifier_fingerprint: String,
     key_home_override: Option<PathBuf>,
     key_id: Option<String>,
+    pub unsafe_unsandboxed_witnesses: bool,
 }
 
 impl KetWorkspaceServer {
@@ -980,6 +1094,7 @@ impl KetWorkspaceServer {
             custom_verifier_fingerprint: "custom-verifier-v1".to_string(),
             key_home_override: None,
             key_id: None,
+            unsafe_unsandboxed_witnesses: unsafe_unsandboxed_env_enabled(),
         };
 
         if let Some(cfg) = parsed_config {
@@ -1137,6 +1252,15 @@ impl KetWorkspaceServer {
         self
     }
 
+    pub const fn with_unsafe_unsandboxed_witnesses(mut self, allow: bool) -> Self {
+        self.unsafe_unsandboxed_witnesses = allow;
+        self
+    }
+
+    pub const fn set_unsafe_unsandboxed_witnesses(&mut self, allow: bool) {
+        self.unsafe_unsandboxed_witnesses = allow;
+    }
+
     /// A fresh ingest may assign different IDs to declarations added through a lens.
     /// Restore stable identities before computing the dirty cone or overlaying tests.
     pub fn check_project(&self) -> Result<VerificationResult, String> {
@@ -1170,6 +1294,10 @@ impl KetWorkspaceServer {
             custom: self.custom_verifier.as_ref(),
             custom_fp: &self.custom_verifier_fingerprint,
             tests: &self.tests,
+            policies: &self.policies,
+            pending_certs: &self.pending_certs,
+            override_allow_network: None,
+            unsafe_unsandboxed: self.unsafe_unsandboxed_witnesses,
         }
         .verify(&self.repo, graph, witnesses, &[])
     }
@@ -1244,6 +1372,18 @@ impl KetWorkspaceServer {
             by_id.into_values().collect()
         };
         let base_known_clean = self.is_graph_known_clean(&base_graph);
+        let env_patches: Vec<CausalPatch> = merged_ids
+            .iter()
+            .filter_map(|pid| self.envs.patch_catalog.get(pid).cloned())
+            .collect();
+        let policy = compute_sandbox_policy(
+            &candidate_graph,
+            &env_patches,
+            &self.policies,
+            &self.pending_certs,
+            None,
+            self.unsafe_unsandboxed_witnesses,
+        );
         let mut result = run_verifier(
             &self.registry,
             &self.warm_verifiers,
@@ -1256,14 +1396,16 @@ impl KetWorkspaceServer {
             base_known_clean,
             &candidate_graph,
             &affected,
+            &policy,
         );
         if result.ok && !self.tests.runners.is_empty() {
-            if let Err(err) = self.tests.verify_suites_cached(
+            if let Err(err) = self.tests.verify_suites_cached_with_sandbox(
                 &self.registry,
                 &base_graph,
                 &base_graph,
                 &candidate_graph,
                 Some(&self.verification_cache),
+                &policy,
                 &mut result,
             ) {
                 result.ok = false;
@@ -1305,6 +1447,10 @@ impl KetWorkspaceServer {
             custom: self.custom_verifier.as_ref(),
             custom_fp: &self.custom_verifier_fingerprint,
             tests: &self.tests,
+            policies: &self.policies,
+            pending_certs: &self.pending_certs,
+            override_allow_network: None,
+            unsafe_unsandboxed: self.unsafe_unsandboxed_witnesses,
         };
         Ok(self
             .repo
@@ -2665,6 +2811,10 @@ impl KetWorkspaceServer {
                         custom: self.custom_verifier.as_ref(),
                         custom_fp: &self.custom_verifier_fingerprint,
                         tests: &self.tests,
+                        policies: &self.policies,
+                        pending_certs: &self.pending_certs,
+                        override_allow_network: Some(policy.policy.allow_new_network_effect),
+                        unsafe_unsandboxed: self.unsafe_unsandboxed_witnesses,
                     };
                     Some(checks.verify(&self.repo, &dry_res.graph, &targeted, &[dry_patch]))
                 };

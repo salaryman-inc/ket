@@ -232,6 +232,7 @@ fn nodes(report: &mut Report<'_>, size: usize) -> Result<()> {
                     description: w.description.clone(),
                     passed,
                     error: None,
+                    sandbox: None,
                 }
             })
             .collect::<Vec<_>>();
@@ -247,6 +248,7 @@ fn nodes(report: &mut Report<'_>, size: usize) -> Result<()> {
                 total_ms: ms,
                 ..VerificationTimings::default()
             },
+            sandbox: None,
         }
     };
     let mut repo = KetRepo::new(graph.clone(), witnesses);

@@ -5,7 +5,9 @@ use crate::py_scope::{
 use crate::registry::{
     BoundSymbol, LanguageAdapter, LanguageBindRequest, LanguageBindResult, LanguageIngestOutput,
 };
-use crate::sandbox::{run_sandboxed_witness, DEFAULT_WITNESS_TIMEOUT};
+use crate::sandbox::{
+    aggregate_sandbox_telemetry, run_sandboxed_witness_with_policy, SandboxPolicy,
+};
 use ket_core::{
     render_contract_signature_normalized, render_span_indexed, resolve_template, Edge,
     ExternalImport, GraphOp, ModuleName, NodeId, NodeKind, ProjectedModule, SemanticGraph,
@@ -565,6 +567,15 @@ impl LanguageAdapter for PythonLanguageAdapter {
         graph: &SemanticGraph,
         witnesses: &[Witness],
     ) -> Result<VerificationResult, String> {
+        self.verify_with_sandbox(graph, witnesses, &SandboxPolicy::default())
+    }
+
+    fn verify_with_sandbox(
+        &self,
+        graph: &SemanticGraph,
+        witnesses: &[Witness],
+        policy: &SandboxPolicy,
+    ) -> Result<VerificationResult, String> {
         let t0 = Instant::now();
         let projected = self.project(graph)?;
         let workspace = crate::verification::Workspace::new(graph, &["pyproject.toml", ".venv"])?;
@@ -582,6 +593,7 @@ impl LanguageAdapter for PythonLanguageAdapter {
                     total_ms: proj_ms,
                     ..VerificationTimings::default()
                 },
+                sandbox: None,
             });
         }
 
@@ -666,11 +678,11 @@ impl LanguageAdapter for PythonLanguageAdapter {
                     .and_then(|n| n.file_path.as_ref())
                     .map_or_else(|| written[0].clone(), |rel| workspace.sources.join(rel));
                 let interpreter = python_interpreter(&workspace, &target);
-                let run = run_sandboxed_witness(
+                let run = run_sandboxed_witness_with_policy(
                     &interpreter,
                     &[&harness_str],
                     &workspace.root,
-                    DEFAULT_WITNESS_TIMEOUT,
+                    policy,
                 );
                 match run {
                     Ok(out) => {
@@ -692,6 +704,7 @@ impl LanguageAdapter for PythonLanguageAdapter {
                             description: w.description.clone(),
                             passed,
                             error: err,
+                            sandbox: Some(out.telemetry),
                         });
                     }
                     Err(e) => {
@@ -702,12 +715,14 @@ impl LanguageAdapter for PythonLanguageAdapter {
                             error: Some(format!(
                                 "Python interpreter unavailable (fail-closed): {e}"
                             )),
+                            sandbox: None,
                         });
                     }
                 }
             }
         }
         let wit_ms = t_wit.elapsed().as_secs_f64() * 1000.0;
+        let sandbox = aggregate_sandbox_telemetry(&witness_results);
         Ok(VerificationResult {
             ok: type_errors.is_empty() && witness_results.iter().all(|r| r.passed),
             type_errors,
@@ -719,6 +734,7 @@ impl LanguageAdapter for PythonLanguageAdapter {
                 total_ms: t0.elapsed().as_secs_f64() * 1000.0,
                 ..VerificationTimings::default()
             },
+            sandbox,
         })
     }
 }
@@ -781,6 +797,7 @@ fn python_interpreter(workspace: &crate::verification::Workspace, file: &Path) -
     python_interpreter_in(&workspace.root, workspace.original.as_deref(), file)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_python_witnesses(
     graph: &SemanticGraph,
     root: &Path,
@@ -789,6 +806,7 @@ pub(crate) fn run_python_witnesses(
     module_names: &[ModuleName],
     default_file: &Path,
     witnesses: &[Witness],
+    policy: &SandboxPolicy,
 ) -> Result<Vec<WitnessResult>, String> {
     let py_witnesses: Vec<&Witness> = witnesses
         .iter()
@@ -826,12 +844,7 @@ pub(crate) fn run_python_witnesses(
             .and_then(|n| n.file_path.as_ref())
             .map_or_else(|| default_file.to_path_buf(), |rel| sources.join(rel));
         let interpreter = python_interpreter_in(root, original, &target);
-        let run = run_sandboxed_witness(
-            &interpreter,
-            &["-B", &harness_str],
-            root,
-            DEFAULT_WITNESS_TIMEOUT,
-        );
+        let run = run_sandboxed_witness_with_policy(&interpreter, &["-B", &harness_str], root, policy);
         let _ = fs::remove_file(&harness);
         match run {
             Ok(out) => {
@@ -853,6 +866,7 @@ pub(crate) fn run_python_witnesses(
                     description: w.description.clone(),
                     passed,
                     error: err,
+                    sandbox: Some(out.telemetry),
                 });
             }
             Err(e) => {
@@ -861,6 +875,7 @@ pub(crate) fn run_python_witnesses(
                     description: w.description.clone(),
                     passed: false,
                     error: Some(format!("Python interpreter unavailable (fail-closed): {e}")),
+                    sandbox: None,
                 });
             }
         }

@@ -363,13 +363,13 @@ assert price() == 1";
         json!({"probes":[["python","-c",probe,gate.path()]],"timeoutSeconds":45}),
     );
     fs::write(root.join("a.py"), "def price():\n    return 0\n").unwrap();
-    ket(root, &["land"]);
+    ket(root, &["land", "--unsafe-unsandboxed-witnesses"]);
     wait_until(|| gate.path().join("started").exists());
     let mut observer = open(root);
     let old = observer.finality.clone();
     assert_eq!(old.records["p_1_alice"].state, FinalityState::Tentative);
     fs::write(root.join("b.py"), "def tax():\n    return 2\n").unwrap();
-    ket(root, &["land"]);
+    ket(root, &["land", "--unsafe-unsandboxed-witnesses"]);
     let before = fs::read(root.join(".ket/log.jsonl")).unwrap();
     fs::write(gate.path().join("continue"), "").unwrap();
     wait_until(|| {

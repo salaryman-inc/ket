@@ -518,6 +518,34 @@ pub struct StructuralConflict {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxViolationKind {
+    NetworkBlocked,
+    FilesystemBlocked,
+    MemoryLimitExceeded,
+    ProcessLimitExceeded,
+    CpuLimitExceeded,
+    TimeoutExceeded,
+    SandboxUnavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SandboxTelemetry {
+    pub backend: String,
+    pub enforced: bool,
+    pub network_isolated: bool,
+    pub filesystem_isolated: bool,
+    pub resource_limited: bool,
+    pub allow_network: bool,
+    pub unsafe_unsandboxed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub violations: Vec<SandboxViolationKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WitnessResult {
     pub witness_id: String,
@@ -525,6 +553,8 @@ pub struct WitnessResult {
     pub passed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<SandboxTelemetry>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -547,6 +577,8 @@ pub struct VerificationResult {
     pub type_errors: Vec<String>,
     pub witness_results: Vec<WitnessResult>,
     pub timings: VerificationTimings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<SandboxTelemetry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

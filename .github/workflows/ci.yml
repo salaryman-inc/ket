@@ -111,6 +111,18 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Install bubblewrap for Linux OS witness sandbox tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap apparmor-profiles apparmor-utils
+          if [ -f /usr/share/apparmor/extra-profiles/bwrap-userns-restrict ]; then
+            sudo install -m 0644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/bwrap-userns-restrict
+            sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
+          fi
+          bwrap --unshare-net --ro-bind / / --dev /dev --proc /proc -- /bin/true
+
       - name: Run Clippy across workspace
         shell: bash
         run: cargo clippy --workspace --all-targets -- -D warnings
@@ -144,5 +156,7 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - name: Run persistence and multi-process checks
-        run: cargo test --locked -p ket-crypto -p ket-cli persistence
+      - name: Run persistence, sandbox, and multi-process checks
+        run: |
+          cargo test --locked -p ket-lang sandbox
+          cargo test --locked -p ket-crypto -p ket-cli persistence

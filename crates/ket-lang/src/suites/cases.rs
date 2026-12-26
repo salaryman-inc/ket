@@ -272,6 +272,7 @@ pub(super) fn evaluate_suite_reports(
                 "Suite error on candidate: {}",
                 green_report.suite_errors.join("; ")
             )),
+            sandbox: None,
         });
     }
 
@@ -287,6 +288,7 @@ pub(super) fn evaluate_suite_reports(
                         "Red-to-green rejected: suite error on the base frontier: {}",
                         red.suite_errors.join("; ")
                     )),
+                    sandbox: None,
                 });
                 return (ok, results);
             }
@@ -311,6 +313,7 @@ pub(super) fn evaluate_suite_reports(
                     description: green_case.display_name.clone(),
                     passed: false,
                     error: Some(reason),
+                    sandbox: None,
                 });
                 continue;
             }
@@ -324,6 +327,7 @@ pub(super) fn evaluate_suite_reports(
                     description: green_case.display_name.clone(),
                     passed: true,
                     error: None,
+                    sandbox: None,
                 });
             }
             CaseOutcome::Failed => {
@@ -333,6 +337,7 @@ pub(super) fn evaluate_suite_reports(
                     description: green_case.display_name.clone(),
                     passed: false,
                     error: Some(format_case_error("Test failed on candidate", green_case)),
+                    sandbox: None,
                 });
             }
             CaseOutcome::Error => {
@@ -345,6 +350,7 @@ pub(super) fn evaluate_suite_reports(
                         "Setup/runtime error on candidate",
                         green_case,
                     )),
+                    sandbox: None,
                 });
             }
             CaseOutcome::TimedOut => {
@@ -354,6 +360,7 @@ pub(super) fn evaluate_suite_reports(
                     description: green_case.display_name.clone(),
                     passed: false,
                     error: Some(format_case_error("Test timed out on candidate", green_case)),
+                    sandbox: None,
                 });
             }
             CaseOutcome::Skipped => {
@@ -371,6 +378,7 @@ pub(super) fn evaluate_suite_reports(
                             "Skipped test case cannot satisfy verification",
                             green_case,
                         )),
+                        sandbox: None,
                     });
                 }
             }
@@ -387,6 +395,7 @@ pub(super) fn evaluate_suite_reports(
                         description: format!("{runner:?} {suite_path}::{}", group.name),
                         passed: false,
                         error: Some(reason),
+                        sandbox: None,
                     });
                 }
             }
@@ -399,6 +408,7 @@ pub(super) fn evaluate_suite_reports(
                         description: format!("{runner:?} {suite_path}"),
                         passed: false,
                         error: Some(reason),
+                        sandbox: None,
                     });
                 }
             }
@@ -417,6 +427,7 @@ pub(super) fn evaluate_suite_reports(
             description: format!("{runner:?} {suite_path}"),
             passed: false,
             error: Some(reason),
+            sandbox: None,
         });
     }
 

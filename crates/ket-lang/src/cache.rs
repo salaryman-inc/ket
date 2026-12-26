@@ -127,11 +127,15 @@ pub enum CachedVerificationPayload {
     },
     SuitePerCaseReport {
         report: Result<SuiteReport, SuiteReportError>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        telemetry: Option<ket_core::SandboxTelemetry>,
     },
     FullVerification {
         ok: bool,
         type_errors: Vec<String>,
         witness_results: Vec<WitnessResult>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sandbox: Option<ket_core::SandboxTelemetry>,
     },
 }
 
@@ -141,7 +145,7 @@ impl CachedVerificationPayload {
         match self {
             Self::Typecheck { type_errors } => type_errors.is_empty(),
             Self::InlineWitness { result } | Self::SuiteWitness { result } => result.passed,
-            Self::SuitePerCaseReport { report } => report.as_ref().is_ok_and(|rep| {
+            Self::SuitePerCaseReport { report, .. } => report.as_ref().is_ok_and(|rep| {
                 rep.suite_errors.is_empty()
                     && rep
                         .cases
@@ -153,39 +157,62 @@ impl CachedVerificationPayload {
     }
 
     /// Returns `false` for transient infrastructure failures (timeouts, missing executables,
-    /// spawn errors) so they are never persisted into the cache.
+    /// spawn errors) or unsandboxed/network-enabled executions so they are never persisted
+    /// into the cache.
     pub fn is_cacheable_outcome(&self) -> bool {
         match self {
             Self::Typecheck { type_errors } => {
                 !type_errors.iter().any(|e| is_transient_error(e))
             }
             Self::InlineWitness { result } | Self::SuiteWitness { result } => {
-                result.passed
-                    || !result
-                        .error
-                        .as_deref()
-                        .is_some_and(is_transient_error)
+                result.sandbox.as_ref().is_none_or(is_cacheable_telemetry)
+                    && (result.passed
+                        || !result
+                            .error
+                            .as_deref()
+                            .is_some_and(is_transient_error))
             }
-            Self::SuitePerCaseReport { report } => match report {
-                Ok(rep) => !rep
-                    .cases
-                    .iter()
-                    .any(|c| c.outcome == CaseOutcome::TimedOut),
-                Err(SuiteReportError::CollectionFailure(_)) => true,
-                Err(_) => false,
-            },
+            Self::SuitePerCaseReport { report, telemetry } => {
+                if !telemetry.as_ref().is_none_or(is_cacheable_telemetry) {
+                    return false;
+                }
+                match report {
+                    Ok(rep) => !rep
+                        .cases
+                        .iter()
+                        .any(|c| c.outcome == CaseOutcome::TimedOut),
+                    Err(SuiteReportError::CollectionFailure(_)) => true,
+                    Err(_) => false,
+                }
+            }
             Self::FullVerification {
                 type_errors,
                 witness_results,
+                sandbox,
                 ..
             } => {
-                !type_errors.iter().any(|e| is_transient_error(e))
+                sandbox.as_ref().is_none_or(is_cacheable_telemetry)
+                    && !type_errors.iter().any(|e| is_transient_error(e))
                     && !witness_results.iter().any(|w| {
-                        !w.passed && w.error.as_deref().is_some_and(is_transient_error)
+                        !w.sandbox.as_ref().is_none_or(is_cacheable_telemetry)
+                            || (!w.passed && w.error.as_deref().is_some_and(is_transient_error))
                     })
             }
         }
     }
+}
+
+fn is_cacheable_telemetry(telemetry: &ket_core::SandboxTelemetry) -> bool {
+    telemetry.enforced
+        && !telemetry.unsafe_unsandboxed
+        && !telemetry.allow_network
+        && !telemetry.violations.iter().any(|v| {
+            matches!(
+                v,
+                ket_core::SandboxViolationKind::SandboxUnavailable
+                    | ket_core::SandboxViolationKind::TimeoutExceeded
+            )
+        })
 }
 
 fn is_transient_error(msg: &str) -> bool {
@@ -1107,6 +1134,14 @@ pub fn verifier_fingerprint_for_lang(
     feed_str(&mut h, lang);
     feed_str(&mut h, &tier.tag());
     feed_str(&mut h, SANDBOX_TIER_TAG);
+    if kind != "typecheck" {
+        feed_str(
+            &mut h,
+            crate::sandbox::probe_sandbox_capabilities()
+                .backend
+                .as_str(),
+        );
+    }
     if let Some(s) = salt {
         h.update([1u8]);
         feed_str(&mut h, s);
@@ -1217,6 +1252,12 @@ pub fn verifier_fingerprint_for_suite(
     feed_str(&mut h, &format!("{runner:?}"));
     feed_str(&mut h, &tier.tag());
     feed_str(&mut h, SANDBOX_TIER_TAG);
+    feed_str(
+        &mut h,
+        crate::sandbox::probe_sandbox_capabilities()
+            .backend
+            .as_str(),
+    );
     if let Some(s) = salt {
         h.update([1u8]);
         feed_str(&mut h, s);
@@ -1789,11 +1830,40 @@ mod tests {
                     description: "t".into(),
                     passed: false,
                     error: Some("Witness timed out after 10000ms".into()),
+                    sandbox: None,
                 },
             },
         );
         assert!(cache
             .get(&k_timeout, DeterminismTier::DeterministicUnit)
+            .is_none());
+
+        let k_unsandboxed = dummy_key("unsandboxed");
+        cache.put(
+            &k_unsandboxed,
+            DeterminismTier::DeterministicUnit,
+            CachedVerificationPayload::InlineWitness {
+                result: WitnessResult {
+                    witness_id: "w_unsafe".into(),
+                    description: "t".into(),
+                    passed: true,
+                    error: None,
+                    sandbox: Some(ket_core::SandboxTelemetry {
+                        backend: "unsandboxed-fallback".into(),
+                        enforced: false,
+                        network_isolated: false,
+                        filesystem_isolated: false,
+                        resource_limited: true,
+                        allow_network: false,
+                        unsafe_unsandboxed: true,
+                        violations: vec![],
+                        detail: None,
+                    }),
+                },
+            },
+        );
+        assert!(cache
+            .get(&k_unsandboxed, DeterminismTier::DeterministicUnit)
             .is_none());
 
         let k_fail = dummy_key("fail");
@@ -1806,6 +1876,7 @@ mod tests {
                     description: "t".into(),
                     passed: false,
                     error: Some("AssertionError: expected 42".into()),
+                    sandbox: None,
                 },
             },
         );
