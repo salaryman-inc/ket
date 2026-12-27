@@ -1038,7 +1038,16 @@ impl TenantManager {
                 .map_or(0, |cp| cp.node_headers.len()),
             None => 0,
         };
-        Ok(build_slsa_provenance_bundle(ProvenanceBuildInput {
+        let temp_log = PatchLogStore::from_entries(std::path::PathBuf::new(), entries.clone());
+        let integrity = temp_log.verify_integrity(Some(&registry));
+        if !integrity.ok {
+            return Err(TenantError::Internal(format!(
+                "refusing to sign provenance bundle for unverified audit log in '{ns}': {}",
+                integrity.errors.join("; ")
+            )));
+        }
+        let tip_attestation = self.ca.sign_log_tip(&temp_log)?;
+        let mut bundle = build_slsa_provenance_bundle(ProvenanceBuildInput {
             builder_id: "https://ket.dev/ket-server/v1",
             repo_uri: &format!("ket://{ns}"),
             frontier_id: &frontier_id,
@@ -1048,9 +1057,11 @@ impl TenantManager {
             generated_at_unix: unix_now(),
             entries: &entries,
             registry: Some(&registry),
-            tip_attestation: None,
+            tip_attestation: Some(tip_attestation),
             release_attestations: repo.release_attestations,
-        }))
+        });
+        self.ca.sign_provenance_bundle(&mut bundle)?;
+        Ok(bundle)
     }
 
     /// Handle a multi-tenant MCP JSON-RPC 2.0 request strictly isolated to `<org>/<repo>`.

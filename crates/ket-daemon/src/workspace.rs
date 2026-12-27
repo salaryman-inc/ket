@@ -24,12 +24,12 @@ use ket_core::{
 use ket_crypto::persistence::{read_json_lines_with_bytes, WorkspaceLock};
 use ket_crypto::schema;
 use ket_crypto::{
-    allows_pattern, authorize_cosigner_with_context, build_slsa_provenance_bundle,
-    canonical_release_root_recovery_bytes, partition_for_excision, patch_digest_sha512,
-    sign_patch, verify_crl_offline, verify_landing_approval, verify_patch_signature,
-    verify_release_rotation_attestation, ActorKeyPair, AuthDecision, CapabilityPolicy, KeyRegistry,
-    LmsReleaseAttestation, LmsReleaseKeyPair, LmsReleasePublicKey, PatchLogStore,
-    ProvenanceBuildInput, ReleaseManifest, ReleaseRootRecoveryAuthorization,
+    allows_pattern, authorize_cosigner_with_context, build_signed_slsa_provenance_bundle,
+    build_slsa_provenance_bundle, canonical_release_root_recovery_bytes, partition_for_excision,
+    patch_digest_sha512, sign_patch, verify_crl_offline, verify_landing_approval,
+    verify_patch_signature, verify_release_rotation_attestation, ActorKeyPair, AuthDecision,
+    CapabilityPolicy, KeyRegistry, LmsReleaseAttestation, LmsReleaseKeyPair, LmsReleasePublicKey,
+    PatchLogStore, ProvenanceBuildInput, ReleaseManifest, ReleaseRootRecoveryAuthorization,
     ReleaseRotationAttestation, ReleaseTrustRoot, ReleaseTrustRootStatus, ShortLivedCert,
     SignedCrl, SlsaProvenanceBundle,
 };
@@ -2046,26 +2046,57 @@ impl KetWorkspaceServer {
         release_attestations: Vec<LmsReleaseAttestation>,
     ) -> Result<SlsaProvenanceBundle, String> {
         let entries = self.log.entries.try_as_slice()?;
-        let tip_attestation = self
-            .local_signer()
-            .ok()
-            .and_then(|kp| self.log.sign_tip(&kp).ok());
+        let integrity = self.log.verify_integrity(Some(&self.keys));
+        if !integrity.ok {
+            return Err(format!(
+                "Refusing to export SLSA provenance bundle for unverified audit log: {}",
+                integrity.errors.join("; ")
+            ));
+        }
         let generated_at_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        Ok(build_slsa_provenance_bundle(ProvenanceBuildInput {
-            builder_id,
-            repo_uri,
-            frontier_id: &self.repo.frontier_id(),
-            frontier_index: self.repo.frontier_index,
-            merkle_root_hex: &self.repo.graph.merkle_root_hex(),
-            node_count: self.repo.graph.nodes.len(),
-            generated_at_unix,
-            entries,
-            registry: Some(&self.keys),
-            tip_attestation,
-            release_attestations,
-        }))
+        let frontier_id = self.repo.frontier_id();
+        let merkle_root_hex = self.repo.graph.merkle_root_hex();
+        match self.local_signer() {
+            Ok(signer) => {
+                let tip_attestation = Some(self.log.sign_tip(&signer)?);
+                build_signed_slsa_provenance_bundle(
+                    ProvenanceBuildInput {
+                        builder_id,
+                        repo_uri,
+                        frontier_id: &frontier_id,
+                        frontier_index: self.repo.frontier_index,
+                        merkle_root_hex: &merkle_root_hex,
+                        node_count: self.repo.graph.nodes.len(),
+                        generated_at_unix,
+                        entries,
+                        registry: Some(&self.keys),
+                        tip_attestation,
+                        release_attestations,
+                    },
+                    &signer,
+                )
+            }
+            Err(_) if !release_attestations.is_empty() => Ok(build_slsa_provenance_bundle(
+                ProvenanceBuildInput {
+                    builder_id,
+                    repo_uri,
+                    frontier_id: &frontier_id,
+                    frontier_index: self.repo.frontier_index,
+                    merkle_root_hex: &merkle_root_hex,
+                    node_count: self.repo.graph.nodes.len(),
+                    generated_at_unix,
+                    entries,
+                    registry: Some(&self.keys),
+                    tip_attestation: None,
+                    release_attestations,
+                },
+            )),
+            Err(err) => Err(format!(
+                "Cannot export unsigned SLSA provenance bundle without a local signing key or release attestation: {err}"
+            )),
+        }
     }
 
     fn reject(&mut self, actor: &str, reason: &str) -> Value {

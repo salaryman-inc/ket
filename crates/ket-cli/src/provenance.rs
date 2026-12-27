@@ -2,13 +2,14 @@
 
 use clap::Subcommand;
 use ket_crypto::{
-    verify_slsa_provenance_bundle, LmsReleaseAttestation, ShortLivedCert, SlsaProvenanceBundle,
+    verify_slsa_provenance_bundle, ActorKeyPair, KeyRegistry, LmsReleaseAttestation,
+    ReleaseTrustRoot, ShortLivedCert, SlsaProvenanceBundle,
 };
 use ket_daemon::{
     load_pinned_release_trust_roots, remote, write_atomic, KetWorkspaceServer, McpProfile,
 };
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Subcommand)]
 pub(crate) enum ProvenanceAction {
@@ -43,7 +44,66 @@ pub(crate) enum ProvenanceAction {
         bundle: PathBuf,
         #[arg(long, default_value = ".")]
         repo: PathBuf,
+        /// Optional out-of-band trusted ML-DSA-87 public key JSON file(s) (e.g. from `/v1/ca/public-key`)
+        #[arg(long = "trusted-key")]
+        trusted_keys: Vec<PathBuf>,
+        /// Optional out-of-band pinned LMS/HSS release trust-roots JSON file (array of `ReleaseTrustRoot` or config object)
+        #[arg(long)]
+        trust_roots: Option<PathBuf>,
     },
+}
+
+fn register_trusted_key(registry: &mut KeyRegistry, kp: &ActorKeyPair) -> Result<(), String> {
+    kp.validate_public()?;
+    if let Some(existing) = registry.get(&kp.actor_id) {
+        if existing.public_key_b64 != kp.public_key_b64 {
+            return Err(format!(
+                "Conflicting ML-DSA-87 public keys supplied for trusted signer '{}'",
+                kp.actor_id
+            ));
+        }
+        return Ok(());
+    }
+    registry.register_public_key(&kp.actor_id, &kp.public_key_b64);
+    Ok(())
+}
+
+fn load_trusted_key_file(path: &Path) -> Result<Vec<ActorKeyPair>, String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("Read trusted key {}: {e}", path.display()))?;
+    let val: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("Invalid trusted key JSON {}: {e}", path.display()))?;
+    if val.is_array() {
+        serde_json::from_value(val)
+            .map_err(|e| format!("Invalid ActorKeyPair array in {}: {e}", path.display()))
+    } else {
+        let kp: ActorKeyPair = serde_json::from_value(val)
+            .map_err(|e| format!("Invalid ActorKeyPair in {}: {e}", path.display()))?;
+        Ok(vec![kp])
+    }
+}
+
+fn load_external_trust_roots(path: &Path) -> Result<Vec<ReleaseTrustRoot>, String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("Read trust roots {}: {e}", path.display()))?;
+    let val: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("Invalid trust roots JSON {}: {e}", path.display()))?;
+    if val.is_array() {
+        serde_json::from_value(val)
+            .map_err(|e| format!("Invalid ReleaseTrustRoot array in {}: {e}", path.display()))
+    } else if let Some(roots_val) = val.get("releaseTrustRoots") {
+        serde_json::from_value(roots_val.clone()).map_err(|e| {
+            format!(
+                "Invalid releaseTrustRoots field in {}: {e}",
+                path.display()
+            )
+        })
+    } else {
+        Err(format!(
+            "Trust roots file {} must be a JSON array of ReleaseTrustRoot or an object with a releaseTrustRoots array",
+            path.display()
+        ))
+    }
 }
 
 pub(crate) fn run(action: ProvenanceAction) -> Result<(), String> {
@@ -98,20 +158,44 @@ pub(crate) fn run(action: ProvenanceAction) -> Result<(), String> {
             } else {
                 println!("{encoded}");
             }
-            Ok(())
         }
-        ProvenanceAction::Verify { bundle, repo } => {
+        ProvenanceAction::Verify {
+            bundle,
+            repo,
+            trusted_keys,
+            trust_roots,
+        } => {
             let raw = fs::read(&bundle)
                 .map_err(|e| format!("Read provenance bundle {}: {e}", bundle.display()))?;
             let parsed: SlsaProvenanceBundle = serde_json::from_slice(&raw)
                 .map_err(|e| format!("Invalid provenance bundle {}: {e}", bundle.display()))?;
-            let trust_roots = load_pinned_release_trust_roots(&repo).unwrap_or_default();
-            let ws = KetWorkspaceServer::new(&repo, None, McpProfile::Full).ok();
-            let report = verify_slsa_provenance_bundle(
-                &parsed,
-                ws.as_ref().map(|w| &w.keys),
-                &trust_roots,
-            );
+
+            let mut registry = KeyRegistry::default();
+            let has_ket_repo = repo.join(".ket").is_dir();
+            if has_ket_repo {
+                let ws = KetWorkspaceServer::new(&repo, None, McpProfile::Full)?;
+                for kp in ws.keys.keys.values() {
+                    register_trusted_key(&mut registry, kp)?;
+                }
+                for ca in ws.trusted_cas.values() {
+                    register_trusted_key(&mut registry, ca)?;
+                }
+            }
+            for key_path in &trusted_keys {
+                for kp in load_trusted_key_file(key_path)? {
+                    register_trusted_key(&mut registry, &kp)?;
+                }
+            }
+
+            let resolved_trust_roots = match trust_roots {
+                Some(path) => load_external_trust_roots(&path)?,
+                None if has_ket_repo => load_pinned_release_trust_roots(&repo).unwrap_or_default(),
+                None => Vec::new(),
+            };
+
+            let key_registry = (!registry.keys.is_empty()).then_some(&registry);
+            let report =
+                verify_slsa_provenance_bundle(&parsed, key_registry, &resolved_trust_roots);
             println!(
                 "{}",
                 serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
@@ -119,7 +203,7 @@ pub(crate) fn run(action: ProvenanceAction) -> Result<(), String> {
             if !report.ok {
                 return Err(report.errors.join("; "));
             }
-            Ok(())
         }
     }
+    Ok(())
 }

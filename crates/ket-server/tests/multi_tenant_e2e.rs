@@ -1228,18 +1228,56 @@ fn slsa_v1_provenance_export_links_sha512_audit_chain_and_rfc8554_lms_hss_attest
     assert_eq!(bundle.statement_type, IN_TOTO_STATEMENT_V1);
     assert_eq!(bundle.predicate_type, SLSA_PROVENANCE_V1);
     assert_eq!(bundle.ket_audit.entry_count, 2);
+    assert_eq!(bundle.ket_audit.log_entries.len(), 2);
+    assert!(bundle.ket_audit.tip_attestation.is_some());
+    assert!(bundle.statement_signature.is_some());
     assert_eq!(bundle.release_attestations.len(), 1);
 
-    let report = verify_slsa_provenance_bundle(&bundle, Some(&ws.keys), std::slice::from_ref(&trust_root));
+    let ca_pub = server.manager.ca.ca_public_key();
+    let mut verifier_keys = ws.keys.clone();
+    verifier_keys.register_public_key(&ca_pub.actor_id, &ca_pub.public_key_b64);
+
+    let report = verify_slsa_provenance_bundle(
+        &bundle,
+        Some(&verifier_keys),
+        std::slice::from_ref(&trust_root),
+    );
     assert!(report.ok, "unexpected provenance errors: {:?}", report.errors);
     assert!(report.audit_chain_valid);
+    assert!(report.audit_signatures_verified);
+    assert!(report.statement_signature_verified);
+    assert!(report.tip_attestation_verified);
     assert_eq!(report.checked_audit_entries, 2);
     assert_eq!(report.verified_release_attestations, 1);
+
+    let lms_only_report =
+        verify_slsa_provenance_bundle(&bundle, None, std::slice::from_ref(&trust_root));
+    assert!(
+        lms_only_report.ok,
+        "unexpected LMS-only provenance errors: {:?}",
+        lms_only_report.errors
+    );
+    assert_eq!(lms_only_report.verified_release_attestations, 1);
+
+    let untrusted_report = verify_slsa_provenance_bundle(&bundle, None, &[]);
+    assert!(!untrusted_report.ok);
+
+    let mut tampered_subject = bundle.clone();
+    tampered_subject.subject[0]
+        .digest
+        .insert("sha256".to_string(), "0".repeat(64));
+    let tampered_subject_report = verify_slsa_provenance_bundle(
+        &tampered_subject,
+        Some(&verifier_keys),
+        std::slice::from_ref(&trust_root),
+    );
+    assert!(!tampered_subject_report.ok);
+    assert!(!tampered_subject_report.statement_signature_verified);
 
     let mut tampered = bundle;
     tampered.ket_audit.entries[1].entry_hash = "f".repeat(128);
     let tampered_report =
-        verify_slsa_provenance_bundle(&tampered, Some(&ws.keys), &[trust_root]);
+        verify_slsa_provenance_bundle(&tampered, Some(&verifier_keys), &[trust_root]);
     assert!(!tampered_report.ok);
     assert!(!tampered_report.audit_chain_valid);
 

@@ -36,10 +36,13 @@ pub use lms::{
 };
 pub use policy::{OrgCapabilityPolicy, RepoCapabilityOverride};
 pub use provenance::{
-    build_slsa_provenance_bundle, verify_slsa_provenance_bundle, AuditChainRecord,
-    KetAuditProvenance, ProvenanceBuildInput, ProvenanceVerificationReport, SlsaBuildDefinition,
-    SlsaBuildMetadata, SlsaBuilder, SlsaPredicate, SlsaProvenanceBundle, SlsaRunDetails,
-    SlsaSubject, IN_TOTO_STATEMENT_V1, KET_FRONTIER_BUILD_TYPE_V1, SLSA_PROVENANCE_V1,
+    build_signed_slsa_provenance_bundle, build_slsa_provenance_bundle,
+    canonical_slsa_statement_payload, sign_slsa_provenance_bundle, slsa_statement_digest_sha512,
+    verify_slsa_provenance_bundle, AuditChainRecord, KetAuditProvenance, ProvenanceBuildInput,
+    ProvenanceVerificationReport, SlsaBuildDefinition, SlsaBuildMetadata, SlsaBuilder,
+    SlsaPredicate, SlsaProvenanceBundle, SlsaRunDetails, SlsaSubject, StatementSignature,
+    IN_TOTO_STATEMENT_V1, KET_FRONTIER_BUILD_TYPE_V1, KET_SLSA_STATEMENT_V1_DOMAIN,
+    SLSA_PROVENANCE_V1,
 };
 use persistence::{parse_json_lines_slice, read_json_lines, write_atomic, WorkspaceLock};
 
@@ -1159,7 +1162,7 @@ pub fn verify_signed_cert_offline(
     CertDecision::Valid
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LogEntry {
     pub index: usize,

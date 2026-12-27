@@ -10,9 +10,10 @@ use crate::storage::{MetadataStore, OrgRecord, RepoRecord};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
 use base64::Engine;
 use ket_crypto::{
-    allows_pattern, patterns_attenuate, sign_cert, sign_crl, verify_cert_attenuation,
-    verify_signed_cert_with_crl, ActorKeyPair, CapabilityPolicy, CertDecision, CertScope,
-    CrlEntry, ShortLivedCert, SignedCrl,
+    allows_pattern, patterns_attenuate, sign_cert, sign_crl, sign_slsa_provenance_bundle,
+    verify_cert_attenuation, verify_signed_cert_with_crl, ActorKeyPair, CapabilityPolicy,
+    CertDecision, CertScope, CrlEntry, LogTipAttestation, PatchLogStore, ShortLivedCert, SignedCrl,
+    SlsaProvenanceBundle, StatementSignature,
 };
 use ring::rand::SystemRandom;
 use ring::signature::{
@@ -660,6 +661,20 @@ impl CaService {
     /// Return the CA's public-only ML-DSA-87 keypair for offline verifiers.
     pub fn ca_public_key(&self) -> ActorKeyPair {
         self.ca_keys.public_only()
+    }
+
+    /// Sign an audit log tip with the hosted CA's ML-DSA-87 signing key.
+    pub fn sign_log_tip(&self, log: &PatchLogStore) -> Result<LogTipAttestation, CaError> {
+        log.sign_tip(&self.ca_keys).map_err(CaError::Internal)
+    }
+
+    /// Sign the canonical in-toto Statement digest of a SLSA v1.0 provenance bundle
+    /// with the hosted CA's ML-DSA-87 signing key.
+    pub fn sign_provenance_bundle(
+        &self,
+        bundle: &mut SlsaProvenanceBundle,
+    ) -> Result<StatementSignature, CaError> {
+        sign_slsa_provenance_bundle(bundle, &self.ca_keys).map_err(CaError::Internal)
     }
 
     /// Return the latest ML-DSA-87 signed CRL.
