@@ -18,6 +18,8 @@ pub(crate) struct Transaction {
     pub(crate) state: String,
     pub(crate) log: String,
     pub(crate) metrics: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) migrations: Option<String>,
 }
 
 impl Transaction {
@@ -40,6 +42,9 @@ impl Transaction {
         let config: crate::PersistedKetConfig = ket_crypto::schema::decode(tx.config.as_bytes())?;
         config.validate_version()?;
         ket_crypto::schema::current(tx.state.as_bytes()).map_err(|e| e.to_string())?;
+        if let Some(ref mig) = tx.migrations {
+            ket_crypto::schema::current(mig.as_bytes()).map_err(|e| e.to_string())?;
+        }
         for line in tx
             .log
             .lines()
@@ -48,7 +53,13 @@ impl Transaction {
         {
             ket_crypto::schema::current(line.as_bytes()).map_err(|e| e.to_string())?;
         }
-        for name in ["config.json", "state.json", "log.jsonl", "metrics.jsonl"] {
+        for name in [
+            "config.json",
+            "state.json",
+            "log.jsonl",
+            "metrics.jsonl",
+            "migrations.json",
+        ] {
             let contents = match fs::read_to_string(dir.join(name)) {
                 Ok(data) => data,
                 Err(e) if e.kind() == ErrorKind::NotFound => continue,
@@ -58,7 +69,7 @@ impl Transaction {
                 let previous: crate::PersistedKetConfig =
                     ket_crypto::schema::decode(contents.as_bytes())?;
                 previous.validate_version()?;
-            } else if name == "state.json" {
+            } else if matches!(name, "state.json" | "migrations.json") {
                 ket_crypto::schema::current(contents.as_bytes()).map_err(|e| e.to_string())?;
             } else {
                 for line in contents.lines().filter(|line| !line.trim().is_empty()) {
@@ -77,6 +88,9 @@ impl Transaction {
             ("metrics.jsonl", &self.metrics),
         ] {
             write_atomic(&dir.join(name), content.as_bytes())?;
+        }
+        if let Some(ref migrations) = self.migrations {
+            write_atomic(&dir.join("migrations.json"), migrations.as_bytes())?;
         }
         fs::remove_file(dir.join(JOURNAL))
             .map_err(|e| format!("Retire workspace transaction: {e}"))?;
@@ -114,8 +128,8 @@ pub(crate) fn file_digest(path: &Path) -> Result<Option<(usize, [u8; 64])>, Stri
 }
 
 /// Combine per-file `(byte_len, sha512)` digests for `config.json`, `log.jsonl`,
-/// `state.json`, and `metrics.jsonl` into a single workspace revision digest.
-pub(crate) fn combine_revision(parts: &[Option<(usize, [u8; 64])>; 4]) -> [u8; 64] {
+/// `state.json`, `metrics.jsonl`, and optional `migrations.json` into a single revision digest.
+pub(crate) fn combine_revision(parts: &[Option<(usize, [u8; 64])>]) -> [u8; 64] {
     let mut digest = Sha512::new();
     for part in parts {
         match part {
@@ -137,5 +151,6 @@ pub(crate) fn revision(dir: &Path) -> Result<[u8; 64], String> {
         file_digest(&dir.join("log.jsonl"))?,
         file_digest(&dir.join("state.json"))?,
         file_digest(&dir.join("metrics.jsonl"))?,
+        file_digest(&dir.join("migrations.json"))?,
     ]))
 }

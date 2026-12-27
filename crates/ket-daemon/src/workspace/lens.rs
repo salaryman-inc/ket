@@ -155,7 +155,7 @@ fn project(
                 .or_default()
                 .insert(node.id.clone(), digest(&node.body));
             files.insert(rel.clone(), asset_bytes(node)?);
-        } else if node.kind != NodeKind::TauriCommand {
+        } else if !node.kind.is_polyglot_resource() {
             languages.insert(node.language.as_str());
         }
     }
@@ -168,7 +168,7 @@ fn project(
             let nodes = graph
                 .get_nodes_by_module(&module.module_name)
                 .into_iter()
-                .filter(|node| node.language == lang && node.kind != NodeKind::TauriCommand)
+                .filter(|node| node.language == lang && !node.kind.is_polyglot_resource())
                 .map(|node| (node.id.clone(), digest(&node.body)))
                 .collect();
             manifest.base_file_nodes.insert(rel.clone(), nodes);

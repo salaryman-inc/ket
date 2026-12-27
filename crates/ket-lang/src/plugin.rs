@@ -1,0 +1,666 @@
+//! Tier-2 External Language Plugin ABI (`ket.plugin/v1`) over sandboxed stdio JSON-RPC 2.0.
+//!
+//! Enforces mandatory `SHA-512` digest pinning before every invocation, copies verified bytes
+//! into an isolated scratch directory to eliminate TOCTOU tampering, executes the plugin inside
+//! Ket's OS-level sandbox (`sandbox.rs`), and supports lossless span-indexed projection (#39).
+
+use crate::python::python_interpreter_in;
+use crate::registry::{
+    verify_external_plugin_digest, BoundSymbol, ExternalLanguagePluginPin, LanguageAdapter,
+    LanguageBindRequest, LanguageBindResult, LanguageIngestOutput, PolyglotResourceLinkResult,
+};
+use crate::sandbox::{run_sandboxed_stdio_with_policy, SandboxPolicy};
+use ket_core::{
+    render_node_body, Assumption, Edge, GraphOp, ModuleName, NodeId, ProjectedModule,
+    SandboxTelemetry, SemanticGraph, SemanticNode, VerificationResult, VerificationTimings,
+    Witness, WitnessResult,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha512};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::Instant;
+
+/// Versioned stdio JSON-RPC protocol identifier required from Tier-2 plugins.
+pub const PLUGIN_PROTOCOL_VERSION: &str = "ket.plugin/v1";
+
+/// Handshake capabilities declared by a Tier-2 plugin via `plugin/capabilities`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalPluginCapabilities {
+    pub protocol: String,
+    pub id: String,
+    pub extensions: Vec<String>,
+    #[serde(default)]
+    pub span_indexed: bool,
+    #[serde(default)]
+    pub supports_verify: bool,
+    #[serde(default)]
+    pub supports_resources: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ParseFileResponse {
+    nodes: Vec<SemanticNode>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BindEditResponse {
+    ops: Vec<GraphOp>,
+    #[serde(default)]
+    assumes: Vec<Assumption>,
+    #[serde(default)]
+    bound_symbols: Vec<BoundSymbol>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VerifyResponse {
+    ok: bool,
+    #[serde(default)]
+    type_errors: Vec<String>,
+    #[serde(default)]
+    witness_results: Vec<WitnessResult>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ResourceEdgeEntry {
+    from: NodeId,
+    edge: Edge,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ResourceAssumptionEntry {
+    node_id: NodeId,
+    assumption: Assumption,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[allow(clippy::struct_field_names)]
+struct ExtractResourcesResponse {
+    #[serde(default)]
+    added_nodes: Vec<SemanticNode>,
+    #[serde(default)]
+    added_edges: Vec<ResourceEdgeEntry>,
+    #[serde(default)]
+    added_assumptions: Vec<ResourceAssumptionEntry>,
+}
+
+/// Tier-2 external language adapter communicating over versioned stdio JSON-RPC (`ket.plugin/v1`)
+/// inside Ket's fail-closed OS sandbox after mandatory `SHA-512` digest verification.
+#[derive(Debug)]
+pub struct ExternalPluginAdapter {
+    pin: ExternalLanguagePluginPin,
+    runtime: Option<String>,
+    runtime_args: Vec<String>,
+    sandbox_policy: SandboxPolicy,
+    capabilities: OnceLock<ExternalPluginCapabilities>,
+}
+
+impl ExternalPluginAdapter {
+    /// Construct a new Tier-2 plugin adapter after verifying the pinned `SHA-512` digest.
+    pub fn new(pin: ExternalLanguagePluginPin, policy: SandboxPolicy) -> Result<Self, String> {
+        if pin.id.trim().is_empty() {
+            return Err("External language plugin id must be non-empty".to_string());
+        }
+        if pin.extensions.is_empty() {
+            return Err(format!(
+                "External language plugin \"{}\" must declare at least one extension",
+                pin.id
+            ));
+        }
+        verify_external_plugin_digest(&pin)?;
+        Ok(Self {
+            pin,
+            runtime: None,
+            runtime_args: Vec::new(),
+            sandbox_policy: policy,
+            capabilities: OnceLock::new(),
+        })
+    }
+
+    /// Explicitly configure the runtime executable and leading arguments (e.g. `python3`, `node`).
+    pub fn with_runtime(mut self, runtime: impl Into<String>, args: Vec<String>) -> Self {
+        self.runtime = Some(runtime.into());
+        self.runtime_args = args;
+        self
+    }
+
+    /// Return the immutable `SHA-512` plugin pin.
+    pub const fn pin(&self) -> &ExternalLanguagePluginPin {
+        &self.pin
+    }
+
+    /// Query and validate the plugin's `ket.plugin/v1` capabilities handshake.
+    pub fn capabilities(&self) -> Result<ExternalPluginCapabilities, String> {
+        if let Some(caps) = self.capabilities.get() {
+            return Ok(caps.clone());
+        }
+        let (val, _) = self.invoke_rpc("plugin/capabilities", &json!({}), None)?;
+        let caps: ExternalPluginCapabilities = serde_json::from_value(val)
+            .map_err(|e| format!("Invalid plugin/capabilities response for {}: {e}", self.pin.id))?;
+        if caps.protocol != PLUGIN_PROTOCOL_VERSION {
+            return Err(format!(
+                "Unsupported plugin protocol \"{}\" for \"{}\" (expected \"{PLUGIN_PROTOCOL_VERSION}\")",
+                caps.protocol, self.pin.id
+            ));
+        }
+        let _ = self.capabilities.set(caps.clone());
+        Ok(caps)
+    }
+
+    fn verify_and_read_plugin_bytes(&self) -> Result<Vec<u8>, String> {
+        if self.pin.expected_sha512.len() != 128
+            || !self
+                .pin
+                .expected_sha512
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(format!(
+                "Plugin \"{}\" has missing or malformed SHA-512 pin (expected 128 hex chars)",
+                self.pin.id
+            ));
+        }
+        let path = Path::new(&self.pin.entry_path);
+        if !path.is_file() {
+            return Err(format!("Plugin entry not found: {}", self.pin.entry_path));
+        }
+        let bytes = fs::read(path).map_err(|e| format!("Read plugin {}: {e}", path.display()))?;
+        let actual = hex::encode(Sha512::digest(&bytes));
+        if !actual.eq_ignore_ascii_case(&self.pin.expected_sha512) {
+            return Err(format!(
+                "Plugin \"{}\" SHA-512 mismatch (possible tampering)",
+                self.pin.id
+            ));
+        }
+        Ok(bytes)
+    }
+
+    fn resolve_invocation(&self, staged_entry: &Path) -> (String, Vec<String>) {
+        let entry_str = staged_entry.to_string_lossy().into_owned();
+        if let Some(ref runtime) = self.runtime {
+            let mut args = self.runtime_args.clone();
+            args.push(entry_str);
+            return (runtime.clone(), args);
+        }
+        let ext = staged_entry
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        match ext.as_str() {
+            "py" => {
+                let root = staged_entry.parent().unwrap_or_else(|| Path::new("."));
+                let py = python_interpreter_in(root, None, staged_entry);
+                (py, vec!["-I".to_string(), entry_str])
+            }
+            "js" | "mjs" | "cjs" => ("node".to_string(), vec![entry_str]),
+            _ => (entry_str, self.runtime_args.clone()),
+        }
+    }
+
+    fn invoke_rpc(
+        &self,
+        method: &str,
+        params: &Value,
+        policy_override: Option<&SandboxPolicy>,
+    ) -> Result<(Value, SandboxTelemetry), String> {
+        let verified_bytes = self.verify_and_read_plugin_bytes()?;
+        let scratch = tempfile::tempdir()
+            .map_err(|e| format!("Failed to create plugin sandbox scratch dir: {e}"))?;
+        let orig_name = Path::new(&self.pin.entry_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("plugin_entry");
+        let staged_entry = scratch.path().join(orig_name);
+        fs::write(&staged_entry, &verified_bytes)
+            .map_err(|e| format!("Failed to stage verified plugin entry: {e}"))?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&staged_entry)
+                .map_err(|e| e.to_string())?
+                .permissions();
+            perms.set_mode(0o700);
+            fs::set_permissions(&staged_entry, perms).map_err(|e| e.to_string())?;
+        }
+
+        let (program, owned_args) = self.resolve_invocation(&staged_entry);
+        let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+        let policy = policy_override.unwrap_or(&self.sandbox_policy);
+
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": method,
+            "params": params,
+        });
+        let mut payload = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
+        payload.push(b'\n');
+
+        let output = run_sandboxed_stdio_with_policy(
+            &program,
+            &arg_refs,
+            scratch.path(),
+            &payload,
+            policy,
+        )
+        .map_err(|e| format!("Failed to launch external plugin \"{}\": {e}", self.pin.id))?;
+
+        if output.timed_out {
+            return Err(format!(
+                "External plugin \"{}\" timed out on {method}: {}",
+                self.pin.id, output.status_desc
+            ));
+        }
+        if !output.telemetry.violations.is_empty() {
+            return Err(format!(
+                "External plugin \"{}\" sandbox violation on {method}: {:?} ({})",
+                self.pin.id,
+                output.telemetry.violations,
+                output.stderr.trim()
+            ));
+        }
+        if !output.success {
+            return Err(format!(
+                "External plugin \"{}\" failed on {method} ({}): {}",
+                self.pin.id,
+                output.status_desc,
+                output.stderr.trim()
+            ));
+        }
+
+        let line = output
+            .stdout
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .ok_or_else(|| {
+                format!(
+                    "External plugin \"{}\" produced empty stdout for {method} (stderr: {})",
+                    self.pin.id,
+                    output.stderr.trim()
+                )
+            })?;
+        let resp: Value = serde_json::from_str(line).map_err(|e| {
+            format!(
+                "External plugin \"{}\" returned malformed JSON-RPC for {method}: {e}",
+                self.pin.id
+            )
+        })?;
+        if resp.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+            return Err(format!(
+                "External plugin \"{}\" returned non-2.0 JSON-RPC envelope for {method}",
+                self.pin.id
+            ));
+        }
+        if let Some(err) = resp.get("error").filter(|v| !v.is_null()) {
+            let msg = err
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("plugin RPC error");
+            return Err(format!(
+                "External plugin \"{}\" rejected {method}: {msg}",
+                self.pin.id
+            ));
+        }
+        let result = resp
+            .get("result")
+            .cloned()
+            .ok_or_else(|| {
+                format!(
+                    "External plugin \"{}\" omitted result field for {method}",
+                    self.pin.id
+                )
+            })?;
+        Ok((result, output.telemetry))
+    }
+}
+
+fn rel_posix(root: &Path, abs: &Path) -> String {
+    abs.strip_prefix(root)
+        .unwrap_or(abs)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+fn file_to_plugin_module(root: &Path, abs: &Path, extensions: &[String]) -> ModuleName {
+    let rel = rel_posix(root, abs);
+    let mut stripped = rel.as_str();
+    for ext in extensions {
+        let dot_ext = if ext.starts_with('.') {
+            ext.clone()
+        } else {
+            format!(".{ext}")
+        };
+        if let Some(s) = stripped.strip_suffix(&dot_ext) {
+            stripped = s;
+            break;
+        }
+    }
+    stripped
+        .strip_prefix("src/")
+        .unwrap_or(stripped)
+        .replace('/', "__")
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+impl LanguageAdapter for ExternalPluginAdapter {
+    fn id(&self) -> &str {
+        &self.pin.id
+    }
+
+    fn extensions(&self) -> Vec<&str> {
+        self.pin.extensions.iter().map(String::as_str).collect()
+    }
+
+    fn ingest(&self, source_dir: &Path) -> Result<LanguageIngestOutput, String> {
+        crate::registry::ingest_adapter(self, source_dir)
+    }
+
+    fn ingest_files(
+        &self,
+        source_dir: &Path,
+        files: &[PathBuf],
+    ) -> Result<LanguageIngestOutput, String> {
+        let _caps = self.capabilities()?;
+        let mut nodes = Vec::new();
+        let mut total_edges = 0usize;
+        let mut modules = BTreeSet::new();
+
+        for abs in files {
+            let rel = rel_posix(source_dir, abs);
+            let module = file_to_plugin_module(source_dir, abs, &self.pin.extensions);
+            let source = fs::read_to_string(abs).map_err(|e| e.to_string())?;
+            let (res_val, _) = self.invoke_rpc(
+                "plugin/parse_file",
+                &json!({
+                    "filePath": rel,
+                    "module": module,
+                    "source": source,
+                }),
+                None,
+            )?;
+            let parsed: ParseFileResponse = serde_json::from_value(res_val).map_err(|e| {
+                format!(
+                    "Invalid plugin/parse_file response from \"{}\": {e}",
+                    self.pin.id
+                )
+            })?;
+            for mut node in parsed.nodes {
+                if node.language.is_empty() {
+                    node.language.clone_from(&self.pin.id);
+                }
+                if node.file_path.is_none() {
+                    node.file_path = Some(rel.clone());
+                }
+                if node.module.is_empty() {
+                    node.module.clone_from(&module);
+                }
+                modules.insert(node.module.clone());
+                total_edges += node.edges.len();
+                nodes.push(node);
+            }
+        }
+
+        let graph = SemanticGraph::new(nodes).with_project_root(source_dir);
+        Ok(LanguageIngestOutput {
+            nodes_extracted: graph.nodes.len(),
+            graph,
+            files_ingested: files.len(),
+            assets_ingested: 0,
+            edges_resolved: total_edges,
+            modules: modules.into_iter().collect(),
+        })
+    }
+
+    fn bind_edit(
+        &self,
+        graph: &SemanticGraph,
+        input: &LanguageBindRequest,
+    ) -> Result<LanguageBindResult, String> {
+        let _caps = self.capabilities()?;
+        let context_nodes: Vec<&SemanticNode> = graph
+            .nodes
+            .values()
+            .filter(|n| {
+                n.language == self.pin.id
+                    || n.module == input.module
+                    || input.target_node_id.as_deref() == Some(n.id.as_str())
+                    || n.kind.is_polyglot_resource()
+            })
+            .collect();
+        let (res_val, _) = self.invoke_rpc(
+            "plugin/bind_edit",
+            &json!({
+                "module": input.module,
+                "code": input.code,
+                "targetNodeId": input.target_node_id,
+                "behaviorTags": input.behavior_tags,
+                "nodes": context_nodes,
+            }),
+            None,
+        )?;
+        let bound: BindEditResponse = serde_json::from_value(res_val).map_err(|e| {
+            format!(
+                "Invalid plugin/bind_edit response from \"{}\": {e}",
+                self.pin.id
+            )
+        })?;
+        Ok(LanguageBindResult {
+            ops: bound.ops,
+            assumes: bound.assumes,
+            bound_symbols: bound.bound_symbols,
+        })
+    }
+
+    fn project(&self, graph: &SemanticGraph) -> Result<Vec<ProjectedModule>, String> {
+        let modules: BTreeSet<ModuleName> = graph.get_modules().into_iter().collect();
+        self.project_modules(graph, &modules)
+    }
+
+    fn project_modules(
+        &self,
+        graph: &SemanticGraph,
+        modules: &BTreeSet<ModuleName>,
+    ) -> Result<Vec<ProjectedModule>, String> {
+        let _caps = self.capabilities()?;
+        let mut out = Vec::new();
+        for module in modules {
+            let mut mod_nodes: Vec<&SemanticNode> = graph
+                .get_nodes_by_module(module)
+                .into_iter()
+                .filter(|n| n.language == self.pin.id && !n.kind.is_polyglot_resource())
+                .collect();
+            if mod_nodes.is_empty() {
+                continue;
+            }
+            mod_nodes = graph.order_module_nodes(&mod_nodes);
+            let default_ext = self
+                .pin
+                .extensions
+                .first()
+                .map_or(".txt", String::as_str);
+            let file_path = mod_nodes
+                .iter()
+                .find_map(|n| n.file_path.clone())
+                .unwrap_or_else(|| format!("{module}{default_ext}"));
+            let mut rendered_bodies = BTreeMap::new();
+            for n in &mod_nodes {
+                rendered_bodies.insert(n.id.clone(), render_node_body(n, graph)?);
+            }
+            let (res_val, _) = self.invoke_rpc(
+                "plugin/project_file",
+                &json!({
+                    "module": module,
+                    "filePath": file_path,
+                    "nodes": mod_nodes,
+                    "renderedBodies": rendered_bodies,
+                }),
+                None,
+            )?;
+            let projected: ProjectedModule = serde_json::from_value(res_val).map_err(|e| {
+                format!(
+                    "Invalid plugin/project_file response from \"{}\": {e}",
+                    self.pin.id
+                )
+            })?;
+            out.push(projected);
+        }
+        Ok(out)
+    }
+
+    fn export_to_dir(&self, graph: &SemanticGraph, out_dir: &Path) -> Result<Vec<String>, String> {
+        fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
+        let mut written = Vec::new();
+        for m in self.project(graph)? {
+            let dest =
+                crate::files::output_path(out_dir, m.file_path.as_deref().unwrap_or(&m.file_name))?;
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            fs::write(&dest, m.code).map_err(|e| e.to_string())?;
+            written.push(dest.to_string_lossy().into_owned());
+        }
+        Ok(written)
+    }
+
+    fn verify(
+        &self,
+        graph: &SemanticGraph,
+        witnesses: &[Witness],
+    ) -> Result<VerificationResult, String> {
+        self.verify_with_sandbox(graph, witnesses, &self.sandbox_policy)
+    }
+
+    fn verify_with_sandbox(
+        &self,
+        graph: &SemanticGraph,
+        witnesses: &[Witness],
+        policy: &SandboxPolicy,
+    ) -> Result<VerificationResult, String> {
+        let t0 = Instant::now();
+        let projected = self.project(graph)?;
+        let proj_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if projected.is_empty() {
+            return Ok(VerificationResult {
+                ok: true,
+                type_errors: vec![],
+                witness_results: vec![],
+                timings: VerificationTimings {
+                    projection_ms: proj_ms,
+                    total_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    ..VerificationTimings::default()
+                },
+                sandbox: None,
+            });
+        }
+        let files: Vec<Value> = projected
+            .iter()
+            .map(|m| {
+                json!({
+                    "moduleName": m.module_name,
+                    "filePath": m.file_path.as_deref().unwrap_or(&m.file_name),
+                    "code": m.code,
+                })
+            })
+            .collect();
+        let t_check = Instant::now();
+        let (res_val, telemetry) = self.invoke_rpc(
+            "plugin/verify",
+            &json!({
+                "files": files,
+                "witnesses": witnesses,
+            }),
+            Some(policy),
+        )?;
+        let verify_ms = t_check.elapsed().as_secs_f64() * 1000.0;
+        let parsed: VerifyResponse = serde_json::from_value(res_val).map_err(|e| {
+            format!(
+                "Invalid plugin/verify response from \"{}\": {e}",
+                self.pin.id
+            )
+        })?;
+        let witness_results: Vec<WitnessResult> = parsed
+            .witness_results
+            .into_iter()
+            .map(|mut wr| {
+                if wr.sandbox.is_none() {
+                    wr.sandbox = Some(telemetry.clone());
+                }
+                wr
+            })
+            .collect();
+        let ok = parsed.ok
+            && parsed.type_errors.is_empty()
+            && witness_results.iter().all(|w| w.passed);
+        Ok(VerificationResult {
+            ok,
+            type_errors: parsed.type_errors,
+            witness_results,
+            timings: VerificationTimings {
+                projection_ms: proj_ms,
+                typecheck_ms: verify_ms,
+                witnesses_ms: 0.0,
+                total_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                ..VerificationTimings::default()
+            },
+            sandbox: Some(telemetry),
+        })
+    }
+
+    fn extract_resources(&self, graph: &SemanticGraph) -> PolyglotResourceLinkResult {
+        let Ok(caps) = self.capabilities() else {
+            return PolyglotResourceLinkResult::default();
+        };
+        if !caps.supports_resources {
+            return PolyglotResourceLinkResult::default();
+        }
+        let nodes: Vec<&SemanticNode> = graph
+            .nodes
+            .values()
+            .filter(|n| n.language == self.pin.id || n.kind.is_polyglot_resource())
+            .collect();
+        let Ok((res_val, _)) = self.invoke_rpc(
+            "plugin/extract_resources",
+            &json!({ "nodes": nodes }),
+            None,
+        ) else {
+            return PolyglotResourceLinkResult::default();
+        };
+        let Ok(parsed) = serde_json::from_value::<ExtractResourcesResponse>(res_val) else {
+            return PolyglotResourceLinkResult::default();
+        };
+        PolyglotResourceLinkResult {
+            added_nodes: parsed.added_nodes,
+            added_edges: parsed
+                .added_edges
+                .into_iter()
+                .map(|e| (e.from, e.edge))
+                .collect(),
+            added_assumptions: parsed
+                .added_assumptions
+                .into_iter()
+                .map(|a| (a.node_id, a.assumption))
+                .collect(),
+        }
+    }
+}

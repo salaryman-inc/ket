@@ -40,6 +40,7 @@ pub fn asset_node(relative: &str, bytes: &[u8]) -> SemanticNode {
         external_imports: vec![],
         symbol_spans: vec![],
         span_indexed: true,
+        assumptions: vec![],
     }
 }
 

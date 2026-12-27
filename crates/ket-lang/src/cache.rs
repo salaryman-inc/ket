@@ -1543,7 +1543,7 @@ pub fn witness_subgraph_nodes(
             .filter(|n| {
                 !matches!(n.kind, NodeKind::Asset)
                     && langs.is_none_or(|ls| {
-                        ls.contains(&n.language.as_str()) || n.kind == NodeKind::TauriCommand
+                        ls.contains(&n.language.as_str()) || n.kind.is_polyglot_resource()
                     })
             })
             .map(|n| n.id.clone())
@@ -1614,7 +1614,7 @@ pub fn full_language_subgraph_digest(
     let mut ids = BTreeSet::new();
     let mut has_net = false;
     for node in graph.nodes.values() {
-        let matched = if node.kind == NodeKind::TauriCommand {
+        let matched = if node.kind.is_polyglot_resource() {
             include_tauri
         } else {
             node.kind != NodeKind::Asset && langs.contains(&node.language.as_str())
@@ -1656,7 +1656,7 @@ pub fn dirty_cone_for_langs(
             let Some(node) = node_opt else {
                 return true;
             };
-            if node.kind == NodeKind::TauriCommand {
+            if node.kind.is_polyglot_resource() {
                 include_tauri
             } else {
                 node.kind != NodeKind::Asset && langs.contains(&node.language.as_str())
@@ -1679,7 +1679,7 @@ pub fn changed_touches_langs_or_assets(
             .chain(candidate.get_node(id))
             .any(|node| match node.kind {
                 NodeKind::Asset => true,
-                NodeKind::TauriCommand => include_tauri,
+                ref k if k.is_polyglot_resource() => include_tauri,
                 _ => langs.contains(&node.language.as_str()),
             })
     })
@@ -1920,6 +1920,7 @@ mod tests {
                 binding_mode: SpanBindingMode::Direct,
             }],
             span_indexed: true,
+            assumptions: vec![],
         };
         let caller = SemanticNode {
             id: "caller".into(),
@@ -1964,6 +1965,7 @@ mod tests {
                 },
             ],
             span_indexed: true,
+            assumptions: vec![],
         };
         let g1 = SemanticGraph::new([leaf.clone(), caller.clone()]);
         let w = Witness {

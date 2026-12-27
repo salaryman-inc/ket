@@ -43,16 +43,26 @@ pub struct LanguageBindResult {
     pub bound_symbols: Vec<BoundSymbol>,
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PolyglotResourceLinkResult {
     pub added_nodes: Vec<SemanticNode>,
     pub added_edges: Vec<(NodeId, Edge)>,
     pub added_assumptions: Vec<(NodeId, Assumption)>,
 }
 
+/// Summary returned by incremental polyglot resource re-linking.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IncrementalRelinkReport {
+    pub updated_resource_ids: Vec<NodeId>,
+    pub removed_resource_ids: Vec<NodeId>,
+    pub relinked_node_ids: Vec<NodeId>,
+}
+
 pub trait LanguageAdapter: Send + Sync {
-    fn id(&self) -> &'static str;
-    fn extensions(&self) -> &'static [&'static str];
+    fn id(&self) -> &str;
+    fn extensions(&self) -> Vec<&str>;
 
     fn ingest(&self, source_dir: &Path) -> Result<LanguageIngestOutput, String>;
     /// The registry provides the prefiltered source paths for adapters that support it.
@@ -115,6 +125,14 @@ pub struct ExternalLanguagePluginPin {
 }
 
 pub fn verify_external_plugin_digest(pin: &ExternalLanguagePluginPin) -> Result<String, String> {
+    if pin.expected_sha512.len() != 128
+        || !pin.expected_sha512.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(format!(
+            "Plugin \"{}\" has missing or malformed SHA-512 pin (expected 128 hex chars)",
+            pin.id
+        ));
+    }
     let p = Path::new(&pin.entry_path);
     if !p.exists() {
         return Err(format!("Plugin entry not found: {}", pin.entry_path));
@@ -123,7 +141,7 @@ pub fn verify_external_plugin_digest(pin: &ExternalLanguagePluginPin) -> Result<
     let mut h = Sha512::new();
     h.update(&bytes);
     let actual = hex::encode(h.finalize());
-    if actual != pin.expected_sha512 {
+    if !actual.eq_ignore_ascii_case(&pin.expected_sha512) {
         return Err(format!(
             "Plugin \"{}\" SHA-512 mismatch (possible tampering)",
             pin.id
@@ -193,6 +211,54 @@ impl LanguageRegistry {
         for ext in extensions {
             self.ext_to_lang.insert(ext.to_ascii_lowercase(), id.to_string());
         }
+    }
+
+    /// Register a `SHA-512`-pinned Tier-2 external language plugin after verifying its digest.
+    pub fn register_external_plugin(
+        &mut self,
+        pin: ExternalLanguagePluginPin,
+        policy: crate::SandboxPolicy,
+    ) -> Result<(), String> {
+        let adapter = Arc::new(crate::ExternalPluginAdapter::new(pin.clone(), policy)?);
+        let id = pin.id;
+        let exts = pin.extensions;
+        self.factories
+            .insert(id.clone(), Box::new(move || adapter.clone()));
+        for ext in exts {
+            let normalized = if ext.starts_with('.') {
+                ext.to_ascii_lowercase()
+            } else {
+                format!(".{}", ext.to_ascii_lowercase())
+            };
+            self.ext_to_lang.insert(normalized, id.clone());
+        }
+        Ok(())
+    }
+
+    /// Register a `SHA-512`-pinned Tier-2 external language plugin with an explicit runtime command.
+    pub fn register_external_plugin_with_runtime(
+        &mut self,
+        pin: ExternalLanguagePluginPin,
+        runtime: impl Into<String>,
+        args: Vec<String>,
+        policy: crate::SandboxPolicy,
+    ) -> Result<(), String> {
+        let adapter = Arc::new(
+            crate::ExternalPluginAdapter::new(pin.clone(), policy)?.with_runtime(runtime, args),
+        );
+        let id = pin.id;
+        let exts = pin.extensions;
+        self.factories
+            .insert(id.clone(), Box::new(move || adapter.clone()));
+        for ext in exts {
+            let normalized = if ext.starts_with('.') {
+                ext.to_ascii_lowercase()
+            } else {
+                format!(".{}", ext.to_ascii_lowercase())
+            };
+            self.ext_to_lang.insert(normalized, id.clone());
+        }
+        Ok(())
     }
 
     pub fn register_resource_linker<F>(&mut self, linker: F)
@@ -265,6 +331,9 @@ impl LanguageRegistry {
                     *edges_resolved += 1;
                 }
             }
+            for (node_id, assumption) in res.added_assumptions {
+                graph.add_assumption(&node_id, assumption);
+            }
         }
 
         let files = crate::project_files(root_dir)?;
@@ -324,6 +393,139 @@ impl LanguageRegistry {
         })
     }
 
+    /// Incrementally re-link cross-language resources, edges, and assumptions after a patch
+    /// modifies `touched_ids`.
+    ///
+    /// Updates provider-derived resource contracts (adding new resources, updating changed
+    /// contracts, removing orphaned ones) and refreshes edges + `Assumption::Contract`s ONLY
+    /// on nodes in `touched_ids` (plus newly-added resources for previously unlinked consumers),
+    /// leaving untouched stale consumers' stored assumptions intact so contract drift surfaces
+    /// immediately as a `CausalConflict`.
+    pub fn relink_incremental(
+        &self,
+        graph: &mut SemanticGraph,
+        touched_ids: &BTreeSet<NodeId>,
+    ) -> IncrementalRelinkReport {
+        if touched_ids.is_empty() {
+            return IncrementalRelinkReport::default();
+        }
+        let mut desired_resources: BTreeMap<NodeId, SemanticNode> = BTreeMap::new();
+        let mut desired_edges: BTreeMap<NodeId, Vec<Edge>> = BTreeMap::new();
+        let mut desired_assumptions: BTreeMap<NodeId, Vec<Assumption>> = BTreeMap::new();
+
+        let loaded_adapters: Vec<Arc<dyn LanguageAdapter>> =
+            self.loaded.read().unwrap().values().cloned().collect();
+        let mut results = Vec::new();
+        for adapter in &loaded_adapters {
+            results.push(adapter.extract_resources(graph));
+        }
+        for linker in &self.resource_linkers {
+            results.push(linker(graph));
+        }
+
+        for res in results {
+            for n in res.added_nodes {
+                desired_resources.insert(n.id.clone(), n);
+            }
+            for (from, edge) in res.added_edges {
+                let list = desired_edges.entry(from).or_default();
+                if !list.iter().any(|e| e.to == edge.to && e.kind == edge.kind) {
+                    list.push(edge);
+                }
+            }
+            for (node_id, assumption) in res.added_assumptions {
+                let list = desired_assumptions.entry(node_id).or_default();
+                if !list.contains(&assumption) {
+                    list.push(assumption);
+                }
+            }
+        }
+
+        let mut report = IncrementalRelinkReport::default();
+        let mut newly_added_resources = BTreeSet::new();
+
+        for (rid, fresh_res) in &desired_resources {
+            match graph.get_node(rid) {
+                None => {
+                    graph.upsert_node(fresh_res.clone());
+                    report.updated_resource_ids.push(rid.clone());
+                    newly_added_resources.insert(rid.clone());
+                }
+                Some(existing) => {
+                    if existing.contract != fresh_res.contract
+                        || existing.body != fresh_res.body
+                        || existing.name != fresh_res.name
+                        || existing.edges != fresh_res.edges
+                    {
+                        graph.upsert_node(fresh_res.clone());
+                        report.updated_resource_ids.push(rid.clone());
+                    }
+                }
+            }
+        }
+
+        let existing_resource_ids: Vec<NodeId> = graph
+            .nodes
+            .values()
+            .filter(|n| n.kind.is_polyglot_resource())
+            .map(|n| n.id.clone())
+            .collect();
+        for rid in existing_resource_ids {
+            if !desired_resources.contains_key(&rid) {
+                graph.remove_node(&rid);
+                report.removed_resource_ids.push(rid);
+            }
+        }
+
+        for nid in touched_ids {
+            let Some(node) = graph.get_node(nid) else {
+                continue;
+            };
+            if node.kind.is_polyglot_resource() {
+                continue;
+            }
+            let new_edges = desired_edges.get(nid).cloned().unwrap_or_default();
+            let new_assumes = desired_assumptions.get(nid).cloned().unwrap_or_default();
+            let edge_changed = graph.replace_resource_edges(nid, new_edges);
+            let assume_changed = graph.replace_assumptions(nid, new_assumes);
+            if edge_changed || assume_changed {
+                report.relinked_node_ids.push(nid.clone());
+            }
+        }
+
+        if !newly_added_resources.is_empty() {
+            for (consumer_id, edges) in &desired_edges {
+                if touched_ids.contains(consumer_id) {
+                    continue;
+                }
+                for edge in edges {
+                    if newly_added_resources.contains(&edge.to) {
+                        graph.add_edge(consumer_id, edge.clone());
+                    }
+                }
+            }
+            for (consumer_id, assumes) in &desired_assumptions {
+                if touched_ids.contains(consumer_id) {
+                    continue;
+                }
+                for assumption in assumes {
+                    let targets_new = match assumption {
+                        Assumption::Contract { node_id, .. }
+                        | Assumption::BehaviorTag { node_id, .. } => {
+                            newly_added_resources.contains(node_id)
+                        }
+                        Assumption::Query { .. } => false,
+                    };
+                    if targets_new {
+                        graph.add_assumption(consumer_id, assumption.clone());
+                    }
+                }
+            }
+        }
+
+        report
+    }
+
     pub fn export_polyglot_graph(
         &self,
         graph: &SemanticGraph,
@@ -331,7 +533,7 @@ impl LanguageRegistry {
     ) -> Result<Vec<String>, String> {
         let mut present_langs = BTreeSet::new();
         for node in graph.nodes.values() {
-            if !matches!(node.kind, NodeKind::Asset | NodeKind::TauriCommand) {
+            if node.kind != NodeKind::Asset && !node.kind.is_polyglot_resource() {
                 present_langs.insert(node.language.clone());
             }
         }
@@ -372,7 +574,7 @@ impl LanguageRegistry {
         let mut touched_langs = BTreeSet::new();
         for module in &dirty_mods {
             for node in next.get_nodes_by_module(module) {
-                if !matches!(node.kind, NodeKind::Asset | NodeKind::TauriCommand) {
+                if node.kind != NodeKind::Asset && !node.kind.is_polyglot_resource() {
                     touched_langs.insert(node.language.clone());
                 }
             }
@@ -423,7 +625,7 @@ impl LanguageRegistry {
     ) -> Result<VerificationResult, String> {
         let mut present_langs = BTreeSet::new();
         for node in graph.nodes.values() {
-            if !matches!(node.kind, NodeKind::Asset | NodeKind::TauriCommand) {
+            if node.kind != NodeKind::Asset && !node.kind.is_polyglot_resource() {
                 present_langs.insert(node.language.clone());
             }
         }

@@ -14,9 +14,10 @@ use crate::object_store::{
 use crate::transaction::{bytes_digest, combine_revision, file_digest, revision, Transaction};
 use crate::write_atomic;
 use ket_core::{
-    apply_patch_set, ActorType, Assumption, CausalPatch, EdgeKind, EnvironmentManager,
-    EnvironmentState, FinalityController, FrontierId, GraphOp, KetRepo, LandingAuthorization,
-    MetricsTracker, NarrativeEntry, NarrativeLedger, NodeId, PatchId, PersistedEnvState,
+    apply_patch_set, hash_body, ActorType, Assumption, BilingualMigrationTracker, BilingualNode,
+    CausalPatch, DataWitness, EdgeKind, EnvironmentManager, EnvironmentState, FinalityController,
+    FrontierId, GraphOp, KetRepo, LandingAuthorization, MetricsTracker, MigrationStatus,
+    NarrativeEntry, NarrativeLedger, NodeId, NodeKind, PatchId, PersistedEnvState,
     PreviewDeployStatus, PreviewEnvironment, Principal, SemanticGraph, SolveReport,
     VerificationResult, VerificationTimings, Witness,
 };
@@ -36,9 +37,10 @@ use ket_lang::cache::{
 };
 use ket_lang::suites::TestPolicy;
 use ket_lang::{
-    create_default_language_registry, is_graph_typecheck_cached_clean,
-    unsafe_unsandboxed_env_enabled, LanguageBindRequest, LanguageRegistry, SandboxPolicy,
-    VerificationCache, VerificationCacheConfig, WarmVerificationPool,
+    asset_node, create_default_language_registry, is_graph_typecheck_cached_clean,
+    unsafe_unsandboxed_env_enabled, ExternalLanguagePluginPin, IncrementalRelinkReport,
+    LanguageBindRequest, LanguageBindResult, LanguageRegistry, SandboxPolicy, VerificationCache,
+    VerificationCacheConfig, WarmVerificationPool,
 };
 pub use probes::{finality_events, run_probe_worker, use_probe_process};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -86,6 +88,8 @@ pub struct PersistedKetConfig {
     pub key_id: Option<String>,
     #[serde(default)]
     pub policy_model_version: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_plugins: Vec<ExternalLanguagePluginPin>,
 }
 
 impl PersistedKetConfig {
@@ -828,6 +832,8 @@ pub struct KetWorkspaceServer {
     pub startup_timings: StartupTimings,
     pub finality: FinalityController,
     pub tests: TestPolicy,
+    pub migrations: BilingualMigrationTracker,
+    pub external_plugins: Vec<ExternalLanguagePluginPin>,
     wake_probes: Cell<bool>,
     pub excised_patch_ids: BTreeSet<String>,
     pub narrative: NarrativeLedger,
@@ -879,7 +885,7 @@ impl KetWorkspaceServer {
         let total_start = Instant::now();
         let mut timings = StartupTimings::default();
         let ket_dir = store_root.join(".ket");
-        let registry = create_default_language_registry();
+        let mut registry = create_default_language_registry();
         let object_store = ContentObjectStore::open(&store_root)?;
 
         let state_start = Instant::now();
@@ -894,6 +900,11 @@ impl KetWorkspaceServer {
                     return Err("Invalid keyId in .ket/config.json".into());
                 }
             }
+            for pin in &cfg.external_plugins {
+                let policy = SandboxPolicy::default()
+                    .with_unsafe_allow_unsandboxed(unsafe_unsandboxed_env_enabled());
+                registry.register_external_plugin(pin.clone(), policy)?;
+            }
             Some(cfg)
         } else {
             None
@@ -907,6 +918,13 @@ impl KetWorkspaceServer {
         } else {
             None
         };
+        let migrations_path = ket_dir.join("migrations.json");
+        let migrations_bytes = read_optional_bytes(&migrations_path)?;
+        let migrations: BilingualMigrationTracker = if let Some(raw) = migrations_bytes.as_deref() {
+            schema::decode(raw).map_err(|e| format!("{}: {e}", migrations_path.display()))?
+        } else {
+            BilingualMigrationTracker::default()
+        };
         let (metric_events, metrics_bytes) =
             read_json_lines_with_bytes(&ket_dir.join("metrics.jsonl"))?;
         let metrics = MetricsTracker {
@@ -918,6 +936,7 @@ impl KetWorkspaceServer {
         let config_rev = config_bytes.as_deref().map(bytes_digest);
         let state_rev = state_bytes.as_deref().map(bytes_digest);
         let metrics_rev = metrics_bytes.as_deref().map(bytes_digest);
+        let migrations_rev = migrations_bytes.as_deref().map(bytes_digest);
         timings.revision_us = elapsed_us(rev_start);
 
         let cp_start = Instant::now();
@@ -1032,7 +1051,13 @@ impl KetWorkspaceServer {
         };
 
         let rev_combine_start = Instant::now();
-        let disk_rev = combine_revision(&[config_rev, log_rev, state_rev, metrics_rev]);
+        let disk_rev = combine_revision(&[
+            config_rev,
+            log_rev,
+            state_rev,
+            metrics_rev,
+            migrations_rev,
+        ]);
         timings.revision_us += elapsed_us(rev_combine_start);
 
         let repo = KetRepo::new(genesis_graph.clone(), vec![]);
@@ -1068,6 +1093,8 @@ impl KetWorkspaceServer {
             startup_timings: StartupTimings::default(),
             finality: FinalityController::default(),
             tests: TestPolicy::default(),
+            migrations,
+            external_plugins: Vec::new(),
             wake_probes: Cell::new(false),
             excised_patch_ids: BTreeSet::new(),
             narrative: NarrativeLedger::default(),
@@ -1457,11 +1484,80 @@ impl KetWorkspaceServer {
             override_allow_network: None,
             unsafe_unsandboxed: self.unsafe_unsandboxed_witnesses,
         };
-        Ok(self
+        let mut report = self
             .repo
             .solve_with_context(Some(&|repo, graph, witnesses, patches| {
                 checks.verify(repo, graph, witnesses, patches)
-            })))
+            }));
+        if !report.advanced_patch_ids.is_empty() {
+            let _ = self.relink_after_patch_ids(&report.advanced_patch_ids);
+            report
+                .active_causal_conflicts
+                .clone_from(&self.repo.active_causal_conflicts);
+        }
+        Ok(report)
+    }
+
+    fn relink_after_patch_ids(&mut self, patch_ids: &[PatchId]) -> IncrementalRelinkReport {
+        let mut touched_ids: BTreeSet<NodeId> = BTreeSet::new();
+        for pid in patch_ids {
+            if let Some(patch) = self.repo.landed_patches.iter().rfind(|lp| lp.id == *pid) {
+                for op in &patch.mutates {
+                    touched_ids.insert(op.target_node_id().to_string());
+                }
+            }
+        }
+        let relink = self
+            .registry
+            .relink_incremental(&mut self.repo.graph, &touched_ids);
+        for nid in &touched_ids {
+            if let Some(node) = self.repo.graph.get_node(nid) {
+                self.migrations
+                    .on_source_node_mutated(nid, &hash_body(&node.body));
+            }
+        }
+        let fid = self.repo.frontier_id();
+        self.repo
+            .frontier_snapshots
+            .insert(fid, self.repo.graph.clone());
+
+        let stale_conflicts = self
+            .repo
+            .graph
+            .collect_stale_assumption_conflicts(patch_ids);
+        self.repo
+            .active_causal_conflicts
+            .retain(|c| !c.patch_id.starts_with("stale_consumer:"));
+        self.repo.active_causal_conflicts.extend(stale_conflicts);
+        relink
+    }
+
+    fn bind_asset_edit(
+        graph: &SemanticGraph,
+        target_node_id: Option<&str>,
+        module: &str,
+        code: &str,
+    ) -> LanguageBindResult {
+        if let Some(tid) = target_node_id {
+            if graph.get_node(tid).is_some_and(|n| n.kind == NodeKind::Asset) {
+                return LanguageBindResult {
+                    ops: vec![GraphOp::MutateBody {
+                        node_id: tid.to_string(),
+                        new_body: code.to_string(),
+                        new_edges: vec![],
+                        new_symbol_spans: Some(vec![]),
+                    }],
+                    assumes: vec![],
+                    bound_symbols: vec![],
+                };
+            }
+        }
+        let node = asset_node(module, code.as_bytes());
+        LanguageBindResult {
+            ops: vec![GraphOp::AddNode { node }],
+            assumes: vec![],
+            bound_symbols: vec![],
+        }
     }
 
     fn commit_advanced_patches(
@@ -2197,6 +2293,7 @@ impl KetWorkspaceServer {
             tests: self.tests.clone(),
             key_id: self.key_id.clone(),
             policy_model_version: 1,
+            external_plugins: self.external_plugins.clone(),
         };
         let mut env_state = self.envs.export_persisted_state();
         env_state
@@ -2221,19 +2318,29 @@ impl KetWorkspaceServer {
             metrics.push_str(&schema::encode(ev)?);
             metrics.push('\n');
         }
+        let migrations_path = ket_dir.join("migrations.json");
+        let migrations_encoded =
+            if !self.migrations.nodes.is_empty() || migrations_path.exists() {
+                Some(schema::encode(&self.migrations)?)
+            } else {
+                None
+            };
         let tx = Transaction {
             config: schema::encode(&cfg)?,
             state: schema::encode(&state)?,
             log: self.log.encode()?,
             metrics,
+            migrations: migrations_encoded,
         };
         tx.commit(&ket_dir)?;
         let log_digest = bytes_digest(tx.log.as_bytes());
+        let mig_digest = tx.migrations.as_deref().map(|s| bytes_digest(s.as_bytes()));
         self.disk_revision.set(Some(combine_revision(&[
             Some(bytes_digest(tx.config.as_bytes())),
             Some(log_digest),
             Some(bytes_digest(tx.state.as_bytes())),
             Some(bytes_digest(tx.metrics.as_bytes())),
+            mig_digest,
         ])));
         self.last_persisted_log.replace(Some(PersistedLogDigest {
             entry_count: self.log.entries.len(),
@@ -2339,6 +2446,7 @@ impl KetWorkspaceServer {
         }
         *self.deploy_webhook_urls.lock().unwrap() = cfg.deploy_webhook_urls;
         self.tests = cfg.tests;
+        self.external_plugins = cfg.external_plugins;
     }
 
     fn apply_persisted_state(&mut self, st: WorkspaceState) -> Result<(), String> {
@@ -2573,9 +2681,20 @@ impl KetWorkspaceServer {
             for id in &tips {
                 let patch = patches.next().filter(|patch| &patch.id == id)
                     .ok_or_else(|| format!("Mismatched log batch at {next}"))?;
+                let touched_ids: BTreeSet<NodeId> = patch
+                    .mutates
+                    .iter()
+                    .map(|op| op.target_node_id().to_string())
+                    .collect();
                 self.repo.frontier_index = base;
                 self.repo.replay_committed_patch(patch.clone())?;
+                self.registry
+                    .relink_incremental(&mut self.repo.graph, &touched_ids);
             }
+            let fid = self.repo.frontier_id();
+            self.repo
+                .frontier_snapshots
+                .insert(fid, self.repo.graph.clone());
             self.repo.frontier_tips.insert(next, tips);
         }
         Ok(())
@@ -2612,6 +2731,10 @@ impl KetWorkspaceServer {
             json!({ "name": "ket_promote", "description": "Promote an environment or approved preview to staging/prod" }),
             json!({ "name": "ket_excise_actor", "description": "Excise a compromised actor via transitive causal taint tracing" }),
             json!({ "name": "ket_metrics", "description": "Return dogfood telemetry summary" }),
+            json!({ "name": "ket_migration_register", "description": "Register a node or module bilingual migration pair (old -> new)" }),
+            json!({ "name": "ket_migration_verify", "description": "Run or record differential equivalence verification for a migrating node" }),
+            json!({ "name": "ket_migration_status", "description": "Inspect bilingual migration status, staleness, and dependency blockers" }),
+            json!({ "name": "ket_migration_cutover", "description": "Perform bottom-up safe cutover once equivalence and dependency prerequisites hold" }),
         ]
     }
 
@@ -2623,8 +2746,15 @@ impl KetWorkspaceServer {
             return self.call_tool_locked(name, args);
         }
         match name {
-            "ket_status" | "ket_explore" | "ket_read" | "ket_check" | "ket_story"
-            | "ket_envs" | "ket_metrics" | "ket_list_nodes" => {
+            "ket_status"
+            | "ket_explore"
+            | "ket_read"
+            | "ket_check"
+            | "ket_story"
+            | "ket_envs"
+            | "ket_metrics"
+            | "ket_list_nodes"
+            | "ket_migration_status" => {
                 let _lock = self.lock_current()?;
                 self.call_tool_locked(name, args)
             }
@@ -2718,16 +2848,20 @@ impl KetWorkspaceServer {
                         || args["language"].as_str().unwrap_or("ts").to_string(),
                         |n| n.language.clone(),
                     );
-                let adapter = self.registry.get_adapter(&lang)?;
-                let bound = adapter.bind_edit(
-                    &self.repo.graph,
-                    &LanguageBindRequest {
-                        module,
-                        code,
-                        target_node_id,
-                        behavior_tags: vec![],
-                    },
-                )?;
+                let bound = if lang == "asset" {
+                    Self::bind_asset_edit(&self.repo.graph, target_node_id.as_deref(), &module, &code)
+                } else {
+                    let adapter = self.registry.get_adapter(&lang)?;
+                    adapter.bind_edit(
+                        &self.repo.graph,
+                        &LanguageBindRequest {
+                            module,
+                            code,
+                            target_node_id,
+                            behavior_tags: vec![],
+                        },
+                    )?
+                };
                 let extra_witnesses = parse_witnesses_arg(args);
                 let removed_witnesses: Vec<String> =
                     if let Some(arr) = args["removedWitnesses"].as_array() {
@@ -2799,7 +2933,19 @@ impl KetWorkspaceServer {
                     }
                 }
 
-                let dry_res = apply_patch_set(&self.repo.graph, std::slice::from_ref(&dry_patch));
+                let mut dry_res = apply_patch_set(&self.repo.graph, std::slice::from_ref(&dry_patch));
+                let touched_ids: BTreeSet<NodeId> = dry_patch
+                    .mutates
+                    .iter()
+                    .map(|op| op.target_node_id().to_string())
+                    .collect();
+                let resource_relink = self
+                    .registry
+                    .relink_incremental(&mut dry_res.graph, &touched_ids);
+                let stale_conflicts = dry_res
+                    .graph
+                    .collect_stale_assumption_conflicts(std::slice::from_ref(&dry_patch.id));
+                dry_res.causal_conflicts.extend(stale_conflicts);
                 let has_conflicts = !dry_res.structural_conflicts.is_empty()
                     || !dry_res.superpositions.is_empty()
                     || !dry_res.causal_conflicts.is_empty();
@@ -2835,6 +2981,7 @@ impl KetWorkspaceServer {
                     "structuralConflicts": dry_res.structural_conflicts,
                     "superpositions": dry_res.superpositions,
                     "causalConflicts": dry_res.causal_conflicts,
+                    "resourceRelink": resource_relink,
                     "verification": verification,
                 }))
             }
@@ -2912,16 +3059,20 @@ impl KetWorkspaceServer {
                     None => self.repo.tip_patch_ids_at(&effective_base_frontier),
                 };
 
-                let adapter = self.registry.get_adapter(&lang)?;
-                let bound = adapter.bind_edit(
-                    &bind_graph,
-                    &LanguageBindRequest {
-                        module,
-                        code: code.clone(),
-                        target_node_id: target_node_id.clone(),
-                        behavior_tags: vec![],
-                    },
-                )?;
+                let bound = if lang == "asset" {
+                    Self::bind_asset_edit(&bind_graph, target_node_id.as_deref(), &module, &code)
+                } else {
+                    let adapter = self.registry.get_adapter(&lang)?;
+                    adapter.bind_edit(
+                        &bind_graph,
+                        &LanguageBindRequest {
+                            module,
+                            code: code.clone(),
+                            target_node_id: target_node_id.clone(),
+                            behavior_tags: vec![],
+                        },
+                    )?
+                };
 
                 let patch_id = format!("p_{}_{}", self.patch_counter + 1, actor_id);
                 let read_deps: Vec<NodeId> = actor_reads.into_keys().collect();
@@ -3627,8 +3778,388 @@ impl KetWorkspaceServer {
                 "summary": self.metrics.summarize(),
                 "verificationCache": self.verification_cache.stats(),
             })),
+            "ket_migration_register" => self.tool_migration_register(args),
+            "ket_migration_verify" => self.tool_migration_verify(args),
+            "ket_migration_status" => self.tool_migration_status(args),
+            "ket_migration_cutover" => self.tool_migration_cutover(args),
             other => Err(format!("Unknown ket tool: {other}")),
         }
+    }
+
+    fn tool_migration_register(&mut self, args: &Value) -> Result<Value, String> {
+        let target_lang = args["targetLang"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| "ket_migration_register requires targetLang".to_string())?;
+        if let Some(module) = args["module"]
+            .as_str()
+            .filter(|_| args["nodeId"].is_null() && args["symbol"].is_null())
+        {
+            let target_module = args["targetModule"].as_str();
+            let nodes = self.migration_register_module_locked(module, target_lang, target_module)?;
+            return Ok(json!({
+                "ok": true,
+                "registeredCount": nodes.len(),
+                "migrations": nodes,
+            }));
+        }
+        let source_ref = args["nodeId"]
+            .as_str()
+            .or_else(|| args["symbol"].as_str())
+            .ok_or_else(|| {
+                "ket_migration_register requires nodeId, symbol, or module".to_string()
+            })?;
+        let target_ref = args["targetNodeId"]
+            .as_str()
+            .or_else(|| args["targetSymbol"].as_str());
+        let data_witnesses: Vec<DataWitness> = args["dataWitnesses"]
+            .as_array()
+            .map_or_default(|arr| {
+                arr.iter()
+                    .filter_map(|v| serde_json::from_value::<DataWitness>(v.clone()).ok())
+                    .collect()
+            });
+        let entry = self.migration_register_node_locked(
+            source_ref,
+            target_lang,
+            target_ref,
+            data_witnesses,
+        )?;
+        Ok(json!({
+            "ok": true,
+            "migration": entry,
+        }))
+    }
+
+    fn tool_migration_verify(&mut self, args: &Value) -> Result<Value, String> {
+        let source_ref = args["nodeId"]
+            .as_str()
+            .or_else(|| args["symbol"].as_str())
+            .ok_or_else(|| "ket_migration_verify requires nodeId or symbol".to_string())?;
+        let passed_override = args["passed"].as_bool();
+        let note = args["note"].as_str().map(String::from);
+        let witnesses = parse_witnesses_arg(args);
+        let (entry, verification) =
+            self.migration_verify_locked(source_ref, passed_override, &witnesses, note)?;
+        let equivalent = matches!(
+            &entry.status,
+            MigrationStatus::Equivalent { verified_hash } if verified_hash == &entry.source_body_hash
+        );
+        Ok(json!({
+            "ok": equivalent,
+            "migration": entry,
+            "verification": verification,
+        }))
+    }
+
+    fn tool_migration_status(&self, args: &Value) -> Result<Value, String> {
+        let filter_ref = args["nodeId"].as_str().or_else(|| args["symbol"].as_str());
+        self.migration_status_locked(filter_ref)
+    }
+
+    fn tool_migration_cutover(&mut self, args: &Value) -> Result<Value, String> {
+        if let Some(module) = args["module"]
+            .as_str()
+            .filter(|_| args["nodeId"].is_null() && args["symbol"].is_null())
+        {
+            let cut = self.migration_cutover_module_locked(module)?;
+            return Ok(json!({
+                "ok": true,
+                "cutoverCount": cut.len(),
+                "migrations": cut,
+            }));
+        }
+        let source_ref = args["nodeId"]
+            .as_str()
+            .or_else(|| args["symbol"].as_str())
+            .ok_or_else(|| {
+                "ket_migration_cutover requires nodeId, symbol, or module".to_string()
+            })?;
+        match self.migration_cutover_locked(source_ref) {
+            Ok(entry) => Ok(json!({
+                "ok": true,
+                "migration": entry,
+            })),
+            Err(reason) => {
+                let node_id = self
+                    .resolve_symbol_alias(source_ref)
+                    .unwrap_or_else(|| source_ref.to_string());
+                let blockers = self
+                    .migrations
+                    .blocking_dependencies(&self.repo.graph, &node_id);
+                Ok(json!({
+                    "ok": false,
+                    "nodeId": node_id,
+                    "reason": reason,
+                    "blockingDependencies": blockers,
+                }))
+            }
+        }
+    }
+
+    fn migration_register_node_locked(
+        &mut self,
+        source_ref: &str,
+        target_lang: &str,
+        target_ref: Option<&str>,
+        data_witnesses: Vec<DataWitness>,
+    ) -> Result<BilingualNode, String> {
+        let node_id = self
+            .resolve_symbol_alias(source_ref)
+            .ok_or_else(|| format!("Unknown source node or symbol: {source_ref}"))?;
+        let source_node = self
+            .repo
+            .graph
+            .get_node(&node_id)
+            .ok_or_else(|| format!("Source node not found: {node_id}"))?
+            .clone();
+        let target_node_id = target_ref.map(|tr| {
+            self.resolve_symbol_alias(tr)
+                .unwrap_or_else(|| tr.to_string())
+        });
+        let entry = BilingualNode {
+            node_id: source_node.id.clone(),
+            source_lang: source_node.language.clone(),
+            target_lang: target_lang.to_string(),
+            source_body_hash: hash_body(&source_node.body),
+            status: if target_node_id.is_some() {
+                MigrationStatus::Draft
+            } else {
+                MigrationStatus::Unmigrated
+            },
+            target_node_id,
+            data_witnesses,
+            last_verification_note: None,
+        };
+        self.migrations.register(entry.clone());
+        Ok(entry)
+    }
+
+    fn migration_register_module_locked(
+        &mut self,
+        module: &str,
+        target_lang: &str,
+        target_module: Option<&str>,
+    ) -> Result<Vec<BilingualNode>, String> {
+        let source_nodes: Vec<_> = self
+            .repo
+            .graph
+            .get_nodes_by_module(module)
+            .into_iter()
+            .filter(|n| n.kind != NodeKind::Asset && !n.kind.is_polyglot_resource())
+            .cloned()
+            .collect();
+        if source_nodes.is_empty() {
+            return Err(format!("No source nodes found in module {module}"));
+        }
+        let mut registered = Vec::with_capacity(source_nodes.len());
+        for src in source_nodes {
+            let target_id = target_module.and_then(|tm| {
+                self.repo
+                    .graph
+                    .find_by_module_and_name(tm, &src.name)
+                    .map(|t| t.id.clone())
+            });
+            let entry = BilingualNode {
+                node_id: src.id.clone(),
+                source_lang: src.language.clone(),
+                target_lang: target_lang.to_string(),
+                source_body_hash: hash_body(&src.body),
+                status: if target_id.is_some() {
+                    MigrationStatus::Draft
+                } else {
+                    MigrationStatus::Unmigrated
+                },
+                target_node_id: target_id,
+                data_witnesses: vec![],
+                last_verification_note: None,
+            };
+            self.migrations.register(entry.clone());
+            registered.push(entry);
+        }
+        Ok(registered)
+    }
+
+    fn migration_verify_locked(
+        &mut self,
+        source_ref: &str,
+        passed_override: Option<bool>,
+        witnesses: &[Witness],
+        note: Option<String>,
+    ) -> Result<(BilingualNode, Option<VerificationResult>), String> {
+        let node_id = self
+            .resolve_symbol_alias(source_ref)
+            .unwrap_or_else(|| source_ref.to_string());
+        if !self.migrations.nodes.contains_key(&node_id) {
+            return Err(format!("Node {node_id} is not registered for migration"));
+        }
+        if let Some(live) = self.repo.graph.get_node(&node_id) {
+            let live_hash = hash_body(&live.body);
+            self.migrations.on_source_node_mutated(&node_id, &live_hash);
+        }
+        let (passed, ver_opt, derived_note) = if let Some(explicit) = passed_override {
+            (explicit, None, note)
+        } else {
+            let target_id = self
+                .migrations
+                .get(&node_id)
+                .and_then(|e| e.target_node_id.clone());
+            if let Some(ref tid) = target_id {
+                if self.repo.graph.get_node(tid).is_none() {
+                    let msg = format!("Target twin node {tid} not found in semantic graph");
+                    let entry = self.migrations.get_mut(&node_id).unwrap();
+                    entry.verify_equivalence(false);
+                    entry.last_verification_note = Some(msg);
+                    return Ok((entry.clone(), None));
+                }
+            }
+            let ver = self.verify_graph(&self.repo.graph, witnesses);
+            let auto_note = note.or_else(|| {
+                if ver.ok {
+                    Some("Differential verification passed".to_string())
+                } else {
+                    Some(format!("Verification failed: {}", ver.type_errors.join("; ")))
+                }
+            });
+            (ver.ok, Some(ver), auto_note)
+        };
+        let entry = self.migrations.get_mut(&node_id).unwrap();
+        entry.verify_equivalence(passed);
+        if derived_note.is_some() {
+            entry.last_verification_note = derived_note;
+        }
+        Ok((entry.clone(), ver_opt))
+    }
+
+    fn migration_status_locked(&self, filter_ref: Option<&str>) -> Result<Value, String> {
+        let summary = self.migrations.status_summary(&self.repo.graph);
+        if let Some(raw_ref) = filter_ref {
+            let node_id = self
+                .resolve_symbol_alias(raw_ref)
+                .unwrap_or_else(|| raw_ref.to_string());
+            let entry = summary
+                .entries
+                .into_iter()
+                .find(|e| e.node_id == node_id)
+                .ok_or_else(|| format!("Node {node_id} is not registered for migration"))?;
+            return Ok(json!({
+                "ok": true,
+                "frontier": self.repo.frontier_id(),
+                "migration": entry,
+            }));
+        }
+        Ok(json!({
+            "ok": true,
+            "frontier": self.repo.frontier_id(),
+            "summary": summary,
+        }))
+    }
+
+    fn migration_cutover_locked(&mut self, source_ref: &str) -> Result<BilingualNode, String> {
+        let node_id = self
+            .resolve_symbol_alias(source_ref)
+            .unwrap_or_else(|| source_ref.to_string());
+        self.migrations.try_cutover(&self.repo.graph, &node_id)
+    }
+
+    fn migration_cutover_module_locked(&mut self, module: &str) -> Result<Vec<BilingualNode>, String> {
+        let mut remaining: BTreeSet<NodeId> = self
+            .repo
+            .graph
+            .get_nodes_by_module(module)
+            .into_iter()
+            .filter(|n| self.migrations.nodes.contains_key(&n.id))
+            .map(|n| n.id.clone())
+            .collect();
+        if remaining.is_empty() {
+            return Err(format!("No registered migrations found in module {module}"));
+        }
+        let mut cut = Vec::new();
+        while !remaining.is_empty() {
+            let ready: Vec<NodeId> = remaining
+                .iter()
+                .filter(|id| {
+                    self.migrations
+                        .blocking_dependencies(&self.repo.graph, id)
+                        .is_empty()
+                })
+                .cloned()
+                .collect();
+            if ready.is_empty() {
+                let blocked: Vec<String> = remaining
+                    .iter()
+                    .map(|id| {
+                        let deps = self
+                            .migrations
+                            .blocking_dependencies(&self.repo.graph, id);
+                        format!("{id} (blocked by {})", deps.join(", "))
+                    })
+                    .collect();
+                return Err(format!(
+                    "Module {module} cutover blocked: {}",
+                    blocked.join("; ")
+                ));
+            }
+            for id in ready {
+                let entry = self.migrations.try_cutover(&self.repo.graph, &id)?;
+                cut.push(entry);
+                remaining.remove(&id);
+            }
+        }
+        Ok(cut)
+    }
+
+    /// Public API: register a single bilingual migration node pair and persist `.ket/migrations.json`.
+    pub fn migration_register_node(
+        &mut self,
+        source_ref: &str,
+        target_lang: &str,
+        target_ref: Option<&str>,
+        data_witnesses: Vec<DataWitness>,
+    ) -> Result<BilingualNode, String> {
+        self.mutate(false, |ws| {
+            ws.migration_register_node_locked(source_ref, target_lang, target_ref, data_witnesses)
+        })
+    }
+
+    /// Public API: register all source nodes in `module` for bilingual migration and persist.
+    pub fn migration_register_module(
+        &mut self,
+        module: &str,
+        target_lang: &str,
+        target_module: Option<&str>,
+    ) -> Result<Vec<BilingualNode>, String> {
+        self.mutate(false, |ws| {
+            ws.migration_register_module_locked(module, target_lang, target_module)
+        })
+    }
+
+    /// Public API: verify differential equivalence for a migrating node and persist.
+    pub fn migration_verify(
+        &mut self,
+        source_ref: &str,
+        passed_override: Option<bool>,
+        witnesses: &[Witness],
+        note: Option<String>,
+    ) -> Result<(BilingualNode, Option<VerificationResult>), String> {
+        self.mutate(false, |ws| {
+            ws.migration_verify_locked(source_ref, passed_override, witnesses, note)
+        })
+    }
+
+    /// Public API: inspect live bilingual migration status and dependency blockers.
+    pub fn migration_status(&mut self, filter_ref: Option<&str>) -> Result<Value, String> {
+        self.with_snapshot(|ws| ws.migration_status_locked(filter_ref))
+    }
+
+    /// Public API: perform safe bottom-up cutover for a migrating node and persist.
+    pub fn migration_cutover(&mut self, source_ref: &str) -> Result<BilingualNode, String> {
+        self.mutate(false, |ws| ws.migration_cutover_locked(source_ref))
+    }
+
+    /// Public API: perform safe bottom-up cutover for all migrating nodes in `module` and persist.
+    pub fn migration_cutover_module(&mut self, module: &str) -> Result<Vec<BilingualNode>, String> {
+        self.mutate(false, |ws| ws.migration_cutover_module_locked(module))
     }
 
     /// Compute the `O(1)` `SHA-512` digest of the Frontier from its Merkle root hash.
@@ -3810,6 +4341,7 @@ pub fn init_ket_workspace_with_mode(
         tests: TestPolicy::default(),
         key_id,
         policy_model_version: 1,
+        external_plugins: vec![],
     };
     write_atomic(
         &config_path,

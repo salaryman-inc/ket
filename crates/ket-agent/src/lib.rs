@@ -829,6 +829,7 @@ mod tests {
             external_imports: vec![],
             symbol_spans: vec![],
             span_indexed: false,
+            assumptions: vec![],
         }
     }
 

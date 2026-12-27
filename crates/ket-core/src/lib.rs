@@ -30,7 +30,10 @@ pub use graph::{
     render_variant_body, resolve_template, SemanticGraph,
 };
 pub use merkle::{MerkleNodeMap, MerkleValue, PersistentMap};
-pub use migration::{BilingualMigrationTracker, BilingualNode, MigrationStatus};
+pub use migration::{
+    BilingualMigrationTracker, BilingualNode, DataWitness, MigrationNodeReport, MigrationStatus,
+    MigrationSummary,
+};
 pub use solver::{CausalDag, KetRepo};
 pub use types::*;
 pub use witness::{WitnessIndex, WitnessSelection};
@@ -67,6 +70,7 @@ mod tests {
             external_imports: vec![],
             symbol_spans: vec![],
             span_indexed: false,
+            assumptions: vec![],
         }
     }
 
@@ -408,6 +412,9 @@ mod tests {
                 target_lang: "py".to_string(),
                 source_body_hash: src_h.to_string(),
                 status: init_status,
+                target_node_id: None,
+                data_witnesses: vec![],
+                last_verification_note: None,
             };
             match ev {
                 "verify" => bnode.verify_equivalence(arg1 == "true"),
