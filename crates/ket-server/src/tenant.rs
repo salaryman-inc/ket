@@ -6,7 +6,7 @@
 use crate::oidc::{CaError, CaService};
 use crate::storage::{
     hash_bearer_token, validate_identifier, AuditIndexEntry, MetadataStore, ObjectStore, OrgRecord,
-    RepoRecord, StorageError, TenantTokenRecord,
+    RepoRecord, StorageError, SyncCommit, TenantTokenRecord,
 };
 use ket_core::{
     validate_preview_url, EnvironmentManager, KetRepo, PreviewDeployStatus, PreviewEnvironment,
@@ -158,6 +158,7 @@ pub struct TenantManager {
     pub telemetry: Arc<TelemetryCollector>,
     admin_token_sha256: String,
     repo_events: Mutex<BTreeMap<String, broadcast::Sender<(String, String)>>>,
+    org_write_locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
     repo_write_locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
     pop_nonces: Mutex<BTreeMap<(String, String), u64>>,
 }
@@ -186,6 +187,7 @@ impl TenantManager {
             telemetry,
             admin_token_sha256: hash_bearer_token(admin_token),
             repo_events: Mutex::new(BTreeMap::new()),
+            org_write_locks: Mutex::new(BTreeMap::new()),
             repo_write_locks: Mutex::new(BTreeMap::new()),
             pop_nonces: Mutex::new(BTreeMap::new()),
         }
@@ -211,6 +213,10 @@ impl TenantManager {
                 "org policy orgId does not match path org".into(),
             ));
         }
+        let org_lock = self.org_lock(org_id);
+        let _org_guard = org_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let existing_repos = self.metadata.list_repos(org_id)?;
         for repo in &existing_repos {
             if let Err(err) = policy.merge_repo_override(&repo.repo, &repo.repo_override) {
@@ -247,6 +253,10 @@ impl TenantManager {
     ) -> Result<RepoRecord, TenantError> {
         validate_identifier(org_id, "org")?;
         validate_identifier(repo_name, "repo")?;
+        let org_lock = self.org_lock(org_id);
+        let _org_guard = org_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let org = self
             .metadata
             .get_org(org_id)?
@@ -260,14 +270,10 @@ impl TenantManager {
             );
             return Err(TenantError::Forbidden(err));
         }
-        if self.metadata.get_repo(org_id, repo_name)?.is_some() {
-            return Err(TenantError::Conflict(format!(
-                "repo '{org_id}/{repo_name}' already exists"
-            )));
-        }
         let record = RepoRecord {
             org: org_id.to_string(),
             repo: repo_name.to_string(),
+            version: 0,
             repo_override,
             head: None,
             inventory: None,
@@ -281,7 +287,15 @@ impl TenantManager {
             github_repository_id: None,
             created_at: unix_now(),
         };
-        self.metadata.upsert_repo(record.clone())?;
+        if !self
+            .metadata
+            .create_repo_if_absent(record.clone())
+            .map_err(map_storage_error)?
+        {
+            return Err(TenantError::Conflict(format!(
+                "repo '{org_id}/{repo_name}' already exists"
+            )));
+        }
         Ok(record)
     }
 
@@ -292,6 +306,17 @@ impl TenantManager {
         repo_name: &str,
         repo_override: RepoCapabilityOverride,
     ) -> Result<RepoRecord, TenantError> {
+        validate_identifier(org_id, "org")?;
+        validate_identifier(repo_name, "repo")?;
+        let ns = format!("{org_id}/{repo_name}");
+        let org_lock = self.org_lock(org_id);
+        let _org_guard = org_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let repo_lock = self.repo_lock(&ns);
+        let _repo_guard = repo_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let org = self
             .metadata
             .get_org(org_id)?
@@ -299,19 +324,21 @@ impl TenantManager {
         let mut repo = self
             .metadata
             .get_repo(org_id, repo_name)?
-            .ok_or_else(|| TenantError::NotFound(format!("repo '{org_id}/{repo_name}' not found")))?;
+            .ok_or_else(|| TenantError::NotFound(format!("repo '{ns}' not found")))?;
+        let expected_version = repo.version;
         if let Err(err) = org.policy.merge_repo_override(repo_name, &repo_override) {
             self.record_security_denial(
                 "capability_escalation",
                 "admin",
                 &err,
-                Some(format!("{org_id}/{repo_name}")),
+                Some(ns),
             );
             return Err(TenantError::Forbidden(err));
         }
         repo.repo_override = repo_override;
-        self.metadata.upsert_repo(repo.clone())?;
-        Ok(repo)
+        self.metadata
+            .compare_and_swap_repo(expected_version, repo)
+            .map_err(map_storage_error)
     }
 
     /// Issue a repo-scoped bearer token strictly bound to `(org, repo)` with the default 24h TTL.
@@ -716,6 +743,8 @@ impl TenantManager {
             .metadata
             .get_repo(&caller.org, &caller.repo)?
             .ok_or_else(|| TenantError::NotFound(format!("repo '{ns}' not found")))?;
+        let expected_version = repo.version;
+        let expected_head_manifest = repo.head.as_ref().map(|h| h.manifest.clone());
 
         let crl = self.ca.current_crl();
         let now = unix_now();
@@ -1032,7 +1061,6 @@ impl TenantManager {
                 recorded_at: now,
             })
             .collect();
-        self.metadata.append_audit_entries(new_index_rows)?;
 
         let frontier = latest_cp.frontier_id.clone();
         repo.head = Some(req.head);
@@ -1041,7 +1069,14 @@ impl TenantManager {
         repo.latest_merkle_root = Some(latest_cp.merkle_root_hex);
         repo.audit_tip_hash = Some(log_store.tip_hash());
         repo.audit_entry_count = all_entries.len();
-        self.metadata.upsert_repo(repo)?;
+        self.metadata
+            .commit_sync_atomic(SyncCommit {
+                expected_version,
+                expected_head_manifest,
+                updated_repo: repo,
+                new_audit_entries: new_index_rows,
+            })
+            .map_err(map_storage_error)?;
 
         self.broadcast_repo_event(
             &ns,
@@ -1128,6 +1163,7 @@ impl TenantManager {
             .metadata
             .get_repo(&caller.org, &caller.repo)?
             .ok_or_else(|| TenantError::NotFound(format!("repo '{ns}' not found")))?;
+        let expected_version = repo.version;
         let base_graph = self.load_repo_genesis_graph(&ns, &repo)?;
         let mut mgr = EnvironmentManager::new(base_graph);
         mgr.restore_persisted_state(repo.env_state.clone());
@@ -1135,7 +1171,9 @@ impl TenantManager {
             .create_preview(&req.slug, &req.author, &req.base_env, req.patch_ids)
             .map_err(TenantError::BadRequest)?;
         repo.env_state = mgr.export_persisted_state();
-        self.metadata.upsert_repo(repo)?;
+        self.metadata
+            .compare_and_swap_repo(expected_version, repo)
+            .map_err(map_storage_error)?;
         self.broadcast_repo_event(
             &ns,
             "preview",
@@ -1257,6 +1295,7 @@ impl TenantManager {
             .metadata
             .get_repo(&caller.org, &caller.repo)?
             .ok_or_else(|| TenantError::NotFound(format!("repo '{ns}' not found")))?;
+        let expected_version = repo.version;
         let base_graph = self.load_repo_genesis_graph(&ns, &repo)?;
         let mut mgr = EnvironmentManager::new(base_graph);
         mgr.restore_persisted_state(repo.env_state.clone());
@@ -1264,7 +1303,9 @@ impl TenantManager {
             .set_preview_deployment(slug, validated_url, req.status, req.message)
             .map_err(TenantError::NotFound)?;
         repo.env_state = mgr.export_persisted_state();
-        self.metadata.upsert_repo(repo)?;
+        self.metadata
+            .compare_and_swap_repo(expected_version, repo)
+            .map_err(map_storage_error)?;
         Ok(pv)
     }
 
@@ -1288,6 +1329,7 @@ impl TenantManager {
             .metadata
             .get_repo(org_id, repo_name)?
             .ok_or_else(|| TenantError::NotFound(format!("repo '{ns}' not found")))?;
+        let expected_version = repo.version;
         if repo
             .release_trust_roots
             .iter()
@@ -1306,7 +1348,9 @@ impl TenantManager {
         } else {
             repo.release_trust_roots.push(root.clone());
         }
-        self.metadata.upsert_repo(repo)?;
+        self.metadata
+            .compare_and_swap_repo(expected_version, repo)
+            .map_err(map_storage_error)?;
         Ok(root)
     }
 
@@ -1328,6 +1372,7 @@ impl TenantManager {
             .metadata
             .get_repo(org_id, repo_name)?
             .ok_or_else(|| TenantError::NotFound(format!("repo '{ns}' not found")))?;
+        let expected_version = repo.version;
         let target = repo
             .release_trust_roots
             .iter_mut()
@@ -1339,7 +1384,9 @@ impl TenantManager {
             })?;
         target.status = ReleaseTrustRootStatus::Revoked;
         let updated = target.clone();
-        self.metadata.upsert_repo(repo)?;
+        self.metadata
+            .compare_and_swap_repo(expected_version, repo)
+            .map_err(map_storage_error)?;
         Ok(updated)
     }
 
@@ -1363,6 +1410,7 @@ impl TenantManager {
             .metadata
             .get_repo(&caller.org, &caller.repo)?
             .ok_or_else(|| TenantError::NotFound(format!("repo '{ns}' not found")))?;
+        let expected_version = repo.version;
 
         if let Some(root) = req.trust_root {
             validate_release_trust_root(&root)?;
@@ -1444,7 +1492,9 @@ impl TenantManager {
 
         repo.release_attestations.push(req.attestation);
         let count = repo.release_attestations.len();
-        self.metadata.upsert_repo(repo)?;
+        self.metadata
+            .compare_and_swap_repo(expected_version, repo)
+            .map_err(map_storage_error)?;
         Ok(count)
     }
 
@@ -1773,6 +1823,17 @@ impl TenantManager {
         );
     }
 
+    fn org_lock(&self, org: &str) -> Arc<Mutex<()>> {
+        let mut locks = self
+            .org_write_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        locks
+            .entry(org.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
     fn repo_lock(&self, ns: &str) -> Arc<Mutex<()>> {
         let mut locks = self
             .repo_write_locks
@@ -1898,6 +1959,15 @@ impl TenantManager {
             out.push(self.load_verified_json_object(ns, hash)?);
         }
         Ok(out)
+    }
+}
+
+fn map_storage_error(err: StorageError) -> TenantError {
+    match err {
+        StorageError::Conflict(msg) => TenantError::Conflict(msg),
+        StorageError::NotFound(msg) => TenantError::NotFound(msg),
+        StorageError::InvalidIdentifier(msg) => TenantError::BadRequest(msg),
+        other => TenantError::Storage(other),
     }
 }
 

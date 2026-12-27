@@ -11,20 +11,25 @@ pub mod otlp;
 pub mod storage;
 pub mod tenant;
 
-pub use http::{KetServerConfig, KetServerHandle};
+pub use http::{
+    is_loopback_bind_addr, resolve_admin_token, KetServerConfig, KetServerHandle, McpSessionStore,
+    ResolvedAdminToken, TlsConfig, DEFAULT_MAX_MCP_SESSIONS, DEFAULT_MCP_SESSION_TTL_SECS,
+};
 pub use oidc::{
-    validate_jwks_uri, verify_jwt_with_jwks, CaError, CaService, Ed25519OidcSigner,
-    Es256OidcSigner, HttpJwksProvider, Jwk, JwksDocument, JwksProvider, OidcClaimPolicyRule,
-    OidcIssueRequest, OidcIssueResponse, OidcProviderConfig, OidcProviderKind, RevokeCertRequest,
-    StaticJwksProvider, SubDelegateRequest, VerifiedOidcClaims,
+    load_oidc_providers_from_path, parse_oidc_providers_json, validate_jwks_uri,
+    verify_jwt_with_jwks, CaError, CaService, Ed25519OidcSigner, Es256OidcSigner,
+    HttpJwksProvider, Jwk, JwksDocument, JwksProvider, OidcClaimPolicyRule, OidcIssueRequest,
+    OidcIssueResponse, OidcProviderBootstrapConfig, OidcProviderConfig, OidcProviderKind,
+    RevokeCertRequest, StaticJwksProvider, SubDelegateRequest, VerifiedOidcClaims,
 };
 pub use otlp::export_otlp_traces_http;
 pub use storage::{
     escape_sql_like_literal, hash_bearer_token, matches_sql_like, sql_like_prefix_clause,
     sql_like_prefix_pattern, validate_identifier, validate_namespace, AuditIndexEntry,
-    InMemorySqlBackend, LocalFsObjectStore, LocalJsonMetadataStore, MetadataStore, ObjectStore,
-    OrgRecord, RepoRecord, S3Config, S3ObjectStore, SqlTableBackend, StorageError,
-    StructuredSqlMetadataStore, TenantTokenRecord, SQL_LIKE_ESCAPE_CHAR,
+    InMemoryObjectStore, InMemorySqlBackend, LocalFsObjectStore, LocalJsonMetadataStore,
+    MetadataStore, ObjectStore, OrgRecord, RepoRecord, S3Config, S3ObjectStore, SqlTableBackend,
+    SqlWriteOp, StorageError, StructuredSqlMetadataStore, SyncCommit, TenantTokenRecord,
+    SQL_LIKE_ESCAPE_CHAR,
 };
 pub use tenant::{
     ApprovePreviewRequest, AttachReleaseRequest, CertPopAuth, CreatePreviewRequest,
