@@ -293,7 +293,7 @@ pub fn discover_witnesses(graph: &SemanticGraph) -> Result<Vec<Witness>, String>
 }
 
 fn projected(registry: &LanguageRegistry, graph: &SemanticGraph) -> Result<Workspace, String> {
-    let workspace = Workspace::new(graph, &["package.json", "Cargo.toml", "pyproject.toml"])?;
+    let mut workspace = Workspace::new(graph, &["package.json", "Cargo.toml", "pyproject.toml"])?;
     let files = registry.export_polyglot_graph(graph, &workspace.sources)?;
     let files = files.into_iter().map(Into::into).collect::<Vec<_>>();
     workspace.link_dependencies(&files)?;
@@ -336,7 +336,8 @@ impl Runner {
         suite: &Suite,
         policy: &SandboxPolicy,
     ) -> Result<WitnessResult, String> {
-        let output = execute(&workspace.root, cmd, Some(&suite.selector), policy)?;
+        let effective_policy = workspace.policy_with_deps(policy);
+        let output = execute(&workspace.root, cmd, Some(&suite.selector), &effective_policy)?;
         if self == Self::Cargo {
             let ran = output.stdout.lines().any(|line| {
                 line.starts_with("test ")
@@ -381,8 +382,10 @@ impl Runner {
         let report_path = report_dir.path().join(report_file_name(self));
         let (program, args) = command_with_report_args(self, cmd, &report_path, &suite.selector)?;
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let output = run_sandboxed_witness_with_policy(&program, &arg_refs, &workspace.root, policy)
-            .map_err(|e| format!("Cannot run {program}: {e}"))?;
+        let effective_policy = workspace.policy_with_deps(policy);
+        let output =
+            run_sandboxed_witness_with_policy(&program, &arg_refs, &workspace.root, &effective_policy)
+                .map_err(|e| format!("Cannot run {program}: {e}"))?;
         let parsed = parse_runner_report(self, &suite.path, &report_path, &output);
         Ok((parsed, output.telemetry))
     }
@@ -934,8 +937,10 @@ impl TestPolicy {
             return Ok(None);
         }
         let fallback_timeout = self.timeout();
-        let probe_policy = policy.clone().with_timeout(fallback_timeout);
         let workspace = projected(registry, graph)?;
+        let probe_policy = workspace
+            .policy_with_deps(policy)
+            .with_timeout(fallback_timeout);
         for (index, command) in self.probes.iter().enumerate() {
             let output = execute(&workspace.root, command, None, &probe_policy)?;
             if !output.success {
@@ -947,6 +952,7 @@ impl TestPolicy {
                 }));
             }
         }
+        let dep_policy = workspace.policy_with_deps(policy);
         for probe in self
             .behavioral_probes
             .iter()
@@ -956,7 +962,7 @@ impl TestPolicy {
                 &workspace.root,
                 graph,
                 probe,
-                policy,
+                &dep_policy,
                 fallback_timeout,
                 None,
                 true,
@@ -993,6 +999,7 @@ impl TestPolicy {
         let start = Instant::now();
         let fallback_timeout = self.timeout();
         let workspace = projected(registry, graph)?;
+        let dep_policy = workspace.policy_with_deps(policy);
         for probe in self
             .behavioral_probes
             .iter()
@@ -1002,7 +1009,7 @@ impl TestPolicy {
                 &workspace.root,
                 graph,
                 probe,
-                policy,
+                &dep_policy,
                 fallback_timeout,
                 cache,
                 false,

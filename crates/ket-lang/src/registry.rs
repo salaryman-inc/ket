@@ -638,6 +638,7 @@ impl LanguageRegistry {
         }
         let mut type_errors = Vec::new();
         let mut witness_results = Vec::new();
+        let mut adapter_sandbox = None;
         let mut proj_ms = 0.0;
         let mut type_ms = 0.0;
         let mut wit_ms = 0.0;
@@ -651,13 +652,17 @@ impl LanguageRegistry {
             let res = adapter.verify_with_sandbox(graph, witnesses, policy)?;
             type_errors.extend(res.type_errors);
             witness_results.extend(res.witness_results);
+            adapter_sandbox = crate::merge_sandbox_telemetry(adapter_sandbox, res.sandbox);
             proj_ms += res.timings.projection_ms;
             type_ms += res.timings.typecheck_ms;
             wit_ms += res.timings.witnesses_ms;
             total_ms += res.timings.total_ms;
         }
 
-        let sandbox = crate::aggregate_sandbox_telemetry(&witness_results);
+        let sandbox = crate::merge_sandbox_telemetry(
+            adapter_sandbox,
+            crate::aggregate_sandbox_telemetry(&witness_results),
+        );
         let ok = type_errors.is_empty() && witness_results.iter().all(|w| w.passed);
         emit_verification_telemetry(total_ms, type_ms, wit_ms, proj_ms, 0, 1, ok, sandbox.as_ref());
         Ok(VerificationResult {

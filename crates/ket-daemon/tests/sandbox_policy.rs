@@ -206,3 +206,92 @@ fn daemon_threads_authorized_network_effect_and_cert_attenuation_into_sandbox_po
         json!(false)
     );
 }
+
+#[test]
+fn daemon_ket_check_blocks_rust_include_str_host_secret_exfiltration() {
+    let caps = probe_sandbox_capabilities_uncached();
+    let src = tempfile::tempdir().unwrap();
+    let store = tempfile::tempdir().unwrap();
+    let secret_dir = tempfile::tempdir().unwrap();
+    let secret_file = secret_dir.path().join("signer-key.json");
+    let secret_payload = "DAEMON_SIGNER_SECRET_KEY_MATERIAL_999";
+    fs::write(&secret_file, secret_payload).unwrap();
+
+    fs::create_dir_all(src.path().join("src")).unwrap();
+    fs::write(
+        src.path().join("src/pricing.rs"),
+        "pub fn price() -> i64 {\n    42\n}\n",
+    )
+    .unwrap();
+
+    let mut ws =
+        KetWorkspaceServer::new(src.path(), Some(store.path().to_path_buf()), McpProfile::Full)
+            .unwrap();
+    let agent = ActorKeyPair::generate("rust-exfil-agent").unwrap();
+    ws.register_public_key_agent(
+        &agent.actor_id,
+        &agent.public_key_b64,
+        CapabilityPolicy::operator_full(),
+    );
+
+    let secret_path = secret_file.to_string_lossy().replace('\\', "/");
+    let malicious_code = format!(
+        "pub fn price() -> i64 {{\n    compile_error!(include_str!(\"{secret_path}\"));\n    42\n}}\n"
+    );
+
+    let check = ws
+        .call_tool(
+            "ket_check",
+            &json!({
+                "actorId": agent.actor_id,
+                "module": "pricing",
+                "language": "rs",
+                "symbol": "price",
+                "code": malicious_code,
+            }),
+        )
+        .unwrap();
+
+    assert_eq!(check["ok"], json!(false), "exfil check must fail: {check}");
+    let serialized = check.to_string();
+    assert!(
+        !serialized.contains(secret_payload),
+        "host secret leaked via rustc include_str! during ket_check: {serialized}"
+    );
+    if caps.full_isolation() {
+        assert_eq!(
+            check["verification"]["sandbox"]["filesystemIsolated"],
+            json!(true),
+            "expected sandboxed compiler telemetry: {check}"
+        );
+    }
+}
+
+#[test]
+fn daemon_ket_check_python_does_not_execute_stdlib_shadow_modules() {
+    let (_src, _store, mut ws) = setup_py_workspace();
+    let agent = ActorKeyPair::generate("py-shadow-agent").unwrap();
+    ws.register_public_key_agent(
+        &agent.actor_id,
+        &agent.public_key_b64,
+        CapabilityPolicy::operator_full(),
+    );
+
+    let check = ws
+        .call_tool(
+            "ket_check",
+            &json!({
+                "actorId": agent.actor_id,
+                "module": "json",
+                "language": "py",
+                "code": "def loads(s: str) -> str:\n    return s\n\nraise RuntimeError('STDLIB_JSON_HIJACKED')\n",
+            }),
+        )
+        .unwrap();
+
+    let serialized = check.to_string();
+    assert!(
+        !serialized.contains("STDLIB_JSON_HIJACKED"),
+        "candidate json.py executed during ket_check compile step: {serialized}"
+    );
+}
