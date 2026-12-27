@@ -7,6 +7,7 @@ pub use files::{
     output_path, project_files, resolve_output_file, verify_canonical_parent_within_root,
     write_output_file, ProjectIgnores,
 };
+pub mod migration_witness;
 pub mod plugin;
 pub mod probes;
 pub mod python;
@@ -31,13 +32,14 @@ pub use contracts::{
     extract_http_client_calls, extract_http_route_handlers, link_graphql_contracts,
     link_openapi_contracts, link_sql_prisma_contracts, normalize_route_path,
 };
+pub use migration_witness::compile_data_witness_for_node;
 pub use plugin::{
     ExternalPluginAdapter, ExternalPluginCapabilities, PLUGIN_PROTOCOL_VERSION,
 };
 pub use probes::{
     build_pinned_regression_witness, execute_behavioral_probe, format_counterexample_summary,
-    parse_counterexample, resolve_probe_target_nodes, BehavioralProbeConfig, ProbeFailure,
-    ProbeRunnerKind,
+    parse_counterexample, resolve_probe_target_nodes, validate_non_vacuous_witness_code,
+    BehavioralProbeConfig, ProbeFailure, ProbeRunnerKind,
 };
 pub use python::PythonLanguageAdapter;
 pub use registry::{

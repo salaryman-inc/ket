@@ -468,6 +468,11 @@ fn unauthenticated_mutating_rpc_tools_reject_bare_actor_strings_and_enforce_capa
         "export function tax(n: number): number { return n; }\n",
     )
     .unwrap();
+    fs::write(
+        dir.path().join("pricing_rs.rs"),
+        "pub fn tax(n: i64) -> i64 {\n    n\n}\n",
+    )
+    .unwrap();
     let (_, _, operator) =
         init_ket_workspace_in(dir.path(), "operator", Some(key_home.path())).unwrap();
     let mut ws = KetWorkspaceServer::new(dir.path(), None, McpProfile::Full)
@@ -632,7 +637,12 @@ fn unauthenticated_mutating_rpc_tools_reject_bare_actor_strings_and_enforce_capa
     let op_mig_reg = signed_call(
         &mut ws,
         "ket_migration_register",
-        json!({ "actorId": "operator", "symbol": "pricing::tax", "targetLang": "rs" }),
+        json!({
+            "actorId": "operator",
+            "symbol": "pricing::tax",
+            "targetLang": "rs",
+            "targetSymbol": "pricing_rs::tax"
+        }),
         &operator,
     );
     assert_eq!(op_mig_reg["ok"], true, "{op_mig_reg}");

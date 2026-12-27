@@ -23,6 +23,11 @@ fn cli_migration_register_verify_status_and_bottom_up_cutover_persist_across_inv
         "export function tax(n: number): number { return Math.floor(n * 0.08); }\nexport function total(n: number): number { return n + tax(n); }\n",
     )
     .unwrap();
+    fs::write(
+        root.join("pricing_rs.rs"),
+        "pub fn tax(n: i64) -> i64 {\n    n * 8 / 100\n}\n\npub fn total(n: i64) -> i64 {\n    n + tax(n)\n}\n",
+    )
+    .unwrap();
 
     let init = run_ket(root, key_home.path(), &["init", ".", "--actor", "alice"]);
     assert!(
@@ -34,7 +39,16 @@ fn cli_migration_register_verify_status_and_bottom_up_cutover_persist_across_inv
     let reg = run_ket(
         root,
         key_home.path(),
-        &["migration", "register", "--module", "pricing", "--target-lang", "rs"],
+        &[
+            "migration",
+            "register",
+            "--module",
+            "pricing",
+            "--target-lang",
+            "rs",
+            "--target-module",
+            "pricing_rs",
+        ],
     );
     assert!(
         reg.status.success(),
@@ -103,4 +117,47 @@ fn cli_migration_register_verify_status_and_bottom_up_cutover_persist_across_inv
     assert!(status_after.status.success());
     let parsed_after: Value = serde_json::from_slice(&status_after.stdout).unwrap();
     assert_eq!(parsed_after["summary"]["cutover"], 2);
+}
+
+#[test]
+fn cli_migration_unpaired_target_fails_closed_on_verify_and_cutover() {
+    let dir = tempfile::tempdir().unwrap();
+    let key_home = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    fs::write(
+        root.join("pricing.ts"),
+        "export function tax(n: number): number { return Math.floor(n * 0.08); }\n",
+    )
+    .unwrap();
+
+    let init = run_ket(root, key_home.path(), &["init", ".", "--actor", "alice"]);
+    assert!(init.status.success());
+
+    let reg = run_ket(
+        root,
+        key_home.path(),
+        &["migration", "register", "pricing::tax", "--target-lang", "rs"],
+    );
+    assert!(reg.status.success());
+
+    let verify_unpaired = run_ket(
+        root,
+        key_home.path(),
+        &["migration", "verify", "pricing::tax", "--passed", "true"],
+    );
+    assert!(
+        !verify_unpaired.status.success(),
+        "unpaired migration must fail closed on verify"
+    );
+
+    let cutover_unpaired = run_ket(
+        root,
+        key_home.path(),
+        &["migration", "cutover", "pricing::tax"],
+    );
+    assert!(
+        !cutover_unpaired.status.success(),
+        "unpaired migration must fail closed on cutover"
+    );
 }

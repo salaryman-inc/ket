@@ -1238,6 +1238,9 @@ fn looks_like_expression(expr: &str) -> bool {
     if t.is_empty() || t.contains('\n') || t.contains(';') {
         return false;
     }
+    if is_trivial_tautology_expr(t) {
+        return false;
+    }
     let has_op = ["==", "!=", "<=", ">=", "<", ">", "(", ")"]
         .iter()
         .any(|tok| t.contains(tok));
@@ -1247,6 +1250,445 @@ fn looks_like_expression(expr: &str) -> bool {
         || t.starts_with("AssertionError:")
         || t.starts_with("Error:");
     has_op && !starts_prose
+}
+
+fn strip_outer_parens(mut s: &str) -> &str {
+    loop {
+        let trimmed = s.trim();
+        if let Some(inner) = trimmed.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
+            let mut depth = 0usize;
+            let mut wraps_whole = true;
+            for (idx, ch) in inner.char_indices() {
+                match ch {
+                    '(' => depth += 1,
+                    ')' => {
+                        if depth == 0 {
+                            wraps_whole = false;
+                            break;
+                        }
+                        depth -= 1;
+                    }
+                    _ => {}
+                }
+                let _ = idx;
+            }
+            if wraps_whole && depth == 0 {
+                s = inner;
+                continue;
+            }
+        }
+        return trimmed;
+    }
+}
+
+fn is_constant_literal_token(s: &str) -> bool {
+    let t = strip_outer_parens(s);
+    if t.is_empty() {
+        return false;
+    }
+    if matches!(t, "true" | "false" | "True" | "False" | "None" | "null" | "undefined") {
+        return true;
+    }
+    if t.parse::<i64>().is_ok() || t.parse::<f64>().is_ok() {
+        return true;
+    }
+    (t.len() >= 2 && t.starts_with('"') && t.ends_with('"'))
+        || (t.len() >= 2 && t.starts_with('\'') && t.ends_with('\''))
+}
+
+fn is_trivial_tautology_expr(expr: &str) -> bool {
+    let t = strip_outer_parens(expr);
+    if matches!(
+        t,
+        "true" | "True" | "!false" | "not False" | "not (False)" | "! (false)"
+    ) {
+        return true;
+    }
+    for op in ["===", "==", "!==", "!="] {
+        if let Some((lhs, rhs)) = t.split_once(op) {
+            let l = strip_outer_parens(lhs);
+            let r = strip_outer_parens(rhs);
+            if is_constant_literal_token(l) && is_constant_literal_token(r) {
+                return true;
+            }
+            if (op == "==" || op == "===") && l == r && !l.contains('(') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn strip_comments_for_language(code: &str, language: &str) -> String {
+    match language {
+        "ts" | "svelte" | "rs" => {
+            let mut out = String::with_capacity(code.len());
+            let bytes = code.as_bytes();
+            let mut i = 0usize;
+            let mut in_str = false;
+            let mut quote = b'"';
+            let mut escaped = false;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if in_str {
+                    out.push(b as char);
+                    if escaped {
+                        escaped = false;
+                    } else if b == b'\\' {
+                        escaped = true;
+                    } else if b == quote {
+                        in_str = false;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if b == b'"' || b == b'\'' || (language != "rs" && b == b'`') {
+                    in_str = true;
+                    quote = b;
+                    out.push(b as char);
+                    i += 1;
+                    continue;
+                }
+                if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                    i += 2;
+                    while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                        if bytes[i] == b'\n' {
+                            out.push('\n');
+                        }
+                        i += 1;
+                    }
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                out.push(b as char);
+                i += 1;
+            }
+            out
+        }
+        _ => {
+            let mut lines = Vec::new();
+            for line in code.lines() {
+                let mut out = String::with_capacity(line.len());
+                let mut in_str = false;
+                let mut quote = '\0';
+                let mut escaped = false;
+                for ch in line.chars() {
+                    if in_str {
+                        out.push(ch);
+                        if escaped {
+                            escaped = false;
+                        } else if ch == '\\' {
+                            escaped = true;
+                        } else if ch == quote {
+                            in_str = false;
+                        }
+                    } else if ch == '"' || ch == '\'' {
+                        in_str = true;
+                        quote = ch;
+                        out.push(ch);
+                    } else if ch == '#' {
+                        break;
+                    } else {
+                        out.push(ch);
+                    }
+                }
+                lines.push(out);
+            }
+            lines.join("\n")
+        }
+    }
+}
+
+fn split_top_level_first_arg(args: &str) -> &str {
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut quote = '\0';
+    let mut escaped = false;
+    for (idx, ch) in args.char_indices() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == quote {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => {
+                in_str = true;
+                quote = ch;
+            }
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => return args[..idx].trim(),
+            _ => {}
+        }
+    }
+    args.trim()
+}
+
+fn split_top_level_two_args(args: &str) -> Option<(&str, &str)> {
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut quote = '\0';
+    let mut escaped = false;
+    let mut first_comma = None;
+    let mut second_comma = None;
+    for (idx, ch) in args.char_indices() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == quote {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => {
+                in_str = true;
+                quote = ch;
+            }
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                if first_comma.is_none() {
+                    first_comma = Some(idx);
+                } else {
+                    second_comma = Some(idx);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let c1 = first_comma?;
+    let a = args[..c1].trim();
+    let b = match second_comma {
+        Some(c2) => args[c1 + 1..c2].trim(),
+        None => args[c1 + 1..].trim(),
+    };
+    Some((a, b))
+}
+
+fn extract_balanced_paren_body(s: &str) -> Option<&str> {
+    let open = s.find('(')?;
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut quote = '\0';
+    let mut escaped = false;
+    for (offset, ch) in s[open..].char_indices() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == quote {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => {
+                in_str = true;
+                quote = ch;
+            }
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(&s[open + 1..open + offset]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Validate that regression witness code contains a real, non-vacuous assertion.
+///
+/// Rejects tautologies (`assert True`, `assert!(true)`, `if (!true)`) and silently
+/// discarded function return values.
+pub fn validate_non_vacuous_witness_code(code: &str, language: &str) -> Result<(), String> {
+    let stripped = strip_comments_for_language(code, language);
+    let non_empty_lines: Vec<&str> = stripped
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if non_empty_lines.is_empty() {
+        return Err("Vacuous regression witness rejected: witness code is empty".to_string());
+    }
+    let compact: String = non_empty_lines.join("\n");
+
+    match language {
+        "ts" | "svelte" => {
+            if compact.contains("typeof result === \"boolean\"")
+                || compact.contains("typeof result === 'boolean'")
+            {
+                return Err(
+                    "Vacuous regression witness rejected: conditional boolean type check passes vacuously on non-boolean results"
+                        .to_string(),
+                );
+            }
+            for line in &non_empty_lines {
+                if let Some(rest) = line.strip_prefix("if") {
+                    let rest_t = rest.trim_start();
+                    if rest_t.starts_with('(') {
+                        if let Some(cond) = extract_balanced_paren_body(rest_t) {
+                            let c = strip_outer_parens(cond);
+                            if matches!(c, "false" | "!true" | "! true") {
+                                return Err(format!(
+                                    "Vacuous regression witness rejected: unreachable guard `if ({cond})`"
+                                ));
+                            }
+                            if let Some(neg) = c.strip_prefix('!') {
+                                if is_trivial_tautology_expr(neg) {
+                                    return Err(format!(
+                                        "Vacuous regression witness rejected: tautological guard `if ({cond})`"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                for prefix in ["assert(", "assert.ok(", "console.assert("] {
+                    if let Some(pos) = line.find(prefix) {
+                        if let Some(body) = extract_balanced_paren_body(&line[pos..]) {
+                            let first = split_top_level_first_arg(body);
+                            if is_trivial_tautology_expr(first) {
+                                return Err(format!(
+                                    "Vacuous regression witness rejected: tautological assertion `{prefix}{first})`"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            let has_check = compact.contains("throw ")
+                || compact.contains("assert(")
+                || compact.contains("assert.")
+                || compact.contains("expect(")
+                || compact.contains("process.exit(");
+            if !has_check {
+                return Err(
+                    "Vacuous regression witness rejected: TypeScript witness must contain an explicit assertion or throw check"
+                        .to_string(),
+                );
+            }
+        }
+        "rs" => {
+            for line in &non_empty_lines {
+                if let Some(rest) = line.strip_prefix("if ") {
+                    let cond = rest.split('{').next().unwrap_or("").trim();
+                    if strip_outer_parens(cond) == "false" {
+                        return Err(
+                            "Vacuous regression witness rejected: unreachable `if false` guard"
+                                .to_string(),
+                        );
+                    }
+                }
+                for mac in ["assert!(", "debug_assert!("] {
+                    if let Some(pos) = line.find(mac) {
+                        if let Some(body) = extract_balanced_paren_body(&line[pos..]) {
+                            let first = split_top_level_first_arg(body);
+                            if is_trivial_tautology_expr(first) {
+                                return Err(format!(
+                                    "Vacuous regression witness rejected: tautological `{mac}{first})`"
+                                ));
+                            }
+                        }
+                    }
+                }
+                for mac in ["assert_eq!(", "debug_assert_eq!("] {
+                    if let Some(pos) = line.find(mac) {
+                        if let Some(body) = extract_balanced_paren_body(&line[pos..]) {
+                            if let Some((lhs, rhs)) = split_top_level_two_args(body) {
+                                let l = strip_outer_parens(lhs);
+                                let r = strip_outer_parens(rhs);
+                                if (is_constant_literal_token(l) && is_constant_literal_token(r))
+                                    || (l == r && !l.contains('('))
+                                {
+                                    return Err(format!(
+                                        "Vacuous regression witness rejected: trivial `{mac}{lhs}, {rhs})`"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let has_check = compact.contains("assert!(")
+                || compact.contains("assert_eq!(")
+                || compact.contains("assert_ne!(")
+                || compact.contains("debug_assert!(")
+                || compact.contains("debug_assert_eq!(")
+                || compact.contains("debug_assert_ne!(")
+                || compact.contains("panic!(")
+                || compact.contains("unreachable!(");
+            if !has_check {
+                return Err(
+                    "Vacuous regression witness rejected: Rust witness must contain an explicit assertion or panic check (discarded calls like `let _ = ...` are forbidden)"
+                        .to_string(),
+                );
+            }
+        }
+        _ => {
+            if compact.contains("isinstance(result, bool)") {
+                return Err(
+                    "Vacuous regression witness rejected: conditional `isinstance(result, bool)` check passes vacuously on non-boolean results"
+                        .to_string(),
+                );
+            }
+            for line in &non_empty_lines {
+                if let Some(rest) = line.strip_prefix("if ") {
+                    let cond = rest.split(':').next().unwrap_or("").trim();
+                    if matches!(strip_outer_parens(cond), "False" | "not True") {
+                        return Err(format!(
+                            "Vacuous regression witness rejected: unreachable Python guard `if {cond}:`"
+                        ));
+                    }
+                }
+                let assert_expr = line
+                    .strip_prefix("assert ")
+                    .or_else(|| line.strip_prefix("assert(").map(|r| r.trim_end_matches(')')));
+                if let Some(rest) = assert_expr {
+                    let cond = split_top_level_first_arg(rest);
+                    if is_trivial_tautology_expr(cond) {
+                        return Err(format!(
+                            "Vacuous regression witness rejected: tautological Python assertion `assert {cond}`"
+                        ));
+                    }
+                }
+            }
+            let has_check = compact.contains("assert ")
+                || compact.contains("assert(")
+                || compact.contains("raise ")
+                || compact.contains("pytest.raises")
+                || compact.contains("sys.exit(")
+                || compact.contains(".assertEqual(")
+                || compact.contains(".assertTrue(")
+                || compact.contains(".assertFalse(");
+            if !has_check {
+                return Err(
+                    "Vacuous regression witness rejected: Python witness must contain an explicit assert or raise check"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    Ok(())
 }
 
 fn parse_named_assignments(input: &str) -> Option<Vec<(String, String)>> {
@@ -1284,9 +1726,12 @@ fn parse_json_array_input(input: &str) -> Option<Vec<Value>> {
 /// Convert a captured [`CounterexampleTrace`] into a fast deterministic Layer-1 regression [`Witness`].
 ///
 /// Supports Python (`py`), TypeScript (`ts`), and Rust (`rs`). When `custom_code` or
-/// `trace.replay_code` is provided it is used directly; otherwise deterministic executable
-/// regression code is synthesized from `target_symbol`, `trace.minimal_input`, `trace.steps`,
-/// and `trace.invariant_violated`.
+/// `trace.replay_code` is provided it is validated for non-vacuity and used directly; otherwise
+/// deterministic executable regression code is synthesized from `target_symbol`,
+/// `trace.minimal_input`, and `trace.invariant_violated`.
+///
+/// Fails closed with an error if a meaningful non-vacuous assertion cannot be constructed
+/// (never synthesizes `assert True`, `assert!(true)`, `if (!true)`, or discarded-return-value calls).
 pub fn build_pinned_regression_witness(
     source_id: &str,
     trace: &CounterexampleTrace,
@@ -1295,7 +1740,7 @@ pub fn build_pinned_regression_witness(
     target_symbol: Option<&str>,
     explicit_witness_id: Option<&str>,
     custom_code: Option<&str>,
-) -> Witness {
+) -> Result<Witness, String> {
     let id = explicit_witness_id.map_or_else(
         || format!("pinned:{}", sanitize_witness_id_fragment(source_id)),
         String::from,
@@ -1311,19 +1756,35 @@ pub fn build_pinned_regression_witness(
     );
 
     let code = if let Some(explicit) = custom_code.filter(|s| !s.trim().is_empty()) {
-        explicit.trim().to_string()
+        let trimmed = explicit.trim().to_string();
+        validate_non_vacuous_witness_code(&trimmed, language)?;
+        trimmed
     } else if let Some(replay) = trace.replay_code.as_deref().filter(|s| !s.trim().is_empty()) {
-        replay.trim().to_string()
+        let trimmed = replay.trim().to_string();
+        validate_non_vacuous_witness_code(&trimmed, language)?;
+        trimmed
     } else {
-        synthesize_regression_code(trace, language, target_symbol, label)
+        let synthesized = synthesize_regression_code(trace, language, target_symbol, label)?;
+        validate_non_vacuous_witness_code(&synthesized, language)?;
+        synthesized
     };
 
-    Witness {
+    Ok(Witness {
         id,
         description,
         code,
         target_nodes,
-    }
+    })
+}
+
+fn synthesis_failed(label: &str, detail: &str) -> String {
+    format!(
+        "Cannot synthesize a non-vacuous regression witness for '{label}': {detail}. Supply explicit regression assertion `code` or `counterexample.replayCode`."
+    )
+}
+
+fn expr_is_self_contained_call(expr: &str) -> bool {
+    expr.contains('(') && expr.contains(')') && !expr.contains("result")
 }
 
 fn synthesize_regression_code(
@@ -1331,7 +1792,7 @@ fn synthesize_regression_code(
     language: &str,
     target_symbol: Option<&str>,
     label: &str,
-) -> String {
+) -> Result<String, String> {
     let msg = escape_double_quoted(&format!(
         "Pinned counterexample regression ({label})"
     ));
@@ -1343,9 +1804,9 @@ fn synthesize_regression_code(
     let min_input = trace.minimal_input.as_deref().map(str::trim);
 
     match language {
-        "ts" | "svelte" => synthesize_ts_regression(target_symbol, min_input, inv, &msg),
-        "rs" => synthesize_rust_regression(target_symbol, min_input, inv, &msg),
-        _ => synthesize_python_regression(target_symbol, min_input, inv, &msg),
+        "ts" | "svelte" => synthesize_ts_regression(target_symbol, min_input, inv, &msg, label),
+        "rs" => synthesize_rust_regression(target_symbol, min_input, inv, &msg, label),
+        _ => synthesize_python_regression(target_symbol, min_input, inv, &msg, label),
     }
 }
 
@@ -1354,13 +1815,14 @@ fn synthesize_python_regression(
     min_input: Option<&str>,
     inv_expr: Option<&str>,
     msg: &str,
-) -> String {
+    label: &str,
+) -> Result<String, String> {
     if let Some(expr) = inv_expr {
         if target_symbol.is_some_and(|sym| expr.contains(&format!("{sym}("))) {
-            return format!("assert ({expr}), \"{msg}\"");
+            return Ok(format!("assert ({expr}), \"{msg}\""));
         }
     }
-    if let (Some(sym), Some(input)) = (target_symbol, min_input) {
+    if let (Some(sym), Some(input), Some(expr)) = (target_symbol, min_input, inv_expr) {
         if let Some(assignments) = parse_named_assignments(input) {
             let mut lines = Vec::new();
             let mut kw_args = Vec::new();
@@ -1369,40 +1831,27 @@ fn synthesize_python_regression(
                 kw_args.push(format!("{k}={k}"));
             }
             lines.push(format!("result = {sym}({})", kw_args.join(", ")));
-            if let Some(expr) = inv_expr {
-                lines.push(format!("assert ({expr}), \"{msg}\""));
-            } else {
-                lines.push(format!(
-                    "if isinstance(result, bool): assert result, \"{msg}\""
-                ));
-            }
-            return lines.join("\n");
+            lines.push(format!("assert ({expr}), \"{msg}\""));
+            return Ok(lines.join("\n"));
         }
         if let Some(arr) = parse_json_array_input(input) {
             let args: Vec<String> = arr.iter().map(Value::to_string).collect();
             let call = format!("result = {sym}({})", args.join(", "));
-            let check = if let Some(expr) = inv_expr {
-                format!("assert ({expr}), \"{msg}\"")
-            } else {
-                format!("if isinstance(result, bool): assert result, \"{msg}\"")
-            };
-            return format!("{call}\n{check}");
+            return Ok(format!("{call}\nassert ({expr}), \"{msg}\""));
         }
         if input.contains(&format!("{sym}(")) {
-            return format!(
-                "result = {input}\nif isinstance(result, bool): assert result, \"{msg}\""
-            );
+            return Ok(format!("result = {input}\nassert ({expr}), \"{msg}\""));
         }
     }
     if let Some(expr) = inv_expr {
-        return format!("assert ({expr}), \"{msg}\"");
+        if expr_is_self_contained_call(expr) {
+            return Ok(format!("assert ({expr}), \"{msg}\""));
+        }
     }
-    if let Some(sym) = target_symbol {
-        return format!(
-            "result = {sym}()\nif isinstance(result, bool): assert result, \"{msg}\""
-        );
-    }
-    format!("assert True, \"{msg}\"")
+    Err(synthesis_failed(
+        label,
+        "trace lacks an executable target call and non-vacuous invariant expression",
+    ))
 }
 
 fn synthesize_ts_regression(
@@ -1410,22 +1859,20 @@ fn synthesize_ts_regression(
     min_input: Option<&str>,
     inv_expr: Option<&str>,
     msg: &str,
-) -> String {
+    label: &str,
+) -> Result<String, String> {
     if let Some(expr) = inv_expr {
         if target_symbol.is_some_and(|sym| expr.contains(&format!("{sym}("))) {
-            return format!("if (!({expr})) {{ throw new Error(\"{msg}\"); }}");
+            return Ok(format!("if (!({expr})) {{ throw new Error(\"{msg}\"); }}"));
         }
     }
-    if let (Some(sym), Some(input)) = (target_symbol, min_input) {
+    if let (Some(sym), Some(input), Some(expr)) = (target_symbol, min_input, inv_expr) {
         if let Some(arr) = parse_json_array_input(input) {
             let args: Vec<String> = arr.iter().map(Value::to_string).collect();
             let call = format!("const result = {sym}({});", args.join(", "));
-            let check = if let Some(expr) = inv_expr {
-                format!("if (!({expr})) {{ throw new Error(\"{msg}\"); }}")
-            } else {
-                format!("if (typeof result === \"boolean\" && !result) {{ throw new Error(\"{msg}\"); }}")
-            };
-            return format!("{call}\n{check}");
+            return Ok(format!(
+                "{call}\nif (!({expr})) {{ throw new Error(\"{msg}\"); }}"
+            ));
         }
         if let Some(assignments) = parse_named_assignments(input) {
             let mut lines = Vec::new();
@@ -1435,25 +1882,19 @@ fn synthesize_ts_regression(
                 arg_names.push(k);
             }
             lines.push(format!("const result = {sym}({});", arg_names.join(", ")));
-            if let Some(expr) = inv_expr {
-                lines.push(format!("if (!({expr})) {{ throw new Error(\"{msg}\"); }}"));
-            } else {
-                lines.push(format!(
-                    "if (typeof result === \"boolean\" && !result) {{ throw new Error(\"{msg}\"); }}"
-                ));
-            }
-            return lines.join("\n");
+            lines.push(format!("if (!({expr})) {{ throw new Error(\"{msg}\"); }}"));
+            return Ok(lines.join("\n"));
         }
     }
     if let Some(expr) = inv_expr {
-        return format!("if (!({expr})) {{ throw new Error(\"{msg}\"); }}");
+        if expr_is_self_contained_call(expr) {
+            return Ok(format!("if (!({expr})) {{ throw new Error(\"{msg}\"); }}"));
+        }
     }
-    if let Some(sym) = target_symbol {
-        return format!(
-            "const result = {sym}();\nif (typeof result === \"boolean\" && !result) {{ throw new Error(\"{msg}\"); }}"
-        );
-    }
-    format!("if (!true) {{ throw new Error(\"{msg}\"); }}")
+    Err(synthesis_failed(
+        label,
+        "trace lacks an executable target call and non-vacuous invariant expression",
+    ))
 }
 
 fn synthesize_rust_regression(
@@ -1461,13 +1902,14 @@ fn synthesize_rust_regression(
     min_input: Option<&str>,
     inv_expr: Option<&str>,
     msg: &str,
-) -> String {
+    label: &str,
+) -> Result<String, String> {
     if let Some(expr) = inv_expr {
         if target_symbol.is_some_and(|sym| expr.contains(&format!("{sym}("))) {
-            return format!("assert!({expr}, \"{msg}\");");
+            return Ok(format!("assert!({expr}, \"{msg}\");"));
         }
     }
-    if let (Some(sym), Some(input)) = (target_symbol, min_input) {
+    if let (Some(sym), Some(input), Some(expr)) = (target_symbol, min_input, inv_expr) {
         if let Some(assignments) = parse_named_assignments(input) {
             let mut lines = Vec::new();
             let mut arg_names = Vec::new();
@@ -1476,31 +1918,24 @@ fn synthesize_rust_regression(
                 arg_names.push(k);
             }
             lines.push(format!("let result = {sym}({});", arg_names.join(", ")));
-            if let Some(expr) = inv_expr {
-                lines.push(format!("assert!({expr}, \"{msg}\");"));
-            } else {
-                lines.push("let _ = result;".to_string());
-            }
-            return lines.join("\n");
+            lines.push(format!("assert!({expr}, \"{msg}\");"));
+            return Ok(lines.join("\n"));
         }
         if let Some(arr) = parse_json_array_input(input) {
             let args: Vec<String> = arr.iter().map(Value::to_string).collect();
             let call = format!("let result = {sym}({});", args.join(", "));
-            let check = if let Some(expr) = inv_expr {
-                format!("assert!({expr}, \"{msg}\");")
-            } else {
-                "let _ = result;".to_string()
-            };
-            return format!("{call}\n{check}");
+            return Ok(format!("{call}\nassert!({expr}, \"{msg}\");"));
         }
     }
     if let Some(expr) = inv_expr {
-        return format!("assert!({expr}, \"{msg}\");");
+        if expr_is_self_contained_call(expr) {
+            return Ok(format!("assert!({expr}, \"{msg}\");"));
+        }
     }
-    if let Some(sym) = target_symbol {
-        return format!("let _ = {sym}();");
-    }
-    format!("assert!(true, \"{msg}\");")
+    Err(synthesis_failed(
+        label,
+        "trace lacks an executable target call and non-vacuous invariant expression",
+    ))
 }
 
 #[cfg(test)]
@@ -1715,7 +2150,8 @@ VERIFICATION:- FAILED
             Some("compute_refund"),
             None,
             None,
-        );
+        )
+        .unwrap();
         assert_eq!(py.id, "pinned:p_1");
         assert!(py.code.contains("compute_refund(captured=captured, requested=requested)"));
         assert!(py.code.contains("assert (result <= captured)"));
@@ -1728,7 +2164,8 @@ VERIFICATION:- FAILED
             Some("computeRefund"),
             None,
             None,
-        );
+        )
+        .unwrap();
         assert!(ts.code.contains("computeRefund(captured, requested)"));
         assert!(ts.code.contains("if (!(result <= captured))"));
 
@@ -1740,8 +2177,118 @@ VERIFICATION:- FAILED
             Some("compute_refund"),
             None,
             None,
-        );
+        )
+        .unwrap();
         assert!(rs.code.contains("compute_refund(captured, requested)"));
         assert!(rs.code.contains("assert!(result <= captured"));
+    }
+
+    #[test]
+    fn refuses_to_synthesize_vacuous_or_discarded_call_witnesses() {
+        let bare_trace = CounterexampleTrace {
+            runner_kind: "command".to_string(),
+            probe_id: Some("p_bare".to_string()),
+            property_name: Some("opaque_failure".to_string()),
+            seed: None,
+            minimal_input: None,
+            steps: vec![],
+            shrunk: false,
+            invariant_violated: Some("Error: exit status 1".to_string()),
+            spec_file: None,
+            target_nodes: vec![],
+            replay_code: None,
+            raw_excerpt: None,
+        };
+        for lang in ["py", "ts", "rs"] {
+            assert!(
+                build_pinned_regression_witness("p_bare", &bare_trace, lang, vec![], None, None, None)
+                    .is_err(),
+                "must fail closed instead of synthesizing vacuous {lang} witness"
+            );
+            assert!(
+                build_pinned_regression_witness(
+                    "p_bare",
+                    &bare_trace,
+                    lang,
+                    vec![],
+                    Some("compute_refund"),
+                    None,
+                    None,
+                )
+                .is_err(),
+                "must fail closed instead of synthesizing zero-arg discarded-call {lang} witness"
+            );
+        }
+
+        let input_only_trace = CounterexampleTrace {
+            minimal_input: Some("captured = 100, requested = 150".to_string()),
+            invariant_violated: Some("Error: refund failed".to_string()),
+            ..bare_trace.clone()
+        };
+        for lang in ["py", "ts", "rs"] {
+            assert!(
+                build_pinned_regression_witness(
+                    "p_in",
+                    &input_only_trace,
+                    lang,
+                    vec![],
+                    Some("compute_refund"),
+                    None,
+                    None,
+                )
+                .is_err(),
+                "must fail closed when invariant is prose instead of emitting bool-check/discarded-call {lang} witness"
+            );
+        }
+
+        let vacuous_cases = [
+            ("py", "assert True"),
+            ("py", "assert (True), \"always passes\""),
+            ("py", "assert 1 == 1"),
+            ("py", "assert not False"),
+            ("py", "result = compute_refund(100, 150)"),
+            ("py", "result = compute_refund(100, 150)\nif isinstance(result, bool): assert result"),
+            ("py", "pass"),
+            ("ts", "if (!true) { throw new Error('never'); }"),
+            ("ts", "if (false) { throw new Error('never'); }"),
+            ("ts", "assert(true);"),
+            ("ts", "const result = computeRefund(100, 150);"),
+            ("ts", "const result = computeRefund(100, 150);\nif (typeof result === \"boolean\" && !result) { throw new Error('x'); }"),
+            ("rs", "assert!(true);"),
+            ("rs", "assert!(true, \"vacuous\");"),
+            ("rs", "assert_eq!(1, 1);"),
+            ("rs", "let _ = compute_refund(100, 150);"),
+        ];
+        for (lang, bad_code) in vacuous_cases {
+            assert!(
+                validate_non_vacuous_witness_code(bad_code, lang).is_err(),
+                "expected vacuous {lang} code to be rejected: {bad_code}"
+            );
+            assert!(
+                build_pinned_regression_witness(
+                    "p_vac",
+                    &bare_trace,
+                    lang,
+                    vec![],
+                    Some("compute_refund"),
+                    None,
+                    Some(bad_code),
+                )
+                .is_err(),
+                "expected build_pinned_regression_witness to reject vacuous custom {lang} code: {bad_code}"
+            );
+        }
+
+        let valid_py = build_pinned_regression_witness(
+            "p_ok",
+            &bare_trace,
+            "py",
+            vec!["fn_refund".into()],
+            Some("compute_refund"),
+            None,
+            Some("assert compute_refund(100, 150) <= 100"),
+        )
+        .unwrap();
+        assert_eq!(valid_py.code, "assert compute_refund(100, 150) <= 100");
     }
 }

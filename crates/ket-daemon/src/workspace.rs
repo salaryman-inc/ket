@@ -20,12 +20,12 @@ use crate::object_store::{
 use crate::transaction::{bytes_digest, combine_revision, file_digest, revision, Transaction};
 use crate::write_atomic;
 use ket_core::{
-    apply_patch_set, hash_body, ActorType, Assumption, BilingualMigrationTracker, BilingualNode,
-    CausalPatch, CounterexampleTrace, DataWitness, EdgeKind, EnvironmentManager, EnvironmentState,
-    FinalityController, FrontierId, GraphOp, KetRepo, LandingAuthorization, MetricsTracker,
-    MigrationStatus, NarrativeEntry, NarrativeLedger, NodeId, NodeKind, PatchId, PersistedEnvState,
-    PreviewDeployStatus, PreviewEnvironment, Principal, SemanticGraph, SolveReport,
-    VerificationResult, VerificationTimings, Witness,
+    apply_patch_set, hash_body, hash_contract, ActorType, Assumption, BilingualMigrationTracker,
+    BilingualNode, CausalPatch, CounterexampleTrace, DataWitness, EdgeKind, EnvironmentManager,
+    EnvironmentState, FinalityController, FrontierId, GraphOp, KetRepo, LandingAuthorization,
+    LivePairState, MetricsTracker, MigrationStatus, NarrativeEntry, NarrativeLedger, NodeId,
+    NodeKind, PatchId, PersistedEnvState, PreviewDeployStatus, PreviewEnvironment, Principal,
+    SemanticGraph, SolveReport, VerificationResult, VerificationTimings, Witness,
 };
 use ket_crypto::persistence::{read_json_lines_with_bytes, WorkspaceLock};
 use ket_crypto::schema;
@@ -1699,11 +1699,8 @@ impl KetWorkspaceServer {
         let relink = self
             .registry
             .relink_incremental(&mut self.repo.graph, &touched_ids)?;
-        for nid in &touched_ids {
-            if let Some(node) = self.repo.graph.get_node(nid) {
-                self.migrations
-                    .on_source_node_mutated(nid, &hash_body(&node.body));
-            }
+        if !self.migrations.nodes.is_empty() {
+            self.migrations.sync_with_graph(&self.repo.graph);
         }
         let fid = self.repo.frontier_id();
         self.repo
@@ -4779,6 +4776,29 @@ impl KetWorkspaceServer {
         ))
     }
 
+    fn reconstruct_failing_graph_for_patch(&self, patch_id: &str) -> Option<SemanticGraph> {
+        let target_idx = self
+            .log
+            .entries
+            .iter()
+            .position(|entry| entry.patch.id == patch_id)?;
+        let try_replay = |include_all_excised: bool| -> Option<SemanticGraph> {
+            let mut failing = KetRepo::new(self.genesis_graph.clone(), vec![]);
+            for entry in &self.log.entries[..=target_idx] {
+                let is_target = entry.patch.id == patch_id;
+                if include_all_excised || is_target || !self.excised_patch_ids.contains(&entry.patch.id) {
+                    failing.replay_committed_patch(entry.patch.clone()).ok()?;
+                }
+            }
+            Some(failing.graph)
+        };
+        let failing_graph = try_replay(false).or_else(|| try_replay(true))?;
+        if failing_graph.merkle_root_hex() == self.repo.graph.merkle_root_hex() {
+            return None;
+        }
+        Some(failing_graph)
+    }
+
     fn tool_pin_counterexample(&mut self, args: &Value) -> Result<Value, String> {
         let Some(actor_id) = args["actorId"]
             .as_str()
@@ -4864,7 +4884,7 @@ impl KetWorkspaceServer {
                 .flatten()
             });
         let custom_code = args["code"].as_str();
-        let witness = ket_lang::build_pinned_regression_witness(
+        let witness = match ket_lang::build_pinned_regression_witness(
             &source_id,
             &trace,
             &language,
@@ -4872,7 +4892,16 @@ impl KetWorkspaceServer {
             target_symbol,
             explicit_id,
             custom_code,
-        );
+        ) {
+            Ok(w) => w,
+            Err(reason) => {
+                return Ok(json!({
+                    "ok": false,
+                    "status": "verification_failed",
+                    "reason": reason,
+                }));
+            }
+        };
 
         if self.repo.registered_witnesses.contains_id(&witness.id) {
             return Err(format!(
@@ -4902,6 +4931,30 @@ impl KetWorkspaceServer {
                 "verification": verification,
             }));
         }
+
+        let failing_patch_id = args["failingPatchId"].as_str().unwrap_or(&source_id);
+        let red_to_green_verified =
+            if let Some(failing_graph) = self.reconstruct_failing_graph_for_patch(failing_patch_id)
+            {
+                let failing_verification =
+                    self.verify_graph(&failing_graph, std::slice::from_ref(&witness));
+                if failing_verification.ok {
+                    return Ok(json!({
+                        "ok": false,
+                        "status": "verification_failed",
+                        "reason": format!(
+                            "Pinned counterexample witness '{}' is vacuous or non-reproducing: it passed on the failing graph for '{}' instead of demonstrating red-to-green detection",
+                            witness.id, failing_patch_id
+                        ),
+                        "witness": witness,
+                        "verification": verification,
+                        "failingVerification": failing_verification,
+                    }));
+                }
+                verification.ok && !failing_verification.ok
+            } else {
+                false
+            };
 
         let target_env = args["targetEnv"].as_str().unwrap_or("dev");
         let prepare_only = args["prepareOnly"].as_bool() == Some(true);
@@ -5020,6 +5073,7 @@ impl KetWorkspaceServer {
             "witness": witness,
             "sourceId": source_id,
             "verification": verification,
+            "redToGreenVerified": red_to_green_verified,
         }))
     }
 
@@ -5099,13 +5153,27 @@ impl KetWorkspaceServer {
             self.resolve_symbol_alias(tr)
                 .unwrap_or_else(|| tr.to_string())
         });
-        let data_witnesses: Vec<DataWitness> = args["dataWitnesses"]
-            .as_array()
-            .map_or_default(|arr| {
-                arr.iter()
-                    .filter_map(|v| serde_json::from_value::<DataWitness>(v.clone()).ok())
-                    .collect()
-            });
+        let data_witnesses: Vec<DataWitness> = if args["dataWitnesses"].is_null() {
+            Vec::new()
+        } else {
+            let arr = args["dataWitnesses"]
+                .as_array()
+                .ok_or_else(|| "ket_migration_register dataWitnesses must be an array".to_string())?;
+            let mut parsed = Vec::with_capacity(arr.len());
+            let mut seen_ids = BTreeSet::new();
+            for item in arr {
+                let dw: DataWitness = serde_json::from_value(item.clone())
+                    .map_err(|e| format!("Invalid dataWitness entry: {e}"))?;
+                if dw.id.trim().is_empty() {
+                    return Err("DataWitness id must not be empty".to_string());
+                }
+                if !seen_ids.insert(dw.id.clone()) {
+                    return Err(format!("Duplicate DataWitness id '{}'", dw.id));
+                }
+                parsed.push(dw);
+            }
+            parsed
+        };
         let target = json!({
             "nodeId": resolved_source,
             "targetLang": target_lang,
@@ -5202,10 +5270,12 @@ impl KetWorkspaceServer {
         }
         let (entry, verification) =
             self.migration_verify_locked(&resolved_source, passed_override, &witnesses, note)?;
-        let equivalent = matches!(
-            &entry.status,
-            MigrationStatus::Equivalent { verified_hash } if verified_hash == &entry.source_body_hash
+        let live = LivePairState::from_graph(
+            &self.repo.graph,
+            &entry.node_id,
+            entry.target_node_id.as_deref(),
         );
+        let equivalent = entry.is_freshly_equivalent(&live);
         Ok(json!({
             "ok": equivalent,
             "migration": entry,
@@ -5300,7 +5370,8 @@ impl KetWorkspaceServer {
             Err(reason) => {
                 let blockers = self
                     .migrations
-                    .blocking_dependencies(&self.repo.graph, &resolved_source);
+                    .blocking_dependencies(&self.repo.graph, &resolved_source)
+                    .unwrap_or_else(|_| vec![format!("missing:{resolved_source}")]);
                 Ok(json!({
                     "ok": false,
                     "nodeId": resolved_source,
@@ -5327,15 +5398,30 @@ impl KetWorkspaceServer {
             .get_node(&node_id)
             .ok_or_else(|| format!("Source node not found: {node_id}"))?
             .clone();
+        let mut seen_ids = BTreeSet::new();
+        for dw in &data_witnesses {
+            if dw.id.trim().is_empty() {
+                return Err("DataWitness id must not be empty".to_string());
+            }
+            if !seen_ids.insert(dw.id.clone()) {
+                return Err(format!("Duplicate DataWitness id '{}'", dw.id));
+            }
+        }
         let target_node_id = target_ref.map(|tr| {
             self.resolve_symbol_alias(tr)
                 .unwrap_or_else(|| tr.to_string())
         });
+        let target_node = target_node_id
+            .as_deref()
+            .and_then(|tid| self.repo.graph.get_node(tid));
         let entry = BilingualNode {
             node_id: source_node.id.clone(),
             source_lang: source_node.language.clone(),
             target_lang: target_lang.to_string(),
             source_body_hash: hash_body(&source_node.body),
+            target_body_hash: target_node.map(|t| hash_body(&t.body)),
+            source_contract_hash: Some(hash_contract(&source_node.contract)),
+            target_contract_hash: target_node.map(|t| hash_contract(&t.contract)),
             status: if target_node_id.is_some() {
                 MigrationStatus::Draft
             } else {
@@ -5368,17 +5454,20 @@ impl KetWorkspaceServer {
         }
         let mut registered = Vec::with_capacity(source_nodes.len());
         for src in source_nodes {
-            let target_id = target_module.and_then(|tm| {
+            let target_node = target_module.and_then(|tm| {
                 self.repo
                     .graph
                     .find_by_module_and_name(tm, &src.name)
-                    .map(|t| t.id.clone())
             });
+            let target_id = target_node.map(|t| t.id.clone());
             let entry = BilingualNode {
                 node_id: src.id.clone(),
                 source_lang: src.language.clone(),
                 target_lang: target_lang.to_string(),
                 source_body_hash: hash_body(&src.body),
+                target_body_hash: target_node.map(|t| hash_body(&t.body)),
+                source_contract_hash: Some(hash_contract(&src.contract)),
+                target_contract_hash: target_node.map(|t| hash_contract(&t.contract)),
                 status: if target_id.is_some() {
                     MigrationStatus::Draft
                 } else {
@@ -5404,41 +5493,154 @@ impl KetWorkspaceServer {
         let node_id = self
             .resolve_symbol_alias(source_ref)
             .unwrap_or_else(|| source_ref.to_string());
-        if !self.migrations.nodes.contains_key(&node_id) {
+        let Some(existing) = self.migrations.get(&node_id).cloned() else {
             return Err(format!("Node {node_id} is not registered for migration"));
+        };
+        let live = LivePairState::from_graph(
+            &self.repo.graph,
+            &node_id,
+            existing.target_node_id.as_deref(),
+        );
+        if let Some(entry) = self.migrations.get_mut(&node_id) {
+            entry.sync_with_live(&live);
         }
-        if let Some(live) = self.repo.graph.get_node(&node_id) {
-            let live_hash = hash_body(&live.body);
-            self.migrations.on_source_node_mutated(&node_id, &live_hash);
+        if !live.source_exists {
+            let msg = format!("Live source node {node_id} not found in semantic graph");
+            let entry = self.migrations.get_mut(&node_id).unwrap();
+            entry.verify_equivalence(&live, vec![], false);
+            entry.last_verification_note = Some(msg);
+            return Ok((entry.clone(), None));
         }
-        let (passed, ver_opt, derived_note) = if let Some(explicit) = passed_override {
-            (explicit, None, note)
-        } else {
-            let target_id = self
-                .migrations
-                .get(&node_id)
-                .and_then(|e| e.target_node_id.clone());
-            if let Some(ref tid) = target_id {
-                if self.repo.graph.get_node(tid).is_none() {
-                    let msg = format!("Target twin node {tid} not found in semantic graph");
+        let Some(ref tid) = existing.target_node_id else {
+            let msg = format!("Migration for {node_id} has no paired target twin node");
+            let entry = self.migrations.get_mut(&node_id).unwrap();
+            entry.verify_equivalence(&live, vec![], false);
+            entry.last_verification_note = Some(msg);
+            return Ok((entry.clone(), None));
+        };
+        if !live.target_exists {
+            let msg = format!("Target twin node {tid} not found in semantic graph");
+            let entry = self.migrations.get_mut(&node_id).unwrap();
+            entry.verify_equivalence(&live, vec![], false);
+            entry.last_verification_note = Some(msg);
+            return Ok((entry.clone(), None));
+        }
+
+        if passed_override == Some(false) {
+            let entry = self.migrations.get_mut(&node_id).unwrap();
+            entry.verify_equivalence(&live, vec![], false);
+            entry.last_verification_note =
+                note.or_else(|| Some("Verification marked failed".to_string()));
+            return Ok((entry.clone(), None));
+        }
+
+        let source_node = self.repo.graph.get_node(&node_id).unwrap().clone();
+        let target_node = self.repo.graph.get_node(tid).unwrap().clone();
+        let mut compiled_data_witnesses: Vec<Witness> = Vec::new();
+        let mut dw_pairs: Vec<(String, String, String)> = Vec::new();
+        for dw in &existing.data_witnesses {
+            let src_wid = format!("migration_dw:{}:source:{}", node_id, dw.id);
+            let tgt_wid = format!("migration_dw:{}:target:{}", node_id, dw.id);
+            let src_w = match ket_lang::compile_data_witness_for_node(
+                &source_node,
+                src_wid.clone(),
+                dw,
+            ) {
+                Ok(w) => w,
+                Err(err) => {
                     let entry = self.migrations.get_mut(&node_id).unwrap();
-                    entry.verify_equivalence(false);
-                    entry.last_verification_note = Some(msg);
+                    entry.verify_equivalence(&live, vec![], false);
+                    entry.last_verification_note = Some(err);
                     return Ok((entry.clone(), None));
                 }
+            };
+            let tgt_w = match ket_lang::compile_data_witness_for_node(
+                &target_node,
+                tgt_wid.clone(),
+                dw,
+            ) {
+                Ok(w) => w,
+                Err(err) => {
+                    let entry = self.migrations.get_mut(&node_id).unwrap();
+                    entry.verify_equivalence(&live, vec![], false);
+                    entry.last_verification_note = Some(err);
+                    return Ok((entry.clone(), None));
+                }
+            };
+            compiled_data_witnesses.push(src_w);
+            compiled_data_witnesses.push(tgt_w);
+            dw_pairs.push((dw.id.clone(), src_wid, tgt_wid));
+        }
+
+        let must_execute = passed_override.is_none()
+            || !compiled_data_witnesses.is_empty()
+            || !witnesses.is_empty();
+
+        let (passed, executed_data_witnesses, ver_opt, derived_note) = if must_execute {
+            let mut all_witnesses: Vec<Witness> = witnesses.to_vec();
+            all_witnesses.extend(compiled_data_witnesses);
+            let ver = self.verify_graph(&self.repo.graph, &all_witnesses);
+            let mut executed = Vec::new();
+            let mut dw_failures = Vec::new();
+            for (dw_id, src_wid, tgt_wid) in &dw_pairs {
+                let src_res = ver
+                    .witness_results
+                    .iter()
+                    .find(|r| r.witness_id == *src_wid);
+                let tgt_res = ver
+                    .witness_results
+                    .iter()
+                    .find(|r| r.witness_id == *tgt_wid);
+                match (src_res, tgt_res) {
+                    (Some(sr), Some(tr)) if sr.passed && tr.passed => {
+                        executed.push(dw_id.clone());
+                    }
+                    (Some(sr), _) if !sr.passed => {
+                        dw_failures.push(format!(
+                            "DataWitness '{dw_id}' failed on source {}: {}",
+                            node_id,
+                            sr.error.as_deref().unwrap_or("failed")
+                        ));
+                    }
+                    (_, Some(tr)) if !tr.passed => {
+                        dw_failures.push(format!(
+                            "DataWitness '{dw_id}' failed on target {tid}: {}",
+                            tr.error.as_deref().unwrap_or("failed")
+                        ));
+                    }
+                    _ => {
+                        dw_failures.push(format!(
+                            "DataWitness '{dw_id}' did not execute on both source ({node_id}) and target ({tid})"
+                        ));
+                    }
+                }
             }
-            let ver = self.verify_graph(&self.repo.graph, witnesses);
+            let all_ok = ver.ok
+                && dw_failures.is_empty()
+                && executed.len() == existing.data_witnesses.len();
             let auto_note = note.or_else(|| {
-                if ver.ok {
+                if all_ok {
                     Some("Differential verification passed".to_string())
                 } else {
-                    Some(format!("Verification failed: {}", ver.type_errors.join("; ")))
+                    let mut errs = ver.type_errors.clone();
+                    errs.extend(dw_failures);
+                    for wr in ver.witness_results.iter().filter(|r| !r.passed) {
+                        errs.push(format!(
+                            "{}: {}",
+                            wr.witness_id,
+                            wr.error.as_deref().unwrap_or("failed")
+                        ));
+                    }
+                    Some(format!("Verification failed: {}", errs.join("; ")))
                 }
             });
-            (ver.ok, Some(ver), auto_note)
+            (all_ok, executed, Some(ver), auto_note)
+        } else {
+            (true, vec![], None, note)
         };
+
         let entry = self.migrations.get_mut(&node_id).unwrap();
-        entry.verify_equivalence(passed);
+        entry.verify_equivalence(&live, executed_data_witnesses, passed);
         if derived_note.is_some() {
             entry.last_verification_note = derived_note;
         }
@@ -5490,25 +5692,19 @@ impl KetWorkspaceServer {
         }
         let mut cut = Vec::new();
         while !remaining.is_empty() {
-            let ready: Vec<NodeId> = remaining
-                .iter()
-                .filter(|id| {
-                    self.migrations
-                        .blocking_dependencies(&self.repo.graph, id)
-                        .is_empty()
-                })
-                .cloned()
-                .collect();
+            let mut ready = Vec::new();
+            for id in &remaining {
+                let deps = self.migrations.blocking_dependencies(&self.repo.graph, id)?;
+                if deps.is_empty() {
+                    ready.push(id.clone());
+                }
+            }
             if ready.is_empty() {
-                let blocked: Vec<String> = remaining
-                    .iter()
-                    .map(|id| {
-                        let deps = self
-                            .migrations
-                            .blocking_dependencies(&self.repo.graph, id);
-                        format!("{id} (blocked by {})", deps.join(", "))
-                    })
-                    .collect();
+                let mut blocked = Vec::new();
+                for id in &remaining {
+                    let deps = self.migrations.blocking_dependencies(&self.repo.graph, id)?;
+                    blocked.push(format!("{id} (blocked by {})", deps.join(", ")));
+                }
                 return Err(format!(
                     "Module {module} cutover blocked: {}",
                     blocked.join("; ")

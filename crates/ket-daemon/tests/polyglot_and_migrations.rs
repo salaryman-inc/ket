@@ -323,6 +323,11 @@ fn bilingual_migration_persists_across_restart_and_enforces_moving_target_and_bo
         "export function computeTax(subtotal: number): number {\n  return Math.floor(subtotal * 0.08);\n}\n\nexport function quoteTotal(subtotal: number): number {\n  return subtotal + computeTax(subtotal);\n}\n",
     )
     .unwrap();
+    fs::write(
+        root.join("pricing_rs.rs"),
+        "pub fn compute_tax(subtotal: i64) -> i64 {\n    subtotal * 8 / 100\n}\n\npub fn quote_total(subtotal: i64) -> i64 {\n    subtotal + compute_tax(subtotal)\n}\n",
+    )
+    .unwrap();
 
     let mut ws = KetWorkspaceServer::new(
         root,
@@ -345,7 +350,7 @@ fn bilingual_migration_persists_across_restart_and_enforces_moving_target_and_bo
             "actorId": "agent-mig",
             "symbol": "pricing::computeTax",
             "targetLang": "rs",
-            "targetNodeId": "rs_fn_pricing_compute_tax",
+            "targetSymbol": "pricing_rs::compute_tax",
         }),
         &key_mig,
     );
@@ -358,7 +363,7 @@ fn bilingual_migration_persists_across_restart_and_enforces_moving_target_and_bo
             "actorId": "agent-mig",
             "symbol": "pricing::quoteTotal",
             "targetLang": "rs",
-            "targetNodeId": "rs_fn_pricing_quote_total",
+            "targetSymbol": "pricing_rs::quote_total",
         }),
         &key_mig,
     );
@@ -506,4 +511,365 @@ fn bilingual_migration_persists_across_restart_and_enforces_moving_target_and_bo
             .status,
         MigrationStatus::Cutover
     );
+}
+
+#[test]
+fn bilingual_migration_executes_data_witnesses_blocks_target_drift_and_requires_live_nodes() {
+    let src_dir = tempfile::tempdir().unwrap();
+    let store_dir = tempfile::tempdir().unwrap();
+    let root = src_dir.path();
+
+    fs::write(
+        root.join("pricing_py.py"),
+        "def compute_tax(subtotal: int) -> int:\n    return subtotal * 8 // 100\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("pricing_rs.rs"),
+        "pub fn compute_tax(subtotal: i64) -> i64 {\n    subtotal * 7 / 100\n}\n",
+    )
+    .unwrap();
+
+    let mut ws = KetWorkspaceServer::new(
+        root,
+        Some(store_dir.path().to_path_buf()),
+        McpProfile::Full,
+    )
+    .unwrap()
+    .with_unsafe_unsandboxed_witnesses(true);
+    let key_mig = ActorKeyPair::generate("agent-mig").unwrap();
+    ws.register_public_key_agent(
+        "agent-mig",
+        &key_mig.public_key_b64,
+        CapabilityPolicy::operator_full(),
+    );
+
+    let reg = signed_call(
+        &mut ws,
+        "ket_migration_register",
+        json!({
+            "actorId": "agent-mig",
+            "symbol": "pricing_py::compute_tax",
+            "targetLang": "rs",
+            "targetSymbol": "pricing_rs::compute_tax",
+            "dataWitnesses": [
+                { "id": "dw_100", "inputJson": "[100]", "expectedOutputJson": "8" },
+                { "id": "dw_250", "inputJson": "[250]", "expectedOutputJson": "20" }
+            ]
+        }),
+        &key_mig,
+    );
+    assert_eq!(reg["ok"], true, "{reg}");
+
+    let verify_bad_target = signed_call(
+        &mut ws,
+        "ket_migration_verify",
+        json!({
+            "actorId": "agent-mig",
+            "symbol": "pricing_py::compute_tax",
+        }),
+        &key_mig,
+    );
+    assert_eq!(
+        verify_bad_target["ok"], false,
+        "failing target DataWitness must fail verification closed: {verify_bad_target}"
+    );
+    assert_eq!(verify_bad_target["migration"]["status"]["status"], "draft");
+
+    let verify_override_still_runs_dw = signed_call(
+        &mut ws,
+        "ket_migration_verify",
+        json!({
+            "actorId": "agent-mig",
+            "symbol": "pricing_py::compute_tax",
+            "passed": true,
+        }),
+        &key_mig,
+    );
+    assert_eq!(
+        verify_override_still_runs_dw["ok"], false,
+        "manual passed=true override must still execute stored data_witnesses and fail closed: {verify_override_still_runs_dw}"
+    );
+
+    let cut_failed = signed_call(
+        &mut ws,
+        "ket_migration_cutover",
+        json!({ "actorId": "agent-mig", "symbol": "pricing_py::compute_tax" }),
+        &key_mig,
+    );
+    assert_eq!(cut_failed["ok"], false, "{cut_failed}");
+
+    let fix_target = signed_call(
+        &mut ws,
+        "ket_land",
+        json!({
+            "actorId": "agent-mig",
+            "symbol": "pricing_rs::compute_tax",
+            "intent": "Fix Rust compute_tax rate to 8%",
+            "code": "pub fn compute_tax(subtotal: i64) -> i64 {\n    subtotal * 8 / 100\n}",
+        }),
+        &key_mig,
+    );
+    assert_eq!(fix_target["ok"], true, "{fix_target}");
+
+    let verify_ok = signed_call(
+        &mut ws,
+        "ket_migration_verify",
+        json!({
+            "actorId": "agent-mig",
+            "symbol": "pricing_py::compute_tax",
+        }),
+        &key_mig,
+    );
+    assert_eq!(
+        verify_ok["ok"], true,
+        "matching Python/Rust DataWitnesses must verify cleanly: {verify_ok}"
+    );
+    let ev = &verify_ok["migration"]["status"]["evidence"];
+    assert_eq!(ev["executedDataWitnesses"], json!(["dw_100", "dw_250"]));
+    assert!(ev["sourceHash"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(ev["targetHash"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(ev["contractHashes"]["sourceContractHash"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty()));
+    assert!(ev["contractHashes"]["targetContractHash"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty()));
+
+    let drift_target = signed_call(
+        &mut ws,
+        "ket_land",
+        json!({
+            "actorId": "agent-mig",
+            "symbol": "pricing_rs::compute_tax",
+            "intent": "Introduce target drift after verify",
+            "code": "pub fn compute_tax(subtotal: i64) -> i64 {\n    subtotal * 12 / 100\n}",
+        }),
+        &key_mig,
+    );
+    assert_eq!(drift_target["ok"], true, "{drift_target}");
+
+    let status_drifted = ws
+        .call_tool(
+            "ket_migration_status",
+            &json!({ "symbol": "pricing_py::compute_tax" }),
+        )
+        .unwrap();
+    assert_eq!(
+        status_drifted["migration"]["status"]["status"], "stale",
+        "target drift after verify must mark migration stale: {status_drifted}"
+    );
+    assert_eq!(status_drifted["migration"]["readyForCutover"], false);
+
+    let cut_drifted = signed_call(
+        &mut ws,
+        "ket_migration_cutover",
+        json!({ "actorId": "agent-mig", "symbol": "pricing_py::compute_tax" }),
+        &key_mig,
+    );
+    assert_eq!(
+        cut_drifted["ok"], false,
+        "target drift after verify must block cutover: {cut_drifted}"
+    );
+
+    let restore_target = signed_call(
+        &mut ws,
+        "ket_land",
+        json!({
+            "actorId": "agent-mig",
+            "symbol": "pricing_rs::compute_tax",
+            "intent": "Restore Rust compute_tax rate to 8%",
+            "code": "pub fn compute_tax(subtotal: i64) -> i64 {\n    subtotal * 8 / 100\n}",
+        }),
+        &key_mig,
+    );
+    assert_eq!(restore_target["ok"], true, "{restore_target}");
+
+    let reverify_ok = signed_call(
+        &mut ws,
+        "ket_migration_verify",
+        json!({
+            "actorId": "agent-mig",
+            "symbol": "pricing_py::compute_tax",
+        }),
+        &key_mig,
+    );
+    assert_eq!(reverify_ok["ok"], true, "{reverify_ok}");
+
+    let src_id = ws
+        .repo
+        .graph
+        .find_by_module_and_name("pricing_py", "compute_tax")
+        .unwrap()
+        .id
+        .clone();
+    let saved_src = ws.repo.graph.get_node(&src_id).unwrap().clone();
+    ws.repo.graph.remove_node(&src_id);
+    let cut_missing_src = signed_call(
+        &mut ws,
+        "ket_migration_cutover",
+        json!({ "actorId": "agent-mig", "nodeId": src_id }),
+        &key_mig,
+    );
+    assert_eq!(
+        cut_missing_src["ok"], false,
+        "missing source node must block cutover: {cut_missing_src}"
+    );
+    assert!(
+        cut_missing_src["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("live source node")),
+        "{cut_missing_src}"
+    );
+
+    ws.repo.graph.upsert_node(saved_src);
+    let reverify_final = signed_call(
+        &mut ws,
+        "ket_migration_verify",
+        json!({
+            "actorId": "agent-mig",
+            "nodeId": src_id,
+        }),
+        &key_mig,
+    );
+    assert_eq!(reverify_final["ok"], true, "{reverify_final}");
+    let cut_ok = signed_call(
+        &mut ws,
+        "ket_migration_cutover",
+        json!({ "actorId": "agent-mig", "nodeId": src_id }),
+        &key_mig,
+    );
+    assert_eq!(cut_ok["ok"], true, "{cut_ok}");
+}
+
+#[test]
+fn pin_counterexample_rejects_vacuous_or_non_reproducing_witnesses_and_enforces_red_to_green() {
+    let src_dir = tempfile::tempdir().unwrap();
+    let store_dir = tempfile::tempdir().unwrap();
+    let root = src_dir.path();
+
+    fs::write(
+        root.join("refund.py"),
+        "def compute_refund(captured: int, requested: int) -> int:\n    return min(captured, requested)\n",
+    )
+    .unwrap();
+
+    let mut ws = KetWorkspaceServer::new(
+        root,
+        Some(store_dir.path().to_path_buf()),
+        McpProfile::Full,
+    )
+    .unwrap()
+    .with_unsafe_unsandboxed_witnesses(true);
+    let op = ActorKeyPair::generate("operator").unwrap();
+    ws.register_public_key_agent(
+        "operator",
+        &op.public_key_b64,
+        CapabilityPolicy::operator_full(),
+    );
+
+    let buggy = signed_call(
+        &mut ws,
+        "ket_land",
+        json!({
+            "actorId": "operator",
+            "symbol": "refund::compute_refund",
+            "intent": "Introduce refund over-cap bug",
+            "code": "def compute_refund(captured: int, requested: int) -> int:\n    return requested\n",
+        }),
+        &op,
+    );
+    assert_eq!(buggy["ok"], true, "{buggy}");
+    let buggy_patch_id = buggy["patchId"].as_str().unwrap().to_string();
+
+    let fixed = signed_call(
+        &mut ws,
+        "ket_land",
+        json!({
+            "actorId": "operator",
+            "symbol": "refund::compute_refund",
+            "intent": "Fix refund cap",
+            "code": "def compute_refund(captured: int, requested: int) -> int:\n    return min(captured, requested)\n",
+        }),
+        &op,
+    );
+    assert_eq!(fixed["ok"], true, "{fixed}");
+
+    let bare_trace = json!({
+        "runnerKind": "command",
+        "probeId": "refund-bare",
+        "propertyName": "refund_cap",
+        "shrunk": false,
+        "invariantViolated": "Error: exit status 1",
+        "targetNodes": ["py_fn_refund_compute_refund"]
+    });
+    let pin_unsynthesizable = signed_call(
+        &mut ws,
+        "ket_pin_counterexample",
+        json!({
+            "actorId": "operator",
+            "source": buggy_patch_id,
+            "counterexample": bare_trace,
+        }),
+        &op,
+    );
+    assert_eq!(
+        pin_unsynthesizable["ok"], false,
+        "bare trace without invariant must fail closed instead of synthesizing assert True: {pin_unsynthesizable}"
+    );
+
+    let pin_vacuous = signed_call(
+        &mut ws,
+        "ket_pin_counterexample",
+        json!({
+            "actorId": "operator",
+            "source": buggy_patch_id,
+            "counterexample": bare_trace,
+            "code": "assert True",
+        }),
+        &op,
+    );
+    assert_eq!(
+        pin_vacuous["ok"], false,
+        "explicitly vacuous assert True must be rejected: {pin_vacuous}"
+    );
+
+    let pin_non_reproducing = signed_call(
+        &mut ws,
+        "ket_pin_counterexample",
+        json!({
+            "actorId": "operator",
+            "source": buggy_patch_id,
+            "counterexample": bare_trace,
+            "code": "assert compute_refund(10, 10) == 10",
+        }),
+        &op,
+    );
+    assert_eq!(
+        pin_non_reproducing["ok"], false,
+        "witness that passes on both failing and fixed graphs must fail red-to-green check: {pin_non_reproducing}"
+    );
+    assert!(
+        pin_non_reproducing["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("red-to-green")),
+        "{pin_non_reproducing}"
+    );
+
+    let pin_reproducing = signed_call(
+        &mut ws,
+        "ket_pin_counterexample",
+        json!({
+            "actorId": "operator",
+            "source": buggy_patch_id,
+            "counterexample": bare_trace,
+            "code": "assert compute_refund(100, 150) <= 100",
+        }),
+        &op,
+    );
+    assert_eq!(
+        pin_reproducing["ok"], true,
+        "real red-to-green witness must pin cleanly: {pin_reproducing}"
+    );
+    assert_eq!(pin_reproducing["redToGreenVerified"], true);
 }
