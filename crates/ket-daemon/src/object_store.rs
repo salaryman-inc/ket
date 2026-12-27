@@ -294,6 +294,23 @@ impl ContentObjectStore {
         })
     }
 
+    /// Open an existing `.ket/objects` and `.ket/checkpoints` store strictly read-only.
+    /// Never creates directories, never writes `schema.json`, and never acquires `.ket/lock`.
+    pub fn open_readonly(store_root: impl AsRef<Path>) -> Result<Self, String> {
+        let ket_dir = store_root.as_ref().join(".ket");
+        let objects_dir = ket_dir.join("objects");
+        let checkpoints_dir = ket_dir.join("checkpoints");
+        let schema_path = objects_dir.join("schema.json");
+        if schema_path.try_exists().map_err(|e| e.to_string())? {
+            schema::read::<serde_json::Value>(&schema_path)?;
+        }
+        Ok(Self {
+            root: ket_dir,
+            objects_dir,
+            checkpoints_dir,
+        })
+    }
+
     /// Both native sync and the checkpoint index use the SHA-384 of the exact raw
     /// bytes. Version the namespace so neither node nor binary addresses change.
     pub(crate) fn object_schema() -> Result<String, String> {

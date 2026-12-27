@@ -1,9 +1,11 @@
 mod binding;
 mod probes;
 mod read;
+mod readonly;
 mod webhook;
 pub(crate) use access::ReadAuthoritySnapshot;
 pub(crate) use read::ReadTracking;
+pub use readonly::{FileMetadataStamp, ReadOnlyWorkspaceSnapshot, WorkspaceDirFingerprint};
 pub use ket_crypto::{
     canonical_preview_approval_payload, canonical_read_payload, canonical_rpc_action_payload,
 };

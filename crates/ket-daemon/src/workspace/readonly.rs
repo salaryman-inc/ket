@@ -1,0 +1,265 @@
+//! Strictly read-only, lock-free `.ket/` workspace snapshot reader.
+//!
+//! Designed for passive observers such as `ket-lsp` offline fallback:
+//! - Never acquires or creates `.ket/lock`.
+//! - Never runs transaction recovery or writes/deletes `.ket/transaction.json`.
+//! - Never writes checkpoints, object blobs, schema files, caches, or repairs `log.jsonl`.
+//! - Never registers or executes Tier-2 external language plugins from `.ket/config.json`.
+//! - Never spawns Loop-2 background probe threads or worker processes.
+
+use super::{
+    identity, read_optional_bytes, KetWorkspaceServer, PersistedKetConfig, WorkspaceState,
+};
+use crate::object_store::ContentObjectStore;
+use ket_core::{CausalConflict, KetRepo, SemanticGraph, SuperpositionNode};
+use ket_crypto::persistence::parse_json_lines_slice;
+use ket_crypto::{schema, LogEntry};
+use ket_lang::{create_default_language_registry, replay_frontier_batch_on_repo};
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, SystemTime};
+
+const MAX_READ_ATTEMPTS: usize = 3;
+const RETRY_DELAY: Duration = Duration::from_millis(15);
+
+/// Cheap metadata stamp for a single workspace file, used to detect changes without reading contents.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileMetadataStamp {
+    pub len: u64,
+    pub modified: Option<SystemTime>,
+    #[cfg(unix)]
+    pub ino: u64,
+    #[cfg(unix)]
+    pub ctime: i64,
+    #[cfg(unix)]
+    pub ctime_nsec: i64,
+}
+
+impl FileMetadataStamp {
+    fn capture(path: &Path) -> Option<Self> {
+        let meta = fs::metadata(path).ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some(Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+                ino: meta.ino(),
+                ctime: meta.ctime(),
+                ctime_nsec: meta.ctime_nsec(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Some(Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            })
+        }
+    }
+}
+
+/// Cheap stat-only fingerprint over the `.ket/` metadata and checkpoint files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceDirFingerprint {
+    pub config: Option<FileMetadataStamp>,
+    pub state: Option<FileMetadataStamp>,
+    pub log: Option<FileMetadataStamp>,
+    pub genesis_checkpoint: Option<FileMetadataStamp>,
+    pub latest_checkpoint: Option<FileMetadataStamp>,
+    pub latest_pack: Option<FileMetadataStamp>,
+    pub objects_schema: Option<FileMetadataStamp>,
+}
+
+impl WorkspaceDirFingerprint {
+    /// Capture file metadata for key `.ket/` files without opening or mutating any file.
+    pub fn capture(root: &Path) -> Self {
+        let ket_dir = root.join(".ket");
+        let checkpoints = ket_dir.join("checkpoints");
+        Self {
+            config: FileMetadataStamp::capture(&ket_dir.join("config.json")),
+            state: FileMetadataStamp::capture(&ket_dir.join("state.json")),
+            log: FileMetadataStamp::capture(&ket_dir.join("log.jsonl")),
+            genesis_checkpoint: FileMetadataStamp::capture(&checkpoints.join("genesis.json")),
+            latest_checkpoint: FileMetadataStamp::capture(&checkpoints.join("latest.json")),
+            latest_pack: FileMetadataStamp::capture(&checkpoints.join("latest.pack")),
+            objects_schema: FileMetadataStamp::capture(
+                &ket_dir.join("objects").join("schema.json"),
+            ),
+        }
+    }
+}
+
+/// Read-only, lock-free snapshot of a local `.ket/` workspace.
+#[derive(Debug, Clone)]
+pub struct ReadOnlyWorkspaceSnapshot {
+    pub source_dir: PathBuf,
+    pub frontier: String,
+    pub merkle_root: String,
+    pub graph: SemanticGraph,
+    pub pending_patch_count: usize,
+    pub active_superpositions: Vec<SuperpositionNode>,
+    pub active_causal_conflicts: Vec<CausalConflict>,
+    pub excised_patch_ids: BTreeSet<String>,
+    pub log_entries: Vec<LogEntry>,
+    pub config: Option<PersistedKetConfig>,
+    pub trust_anchors_valid: bool,
+    pub fingerprint: WorkspaceDirFingerprint,
+}
+
+impl ReadOnlyWorkspaceSnapshot {
+    /// Load a consistent read-only snapshot of `root`, retrying briefly if concurrent
+    /// writers rotate `.ket/` files mid-read.
+    pub fn load(root: &Path) -> Result<Self, String> {
+        let mut last_err = None;
+        for attempt in 0..MAX_READ_ATTEMPTS {
+            let before = WorkspaceDirFingerprint::capture(root);
+            match Self::load_once(root, before.clone()) {
+                Ok(snapshot) => {
+                    let after = WorkspaceDirFingerprint::capture(root);
+                    if before == after || attempt + 1 == MAX_READ_ATTEMPTS {
+                        return Ok(snapshot);
+                    }
+                    thread::sleep(RETRY_DELAY);
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                    if attempt + 1 == MAX_READ_ATTEMPTS {
+                        break;
+                    }
+                    thread::sleep(RETRY_DELAY);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| "Failed to load read-only workspace snapshot".to_string()))
+    }
+
+    fn load_once(root: &Path, fingerprint: WorkspaceDirFingerprint) -> Result<Self, String> {
+        let source_dir = root.to_path_buf();
+        let ket_dir = root.join(".ket");
+
+        let config_path = ket_dir.join("config.json");
+        let parsed_config = if let Some(raw) = read_optional_bytes(&config_path)? {
+            let cfg: PersistedKetConfig =
+                schema::decode(&raw).map_err(|e| format!("{}: {e}", config_path.display()))?;
+            cfg.validate_version()?;
+            if let Some(ref id) = cfg.key_id {
+                if !identity::is_valid_key_id(id) {
+                    return Err("Invalid keyId in .ket/config.json".into());
+                }
+            }
+            Some(cfg)
+        } else {
+            None
+        };
+
+        let state_path = ket_dir.join("state.json");
+        let parsed_state = if let Some(raw) = read_optional_bytes(&state_path)? {
+            let st: WorkspaceState = serde_json::from_slice(&raw)
+                .map_err(|e| format!("{}: {e}", state_path.display()))?;
+            Some(st)
+        } else {
+            None
+        };
+
+        let trust_anchors_valid = parsed_config.as_ref().is_none_or(|cfg| {
+            identity::verify_trust_anchors(root, None, cfg, parsed_state.as_ref()).is_ok()
+        });
+
+        let log_path = ket_dir.join("log.jsonl");
+        let log_entries = if let Some(raw) = read_optional_bytes(&log_path)? {
+            let (entries, _, _) = parse_json_lines_slice::<LogEntry>(&log_path, &raw, 0)?;
+            entries
+        } else {
+            Vec::new()
+        };
+
+        let object_store = ContentObjectStore::open_readonly(root)?;
+        let registry = create_default_language_registry();
+
+        let genesis_graph = if let Some(genesis_cp) = object_store.load_raw_checkpoint("genesis")? {
+            object_store
+                .hydrate_graph(&genesis_cp)?
+                .with_project_root(&source_dir)
+        } else {
+            registry.ingest_polyglot_repo(&source_dir)?.graph
+        };
+
+        let mut repo = KetRepo::new(genesis_graph, vec![]);
+        let mut excised_patch_ids = BTreeSet::new();
+        if let Some(st) = parsed_state {
+            excised_patch_ids = st.env.excised_patch_ids;
+            repo.frontier_tips.extend(st.frontier_tips);
+            repo.pending_patches = st.pending;
+            repo.active_superpositions = st.superpositions;
+            repo.active_causal_conflicts = st.conflicts;
+        }
+
+        let mut replayed_from = 0usize;
+        if let Some(cp) = object_store.load_raw_checkpoint("latest")? {
+            if cp.log_entry_count <= log_entries.len() {
+                let tip = if cp.log_entry_count == 0 {
+                    None
+                } else {
+                    log_entries
+                        .get(cp.log_entry_count - 1)
+                        .map(|e| e.entry_hash.as_str())
+                };
+                let expected_history_hash =
+                    KetWorkspaceServer::prefix_hash_from_tip(tip, &excised_patch_ids);
+                if cp.history_hash.as_deref() == Some(expected_history_hash.as_str()) {
+                    if let Ok(hydrated) = object_store.hydrate_graph(&cp) {
+                        repo.graph = hydrated.with_project_root(&source_dir);
+                        repo.frontier_index = cp.frontier_index;
+                        repo.record_current_snapshot();
+                        replayed_from = cp.log_entry_count;
+                    }
+                }
+            }
+        }
+
+        let mut patches = log_entries[replayed_from..]
+            .iter()
+            .map(|entry| &entry.patch)
+            .filter(|patch| !excised_patch_ids.contains(&patch.id))
+            .peekable();
+        while let Some(first) = patches.peek() {
+            let base = repo.frontier_index;
+            let next = format!("F{}", base + 1);
+            let mut tips = repo.tip_patch_ids_at(&next);
+            if tips.is_empty() {
+                tips.push(first.id.clone());
+            }
+            let mut batch = Vec::with_capacity(tips.len());
+            for id in &tips {
+                let patch = patches
+                    .next()
+                    .filter(|patch| &patch.id == id)
+                    .ok_or_else(|| format!("Mismatched log batch at {next}"))?;
+                batch.push(patch.clone());
+            }
+            replay_frontier_batch_on_repo(&registry, &mut repo, &batch)?;
+        }
+
+        let frontier = repo.frontier_id();
+        let merkle_root = repo.graph.merkle_root_hex();
+        let pending_patch_count = repo.pending_patches.len();
+
+        Ok(Self {
+            source_dir,
+            frontier,
+            merkle_root,
+            graph: repo.graph,
+            pending_patch_count,
+            active_superpositions: repo.active_superpositions,
+            active_causal_conflicts: repo.active_causal_conflicts,
+            excised_patch_ids,
+            log_entries,
+            config: parsed_config,
+            trust_anchors_valid,
+            fingerprint,
+        })
+    }
+}
