@@ -286,6 +286,7 @@ impl HttpStore {
             .to_string();
         let config = ureq::Agent::config_builder()
             .http_status_as_error(false)
+            .max_idle_connections(0)
             .build();
         Self {
             base_url,
