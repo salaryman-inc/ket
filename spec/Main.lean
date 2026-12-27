@@ -276,35 +276,64 @@ private def handleBatchLine (line : String) : String :=
     let next := exciseActorFromFinality st badActor
     let joinIds (ps : List SignedPatch) := String.intercalate "," (ps.map (·.id))
     s!"{joinIds next.settled}|{joinIds next.tentative}"
-  | ["migration", eventKind, statusTag, srcHash, arg1, arg2] =>
+  | ["migration", eventKind, statusTag, srcHash, tgtHash, srcCHash, tgtCHash, liveSrcExists, liveTgtExists, liveSrcHash, liveTgtHash, liveSrcCHash, liveTgtCHash, reqWitsCsv, execWitsCsv, arg1] =>
+    let reqWits : List DataWitness := (splitCsv reqWitsCsv).map (fun wid => {
+      id := wid,
+      inputJson := "[]",
+      expectedOutputJson := "null"
+    })
+    let execWits := splitCsv execWitsCsv
+    let initEvidence : EquivalenceEvidence := {
+      sourceHash := srcHash,
+      targetHash := tgtHash,
+      contractHashes := {
+        sourceContractHash := srcCHash,
+        targetContractHash := tgtCHash
+      },
+      executedDataWitnesses := execWits
+    }
     let initStatus : MigrationStatus :=
       match statusTag with
       | "unmigrated" => .unmigrated
       | "draft" => .draft
-      | "equivalent" => .equivalent srcHash
+      | "equivalent" => .equivalent initEvidence
       | "stale" => .stale "old" srcHash
       | "cutover" => .cutover
       | _ => .unmigrated
     let node : BilingualNode := {
       nodeId := "n_mig",
+      targetNodeId := parseOptField tgtHash |>.map (fun _ => "n_tgt"),
       sourceLang := .ts,
       targetLang := .py,
       sourceBodyHash := srcHash,
+      targetBodyHash := parseOptField tgtHash,
+      sourceContractHash := srcCHash,
+      targetContractHash := parseOptField tgtCHash,
       contract := { params := [], returns := .tInt },
       status := initStatus,
-      dataWitnesses := []
+      dataWitnesses := reqWits
+    }
+    let live : LivePairState := {
+      sourceExists := liveSrcExists == "true",
+      targetExists := liveTgtExists == "true",
+      liveSourceBodyHash := liveSrcHash,
+      liveTargetBodyHash := liveTgtHash,
+      liveSourceContractHash := liveSrcCHash,
+      liveTargetContractHash := liveTgtCHash
     }
     let nextNode :=
       match eventKind with
-      | "verify" => verifyEquivalence node (arg1 == "true")
-      | "mutate" => onSourceMutated node arg1
-      | "cutover" => cutoverNode node (arg1 == "true")
+      | "verify" => verifyEquivalence node live execWits (arg1 == "true")
+      | "mutate_source" => onSourceMutated node arg1
+      | "mutate_target" => onTargetMutated node arg1
+      | "cutover" => cutoverNode node live (arg1 == "true")
       | _ => node
-    let _ := arg2
     match nextNode.status with
     | .unmigrated => "unmigrated"
     | .draft => "draft"
-    | .equivalent h => s!"equivalent:{h}"
+    | .equivalent ev =>
+      let wits := String.intercalate "," ev.executedDataWitnesses
+      s!"equivalent:{ev.sourceHash}|{ev.targetHash}|{ev.contractHashes.sourceContractHash}|{ev.contractHashes.targetContractHash}|{wits}"
     | .stale h1 h2 => s!"stale:{h1}->{h2}"
     | .cutover => "cutover"
   | ["pull-check", allowNet, rootsCsv, nodesSpec] =>

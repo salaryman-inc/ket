@@ -208,13 +208,13 @@ pub(super) fn run(command: Commands) -> Result<(), String> {
                     entry.node_id,
                     entry.status.as_oracle_str()
                 );
-                if !matches!(
-                    &entry.status,
-                    ket_core::MigrationStatus::Equivalent { verified_hash }
-                        if verified_hash == &entry.source_body_hash
-                ) {
+                if res["ok"] != true {
+                    let detail = entry
+                        .last_verification_note
+                        .as_deref()
+                        .unwrap_or("equivalence evidence not freshly verified");
                     return Err(format!(
-                        "Differential equivalence verification failed for {} (status: {})",
+                        "Differential equivalence verification failed for {} (status: {}): {detail}",
                         entry.node_id,
                         entry.status.as_oracle_str()
                     ));

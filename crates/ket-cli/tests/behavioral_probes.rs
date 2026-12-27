@@ -219,6 +219,44 @@ print(json.dumps({"passed": True}))
     let fsck = ket(root, &["fsck"]);
     assert!(fsck.contains("OK") || !fsck.is_empty());
 
+    let vacuous_pin = invoke(
+        root,
+        &[
+            "witness",
+            "pin-counterexample",
+            "p_1_alice",
+            "--target-node",
+            "refund::compute_refund",
+            "--code",
+            "assert True",
+            "--unsafe-unsandboxed-witnesses",
+        ],
+        true,
+    );
+    assert!(
+        !vacuous_pin.status.success(),
+        "CLI must reject explicitly vacuous assert True witness"
+    );
+
+    let non_reproducing_pin = invoke(
+        root,
+        &[
+            "witness",
+            "pin-counterexample",
+            "p_1_alice",
+            "--target-node",
+            "refund::compute_refund",
+            "--code",
+            "assert compute_refund(10, 10) == 10",
+            "--unsafe-unsandboxed-witnesses",
+        ],
+        true,
+    );
+    assert!(
+        !non_reproducing_pin.status.success(),
+        "CLI must reject witness that fails red-to-green detection on rolled-back patch"
+    );
+
     let pin_out = ket(
         root,
         &[

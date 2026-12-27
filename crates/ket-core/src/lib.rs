@@ -33,8 +33,8 @@ pub use graph::{
 };
 pub use merkle::{MerkleNodeMap, MerkleValue, PersistentMap};
 pub use migration::{
-    BilingualMigrationTracker, BilingualNode, DataWitness, MigrationNodeReport, MigrationStatus,
-    MigrationSummary,
+    BilingualMigrationTracker, BilingualNode, DataWitness, EquivalenceEvidence, LivePairState,
+    MigrationContractHashes, MigrationNodeReport, MigrationStatus, MigrationSummary,
 };
 pub use path_safety::{
     is_protected_dir_name, is_protected_short_name, is_windows_reserved_device_name,
@@ -445,30 +445,83 @@ mod tests {
             rust_answers.push(classify_op_pair(&op1, &op2).as_oracle_str().to_string());
         }
 
-        let mig_events = ["verify", "mutate", "cutover"];
+        let mig_events = ["verify", "mutate_source", "mutate_target", "cutover"];
         let mig_statuses = ["unmigrated", "draft", "equivalent", "stale", "cutover"];
-        for _ in 0..100 {
+        for _ in 0..150 {
             let ev = mig_events[(next_u64() as usize) % mig_events.len()];
             let st_tag = mig_statuses[(next_u64() as usize) % mig_statuses.len()];
-            let src_h = if next_u64() % 2 == 0 { "h1" } else { "h2" };
-            let arg1 = if ev == "mutate" {
-                if next_u64() % 2 == 0 { "h1" } else { "h3" }
+            let src_body = if next_u64() % 2 == 0 { "sh1" } else { "sh2" };
+            let tgt_body = match next_u64() % 3 {
+                0 => "th1",
+                1 => "th2",
+                _ => "_",
+            };
+            let src_contract = if next_u64() % 2 == 0 { "sc1" } else { "sc2" };
+            let tgt_contract = if tgt_body == "_" {
+                "_"
+            } else if next_u64() % 2 == 0 {
+                "tc1"
+            } else {
+                "tc2"
+            };
+            let live_src_exists = next_u64() % 5 != 0;
+            let live_tgt_exists = next_u64() % 5 != 0;
+            let live_src_body = if next_u64() % 2 == 0 { src_body } else { "sh_drift" };
+            let live_tgt_body = if tgt_body != "_" && next_u64() % 2 == 0 {
+                tgt_body
+            } else {
+                "th_drift"
+            };
+            let live_src_contract = if next_u64() % 2 == 0 { src_contract } else { "sc_drift" };
+            let live_tgt_contract = if tgt_contract != "_" && next_u64() % 2 == 0 {
+                tgt_contract
+            } else {
+                "tc_drift"
+            };
+            let req_wits: Vec<&str> = match next_u64() % 3 {
+                0 => vec![],
+                1 => vec!["w1"],
+                _ => vec!["w1", "w2"],
+            };
+            let exec_wits: Vec<&str> = match next_u64() % 3 {
+                0 => vec![],
+                1 => vec!["w1"],
+                _ => vec!["w1", "w2"],
+            };
+            let arg1 = if ev == "mutate_source" {
+                if next_u64() % 2 == 0 { "sh1" } else { "sh3" }
+            } else if ev == "mutate_target" {
+                if next_u64() % 2 == 0 { "th1" } else { "th3" }
             } else if next_u64() % 2 == 0 {
                 "true"
             } else {
                 "false"
             };
-            batch_lines.push(format!("migration|{ev}|{st_tag}|{src_h}|{arg1}|_"));
+            batch_lines.push(format!(
+                "migration|{ev}|{st_tag}|{src_body}|{tgt_body}|{src_contract}|{tgt_contract}|{live_src_exists}|{live_tgt_exists}|{live_src_body}|{live_tgt_body}|{live_src_contract}|{live_tgt_contract}|{}|{}|{arg1}",
+                req_wits.join(","),
+                exec_wits.join(",")
+            ));
 
+            let init_ev = EquivalenceEvidence {
+                source_hash: src_body.to_string(),
+                target_hash: tgt_body.to_string(),
+                contract_hashes: MigrationContractHashes {
+                    source_contract_hash: src_contract.to_string(),
+                    target_contract_hash: tgt_contract.to_string(),
+                },
+                executed_data_witnesses: exec_wits.iter().map(|s| (*s).to_string()).collect(),
+            };
             let init_status = match st_tag {
                 "unmigrated" => MigrationStatus::Unmigrated,
                 "draft" => MigrationStatus::Draft,
                 "equivalent" => MigrationStatus::Equivalent {
-                    verified_hash: src_h.to_string(),
+                    verified_hash: src_body.to_string(),
+                    evidence: Some(init_ev),
                 },
                 "stale" => MigrationStatus::Stale {
                     old_hash: "old".to_string(),
-                    new_hash: src_h.to_string(),
+                    new_hash: src_body.to_string(),
                 },
                 _ => MigrationStatus::Cutover,
             };
@@ -476,17 +529,40 @@ mod tests {
                 node_id: "n_mig".to_string(),
                 source_lang: "ts".to_string(),
                 target_lang: "py".to_string(),
-                source_body_hash: src_h.to_string(),
+                source_body_hash: src_body.to_string(),
+                target_body_hash: (tgt_body != "_").then(|| tgt_body.to_string()),
+                source_contract_hash: Some(src_contract.to_string()),
+                target_contract_hash: (tgt_contract != "_").then(|| tgt_contract.to_string()),
                 status: init_status,
-                target_node_id: None,
-                data_witnesses: vec![],
+                target_node_id: (tgt_body != "_").then(|| "n_tgt".to_string()),
+                data_witnesses: req_wits
+                    .iter()
+                    .map(|wid| DataWitness {
+                        id: (*wid).to_string(),
+                        input_json: "[]".to_string(),
+                        expected_output_json: "null".to_string(),
+                    })
+                    .collect(),
                 last_verification_note: None,
             };
+            let live = LivePairState {
+                source_exists: live_src_exists,
+                target_exists: live_tgt_exists,
+                live_source_body_hash: live_src_body.to_string(),
+                live_target_body_hash: live_tgt_body.to_string(),
+                live_source_contract_hash: live_src_contract.to_string(),
+                live_target_contract_hash: live_tgt_contract.to_string(),
+            };
             match ev {
-                "verify" => bnode.verify_equivalence(arg1 == "true"),
-                "mutate" => bnode.on_source_mutated(arg1),
+                "verify" => bnode.verify_equivalence(
+                    &live,
+                    exec_wits.iter().map(|s| (*s).to_string()).collect(),
+                    arg1 == "true",
+                ),
+                "mutate_source" => bnode.on_source_mutated(arg1),
+                "mutate_target" => bnode.on_target_mutated(arg1),
                 "cutover" => {
-                    bnode.cutover(arg1 == "true");
+                    bnode.cutover(&live, arg1 == "true");
                 }
                 _ => {}
             }
