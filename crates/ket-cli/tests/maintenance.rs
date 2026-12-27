@@ -209,7 +209,7 @@ fn persistence_fsck_refuses_unsigned_or_forged_rehashed_entries_bad_state_and_to
     let mut entry: LogEntry = serde_json::from_str(&raw).unwrap();
     for signature in [None, Some("forged".to_owned())] {
         entry.patch.signature = signature;
-        entry.entry_hash = PatchLogStore::compute_entry_hash(&entry.prev_hash, &entry.patch);
+        entry.entry_hash = PatchLogStore::compute_entry_hash(&entry.prev_hash, &entry.patch).unwrap();
         fs::write(&path, serde_json::to_vec(&entry).unwrap()).unwrap();
         for args in [&["fsck", "--repair"][..], &["migrate"]] {
             assert!(ket(root, args, false).contains("signature"));
@@ -369,7 +369,7 @@ fn persistence_fsck_rejects_a_signed_dangling_parent() {
     let mut dangling: CausalPatch =
         serde_json::from_value(prepared["unsignedPatch"].clone()).unwrap();
     dangling.parents = vec!["missing".into()];
-    let digest = ket_crypto::patch_digest_sha512(&dangling);
+    let digest = ket_crypto::patch_digest_sha512(&dangling).unwrap();
     if let Some(ref mut auth) = dangling.authorization {
         auth.patch_digest_sha512 = digest;
     }
@@ -543,7 +543,7 @@ fn causal_parent_validation_blocks_invalid_parents_across_direct_queued_signed_a
     corrupt_pending.id = "p_99_signed".into();
     corrupt_pending.parents = vec!["missing".into()];
     corrupt_pending.signature = None;
-    let digest = ket_crypto::patch_digest_sha512(&corrupt_pending);
+    let digest = ket_crypto::patch_digest_sha512(&corrupt_pending).unwrap();
     if let Some(ref mut auth) = corrupt_pending.authorization {
         auth.patch_digest_sha512 = digest;
     }
@@ -615,7 +615,7 @@ fn legacy_request_signed_history_inspection_backup_and_explicit_resigning() {
         new_symbol_spans: None,
     }];
     dependent_patch.signature = None;
-    let digest = ket_crypto::patch_digest_sha512(&dependent_patch);
+    let digest = ket_crypto::patch_digest_sha512(&dependent_patch).unwrap();
     if let Some(ref mut auth) = dependent_patch.authorization {
         auth.patch_digest_sha512 = digest;
     }

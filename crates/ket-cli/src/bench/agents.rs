@@ -242,7 +242,7 @@ fn swarm(report: &mut Report<'_>, n: usize, system: System) -> Result<()> {
                 return Err("incomplete ket batch".into());
             }
             for p in &candidate.landed_patches {
-                ws.log.stage(p.clone());
+                ws.log.stage(p.clone())?;
             }
             ws.persist_all()?;
             micros(start)

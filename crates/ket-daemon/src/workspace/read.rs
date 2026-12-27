@@ -203,10 +203,11 @@ impl ReadTracking {
                     return Ok(reject_read(&reason, cert_decision));
                 }
             };
-            let raw_payload = canonical_read_payload(actor_id, raw_ref, timestamp);
+            let raw_payload = canonical_read_payload(actor_id, raw_ref, timestamp)?;
             let canonical_ok = kp.verify_bytes(&raw_payload, sig)
                 || (raw_ref != node_id
-                    && kp.verify_bytes(&canonical_read_payload(actor_id, &node_id, timestamp), sig));
+                    && canonical_read_payload(actor_id, &node_id, timestamp)
+                        .is_ok_and(|node_payload| kp.verify_bytes(&node_payload, sig)));
             if !canonical_ok {
                 return Ok(reject_read("Invalid ML-DSA-87 readSignature", None));
             }

@@ -413,17 +413,20 @@ fn multi_tenant_push_pull_convergence_and_strict_repo_isolation() {
     let apr_ts = unix_now();
 
     let self_sig = key_a1
-        .sign_bytes(&canonical_preview_approval_payload(
-            &ws_id,
-            "promo-59",
-            "prod",
-            &created_pv.base_frontier,
-            &created_pv.patch_ids_digest(),
-            "dev-a",
-            None,
-            "nonce-self-59",
-            apr_ts,
-        ))
+        .sign_bytes(
+            &canonical_preview_approval_payload(
+                &ws_id,
+                "promo-59",
+                "prod",
+                &created_pv.base_frontier,
+                &created_pv.patch_ids_digest(),
+                "dev-a",
+                None,
+                "nonce-self-59",
+                apr_ts,
+            )
+            .unwrap(),
+        )
         .unwrap();
     let self_approve = agent
         .post(&format!("{pay_url}/previews/promo-59/approve"))
@@ -441,17 +444,20 @@ fn multi_tenant_push_pull_convergence_and_strict_repo_isolation() {
     assert_eq!(self_approve.status().as_u16(), 403);
 
     let rev_sig = reviewer_key
-        .sign_bytes(&canonical_preview_approval_payload(
-            &ws_id,
-            "promo-59",
-            "prod",
-            &created_pv.base_frontier,
-            &created_pv.patch_ids_digest(),
-            "reviewer-bot",
-            None,
-            "nonce-rev-59",
-            apr_ts,
-        ))
+        .sign_bytes(
+            &canonical_preview_approval_payload(
+                &ws_id,
+                "promo-59",
+                "prod",
+                &created_pv.base_frontier,
+                &created_pv.patch_ids_digest(),
+                "reviewer-bot",
+                None,
+                "nonce-rev-59",
+                apr_ts,
+            )
+            .unwrap(),
+        )
         .unwrap();
     let rev_approve = agent
         .post(&format!("{pay_url}/previews/promo-59/approve"))
@@ -799,14 +805,17 @@ fn oidc_workload_identity_ca_minting_offline_verification_subdelegation_and_crl_
 
     let wrong_key = ActorKeyPair::generate("impostor").unwrap();
     let wrong_sig = wrong_key
-        .sign_bytes(&ket_crypto::canonical_cert_pop_payload(
-            "GET",
-            "/v1/repos/acme/payments/sync/refs",
-            &hex::encode(<sha2::Sha384 as sha2::Digest>::digest([])),
-            &issued.cert.cert_id,
-            pop_ts,
-            "nonce-wrong-key",
-        ))
+        .sign_bytes(
+            &ket_crypto::canonical_cert_pop_payload(
+                "GET",
+                "/v1/repos/acme/payments/sync/refs",
+                &hex::encode(<sha2::Sha384 as sha2::Digest>::digest([])),
+                &issued.cert.cert_id,
+                pop_ts,
+                "nonce-wrong-key",
+            )
+            .unwrap(),
+        )
         .unwrap();
     let wrong_key_denied = agent
         .get(&format!("{}/v1/repos/acme/payments/sync/refs", server.addr))
@@ -3069,17 +3078,20 @@ fn hosted_preview_approval_enforces_author_derivation_slug_uniqueness_env_scope_
     let now = unix_now();
 
     let self_sig = key_a
-        .sign_bytes(&canonical_preview_approval_payload(
-            &ws_id,
-            "hosted-119",
-            "prod",
-            &pv.base_frontier,
-            &pv.patch_ids_digest(),
-            "dev-a",
-            None,
-            "nonce-self",
-            now,
-        ))
+        .sign_bytes(
+            &canonical_preview_approval_payload(
+                &ws_id,
+                "hosted-119",
+                "prod",
+                &pv.base_frontier,
+                &pv.patch_ids_digest(),
+                "dev-a",
+                None,
+                "nonce-self",
+                now,
+            )
+            .unwrap(),
+        )
         .unwrap();
     let self_resp = agent
         .post(&format!("{pay_url}/previews/hosted-119/approve"))
@@ -3157,17 +3169,20 @@ fn hosted_preview_approval_enforces_author_derivation_slug_uniqueness_env_scope_
     let cert_actor = issued_staging_cert.cert.actor_id.clone();
 
     let staging_cert_sig = staging_bot_key
-        .sign_bytes(&canonical_preview_approval_payload(
-            &ws_id,
-            "hosted-119",
-            "prod",
-            &pv.base_frontier,
-            &pv.patch_ids_digest(),
-            &cert_actor,
-            Some(&issued_staging_cert.cert.cert_id),
-            "nonce-cert-env",
-            now,
-        ))
+        .sign_bytes(
+            &canonical_preview_approval_payload(
+                &ws_id,
+                "hosted-119",
+                "prod",
+                &pv.base_frontier,
+                &pv.patch_ids_digest(),
+                &cert_actor,
+                Some(&issued_staging_cert.cert.cert_id),
+                "nonce-cert-env",
+                now,
+            )
+            .unwrap(),
+        )
         .unwrap();
     let cert_env_denied = agent
         .post(&format!("{pay_url}/previews/hosted-119/approve"))
@@ -3203,17 +3218,20 @@ fn hosted_preview_approval_enforces_author_derivation_slug_uniqueness_env_scope_
     assert_eq!(revoke_resp.status().as_u16(), 200);
 
     let revoked_sig = revoked_rev
-        .sign_bytes(&canonical_preview_approval_payload(
-            &ws_id,
-            "hosted-119",
-            "prod",
-            &pv.base_frontier,
-            &pv.patch_ids_digest(),
-            "revoked-reviewer",
-            None,
-            "nonce-revoked-nocert",
-            now,
-        ))
+        .sign_bytes(
+            &canonical_preview_approval_payload(
+                &ws_id,
+                "hosted-119",
+                "prod",
+                &pv.base_frontier,
+                &pv.patch_ids_digest(),
+                "revoked-reviewer",
+                None,
+                "nonce-revoked-nocert",
+                now,
+            )
+            .unwrap(),
+        )
         .unwrap();
     let revoked_denied = agent
         .post(&format!("{pay_url}/previews/hosted-119/approve"))
@@ -3246,17 +3264,20 @@ fn hosted_preview_approval_enforces_author_derivation_slug_uniqueness_env_scope_
         )
         .unwrap();
     let rev_sig_blocked = reviewer
-        .sign_bytes(&canonical_preview_approval_payload(
-            &ws_id,
-            "hosted-119",
-            "prod",
-            &pv.base_frontier,
-            &pv.patch_ids_digest(),
-            "reviewer-no-cert",
-            None,
-            "nonce-cap-blocked",
-            now,
-        ))
+        .sign_bytes(
+            &canonical_preview_approval_payload(
+                &ws_id,
+                "hosted-119",
+                "prod",
+                &pv.base_frontier,
+                &pv.patch_ids_digest(),
+                "reviewer-no-cert",
+                None,
+                "nonce-cap-blocked",
+                now,
+            )
+            .unwrap(),
+        )
         .unwrap();
     let cap_blocked = agent
         .post(&format!("{pay_url}/previews/hosted-119/approve"))
@@ -3282,17 +3303,20 @@ fn hosted_preview_approval_enforces_author_derivation_slug_uniqueness_env_scope_
         .update_repo_policy("acme", "payments", RepoCapabilityOverride::default())
         .unwrap();
     let valid_sig = reviewer
-        .sign_bytes(&canonical_preview_approval_payload(
-            &ws_id,
-            "hosted-119",
-            "prod",
-            &pv.base_frontier,
-            &pv.patch_ids_digest(),
-            "reviewer-no-cert",
-            None,
-            "nonce-ok-119",
-            now,
-        ))
+        .sign_bytes(
+            &canonical_preview_approval_payload(
+                &ws_id,
+                "hosted-119",
+                "prod",
+                &pv.base_frontier,
+                &pv.patch_ids_digest(),
+                "reviewer-no-cert",
+                None,
+                "nonce-ok-119",
+                now,
+            )
+            .unwrap(),
+        )
         .unwrap();
     let ok_req = ApprovePreviewRequest {
         approver_id: "reviewer-no-cert".to_string(),

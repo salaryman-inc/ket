@@ -1,7 +1,9 @@
 //! Local agent signing for Ket MCP clients. The transport sees only public credentials.
 
 mod client;
-pub use client::AgentClient;
+pub use client::{
+    AgentClient, ConnectionState, ReconnectConfig, CONNECTION_NOTIFICATION_METHOD,
+};
 
 use ket_core::{
     extract_contract_refs, extract_span_refs, extract_template_refs, ActorType, Assumption,
@@ -303,9 +305,8 @@ impl AgentSigner {
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs());
-            let sig = self
-                .key
-                .sign_bytes(&canonical_read_payload(&self.cert.actor_id, target, now))?;
+            let read_payload = canonical_read_payload(&self.cert.actor_id, target, now)?;
+            let sig = self.key.sign_bytes(&read_payload)?;
             args["timestamp"] = json!(now);
             args["readSignature"] = json!(sig);
             return send(&request);
@@ -674,7 +675,7 @@ impl AgentSigner {
         if let Some(workspace_id) = workspace_id {
             expected.authorization = Some(LandingAuthorization {
                 version: 1,
-                patch_digest_sha512: patch_digest_sha512(&expected),
+                patch_digest_sha512: patch_digest_sha512(&expected)?,
                 workspace_id,
                 target_env: target_env.to_owned(),
                 solve_mode: solve_mode.to_owned(),

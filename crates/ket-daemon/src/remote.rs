@@ -18,7 +18,19 @@ use sha2::{Digest, Sha384};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Environment variable that explicitly opts into plaintext `http://` for non-loopback remote/CRL URLs
+/// in local development or test environments.
+pub const KET_ALLOW_INSECURE_HTTP_ENV: &str = "KET_ALLOW_INSECURE_HTTP";
+/// Default TCP/TLS connect timeout for remote HTTP(S) sync and provenance requests.
+pub const DEFAULT_REMOTE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default request/read timeout for remote HTTP(S) sync and provenance requests.
+pub const DEFAULT_REMOTE_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// Default TCP/TLS connect timeout for CRL fetch requests.
+pub const DEFAULT_CRL_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default request/read timeout for CRL fetch requests.
+pub const DEFAULT_CRL_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -209,6 +221,111 @@ fn validate(hash: &str) -> Result<()> {
     Ok(())
 }
 
+/// Returns `true` when `KET_ALLOW_INSECURE_HTTP` is explicitly set to a truthy value (`1`, `true`, `yes`).
+pub fn allow_insecure_http_from_env() -> bool {
+    std::env::var(KET_ALLOW_INSECURE_HTTP_ENV)
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+/// Returns `true` when `authority` refers strictly to a loopback host (`localhost`, `127.0.0.1`, or `[::1]`)
+/// with an optional valid numeric port.
+pub fn is_loopback_authority(authority: &str) -> bool {
+    if let Some(rest) = authority.strip_prefix("[::1]") {
+        return rest.is_empty()
+            || rest
+                .strip_prefix(':')
+                .is_some_and(|p| !p.is_empty() && p.parse::<u16>().is_ok());
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    if let Some(p) = port {
+        if p.is_empty() || p.parse::<u16>().is_err() {
+            return false;
+        }
+    }
+    host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost")
+}
+
+fn validate_authority_syntax(authority: &str, raw_url: &str) -> Result<()> {
+    if authority.is_empty() || authority.contains('@') {
+        return Err(format!("Invalid authority in remote URL '{raw_url}'"));
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some((host, after)) = rest.split_once(']') else {
+            return Err(format!("Invalid IPv6 authority in remote URL '{raw_url}'"));
+        };
+        if host.is_empty() {
+            return Err(format!("Empty IPv6 host in remote URL '{raw_url}'"));
+        }
+        if !after.is_empty() {
+            let port_ok = after
+                .strip_prefix(':')
+                .is_some_and(|p| !p.is_empty() && p.parse::<u16>().is_ok());
+            if !port_ok {
+                return Err(format!("Invalid port in remote URL '{raw_url}'"));
+            }
+        }
+        return Ok(());
+    }
+    if let Some((host, port)) = authority.split_once(':') {
+        if host.is_empty() || port.is_empty() || port.parse::<u16>().is_err() {
+            return Err(format!("Invalid host or port in remote URL '{raw_url}'"));
+        }
+    }
+    Ok(())
+}
+
+/// Validate that a remote or CRL HTTP(S) URL uses `https://` for non-loopback hosts.
+///
+/// Loopback `http://` (`localhost`, `127.0.0.1`, `[::1]`) is permitted for local daemons and tests.
+/// Plaintext `http://` to non-loopback hosts is rejected unless `allow_insecure_http` is `true`.
+pub fn validate_remote_http_url(url: &str, allow_insecure_http: bool) -> Result<()> {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(format!("Invalid remote HTTP(S) URL '{url}'"));
+    }
+    let (is_https, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return Err(format!(
+            "Expected http:// or https:// remote URL, got '{url}'"
+        ));
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    validate_authority_syntax(authority, trimmed)?;
+    if is_https || is_loopback_authority(authority) || allow_insecure_http {
+        return Ok(());
+    }
+    Err(format!(
+        "Refusing plaintext http:// transport to non-loopback host in '{trimmed}'; use https:// or set {KET_ALLOW_INSECURE_HTTP_ENV}=1 for local dev/test"
+    ))
+}
+
+/// Build a hardened `ureq::Agent` with explicit connect/read/global timeouts and redirects disabled.
+pub fn build_remote_http_agent(
+    connect_timeout: Duration,
+    request_timeout: Duration,
+) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .max_idle_connections(0)
+        .timeout_connect(Some(connect_timeout))
+        .timeout_recv_response(Some(request_timeout))
+        .timeout_recv_body(Some(request_timeout))
+        .timeout_global(Some(request_timeout))
+        .build()
+        .into()
+}
+
 /// Returns `true` when `target` refers to an HTTP(S) hosted `ket-server` repository URL.
 pub fn is_http_remote(target: &str) -> bool {
     target.starts_with("http://") || target.starts_with("https://")
@@ -355,21 +472,24 @@ struct HttpStore {
 }
 
 impl HttpStore {
-    fn new(remote_url: &str, auth: Option<&RemoteAuth>) -> Self {
-        let trimmed = remote_url.trim_end_matches('/');
+    fn new_with_timeouts(
+        remote_url: &str,
+        auth: Option<&RemoteAuth>,
+        allow_insecure_http: bool,
+        connect_timeout: Duration,
+        request_timeout: Duration,
+    ) -> Result<Self> {
+        validate_remote_http_url(remote_url, allow_insecure_http)?;
+        let trimmed = remote_url.trim().trim_end_matches('/');
         let base_url = trimmed
             .strip_suffix("/sync")
             .unwrap_or(trimmed)
             .to_string();
-        let config = ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .max_idle_connections(0)
-            .build();
-        Self {
+        Ok(Self {
             base_url,
             auth: auth.cloned().unwrap_or_default(),
-            agent: config.into(),
-        }
+            agent: build_remote_http_agent(connect_timeout, request_timeout),
+        })
     }
 
     fn check_status(resp: &mut ureq::http::Response<ureq::Body>, ctx: &str) -> Result<()> {
@@ -924,14 +1044,38 @@ pub fn push_url(
     remote_url: &str,
     auth: Option<&RemoteAuth>,
 ) -> Result<Transfer> {
+    push_url_with_timeouts(
+        ws,
+        remote_url,
+        auth,
+        DEFAULT_REMOTE_CONNECT_TIMEOUT,
+        DEFAULT_REMOTE_REQUEST_TIMEOUT,
+    )
+}
+
+/// Publish missing blobs and audit segments to a hosted HTTP(S) `ket-server` repository
+/// using explicit connect and request timeouts.
+pub fn push_url_with_timeouts(
+    ws: &KetWorkspaceServer,
+    remote_url: &str,
+    auth: Option<&RemoteAuth>,
+    connect_timeout: Duration,
+    request_timeout: Duration,
+) -> Result<Transfer> {
     if !is_http_remote(remote_url) {
         return Err(format!("Expected http:// or https:// remote URL, got '{remote_url}'"));
     }
+    let resolved_auth = resolve_auth_with_workspace(ws, auth);
+    let store = HttpStore::new_with_timeouts(
+        remote_url,
+        resolved_auth.as_ref(),
+        allow_insecure_http_from_env(),
+        connect_timeout,
+        request_timeout,
+    )?;
     let _lock = ws.lock_snapshot()?;
     ready(ws)?;
-    let resolved_auth = resolve_auth_with_workspace(ws, auth);
     let (initial, checkpoint, inventory, head) = build_push_bundle(ws, resolved_auth.as_ref())?;
-    let store = HttpStore::new(remote_url, resolved_auth.as_ref());
     let mut stats = Transfer {
         frontier: ws.repo.frontier_id(),
         ..Transfer::default()
@@ -1014,13 +1158,38 @@ pub fn pull_url(
     remote_url: &str,
     auth: Option<&RemoteAuth>,
 ) -> Result<Transfer> {
+    pull_url_with_timeouts(
+        ws,
+        remote_url,
+        auth,
+        DEFAULT_REMOTE_CONNECT_TIMEOUT,
+        DEFAULT_REMOTE_REQUEST_TIMEOUT,
+    )
+}
+
+/// Bootstrap an empty store or fast-forward a verified prefix from a hosted HTTP(S) `ket-server`
+/// using explicit connect and request timeouts.
+pub fn pull_url_with_timeouts(
+    ws: &mut KetWorkspaceServer,
+    remote_url: &str,
+    auth: Option<&RemoteAuth>,
+    connect_timeout: Duration,
+    request_timeout: Duration,
+) -> Result<Transfer> {
     if !is_http_remote(remote_url) {
         return Err(format!("Expected http:// or https:// remote URL, got '{remote_url}'"));
     }
+    validate_remote_http_url(remote_url, allow_insecure_http_from_env())?;
     ws.mutate(true, |ws| {
         ready(ws)?;
         let resolved_auth = resolve_auth_with_workspace(ws, auth);
-        let store = HttpStore::new(remote_url, resolved_auth.as_ref());
+        let store = HttpStore::new_with_timeouts(
+            remote_url,
+            resolved_auth.as_ref(),
+            allow_insecure_http_from_env(),
+            connect_timeout,
+            request_timeout,
+        )?;
         let refs = store.pull_refs()?;
         if let Some(ref crl) = refs.crl {
             if ws.trusted_cas.contains_key(&crl.issuer_id) {
@@ -1064,22 +1233,31 @@ pub fn fetch_provenance_url(
     remote_url: &str,
     auth: Option<&RemoteAuth>,
 ) -> Result<SlsaProvenanceBundle> {
-    if !is_http_remote(remote_url) {
-        return Err(format!(
-            "Expected http:// or https:// remote URL, got '{remote_url}'"
-        ));
-    }
-    let trimmed = remote_url.trim_end_matches('/');
+    fetch_provenance_url_with_timeouts(
+        remote_url,
+        auth,
+        DEFAULT_REMOTE_CONNECT_TIMEOUT,
+        DEFAULT_REMOTE_REQUEST_TIMEOUT,
+    )
+}
+
+/// Fetch a SLSA v1.0 / audit provenance bundle from a hosted `ket-server` repository URL
+/// using explicit connect and request timeouts.
+pub fn fetch_provenance_url_with_timeouts(
+    remote_url: &str,
+    auth: Option<&RemoteAuth>,
+    connect_timeout: Duration,
+    request_timeout: Duration,
+) -> Result<SlsaProvenanceBundle> {
+    validate_remote_http_url(remote_url, allow_insecure_http_from_env())?;
+    let trimmed = remote_url.trim().trim_end_matches('/');
     let url = if trimmed.ends_with("/provenance") {
         trimmed.to_string()
     } else {
         format!("{trimmed}/provenance")
     };
     let auth = auth.cloned().unwrap_or_default();
-    let config = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .build();
-    let agent: ureq::Agent = config.into();
+    let agent = build_remote_http_agent(connect_timeout, request_timeout);
     let req = auth.apply_headers("GET", &url, &[], agent.get(&url))?;
     let mut resp = req.call().map_err(|e| format!("GET {url}: {e}"))?;
     HttpStore::check_status(&mut resp, "GET provenance")?;
@@ -1423,4 +1601,197 @@ fn pull_from_store_locked(
     }
     ws.install_synced_history(log, repo);
     Ok(stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::McpProfile;
+    use ket_crypto::{sign_crl, SignedCrl};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    #[test]
+    fn validate_remote_http_url_enforces_https_for_non_loopback_unless_opted_in() {
+        for ok_url in [
+            "https://ket.example.com/v1/repos/acme/app",
+            "https://10.0.0.5:4180/v1/ca/crl",
+            "http://127.0.0.1:4180/v1/repos/acme/app",
+            "http://127.0.0.1/v1/ca/crl",
+            "http://localhost:4180/v1/repos/acme/app",
+            "http://LOCALHOST/v1/ca/crl",
+            "http://[::1]:4180/v1/ca/crl",
+            "http://[::1]/v1/repos/acme/app",
+        ] {
+            assert!(
+                validate_remote_http_url(ok_url, false).is_ok(),
+                "expected allowed URL: {ok_url}"
+            );
+        }
+
+        for blocked_url in [
+            "http://ket.example.com/v1/repos/acme/app",
+            "http://10.0.0.5:4180/v1/ca/crl",
+            "http://0.0.0.0:4180/v1/repos/acme/app",
+            "http://127.0.0.1.evil.com/v1/ca/crl",
+            "http://localhost.evil.com/v1/ca/crl",
+        ] {
+            let err = validate_remote_http_url(blocked_url, false).unwrap_err();
+            assert!(
+                err.contains("https://") && err.contains(KET_ALLOW_INSECURE_HTTP_ENV),
+                "unexpected error for {blocked_url}: {err}"
+            );
+            assert!(
+                validate_remote_http_url(blocked_url, true).is_ok(),
+                "expected explicit insecure opt-in to allow {blocked_url}"
+            );
+        }
+
+        for always_invalid in [
+            "",
+            "ftp://127.0.0.1:4180/v1/ca/crl",
+            "http://user:pass@127.0.0.1:4180/v1/ca/crl",
+            "http://127.0.0.1:99999/v1/ca/crl",
+            "http://[::1].evil.com/v1/ca/crl",
+            "https://ket.example.com/v1/ca/crl\nX-Injected: 1",
+        ] {
+            assert!(
+                validate_remote_http_url(always_invalid, true).is_err(),
+                "expected malformed URL to be rejected: {always_invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn remote_sync_provenance_and_crl_reject_non_loopback_http_accept_loopback_and_enforce_timeouts()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("m.py"),
+            "def f():\n    return 1\n",
+        )
+        .unwrap();
+        let mut ws = KetWorkspaceServer::new(dir.path(), None, McpProfile::Full).unwrap();
+
+        let non_loopback = "http://remote.example.invalid:4180/v1/repos/acme/app";
+        let auth = RemoteAuth::bearer("secret-token");
+
+        let push_err = push_url(&ws, non_loopback, Some(&auth)).unwrap_err();
+        assert!(push_err.contains("https://"), "{push_err}");
+
+        let pull_err = pull_url(&mut ws, non_loopback, Some(&auth)).unwrap_err();
+        assert!(pull_err.contains("https://"), "{pull_err}");
+
+        let prov_err = fetch_provenance_url(non_loopback, Some(&auth)).unwrap_err();
+        assert!(prov_err.contains("https://"), "{prov_err}");
+
+        let crl_err = ws
+            .sync_crl_from_url("http://ca.example.invalid:4180/v1/ca/crl")
+            .unwrap_err();
+        assert!(crl_err.contains("https://"), "{crl_err}");
+
+        let ca = ActorKeyPair::generate("loopback-ca").unwrap();
+        ws.add_trusted_ca(&ca);
+        let now = unix_now();
+        let crl = sign_crl(
+            &ca,
+            SignedCrl {
+                version: 1,
+                issuer_id: ca.actor_id.clone(),
+                sequence: 1,
+                issued_at: now.saturating_sub(60),
+                next_update: now.saturating_add(3600),
+                entries: vec![],
+                issuer_signature: None,
+            },
+        )
+        .unwrap();
+        let crl_body = serde_json::to_vec(&crl).unwrap();
+
+        let crl_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let crl_port = crl_listener.local_addr().unwrap().port();
+        let crl_srv = thread::spawn(move || {
+            let (mut sock, _) = crl_listener.accept().unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf);
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                crl_body.len()
+            );
+            let _ = sock.write_all(header.as_bytes());
+            let _ = sock.write_all(&crl_body);
+        });
+        let synced = ws
+            .sync_crl_from_url(&format!("http://127.0.0.1:{crl_port}/v1/ca/crl"))
+            .unwrap();
+        assert_eq!(synced.sequence, 1);
+        let _ = crl_srv.join();
+
+        let stall_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stall_port = stall_listener.local_addr().unwrap().port();
+        let stall_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stall_stop_srv = std::sync::Arc::clone(&stall_stop);
+        let stall_srv = thread::spawn(move || {
+            stall_listener.set_nonblocking(true).unwrap();
+            let mut held = Vec::new();
+            while !stall_stop_srv.load(std::sync::atomic::Ordering::SeqCst) {
+                match stall_listener.accept() {
+                    Ok((sock, _)) => held.push(sock),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+            drop(held);
+        });
+
+        let timeout = Duration::from_millis(150);
+        let t0 = std::time::Instant::now();
+        let crl_timeout_err = ws
+            .sync_crl_from_url_with_timeouts(
+                &format!("http://127.0.0.1:{stall_port}/v1/ca/crl"),
+                timeout,
+                timeout,
+            )
+            .unwrap_err();
+        assert!(
+            t0.elapsed() < Duration::from_secs(3),
+            "CRL request did not time out promptly: {:?} ({crl_timeout_err})",
+            t0.elapsed()
+        );
+
+        let t1 = std::time::Instant::now();
+        let prov_timeout_err = fetch_provenance_url_with_timeouts(
+            &format!("http://127.0.0.1:{stall_port}/v1/repos/acme/app"),
+            Some(&auth),
+            timeout,
+            timeout,
+        )
+        .unwrap_err();
+        assert!(
+            t1.elapsed() < Duration::from_secs(3),
+            "Provenance request did not time out promptly: {:?} ({prov_timeout_err})",
+            t1.elapsed()
+        );
+
+        let t2 = std::time::Instant::now();
+        let pull_timeout_err = pull_url_with_timeouts(
+            &mut ws,
+            &format!("http://127.0.0.1:{stall_port}/v1/repos/acme/app"),
+            Some(&auth),
+            timeout,
+            timeout,
+        )
+        .unwrap_err();
+        assert!(
+            t2.elapsed() < Duration::from_secs(3),
+            "Pull request did not time out promptly: {:?} ({pull_timeout_err})",
+            t2.elapsed()
+        );
+
+        stall_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = stall_srv.join();
+    }
 }

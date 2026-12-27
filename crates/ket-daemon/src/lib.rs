@@ -3007,7 +3007,7 @@ mod tests {
                 let p = make_patch(i, ws.repo.frontier_id(), signer.as_ref());
                 ws.repo.replay_committed_patch(p.clone()).unwrap();
                 ws.repo.frontier_snapshots.clear();
-                ws.log.stage(p);
+                ws.log.stage(p).unwrap();
             }
             ws.persist_all().unwrap();
             let saved_cp = fs::read(dir.path().join(".ket/checkpoints/latest.json")).unwrap();
@@ -3018,7 +3018,7 @@ mod tests {
                 let p = make_patch(i, ws.repo.frontier_id(), signer.as_ref());
                 ws.repo.replay_committed_patch(p.clone()).unwrap();
                 ws.repo.frontier_snapshots.clear();
-                ws.log.stage(p);
+                ws.log.stage(p).unwrap();
             }
             if suffix > 0 {
                 ws.persist_all().unwrap();
