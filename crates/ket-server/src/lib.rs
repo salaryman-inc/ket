@@ -27,12 +27,13 @@ pub use storage::{
     escape_sql_like_literal, hash_bearer_token, matches_sql_like, sql_like_prefix_clause,
     sql_like_prefix_pattern, validate_identifier, validate_namespace, AuditIndexEntry,
     InMemoryObjectStore, InMemorySqlBackend, LocalFsObjectStore, LocalJsonMetadataStore,
-    MetadataStore, ObjectStore, OrgRecord, RepoRecord, S3Config, S3ObjectStore, SqlTableBackend,
-    SqlWriteOp, StorageError, StructuredSqlMetadataStore, SyncCommit, TenantTokenRecord,
-    SQL_LIKE_ESCAPE_CHAR,
+    MetadataStore, ObjectStore, OrgRecord, RepoRecord, RepoTipVerificationState, S3Config,
+    S3ObjectStore, SqlTableBackend, SqlWriteOp, StorageError, StructuredSqlMetadataStore,
+    SyncCommit, TenantTokenRecord, SQL_LIKE_ESCAPE_CHAR,
 };
 pub use tenant::{
     hosted_workspace_id, ApprovePreviewRequest, AttachReleaseRequest, CertPopAuth,
-    CreatePreviewRequest, IssuedTenantToken, TenantCaller, TenantError, TenantManager,
-    UpdatePreviewDeploymentRequest, DEFAULT_TENANT_TOKEN_TTL_SECS, MAX_TENANT_TOKEN_TTL_SECS,
+    CreatePreviewRequest, IssuedTenantToken, SyncVerificationMode, TenantCaller, TenantError,
+    TenantManager, UpdatePreviewDeploymentRequest, DEFAULT_TENANT_TOKEN_TTL_SECS,
+    MAX_TENANT_TOKEN_TTL_SECS,
 };

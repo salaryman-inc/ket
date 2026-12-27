@@ -467,6 +467,44 @@ impl EnvironmentManager {
         Ok(label)
     }
 
+    /// Append a patch into `env_name` whose clean materialization over the prior environment
+    /// graph has already been verified incrementally (`O(1)` instead of `O(total_history)`).
+    pub fn land_preverified_in_env(
+        &mut self,
+        env_name: &str,
+        patch: CausalPatch,
+    ) -> Result<String, String> {
+        let env_ref = self
+            .environments
+            .get(env_name)
+            .ok_or_else(|| format!("Unknown environment: {env_name}"))?;
+        if env_ref.require_approval && !patch.co_signed {
+            return Err(format!(
+                "Direct landing into {env_name} requires independent approval; use preview promotion or a verified co-signature"
+            ));
+        }
+        let patch_id = patch.id.clone();
+        let already_present = env_ref.patch_ids.contains(&patch_id);
+        self.record_patch(patch);
+        if !already_present {
+            let env = self
+                .environments
+                .get_mut(env_name)
+                .ok_or_else(|| format!("Unknown environment: {env_name}"))?;
+            env.patch_ids.push(patch_id);
+            env.frontier_index += 1;
+        }
+        let label = self
+            .environments
+            .get(env_name)
+            .ok_or_else(|| format!("Unknown environment: {env_name}"))?
+            .frontier_label();
+        if !self.previews.is_empty() {
+            self.refresh_all_previews();
+        }
+        Ok(label)
+    }
+
     /// Materialize an environment graph by applying its ordered patch history sequentially.
     pub fn materialize_graph(&self, patch_ids: &[PatchId]) -> Result<SemanticGraph, String> {
         let mut graph = self.base_graph.clone();
