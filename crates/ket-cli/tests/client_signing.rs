@@ -91,7 +91,7 @@ fn legacy_pending_edit_cannot_be_solved_after_restart_but_can_be_withdrawn() {
             .unwrap(),
         )
         .unwrap();
-    let error = ws
+    let solve_res = ws
         .call_tool(
             "ket_solve",
             &json!({
@@ -101,13 +101,26 @@ fn legacy_pending_edit_cannot_be_solved_after_restart_but_can_be_withdrawn() {
                 "signature": solve_sig,
             }),
         )
-        .unwrap_err();
+        .unwrap();
     assert!(
-        error.contains(&id) && error.contains("ket_withdraw"),
-        "{error}"
+        solve_res["report"]["advancedPatchIds"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "legacy pending edit must never advance frontier: {solve_res}"
+    );
+    let quarantined = solve_res["quarantinedPatches"].as_array().unwrap();
+    assert_eq!(quarantined.len(), 1, "{solve_res}");
+    assert_eq!(quarantined[0]["patchId"], id);
+    assert!(
+        quarantined[0]["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains(&id) && r.contains("signature")),
+        "{solve_res}"
     );
     assert!(ws.log.entries.is_empty());
     assert_eq!(ws.repo.frontier_id(), "F0");
+    assert!(ws.repo.pending_patches.is_empty());
     let w_prep = ws
         .call_tool(
             "ket_withdraw",
@@ -123,8 +136,8 @@ fn legacy_pending_edit_cannot_be_solved_after_restart_but_can_be_withdrawn() {
             .unwrap(),
         )
         .unwrap();
-    assert_eq!(
-        ws.call_tool(
+    let withdraw_res = ws
+        .call_tool(
             "ket_withdraw",
             &json!({
                 "patchId": id,
@@ -134,10 +147,11 @@ fn legacy_pending_edit_cannot_be_solved_after_restart_but_can_be_withdrawn() {
                 "signature": w_sig,
             }),
         )
-        .unwrap()["ok"],
-        true
-    );
+        .unwrap();
+    assert_eq!(withdraw_res["ok"], true, "{withdraw_res}");
+    assert_eq!(withdraw_res["dismissedQuarantined"], true, "{withdraw_res}");
     assert!(ws.repo.pending_patches.is_empty());
+    assert!(ws.quarantined_patches.is_empty());
 }
 
 #[test]

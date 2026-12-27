@@ -4569,6 +4569,19 @@ impl KetWorkspaceServer {
                             ),
                         ));
                     }
+                } else if let Some(quarantined) =
+                    self.quarantined_patches.iter().find(|q| q.patch_id == pid)
+                {
+                    let is_owner = quarantined.author == actor_id;
+                    if !is_owner && !eff.policy.can_excise_actors && !eff.policy.can_manage_policy {
+                        return Ok(self.reject(
+                            &actor_id,
+                            &format!(
+                                "Actor {actor_id} cannot dismiss quarantined patch {pid} authored by {} without excision or policy management capability",
+                                quarantined.author
+                            ),
+                        ));
+                    }
                 }
                 let target = json!({ "patchId": pid });
                 let sig = args["signature"]
@@ -4596,7 +4609,14 @@ impl KetWorkspaceServer {
                     return Err("Cannot withdraw a patch already in an environment".to_string());
                 }
                 let removed = self.withdraw_patch_locked(pid);
-                Ok(json!({ "ok": removed, "patchId": pid }))
+                let before_quarantined = self.quarantined_patches.len();
+                self.quarantined_patches.retain(|q| q.patch_id != pid);
+                let dismissed_quarantined = self.quarantined_patches.len() < before_quarantined;
+                Ok(json!({
+                    "ok": removed || dismissed_quarantined,
+                    "patchId": pid,
+                    "dismissedQuarantined": dismissed_quarantined,
+                }))
             }
             "ket_story" => {
                 let gid = args["goalId"]
