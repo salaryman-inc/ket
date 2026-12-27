@@ -70,7 +70,21 @@
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function sanitizeHttpUrl(raw) {
+    if (typeof raw !== "string") return null;
+    const trimmed = raw.trim();
+    if (!trimmed || /[\u0000-\u001F\u007F\s]/.test(trimmed)) return null;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+      return parsed.href;
+    } catch (_) {
+      return null;
+    }
   }
 
   function activateTab(tabName) {
@@ -223,7 +237,7 @@
           '<div class="env-card">' +
           '<div class="env-name">' + escapeHtml(label) + "</div>" +
           '<div class="env-meta">Patches: ' + ((e.patchIds || []).length) + "</div>" +
-          '<div style="margin-top:6px">' + gate + "</div>" +
+          '<div class="env-gate">' + gate + "</div>" +
           "</div>"
         );
       })
@@ -241,9 +255,12 @@
       .map((p) => {
         const status = String(p.deployStatus || "pending").toLowerCase();
         const pillCls = status === "ready" ? "pill-ok" : status === "failed" ? "pill-danger" : "pill-warn";
-        const urlHtml = p.previewUrl
-          ? '<a href="' + escapeHtml(p.previewUrl) + '" target="_blank" rel="noopener noreferrer">' + escapeHtml(p.previewUrl) + "</a>"
-          : '<span class="hint">No deployment URL yet</span>';
+        const safeUrl = sanitizeHttpUrl(p.previewUrl);
+        const urlHtml = safeUrl
+          ? '<a href="' + escapeHtml(safeUrl) + '" target="_blank" rel="noopener noreferrer">' + escapeHtml(safeUrl) + "</a>"
+          : p.previewUrl
+            ? '<span class="hint">Blocked invalid deployment URL</span>'
+            : '<span class="hint">No deployment URL yet</span>';
         const approved = (p.approvedBy || []).length
           ? "Approved by: " + escapeHtml(p.approvedBy.join(", "))
           : "Awaiting independent approval";
@@ -357,7 +374,7 @@
           : '<div class="hint">Witnesses: none</div>';
         return (
           '<div class="variant-card">' +
-          '<div class="card-head" style="margin-bottom:0">' +
+          '<div class="card-head compact">' +
           '<div><strong>Variant #' + (idx + 1) + '</strong> <span class="mono">' + escapeHtml(v.patchId) + "</span></div>" +
           '<button type="button" class="btn btn-sm" data-use-variant="' + idx + '">Use in Editor</button>' +
           "</div>" +

@@ -148,16 +148,42 @@ fn descriptor_lifetime_auth_origin_and_webhook_rejections() {
     }
     assert!(KetHttpDaemon::start(shared.clone(), 0).is_err());
     let agent = client();
-    for path in ["/events", "/api/snapshot", "/"] {
+    for path in ["/events", "/api/snapshot", "/api/ui/state", "/mcp"] {
         assert_eq!(
             agent
                 .get(format!("{}{path}", daemon.addr))
                 .call()
                 .unwrap()
                 .status(),
-            401
+            401,
+            "expected 401 for unauthenticated GET {path}"
         );
     }
+    for path in ["/", "/ui/app.js", "/ui/style.css"] {
+        let resp = agent.get(format!("{}{path}", daemon.addr)).call().unwrap();
+        assert_eq!(resp.status(), 200, "expected 200 for GET {path}");
+        assert!(
+            resp.headers().contains_key("content-security-policy"),
+            "expected CSP header on GET {path}"
+        );
+    }
+    assert_eq!(
+        agent
+            .post(format!("{}/", daemon.addr))
+            .send_empty()
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(
+        agent
+            .get(format!("{}/", daemon.addr))
+            .header("Host", "attacker.invalid:12345")
+            .call()
+            .unwrap()
+            .status(),
+        403
+    );
     let rpc = format!("{}/rpc", daemon.addr);
     assert_eq!(agent.post(&rpc).send_json(json!({})).unwrap().status(), 401);
     assert_eq!(

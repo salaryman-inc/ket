@@ -15,9 +15,9 @@ pub use binding::{
     BindingContext, BindingContextCacheHint, BindingSymbolStub, BINDING_CONTEXT_VERSION,
 };
 pub use environments::{
-    ComposedPreviewResult, EnvironmentManager, EnvironmentState, PersistedEnvState,
-    PreviewDeployEvent, PreviewDeployEventKind, PreviewDeployHook, PreviewDeployStatus,
-    PreviewEnvironment,
+    validate_preview_url, ComposedPreviewResult, EnvironmentManager, EnvironmentState,
+    PersistedEnvState, PreviewDeployEvent, PreviewDeployEventKind, PreviewDeployHook,
+    PreviewDeployStatus, PreviewEnvironment,
 };
 pub use finality::{
     FinalityController, FinalityRecord, FinalityState, MetricEvent, MetricsSummary, MetricsTracker,
@@ -243,6 +243,37 @@ mod tests {
             updated.preview_url.as_deref(),
             Some("https://feat-x.preview.kethub.dev")
         );
+        assert!(mgr
+            .set_preview_deployment(
+                "feat-x",
+                Some("javascript:alert(1)".to_string()),
+                PreviewDeployStatus::Ready,
+                None,
+            )
+            .is_err());
+        assert!(validate_preview_url("http://127.0.0.1:8080/preview?x=1#top").is_ok());
+        assert!(validate_preview_url("https://[::1]:8443/preview").is_ok());
+        assert_eq!(
+            validate_preview_url("HTTPS://Preview.Example.Test/a").unwrap(),
+            "https://Preview.Example.Test/a"
+        );
+        for invalid in [
+            "",
+            "javascript:alert(1)",
+            "data:text/html,hi",
+            "vbscript:msgbox(1)",
+            "file:///etc/passwd",
+            "//evil.example/path",
+            "https://",
+            "https://user:pass@evil.example",
+            "https://evil.example/a\nb",
+            "éééé://example.com",
+        ] {
+            assert!(
+                validate_preview_url(invalid).is_err(),
+                "expected invalid preview URL to be rejected: {invalid:?}"
+            );
+        }
 
         let mut p_hotfix = p_hotfix;
         p_hotfix.co_signed = true;

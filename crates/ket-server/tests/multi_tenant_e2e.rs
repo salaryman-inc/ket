@@ -387,6 +387,41 @@ fn multi_tenant_push_pull_convergence_and_strict_repo_isolation() {
         .unwrap();
     assert_eq!(rev_approve.status().as_u16(), 200);
 
+    for bad_url in [
+        "javascript:alert(1)",
+        "JAVASCRIPT:alert(1)",
+        "data:text/html,<script>alert(1)</script>",
+        "vbscript:msgbox(1)",
+        "https://bad.example/a\nb",
+        "https://",
+    ] {
+        let bad_deploy = agent
+            .post(&format!("{pay_url}/previews/promo-59/deployment"))
+            .header("Authorization", &format!("Bearer {pay_token}"))
+            .send_json(ket_server::UpdatePreviewDeploymentRequest {
+                preview_url: Some(bad_url.to_string()),
+                status: PreviewDeployStatus::Ready,
+                message: Some("Attempted XSS".to_string()),
+            })
+            .unwrap();
+        assert_eq!(
+            bad_deploy.status().as_u16(),
+            400,
+            "ket-server must reject invalid previewUrl '{bad_url}'"
+        );
+    }
+
+    let deploy_http_resp = agent
+        .post(&format!("{pay_url}/previews/promo-59/deployment"))
+        .header("Authorization", &format!("Bearer {pay_token}"))
+        .send_json(ket_server::UpdatePreviewDeploymentRequest {
+            preview_url: Some("http://127.0.0.1:4173/promo-59".to_string()),
+            status: PreviewDeployStatus::Ready,
+            message: Some("Local preview".to_string()),
+        })
+        .unwrap();
+    assert_eq!(deploy_http_resp.status().as_u16(), 200);
+
     let deploy_resp = agent
         .post(&format!("{pay_url}/previews/promo-59/deployment"))
         .header("Authorization", &format!("Bearer {pay_token}"))
