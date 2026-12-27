@@ -301,3 +301,107 @@ fn rejected_landing_keeps_the_old_base_and_ignored_files_stay_untracked() {
     assert_eq!(human_lens_status(lens.path()).unwrap().1.len(), 1);
     assert_eq!(land(&mut ws, &lens), [".ketignore"]);
 }
+
+#[test]
+fn lens_projection_and_graph_op_ingress_block_ntfs_path_bypasses() {
+    use ket_core::NodeProjection;
+    use ket_lang::asset_node;
+    use serde_json::json;
+
+    let (_root, mut ws, lens) = setup(&[]);
+    let bypasses = [
+        ".ket./config.json",
+        ".git /hooks/post-checkout",
+        "foo::$DATA",
+        "CON",
+        "NUL.txt",
+        "COM1",
+        "KET~1/config.json",
+        "GIT~1/hooks/post-checkout",
+        "src\\lib.ts",
+        "src/bad\0file.ts",
+    ];
+
+    for bad in bypasses {
+        let mut tampered = ws.repo.graph.clone();
+        tampered.upsert_node(asset_node(bad, b"tampered"));
+        let fresh_dir = tempfile::tempdir().unwrap();
+        assert!(
+            open_human_lens(&ws.registry, &tampered, fresh_dir.path(), "F1").is_err(),
+            "open_human_lens should reject '{bad}'"
+        );
+        assert!(
+            sync_human_lens(&ws.registry, &tampered, lens.path(), "F1").is_err(),
+            "sync_human_lens should reject '{bad}'"
+        );
+
+        let edit_err = ws.call_tool(
+            "ket_edit",
+            &json!({
+                "actorId": "dev",
+                "language": "asset",
+                "module": bad,
+                "code": "tampered",
+                "intent": "bad asset"
+            }),
+        );
+        assert!(edit_err.is_err(), "ket_edit asset should reject '{bad}'");
+
+        let check_err = ws.call_tool(
+            "ket_check",
+            &json!({
+                "actorId": "dev",
+                "language": "asset",
+                "module": bad,
+                "code": "tampered"
+            }),
+        );
+        assert!(check_err.is_err(), "ket_check asset should reject '{bad}'");
+
+        let add_err = ws.land_ops_patch(
+            "dev",
+            "bad add",
+            ws.repo.frontier_id(),
+            vec![],
+            vec![GraphOp::AddNode {
+                node: asset_node(bad, b"tampered"),
+            }],
+        );
+        assert!(add_err.is_err(), "land_ops AddNode should reject '{bad}'");
+
+        let move_err = ws.land_ops_patch(
+            "dev",
+            "bad move",
+            ws.repo.frontier_id(),
+            vec![],
+            vec![GraphOp::MoveNode {
+                node_id: "fn_m_a".into(),
+                target_module: bad.into(),
+            }],
+        );
+        assert!(move_err.is_err(), "land_ops MoveNode should reject '{bad}'");
+
+        let proj_err = ws.land_ops_patch(
+            "dev",
+            "bad projection",
+            ws.repo.frontier_id(),
+            vec![],
+            vec![GraphOp::SetProjection {
+                node_id: "fn_m_a".into(),
+                projection: NodeProjection {
+                    file_path: Some(bad.into()),
+                    directive: None,
+                    order_rank: None,
+                    leading_trivia: None,
+                    exported: true,
+                    is_default_export: false,
+                    external_imports: vec![],
+                },
+            }],
+        );
+        assert!(
+            proj_err.is_err(),
+            "land_ops SetProjection should reject '{bad}'"
+        );
+    }
+}

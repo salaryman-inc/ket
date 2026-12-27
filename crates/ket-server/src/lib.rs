@@ -20,10 +20,11 @@ pub use oidc::{
 };
 pub use otlp::export_otlp_traces_http;
 pub use storage::{
-    hash_bearer_token, validate_identifier, validate_namespace, AuditIndexEntry,
+    escape_sql_like_literal, hash_bearer_token, matches_sql_like, sql_like_prefix_clause,
+    sql_like_prefix_pattern, validate_identifier, validate_namespace, AuditIndexEntry,
     InMemorySqlBackend, LocalFsObjectStore, LocalJsonMetadataStore, MetadataStore, ObjectStore,
     OrgRecord, RepoRecord, S3Config, S3ObjectStore, SqlTableBackend, StorageError,
-    StructuredSqlMetadataStore, TenantTokenRecord,
+    StructuredSqlMetadataStore, TenantTokenRecord, SQL_LIKE_ESCAPE_CHAR,
 };
 pub use tenant::{
     ApprovePreviewRequest, AttachReleaseRequest, CertPopAuth, CreatePreviewRequest,

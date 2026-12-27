@@ -4,7 +4,7 @@ use ket_crypto::{verify_patch_signature, LogEntry};
 use ket_daemon::KetWorkspaceServer;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Component, Path};
+use std::path::Path;
 
 /// A solve can advance several signed patches together. Never present an
 /// intermediate patch inside a batch as a separately observed frontier.
@@ -187,17 +187,8 @@ pub(super) fn checkout(
     );
     if let Some(dir) = out {
         for node in graph.nodes.values() {
-            for path in [Some(node.module.as_str()), node.file_path.as_deref()]
-                .into_iter()
-                .flatten()
-            {
-                if Path::new(path)
-                    .components()
-                    .any(|c| !matches!(c, Component::Normal(_)))
-                {
-                    return Err(format!("Unsafe output path {path}"));
-                }
-            }
+            ket_core::validate_node_paths(node)
+                .map_err(|e| format!("Unsafe output path: {e}"))?;
         }
         fs::create_dir(dir).map_err(|e| format!("Choose a new output directory: {e}"))?;
         let files = ws.registry.export_polyglot_graph(&graph, dir)?;

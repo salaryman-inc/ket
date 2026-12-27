@@ -40,7 +40,7 @@ use ket_lang::cache::{
 };
 use ket_lang::suites::TestPolicy;
 use ket_lang::{
-    asset_node, create_default_language_registry, is_graph_typecheck_cached_clean,
+    create_default_language_registry, is_graph_typecheck_cached_clean, try_asset_node,
     unsafe_unsandboxed_env_enabled, ExternalLanguagePluginPin, IncrementalRelinkReport,
     LanguageBindRequest, LanguageBindResult, LanguageRegistry, SandboxPolicy, VerificationCache,
     VerificationCacheConfig, WarmVerificationPool,
@@ -1517,6 +1517,7 @@ impl KetWorkspaceServer {
                 return Err(format!("Duplicate committed patch ID {}", patch.id));
             }
             self.check_pending_authority(patch)?;
+            self.validate_patch_paths(patch)?;
             self.validate_causal_parents(patch)?;
             self.check_pending_authorization(patch)?;
         }
@@ -1590,10 +1591,11 @@ impl KetWorkspaceServer {
         target_node_id: Option<&str>,
         module: &str,
         code: &str,
-    ) -> LanguageBindResult {
+    ) -> Result<LanguageBindResult, String> {
         if let Some(tid) = target_node_id {
-            if graph.get_node(tid).is_some_and(|n| n.kind == NodeKind::Asset) {
-                return LanguageBindResult {
+            if let Some(existing) = graph.get_node(tid).filter(|n| n.kind == NodeKind::Asset) {
+                ket_core::validate_node_paths(existing)?;
+                return Ok(LanguageBindResult {
                     ops: vec![GraphOp::MutateBody {
                         node_id: tid.to_string(),
                         new_body: code.to_string(),
@@ -1602,15 +1604,22 @@ impl KetWorkspaceServer {
                     }],
                     assumes: vec![],
                     bound_symbols: vec![],
-                };
+                });
             }
         }
-        let node = asset_node(module, code.as_bytes());
-        LanguageBindResult {
+        let node = try_asset_node(module, code.as_bytes())?;
+        Ok(LanguageBindResult {
             ops: vec![GraphOp::AddNode { node }],
             assumes: vec![],
             bound_symbols: vec![],
+        })
+    }
+
+    fn validate_patch_paths(&self, patch: &CausalPatch) -> Result<(), String> {
+        for op in &patch.mutates {
+            ket_core::validate_graph_op_paths(op, Some(&self.repo.graph))?;
         }
+        Ok(())
     }
 
     fn commit_advanced_patches(
@@ -1845,6 +1854,7 @@ impl KetWorkspaceServer {
             ));
         }
         let patch_id = patch.id.clone();
+        self.validate_patch_paths(&patch)?;
         self.validate_causal_parents(&patch)?;
         let decision = self.authorize_local(pol, &patch);
         if decision != AuthDecision::Allowed {
@@ -3075,7 +3085,7 @@ impl KetWorkspaceServer {
                         |n| n.language.clone(),
                     );
                 let bound = if lang == "asset" {
-                    Self::bind_asset_edit(&self.repo.graph, target_node_id.as_deref(), &module, &code)
+                    Self::bind_asset_edit(&self.repo.graph, target_node_id.as_deref(), &module, &code)?
                 } else {
                     let adapter = self.registry.get_adapter(&lang)?;
                     adapter.bind_edit(
@@ -3124,6 +3134,7 @@ impl KetWorkspaceServer {
                     co_signed: false,
                     authorization: None,
                 };
+                self.validate_patch_paths(&dry_patch)?;
                 let (_, policy) = match self.actor_credentials(&actor_id, args) {
                     Ok(credentials) => credentials,
                     Err(mut rejection) => {
@@ -3286,7 +3297,7 @@ impl KetWorkspaceServer {
                 };
 
                 let bound = if lang == "asset" {
-                    Self::bind_asset_edit(&bind_graph, target_node_id.as_deref(), &module, &code)
+                    Self::bind_asset_edit(&bind_graph, target_node_id.as_deref(), &module, &code)?
                 } else {
                     let adapter = self.registry.get_adapter(&lang)?;
                     adapter.bind_edit(
@@ -3338,6 +3349,7 @@ impl KetWorkspaceServer {
                     authorization: None,
                 };
 
+                self.validate_patch_paths(&patch)?;
                 self.validate_causal_parents(&patch)?;
 
                 let (auth, cosigner_grant) = match self.bind_landing_authorization(
@@ -3605,6 +3617,7 @@ impl KetWorkspaceServer {
                     co_signed: false,
                     authorization: None,
                 };
+                self.validate_patch_paths(&synth_patch)?;
                 self.validate_causal_parents(&synth_patch)?;
                 let (auth, cosigner_grant) = match self.bind_landing_authorization(
                     &policy,

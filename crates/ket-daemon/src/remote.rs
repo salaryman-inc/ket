@@ -284,6 +284,7 @@ trait RemoteStore {
             if node.id != *id || node.id != header.id {
                 return Err("inconsistent checkpoint node ID".into());
             }
+            ket_core::validate_node_paths(&node)?;
             nodes.push(node);
         }
         let graph = SemanticGraph::new(nodes);
@@ -844,6 +845,9 @@ fn pull_from_store_locked(
             });
             if ws.access.revoked_actors.contains_key(&entry.patch.author) || excised_by_crl {
                 return Err("Incoming patch signed by a revoked actor".into());
+            }
+            for op in &entry.patch.mutates {
+                ket_core::validate_graph_op_paths(op, None)?;
             }
             log.entries.push(entry);
             stats.new_entries += 1;

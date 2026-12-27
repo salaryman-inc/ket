@@ -1,10 +1,16 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use ket_core::{Contract, NodeKind, SemanticNode};
 use sha2::{Digest, Sha384};
-use std::fs;
 use std::path::Path;
 
 const BLOB: &str = "\0ket-blob:sha384:";
+
+/// Validate `relative` and construct a lossless asset node with stable path ID.
+pub fn try_asset_node(relative: &str, bytes: &[u8]) -> Result<SemanticNode, String> {
+    ket_core::validate_relative_path(relative)
+        .map_err(|e| format!("Unsafe asset path {relative}: {e}"))?;
+    Ok(asset_node(relative, bytes))
+}
 
 /// Keep stable path IDs and store lossless text without escaping. Binary and large payloads
 /// travel inline in patches, but checkpoints store only the content address.
@@ -72,11 +78,7 @@ pub fn asset_bytes(node: &SemanticNode) -> Result<Vec<u8>, String> {
 }
 
 pub(crate) fn write_asset(out_dir: &Path, asset: &SemanticNode) -> Result<String, String> {
-    let dest =
-        crate::files::output_path(out_dir, asset.file_path.as_deref().unwrap_or(&asset.name))?;
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    fs::write(&dest, asset_bytes(asset)?).map_err(|e| e.to_string())?;
+    let rel = asset.file_path.as_deref().unwrap_or(&asset.name);
+    let dest = crate::files::write_output_file(out_dir, rel, asset_bytes(asset)?)?;
     Ok(dest.to_string_lossy().into_owned())
 }

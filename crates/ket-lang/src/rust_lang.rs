@@ -924,12 +924,11 @@ impl LanguageAdapter for RustLanguageAdapter {
         fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
         let mut written = Vec::new();
         for m in self.project(graph)? {
-            let dest =
-                crate::files::output_path(out_dir, m.file_path.as_deref().unwrap_or(&m.file_name))?;
-            if let Some(parent) = dest.parent() {
-                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            fs::write(&dest, m.code).map_err(|e| e.to_string())?;
+            let dest = crate::files::write_output_file(
+                out_dir,
+                m.file_path.as_deref().unwrap_or(&m.file_name),
+                &m.code,
+            )?;
             written.push(dest.to_string_lossy().to_string());
         }
         Ok(written)

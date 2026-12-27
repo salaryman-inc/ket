@@ -2,8 +2,11 @@ mod assets;
 pub mod cache;
 pub mod contracts;
 mod files;
-pub use assets::{asset_bytes, asset_node, binary_asset_digest};
-pub use files::{project_files, ProjectIgnores};
+pub use assets::{asset_bytes, asset_node, binary_asset_digest, try_asset_node};
+pub use files::{
+    output_path, project_files, resolve_output_file, verify_canonical_parent_within_root,
+    write_output_file, ProjectIgnores,
+};
 pub mod plugin;
 pub mod probes;
 pub mod python;

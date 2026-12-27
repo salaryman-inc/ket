@@ -1081,6 +1081,7 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
             if let Some(parent) = dest.parent() {
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
+            crate::files::verify_canonical_parent_within_root(out_dir, &dest)?;
             fs::write(&dest, code).map_err(|e| e.to_string())?;
             written.push(dest.to_string_lossy().to_string());
         }

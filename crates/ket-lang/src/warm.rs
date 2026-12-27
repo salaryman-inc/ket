@@ -11,7 +11,7 @@ use crate::cache::{
     verifier_fingerprint_for_adapter, verifier_fingerprint_for_lang, witness_subgraph_nodes,
     CachedVerificationPayload, DeterminismTier, VerificationCache, VerificationCacheKey,
 };
-use crate::files::output_path;
+use crate::files::{output_path, verify_canonical_parent_within_root};
 use crate::python::{
     python_interpreter_in, run_python_witnesses, PythonLanguageAdapter, CHECK_PROJECT_IMPORTS,
     CHECK_SYNTAX_ONLY,
@@ -862,6 +862,7 @@ impl TsWarmState {
                 if let Some(parent) = dest.parent() {
                     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                 }
+                verify_canonical_parent_within_root(&self.sources, &dest)?;
                 let prev_entry = self.written_ts.get(&module.module_name).cloned();
                 if let Some((old_path, _)) = &prev_entry {
                     if old_path == &dest {
@@ -914,6 +915,7 @@ impl TsWarmState {
                 if let Some(parent) = dest.parent() {
                     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                 }
+                verify_canonical_parent_within_root(&self.sources, &dest)?;
                 let prev_entry = self.written_svelte.get(&module.module_name).cloned();
                 if let Some((old_path, _)) = &prev_entry {
                     if old_path == &dest {
@@ -1365,6 +1367,7 @@ impl RustWarmState {
                 if let Some(parent) = dest.parent() {
                     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                 }
+                verify_canonical_parent_within_root(&self.sources, &dest)?;
                 if let Some(old) = self.written_rs.get(&m.module_name) {
                     if old != &dest {
                         remove_file_and_empty_parents(old, &self.sources);
@@ -1902,6 +1905,7 @@ impl PyWarmState {
                 if let Some(parent) = dest.parent() {
                     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                 }
+                verify_canonical_parent_within_root(&self.sources, &dest)?;
                 if let Some(old) = self.written_py.get(&m.module_name) {
                     if old != &dest {
                         remove_file_and_empty_parents(old, &self.sources);
