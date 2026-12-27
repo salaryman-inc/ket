@@ -569,6 +569,7 @@ mod tests {
             inbound_deliveries: vec![],
             consumed_action_nonces: vec![],
             excision_records: vec![],
+            remote_sync_anchors: BTreeMap::new(),
             trust_anchor_mac: None,
         };
         (kp, cfg, state, log)

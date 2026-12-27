@@ -6,13 +6,16 @@
 use crate::{write_atomic, ContentObjectStore, FrontierCheckpoint, KetWorkspaceServer};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
-use ket_core::{CausalPatch, FinalityState, GraphOp, KetRepo, NodeKind, SemanticGraph, SemanticNode};
+use ket_core::{
+    apply_patch_set, ActorType, CausalPatch, EnvironmentManager, FinalityState, GraphOp, KetRepo,
+    LandingAuthorization, NodeKind, Principal, SemanticGraph, SemanticNode,
+};
 use ket_crypto::{
     allows_pattern, authorize_cosigner_with_context, authorize_patch_with_context,
-    canonical_rpc_action_payload, partition_entries_for_excision, persistence::sync_directory,
-    sign_cert_pop_request, verify_cert_chain_with_crl, verify_crl_offline, verify_landing_approval,
-    ActorKeyPair, AuthDecision, CapabilityPolicy, KeyRegistry, LogEntry, PatchLogStore,
-    ShortLivedCert, SignedCrl, SlsaProvenanceBundle,
+    canonical_rpc_action_payload, partition_entries_for_excision, patch_digest_sha512,
+    persistence::sync_directory, sign_cert_pop_request, sign_patch, verify_cert_chain_with_crl,
+    verify_crl_offline, verify_landing_approval, ActorKeyPair, AuthDecision, CapabilityPolicy,
+    KeyRegistry, LogEntry, PatchLogStore, ShortLivedCert, SignedCrl, SlsaProvenanceBundle,
 };
 use rand_core::{OsRng, RngCore};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -246,12 +249,32 @@ fn unix_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// Summary statistics returned by `push` and `pull`.
+/// Summary statistics returned by `push`, `pull`, and `sync`.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Transfer {
     pub frontier: String,
     pub new_objects: usize,
     pub new_entries: usize,
+    #[serde(default)]
+    pub rebased_patches: usize,
+    #[serde(default)]
+    pub superpositions: usize,
+    #[serde(default)]
+    pub conflicts: usize,
+    #[serde(default)]
+    pub pushed_entries: usize,
+}
+
+/// Default maximum CAS retry attempts for [`sync`] / [`sync_url`] / [`sync_target`].
+pub const DEFAULT_SYNC_MAX_RETRIES: usize = 8;
+
+fn remote_anchor_key_path(remote: &Path) -> String {
+    let normalized = fs::canonicalize(remote).unwrap_or_else(|_| remote.to_path_buf());
+    format!("fs:{}", normalized.display())
+}
+
+fn remote_anchor_key_url(remote_url: &str) -> String {
+    format!("http:{}", remote_url.trim().trim_end_matches('/'))
 }
 
 fn err(e: impl std::fmt::Display) -> String {
@@ -1578,18 +1601,31 @@ pub fn push_target(
     }
 }
 
-/// Bootstrap an empty store or fast-forward a verified prefix from a local filesystem remote.
-/// No private keys, policies, webhooks, environment configuration or working files are accepted.
+/// Pull verified updates from a local filesystem remote.
+///
+/// Bootstraps an empty store, fast-forwards a verified prefix, or algebraically reconciles
+/// diverged local patches. No private keys, policies, webhooks, environment configuration,
+/// or working files are accepted.
 pub fn pull(ws: &mut KetWorkspaceServer, remote: &Path) -> Result<Transfer> {
+    let remote_key = remote_anchor_key_path(remote);
     ws.mutate(true, |ws| {
         ready(ws)?;
         let store = FsStore(remote);
         let (inventory, keys, verified_certs) = store.read_head(ws)?;
-        pull_from_store_locked(ws, &store, &inventory, &keys, &verified_certs, None)
+        pull_from_store_locked(
+            ws,
+            &store,
+            &remote_key,
+            &inventory,
+            &keys,
+            &verified_certs,
+            None,
+        )
     })
 }
 
-/// Bootstrap an empty store or fast-forward a verified prefix from a hosted HTTP(S) `ket-server`.
+/// Bootstrap an empty store, fast-forward a verified prefix, or algebraically reconcile
+/// diverged local patches against a hosted HTTP(S) `ket-server`.
 pub fn pull_url(
     ws: &mut KetWorkspaceServer,
     remote_url: &str,
@@ -1604,8 +1640,8 @@ pub fn pull_url(
     )
 }
 
-/// Bootstrap an empty store or fast-forward a verified prefix from a hosted HTTP(S) `ket-server`
-/// using explicit connect and request timeouts.
+/// Bootstrap an empty store, fast-forward a verified prefix, or algebraically reconcile
+/// diverged local patches against a hosted HTTP(S) `ket-server` using explicit timeouts.
 pub fn pull_url_with_timeouts(
     ws: &mut KetWorkspaceServer,
     remote_url: &str,
@@ -1617,6 +1653,7 @@ pub fn pull_url_with_timeouts(
         return Err(format!("Expected http:// or https:// remote URL, got '{remote_url}'"));
     }
     validate_remote_http_url(remote_url, allow_insecure_http_from_env())?;
+    let remote_key = remote_anchor_key_url(remote_url);
     ws.mutate(true, |ws| {
         ready(ws)?;
         let resolved_auth = resolve_auth_with_workspace(ws, auth);
@@ -1644,6 +1681,7 @@ pub fn pull_url_with_timeouts(
         pull_from_store_locked(
             ws,
             &store,
+            &remote_key,
             &inventory,
             &keys,
             &verified_certs,
@@ -1662,6 +1700,288 @@ pub fn pull_target(
         pull_url(ws, remote, auth)
     } else {
         pull(ws, Path::new(remote))
+    }
+}
+
+fn is_retryable_sync_push_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("http 409")
+        || lower.contains("conflict")
+        || lower.contains("rewrite remote history")
+        || lower.contains("concurrent")
+        || lower.contains("remote lock")
+}
+
+fn local_audit_hashes(ws: &KetWorkspaceServer) -> Result<Vec<String>> {
+    let mut hashes = Vec::with_capacity(ws.log.entries.len());
+    for entry in &ws.log.entries {
+        hashes.push(digest(&encode(entry)?));
+    }
+    Ok(hashes)
+}
+
+fn sync_backoff(attempt: usize) {
+    let base_ms = 20u64.saturating_mul((attempt as u64).saturating_add(1)).min(250);
+    let mut jitter_bytes = [0u8; 1];
+    let jitter_ms = if OsRng.try_fill_bytes(&mut jitter_bytes).is_ok() {
+        u64::from(jitter_bytes[0] % 25)
+    } else {
+        0
+    };
+    std::thread::sleep(Duration::from_millis(base_ms + jitter_ms));
+}
+
+fn record_pushed_anchor(ws: &mut KetWorkspaceServer, remote_key: &str) -> Result<()> {
+    ws.mutate(false, |ws| {
+        let audit = local_audit_hashes(ws)?;
+        let excision_epoch = ws.excision_records.last().map_or(0, |r| r.epoch);
+        let latest = ws
+            .object_store
+            .load_latest_checkpoint()?
+            .map_or_default(|cp| digest(&encode(&cp).unwrap_or_default()));
+        ws.record_remote_sync_anchor(remote_key, audit, excision_epoch, latest);
+        Ok(())
+    })
+}
+
+/// One-command pull -> algebraic reconcile -> verify -> push loop against a local filesystem remote
+/// with bounded retry on concurrent lock/history contention.
+pub fn sync(ws: &mut KetWorkspaceServer, remote: &Path) -> Result<Transfer> {
+    sync_with_retries(ws, remote, DEFAULT_SYNC_MAX_RETRIES)
+}
+
+/// Variant of [`sync`] with an explicit retry budget for concurrent remote updates.
+pub fn sync_with_retries(
+    ws: &mut KetWorkspaceServer,
+    remote: &Path,
+    max_retries: usize,
+) -> Result<Transfer> {
+    let retries = max_retries.max(1);
+    let remote_key = remote_anchor_key_path(remote);
+    let mut total = Transfer::default();
+
+    for attempt in 0..retries {
+        let head_exists = remote.join("HEAD").try_exists().map_err(err)?;
+        if !head_exists {
+            match push(ws, remote) {
+                Ok(pushed) => {
+                    record_pushed_anchor(ws, &remote_key)?;
+                    total.frontier = pushed.frontier;
+                    total.new_objects += pushed.new_objects;
+                    total.pushed_entries += pushed.new_entries;
+                    return Ok(total);
+                }
+                Err(push_err)
+                    if attempt + 1 < retries && is_retryable_sync_push_error(&push_err) =>
+                {
+                    sync_backoff(attempt);
+                    continue;
+                }
+                Err(push_err) => return Err(push_err),
+            }
+        }
+
+        let store = FsStore(remote);
+        let (remote_inv, _, _) = store.read_head(ws)?;
+        let local_audit = local_audit_hashes(ws)?;
+        let local_excision_epoch = ws.excision_records.last().map_or(0, |r| r.epoch);
+
+        if local_audit == remote_inv.audit && local_excision_epoch == remote_inv.excision_epoch {
+            total.frontier = ws.repo.frontier_id();
+            total.superpositions = ws.repo.active_superpositions.len();
+            total.conflicts = ws.repo.active_causal_conflicts.len();
+            return Ok(total);
+        }
+
+        let local_ahead_only = local_audit.starts_with(&remote_inv.audit)
+            && local_excision_epoch >= remote_inv.excision_epoch
+            && ws.excision_records.starts_with(&remote_inv.excision_records);
+        if local_ahead_only {
+            match push(ws, remote) {
+                Ok(pushed) => {
+                    record_pushed_anchor(ws, &remote_key)?;
+                    total.frontier = pushed.frontier;
+                    total.new_objects += pushed.new_objects;
+                    total.pushed_entries += pushed.new_entries;
+                    return Ok(total);
+                }
+                Err(push_err)
+                    if attempt + 1 < retries && is_retryable_sync_push_error(&push_err) =>
+                {
+                    sync_backoff(attempt);
+                    continue;
+                }
+                Err(push_err) => return Err(push_err),
+            }
+        }
+
+        let pulled = pull(ws, remote)?;
+        total.new_objects += pulled.new_objects;
+        total.new_entries += pulled.new_entries;
+        total.rebased_patches += pulled.rebased_patches;
+        total.frontier = pulled.frontier;
+        total.superpositions = pulled.superpositions;
+        total.conflicts = pulled.conflicts;
+
+        if pulled.superpositions > 0 || pulled.conflicts > 0 {
+            return Ok(total);
+        }
+        let post_pull_audit = local_audit_hashes(ws)?;
+        let post_pull_excision_epoch = ws.excision_records.last().map_or(0, |r| r.epoch);
+        if post_pull_audit == remote_inv.audit
+            && post_pull_excision_epoch == remote_inv.excision_epoch
+        {
+            return Ok(total);
+        }
+    }
+
+    Err(format!(
+        "native sync exceeded {retries} retry attempts due to concurrent remote updates"
+    ))
+}
+
+/// One-command pull -> algebraic reconcile -> verify -> push loop against a hosted HTTP(S) `ket-server`
+/// with atomic CAS retry on concurrent remote pushes.
+pub fn sync_url(
+    ws: &mut KetWorkspaceServer,
+    remote_url: &str,
+    auth: Option<&RemoteAuth>,
+) -> Result<Transfer> {
+    sync_url_with_options(
+        ws,
+        remote_url,
+        auth,
+        DEFAULT_REMOTE_CONNECT_TIMEOUT,
+        DEFAULT_REMOTE_REQUEST_TIMEOUT,
+        DEFAULT_SYNC_MAX_RETRIES,
+    )
+}
+
+/// Variant of [`sync_url`] with explicit timeouts and CAS retry budget.
+pub fn sync_url_with_options(
+    ws: &mut KetWorkspaceServer,
+    remote_url: &str,
+    auth: Option<&RemoteAuth>,
+    connect_timeout: Duration,
+    request_timeout: Duration,
+    max_retries: usize,
+) -> Result<Transfer> {
+    if !is_http_remote(remote_url) {
+        return Err(format!("Expected http:// or https:// remote URL, got '{remote_url}'"));
+    }
+    validate_remote_http_url(remote_url, allow_insecure_http_from_env())?;
+    let retries = max_retries.max(1);
+    let remote_key = remote_anchor_key_url(remote_url);
+    let mut total = Transfer::default();
+
+    for attempt in 0..retries {
+        let resolved_auth = resolve_auth_with_workspace(ws, auth);
+        let store = HttpStore::new_with_timeouts(
+            remote_url,
+            resolved_auth.as_ref(),
+            allow_insecure_http_from_env(),
+            connect_timeout,
+            request_timeout,
+        )?;
+        let refs = store.fetch_refs()?;
+        let Some((prev_head, prev_inv)) = refs.head.zip(refs.inventory) else {
+            match push_url_with_timeouts(ws, remote_url, auth, connect_timeout, request_timeout) {
+                Ok(pushed) => {
+                    record_pushed_anchor(ws, &remote_key)?;
+                    total.frontier = pushed.frontier;
+                    total.new_objects += pushed.new_objects;
+                    total.pushed_entries += pushed.new_entries;
+                    return Ok(total);
+                }
+                Err(push_err)
+                    if attempt + 1 < retries && is_retryable_sync_push_error(&push_err) =>
+                {
+                    sync_backoff(attempt);
+                    continue;
+                }
+                Err(push_err) => return Err(push_err),
+            }
+        };
+
+        let (remote_inv, _, _) =
+            verify_head_and_inventory(ws, &prev_head, &prev_inv, refs.crl.as_ref())?;
+        let local_audit = local_audit_hashes(ws)?;
+        let local_excision_epoch = ws.excision_records.last().map_or(0, |r| r.epoch);
+
+        if local_audit == remote_inv.audit && local_excision_epoch == remote_inv.excision_epoch {
+            total.frontier = ws.repo.frontier_id();
+            total.superpositions = ws.repo.active_superpositions.len();
+            total.conflicts = ws.repo.active_causal_conflicts.len();
+            return Ok(total);
+        }
+
+        let local_ahead_only = local_audit.starts_with(&remote_inv.audit)
+            && local_excision_epoch >= remote_inv.excision_epoch
+            && ws.excision_records.starts_with(&remote_inv.excision_records);
+        if local_ahead_only {
+            match push_url_with_timeouts(ws, remote_url, auth, connect_timeout, request_timeout) {
+                Ok(pushed) => {
+                    record_pushed_anchor(ws, &remote_key)?;
+                    total.frontier = pushed.frontier;
+                    total.new_objects += pushed.new_objects;
+                    total.pushed_entries += pushed.new_entries;
+                    return Ok(total);
+                }
+                Err(push_err)
+                    if attempt + 1 < retries && is_retryable_sync_push_error(&push_err) =>
+                {
+                    sync_backoff(attempt);
+                    continue;
+                }
+                Err(push_err) => return Err(push_err),
+            }
+        }
+
+        let pulled =
+            pull_url_with_timeouts(ws, remote_url, auth, connect_timeout, request_timeout)?;
+        total.new_objects += pulled.new_objects;
+        total.new_entries += pulled.new_entries;
+        total.rebased_patches += pulled.rebased_patches;
+        total.frontier = pulled.frontier;
+        total.superpositions = pulled.superpositions;
+        total.conflicts = pulled.conflicts;
+
+        if pulled.superpositions > 0 || pulled.conflicts > 0 {
+            return Ok(total);
+        }
+        let post_pull_audit = local_audit_hashes(ws)?;
+        let post_pull_excision_epoch = ws.excision_records.last().map_or(0, |r| r.epoch);
+        if post_pull_audit == remote_inv.audit
+            && post_pull_excision_epoch == remote_inv.excision_epoch
+        {
+            return Ok(total);
+        }
+    }
+
+    Err(format!(
+        "native sync exceeded {retries} CAS retry attempts due to concurrent remote updates"
+    ))
+}
+
+/// Sync (pull -> reconcile -> verify -> push) with either a local filesystem Ket remote
+/// or an HTTP(S) `ket-server` URL.
+pub fn sync_target(
+    ws: &mut KetWorkspaceServer,
+    remote: &str,
+    auth: Option<&RemoteAuth>,
+    max_retries: usize,
+) -> Result<Transfer> {
+    if is_http_remote(remote) {
+        sync_url_with_options(
+            ws,
+            remote,
+            auth,
+            DEFAULT_REMOTE_CONNECT_TIMEOUT,
+            DEFAULT_REMOTE_REQUEST_TIMEOUT,
+            max_retries,
+        )
+    } else {
+        sync_with_retries(ws, Path::new(remote), max_retries)
     }
 }
 
@@ -1880,14 +2200,170 @@ fn authorize_pulled_patch(
     Ok(())
 }
 
+fn resolve_reconciliation_signer(
+    ws: &KetWorkspaceServer,
+    orig: &CausalPatch,
+) -> Result<(ActorKeyPair, bool)> {
+    if let Some(kp) = ws
+        .keys
+        .get(&orig.author)
+        .filter(|kp| kp.private_key_b64.is_some())
+    {
+        return Ok((kp.clone(), true));
+    }
+    if let Ok(local) = ws.local_signer() {
+        let same_author = local.actor_id == orig.author;
+        return Ok((local, same_author));
+    }
+    Err(format!(
+        "cannot reconcile diverged local patch '{}' without a local ML-DSA-87 signing key",
+        orig.id
+    ))
+}
+
+fn diverged_patch_commutes_with_remote(repo: &KetRepo, probe: &CausalPatch) -> bool {
+    let cur_fid = repo.frontier_id();
+    for op in &probe.mutates {
+        match op {
+            GraphOp::MutateBody { node_id, .. }
+            | GraphOp::ChangeContract { node_id, .. }
+            | GraphOp::ResolveSuperposition { node_id, .. }
+            | GraphOp::RemoveNode { node_id } => {
+                if repo
+                    .dag
+                    .concurrent_body_writer(node_id, probe, &cur_fid)
+                    .is_some()
+                {
+                    return false;
+                }
+            }
+            GraphOp::RenameSymbol { node_id, .. } => {
+                if repo
+                    .dag
+                    .concurrent_name_writer(node_id, probe, &cur_fid)
+                    .is_some()
+                {
+                    return false;
+                }
+            }
+            GraphOp::MoveNode { node_id, .. } | GraphOp::SetProjection { node_id, .. } => {
+                if repo
+                    .dag
+                    .concurrent_module_writer(node_id, probe, &cur_fid)
+                    .is_some()
+                {
+                    return false;
+                }
+            }
+            GraphOp::AddNode { node } => {
+                if repo.graph.get_node(&node.id).is_some() {
+                    return false;
+                }
+                if repo
+                    .graph
+                    .nodes
+                    .values()
+                    .any(|n| n.module == node.module && n.name == node.name)
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    let res = apply_patch_set(&repo.graph, std::slice::from_ref(probe));
+    res.structural_conflicts.is_empty()
+        && res.superpositions.is_empty()
+        && res.causal_conflicts.is_empty()
+}
+
+fn build_reconciled_patch(
+    ws: &mut KetWorkspaceServer,
+    orig: &CausalPatch,
+    signer: &ActorKeyPair,
+    same_author: bool,
+    base_frontier: String,
+    parents: Vec<String>,
+) -> Result<CausalPatch> {
+    let new_id = ws.allocate_next_patch_id(&signer.actor_id);
+    let intent = if same_author {
+        orig.intent.clone()
+    } else {
+        format!(
+            "Reconcile {} (originally by {}): {}",
+            orig.id, orig.author, orig.intent
+        )
+    };
+    let target_env = orig
+        .authorization
+        .as_ref()
+        .map_or("dev", |a| a.target_env.as_str())
+        .to_string();
+    let principal = if same_author {
+        orig.principal.clone().or_else(|| {
+            Some(Principal {
+                actor_id: signer.actor_id.clone(),
+                actor_type: if ws.human_actors.contains(&signer.actor_id) {
+                    ActorType::Human
+                } else {
+                    ActorType::Agent
+                },
+                delegated_by: "ket-operator".to_string(),
+                session_id: None,
+            })
+        })
+    } else {
+        Some(Principal {
+            actor_id: signer.actor_id.clone(),
+            actor_type: if ws.human_actors.contains(&signer.actor_id) {
+                ActorType::Human
+            } else {
+                ActorType::Agent
+            },
+            delegated_by: "ket-operator".to_string(),
+            session_id: None,
+        })
+    };
+
+    let mut patch = CausalPatch {
+        id: new_id,
+        author: signer.actor_id.clone(),
+        intent,
+        goal_id: orig.goal_id.clone(),
+        base_frontier,
+        parents,
+        assumes: orig.assumes.clone(),
+        mutates: orig.mutates.clone(),
+        witnesses: orig.witnesses.clone(),
+        principal,
+        signature: None,
+        read_deps: orig.read_deps.clone(),
+        removed_witnesses: orig.removed_witnesses.clone(),
+        co_signed: false,
+        authorization: None,
+    };
+    patch.authorization = Some(LandingAuthorization {
+        version: 1,
+        patch_digest_sha512: patch_digest_sha512(&patch)?,
+        workspace_id: ws.workspace_id(),
+        target_env,
+        solve_mode: "immediate".to_string(),
+        cosigner_id: None,
+        cosignature: None,
+    });
+    sign_patch(&mut patch, signer)?;
+    Ok(patch)
+}
+
 fn pull_from_store_locked(
     ws: &mut KetWorkspaceServer,
     store: &impl RemoteStore,
+    remote_key: &str,
     inventory: &SyncInventory,
     keys: &KeyRegistry,
     verified_certs: &BTreeMap<String, ShortLivedCert>,
     crl: Option<&SignedCrl>,
 ) -> Result<Transfer> {
+    ws.check_remote_sync_anchor(remote_key, inventory)?;
     let genesis: FrontierCheckpoint = store.get_json(&inventory.genesis)?;
     let latest: FrontierCheckpoint = store.get_json(&inventory.latest)?;
     let local_excision_epoch = ws.excision_records.last().map_or(0, |r| r.epoch);
@@ -1897,7 +2373,6 @@ fn pull_from_store_locked(
         || latest.log_entry_count != inventory.audit.len()
         || latest.frontier_id != format!("F{}", latest.frontier_index)
         || latest.frontier_index > latest.log_entry_count
-        || ws.log.entries.len() > inventory.audit.len()
     {
         return Err("invalid or older remote checkpoint".into());
     }
@@ -1911,54 +2386,94 @@ fn pull_from_store_locked(
     {
         return Err("unrelated Ket histories".into());
     }
+
+    let local_len = ws.log.entries.len();
+    let remote_len = inventory.audit.len();
+    let has_new_excision = inventory.excision_epoch > local_excision_epoch;
+
+    let mut common_prefix_len = 0usize;
+    for (local, remote_hash) in ws.log.entries.iter().zip(inventory.audit.iter()) {
+        if digest(&encode(local)?) == *remote_hash {
+            common_prefix_len += 1;
+        } else {
+            break;
+        }
+    }
+
+    if common_prefix_len == remote_len && local_len > remote_len && !has_new_excision {
+        return Err("invalid or older remote checkpoint".into());
+    }
+
+    let is_diverged = common_prefix_len < local_len;
+    let local_diverged: Vec<CausalPatch> = if is_diverged {
+        ws.log
+            .entries
+            .iter()
+            .skip(common_prefix_len)
+            .filter(|e| !ws.excised_patch_ids.contains(&e.patch.id))
+            .map(|e| e.patch.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    if is_diverged {
+        for orig in &local_diverged {
+            resolve_reconciliation_signer(ws, orig)?;
+        }
+    }
+
     let mut combined_crls = ws.signed_crls.clone();
     if let Some(c) = crl {
         combined_crls.push(c.clone());
     }
-    let existing_len = ws.log.entries.len();
     let mut stats = Transfer {
         frontier: latest.frontier_id.clone(),
         ..Transfer::default()
     };
-    let mut log = PatchLogStore {
-        path: ws.log.path.clone(),
-        entries: ws.log.entries.clone(),
-    };
+    let prefix_entries: Vec<LogEntry> = ws
+        .log
+        .entries
+        .iter()
+        .take(common_prefix_len)
+        .cloned()
+        .collect();
+    let mut log = PatchLogStore::from_entries(ws.log.path.clone(), prefix_entries);
     let mut unique = BTreeSet::new();
-    for (i, hash) in inventory.audit.iter().enumerate() {
-        if let Some(local) = log.entries.get(i) {
-            if digest(&encode(local)?) != *hash {
-                return Err("native pull would rewrite local history".into());
-            }
-        } else {
-            let entry: LogEntry = store.get_json(hash)?;
-            if entry
-                .patch
-                .principal
-                .as_ref()
-                .is_some_and(|p| p.actor_id != entry.patch.author)
-            {
-                return Err(format!(
-                    "Incoming patch '{}' principal.actor_id disagrees with patch.author",
-                    entry.patch.id
-                ));
-            }
-            if entry.patch.co_signed && entry.patch.authorization.is_none() {
-                return Err(format!(
-                    "Incoming patch '{}' sets co_signed without LandingAuthorization",
-                    entry.patch.id
-                ));
-            }
-            for op in &entry.patch.mutates {
-                ket_core::validate_graph_op_paths(op, None)?;
-            }
-            log.entries.push(entry);
-            stats.new_entries += 1;
-        }
-        if !unique.insert(log.entries[i].patch.id.clone()) {
+    for entry in &log.entries {
+        if !unique.insert(entry.patch.id.clone()) {
             return Err("duplicate remote patch ID".into());
         }
     }
+    for hash in &inventory.audit[common_prefix_len..] {
+        let entry: LogEntry = store.get_json(hash)?;
+        if entry
+            .patch
+            .principal
+            .as_ref()
+            .is_some_and(|p| p.actor_id != entry.patch.author)
+        {
+            return Err(format!(
+                "Incoming patch '{}' principal.actor_id disagrees with patch.author",
+                entry.patch.id
+            ));
+        }
+        if entry.patch.co_signed && entry.patch.authorization.is_none() {
+            return Err(format!(
+                "Incoming patch '{}' sets co_signed without LandingAuthorization",
+                entry.patch.id
+            ));
+        }
+        for op in &entry.patch.mutates {
+            ket_core::validate_graph_op_paths(op, None)?;
+        }
+        if !unique.insert(entry.patch.id.clone()) {
+            return Err("duplicate remote patch ID".into());
+        }
+        log.entries.push(entry);
+        stats.new_entries += 1;
+    }
+
     let report = log.verify_integrity(Some(keys));
     if !report.ok {
         return Err(report.errors.join("\n"));
@@ -1985,7 +2500,7 @@ fn pull_from_store_locked(
             }
         },
     )?;
-    for entry in &log.entries[existing_len..] {
+    for entry in &log.entries[common_prefix_len..] {
         if verified_excised.contains(&entry.patch.id) {
             continue;
         }
@@ -2015,7 +2530,7 @@ fn pull_from_store_locked(
     }
     let graph = store.download_checkpoint(ws, &latest, &mut stats)?;
     let mut repo = KetRepo::new(initial.clone(), vec![]);
-    let has_new_excision = inventory.excision_epoch > local_excision_epoch;
+    let mut common_frontier_id = "F0".to_string();
     let mut entries = log
         .entries
         .iter()
@@ -2028,24 +2543,30 @@ fn pull_from_store_locked(
             .get(&id)
             .filter(|tips| !tips.is_empty())
             .ok_or_else(|| format!("missing remote frontier {id}"))?;
-        if !has_new_excision
+        if !is_diverged
+            && !has_new_excision
             && index <= ws.repo.frontier_index
             && ws.repo.tip_patch_ids_at(&id) != *tips
         {
             return Err(format!("remote rewrites frontier {id}"));
         }
         let mut batch = Vec::with_capacity(tips.len());
+        let mut all_in_common_prefix = true;
         for patch_id in tips {
             let (entry_idx, entry) = entries
                 .next()
                 .filter(|(_, e)| e.patch.id == *patch_id)
                 .ok_or_else(|| format!("inconsistent remote frontier {id}"))?;
-            if entry_idx >= existing_len {
+            if entry_idx >= common_prefix_len {
+                all_in_common_prefix = false;
                 authorize_pulled_patch(ws, &repo.graph, &entry.patch, keys, verified_certs)?;
             }
             batch.push(entry.patch.clone());
         }
         ket_lang::replay_frontier_batch_on_repo(&ws.registry, &mut repo, &batch)?;
+        if all_in_common_prefix {
+            common_frontier_id = id;
+        }
     }
     if entries.next().is_some() || graph != repo.graph {
         return Err("signed history does not reproduce checkpoint".into());
@@ -2058,10 +2579,23 @@ fn pull_from_store_locked(
         ws.envs.base_graph = initial.clone();
         ws.genesis_graph = initial;
     }
-    for entry in &log.entries[existing_len..] {
-        ws.envs.record_patch(entry.patch.clone());
-        if !verified_excised.contains(&entry.patch.id) {
-            ws.envs.land_in_env("dev", entry.patch.clone())?;
+    if is_diverged {
+        for orig in &local_diverged {
+            ws.finality.records.remove(&orig.id);
+        }
+        ws.envs = EnvironmentManager::new(ws.genesis_graph.clone());
+        for entry in &log.entries {
+            ws.envs.record_patch(entry.patch.clone());
+            if !verified_excised.contains(&entry.patch.id) {
+                ws.envs.land_in_env("dev", entry.patch.clone())?;
+            }
+        }
+    } else {
+        for entry in &log.entries[common_prefix_len..] {
+            ws.envs.record_patch(entry.patch.clone());
+            if !verified_excised.contains(&entry.patch.id) {
+                ws.envs.land_in_env("dev", entry.patch.clone())?;
+            }
         }
     }
     if has_new_excision {
@@ -2089,6 +2623,109 @@ fn pull_from_store_locked(
             });
     }
     ws.install_synced_history(log, repo);
+    ws.record_remote_sync_anchor(
+        remote_key,
+        inventory.audit.clone(),
+        inventory.excision_epoch,
+        inventory.latest.clone(),
+    );
+
+    if is_diverged {
+        let common_tip_ids = ws.repo.tip_patch_ids_at(&common_frontier_id);
+        let mut rebased_id_map: BTreeMap<String, String> = BTreeMap::new();
+        let mut blocked_local_ids: BTreeSet<String> = BTreeSet::new();
+
+        for orig in local_diverged {
+            let (signer, same_author) = resolve_reconciliation_signer(ws, &orig)?;
+            if !same_author {
+                let signer_policy = ws
+                    .policies
+                    .get(&signer.actor_id)
+                    .cloned()
+                    .unwrap_or_default();
+                let extra_protected = ws.tests.configured_spec_files();
+                let touched = touched_targets_in_graph(&ws.repo.graph, &orig);
+                let decision = authorize_patch_with_context(
+                    &signer_policy,
+                    &orig,
+                    &extra_protected,
+                    &touched,
+                );
+                if decision != AuthDecision::Allowed {
+                    return Err(format!(
+                        "Local reconciliation signer '{}' lacks capability to rebase patch '{}': {decision:?}",
+                        signer.actor_id, orig.id
+                    ));
+                }
+            }
+
+            let depends_on_blocked = orig
+                .parents
+                .iter()
+                .any(|p| blocked_local_ids.contains(p));
+            let remapped_parents: Vec<String> = if orig.parents.is_empty() {
+                common_tip_ids.clone()
+            } else {
+                orig.parents
+                    .iter()
+                    .map(|p| rebased_id_map.get(p).cloned().unwrap_or_else(|| p.clone()))
+                    .collect()
+            };
+
+            let mut probe = orig.clone();
+            probe.base_frontier.clone_from(&common_frontier_id);
+            probe.parents.clone_from(&remapped_parents);
+
+            let commutes = !depends_on_blocked
+                && diverged_patch_commutes_with_remote(&ws.repo, &probe);
+
+            if commutes {
+                let current_frontier = ws.repo.frontier_id();
+                let current_tips = ws.repo.tip_patch_ids_at(&current_frontier);
+                let rebased = build_reconciled_patch(
+                    ws,
+                    &orig,
+                    &signer,
+                    same_author,
+                    current_frontier,
+                    current_tips,
+                )?;
+                let new_id = rebased.id.clone();
+                let solve_report = ws.solve_and_commit_rebased_patch(rebased)?;
+                rebased_id_map.insert(orig.id.clone(), new_id.clone());
+                if solve_report.advanced_patch_ids.contains(&new_id) {
+                    stats.rebased_patches += 1;
+                } else {
+                    blocked_local_ids.insert(orig.id);
+                }
+            } else {
+                let collision_parents = if remapped_parents
+                    .iter()
+                    .all(|p| ws.repo.dag.parents_by_patch.contains_key(p))
+                {
+                    remapped_parents
+                } else {
+                    common_tip_ids.clone()
+                };
+                let rebased = build_reconciled_patch(
+                    ws,
+                    &orig,
+                    &signer,
+                    same_author,
+                    common_frontier_id.clone(),
+                    collision_parents,
+                )?;
+                let new_id = rebased.id.clone();
+                ws.solve_and_commit_rebased_patch(rebased)?;
+                rebased_id_map.insert(orig.id.clone(), new_id);
+                blocked_local_ids.insert(orig.id);
+            }
+        }
+    }
+
+    stats.frontier = ws.repo.frontier_id();
+    stats.superpositions = ws.repo.active_superpositions.len();
+    stats.conflicts = ws.repo.active_causal_conflicts.len();
     Ok(stats)
 }
 
