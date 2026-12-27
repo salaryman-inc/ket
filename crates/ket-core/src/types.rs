@@ -338,6 +338,12 @@ pub enum GraphOp {
         node_id: NodeId,
         #[serde(rename = "targetModule")]
         target_module: ModuleName,
+        #[serde(
+            default,
+            rename = "targetFilePath",
+            skip_serializing_if = "Option::is_none"
+        )]
+        target_file_path: Option<String>,
     },
     ResolveSuperposition {
         #[serde(rename = "nodeId")]

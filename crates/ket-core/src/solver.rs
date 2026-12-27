@@ -491,6 +491,7 @@ impl KetRepo {
                         GraphOp::MoveNode {
                             node_id,
                             target_module,
+                            ..
                         } => Some((node_id.as_str(), target_module.as_str())),
                         _ => None,
                     })
@@ -617,6 +618,7 @@ impl KetRepo {
                     GraphOp::MoveNode {
                         node_id,
                         target_module,
+                        ..
                     } => {
                         if has_query_assumptions {
                             writers.insert_or_union(
@@ -1324,6 +1326,7 @@ impl KetRepo {
                     GraphOp::MoveNode {
                         node_id,
                         target_module,
+                        target_file_path,
                     } => {
                         let dag_head = self
                             .dag
@@ -1331,9 +1334,13 @@ impl KetRepo {
                         if let Some(cur_node) = self.graph.get_node(node_id) {
                             let base_diverged = base_graph
                                 .and_then(|bg| bg.get_node(node_id))
-                                .is_some_and(|bn| bn.module != cur_node.module);
+                                .is_some_and(|bn| {
+                                    bn.module != cur_node.module
+                                        || bn.file_path != cur_node.file_path
+                                });
                             if (dag_head.is_some() || base_diverged)
-                                && cur_node.module != *target_module
+                                && (cur_node.module != *target_module
+                                    || cur_node.file_path != *target_file_path)
                             {
                                 stale_structural.push(StructuralConflict {
                                     kind: StructuralConflictKind::ConcurrentMove,

@@ -263,6 +263,7 @@ fn detect_moves(edits: &mut Vec<Edit>, graph: &SemanticGraph) {
                     batch.ops.push(GraphOp::MoveNode {
                         node_id: old.id.clone(),
                         target_module: node.module,
+                        target_file_path: node.file_path,
                     });
                     if old.contract.signature != node.contract.signature {
                         let mut new_contract = old.contract.clone();

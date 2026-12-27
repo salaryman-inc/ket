@@ -3964,7 +3964,7 @@ impl KetWorkspaceServer {
                 for pid in part.malicious.iter().chain(part.tainted.iter()) {
                     self.excised_patch_ids.insert(pid.clone());
                     self.finality
-                        .excise(pid, &format!("Excised compromised actor {bad_actor}"));
+                        .excise_compromised(pid, &format!("Excised compromised actor {bad_actor}"));
                 }
 
                 let mut rebuilt = KetRepo::new(self.genesis_graph.clone(), vec![]);

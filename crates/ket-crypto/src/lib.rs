@@ -1857,6 +1857,30 @@ mod tests {
 
     #[test]
     fn matches_lean4_security_oracle_on_auth_excision_and_cert_gate() {
+        struct CosignerOracleCase<'a> {
+            a_allowed: &'a [&'a str],
+            a_net: bool,
+            a_db: bool,
+            a_prot: &'a [&'a str],
+            a_allow_prot: bool,
+            a_req_app: bool,
+            c_allowed: &'a [&'a str],
+            c_eff: bool,
+            c_wit: bool,
+            c_prev: bool,
+            c_envs: &'a [&'a str],
+            author_id: &'a str,
+            cosigner_id: &'a str,
+            target: &'a str,
+            h_net: bool,
+            h_db: bool,
+            rem_w: &'a [&'a str],
+            target_env: &'a str,
+            env_req: bool,
+            extra_prot: &'a [&'a str],
+            touched: &'a [&'a str],
+        }
+
         let Some(oracle) = lean_oracle_path() else {
             return;
         };
@@ -1866,12 +1890,57 @@ mod tests {
 
         let cases = [
             (vec!["fn_a"], false, false, vec!["w1"], "fn_a", false, false, vec![], false),
+            (vec!["*"], false, false, vec!["w1"], "fn_any_node", false, false, vec![], false),
             (vec!["fn_a"], false, false, vec!["w1"], "fn_b", false, false, vec![], false),
             (vec!["fn_a"], false, false, vec!["w1"], "fn_a", true, false, vec![], false),
             (vec!["fn_a"], false, false, vec!["w1"], "fn_a", true, false, vec![], true),
             (vec!["fn_a"], false, false, vec![], "fn_a", false, true, vec![], false),
             (vec!["fn_a"], false, false, vec![], "fn_a", false, true, vec![], true),
             (vec!["fn_a"], false, false, vec!["w1"], "fn_a", false, false, vec!["w1"], false),
+            (
+                vec!["*"],
+                false,
+                false,
+                vec!["specs/**/*.qnt", "*.tla", "pinned:*"],
+                "fn_a",
+                false,
+                false,
+                vec!["pinned:p_1_alice"],
+                false,
+            ),
+            (
+                vec!["*"],
+                false,
+                false,
+                vec!["specs/**/*.qnt", "*.tla", "pinned:*"],
+                "fn_a",
+                false,
+                false,
+                vec!["suite:specs/sub/order.qnt"],
+                false,
+            ),
+            (
+                vec!["*"],
+                false,
+                false,
+                vec!["specs/**/*.qnt", "*.tla"],
+                "fn_a",
+                false,
+                false,
+                vec!["models/Order.tla"],
+                false,
+            ),
+            (
+                vec!["*"],
+                false,
+                false,
+                vec!["specs/**/*.qnt", "*.tla"],
+                "fn_a",
+                false,
+                false,
+                vec!["src/pricing.py"],
+                false,
+            ),
         ];
         for (allowed, a_net, a_db, prot, target, h_net, h_db, rem_w, cosign) in cases {
             lines.push(format!(
@@ -1936,6 +2005,232 @@ mod tests {
             }];
             rust_ans.push(authorize_patch(&pol, &p).as_oracle_str());
         }
+
+        let context_auth_cases = [
+            (vec!["*"], vec!["specs/**/*.qnt"], vec!["specs/order.qnt"], false),
+            (vec!["*"], vec!["specs/**/*.qnt"], vec!["src/order.ts"], false),
+            (vec!["*"], vec!["specs/**/*.qnt"], vec!["specs/order.qnt"], true),
+        ];
+        for (allowed, extra_prot, touched, cosign) in context_auth_cases {
+            lines.push(format!(
+                "authorize|{}|false|false||fn_a|false|false||{}|{}|{}",
+                allowed.join(","),
+                cosign,
+                extra_prot.join(","),
+                touched.join(",")
+            ));
+            let pol = CapabilityPolicy {
+                allowed_nodes: allowed.into_iter().map(String::from).collect(),
+                ..CapabilityPolicy::default()
+            };
+            let mut p = sample_patch("p_ctx", "agent", "fn_a");
+            p.co_signed = cosign;
+            let extra: Vec<String> = extra_prot.into_iter().map(String::from).collect();
+            let touched_vec: Vec<String> = touched.into_iter().map(String::from).collect();
+            rust_ans.push(
+                authorize_patch_with_context(&pol, &p, &extra, &touched_vec).as_oracle_str(),
+            );
+        }
+
+        let cosigner_cases = [
+            CosignerOracleCase {
+                a_allowed: &["*"], a_net: false, a_db: false, a_prot: &["specs/**/*.qnt"], a_allow_prot: false, a_req_app: false,
+                c_allowed: &["*"], c_eff: false, c_wit: true, c_prev: false, c_envs: &[],
+                author_id: "coder", cosigner_id: "coder", target: "fn_a", h_net: false, h_db: false, rem_w: &[], target_env: "dev", env_req: false, extra_prot: &[], touched: &["specs/order.qnt"],
+            },
+            CosignerOracleCase {
+                a_allowed: &["*"], a_net: false, a_db: false, a_prot: &["specs/**/*.qnt"], a_allow_prot: false, a_req_app: false,
+                c_allowed: &["*"], c_eff: true, c_wit: false, c_prev: false, c_envs: &[],
+                author_id: "coder", cosigner_id: "sec-bot", target: "fn_a", h_net: false, h_db: false, rem_w: &[], target_env: "dev", env_req: false, extra_prot: &[], touched: &["specs/order.qnt"],
+            },
+            CosignerOracleCase {
+                a_allowed: &["*"], a_net: false, a_db: false, a_prot: &["specs/**/*.qnt"], a_allow_prot: false, a_req_app: false,
+                c_allowed: &["*"], c_eff: false, c_wit: true, c_prev: false, c_envs: &[],
+                author_id: "coder", cosigner_id: "verifier-bot", target: "fn_a", h_net: false, h_db: false, rem_w: &[], target_env: "dev", env_req: false, extra_prot: &[], touched: &["specs/order.qnt"],
+            },
+            CosignerOracleCase {
+                a_allowed: &["*"], a_net: false, a_db: false, a_prot: &[], a_allow_prot: false, a_req_app: false,
+                c_allowed: &["*"], c_eff: true, c_wit: false, c_prev: false, c_envs: &["dev"],
+                author_id: "coder", cosigner_id: "rel-bot", target: "fn_a", h_net: false, h_db: false, rem_w: &[], target_env: "prod", env_req: true, extra_prot: &[], touched: &[],
+            },
+            CosignerOracleCase {
+                a_allowed: &["*"], a_net: false, a_db: false, a_prot: &[], a_allow_prot: false, a_req_app: false,
+                c_allowed: &["*"], c_eff: false, c_wit: false, c_prev: false, c_envs: &["prod"],
+                author_id: "coder", cosigner_id: "rel-bot", target: "fn_a", h_net: false, h_db: false, rem_w: &[], target_env: "prod", env_req: true, extra_prot: &[], touched: &[],
+            },
+            CosignerOracleCase {
+                a_allowed: &["*"], a_net: false, a_db: false, a_prot: &[], a_allow_prot: false, a_req_app: false,
+                c_allowed: &["*"], c_eff: false, c_wit: false, c_prev: false, c_envs: &["*"],
+                author_id: "coder", cosigner_id: "rel-bot", target: "fn_a", h_net: false, h_db: false, rem_w: &[], target_env: "prod", env_req: true, extra_prot: &[], touched: &[],
+            },
+            CosignerOracleCase {
+                a_allowed: &["*"], a_net: false, a_db: false, a_prot: &[], a_allow_prot: false, a_req_app: true,
+                c_allowed: &["*"], c_eff: false, c_wit: false, c_prev: false, c_envs: &[],
+                author_id: "coder", cosigner_id: "no-caps", target: "fn_a", h_net: false, h_db: false, rem_w: &[], target_env: "dev", env_req: false, extra_prot: &[], touched: &[],
+            },
+            CosignerOracleCase {
+                a_allowed: &["*"], a_net: false, a_db: false, a_prot: &[], a_allow_prot: false, a_req_app: false,
+                c_allowed: &["fn_other"], c_eff: true, c_wit: true, c_prev: true, c_envs: &["*"],
+                author_id: "coder", cosigner_id: "narrow-scope", target: "fn_a", h_net: true, h_db: false, rem_w: &[], target_env: "dev", env_req: false, extra_prot: &[], touched: &[],
+            },
+        ];
+        for case in cosigner_cases {
+            let CosignerOracleCase {
+                a_allowed,
+                a_net,
+                a_db,
+                a_prot,
+                a_allow_prot,
+                a_req_app,
+                c_allowed,
+                c_eff,
+                c_wit,
+                c_prev,
+                c_envs,
+                author_id,
+                cosigner_id,
+                target,
+                h_net,
+                h_db,
+                rem_w,
+                target_env,
+                env_req,
+                extra_prot,
+                touched,
+            } = case;
+            lines.push(format!(
+                "authorize-cosigner|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+                a_allowed.join(","),
+                a_net,
+                a_db,
+                a_prot.join(","),
+                a_allow_prot,
+                a_req_app,
+                c_allowed.join(","),
+                c_eff,
+                c_wit,
+                c_prev,
+                c_envs.join(","),
+                author_id,
+                cosigner_id,
+                target,
+                h_net,
+                h_db,
+                rem_w.join(","),
+                target_env,
+                env_req,
+                extra_prot.join(","),
+                touched.join(",")
+            ));
+            let author_pol = CapabilityPolicy {
+                allowed_nodes: a_allowed.iter().copied().map(String::from).collect(),
+                allow_new_network_effect: a_net,
+                allow_new_db_effect: a_db,
+                protected_witnesses: a_prot.iter().copied().map(String::from).collect(),
+                allow_protected_witness_edits: a_allow_prot,
+                ..CapabilityPolicy::default()
+            };
+            let cosigner_pol = CapabilityPolicy {
+                allowed_nodes: c_allowed.iter().copied().map(String::from).collect(),
+                can_approve_effects: c_eff,
+                can_approve_protected_witnesses: c_wit,
+                can_approve_previews: c_prev,
+                can_approve_envs: c_envs.iter().copied().map(String::from).collect(),
+                ..CapabilityPolicy::default()
+            };
+            let mut p = sample_patch("p_cosign", author_id, target);
+            let mut edges = Vec::new();
+            if h_net {
+                edges.push(Edge {
+                    to: "ext_net".to_string(),
+                    kind: EdgeKind::EffectNet,
+                });
+            }
+            if h_db {
+                edges.push(Edge {
+                    to: "ext_db".to_string(),
+                    kind: EdgeKind::EffectDb,
+                });
+            }
+            p.mutates = vec![GraphOp::MutateBody {
+                node_id: target.to_string(),
+                new_body: "body".to_string(),
+                new_edges: edges,
+                new_symbol_spans: None,
+            }];
+            p.removed_witnesses = rem_w.iter().copied().map(String::from).collect();
+            let extra: Vec<String> = extra_prot.iter().copied().map(String::from).collect();
+            let touched_vec: Vec<String> = touched.iter().copied().map(String::from).collect();
+            let ok = authorize_cosigner_with_context(
+                &author_pol,
+                a_req_app,
+                cosigner_id,
+                &cosigner_pol,
+                &p,
+                target_env,
+                env_req,
+                &extra,
+                &touched_vec,
+            )
+            .is_ok();
+            rust_ans.push(ok.to_string());
+        }
+
+        let mut p0_prior_clean = sample_patch("p0", "alice", "fn_a");
+        p0_prior_clean.read_deps = vec!["fn_a".to_string()];
+        let p1_malicious = sample_patch("p1", "mallory", "fn_a");
+        let mut p2_edge_tainted = sample_patch("p2", "bob", "fn_edge");
+        p2_edge_tainted.mutates = vec![GraphOp::MutateBody {
+            node_id: "fn_edge".to_string(),
+            new_body: "body".to_string(),
+            new_edges: vec![Edge {
+                to: "fn_a".to_string(),
+                kind: EdgeKind::Calls,
+            }],
+            new_symbol_spans: None,
+        }];
+        let mut p3_assume_tainted = sample_patch("p3", "carol", "fn_assume");
+        p3_assume_tainted.assumes = vec![ket_core::Assumption::Contract {
+            node_id: "fn_edge".to_string(),
+            expected_contract_hash: "h".to_string(),
+            expected_summary: "s".to_string(),
+        }];
+        let mut p4_sup_tainted = sample_patch("p4", "synth", "fn_sup");
+        p4_sup_tainted.mutates = vec![GraphOp::ResolveSuperposition {
+            node_id: "fn_sup".to_string(),
+            unified_contract: ket_core::Contract {
+                signature: String::new(),
+                behavior_tags: vec![],
+                signature_spans: vec![],
+            },
+            unified_body: String::new(),
+            unified_edges: vec![],
+            supersedes: vec!["p1".to_string()],
+            unified_symbol_spans: None,
+        }];
+        let p5_unrelated_clean = sample_patch("p5", "dave", "fn_clean");
+        let excise_log = vec![
+            p0_prior_clean,
+            p1_malicious,
+            p2_edge_tainted,
+            p3_assume_tainted,
+            p4_sup_tainted,
+            p5_unrelated_clean,
+        ];
+        let excise_part = partition_for_excision(&excise_log, "mallory");
+        lines.push(
+            "excise|mallory|p0:alice:::fn_a:fn_a::;p1:mallory::::fn_a::;p2:bob::::fn_edge:fn_a:;p3:carol::::fn_assume::fn_edge;p4:synth::p1::fn_sup::;p5:dave::::fn_clean::"
+                .to_string(),
+        );
+        rust_ans.push(format!(
+            "{}|{}|{}",
+            excise_part.malicious.join(","),
+            excise_part.tainted.join(","),
+            excise_part.clean.join(",")
+        ));
+        assert_eq!(excise_part.malicious, vec!["p1"]);
+        assert_eq!(excise_part.tainted, vec!["p2", "p3", "p4"]);
+        assert_eq!(excise_part.clean, vec!["p0", "p5"]);
 
         let cert_cases = [
             ("ca1", "", 1500u64, "c1", "ag", "ca1", 1000u64, 2000u64),

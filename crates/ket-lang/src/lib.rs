@@ -470,6 +470,7 @@ mod tests {
                 vec![GraphOp::MoveNode {
                     node_id: "fn_m_g".to_string(),
                     target_module: "n".to_string(),
+                    target_file_path: None,
                 }],
             )],
         );

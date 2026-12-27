@@ -62,7 +62,10 @@ impl FinalityController {
         );
     }
 
-    pub fn excise(&mut self, patch_id: &str, reason: &str) {
+    /// Excise a patch during post-compromise security actor excision (`ket_excise_actor`).
+    /// Security excision intentionally removes malicious and causally tainted patches across
+    /// both `Settled` and `Tentative` states while leaving clean patches intact.
+    pub fn excise_compromised(&mut self, patch_id: &str, reason: &str) {
         self.records.insert(
             patch_id.to_string(),
             FinalityRecord {
@@ -72,6 +75,64 @@ impl FinalityController {
                 counterexample: None,
             },
         );
+    }
+
+    /// Backwards-compatible alias for `excise_compromised`.
+    pub fn excise(&mut self, patch_id: &str, reason: &str) {
+        self.excise_compromised(patch_id, reason);
+    }
+
+    /// Excise a Loop-2 `Tentative` patch while enforcing Theorem 11:
+    /// Loop-2 probe excision must never mutate an already `Settled` patch.
+    pub fn excise_tentative(&mut self, patch_id: &str, reason: &str) -> Result<(), String> {
+        if self
+            .records
+            .get(patch_id)
+            .is_some_and(|r| r.state == FinalityState::Settled)
+        {
+            return Err(format!(
+                "Cannot excise already settled patch {patch_id} via Loop-2 probe"
+            ));
+        }
+        self.records.insert(
+            patch_id.to_string(),
+            FinalityRecord {
+                patch_id: patch_id.to_string(),
+                state: FinalityState::Excised,
+                reason: Some(reason.to_string()),
+                counterexample: None,
+            },
+        );
+        Ok(())
+    }
+
+    /// Transition a `Tentative` patch to `RolledBack` with an optional minimal counterexample,
+    /// enforcing Theorem 11 by rejecting rollback of already `Settled` patches.
+    pub fn roll_back_tentative(
+        &mut self,
+        patch_id: &str,
+        reason: &str,
+        counterexample: Option<CounterexampleTrace>,
+    ) -> Result<(), String> {
+        if self
+            .records
+            .get(patch_id)
+            .is_some_and(|r| r.state == FinalityState::Settled)
+        {
+            return Err(format!(
+                "Cannot roll back already settled patch {patch_id} via Loop-2 probe"
+            ));
+        }
+        self.records.insert(
+            patch_id.to_string(),
+            FinalityRecord {
+                patch_id: patch_id.to_string(),
+                state: FinalityState::RolledBack,
+                reason: Some(reason.to_string()),
+                counterexample,
+            },
+        );
+        Ok(())
     }
 
     /// Transition a tentative patch to `RolledBack`, attaching any minimal counterexample trace.

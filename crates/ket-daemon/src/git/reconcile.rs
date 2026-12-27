@@ -194,6 +194,7 @@ pub(super) fn delta(
             delta.clean.push(GraphOp::MoveNode {
                 node_id: id.clone(),
                 target_module: new.module.clone(),
+                target_file_path: new.file_path.clone(),
             });
         }
         if moved || (new.projection() != old.projection() && cur.projection() != new.projection()) {
