@@ -758,13 +758,11 @@ if __name__ == "__main__":
         );
     }
 
-    // Ordering must be preserved: init call before def run_task before if __name__ == "__main__"
     let init_pos = cli_code.find("logging.basicConfig").unwrap();
     let def_pos = cli_code.find("def run_task(").unwrap();
     let main_pos = cli_code.find("if __name__ == \"__main__\":").unwrap();
     assert!(init_pos < def_pos && def_pos < main_pos, "{cli_code}");
 
-    // Statement-only Python file must also round-trip with its imports intact
     let script_only_code = &projected
         .iter()
         .find(|m| m.module_name == "script_only")
@@ -776,8 +774,6 @@ if __name__ == "__main__":
         "{script_only_code}"
     );
 
-    // Semantic editing and renaming of declarations must preserve surrounding top-level statements
-    // AND propagate renames into `if __name__ == "__main__":`.
     let run_task_id = graph
         .find_by_module_and_name("cli", "run_task")
         .unwrap()
@@ -832,7 +828,6 @@ if __name__ == "__main__":
         "{cli_after}"
     );
 
-    // Verify syntax and runtime behavior with Python interpreter
     let ver = adapter
         .verify(
             &mutated.graph,
@@ -1005,7 +1000,6 @@ export function helper(): number {
         markup_only.code
     );
 
-    // Removing the only declaration in a Svelte component must still preserve its script imports.
     let helper_id = ingested
         .graph
         .nodes
@@ -1039,7 +1033,6 @@ export function helper(): number {
         removable_proj.code
     );
 
-    // Round-trip stability: export -> re-ingest -> re-project must be identical.
     let exported = tempfile::tempdir().unwrap();
     adapter
         .export_to_dir(&ingested.graph, exported.path())

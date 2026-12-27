@@ -605,9 +605,6 @@ export async function fetchOrderGql(client: any) {
 
 #[test]
 fn openapi_extractors_and_linker_handle_multibyte_utf8_across_window_boundaries() {
-    // 1. Multi-byte UTF-8 characters (2-byte accented, 3-byte CJK, 4-byte emoji) placed
-    //    specifically so byte offsets (i - 24) before `.post(` / `.get(` and byte offset 200
-    //    after the fetch URL fall inside multi-byte sequences.
     for pad in 0..8 {
         let prefix_pad = "a".repeat(pad);
         let client_code = format!(
@@ -636,7 +633,6 @@ fn openapi_extractors_and_linker_handle_multibyte_utf8_across_window_boundaries(
             "missing fetch template call for pad={pad}: {calls:?}"
         );
 
-        // Method within the 200-byte window with UTF-8 right before byte 200
         let fetch_in_window = format!(
             "fetch(\"/api/checkout\", {{ /* {} */ method: \"POST\", note: \"{}注文🚀\" }});",
             "🚀".repeat(10),
@@ -649,7 +645,6 @@ fn openapi_extractors_and_linker_handle_multibyte_utf8_across_window_boundaries(
             "failed to detect POST inside UTF-8 fetch window for pad={pad}"
         );
 
-        // Route handlers: multi-byte UTF-8 across idx - 24 and after + 48
         let handler_node = ket_core::SemanticNode {
             id: "test_handler".to_string(),
             module: "routes".to_string(),
@@ -688,7 +683,6 @@ fn openapi_extractors_and_linker_handle_multibyte_utf8_across_window_boundaries(
         );
     }
 
-    // 2. End-to-end polyglot OpenAPI linking on files containing non-ASCII UTF-8 comments & strings.
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     fs::write(
