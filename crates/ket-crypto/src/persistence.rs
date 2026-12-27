@@ -2,7 +2,7 @@
 
 use serde::de::DeserializeOwned;
 use std::fs::{self, File, TryLockError};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -157,21 +157,24 @@ impl WorkspaceLock {
         Ok(lock)
     }
 
-    /// The stable lock inode doubles as a tiny write-ahead journal (16 leaves
-    /// per key). Its synced counter survives a lost directory rename on systems
+    /// The stable lock inode doubles as an append-only write-ahead reservation
+    /// journal. Its synced counter survives a lost directory rename on systems
     /// where the parent directory cannot be flushed. A torn record fails closed.
-    pub(super) fn reserved_through(&mut self, root: &str) -> Result<u32, String> {
+    pub(super) fn reserved_through(&mut self, root: &str) -> Result<u64, String> {
+        self.file
+            .seek(SeekFrom::Start(0))
+            .map_err(|e| e.to_string())?;
         let mut journal = String::new();
         self.file
             .read_to_string(&mut journal)
             .map_err(|e| e.to_string())?;
-        let mut next = 0;
+        let mut next = 0u64;
         for line in journal.split_inclusive('\n') {
             let (key, count) = line
                 .strip_suffix('\n')
                 .and_then(|s| s.split_once(' '))
                 .ok_or("Incomplete LMS reservation journal. Rotate the release key")?;
-            let count = count.parse::<u32>().map_err(|e| e.to_string())?;
+            let count = count.parse::<u64>().map_err(|e| e.to_string())?;
             if key == root {
                 next = next.max(count);
             }
@@ -179,7 +182,10 @@ impl WorkspaceLock {
         Ok(next)
     }
 
-    pub(super) fn record_reservation(&mut self, root: &str, next: u32) -> Result<(), String> {
+    pub(super) fn record_reservation(&mut self, root: &str, next: u64) -> Result<(), String> {
+        self.file
+            .seek(SeekFrom::End(0))
+            .map_err(|e| format!("Cannot seek LMS reservation journal: {e}"))?;
         writeln!(self.file, "{root} {next}")
             .and_then(|()| self.file.sync_all())
             .map_err(|e| format!("Cannot commit LMS reservation: {e}"))

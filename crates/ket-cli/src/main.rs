@@ -4,21 +4,18 @@ mod bench;
 mod bridge;
 mod maintenance;
 mod daily;
+mod release;
 
 use clap::{Parser, Subcommand};
-use ket_crypto::{
-    verify_lms_release_attestation, LmsReleaseAttestation, LmsReleaseKeyPair, LmsReleasePublicKey,
-};
 use ket_daemon::server::DaemonClient;
 use ket_daemon::workspace::land_human_lens_with_daemon;
 use ket_daemon::{
     export_frontier_to_git, init_ket_workspace_with_mode, open_human_lens, serve_stdio,
-    sync_human_lens, write_atomic, InitKeyMode, KetHttpDaemon, KetWorkspaceServer, McpProfile,
+    sync_human_lens, InitKeyMode, KetHttpDaemon, KetWorkspaceServer, McpProfile,
 };
 use ket_lang::{
     create_default_language_registry, unsafe_unsandboxed_env_enabled, SandboxPolicy,
 };
-use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -108,10 +105,10 @@ enum Commands {
     Metrics { store_dir: PathBuf },
     /// Benchmark agent workflows and Frontier scaling in temporary repositories
     Bench(bench::Options),
-    /// Sign or offline-verify CNSA 2.0 LMS (SP 800-208) release attestations
+    /// Sign, verify, inspect, rotate, or revoke RFC 8554 / SP 800-208 LMS/HSS release attestations
     Release {
         #[command(subcommand)]
-        action: ReleaseAction,
+        action: release::ReleaseAction,
     },
     /// Run JSON-RPC 2.0 MCP server over stdio
     Serve {
@@ -143,28 +140,6 @@ enum Commands {
     },
     #[command(flatten)]
     Daily(daily::Command),
-}
-
-#[derive(Subcommand)]
-enum ReleaseAction {
-    /// Sign a frozen Frontier snapshot using a persistent stateful LMS keypair
-    Sign {
-        src_dir: PathBuf,
-        #[arg(long)]
-        tag: String,
-        #[arg(long)]
-        out: PathBuf,
-        #[arg(long)]
-        pubkey_out: PathBuf,
-        #[arg(long)]
-        key_file: Option<PathBuf>,
-    },
-    /// Verify a signed LMS release attestation completely offline
-    Verify {
-        attestation: PathBuf,
-        #[arg(long)]
-        pubkey: PathBuf,
-    },
 }
 
 fn parse_profile(s: &str) -> McpProfile {
@@ -388,76 +363,7 @@ fn run(cli: Cli) -> Result<(), String> {
             );
         }
         Commands::Bench(options) => return options.run(),
-        Commands::Release { action } => match action {
-            ReleaseAction::Sign {
-                src_dir,
-                tag,
-                out,
-                pubkey_out,
-                key_file,
-            } => {
-                let mut ws = KetWorkspaceServer::new(&src_dir, None, McpProfile::Full)?;
-                let (att, state_path) = ws.with_snapshot(|ws| {
-                    let state_path = match key_file {
-                        Some(path) => path,
-                        None => ws.release_key_path()?,
-                    };
-                    let mut lms =
-                        LmsReleaseKeyPair::load_or_create(&state_path, "ket-release-key")?;
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map_or(0, |d| d.as_secs());
-                    let manifest = ket_crypto::ReleaseManifest {
-                        release_tag: tag.clone(),
-                        frontier_id: ws.repo.frontier_id(),
-                        graph_sha512: ws.graph_sha512(),
-                        log_tip_sha512: ws.log.tip_hash(),
-                        issued_at_unix: now,
-                    };
-                    let att = lms.sign_release_persisted(&state_path, manifest)?;
-                    write_atomic(
-                        &out,
-                        &serde_json::to_vec_pretty(&att).map_err(|e| e.to_string())?,
-                    )?;
-                    write_atomic(
-                        &pubkey_out,
-                        &serde_json::to_vec_pretty(&lms.public).map_err(|e| e.to_string())?,
-                    )?;
-                    Ok((att, state_path))
-                })?;
-                println!(
-                    "Signed release {tag} @ {} with {} (leaf #{}, state persisted to {})",
-                    att.manifest.frontier_id,
-                    att.algorithm,
-                    att.leaf_index,
-                    state_path.display()
-                );
-            }
-            ReleaseAction::Verify {
-                attestation,
-                pubkey,
-            } => {
-                let att: LmsReleaseAttestation = serde_json::from_str(
-                    &fs::read_to_string(&attestation).map_err(|e| e.to_string())?,
-                )
-                .map_err(|e| e.to_string())?;
-                let pk: LmsReleasePublicKey =
-                    serde_json::from_str(&fs::read_to_string(&pubkey).map_err(|e| e.to_string())?)
-                        .map_err(|e| e.to_string())?;
-                let valid = verify_lms_release_attestation(&pk, &att);
-                if valid {
-                    println!(
-                        "VERIFIED OK: release {} @ {} (LMS root={}..., leaf #{})",
-                        att.manifest.release_tag,
-                        att.manifest.frontier_id,
-                        &pk.root_hex[..16],
-                        att.leaf_index
-                    );
-                } else {
-                    return Err("LMS release attestation verification FAILED".to_string());
-                }
-            }
-        },
+        Commands::Release { action } => return release::run(action),
         Commands::Serve {
             src_dir,
             profile,

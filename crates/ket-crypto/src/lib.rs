@@ -4,7 +4,7 @@ use fips204::ml_dsa_87;
 use fips204::traits::{SerDes, Signer, Verifier};
 use ket_core::{ActorId, CausalPatch, EdgeKind, LandingAuthorization, NodeId, PatchId};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256, Sha512};
+use sha2::{Digest, Sha512};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, Read};
@@ -12,8 +12,19 @@ use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+pub mod lms;
 pub mod persistence;
 pub mod schema;
+pub use lms::{
+    canonical_release_manifest_bytes, canonical_rotation_payload_bytes, generate_release_key_id,
+    verify_hss_signature, verify_lms_release_against_pinned_roots,
+    verify_lms_release_against_trust_root, verify_lms_release_attestation, verify_lms_signature,
+    verify_release_rotation_attestation, HssLevelParam, HssParams, LmotsAlgorithm, LmsAlgorithm,
+    LmsHashAlgorithm, LmsReleaseAttestation, LmsReleaseKeyPair, LmsReleasePublicKey, LmsTree,
+    ParsedHssPublicKey, ParsedLmsPublicKey, ReleaseManifest, ReleaseRotationAttestation,
+    ReleaseRotationPayload, ReleaseTrustRoot, ReleaseTrustRootStatus, DEFAULT_LOW_LEAF_PERCENT,
+    DEFAULT_LOW_LEAF_THRESHOLD, D_INTR, D_LEAF, D_MESG, D_PBLC,
+};
 use persistence::{parse_json_lines_slice, read_json_lines, write_atomic, WorkspaceLock};
 
 const KET_ML_DSA_CTX: &[u8] = b"ket-cnsa-2.0";
@@ -974,317 +985,6 @@ pub fn verify_signed_cert_offline(
         return CertDecision::DeniedInvalidSignature;
     }
     CertDecision::Valid
-}
-
-const LMS_TREE_HEIGHT: usize = 4;
-const LMS_LEAF_COUNT: usize = 1 << LMS_TREE_HEIGHT;
-const LMOTS_CHAINS: usize = 34;
-
-fn sha256_bytes(parts: &[&[u8]]) -> [u8; 32] {
-    let mut h = Sha256::new();
-    for p in parts {
-        h.update(p);
-    }
-    h.finalize().into()
-}
-
-fn lmots_chain(seed: &[u8; 32], leaf_idx: u32, chain_idx: u16, start: u8, steps: u8) -> [u8; 32] {
-    let mut cur = *seed;
-    for step in start..(start.saturating_add(steps)) {
-        cur = sha256_bytes(&[
-            b"ket-lmots-w8",
-            &leaf_idx.to_be_bytes(),
-            &chain_idx.to_be_bytes(),
-            &[step],
-            &cur,
-        ]);
-    }
-    cur
-}
-
-fn lmots_message_digits(msg_digest: &[u8; 32]) -> [u8; LMOTS_CHAINS] {
-    let mut digits = [0u8; LMOTS_CHAINS];
-    let mut checksum: u16 = 0;
-    for i in 0..32 {
-        digits[i] = msg_digest[i];
-        checksum = checksum.wrapping_add(255u16 - u16::from(msg_digest[i]));
-    }
-    digits[32] = (checksum >> 8) as u8;
-    digits[33] = (checksum & 0xff) as u8;
-    digits
-}
-
-fn lmots_derive_secret_chain(master_seed: &[u8; 32], leaf_idx: u32, chain_idx: u16) -> [u8; 32] {
-    sha256_bytes(&[
-        b"ket-lms-sk",
-        master_seed,
-        &leaf_idx.to_be_bytes(),
-        &chain_idx.to_be_bytes(),
-    ])
-}
-
-fn lmots_leaf_public_hash(master_seed: &[u8; 32], leaf_idx: u32) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(b"ket-lmots-pk");
-    h.update(leaf_idx.to_be_bytes());
-    for i in 0..LMOTS_CHAINS {
-        let sk_i = lmots_derive_secret_chain(master_seed, leaf_idx, i as u16);
-        let pk_i = lmots_chain(&sk_i, leaf_idx, i as u16, 0, 255);
-        h.update(pk_i);
-    }
-    h.finalize().into()
-}
-
-fn lms_merkle_tree(leaves: &[[u8; 32]; LMS_LEAF_COUNT]) -> Vec<[u8; 32]> {
-    let mut tree = vec![[0u8; 32]; 2 * LMS_LEAF_COUNT];
-    for (i, leaf) in leaves.iter().enumerate() {
-        tree[LMS_LEAF_COUNT + i] = sha256_bytes(&[b"ket-lms-leaf", &(i as u32).to_be_bytes(), leaf]);
-    }
-    for idx in (1..LMS_LEAF_COUNT).rev() {
-        tree[idx] = sha256_bytes(&[
-            b"ket-lms-node",
-            &(idx as u32).to_be_bytes(),
-            &tree[2 * idx],
-            &tree[2 * idx + 1],
-        ]);
-    }
-    tree
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LmsReleasePublicKey {
-    pub key_id: String,
-    pub algorithm: String,
-    pub height: usize,
-    pub root_hex: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LmsReleaseKeyPair {
-    pub public: LmsReleasePublicKey,
-    master_seed_hex: String,
-    pub next_leaf_index: u32,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ReleaseManifest {
-    pub release_tag: String,
-    pub frontier_id: String,
-    pub graph_sha512: String,
-    pub log_tip_sha512: String,
-    pub issued_at_unix: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LmsReleaseAttestation {
-    pub algorithm: String,
-    pub key_id: String,
-    pub leaf_index: u32,
-    pub manifest: ReleaseManifest,
-    pub ots_values_hex: Vec<String>,
-    pub auth_path_hex: Vec<String>,
-}
-
-impl LmsReleaseKeyPair {
-    pub fn generate(key_id: impl Into<String>) -> Result<Self, String> {
-        let mut seed = [0u8; 32];
-        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut seed);
-        let mut leaves = [[0u8; 32]; LMS_LEAF_COUNT];
-        for (i, slot) in leaves.iter_mut().enumerate() {
-            *slot = lmots_leaf_public_hash(&seed, i as u32);
-        }
-        let tree = lms_merkle_tree(&leaves);
-        Ok(Self {
-            public: LmsReleasePublicKey {
-                key_id: key_id.into(),
-                algorithm: "LMS-SHA256-M32-H4/LMOTS-W8 (custom RFC 8554-style demo profile)"
-                    .to_string(),
-                height: LMS_TREE_HEIGHT,
-                root_hex: hex::encode(tree[1]),
-            },
-            master_seed_hex: hex::encode(seed),
-            next_leaf_index: 0,
-        })
-    }
-
-    /// Load an existing stateful LMS keypair from disk or generate and persist a new one.
-    pub fn load_or_create(state_path: &Path, key_id: impl Into<String>) -> Result<Self, String> {
-        let _lock = WorkspaceLock::release_key(state_path)?;
-        if state_path.try_exists().map_err(|e| e.to_string())? {
-            return Self::read_state(state_path);
-        }
-        let kp = Self::generate(key_id)?;
-        kp.write_state(state_path, false)?;
-        Ok(kp)
-    }
-
-    fn read_state(path: &Path) -> Result<Self, String> {
-        schema::read(path)
-    }
-
-    fn write_state(&self, path: &Path, replace: bool) -> Result<(), String> {
-        persistence::write_private(path, schema::encode(self)?.as_bytes(), replace)
-    }
-
-    fn check_identity(&self, other: &Self) -> Result<(), String> {
-        if self.master_seed_hex != other.master_seed_hex || self.public != other.public {
-            return Err("LMS key changed on disk".into());
-        }
-        Ok(())
-    }
-
-    /// Refuse to overwrite a newer counter with a stale copy.
-    pub fn persist_atomic(&self, state_path: &Path) -> Result<(), String> {
-        let _lock = WorkspaceLock::release_key(state_path)?;
-        let exists = state_path.try_exists().map_err(|e| e.to_string())?;
-        if exists {
-            let current = Self::read_state(state_path)?;
-            self.check_identity(&current)?;
-            if self.next_leaf_index < current.next_leaf_index {
-                return Err("Cannot roll back LMS leaf counter".into());
-            }
-        }
-        self.write_state(state_path, exists)
-    }
-
-    /// Atomically advance and persist `next_leaf_index` BEFORE emitting the one-time LMS signature
-    /// so a crash can never cause catastrophic one-time leaf reuse.
-    pub fn sign_release_persisted(
-        &mut self,
-        state_path: &Path,
-        manifest: ReleaseManifest,
-    ) -> Result<LmsReleaseAttestation, String> {
-        let mut lock = WorkspaceLock::release_key(state_path)?;
-        let current = Self::read_state(state_path)?;
-        self.check_identity(&current)?;
-        let q = current.next_leaf_index.max(self.next_leaf_index)
-            .max(lock.reserved_through(&self.public.root_hex)?);
-        if (q as usize) >= LMS_LEAF_COUNT {
-            return Err(
-                "LMS stateful release keypair exhausted; rotate to a new Merkle key".to_string(),
-            );
-        }
-        self.next_leaf_index = q + 1;
-        lock.record_reservation(&self.public.root_hex, self.next_leaf_index)?;
-        self.write_state(state_path, true)?;
-        drop(lock);
-        self.sign_leaf(q, manifest)
-    }
-
-    /// Consume the next one-time LM-OTS leaf to sign a frozen release manifest.
-    /// Enforces monotonic state advancement (refuses reuse once exhausted!).
-    pub fn sign_release(&mut self, manifest: ReleaseManifest) -> Result<LmsReleaseAttestation, String> {
-        let q = self.next_leaf_index;
-        if (q as usize) >= LMS_LEAF_COUNT {
-            return Err("LMS stateful release keypair exhausted; rotate to a new Merkle key".to_string());
-        }
-        self.next_leaf_index += 1;
-        self.sign_leaf(q, manifest)
-    }
-
-    fn sign_leaf(
-        &self,
-        q: u32,
-        manifest: ReleaseManifest,
-    ) -> Result<LmsReleaseAttestation, String> {
-
-        let seed_vec = hex::decode(&self.master_seed_hex).map_err(|e| e.to_string())?;
-        let seed: [u8; 32] = seed_vec.try_into().map_err(|_| "Bad LMS seed".to_string())?;
-
-        let msg_bytes = serde_json::to_vec(&manifest).map_err(|e| e.to_string())?;
-        let msg_digest = sha256_bytes(&[b"ket-release-manifest", &msg_bytes]);
-        let digits = lmots_message_digits(&msg_digest);
-
-        let mut ots_values_hex = Vec::with_capacity(LMOTS_CHAINS);
-        for (i, &d) in digits.iter().enumerate() {
-            let sk_i = lmots_derive_secret_chain(&seed, q, i as u16);
-            let sig_i = lmots_chain(&sk_i, q, i as u16, 0, d);
-            ots_values_hex.push(hex::encode(sig_i));
-        }
-
-        let mut leaves = [[0u8; 32]; LMS_LEAF_COUNT];
-        for (i, slot) in leaves.iter_mut().enumerate() {
-            *slot = lmots_leaf_public_hash(&seed, i as u32);
-        }
-        let tree = lms_merkle_tree(&leaves);
-        let mut auth_path_hex = Vec::with_capacity(LMS_TREE_HEIGHT);
-        let mut node_idx = LMS_LEAF_COUNT + (q as usize);
-        for _ in 0..LMS_TREE_HEIGHT {
-            let sibling = node_idx ^ 1;
-            auth_path_hex.push(hex::encode(tree[sibling]));
-            node_idx /= 2;
-        }
-
-        Ok(LmsReleaseAttestation {
-            algorithm: self.public.algorithm.clone(),
-            key_id: self.public.key_id.clone(),
-            leaf_index: q,
-            manifest,
-            ots_values_hex,
-            auth_path_hex,
-        })
-    }
-}
-
-/// Offline SP 800-208 LMS verification: reconstructs the LM-OTS public leaf and walks
-/// the Merkle authentication path up to `public_key.root_hex`. Zero external dependencies!
-pub fn verify_lms_release_attestation(
-    public_key: &LmsReleasePublicKey,
-    att: &LmsReleaseAttestation,
-) -> bool {
-    if att.key_id != public_key.key_id
-        || (att.leaf_index as usize) >= LMS_LEAF_COUNT
-        || att.ots_values_hex.len() != LMOTS_CHAINS
-        || att.auth_path_hex.len() != LMS_TREE_HEIGHT
-    {
-        return false;
-    }
-
-    let Ok(msg_bytes) = serde_json::to_vec(&att.manifest) else {
-        return false;
-    };
-    let msg_digest = sha256_bytes(&[b"ket-release-manifest", &msg_bytes]);
-    let digits = lmots_message_digits(&msg_digest);
-
-    let mut leaf_hasher = Sha256::new();
-    leaf_hasher.update(b"ket-lmots-pk");
-    leaf_hasher.update(att.leaf_index.to_be_bytes());
-    for (i, &digit) in digits.iter().enumerate() {
-        let Ok(raw) = hex::decode(&att.ots_values_hex[i]) else {
-            return false;
-        };
-        let Ok(sig_i): Result<[u8; 32], _> = raw.try_into() else {
-            return false;
-        };
-        let remaining = 255u8 - digit;
-        let pk_i = lmots_chain(&sig_i, att.leaf_index, i as u16, digit, remaining);
-        leaf_hasher.update(pk_i);
-    }
-    let pk_leaf: [u8; 32] = leaf_hasher.finalize().into();
-
-    let mut cur = sha256_bytes(&[b"ket-lms-leaf", &att.leaf_index.to_be_bytes(), &pk_leaf]);
-    let mut node_idx = LMS_LEAF_COUNT + (att.leaf_index as usize);
-    for sib_hex in &att.auth_path_hex {
-        let Ok(raw) = hex::decode(sib_hex) else {
-            return false;
-        };
-        let Ok(sib): Result<[u8; 32], _> = raw.try_into() else {
-            return false;
-        };
-        let parent = node_idx / 2;
-        if node_idx.is_multiple_of(2) {
-            cur = sha256_bytes(&[b"ket-lms-node", &(parent as u32).to_be_bytes(), &cur, &sib]);
-        } else {
-            cur = sha256_bytes(&[b"ket-lms-node", &(parent as u32).to_be_bytes(), &sib, &cur]);
-        }
-        node_idx = parent;
-    }
-
-    hex::encode(cur) == public_key.root_hex
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
