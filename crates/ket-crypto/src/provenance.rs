@@ -226,7 +226,10 @@ pub fn build_slsa_provenance_bundle(input: ProvenanceBuildInput<'_>) -> SlsaProv
     let tip_hash = temp_log.tip_hash();
 
     let mut subject_digests = BTreeMap::new();
-    subject_digests.insert("sha256".to_string(), input.merkle_root_hex.to_string());
+    subject_digests.insert(
+        "merkle_sha512".to_string(),
+        input.merkle_root_hex.to_string(),
+    );
     subject_digests.insert("sha512".to_string(), tip_hash.clone());
 
     let mut subjects = vec![SlsaSubject {
@@ -490,11 +493,11 @@ pub fn verify_slsa_provenance_bundle(
         }
         if !primary
             .digest
-            .get("sha256")
-            .is_some_and(|hex| is_valid_hex(hex, 64))
+            .get("merkle_sha512")
+            .is_some_and(|hex| is_valid_hex(hex, 128))
         {
             errors.push(
-                "Primary SLSA subject sha256 digest must be a valid 64-char hex Frontier Merkle root"
+                "Primary SLSA subject merkle_sha512 digest must be a valid 128-char hex SHA-512 Frontier Merkle root"
                     .to_string(),
             );
         }
@@ -739,7 +742,7 @@ mod tests {
         log.stage(signed_patch("p2", &kp, "return 2;")).unwrap();
         let tip_att = log.sign_tip(&kp).unwrap();
         let entries = log.entries.try_as_slice().unwrap();
-        let merkle = "a".repeat(64);
+        let merkle = "a".repeat(128);
         let bundle = build_signed_slsa_provenance_bundle(
             ProvenanceBuildInput {
                 builder_id: "https://ket.dev/test-builder/v1",
@@ -777,7 +780,7 @@ mod tests {
     fn unsigned_empty_trust_anchor_and_missing_registry_fail_closed() {
         let (reg, _kp, log, signed_bundle) = make_signed_fixture();
         let entries = log.entries.try_as_slice().unwrap();
-        let merkle = "a".repeat(64);
+        let merkle = "a".repeat(128);
 
         let unsigned = build_slsa_provenance_bundle(ProvenanceBuildInput {
             builder_id: "https://ket.dev/test-builder/v1",
@@ -834,7 +837,7 @@ mod tests {
         let mut tampered_merkle = bundle.clone();
         tampered_merkle.subject[0]
             .digest
-            .insert("sha256".to_string(), "b".repeat(64));
+            .insert("merkle_sha512".to_string(), "b".repeat(128));
         let r1 = verify_slsa_provenance_bundle(&tampered_merkle, Some(&reg), &[]);
         assert!(!r1.ok);
         assert!(!r1.statement_signature_verified);
@@ -893,7 +896,7 @@ mod tests {
             repo_uri: "ket://acme/app",
             frontier_id: "F1",
             frontier_index: 1,
-            merkle_root_hex: &"a".repeat(64),
+            merkle_root_hex: &"a".repeat(128),
             node_count: 1,
             generated_at_unix: 1_700_000_001,
             entries: forged_entries,
@@ -947,7 +950,7 @@ mod tests {
             repo_uri: "ket://acme/app",
             frontier_id: "F2",
             frontier_index: 2,
-            merkle_root_hex: &"a".repeat(64),
+            merkle_root_hex: &"a".repeat(128),
             node_count: 5,
             generated_at_unix: 1_700_000_000,
             entries,

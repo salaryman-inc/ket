@@ -9,15 +9,20 @@ use base64::Engine;
 use ket_core::{CausalPatch, FinalityState, GraphOp, KetRepo, NodeKind, SemanticGraph, SemanticNode};
 use ket_crypto::{
     allows_pattern, authorize_cosigner_with_context, authorize_patch_with_context,
+    canonical_rpc_action_payload, partition_entries_for_excision, persistence::sync_directory,
     sign_cert_pop_request, verify_cert_chain_with_crl, verify_crl_offline, verify_landing_approval,
     ActorKeyPair, AuthDecision, CapabilityPolicy, KeyRegistry, LogEntry, PatchLogStore,
     ShortLivedCert, SignedCrl, SlsaProvenanceBundle,
 };
+use rand_core::{OsRng, RngCore};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha384};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Environment variable that explicitly opts into plaintext `http://` for non-loopback remote/CRL URLs
@@ -32,7 +37,49 @@ pub const DEFAULT_CRL_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default request/read timeout for CRL fetch requests.
 pub const DEFAULT_CRL_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Default lease TTL (in seconds) for filesystem remote `LOCK` metadata.
+pub const DEFAULT_REMOTE_LOCK_LEASE_TTL_SECS: u64 = 120;
+
 type Result<T> = std::result::Result<T, String>;
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+/// Metadata persisted in a filesystem remote's `LOCK` file so crashed writers can be
+/// detected and reclaimed safely without permanently wedging the remote.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteLockInfo {
+    pub pid: u32,
+    pub host: String,
+    pub owner_id: String,
+    pub acquired_at_unix: u64,
+    pub heartbeat_at_unix: u64,
+    pub lease_ttl_secs: u64,
+}
+
+/// Cryptographically signed record authorizing a post-excision Frontier rewrite / sync epoch.
+///
+/// Created by an authorized principal (holding `can_excise_actors` and distinct from the
+/// excised actor) during `ket_excise_actor` and verified by peers and hosted remotes before
+/// accepting any post-excision history rewrite.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExcisionSyncRecord {
+    pub epoch: u64,
+    pub workspace_id: String,
+    pub pre_excision_frontier: String,
+    pub excised_actor: String,
+    pub excised_patch_ids: BTreeSet<String>,
+    pub audit_entry_count: usize,
+    pub audit_tip_hash: String,
+    pub signer_id: String,
+    pub nonce: String,
+    pub timestamp: u64,
+    pub signature: String,
+}
 
 /// Signed remote head pointing to a content-addressed [`SyncInventory`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,7 +90,8 @@ pub struct SyncHead {
 }
 
 /// Content-addressed inventory of genesis checkpoint, latest checkpoint, audit chain,
-/// Frontier tip map, public keys, and optional CA-chained short-lived certificates.
+/// Frontier tip map, public keys, optional CA-chained short-lived certificates, and
+/// signed post-excision sync records.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncInventory {
     pub version: u32,
@@ -54,6 +102,10 @@ pub struct SyncInventory {
     pub public_keys: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub certs: Vec<ShortLivedCert>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub excision_epoch: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excision_records: Vec<ExcisionSyncRecord>,
 }
 
 /// Response returned by `GET /v1/repos/{org}/{repo}/sync/refs` and `POST /v1/repos/{org}/{repo}/sync/pull`.
@@ -823,9 +875,352 @@ fn verify_head_and_inventory(
     Ok((inventory.clone(), registry, verified_certs))
 }
 
+fn current_hostname() -> &'static str {
+    static HOST: OnceLock<String> = OnceLock::new();
+    HOST.get_or_init(|| {
+        if let Ok(h) = std::env::var("HOSTNAME").or_else(|_| std::env::var("COMPUTERNAME")) {
+            let trimmed = h.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        if let Ok(out) = Command::new("hostname").output() {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_string();
+                }
+            }
+        }
+        "localhost".to_string()
+    })
+}
+
+fn is_local_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if pid == std::process::id() {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if Path::new("/proc").is_dir() {
+            return Path::new(&format!("/proc/{pid}")).exists();
+        }
+    }
+    #[cfg(unix)]
+    {
+        match Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .output()
+        {
+            Ok(out) => {
+                if out.status.success() {
+                    return true;
+                }
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                stderr.contains("Operation not permitted")
+                    || stderr.contains("Not owner")
+                    || stderr.contains("EPERM")
+            }
+            Err(_) => true,
+        }
+    }
+    #[cfg(windows)]
+    {
+        match Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                stdout.contains(&format!(",\"{pid}\","))
+            }
+            _ => true,
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        true
+    }
+}
+
+fn random_lock_owner_id() -> Result<String> {
+    let mut bytes = [0u8; 16];
+    OsRng
+        .try_fill_bytes(&mut bytes)
+        .map_err(|e| format!("Failed to generate remote lock owner ID: {e}"))?;
+    Ok(hex::encode(bytes))
+}
+
+fn is_remote_lock_stale(lock_path: &Path, default_ttl_secs: u64, now: u64) -> Result<bool> {
+    let bytes = match fs::read(lock_path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(true),
+        Err(e) => return Err(format!("Read {}: {e}", lock_path.display())),
+    };
+    if let Ok(info) = serde_json::from_slice::<RemoteLockInfo>(&bytes) {
+        if info.host == current_hostname() && !is_local_pid_alive(info.pid) {
+            return Ok(true);
+        }
+        let ttl = info.lease_ttl_secs.max(1);
+        let last_seen = info.heartbeat_at_unix.max(info.acquired_at_unix);
+        return Ok(now.saturating_sub(last_seen) >= ttl);
+    }
+    let mtime_secs = fs::metadata(lock_path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs());
+    let grace = default_ttl_secs.min(5);
+    Ok(now.saturating_sub(mtime_secs) >= grace)
+}
+
+struct FsRemoteLock {
+    path: PathBuf,
+    owner_id: String,
+}
+
+impl FsRemoteLock {
+    fn acquire(remote: &Path, lease_ttl_secs: u64) -> Result<Self> {
+        fs::create_dir_all(remote).map_err(err)?;
+        let lock_path = remote.join("LOCK");
+        let owner_id = random_lock_owner_id()?;
+        let now = unix_now();
+        let info = RemoteLockInfo {
+            pid: std::process::id(),
+            host: current_hostname().to_string(),
+            owner_id: owner_id.clone(),
+            acquired_at_unix: now,
+            heartbeat_at_unix: now,
+            lease_ttl_secs: lease_ttl_secs.max(1),
+        };
+        let encoded = encode(&info)?;
+
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(mut file) => {
+                if let Err(write_err) = file.write_all(&encoded).and_then(|()| file.sync_all()) {
+                    let _ = fs::remove_file(&lock_path);
+                    return Err(format!("cannot write Ket remote LOCK: {write_err}"));
+                }
+                let _ = sync_directory(remote);
+                return Ok(Self {
+                    path: lock_path,
+                    owner_id,
+                });
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("cannot acquire Ket remote LOCK: {e}")),
+        }
+
+        if !is_remote_lock_stale(&lock_path, lease_ttl_secs, now)? {
+            return Err(format!(
+                "cannot acquire Ket remote LOCK: active lock held at {}",
+                lock_path.display()
+            ));
+        }
+
+        let reclaim_path = remote.join("LOCK.reclaim");
+        if reclaim_path.exists() {
+            let reclaim_age = fs::metadata(&reclaim_path)
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| now.saturating_sub(d.as_secs()));
+            if reclaim_age >= 30 {
+                let _ = fs::remove_file(&reclaim_path);
+            }
+        }
+        let reclaim_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&reclaim_path)
+            .map_err(|e| format!("cannot acquire Ket remote LOCK (reclaim contention): {e}"))?;
+        drop(reclaim_file);
+
+        let reclaim_result = (|| -> Result<()> {
+            if !is_remote_lock_stale(&lock_path, lease_ttl_secs, unix_now())? {
+                return Err(format!(
+                    "cannot acquire Ket remote LOCK: lock refreshed concurrently at {}",
+                    lock_path.display()
+                ));
+            }
+            write_atomic(&lock_path, &encoded)
+        })();
+        let _ = fs::remove_file(&reclaim_path);
+        reclaim_result?;
+
+        Ok(Self {
+            path: lock_path,
+            owner_id,
+        })
+    }
+}
+
+impl Drop for FsRemoteLock {
+    fn drop(&mut self) {
+        if let Ok(bytes) = fs::read(&self.path) {
+            if let Ok(info) = serde_json::from_slice::<RemoteLockInfo>(&bytes) {
+                if info.owner_id == self.owner_id {
+                    let _ = fs::remove_file(&self.path);
+                }
+            }
+        }
+    }
+}
+
+/// Verify a sequence of signed [`ExcisionSyncRecord`]s against `genesis_graph` and `audit_entries`.
+///
+/// Checks monotonic epochs, separation of duties, caller-verified `can_excise_actors` authority,
+/// ML-DSA-87 signatures, audit tip hashes, and deterministic causal taint partitions, returning
+/// the cumulative set of validly excised patch IDs or failing closed on any mismatch.
+pub fn verify_excision_sync_records<F>(
+    genesis_graph: &SemanticGraph,
+    audit_entries: &[LogEntry],
+    expected_epoch: u64,
+    records: &[ExcisionSyncRecord],
+    keys: &KeyRegistry,
+    is_authorized_exciser: F,
+) -> Result<BTreeSet<String>>
+where
+    F: Fn(&str) -> bool,
+{
+    if records.is_empty() {
+        if expected_epoch != 0 {
+            return Err("Invalid excision_epoch: non-zero epoch without signed excision records".into());
+        }
+        return Ok(BTreeSet::new());
+    }
+    if expected_epoch != records.len() as u64 {
+        return Err(format!(
+            "Invalid excision_epoch {expected_epoch}: expected {} matching signed excision record(s)",
+            records.len()
+        ));
+    }
+    let expected_ws_id = format!("ket-ws-v1:{}", genesis_graph.merkle_root_hex());
+    let mut all_excised = BTreeSet::new();
+    for (idx, rec) in records.iter().enumerate() {
+        let expected_rec_epoch = (idx + 1) as u64;
+        if rec.epoch != expected_rec_epoch {
+            return Err(format!(
+                "Non-monotonic ExcisionSyncRecord epoch {} at index {idx} (expected {expected_rec_epoch})",
+                rec.epoch
+            ));
+        }
+        if rec.workspace_id != expected_ws_id {
+            return Err(format!(
+                "ExcisionSyncRecord epoch {} workspaceId mismatch",
+                rec.epoch
+            ));
+        }
+        if rec.excised_actor.trim().is_empty() || rec.signer_id.trim().is_empty() {
+            return Err(format!(
+                "ExcisionSyncRecord epoch {} missing signer_id or excised_actor",
+                rec.epoch
+            ));
+        }
+        if rec.signer_id == rec.excised_actor {
+            return Err(format!(
+                "ExcisionSyncRecord epoch {} violates separation of duties (signer == excised_actor)",
+                rec.epoch
+            ));
+        }
+        if !is_authorized_exciser(&rec.signer_id) {
+            return Err(format!(
+                "ExcisionSyncRecord epoch {} signer '{}' is not authorized to excise actors",
+                rec.epoch, rec.signer_id
+            ));
+        }
+        let signer_kp = keys.get(&rec.signer_id).ok_or_else(|| {
+            format!(
+                "ExcisionSyncRecord epoch {} signer '{}' is not in trusted key registry",
+                rec.epoch, rec.signer_id
+            )
+        })?;
+        if rec.audit_entry_count > audit_entries.len() {
+            return Err(format!(
+                "ExcisionSyncRecord epoch {} audit_entry_count {} exceeds audit length {}",
+                rec.epoch,
+                rec.audit_entry_count,
+                audit_entries.len()
+            ));
+        }
+        let expected_tip = if rec.audit_entry_count == 0 {
+            PatchLogStore::genesis_hash()
+        } else {
+            audit_entries[rec.audit_entry_count - 1].entry_hash.clone()
+        };
+        if rec.audit_tip_hash != expected_tip {
+            return Err(format!(
+                "ExcisionSyncRecord epoch {} audit_tip_hash does not match audit chain",
+                rec.epoch
+            ));
+        }
+        let target = serde_json::json!({ "actorId": rec.excised_actor });
+        let payload = canonical_rpc_action_payload(
+            "ket_excise_actor",
+            &rec.workspace_id,
+            &rec.pre_excision_frontier,
+            &rec.signer_id,
+            &target,
+            &rec.nonce,
+            rec.timestamp,
+        )?;
+        if !signer_kp.verify_bytes(&payload, &rec.signature) {
+            return Err(format!(
+                "Invalid ML-DSA-87 signature on ExcisionSyncRecord epoch {} by '{}'",
+                rec.epoch, rec.signer_id
+            ));
+        }
+        let partition = partition_entries_for_excision(
+            Some(genesis_graph),
+            &audit_entries[..rec.audit_entry_count],
+            &rec.excised_actor,
+        );
+        let expected_excised: BTreeSet<String> = partition
+            .malicious
+            .into_iter()
+            .chain(partition.tainted)
+            .collect();
+        if rec.excised_patch_ids != expected_excised {
+            return Err(format!(
+                "ExcisionSyncRecord epoch {} excised_patch_ids does not match deterministic causal taint partition",
+                rec.epoch
+            ));
+        }
+        all_excised.extend(expected_excised);
+    }
+    Ok(all_excised)
+}
+
 fn ensure_settled_for_sync(ws: &KetWorkspaceServer) -> Result<()> {
-    if !ws.repo.pending_patches.is_empty() || !ws.excised_patch_ids.is_empty() {
-        return Err("native sync requires a settled, unexcised history".into());
+    if !ws.repo.pending_patches.is_empty() {
+        return Err("native sync requires a settled history with no pending patches".into());
+    }
+    if !ws.excised_patch_ids.is_empty() {
+        let covered: BTreeSet<&str> = ws
+            .excision_records
+            .iter()
+            .flat_map(|r| r.excised_patch_ids.iter().map(String::as_str))
+            .collect();
+        let uncovered: Vec<&str> = ws
+            .excised_patch_ids
+            .iter()
+            .map(String::as_str)
+            .filter(|pid| !covered.contains(*pid))
+            .collect();
+        if !uncovered.is_empty() {
+            return Err(format!(
+                "native sync requires signed excision records for all excised patches (uncovered: {})",
+                uncovered.join(", ")
+            ));
+        }
     }
     let tentative: Vec<&str> = ws
         .finality
@@ -931,6 +1326,9 @@ fn build_push_bundle(
             log_actors.insert(cid);
         }
     }
+    for rec in &ws.excision_records {
+        log_actors.insert(rec.signer_id.as_str());
+    }
     for actor in log_actors {
         if let Some(cert_id) = ws.access.active_certs.get(actor) {
             let mut cursor = Some(cert_id.as_str());
@@ -948,6 +1346,7 @@ fn build_push_bundle(
             }
         }
     }
+    let excision_epoch = ws.excision_records.last().map_or(0, |r| r.epoch);
     let inventory = SyncInventory {
         version: 1,
         genesis: digest(&encode(&initial)?),
@@ -961,6 +1360,8 @@ fn build_push_bundle(
             .map(|(id, k)| (id.clone(), k.public_key_b64.clone()))
             .collect(),
         certs: certs_by_id.into_values().collect(),
+        excision_epoch,
+        excision_records: ws.excision_records.clone(),
     };
     let manifest = digest(&encode(&inventory)?);
     let payload = format!("ket-sync-v1:{manifest}");
@@ -979,15 +1380,39 @@ fn build_push_bundle(
 /// Publish missing blobs and audit segments to a local filesystem Ket remote,
 /// then atomically replace the signed head.
 pub fn push(ws: &KetWorkspaceServer, remote: &Path) -> Result<Transfer> {
+    push_with_lock_ttl(ws, remote, DEFAULT_REMOTE_LOCK_LEASE_TTL_SECS)
+}
+
+/// Variant of [`push`] with an explicit filesystem remote `LOCK` lease TTL (in seconds).
+pub fn push_with_lock_ttl(
+    ws: &KetWorkspaceServer,
+    remote: &Path,
+    lock_lease_ttl_secs: u64,
+) -> Result<Transfer> {
     let _lock = ws.lock_snapshot()?;
     ready(ws)?;
     let (initial, checkpoint, inventory, head) = build_push_bundle(ws, None)?;
-    fs::create_dir_all(remote).map_err(err)?;
-    let _writer = tempfile::Builder::new()
-        .prefix("LOCK")
-        .rand_bytes(0)
-        .tempfile_in(remote)
-        .map_err(|e| format!("cannot acquire Ket remote LOCK: {e}"))?;
+    if !inventory.excision_records.is_empty() || inventory.excision_epoch > 0 {
+        let entries = ws.log.entries.try_as_slice()?;
+        let verified_excised = verify_excision_sync_records(
+            &ws.genesis_graph,
+            entries,
+            inventory.excision_epoch,
+            &inventory.excision_records,
+            &ws.keys,
+            |signer_id| {
+                !ws.access.revoked_actors.contains_key(signer_id)
+                    && ws
+                        .policies
+                        .get(signer_id)
+                        .is_some_and(|p| p.can_excise_actors)
+            },
+        )?;
+        if verified_excised != ws.excised_patch_ids {
+            return Err("Signed excision records do not match workspace excised patch set".into());
+        }
+    }
+    let _writer = FsRemoteLock::acquire(remote, lock_lease_ttl_secs)?;
     let store = FsStore(remote);
     let mut stats = Transfer {
         frontier: ws.repo.frontier_id(),
@@ -996,9 +1421,15 @@ pub fn push(ws: &KetWorkspaceServer, remote: &Path) -> Result<Transfer> {
     let path = remote.join("HEAD");
     let unchanged = if path.try_exists().map_err(err)? {
         let (prev, _, _) = store.read_head(ws)?;
+        let authorized_excision_advance = inventory.excision_epoch > prev.excision_epoch
+            && inventory.excision_records.starts_with(&prev.excision_records);
         if prev.genesis != inventory.genesis
             || !inventory.audit.starts_with(&prev.audit)
-            || (inventory.audit == prev.audit && prev.latest != inventory.latest)
+            || inventory.excision_epoch < prev.excision_epoch
+            || !inventory.excision_records.starts_with(&prev.excision_records)
+            || (inventory.audit == prev.audit
+                && prev.latest != inventory.latest
+                && !authorized_excision_advance)
         {
             return Err("native push would rewrite remote history".into());
         }
@@ -1090,9 +1521,15 @@ pub fn push_url_with_timeouts(
         }
         let (prev, _, _) =
             verify_head_and_inventory(ws, &prev_head, &prev_inv, refs.crl.as_ref())?;
+        let authorized_excision_advance = inventory.excision_epoch > prev.excision_epoch
+            && inventory.excision_records.starts_with(&prev.excision_records);
         if prev.genesis != inventory.genesis
             || !inventory.audit.starts_with(&prev.audit)
-            || (inventory.audit == prev.audit && prev.latest != inventory.latest)
+            || inventory.excision_epoch < prev.excision_epoch
+            || !inventory.excision_records.starts_with(&prev.excision_records)
+            || (inventory.audit == prev.audit
+                && prev.latest != inventory.latest
+                && !authorized_excision_advance)
         {
             return Err("native push would rewrite remote history".into());
         }
@@ -1453,6 +1890,7 @@ fn pull_from_store_locked(
 ) -> Result<Transfer> {
     let genesis: FrontierCheckpoint = store.get_json(&inventory.genesis)?;
     let latest: FrontierCheckpoint = store.get_json(&inventory.latest)?;
+    let local_excision_epoch = ws.excision_records.last().map_or(0, |r| r.epoch);
     if genesis.frontier_id != "F0"
         || genesis.log_entry_count != 0
         || genesis.frontier_index != 0
@@ -1462,6 +1900,11 @@ fn pull_from_store_locked(
         || ws.log.entries.len() > inventory.audit.len()
     {
         return Err("invalid or older remote checkpoint".into());
+    }
+    if inventory.excision_epoch < local_excision_epoch
+        || !inventory.excision_records.starts_with(&ws.excision_records)
+    {
+        return Err("remote would roll back local signed excision history".into());
     }
     if (!ws.genesis_graph.nodes.is_empty() || !ws.log.entries.is_empty())
         && ws.genesis_graph.merkle_root_hex() != genesis.merkle_root_hex
@@ -1506,30 +1949,6 @@ fn pull_from_store_locked(
                     entry.patch.id
                 ));
             }
-            let principal_actor = entry
-                .patch
-                .principal
-                .as_ref()
-                .map(|p| p.actor_id.as_str());
-            let delegator = entry
-                .patch
-                .principal
-                .as_ref()
-                .map(|p| p.delegated_by.as_str())
-                .filter(|s| !s.is_empty());
-            let cosigner = entry
-                .patch
-                .authorization
-                .as_ref()
-                .and_then(|a| a.cosigner_id.as_deref());
-            if is_actor_revoked_for_pull(ws, &combined_crls, &entry.patch.author)
-                || principal_actor
-                    .is_some_and(|a| is_actor_revoked_for_pull(ws, &combined_crls, a))
-                || delegator.is_some_and(|d| is_actor_revoked_for_pull(ws, &combined_crls, d))
-                || cosigner.is_some_and(|c| is_actor_revoked_for_pull(ws, &combined_crls, c))
-            {
-                return Err("Incoming patch signed or co-signed by a revoked actor".into());
-            }
             for op in &entry.patch.mutates {
                 ket_core::validate_graph_op_paths(op, None)?;
             }
@@ -1547,9 +1966,61 @@ fn pull_from_store_locked(
     let initial = store
         .download_checkpoint(ws, &genesis, &mut stats)?
         .with_project_root(&ws.source_dir);
+    let verified_excised = verify_excision_sync_records(
+        &initial,
+        log.entries.try_as_slice()?,
+        inventory.excision_epoch,
+        &inventory.excision_records,
+        keys,
+        |signer_id| {
+            if is_actor_revoked_for_pull(ws, &combined_crls, signer_id) {
+                return false;
+            }
+            if let Some(cert) = verified_certs.get(signer_id) {
+                policy_from_sync_cert(cert, ws.policies.get(signer_id)).can_excise_actors
+            } else {
+                ws.policies
+                    .get(signer_id)
+                    .is_some_and(|p| p.can_excise_actors)
+            }
+        },
+    )?;
+    for entry in &log.entries[existing_len..] {
+        if verified_excised.contains(&entry.patch.id) {
+            continue;
+        }
+        let principal_actor = entry
+            .patch
+            .principal
+            .as_ref()
+            .map(|p| p.actor_id.as_str());
+        let delegator = entry
+            .patch
+            .principal
+            .as_ref()
+            .map(|p| p.delegated_by.as_str())
+            .filter(|s| !s.is_empty());
+        let cosigner = entry
+            .patch
+            .authorization
+            .as_ref()
+            .and_then(|a| a.cosigner_id.as_deref());
+        if is_actor_revoked_for_pull(ws, &combined_crls, &entry.patch.author)
+            || principal_actor.is_some_and(|a| is_actor_revoked_for_pull(ws, &combined_crls, a))
+            || delegator.is_some_and(|d| is_actor_revoked_for_pull(ws, &combined_crls, d))
+            || cosigner.is_some_and(|c| is_actor_revoked_for_pull(ws, &combined_crls, c))
+        {
+            return Err("Incoming patch signed or co-signed by a revoked actor".into());
+        }
+    }
     let graph = store.download_checkpoint(ws, &latest, &mut stats)?;
     let mut repo = KetRepo::new(initial.clone(), vec![]);
-    let mut entries = log.entries.iter().enumerate();
+    let has_new_excision = inventory.excision_epoch > local_excision_epoch;
+    let mut entries = log
+        .entries
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| !verified_excised.contains(&e.patch.id));
     for index in 1..=latest.frontier_index {
         let id = format!("F{index}");
         let tips = inventory
@@ -1557,7 +2028,10 @@ fn pull_from_store_locked(
             .get(&id)
             .filter(|tips| !tips.is_empty())
             .ok_or_else(|| format!("missing remote frontier {id}"))?;
-        if index <= ws.repo.frontier_index && ws.repo.tip_patch_ids_at(&id) != *tips {
+        if !has_new_excision
+            && index <= ws.repo.frontier_index
+            && ws.repo.tip_patch_ids_at(&id) != *tips
+        {
             return Err(format!("remote rewrites frontier {id}"));
         }
         let mut batch = Vec::with_capacity(tips.len());
@@ -1586,7 +2060,22 @@ fn pull_from_store_locked(
     }
     for entry in &log.entries[existing_len..] {
         ws.envs.record_patch(entry.patch.clone());
-        ws.envs.land_in_env("dev", entry.patch.clone())?;
+        if !verified_excised.contains(&entry.patch.id) {
+            ws.envs.land_in_env("dev", entry.patch.clone())?;
+        }
+    }
+    if has_new_excision {
+        for rec in &inventory.excision_records[ws.excision_records.len()..] {
+            for pid in &rec.excised_patch_ids {
+                ws.finality.excise_compromised(
+                    pid,
+                    &format!("Synced excision of compromised actor {}", rec.excised_actor),
+                );
+            }
+        }
+        ws.excised_patch_ids.clone_from(&verified_excised);
+        ws.excision_records.clone_from(&inventory.excision_records);
+        ws.envs.excise_patches(&ws.excised_patch_ids);
     }
     for (id, cert) in verified_certs {
         ws.keys

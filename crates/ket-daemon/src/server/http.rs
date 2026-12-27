@@ -181,7 +181,7 @@ async fn land(
     State(state): State<Shared>,
     Json(patch): Json<CausalPatch>,
 ) -> Json<Result<Option<String>, String>> {
-    Json(state.write(move |ws| ws.land_signed_lens(patch)).await)
+    Json(state.land_lens(patch).await)
 }
 
 async fn sync(State(state): State<Shared>) -> Json<Result<Option<String>, String>> {
@@ -239,7 +239,7 @@ fn router(state: Shared, access: Arc<Access>) -> Router {
 async fn refresh_external_commits(state: Shared) {
     loop {
         tokio::time::sleep(Duration::from_millis(500)).await;
-        if let Err(err) = state.write(|_| Ok(())).await {
+        if let Err(err) = state.poll_external_refresh().await {
             eprintln!("Daemon refresh failed: {err}");
         }
     }
@@ -286,7 +286,12 @@ impl KetHttpDaemon {
         let addr = format!("http://{host}");
         let root = workspace
             .lock()
-            .map_err(|e| e.to_string())?
+            .unwrap_or_else(|poisoned| {
+                let guard = poisoned.into_inner();
+                guard.invalidate_disk_revision();
+                workspace.clear_poison();
+                guard
+            })
             .store_root
             .clone();
         let state = Arc::new(Dispatcher::new(workspace)?);

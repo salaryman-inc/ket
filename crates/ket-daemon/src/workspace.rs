@@ -10,9 +10,11 @@ pub use ket_crypto::{
     canonical_preview_approval_payload, canonical_read_payload, canonical_rpc_action_payload,
 };
 pub use webhook::{
-    compute_webhook_signature, deliver_webhook_json, verify_webhook_signature,
-    HttpPreviewWebhookHook, WebhookConfig,
+    compute_webhook_signature, deliver_webhook_json, flush_webhook_outbox, load_webhook_outbox,
+    verify_webhook_signature, HttpPreviewWebhookHook, WebhookConfig, WebhookFlushReport,
+    WebhookOutbox, WebhookOutboxEntry, WebhookOutboxStatus,
 };
+use webhook::{spawn_outbox_flush, stage_outbox_for_transaction, StagingPreviewWebhookHook};
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
@@ -21,7 +23,11 @@ use rand_core::{OsRng, RngCore};
 use crate::object_store::{
     CheckpointPrefixCache, ContentObjectStore, FrontierCheckpoint, DEFAULT_MAX_DELTA_CHAIN_LEN,
 };
-use crate::transaction::{bytes_digest, combine_revision, file_digest, revision, Transaction};
+use crate::remote::ExcisionSyncRecord;
+use crate::transaction::{
+    bytes_digest, combine_revision, file_digest, file_sha512_state, file_tail_fingerprint,
+    revision, JournalFileUpdate, Transaction,
+};
 use crate::write_atomic;
 use ket_core::{
     apply_patch_set, hash_body, hash_contract, preview_patch_ids_digest, ActorType, Assumption,
@@ -29,8 +35,8 @@ use ket_core::{
     EdgeKind, EnvironmentManager, EnvironmentState, FinalityController, FrontierId, GraphOp,
     KetRepo, LandingAuthorization, LivePairState, MetricsTracker, MigrationStatus, NarrativeEntry,
     NarrativeLedger, NodeId, NodeKind, PatchId, PersistedEnvState, PreviewApprovalRecord,
-    PreviewDeployStatus, PreviewEnvironment, Principal, SemanticGraph, SolveReport,
-    VerificationResult, VerificationTimings, Witness,
+    PreviewDeployEvent, PreviewDeployStatus, PreviewEnvironment, Principal, SemanticGraph,
+    SolveReport, VerificationResult, VerificationTimings, Witness,
 };
 use ket_crypto::persistence::{read_json_lines_with_bytes, WorkspaceLock};
 use ket_crypto::schema;
@@ -67,7 +73,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -248,6 +254,7 @@ pub(crate) struct WorkspaceState {
     pub(crate) conflicts: Vec<ket_core::CausalConflict>,
     pub(crate) inbound_deliveries: Vec<InboundDeliveryRecord>,
     pub(crate) consumed_action_nonces: Vec<ConsumedActionNonce>,
+    pub(crate) excision_records: Vec<ExcisionSyncRecord>,
     pub(crate) trust_anchor_mac: Option<String>,
 }
 
@@ -292,6 +299,8 @@ struct WorkspaceStateWire {
     #[serde(default)]
     consumed_action_nonces: Vec<ConsumedActionNonce>,
     #[serde(default)]
+    excision_records: Vec<ExcisionSyncRecord>,
+    #[serde(default)]
     trust_anchor_mac: Option<String>,
 }
 
@@ -300,6 +309,10 @@ const MAX_INBOUND_DELIVERIES: usize = 512;
 const MAX_QUARANTINED_PATCHES: usize = 512;
 const DEFAULT_ACTION_MAX_AGE_SECS: u64 = 300;
 const MAX_CONSUMED_ACTION_NONCES: usize = 4096;
+/// Default maximum number of metric events retained in `.ket/metrics.jsonl` before rotation.
+pub const DEFAULT_MAX_METRICS_EVENTS: usize = 10_000;
+/// Default maximum byte size of `.ket/metrics.jsonl` before oldest entries are rotated out.
+pub const DEFAULT_MAX_METRICS_BYTES: usize = 4 * 1024 * 1024;
 
 /// Structured rejection record for a stale or unauthorized pending patch quarantined by `solve_repo`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -360,6 +373,8 @@ struct WorkspaceStateRef<'a> {
     inbound_deliveries: &'a Vec<InboundDeliveryRecord>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     consumed_action_nonces: &'a Vec<ConsumedActionNonce>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    excision_records: &'a Vec<ExcisionSyncRecord>,
     #[serde(skip_serializing_if = "Option::is_none")]
     trust_anchor_mac: &'a Option<String>,
 }
@@ -384,6 +399,7 @@ impl Serialize for WorkspaceState {
             conflicts: &self.conflicts,
             inbound_deliveries: &self.inbound_deliveries,
             consumed_action_nonces: &self.consumed_action_nonces,
+            excision_records: &self.excision_records,
             trust_anchor_mac: &self.trust_anchor_mac,
         }
         .serialize(serializer)
@@ -413,6 +429,7 @@ impl<'de> Deserialize<'de> for WorkspaceState {
             conflicts: wire.conflicts,
             inbound_deliveries: wire.inbound_deliveries,
             consumed_action_nonces: wire.consumed_action_nonces,
+            excision_records: wire.excision_records,
             trust_anchor_mac: wire.trust_anchor_mac,
         })
     }
@@ -438,6 +455,82 @@ struct PersistedLogDigest {
     byte_len: usize,
     raw_sha512: String,
     tip_hash: String,
+}
+
+#[derive(Clone)]
+struct AppendFileState {
+    entry_count: usize,
+    byte_len: u64,
+    hasher: Sha512,
+    sha512_hex: String,
+    tip_hash: Option<String>,
+}
+
+impl std::fmt::Debug for AppendFileState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppendFileState")
+            .field("entry_count", &self.entry_count)
+            .field("byte_len", &self.byte_len)
+            .field("sha512_hex", &self.sha512_hex)
+            .field("tip_hash", &self.tip_hash)
+            .finish_non_exhaustive()
+    }
+}
+
+impl AppendFileState {
+    fn empty(tip_hash: Option<String>) -> Self {
+        let hasher = Sha512::new();
+        let sha512_hex = hex::encode(hasher.clone().finalize());
+        Self {
+            entry_count: 0,
+            byte_len: 0,
+            hasher,
+            sha512_hex,
+            tip_hash,
+        }
+    }
+
+    fn from_bytes(entry_count: usize, bytes: &[u8], tip_hash: Option<String>) -> Self {
+        let mut hasher = Sha512::new();
+        hasher.update(bytes);
+        let sha512_hex = hex::encode(hasher.clone().finalize());
+        Self {
+            entry_count,
+            byte_len: bytes.len() as u64,
+            hasher,
+            sha512_hex,
+            tip_hash,
+        }
+    }
+
+    fn from_hasher(
+        entry_count: usize,
+        byte_len: u64,
+        hasher: Sha512,
+        tip_hash: Option<String>,
+    ) -> Self {
+        let sha512_hex = hex::encode(hasher.clone().finalize());
+        Self {
+            entry_count,
+            byte_len,
+            hasher,
+            sha512_hex,
+            tip_hash,
+        }
+    }
+
+    fn advanced(&self, new_entry_count: usize, suffix: &str, new_tip: Option<String>) -> Self {
+        let mut hasher = self.hasher.clone();
+        hasher.update(suffix.as_bytes());
+        let sha512_hex = hex::encode(hasher.clone().finalize());
+        Self {
+            entry_count: new_entry_count,
+            byte_len: self.byte_len.saturating_add(suffix.len() as u64),
+            hasher,
+            sha512_hex,
+            tip_hash: new_tip,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -479,6 +572,7 @@ pub fn canonical_human_cosign_payload(actor_id: &str, module: &str, code: &str) 
 pub type CustomVerifierFn =
     Arc<dyn Fn(&SemanticGraph, &[Witness]) -> VerificationResult + Send + Sync>;
 
+#[derive(Clone)]
 struct VerifierHook(CustomVerifierFn);
 
 impl std::fmt::Debug for VerifierHook {
@@ -495,12 +589,26 @@ const CUSTOM_CACHE_MARKERS: &[&str] = &[
     "pyproject.toml",
 ];
 
+fn record_verified_clean_root(roots: &RwLock<BTreeSet<String>>, root: String) {
+    roots
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(root);
+}
+
+fn contains_verified_clean_root(roots: &RwLock<BTreeSet<String>>, root: &str) -> bool {
+    roots
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(root)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_custom_verifier_cached(
     hook: &VerifierHook,
     custom_fp: &str,
     cache: &VerificationCache,
-    verified_clean_roots: &RefCell<BTreeSet<String>>,
+    verified_clean_roots: &RwLock<BTreeSet<String>>,
     base: Option<&SemanticGraph>,
     base_known_clean: bool,
     graph: &SemanticGraph,
@@ -569,9 +677,7 @@ fn run_custom_verifier_cached(
         cache.record_bypass();
         let res = (hook.0)(graph, witnesses);
         if res.ok {
-            verified_clean_roots
-                .borrow_mut()
-                .insert(graph.merkle_root_hex());
+            record_verified_clean_root(verified_clean_roots, graph.merkle_root_hex());
         }
         return res;
     }
@@ -585,9 +691,7 @@ fn run_custom_verifier_cached(
     {
         let ok = ok && type_errors.is_empty() && witness_results.iter().all(|w| w.passed);
         if ok {
-            verified_clean_roots
-                .borrow_mut()
-                .insert(graph.merkle_root_hex());
+            record_verified_clean_root(verified_clean_roots, graph.merkle_root_hex());
         }
         return VerificationResult {
             ok,
@@ -615,9 +719,7 @@ fn run_custom_verifier_cached(
                 let ok =
                     ok && type_errors.is_empty() && witness_results.iter().all(|w| w.passed);
                 if ok {
-                    verified_clean_roots
-                        .borrow_mut()
-                        .insert(graph.merkle_root_hex());
+                    record_verified_clean_root(verified_clean_roots, graph.merkle_root_hex());
                 }
                 return VerificationResult {
                     ok,
@@ -653,9 +755,7 @@ fn run_custom_verifier_cached(
         }
     }
     if res.ok {
-        verified_clean_roots
-            .borrow_mut()
-            .insert(graph.merkle_root_hex());
+        record_verified_clean_root(verified_clean_roots, graph.merkle_root_hex());
     }
     res
 }
@@ -665,7 +765,7 @@ fn run_verifier(
     registry: &LanguageRegistry,
     warm: &WarmVerificationPool,
     cache: &VerificationCache,
-    verified_clean_roots: &RefCell<BTreeSet<String>>,
+    verified_clean_roots: &RwLock<BTreeSet<String>>,
     scope: &str,
     custom: Option<&VerifierHook>,
     custom_fp: &str,
@@ -700,9 +800,7 @@ fn run_verifier(
     ) {
         Ok(res) => {
             if res.ok {
-                verified_clean_roots
-                    .borrow_mut()
-                    .insert(graph.merkle_root_hex());
+                record_verified_clean_root(verified_clean_roots, graph.merkle_root_hex());
             }
             res
         }
@@ -810,11 +908,147 @@ fn compute_sandbox_policy(
         .with_unsafe_allow_unsandboxed(unsafe_unsandboxed)
 }
 
+type PreverifiedKey = (String, String, Vec<String>, Vec<String>);
+pub(crate) type PreverifiedResults = BTreeMap<PreverifiedKey, VerificationResult>;
+
+fn preverified_key(
+    repo: &KetRepo,
+    graph: &SemanticGraph,
+    witnesses: &[Witness],
+    patches: &[CausalPatch],
+) -> PreverifiedKey {
+    (
+        repo.graph.merkle_root_hex(),
+        graph.merkle_root_hex(),
+        witnesses.iter().map(|w| w.id.clone()).collect(),
+        patches.iter().map(|p| p.id.clone()).collect(),
+    )
+}
+
+#[derive(Clone)]
+pub(crate) struct DetachedVerifier {
+    registry: Arc<LanguageRegistry>,
+    warm: Arc<WarmVerificationPool>,
+    cache: VerificationCache,
+    verified_clean_roots: Arc<RwLock<BTreeSet<String>>>,
+    scope: &'static str,
+    custom: Option<VerifierHook>,
+    custom_fp: String,
+    tests: TestPolicy,
+    policies: BTreeMap<String, CapabilityPolicy>,
+    pending_certs: BTreeMap<String, (ShortLivedCert, String)>,
+    override_allow_network: Option<bool>,
+    unsafe_unsandboxed: bool,
+}
+
+impl DetachedVerifier {
+    fn as_checks(&self) -> Checks<'_> {
+        Checks {
+            registry: &self.registry,
+            warm: &self.warm,
+            cache: &self.cache,
+            verified_clean_roots: &self.verified_clean_roots,
+            scope: self.scope,
+            custom: self.custom.as_ref(),
+            custom_fp: &self.custom_fp,
+            tests: &self.tests,
+            policies: &self.policies,
+            pending_certs: &self.pending_certs,
+            override_allow_network: self.override_allow_network,
+            unsafe_unsandboxed: self.unsafe_unsandboxed,
+        }
+    }
+}
+
+/// Prepared `ket_check` execution: either already resolved (rejection/conflicts) or ready
+/// to execute compiler/witness verification without holding workspace or file locks.
+pub(crate) enum PreparedCheck {
+    Immediate(Value),
+    NeedsVerification(Box<DetachedCheckJob>),
+}
+
+pub(crate) struct DetachedCheckJob {
+    verifier: DetachedVerifier,
+    repo: KetRepo,
+    candidate_graph: SemanticGraph,
+    targeted_witnesses: Vec<Witness>,
+    dry_patch: CausalPatch,
+    op_count: usize,
+    bound_symbols: Vec<ket_lang::BoundSymbol>,
+    auth_decision: Option<AuthDecision>,
+    structural_conflicts: Vec<ket_core::StructuralConflict>,
+    superpositions: Vec<ket_core::SuperpositionNode>,
+    causal_conflicts: Vec<ket_core::CausalConflict>,
+    resource_relink: IncrementalRelinkReport,
+}
+
+impl DetachedCheckJob {
+    pub(crate) fn execute(self) -> Value {
+        let verification = self.verifier.as_checks().verify(
+            &self.repo,
+            &self.candidate_graph,
+            &self.targeted_witnesses,
+            &[self.dry_patch],
+        );
+        let ok = verification.ok;
+        json!({
+            "ok": ok,
+            "dryRun": true,
+            "opCount": self.op_count,
+            "boundSymbols": self.bound_symbols,
+            "authDecision": self.auth_decision,
+            "structuralConflicts": self.structural_conflicts,
+            "superpositions": self.superpositions,
+            "causalConflicts": self.causal_conflicts,
+            "resourceRelink": self.resource_relink,
+            "verification": verification,
+        })
+    }
+}
+
+/// Speculative solve job executed completely outside the workspace mutex and `.ket/lock`,
+/// producing pre-verified component results that are optimistically re-validated on commit.
+pub(crate) struct SpeculativeSolveJob {
+    pub(crate) base_revision: [u8; 64],
+    pub(crate) base_frontier: String,
+    pub(crate) base_patch_counter: usize,
+    verifier: DetachedVerifier,
+    repo: KetRepo,
+}
+
+pub(crate) struct PreverifiedSolve {
+    pub(crate) base_revision: [u8; 64],
+    pub(crate) base_frontier: String,
+    pub(crate) base_patch_counter: usize,
+    pub(crate) results: PreverifiedResults,
+}
+
+impl SpeculativeSolveJob {
+    pub(crate) fn execute(mut self) -> PreverifiedSolve {
+        let checks = self.verifier.as_checks();
+        let results = RefCell::new(PreverifiedResults::new());
+        let _ = self
+            .repo
+            .solve_with_context(Some(&|repo, graph, witnesses, patches| {
+                let key = preverified_key(repo, graph, witnesses, patches);
+                let res = checks.verify(repo, graph, witnesses, patches);
+                results.borrow_mut().insert(key, res.clone());
+                res
+            }));
+        PreverifiedSolve {
+            base_revision: self.base_revision,
+            base_frontier: self.base_frontier,
+            base_patch_counter: self.base_patch_counter,
+            results: results.into_inner(),
+        }
+    }
+}
+
 struct Checks<'a> {
     registry: &'a LanguageRegistry,
     warm: &'a WarmVerificationPool,
     cache: &'a VerificationCache,
-    verified_clean_roots: &'a RefCell<BTreeSet<String>>,
+    verified_clean_roots: &'a RwLock<BTreeSet<String>>,
     scope: &'a str,
     custom: Option<&'a VerifierHook>,
     custom_fp: &'a str,
@@ -828,11 +1062,11 @@ struct Checks<'a> {
 impl Checks<'_> {
     fn is_clean(&self, graph: &SemanticGraph) -> bool {
         let root = graph.merkle_root_hex();
-        if self.verified_clean_roots.borrow().contains(&root) {
+        if contains_verified_clean_root(self.verified_clean_roots, &root) {
             return true;
         }
         if self.custom.is_none() && is_graph_typecheck_cached_clean(graph, self.cache) {
-            self.verified_clean_roots.borrow_mut().insert(root);
+            record_verified_clean_root(self.verified_clean_roots, root);
             return true;
         }
         false
@@ -1025,7 +1259,7 @@ pub struct KetWorkspaceServer {
     pub source_dir: PathBuf,
     pub store_root: PathBuf,
     pub profile: McpProfile,
-    pub registry: LanguageRegistry,
+    pub registry: Arc<LanguageRegistry>,
     pub genesis_graph: SemanticGraph,
     pub repo: KetRepo,
     pub envs: EnvironmentManager,
@@ -1047,15 +1281,23 @@ pub struct KetWorkspaceServer {
     pub external_plugins: Vec<ExternalLanguagePluginPin>,
     wake_probes: Cell<bool>,
     pub excised_patch_ids: BTreeSet<String>,
+    pub excision_records: Vec<ExcisionSyncRecord>,
     pub narrative: NarrativeLedger,
     pub metrics: MetricsTracker,
+    max_metrics_events: usize,
+    max_metrics_bytes: usize,
     pub deploy_webhook_urls: Arc<Mutex<Vec<String>>>,
     deploy_webhook_secrets: Arc<Mutex<BTreeMap<String, String>>>,
+    staged_webhook_events: Arc<Mutex<Vec<PreviewDeployEvent>>>,
+    webhook_config: WebhookConfig,
+    webhook_auto_dispatch: bool,
     inbound_deliveries: Vec<InboundDeliveryRecord>,
     consumed_action_nonces: Vec<ConsumedActionNonce>,
     webhook_max_age_secs: u64,
     persisted_actors: RefCell<BTreeSet<String>>,
     last_persisted_log: RefCell<Option<PersistedLogDigest>>,
+    log_append_state: RefCell<Option<AppendFileState>>,
+    metrics_append_state: RefCell<Option<AppendFileState>>,
     last_checkpoint: RefCell<Option<LastCheckpointState>>,
     pending_certs: BTreeMap<String, (ShortLivedCert, String)>,
     pending_cosigner_certs: BTreeMap<String, ShortLivedCert>,
@@ -1063,9 +1305,10 @@ pub struct KetWorkspaceServer {
     disk_revision: Cell<Option<[u8; 64]>>,
     patch_counter: usize,
     pub(crate) read_tracking: ReadTracking,
-    warm_verifiers: WarmVerificationPool,
+    warm_verifiers: Arc<WarmVerificationPool>,
     pub verification_cache: VerificationCache,
-    verified_clean_roots: RefCell<BTreeSet<String>>,
+    verified_clean_roots: Arc<RwLock<BTreeSet<String>>>,
+    preverified_solve: RefCell<Option<PreverifiedResults>>,
     custom_verifier: Option<VerifierHook>,
     custom_verifier_fingerprint: String,
     key_home_override: Option<PathBuf>,
@@ -1150,8 +1393,12 @@ impl KetWorkspaceServer {
         } else {
             BilingualMigrationTracker::default()
         };
-        let (metric_events, metrics_bytes) =
-            read_json_lines_with_bytes(&ket_dir.join("metrics.jsonl"))?;
+        let metrics_path = ket_dir.join("metrics.jsonl");
+        let (metric_events, metrics_bytes) = read_json_lines_with_bytes(&metrics_path)?;
+        let metrics_append_state = match metrics_bytes.as_deref() {
+            Some(bytes) => AppendFileState::from_bytes(metric_events.len(), bytes, None),
+            None => AppendFileState::empty(None),
+        };
         let metrics = MetricsTracker {
             events: metric_events,
         };
@@ -1167,7 +1414,7 @@ impl KetWorkspaceServer {
         let rev_start = Instant::now();
         let config_rev = config_bytes.as_deref().map(bytes_digest);
         let state_rev = state_bytes.as_deref().map(bytes_digest);
-        let metrics_rev = metrics_bytes.as_deref().map(bytes_digest);
+        let metrics_rev = file_tail_fingerprint(&metrics_path)?;
         let migrations_rev = migrations_bytes.as_deref().map(bytes_digest);
         timings.revision_us = elapsed_us(rev_start);
 
@@ -1221,7 +1468,7 @@ impl KetWorkspaceServer {
                             == expected_history_hash;
                     if metadata_matches {
                         let log_start = Instant::now();
-                        let opened = PatchLogStore::open_with_verified_prefix_locked(
+                        let opened = PatchLogStore::open_with_verified_prefix_state_locked(
                             log_path.clone(),
                             cache.log_byte_len,
                             &cache.log_prefix_sha512,
@@ -1231,15 +1478,22 @@ impl KetWorkspaceServer {
                             lock,
                         )?;
                         timings.log_open_and_verify_us = elapsed_us(log_start);
-                        if let Some((log, full_log_digest, total_log_bytes)) = opened {
+                        if let Some((log, log_hasher, _full_log_digest, total_log_bytes)) = opened {
                             let dag_restore_start = Instant::now();
                             let restored = cache.restore_repo_state();
                             timings.dag_restore_us += elapsed_us(dag_restore_start);
                             if let Some((dag, last_writer_by_node, registered_witnesses)) = restored
                             {
+                                let tip = log.tip_hash();
+                                let tracker = AppendFileState::from_hasher(
+                                    log.entries.len(),
+                                    total_log_bytes as u64,
+                                    log_hasher,
+                                    Some(tip),
+                                );
                                 fast_path_result = Some((
                                     log,
-                                    (total_log_bytes, full_log_digest),
+                                    tracker,
                                     dag,
                                     last_writer_by_node,
                                     registered_witnesses,
@@ -1255,9 +1509,9 @@ impl KetWorkspaceServer {
             object_store.check_latest_prefix_schema()?;
         }
 
-        let (log, log_rev, fast_dag) = if let Some((
+        let (log, log_append_state, fast_dag) = if let Some((
             log,
-            log_rev,
+            tracker,
             dag,
             last_writer_by_node,
             registered_witnesses,
@@ -1266,7 +1520,7 @@ impl KetWorkspaceServer {
             timings.used_prefix_cache = true;
             (
                 log,
-                Some(log_rev),
+                tracker,
                 Some((dag, last_writer_by_node, registered_witnesses)),
             )
         } else {
@@ -1280,13 +1534,20 @@ impl KetWorkspaceServer {
                 ));
             }
             timings.log_open_and_verify_us = elapsed_us(log_start);
-            let rev_log_start = Instant::now();
-            let log_rev = file_digest(&log_path)?;
-            timings.revision_us += elapsed_us(rev_log_start);
-            (log, log_rev, None)
+            let tracker = match file_sha512_state(&log_path)? {
+                Some((byte_len, hasher)) => AppendFileState::from_hasher(
+                    log.entries.len(),
+                    byte_len,
+                    hasher,
+                    Some(log.tip_hash()),
+                ),
+                None => AppendFileState::empty(Some(PatchLogStore::genesis_hash())),
+            };
+            (log, tracker, None)
         };
 
         let rev_combine_start = Instant::now();
+        let log_rev = file_tail_fingerprint(&log_path)?;
         let disk_rev = combine_revision(&[
             config_rev,
             log_rev,
@@ -1296,18 +1557,25 @@ impl KetWorkspaceServer {
         ]);
         timings.revision_us += elapsed_us(rev_combine_start);
 
+        let registry = Arc::new(registry);
         let repo = KetRepo::new(genesis_graph.clone(), vec![]);
         let genesis_graph_for_cp = genesis_graph.clone();
         let mut envs = EnvironmentManager::new(genesis_graph.clone());
         let webhook_urls = Arc::new(Mutex::new(Vec::new()));
         let webhook_secrets = Arc::new(Mutex::new(BTreeMap::new()));
-        envs.register_deploy_hook(Box::new(HttpPreviewWebhookHook::new(
-            webhook_urls.clone(),
-            webhook_secrets.clone(),
+        let staged_webhook_events = Arc::new(Mutex::new(Vec::new()));
+        envs.register_deploy_hook(Box::new(StagingPreviewWebhookHook::new(
+            staged_webhook_events.clone(),
         )));
 
         let verification_cache =
             VerificationCache::open(ket_dir.join("cache"), VerificationCacheConfig::default());
+        let last_persisted_log = (log_append_state.byte_len > 0).then(|| PersistedLogDigest {
+            entry_count: log_append_state.entry_count,
+            byte_len: usize::try_from(log_append_state.byte_len).unwrap_or(usize::MAX),
+            raw_sha512: log_append_state.sha512_hex.clone(),
+            tip_hash: log.tip_hash(),
+        });
         let mut server = Self {
             source_dir,
             store_root,
@@ -1334,10 +1602,16 @@ impl KetWorkspaceServer {
             external_plugins: Vec::new(),
             wake_probes: Cell::new(false),
             excised_patch_ids: BTreeSet::new(),
+            excision_records: Vec::new(),
             narrative: NarrativeLedger::default(),
             metrics,
+            max_metrics_events: DEFAULT_MAX_METRICS_EVENTS,
+            max_metrics_bytes: DEFAULT_MAX_METRICS_BYTES,
             deploy_webhook_urls: webhook_urls,
             deploy_webhook_secrets: webhook_secrets,
+            staged_webhook_events,
+            webhook_config: WebhookConfig::default(),
+            webhook_auto_dispatch: true,
             inbound_deliveries: Vec::new(),
             consumed_action_nonces: Vec::new(),
             webhook_max_age_secs: std::env::var("KET_WEBHOOK_MAX_AGE_SECONDS")
@@ -1346,7 +1620,9 @@ impl KetWorkspaceServer {
                 .filter(|&v| v > 0)
                 .unwrap_or(DEFAULT_WEBHOOK_MAX_AGE_SECS),
             persisted_actors: RefCell::default(),
-            last_persisted_log: RefCell::default(),
+            last_persisted_log: RefCell::new(last_persisted_log),
+            log_append_state: RefCell::new(Some(log_append_state)),
+            metrics_append_state: RefCell::new(Some(metrics_append_state)),
             last_checkpoint: RefCell::new(Some(LastCheckpointState {
                 graph: genesis_graph_for_cp,
                 label: "genesis".to_string(),
@@ -1358,9 +1634,10 @@ impl KetWorkspaceServer {
             disk_revision: Cell::new(Some(disk_rev)),
             patch_counter: 0,
             read_tracking: ReadTracking::default(),
-            warm_verifiers: WarmVerificationPool::new(),
+            warm_verifiers: Arc::new(WarmVerificationPool::new()),
             verification_cache,
-            verified_clean_roots: RefCell::default(),
+            verified_clean_roots: Arc::new(RwLock::new(BTreeSet::new())),
+            preverified_solve: RefCell::new(None),
             custom_verifier: None,
             custom_verifier_fingerprint: "custom-verifier-v1".to_string(),
             key_home_override: None,
@@ -1429,6 +1706,15 @@ impl KetWorkspaceServer {
         timings.suffix_replay_us = elapsed_us(replay_start);
         timings.total_us = elapsed_us(total_start);
         server.startup_timings = timings;
+        if server.webhook_auto_dispatch
+            && load_webhook_outbox(&ket_dir).is_ok_and(|ob| ob.pending_count() > 0)
+        {
+            spawn_outbox_flush(
+                ket_dir,
+                server.deploy_webhook_secrets.clone(),
+                server.webhook_config.clone(),
+            );
+        }
 
         Ok(server)
     }
@@ -1492,6 +1778,710 @@ impl KetWorkspaceServer {
         self.webhook_max_age_secs = seconds.max(1);
     }
 
+    /// Configure outbound preview webhook timeouts, retry attempts, and outbox backoff.
+    pub const fn set_webhook_config(&mut self, config: WebhookConfig) {
+        self.webhook_config = config;
+    }
+
+    /// Enable or disable automatic background dispatch of durable outbox entries after commit.
+    pub const fn set_webhook_auto_dispatch(&mut self, enabled: bool) {
+        self.webhook_auto_dispatch = enabled;
+    }
+
+    /// Configure bounded retention limits for `.ket/metrics.jsonl` rotation.
+    pub const fn set_metrics_limits(&mut self, max_events: usize, max_bytes: usize) {
+        self.max_metrics_events = if max_events == 0 { 1 } else { max_events };
+        self.max_metrics_bytes = if max_bytes < 128 { 128 } else { max_bytes };
+    }
+
+    /// Inspect the durable webhook outbox persisted in `.ket/webhook_outbox.json`.
+    pub fn webhook_outbox(&self) -> Result<WebhookOutbox, String> {
+        load_webhook_outbox(&self.store_root.join(".ket"))
+    }
+
+    /// Synchronously flush all currently due pending webhook outbox entries.
+    pub fn flush_webhook_outbox(&self) -> Result<WebhookFlushReport, String> {
+        let secrets = self
+            .deploy_webhook_secrets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        flush_webhook_outbox(
+            &self.store_root.join(".ket"),
+            &secrets,
+            &self.webhook_config,
+            false,
+        )
+    }
+
+    /// Synchronously flush all pending webhook outbox entries regardless of backoff timestamps.
+    pub fn flush_webhook_outbox_force(&self) -> Result<WebhookFlushReport, String> {
+        let secrets = self
+            .deploy_webhook_secrets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        flush_webhook_outbox(
+            &self.store_root.join(".ket"),
+            &secrets,
+            &self.webhook_config,
+            true,
+        )
+    }
+
+    pub(crate) fn spawn_due_webhook_flush(&self) {
+        if !self.webhook_auto_dispatch {
+            return;
+        }
+        let ket_dir = self.store_root.join(".ket");
+        if load_webhook_outbox(&ket_dir).is_ok_and(|ob| ob.pending_count() > 0) {
+            spawn_outbox_flush(
+                ket_dir,
+                self.deploy_webhook_secrets.clone(),
+                self.webhook_config.clone(),
+            );
+        }
+    }
+
+    pub(crate) fn invalidate_disk_revision(&self) {
+        self.disk_revision.set(None);
+    }
+
+    fn detached_verifier(
+        &self,
+        scope: &'static str,
+        override_allow_network: Option<bool>,
+        extra_pending_cert: Option<(String, ShortLivedCert, String)>,
+    ) -> DetachedVerifier {
+        let mut pending_certs = self.pending_certs.clone();
+        if let Some((pid, cert, env)) = extra_pending_cert {
+            pending_certs.insert(pid, (cert, env));
+        }
+        DetachedVerifier {
+            registry: Arc::clone(&self.registry),
+            warm: Arc::clone(&self.warm_verifiers),
+            cache: self.verification_cache.clone(),
+            verified_clean_roots: Arc::clone(&self.verified_clean_roots),
+            scope,
+            custom: self.custom_verifier.clone(),
+            custom_fp: self.custom_verifier_fingerprint.clone(),
+            tests: self.tests.clone(),
+            policies: self.policies.clone(),
+            pending_certs,
+            override_allow_network,
+            unsafe_unsandboxed: self.unsafe_unsandboxed_witnesses,
+        }
+    }
+
+    pub(crate) fn matches_preverified(&self, preverified: &PreverifiedSolve) -> bool {
+        self.disk_revision.get() == Some(preverified.base_revision)
+            && self.repo.frontier_id() == preverified.base_frontier
+            && self.patch_counter == preverified.base_patch_counter
+    }
+
+    pub(crate) fn with_preverified_results<T>(
+        &mut self,
+        results: PreverifiedResults,
+        operation: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.preverified_solve.replace(Some(results));
+        let outcome = operation(self);
+        self.preverified_solve.replace(None);
+        outcome
+    }
+
+    fn clone_speculative_repo_without_stale_pending(&self) -> KetRepo {
+        let mut cloned = self.repo.clone();
+        cloned
+            .pending_patches
+            .retain(|patch| self.validate_pending_patch_authority(patch).is_ok());
+        cloned
+    }
+
+    /// Prepare a dry-run `ket_check` under the workspace lock, returning either an immediate
+    /// response or a [`DetachedCheckJob`] that executes compiler/witness checks without locks.
+    pub(crate) fn prepare_check_locked(&mut self, args: &Value) -> Result<PreparedCheck, String> {
+        let actor_id = args["actorId"].as_str().unwrap_or("agent").to_string();
+        let target_node_id = args["nodeId"]
+            .as_str()
+            .or_else(|| args["symbol"].as_str())
+            .and_then(|s| self.resolve_symbol_alias(s));
+        let module = args["module"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| {
+                target_node_id
+                    .as_deref()
+                    .and_then(|id| self.repo.graph.get_node(id))
+                    .map(|n| n.module.clone())
+            })
+            .ok_or_else(|| "ket_check requires module or existing symbol/nodeId".to_string())?;
+        let code = args["code"]
+            .as_str()
+            .ok_or_else(|| "ket_check requires code".to_string())?
+            .to_string();
+        let env = args["targetEnv"].as_str().unwrap_or("dev");
+        let lang = target_node_id
+            .as_deref()
+            .and_then(|id| self.repo.graph.get_node(id))
+            .map_or_else(
+                || args["language"].as_str().unwrap_or("ts").to_string(),
+                |n| n.language.clone(),
+            );
+        let bound = if lang == "asset" {
+            Self::bind_asset_edit(&self.repo.graph, target_node_id.as_deref(), &module, &code)?
+        } else {
+            let adapter = self.registry.get_adapter(&lang)?;
+            adapter.bind_edit(
+                &self.repo.graph,
+                &LanguageBindRequest {
+                    module,
+                    code,
+                    target_node_id,
+                    behavior_tags: vec![],
+                },
+            )?
+        };
+        let extra_witnesses = parse_witnesses_arg(args)?;
+        let removed_witnesses: Vec<String> =
+            if let Some(arr) = args["removedWitnesses"].as_array() {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        let mut dry_patch = CausalPatch {
+            id: "__ket_check_dry_run__".to_string(),
+            author: actor_id.clone(),
+            intent: "dry_run_check".to_string(),
+            goal_id: None,
+            base_frontier: self.repo.frontier_id(),
+            parents: self.repo.tip_patch_ids_at(&self.repo.frontier_id()),
+            assumes: bound.assumes,
+            mutates: bound.ops.clone(),
+            witnesses: extra_witnesses,
+            principal: Some(Principal {
+                actor_id: actor_id.clone(),
+                actor_type: if self.human_actors.contains(&actor_id) {
+                    ActorType::Human
+                } else {
+                    ActorType::Agent
+                },
+                delegated_by: "ket-operator".to_string(),
+                session_id: None,
+            }),
+            signature: None,
+            read_deps: vec![],
+            removed_witnesses,
+            co_signed: false,
+            authorization: None,
+        };
+        self.validate_patch_paths(&dry_patch)?;
+        let (_, policy) = match self.actor_credentials(&actor_id, args) {
+            Ok(credentials) => credentials,
+            Err(mut rejection) => {
+                rejection["dryRun"] = json!(true);
+                return Ok(PreparedCheck::Immediate(rejection));
+            }
+        };
+        if let Err(reason) = self.bind_landing_authorization(
+            &policy,
+            &mut dry_patch,
+            env,
+            "immediate",
+            args,
+            false,
+        ) {
+            return Ok(PreparedCheck::Immediate(json!({
+                "ok": false,
+                "dryRun": true,
+                "reason": reason,
+            })));
+        }
+        let auth_decision = Some(policy.authorize(self, &dry_patch, env));
+        if let Some(ref dec) = auth_decision {
+            if *dec != AuthDecision::Allowed {
+                return Ok(PreparedCheck::Immediate(json!({
+                    "ok": false,
+                    "dryRun": true,
+                    "opCount": bound.ops.len(),
+                    "boundSymbols": bound.bound_symbols,
+                    "authDecision": dec,
+                })));
+            }
+        }
+        if !self.envs.environments.contains_key(env) {
+            return Err(format!("Unknown environment: {env}"));
+        }
+        let mut dry_res = apply_patch_set(&self.repo.graph, std::slice::from_ref(&dry_patch));
+        let touched_ids: BTreeSet<NodeId> = dry_patch
+            .mutates
+            .iter()
+            .map(|op| op.target_node_id().to_string())
+            .collect();
+        let resource_relink = self
+            .registry
+            .relink_incremental(&mut dry_res.graph, &touched_ids)?;
+        let stale_conflicts = dry_res
+            .graph
+            .collect_stale_assumption_conflicts(std::slice::from_ref(&dry_patch.id));
+        dry_res.causal_conflicts.extend(stale_conflicts);
+        let has_conflicts = !dry_res.structural_conflicts.is_empty()
+            || !dry_res.superpositions.is_empty()
+            || !dry_res.causal_conflicts.is_empty();
+        if has_conflicts {
+            return Ok(PreparedCheck::Immediate(json!({
+                "ok": false,
+                "dryRun": true,
+                "opCount": bound.ops.len(),
+                "boundSymbols": bound.bound_symbols,
+                "authDecision": auth_decision,
+                "structuralConflicts": dry_res.structural_conflicts,
+                "superpositions": dry_res.superpositions,
+                "causalConflicts": dry_res.causal_conflicts,
+                "resourceRelink": resource_relink,
+                "verification": Value::Null,
+            })));
+        }
+        let targeted_witnesses = self
+            .repo
+            .select_witnesses_for_patches(&dry_res.graph, std::slice::from_ref(&dry_patch));
+        let verifier = self.detached_verifier(
+            "repo",
+            Some(policy.policy.allow_new_network_effect),
+            None,
+        );
+        Ok(PreparedCheck::NeedsVerification(Box::new(DetachedCheckJob {
+            verifier,
+            repo: self.repo.clone(),
+            candidate_graph: dry_res.graph,
+            targeted_witnesses,
+            dry_patch,
+            op_count: bound.ops.len(),
+            bound_symbols: bound.bound_symbols,
+            auth_decision,
+            structural_conflicts: dry_res.structural_conflicts,
+            superpositions: dry_res.superpositions,
+            causal_conflicts: dry_res.causal_conflicts,
+            resource_relink,
+        })))
+    }
+
+    /// Build a speculative solve job for slow verification tools (`ket_land`, `ket_edit`,
+    /// `ket_solve`, `ket_resolve`, `ket_resolve_superposition`) so compiler/witness checks run
+    /// outside both `Mutex<KetWorkspaceServer>` and `.ket/lock`. Returns `None` when the
+    /// tool does not need detached verification or fails pre-checks (which then run inline).
+    pub(crate) fn prepare_speculative_tool_locked(
+        &self,
+        name: &str,
+        args: &Value,
+    ) -> Option<SpeculativeSolveJob> {
+        let base_revision = self.disk_revision.get()?;
+        if args["prepareOnly"].as_bool() == Some(true) {
+            return None;
+        }
+        match name {
+            "ket_edit" | "ket_land" => {
+                let solve_mode = args["solveMode"].as_str().unwrap_or_else(|| {
+                    if args["solve"].as_bool() == Some(false) {
+                        "queue"
+                    } else {
+                        "immediate"
+                    }
+                });
+                if solve_mode != "immediate" {
+                    return None;
+                }
+                let actor_id = args["actorId"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(String::from)?;
+                let (key, effective_policy) =
+                    self.resolve_actor_authority(&actor_id, &args["cert"]).ok()?;
+                let target_node_id = args["nodeId"]
+                    .as_str()
+                    .or_else(|| args["symbol"].as_str())
+                    .and_then(|s| self.resolve_symbol_alias(s));
+                let module = args["module"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .or_else(|| {
+                        target_node_id
+                            .as_deref()
+                            .and_then(|id| self.repo.graph.get_node(id))
+                            .map(|n| n.module.clone())
+                    })?;
+                let code = args["code"].as_str().map(String::from)?;
+                let target_env = args["targetEnv"].as_str().unwrap_or("dev");
+                if !self.envs.environments.contains_key(target_env) {
+                    return None;
+                }
+                let lang = target_node_id
+                    .as_deref()
+                    .and_then(|id| self.repo.graph.get_node(id))
+                    .map_or_else(
+                        || args["language"].as_str().unwrap_or("ts").to_string(),
+                        |n| n.language.clone(),
+                    );
+                let actor_reads = self.read_tracking.for_actor(&actor_id);
+                let effective_base_frontier = args["baseFrontier"]
+                    .as_str()
+                    .map(String::from)
+                    .or_else(|| {
+                        target_node_id
+                            .as_deref()
+                            .and_then(|nid| actor_reads.get(nid).cloned())
+                    })
+                    .unwrap_or_else(|| self.repo.frontier_id());
+                let bind_graph = self
+                    .repo
+                    .graph_at_frontier(&effective_base_frontier)
+                    .unwrap_or(&self.repo.graph)
+                    .clone();
+                let parents = parse_explicit_parents(args)
+                    .map(|opt| {
+                        opt.unwrap_or_else(|| self.repo.tip_patch_ids_at(&effective_base_frontier))
+                    })
+                    .ok()?;
+                let bound = if lang == "asset" {
+                    Self::bind_asset_edit(
+                        &bind_graph,
+                        target_node_id.as_deref(),
+                        &module,
+                        &code,
+                    )
+                    .ok()?
+                } else {
+                    let adapter = self.registry.get_adapter(&lang).ok()?;
+                    adapter
+                        .bind_edit(
+                            &bind_graph,
+                            &LanguageBindRequest {
+                                module,
+                                code,
+                                target_node_id,
+                                behavior_tags: vec![],
+                            },
+                        )
+                        .ok()?
+                };
+                let patch_id = format!("p_{}_{}", self.patch_counter + 1, actor_id);
+                let read_deps: Vec<NodeId> = actor_reads.into_keys().collect();
+                let removed_witnesses: Vec<String> =
+                    if let Some(arr) = args["removedWitnesses"].as_array() {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                let witnesses = parse_witnesses_arg(args).ok()?;
+                let mut patch = CausalPatch {
+                    id: patch_id.clone(),
+                    author: actor_id.clone(),
+                    intent: args["intent"]
+                        .as_str()
+                        .unwrap_or("Semantic edit")
+                        .to_string(),
+                    goal_id: args["goalId"].as_str().map(String::from),
+                    base_frontier: effective_base_frontier,
+                    parents,
+                    assumes: bound.assumes,
+                    mutates: bound.ops,
+                    witnesses,
+                    principal: Some(Principal {
+                        actor_id: actor_id.clone(),
+                        actor_type: if self.human_actors.contains(&actor_id) {
+                            ActorType::Human
+                        } else {
+                            ActorType::Agent
+                        },
+                        delegated_by: "ket-operator".to_string(),
+                        session_id: None,
+                    }),
+                    signature: args["clientSignature"].as_str().map(String::from),
+                    read_deps,
+                    removed_witnesses,
+                    co_signed: false,
+                    authorization: None,
+                };
+                if self.validate_patch_paths(&patch).is_err()
+                    || self.validate_causal_parents(&patch).is_err()
+                {
+                    return None;
+                }
+                if self
+                    .bind_landing_authorization(
+                        &effective_policy,
+                        &mut patch,
+                        target_env,
+                        solve_mode,
+                        args,
+                        false,
+                    )
+                    .is_err()
+                {
+                    return None;
+                }
+                if self
+                    .envs
+                    .environments
+                    .get(target_env)
+                    .is_some_and(|e| e.require_approval)
+                    && !patch.co_signed
+                {
+                    return None;
+                }
+                if effective_policy.authorize(self, &patch, target_env) != AuthDecision::Allowed {
+                    return None;
+                }
+                if !verify_patch_signature(&patch, &key) {
+                    return None;
+                }
+                let extra_cert = effective_policy
+                    .cert
+                    .clone()
+                    .map(|c| (patch_id, c, target_env.to_string()));
+                let mut speculative_repo = self.clone_speculative_repo_without_stale_pending();
+                speculative_repo.submit_patch(patch);
+                Some(SpeculativeSolveJob {
+                    base_revision,
+                    base_frontier: self.repo.frontier_id(),
+                    base_patch_counter: self.patch_counter,
+                    verifier: self.detached_verifier("repo", None, extra_cert),
+                    repo: speculative_repo,
+                })
+            }
+            "ket_solve" => {
+                let actor_id = args["actorId"]
+                    .as_str()
+                    .or_else(|| args["requesterId"].as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())?;
+                let (kp, _) = self.resolve_actor_authority(actor_id, &args["cert"]).ok()?;
+                let sig = args["signature"]
+                    .as_str()
+                    .or_else(|| args["clientSignature"].as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())?;
+                let nonce = args["nonce"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())?;
+                let timestamp = args["timestamp"].as_u64()?;
+                let payload = canonical_rpc_action_payload(
+                    "ket_solve",
+                    &self.workspace_id(),
+                    &self.repo.frontier_id(),
+                    actor_id,
+                    &json!({}),
+                    nonce,
+                    timestamp,
+                )
+                .ok()?;
+                if !kp.verify_bytes(&payload, sig) {
+                    return None;
+                }
+                let speculative_repo = self.clone_speculative_repo_without_stale_pending();
+                if speculative_repo.pending_patches.is_empty() {
+                    return None;
+                }
+                Some(SpeculativeSolveJob {
+                    base_revision,
+                    base_frontier: self.repo.frontier_id(),
+                    base_patch_counter: self.patch_counter,
+                    verifier: self.detached_verifier("repo", None, None),
+                    repo: speculative_repo,
+                })
+            }
+            "ket_resolve" | "ket_resolve_superposition" => {
+                let synth_actor = args["actorId"].as_str().filter(|id| !id.is_empty())?;
+                let (key, policy) = self
+                    .resolve_actor_authority(synth_actor, &args["cert"])
+                    .ok()?;
+                let node_id = args["nodeId"]
+                    .as_str()
+                    .or_else(|| args["symbol"].as_str())
+                    .and_then(|s| self.resolve_symbol_alias(s))?;
+                let code = args["code"].as_str().map(String::from)?;
+                let sup = self
+                    .repo
+                    .active_superpositions
+                    .iter()
+                    .find(|s| s.node_id == node_id)
+                    .cloned()?;
+                let adapter = self.registry.get_adapter(&sup.base.language).ok()?;
+                let bound = adapter
+                    .bind_edit(
+                        &self.repo.graph,
+                        &LanguageBindRequest {
+                            module: sup.base.module.clone(),
+                            code,
+                            target_node_id: Some(node_id.clone()),
+                            behavior_tags: vec![],
+                        },
+                    )
+                    .ok()?;
+                let (unified_body, unified_edges, unified_contract, unified_symbol_spans) =
+                    bound.ops.iter().find_map(|op| match op {
+                        GraphOp::MutateBody {
+                            new_body,
+                            new_edges,
+                            new_symbol_spans,
+                            ..
+                        } => Some((
+                            new_body.clone(),
+                            new_edges.clone(),
+                            sup.base.contract.clone(),
+                            new_symbol_spans.clone(),
+                        )),
+                        GraphOp::ChangeContract {
+                            new_contract,
+                            new_body,
+                            new_edges,
+                            new_symbol_spans,
+                            ..
+                        } => Some((
+                            new_body.clone(),
+                            new_edges.clone(),
+                            new_contract.clone(),
+                            new_symbol_spans.clone(),
+                        )),
+                        _ => None,
+                    })?;
+                let synth_id = format!("p_synth_{}", self.patch_counter + 1);
+                let supersedes: Vec<String> =
+                    sup.variants.iter().map(|v| v.patch_id.clone()).collect();
+                let parents = parse_explicit_parents(args)
+                    .map(|opt| opt.unwrap_or_else(|| supersedes.clone()))
+                    .ok()?;
+                if parents != supersedes {
+                    return None;
+                }
+                let mut synth_patch = CausalPatch {
+                    id: synth_id.clone(),
+                    author: synth_actor.to_string(),
+                    intent: args["rationale"]
+                        .as_str()
+                        .unwrap_or("Synthesize superposition")
+                        .to_string(),
+                    goal_id: None,
+                    base_frontier: self.repo.frontier_id(),
+                    parents,
+                    assumes: bound.assumes,
+                    mutates: vec![GraphOp::ResolveSuperposition {
+                        node_id,
+                        unified_contract,
+                        unified_body,
+                        unified_edges,
+                        supersedes,
+                        unified_symbol_spans,
+                    }],
+                    witnesses: vec![],
+                    principal: Some(Principal {
+                        actor_id: synth_actor.to_string(),
+                        actor_type: ActorType::Synthesizer,
+                        delegated_by: "ket-operator".to_string(),
+                        session_id: None,
+                    }),
+                    signature: args["clientSignature"].as_str().map(String::from),
+                    read_deps: vec![],
+                    removed_witnesses: vec![],
+                    co_signed: false,
+                    authorization: None,
+                };
+                if self.validate_patch_paths(&synth_patch).is_err()
+                    || self.validate_causal_parents(&synth_patch).is_err()
+                    || self
+                        .bind_landing_authorization(
+                            &policy,
+                            &mut synth_patch,
+                            "dev",
+                            "immediate",
+                            args,
+                            false,
+                        )
+                        .is_err()
+                    || policy.authorize(self, &synth_patch, "dev") != AuthDecision::Allowed
+                    || !verify_patch_signature(&synth_patch, &key)
+                {
+                    return None;
+                }
+                let extra_cert = policy
+                    .cert
+                    .clone()
+                    .map(|c| (synth_id, c, "dev".to_string()));
+                let mut speculative_repo = self.clone_speculative_repo_without_stale_pending();
+                speculative_repo.submit_patch(synth_patch);
+                Some(SpeculativeSolveJob {
+                    base_revision,
+                    base_frontier: self.repo.frontier_id(),
+                    base_patch_counter: self.patch_counter,
+                    verifier: self.detached_verifier("repo", None, extra_cert),
+                    repo: speculative_repo,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Build a speculative solve job for `/api/lens/land` so lens verification runs without locks.
+    pub(crate) fn prepare_speculative_lens_locked(
+        &self,
+        patch: &CausalPatch,
+    ) -> Option<SpeculativeSolveJob> {
+        let base_revision = self.disk_revision.get()?;
+        if patch.mutates.is_empty() {
+            return None;
+        }
+        let (key, eff) = self
+            .resolve_actor_authority(&patch.author, &Value::Null)
+            .ok()?;
+        if !eff.policy.can_land_lens {
+            return None;
+        }
+        let mut expected = self
+            .lens_patch(
+                &patch.author,
+                &patch.intent,
+                patch.base_frontier.clone(),
+                patch.assumes.clone(),
+                patch.mutates.clone(),
+            )
+            .ok()?;
+        if patch.id != expected.id
+            || patch.parents != expected.parents
+            || !verify_patch_signature(patch, &key)
+        {
+            return None;
+        }
+        expected.signature.clone_from(&patch.signature);
+        if expected != *patch
+            || self.validate_patch_paths(patch).is_err()
+            || self.validate_causal_parents(patch).is_err()
+            || self.verify_lens_effect_edges(patch).is_err()
+            || self.check_pending_authorization(patch).is_err()
+            || eff.authorize(self, patch, "dev") != AuthDecision::Allowed
+        {
+            return None;
+        }
+        let mut speculative_repo = self.clone_speculative_repo_without_stale_pending();
+        speculative_repo.submit_patch(patch.clone());
+        Some(SpeculativeSolveJob {
+            base_revision,
+            base_frontier: self.repo.frontier_id(),
+            base_patch_counter: self.patch_counter,
+            verifier: self.detached_verifier("repo", None, None),
+            repo: speculative_repo,
+        })
+    }
+
     pub fn set_custom_verifier(&mut self, verifier: Option<CustomVerifierFn>) {
         self.custom_verifier = verifier.map(VerifierHook);
     }
@@ -1502,13 +2492,13 @@ impl KetWorkspaceServer {
 
     fn is_graph_known_clean(&self, graph: &SemanticGraph) -> bool {
         let root = graph.merkle_root_hex();
-        if self.verified_clean_roots.borrow().contains(&root) {
+        if contains_verified_clean_root(&self.verified_clean_roots, &root) {
             return true;
         }
         if self.custom_verifier.is_none()
             && is_graph_typecheck_cached_clean(graph, &self.verification_cache)
         {
-            self.verified_clean_roots.borrow_mut().insert(root);
+            record_verified_clean_root(&self.verified_clean_roots, root);
             return true;
         }
         false
@@ -1708,9 +2698,10 @@ impl KetWorkspaceServer {
             }
         }
         if result.ok {
-            self.verified_clean_roots
-                .borrow_mut()
-                .insert(candidate_graph.merkle_root_hex());
+            record_verified_clean_root(
+                &self.verified_clean_roots,
+                candidate_graph.merkle_root_hex(),
+            );
         }
         Ok(result)
     }
@@ -1797,9 +2788,16 @@ impl KetWorkspaceServer {
             override_allow_network: None,
             unsafe_unsandboxed: self.unsafe_unsandboxed_witnesses,
         };
+        let preverified = self.preverified_solve.borrow().clone();
         let mut report = self
             .repo
             .solve_with_context(Some(&|repo, graph, witnesses, patches| {
+                if let Some(ref map) = preverified {
+                    let key = preverified_key(repo, graph, witnesses, patches);
+                    if let Some(res) = map.get(&key) {
+                        return res.clone();
+                    }
+                }
                 checks.verify(repo, graph, witnesses, patches)
             }));
         if !report.advanced_patch_ids.is_empty() {
@@ -2425,7 +3423,10 @@ impl KetWorkspaceServer {
 
     pub fn add_deploy_webhook(&mut self, url: impl Into<String>) {
         let u = url.into();
-        let mut list = self.deploy_webhook_urls.lock().unwrap();
+        let mut list = self
+            .deploy_webhook_urls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !list.contains(&u) {
             list.push(u);
         }
@@ -2442,7 +3443,10 @@ impl KetWorkspaceServer {
         self.add_deploy_webhook(u.clone());
         let s = secret.into();
         if !s.is_empty() {
-            self.deploy_webhook_secrets.lock().unwrap().insert(u, s);
+            self.deploy_webhook_secrets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(u, s);
         }
     }
 
@@ -2909,16 +3913,30 @@ impl KetWorkspaceServer {
                     }
                 }
             }
-            for url in self.deploy_webhook_urls.lock().unwrap().iter() {
+            for url in self
+                .deploy_webhook_urls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+            {
                 fresh.add_deploy_webhook(url);
             }
-            for (url, secret) in self.deploy_webhook_secrets.lock().unwrap().iter() {
+            for (url, secret) in self
+                .deploy_webhook_secrets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+            {
                 fresh.add_deploy_webhook_with_secret(url, secret);
             }
             fresh.webhook_max_age_secs = self.webhook_max_age_secs;
-            fresh.warm_verifiers = std::mem::take(&mut self.warm_verifiers);
+            fresh.webhook_config = self.webhook_config.clone();
+            fresh.webhook_auto_dispatch = self.webhook_auto_dispatch;
+            fresh.max_metrics_events = self.max_metrics_events;
+            fresh.max_metrics_bytes = self.max_metrics_bytes;
+            fresh.warm_verifiers = Arc::clone(&self.warm_verifiers);
             fresh.verification_cache = self.verification_cache.clone();
-            fresh.verified_clean_roots = std::mem::take(&mut self.verified_clean_roots);
+            fresh.verified_clean_roots = Arc::clone(&self.verified_clean_roots);
             fresh.custom_verifier = self.custom_verifier.take();
             fresh
                 .custom_verifier_fingerprint
@@ -2941,6 +3959,65 @@ impl KetWorkspaceServer {
         operation(self)
     }
 
+    fn clear_staged_webhooks(&self) {
+        self.staged_webhook_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
+    fn enforce_metrics_bounds(&mut self) {
+        if self.metrics.events.is_empty() {
+            return;
+        }
+        let max_events = self.max_metrics_events.max(1);
+        let max_bytes = self.max_metrics_bytes.max(128);
+        let estimated_exceeds_bytes = self
+            .metrics_append_state
+            .borrow()
+            .as_ref()
+            .is_some_and(|st| {
+                let added = self.metrics.events.len().saturating_sub(st.entry_count);
+                st.byte_len.saturating_add((added as u64).saturating_mul(64)) > max_bytes as u64
+            });
+        if self.metrics.events.len() <= max_events && !estimated_exceeds_bytes {
+            return;
+        }
+        let target_events = if max_events <= 2 {
+            max_events
+        } else {
+            (max_events * 3 / 4).max(1)
+        };
+        let target_bytes = (max_bytes * 3 / 4).max(128);
+
+        let mut encoded_lens = Vec::with_capacity(self.metrics.events.len());
+        let mut total_bytes = 0usize;
+        for ev in &self.metrics.events {
+            let line_len = schema::encode(ev).map_or(0, |s| s.len() + 1);
+            encoded_lens.push(line_len);
+            total_bytes = total_bytes.saturating_add(line_len);
+        }
+        if self.metrics.events.len() <= max_events && total_bytes <= max_bytes {
+            return;
+        }
+        let mut keep_start = self.metrics.events.len().saturating_sub(1);
+        let mut kept_bytes = encoded_lens[keep_start];
+        let mut kept_count = 1usize;
+        while keep_start > 0 && kept_count < target_events {
+            let next_len = encoded_lens[keep_start - 1];
+            if kept_bytes.saturating_add(next_len) > target_bytes {
+                break;
+            }
+            keep_start -= 1;
+            kept_bytes = kept_bytes.saturating_add(next_len);
+            kept_count += 1;
+        }
+        if keep_start > 0 {
+            self.metrics.events.drain(0..keep_start);
+            self.metrics_append_state.replace(None);
+        }
+    }
+
     /// Invalidate the cached revision until publication finishes. On any error
     /// the next request reloads the last durable state.
     pub(crate) fn mutate<T>(
@@ -2950,9 +4027,20 @@ impl KetWorkspaceServer {
     ) -> Result<T, String> {
         let _lock = self.lock_current()?;
         let before = self.log.entries.len();
+        self.clear_staged_webhooks();
         self.disk_revision.set(None);
-        let value = operation(self)?;
-        self.persist_metadata()?;
+        let value = match operation(self) {
+            Ok(v) => v,
+            Err(err) => {
+                self.clear_staged_webhooks();
+                return Err(err);
+            }
+        };
+        self.enforce_metrics_bounds();
+        if let Err(err) = self.persist_metadata() {
+            self.clear_staged_webhooks();
+            return Err(err);
+        }
         if checkpoint || self.log.entries.len() > before + 1 {
             self.persist_checkpoint()?;
         }
@@ -2990,6 +4078,11 @@ impl KetWorkspaceServer {
         for (aid, kp) in &self.keys.keys {
             public_keys.insert(aid.clone(), kp.public_key_b64.clone());
         }
+        let webhook_urls = self
+            .deploy_webhook_urls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let mut cfg = PersistedKetConfig {
             version: 1,
             domain: "ket.local".to_string(),
@@ -2997,11 +4090,15 @@ impl KetWorkspaceServer {
             public_keys,
             human_actors: self.human_actors.clone(),
             access: self.access.clone(),
-            trusted_ca_keys: self.trusted_cas.iter().map(|(id, k)| (id.clone(), k.public_key_b64.clone())).collect(),
+            trusted_ca_keys: self
+                .trusted_cas
+                .iter()
+                .map(|(id, k)| (id.clone(), k.public_key_b64.clone()))
+                .collect(),
             revoked_cert_ids: self.revoked_cert_ids.clone(),
             signed_crls: self.signed_crls.clone(),
             release_trust_roots: self.release_trust_roots.clone(),
-            deploy_webhook_urls: self.deploy_webhook_urls.lock().unwrap().clone(),
+            deploy_webhook_urls: webhook_urls.clone(),
             tests: self.tests.clone(),
             key_id: self.key_id.clone(),
             policy_model_version: 1,
@@ -3027,6 +4124,7 @@ impl KetWorkspaceServer {
             conflicts: self.repo.active_causal_conflicts.clone(),
             inbound_deliveries: self.inbound_deliveries.clone(),
             consumed_action_nonces: self.consumed_action_nonces.clone(),
+            excision_records: self.excision_records.clone(),
             trust_anchor_mac: None,
         };
         if let Some(trust_key) = identity::load_trust_anchor_key(
@@ -3040,11 +4138,116 @@ impl KetWorkspaceServer {
             cfg.trust_anchor_mac = Some(cfg_mac);
             state.trust_anchor_mac = Some(state_mac);
         }
-        let mut metrics = String::new();
-        for ev in &self.metrics.events {
-            metrics.push_str(&schema::encode(ev)?);
-            metrics.push('\n');
-        }
+
+        let log_tip = self.log.tip_hash();
+        let log_count = self.log.entries.len();
+        let log_path = ket_dir.join("log.jsonl");
+        let existing_log_len = fs::metadata(&log_path).ok().map(|m| m.len());
+        let (log_update, next_log_state) = {
+            let prev = self.log_append_state.borrow().clone();
+            let can_append = prev.as_ref().is_some_and(|st| {
+                let disk_matches = match existing_log_len {
+                    Some(disk_len) => disk_len == st.byte_len,
+                    None => st.byte_len == 0,
+                };
+                disk_matches
+                    && log_count >= st.entry_count
+                    && self
+                        .log
+                        .entry_hash_at(st.entry_count)
+                        .ok()
+                        .flatten()
+                        .as_deref()
+                        == st.tip_hash.as_deref()
+            });
+            if can_append {
+                let st = prev.unwrap();
+                let new_entries = self.log.entries_from(st.entry_count)?;
+                let mut suffix = String::new();
+                for entry in new_entries {
+                    suffix.push_str(&schema::encode(entry)?);
+                    suffix.push('\n');
+                }
+                let next_st = st.advanced(log_count, &suffix, Some(log_tip.clone()));
+                (
+                    JournalFileUpdate::Append {
+                        prev_len: st.byte_len,
+                        prev_sha512: st.sha512_hex,
+                        new_sha512: Some(next_st.sha512_hex.clone()),
+                        appended_suffix: suffix,
+                    },
+                    next_st,
+                )
+            } else {
+                let full_log = self.log.encode()?;
+                let next_st = AppendFileState::from_bytes(
+                    log_count,
+                    full_log.as_bytes(),
+                    Some(log_tip.clone()),
+                );
+                (JournalFileUpdate::Replace(full_log), next_st)
+            }
+        };
+
+        let metrics_path = ket_dir.join("metrics.jsonl");
+        let existing_metrics_len = fs::metadata(&metrics_path).ok().map(|m| m.len());
+        let max_metrics_events = self.max_metrics_events.max(1);
+        let max_metrics_bytes = self.max_metrics_bytes.max(128);
+        let (metrics_update, next_metrics_state) = {
+            let prev = self.metrics_append_state.borrow().clone();
+            let can_append = prev.as_ref().is_some_and(|st| {
+                let disk_matches = match existing_metrics_len {
+                    Some(disk_len) => disk_len == st.byte_len,
+                    None => st.byte_len == 0,
+                };
+                disk_matches
+                    && self.metrics.events.len() >= st.entry_count
+                    && self.metrics.events.len() <= max_metrics_events
+            });
+            if can_append {
+                let st = prev.unwrap();
+                let mut suffix = String::new();
+                for ev in &self.metrics.events[st.entry_count..] {
+                    suffix.push_str(&schema::encode(ev)?);
+                    suffix.push('\n');
+                }
+                let projected_len = st.byte_len.saturating_add(suffix.len() as u64);
+                if projected_len <= max_metrics_bytes as u64 {
+                    let next_st = st.advanced(self.metrics.events.len(), &suffix, None);
+                    (
+                        JournalFileUpdate::Append {
+                            prev_len: st.byte_len,
+                            prev_sha512: st.sha512_hex,
+                            new_sha512: Some(next_st.sha512_hex.clone()),
+                            appended_suffix: suffix,
+                        },
+                        next_st,
+                    )
+                } else {
+                    let (bounded_text, kept_count) = Self::encode_bounded_metrics(
+                        &self.metrics.events,
+                        max_metrics_events,
+                        max_metrics_bytes,
+                    )?;
+                    let next_st = AppendFileState::from_bytes(
+                        kept_count,
+                        bounded_text.as_bytes(),
+                        None,
+                    );
+                    (JournalFileUpdate::Replace(bounded_text), next_st)
+                }
+            } else {
+                let (bounded_text, kept_count) = Self::encode_bounded_metrics(
+                    &self.metrics.events,
+                    max_metrics_events,
+                    max_metrics_bytes,
+                )?;
+                let next_st =
+                    AppendFileState::from_bytes(kept_count, bounded_text.as_bytes(), None);
+                (JournalFileUpdate::Replace(bounded_text), next_st)
+            }
+        };
+
         let migrations_path = ket_dir.join("migrations.json");
         let migrations_encoded =
             if !self.migrations.nodes.is_empty() || migrations_path.exists() {
@@ -3052,34 +4255,112 @@ impl KetWorkspaceServer {
             } else {
                 None
             };
+
+        let staged_events = self
+            .staged_webhook_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let staged_outbox = stage_outbox_for_transaction(
+            &ket_dir,
+            &staged_events,
+            &webhook_urls,
+            &self.webhook_config,
+        )?;
+        let (outbox_lock, webhook_outbox_encoded, added_outbox_entries) = match staged_outbox {
+            Some((lock, encoded, added)) => (Some(lock), Some(encoded), added),
+            None => (None, None, 0),
+        };
+
         let tx = Transaction {
             config: schema::encode(&cfg)?,
             state: schema::encode(&state)?,
-            log: self.log.encode()?,
-            metrics,
+            log: log_update,
+            metrics: metrics_update,
             migrations: migrations_encoded,
+            webhook_outbox: webhook_outbox_encoded,
         };
         tx.commit(&ket_dir)?;
-        let log_digest = bytes_digest(tx.log.as_bytes());
+        drop(outbox_lock);
+        self.clear_staged_webhooks();
+
+        let log_rev = file_tail_fingerprint(&log_path)?;
+        let metrics_rev = file_tail_fingerprint(&metrics_path)?;
         let mig_digest = tx.migrations.as_deref().map(|s| bytes_digest(s.as_bytes()));
         self.disk_revision.set(Some(combine_revision(&[
             Some(bytes_digest(tx.config.as_bytes())),
-            Some(log_digest),
+            log_rev,
             Some(bytes_digest(tx.state.as_bytes())),
-            Some(bytes_digest(tx.metrics.as_bytes())),
+            metrics_rev,
             mig_digest,
         ])));
         self.last_persisted_log.replace(Some(PersistedLogDigest {
-            entry_count: self.log.entries.len(),
-            byte_len: log_digest.0,
-            raw_sha512: hex::encode(log_digest.1),
-            tip_hash: self.log.tip_hash(),
+            entry_count: next_log_state.entry_count,
+            byte_len: usize::try_from(next_log_state.byte_len).unwrap_or(usize::MAX),
+            raw_sha512: next_log_state.sha512_hex.clone(),
+            tip_hash: log_tip,
         }));
-        self.persisted_actors.replace(cfg.public_keys.into_keys().collect());
+        self.log_append_state.replace(Some(next_log_state));
+        self.metrics_append_state.replace(Some(next_metrics_state));
+        self.persisted_actors
+            .replace(cfg.public_keys.into_keys().collect());
+        if added_outbox_entries > 0 && self.webhook_auto_dispatch {
+            spawn_outbox_flush(
+                ket_dir,
+                self.deploy_webhook_secrets.clone(),
+                self.webhook_config.clone(),
+            );
+        }
         if self.wake_probes.replace(false) {
             self.schedule_probes();
         }
         Ok(())
+    }
+
+    fn encode_bounded_metrics(
+        events: &[ket_core::MetricEvent],
+        max_events: usize,
+        max_bytes: usize,
+    ) -> Result<(String, usize), String> {
+        if events.is_empty() {
+            return Ok((String::new(), 0));
+        }
+        let mut lines = Vec::with_capacity(events.len());
+        let mut total_bytes = 0usize;
+        for ev in events {
+            let mut line = schema::encode(ev)?;
+            line.push('\n');
+            total_bytes = total_bytes.saturating_add(line.len());
+            lines.push(line);
+        }
+        let start = if lines.len() <= max_events && total_bytes <= max_bytes {
+            0
+        } else {
+            let target_events = if max_events <= 2 {
+                max_events
+            } else {
+                (max_events * 3 / 4).max(1)
+            };
+            let target_bytes = (max_bytes * 3 / 4).max(128);
+            let mut idx = lines.len().saturating_sub(1);
+            let mut kept_bytes = lines[idx].len();
+            let mut kept_count = 1usize;
+            while idx > 0 && kept_count < target_events {
+                let next_len = lines[idx - 1].len();
+                if kept_bytes.saturating_add(next_len) > target_bytes {
+                    break;
+                }
+                idx -= 1;
+                kept_bytes = kept_bytes.saturating_add(next_len);
+                kept_count += 1;
+            }
+            idx
+        };
+        let mut out = String::new();
+        for line in &lines[start..] {
+            out.push_str(line);
+        }
+        Ok((out, lines.len() - start))
     }
 
     fn persist_checkpoint(&self) -> Result<(), String> {
@@ -3172,7 +4453,10 @@ impl KetWorkspaceServer {
                 pol.can_land_lens = true;
             }
         }
-        *self.deploy_webhook_urls.lock().unwrap() = cfg.deploy_webhook_urls;
+        *self
+            .deploy_webhook_urls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = cfg.deploy_webhook_urls;
         self.tests = cfg.tests;
         self.external_plugins = cfg.external_plugins;
     }
@@ -3187,6 +4471,7 @@ impl KetWorkspaceServer {
             }
         }
         self.excised_patch_ids.clone_from(&st.env.excised_patch_ids);
+        self.excision_records = st.excision_records;
         self.envs.restore_persisted_state(st.env);
         self.finality = st.finality;
         self.patch_counter = st.patch_counter;
@@ -3397,6 +4682,7 @@ impl KetWorkspaceServer {
     pub(crate) fn install_synced_history(&mut self, log: PatchLogStore, repo: KetRepo) {
         self.patch_counter = self.patch_counter.max(log.entries.len());
         self.last_persisted_log.replace(None);
+        self.log_append_state.replace(None);
         self.log = log;
         self.repo = repo;
     }
@@ -3783,10 +5069,19 @@ impl KetWorkspaceServer {
             return self.call_tool_locked(name, args);
         }
         match name {
+            "ket_check" => {
+                let prepared = {
+                    let _lock = self.lock_current()?;
+                    self.prepare_check_locked(args)?
+                };
+                match prepared {
+                    PreparedCheck::Immediate(val) => Ok(val),
+                    PreparedCheck::NeedsVerification(job) => Ok(job.execute()),
+                }
+            }
             "ket_status"
             | "ket_explore"
             | "ket_read"
-            | "ket_check"
             | "ket_story"
             | "ket_envs"
             | "ket_metrics"
@@ -3888,178 +5183,10 @@ impl KetWorkspaceServer {
                 }
                 Ok(res)
             }
-            "ket_check" => {
-                let actor_id = args["actorId"].as_str().unwrap_or("agent").to_string();
-                let target_node_id = args["nodeId"]
-                    .as_str()
-                    .or_else(|| args["symbol"].as_str())
-                    .and_then(|s| self.resolve_symbol_alias(s));
-                let module = args["module"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(String::from)
-                    .or_else(|| {
-                        target_node_id
-                            .as_deref()
-                            .and_then(|id| self.repo.graph.get_node(id))
-                            .map(|n| n.module.clone())
-                    })
-                    .ok_or_else(|| {
-                        "ket_check requires module or existing symbol/nodeId".to_string()
-                    })?;
-                let code = args["code"]
-                    .as_str()
-                    .ok_or_else(|| "ket_check requires code".to_string())?
-                    .to_string();
-                let env = args["targetEnv"].as_str().unwrap_or("dev");
-                let lang = target_node_id
-                    .as_deref()
-                    .and_then(|id| self.repo.graph.get_node(id))
-                    .map_or_else(
-                        || args["language"].as_str().unwrap_or("ts").to_string(),
-                        |n| n.language.clone(),
-                    );
-                let bound = if lang == "asset" {
-                    Self::bind_asset_edit(&self.repo.graph, target_node_id.as_deref(), &module, &code)?
-                } else {
-                    let adapter = self.registry.get_adapter(&lang)?;
-                    adapter.bind_edit(
-                        &self.repo.graph,
-                        &LanguageBindRequest {
-                            module,
-                            code,
-                            target_node_id,
-                            behavior_tags: vec![],
-                        },
-                    )?
-                };
-                let extra_witnesses = parse_witnesses_arg(args)?;
-                let removed_witnesses: Vec<String> =
-                    if let Some(arr) = args["removedWitnesses"].as_array() {
-                        arr.iter()
-                            .filter_map(|v| v.as_str().map(String::from))
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
-                let mut dry_patch = CausalPatch {
-                    id: "__ket_check_dry_run__".to_string(),
-                    author: actor_id.clone(),
-                    intent: "dry_run_check".to_string(),
-                    goal_id: None,
-                    base_frontier: self.repo.frontier_id(),
-                    parents: self.repo.tip_patch_ids_at(&self.repo.frontier_id()),
-                    assumes: bound.assumes,
-                    mutates: bound.ops.clone(),
-                    witnesses: extra_witnesses,
-                    principal: Some(Principal {
-                        actor_id: actor_id.clone(),
-                        actor_type: if self.human_actors.contains(&actor_id) {
-                            ActorType::Human
-                        } else {
-                            ActorType::Agent
-                        },
-                        delegated_by: "ket-operator".to_string(),
-                        session_id: None,
-                    }),
-                    signature: None,
-                    read_deps: vec![],
-                    removed_witnesses,
-                    co_signed: false,
-                    authorization: None,
-                };
-                self.validate_patch_paths(&dry_patch)?;
-                let (_, policy) = match self.actor_credentials(&actor_id, args) {
-                    Ok(credentials) => credentials,
-                    Err(mut rejection) => {
-                        rejection["dryRun"] = json!(true);
-                        return Ok(rejection);
-                    }
-                };
-                if let Err(reason) = self.bind_landing_authorization(
-                    &policy,
-                    &mut dry_patch,
-                    env,
-                    "immediate",
-                    args,
-                    false,
-                ) {
-                    return Ok(json!({
-                        "ok": false,
-                        "dryRun": true,
-                        "reason": reason,
-                    }));
-                }
-
-                let auth_decision = Some(policy.authorize(self, &dry_patch, env));
-                if let Some(ref dec) = auth_decision {
-                    if *dec != AuthDecision::Allowed {
-                        return Ok(json!({
-                            "ok": false,
-                            "dryRun": true,
-                            "opCount": bound.ops.len(),
-                            "boundSymbols": bound.bound_symbols,
-                            "authDecision": dec,
-                        }));
-                    }
-                }
-                if !self.envs.environments.contains_key(env) {
-                    return Err(format!("Unknown environment: {env}"));
-                }
-
-                let mut dry_res = apply_patch_set(&self.repo.graph, std::slice::from_ref(&dry_patch));
-                let touched_ids: BTreeSet<NodeId> = dry_patch
-                    .mutates
-                    .iter()
-                    .map(|op| op.target_node_id().to_string())
-                    .collect();
-                let resource_relink = self
-                    .registry
-                    .relink_incremental(&mut dry_res.graph, &touched_ids)?;
-                let stale_conflicts = dry_res
-                    .graph
-                    .collect_stale_assumption_conflicts(std::slice::from_ref(&dry_patch.id));
-                dry_res.causal_conflicts.extend(stale_conflicts);
-                let has_conflicts = !dry_res.structural_conflicts.is_empty()
-                    || !dry_res.superpositions.is_empty()
-                    || !dry_res.causal_conflicts.is_empty();
-                let verification = if has_conflicts {
-                    None
-                } else {
-                    let targeted = self
-                        .repo
-                        .select_witnesses_for_patches(&dry_res.graph, std::slice::from_ref(&dry_patch));
-                    let checks = Checks {
-                        registry: &self.registry,
-                        warm: &self.warm_verifiers,
-                        cache: &self.verification_cache,
-                        verified_clean_roots: &self.verified_clean_roots,
-                        scope: "repo",
-                        custom: self.custom_verifier.as_ref(),
-                        custom_fp: &self.custom_verifier_fingerprint,
-                        tests: &self.tests,
-                        policies: &self.policies,
-                        pending_certs: &self.pending_certs,
-                        override_allow_network: Some(policy.policy.allow_new_network_effect),
-                        unsafe_unsandboxed: self.unsafe_unsandboxed_witnesses,
-                    };
-                    Some(checks.verify(&self.repo, &dry_res.graph, &targeted, &[dry_patch]))
-                };
-                let ok = !has_conflicts && verification.as_ref().is_some_and(|v| v.ok);
-                Ok(json!({
-                    "ok": ok,
-                    "dryRun": true,
-                    "opCount": bound.ops.len(),
-                    "boundSymbols": bound.bound_symbols,
-                    "authDecision": auth_decision,
-                    "structuralConflicts": dry_res.structural_conflicts,
-                    "superpositions": dry_res.superpositions,
-                    "causalConflicts": dry_res.causal_conflicts,
-                    "resourceRelink": resource_relink,
-                    "verification": verification,
-                }))
-            }
+            "ket_check" => match self.prepare_check_locked(args)? {
+                PreparedCheck::Immediate(val) => Ok(val),
+                PreparedCheck::NeedsVerification(job) => Ok(job.execute()),
+            },
             "ket_edit" | "ket_land" => {
                 let Some(actor_id) = args["actorId"]
                     .as_str()
@@ -5369,6 +6496,7 @@ impl KetWorkspaceServer {
                         &format!("Actor {requester} lacks excision capability (canExciseActors)"),
                     ));
                 }
+                let pre_excision_frontier = self.repo.frontier_id();
                 let target = json!({ "actorId": bad_actor });
                 let sig = args["requesterSignature"]
                     .as_str()
@@ -5387,12 +6515,34 @@ impl KetWorkspaceServer {
                 } {
                     return Ok(prep);
                 }
+                let action_nonce = args["nonce"]
+                    .as_str()
+                    .map_or_default(str::trim)
+                    .to_string();
+                let action_timestamp = args["timestamp"].as_u64().unwrap_or(0);
+                let action_signature = sig.map_or_default(str::trim).to_string();
                 let part = self.partition_for_excision(bad_actor)?;
+                let mut record_excised_ids = BTreeSet::new();
                 for pid in part.malicious.iter().chain(part.tainted.iter()) {
+                    record_excised_ids.insert(pid.clone());
                     self.excised_patch_ids.insert(pid.clone());
                     self.finality
                         .excise_compromised(pid, &format!("Excised compromised actor {bad_actor}"));
                 }
+                let next_epoch = self.excision_records.last().map_or(1, |r| r.epoch + 1);
+                self.excision_records.push(ExcisionSyncRecord {
+                    epoch: next_epoch,
+                    workspace_id: self.workspace_id(),
+                    pre_excision_frontier,
+                    excised_actor: bad_actor.to_string(),
+                    excised_patch_ids: record_excised_ids,
+                    audit_entry_count: self.log.entries.len(),
+                    audit_tip_hash: self.log.tip_hash(),
+                    signer_id: requester,
+                    nonce: action_nonce,
+                    timestamp: action_timestamp,
+                    signature: action_signature,
+                });
 
                 let mut rebuilt = KetRepo::new(self.genesis_graph.clone(), vec![]);
                 let mut entries = self

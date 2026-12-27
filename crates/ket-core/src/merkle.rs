@@ -3,40 +3,43 @@
 //!
 //! Both provide `O(1)` structural-sharing clones and `O(log_16 N)` point updates with in-place
 //! `Arc::make_mut` mutation when uniquely owned. `MerkleNodeMap` additionally maintains `O(1)`
-//! cryptographic SHA-256 root hashes, `O(k log N)` subtree-skipping diffs, and single-pass
-//! bottom-up bulk construction (`from_entries`).
+//! cryptographic SHA-512 root hashes (CNSA 2.0), `O(k log N)` subtree-skipping diffs, and
+//! single-pass bottom-up bulk construction (`from_entries`).
 
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha512};
+use std::collections::hash_map::RandomState;
 use std::collections::BTreeSet;
 use std::fmt;
-use std::sync::Arc;
+use std::hash::BuildHasher;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 
 const PARALLEL_MERKLE_THRESHOLD: usize = 4_096;
+/// Byte length of CNSA 2.0 SHA-512 Merkle digests.
+pub const MERKLE_DIGEST_LEN: usize = 64;
 
-/// Deterministic 32-byte digest for values stored in a [`MerkleNodeMap`].
+static FAST_KEY_HASHER: OnceLock<RandomState> = OnceLock::new();
+
+/// Deterministic 64-byte SHA-512 digest for values stored in a [`MerkleNodeMap`].
 pub trait MerkleValue {
-    /// Compute a stable SHA-256 content digest for this value.
-    fn merkle_digest(&self) -> [u8; 32];
+    /// Compute a stable SHA-512 content digest for this value.
+    fn merkle_digest(&self) -> [u8; 64];
 }
 
-fn hash_key_merkle(key: &str) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(b"ket-key-v1:");
+fn hash_key_merkle(key: &str) -> [u8; 64] {
+    let mut h = Sha512::new();
+    h.update(b"ket-key-v2:");
     h.update(key.as_bytes());
     h.finalize().into()
 }
 
 fn hash_key_fast(key: &str) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in key.as_bytes() {
-        hash ^= u64::from(*b);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    hash
+    FAST_KEY_HASHER
+        .get_or_init(RandomState::new)
+        .hash_one(key)
 }
 
-const fn nibble_at_bytes(hash: &[u8; 32], depth: usize) -> usize {
+const fn nibble_at_bytes(hash: &[u8; 64], depth: usize) -> usize {
     let byte = hash[depth / 2];
     if depth.is_multiple_of(2) {
         (byte >> 4) as usize
@@ -49,19 +52,19 @@ const fn nibble_at_u64(hash: u64, depth: usize) -> usize {
     ((hash >> (depth * 4)) & 0x0f) as usize
 }
 
-fn compute_branch_hash<V>(children: &[Option<TrieNode<V>>; 16]) -> [u8; 32] {
-    let mut buf = [0u8; 21 + 16 * 33];
-    buf[..21].copy_from_slice(b"ket-merkle-branch-v1:");
+fn compute_branch_hash<V>(children: &[Option<TrieNode<V>>; 16]) -> [u8; 64] {
+    let mut buf = [0u8; 21 + 16 * 65];
+    buf[..21].copy_from_slice(b"ket-merkle-branch-v2:");
     let mut pos = 21usize;
     for (idx, child) in children.iter().enumerate() {
         if let Some(c) = child {
             buf[pos] = idx as u8;
             pos += 1;
-            buf[pos..pos + 32].copy_from_slice(c.content_hash());
-            pos += 32;
+            buf[pos..pos + 64].copy_from_slice(c.content_hash());
+            pos += 64;
         }
     }
-    Sha256::digest(&buf[..pos]).into()
+    Sha512::digest(&buf[..pos]).into()
 }
 
 #[derive(Clone, Copy)]
@@ -75,11 +78,11 @@ type LeafOverflow<V> = Vec<(Arc<str>, Arc<V>)>;
 
 #[derive(Debug)]
 struct LeafNode<V> {
-    key_hash: [u8; 32],
+    key_hash: [u8; 64],
     key: Arc<str>,
     value: Arc<V>,
     overflow: Option<Box<LeafOverflow<V>>>,
-    content_hash: [u8; 32],
+    content_hash: [u8; 64],
     dirty: bool,
 }
 
@@ -157,9 +160,9 @@ impl<V> LeafNode<V> {
 }
 
 impl<V: MerkleValue> LeafNode<V> {
-    fn compute_hash(&self) -> [u8; 32] {
-        let mut h = Sha256::new();
-        h.update(b"ket-merkle-leaf-v1:");
+    fn compute_hash(&self) -> [u8; 64] {
+        let mut h = Sha512::new();
+        h.update(b"ket-merkle-leaf-v2:");
         h.update(self.key_hash);
         h.update((self.key.len() as u64).to_be_bytes());
         h.update(self.key.as_bytes());
@@ -192,7 +195,7 @@ impl<V: MerkleValue> LeafNode<V> {
                 key: Arc::clone(&first.0),
                 value: Arc::clone(&first.1),
                 overflow: next_overflow,
-                content_hash: [0u8; 32],
+                content_hash: [0u8; 64],
                 dirty: false,
             };
             next.content_hash = next.compute_hash();
@@ -215,7 +218,7 @@ impl<V: MerkleValue> LeafNode<V> {
             } else {
                 Some(Box::new(next_vec))
             },
-            content_hash: [0u8; 32],
+            content_hash: [0u8; 64],
             dirty: false,
         };
         next.content_hash = next.compute_hash();
@@ -271,7 +274,7 @@ impl<V: MerkleValue> LeafNode<V> {
 struct BranchNode<V> {
     children: [Option<TrieNode<V>>; 16],
     len: usize,
-    content_hash: [u8; 32],
+    content_hash: [u8; 64],
     dirty: bool,
 }
 
@@ -317,7 +320,7 @@ impl<V> TrieNode<V> {
         }
     }
 
-    fn content_hash(&self) -> &[u8; 32] {
+    fn content_hash(&self) -> &[u8; 64] {
         match self {
             Self::Leaf(leaf) => &leaf.content_hash,
             Self::Branch(branch) => &branch.content_hash,
@@ -331,7 +334,7 @@ impl<V> TrieNode<V> {
         }
     }
 
-    fn get(&self, key: &str, kh: &[u8; 32], depth: usize) -> Option<&Arc<V>> {
+    fn get(&self, key: &str, kh: &[u8; 64], depth: usize) -> Option<&Arc<V>> {
         match self {
             Self::Leaf(leaf) => {
                 if &leaf.key_hash != kh {
@@ -376,7 +379,7 @@ impl<V: MerkleValue> TrieNode<V> {
     fn insert_in_place(
         slot: &mut Option<Self>,
         key: &str,
-        kh: [u8; 32],
+        kh: [u8; 64],
         value: Arc<V>,
         depth: usize,
         mode: InsertMode,
@@ -387,7 +390,7 @@ impl<V: MerkleValue> TrieNode<V> {
                 key: Arc::from(key),
                 value,
                 overflow: None,
-                content_hash: [0u8; 32],
+                content_hash: [0u8; 64],
                 dirty: matches!(mode, InsertMode::DeferredDirty),
             };
             if matches!(mode, InsertMode::EagerHash) {
@@ -399,7 +402,7 @@ impl<V: MerkleValue> TrieNode<V> {
 
         match existing {
             Self::Leaf(leaf_arc) => {
-                if leaf_arc.key_hash == kh || depth >= 64 {
+                if leaf_arc.key_hash == kh || depth >= 128 {
                     let leaf = Arc::make_mut(leaf_arc);
                     leaf.upsert(key, value);
                     match mode {
@@ -427,8 +430,8 @@ impl<V: MerkleValue> TrieNode<V> {
                 let len = children.iter().flatten().map(Self::len).sum();
                 let (content_hash, dirty) = match mode {
                     InsertMode::EagerHash => (compute_branch_hash(&children), false),
-                    InsertMode::DeferredBulk => ([0u8; 32], false),
-                    InsertMode::DeferredDirty => ([0u8; 32], true),
+                    InsertMode::DeferredBulk => ([0u8; 64], false),
+                    InsertMode::DeferredDirty => ([0u8; 64], true),
                 };
                 *existing = Self::Branch(Arc::new(BranchNode {
                     children,
@@ -511,7 +514,7 @@ impl<V: MerkleValue> TrieNode<V> {
         }
     }
 
-    fn remove(&self, key: &str, kh: &[u8; 32], depth: usize) -> Option<Self> {
+    fn remove(&self, key: &str, kh: &[u8; 64], depth: usize) -> Option<Self> {
         match self {
             Self::Leaf(leaf) => {
                 if &leaf.key_hash != kh {
@@ -697,7 +700,7 @@ impl<V> MerkleNodeMap<V> {
         Self { root: None }
     }
 
-    pub(crate) fn key_hash(key: &str) -> [u8; 32] {
+    pub(crate) fn key_hash(key: &str) -> [u8; 64] {
         hash_key_merkle(key)
     }
 
@@ -711,14 +714,14 @@ impl<V> MerkleNodeMap<V> {
         self.root.is_none()
     }
 
-    /// Returns the 32-byte Merkle root hash in `O(1)`.
-    pub fn merkle_root_bytes(&self) -> [u8; 32] {
+    /// Returns the 64-byte SHA-512 Merkle root hash in `O(1)`.
+    pub fn merkle_root_bytes(&self) -> [u8; 64] {
         self.root
             .as_ref()
-            .map_or([0u8; 32], |r| *r.content_hash())
+            .map_or([0u8; 64], |r| *r.content_hash())
     }
 
-    /// Returns the hex-encoded SHA-256 Merkle root hash in `O(1)`.
+    /// Returns the hex-encoded SHA-512 Merkle root hash in `O(1)`.
     pub fn merkle_root_hex(&self) -> String {
         hex::encode(self.merkle_root_bytes())
     }
@@ -729,7 +732,7 @@ impl<V> MerkleNodeMap<V> {
         self.get_with_hash(key, &kh)
     }
 
-    pub(crate) fn get_with_hash(&self, key: &str, kh: &[u8; 32]) -> Option<&V> {
+    pub(crate) fn get_with_hash(&self, key: &str, kh: &[u8; 64]) -> Option<&V> {
         self.root
             .as_ref()
             .and_then(|r| r.get(key, kh, 0))
@@ -742,7 +745,7 @@ impl<V> MerkleNodeMap<V> {
         self.get_arc_with_hash(key, &kh)
     }
 
-    pub(crate) fn get_arc_with_hash(&self, key: &str, kh: &[u8; 32]) -> Option<Arc<V>> {
+    pub(crate) fn get_arc_with_hash(&self, key: &str, kh: &[u8; 64]) -> Option<Arc<V>> {
         self.root
             .as_ref()
             .and_then(|r| r.get(key, kh, 0))
@@ -795,7 +798,7 @@ impl<V: MerkleValue> MerkleNodeMap<V> {
         self.insert_with_hash(&key, kh, value);
     }
 
-    pub(crate) fn insert_with_hash(&mut self, key: &str, kh: [u8; 32], value: V) {
+    pub(crate) fn insert_with_hash(&mut self, key: &str, kh: [u8; 64], value: V) {
         TrieNode::insert_in_place(
             &mut self.root,
             key,
@@ -806,7 +809,7 @@ impl<V: MerkleValue> MerkleNodeMap<V> {
         );
     }
 
-    pub(crate) fn insert_dirty_with_hash(&mut self, key: &str, kh: [u8; 32], value: V) {
+    pub(crate) fn insert_dirty_with_hash(&mut self, key: &str, kh: [u8; 64], value: V) {
         TrieNode::insert_in_place(
             &mut self.root,
             key,
@@ -851,7 +854,7 @@ impl<V: MerkleValue> MerkleNodeMap<V> {
         );
     }
 
-    /// Compute every leaf and branch SHA-256 Merkle hash in a single bottom-up pass.
+    /// Compute every leaf and branch SHA-512 Merkle hash in a single bottom-up pass.
     /// Above `PARALLEL_MERKLE_THRESHOLD`, hashes the 16 disjoint top-level subtrees in parallel
     /// with `std::thread::scope` (zero locks, deterministic output).
     pub fn finalize_hashes(&mut self)
@@ -913,7 +916,7 @@ impl<V: MerkleValue> MerkleNodeMap<V> {
         self.remove_with_hash(key, &kh)
     }
 
-    pub(crate) fn remove_with_hash(&mut self, key: &str, kh: &[u8; 32]) -> bool {
+    pub(crate) fn remove_with_hash(&mut self, key: &str, kh: &[u8; 64]) -> bool {
         let Some(ref root) = self.root else {
             return false;
         };
@@ -1188,5 +1191,80 @@ impl<V: Clone> PersistentMap<V> {
     {
         let kh = hash_key_fast(key);
         FastTrieNode::mutate_entry(&mut self.root, key.to_string(), kh, 0, &mut f);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct BytesVal(Vec<u8>);
+
+    impl MerkleValue for BytesVal {
+        fn merkle_digest(&self) -> [u8; 64] {
+            let mut h = Sha512::new();
+            h.update(b"test-val-v1:");
+            h.update(&self.0);
+            h.finalize().into()
+        }
+    }
+
+    #[test]
+    fn merkle_root_uses_versioned_sha512_cnsa20_digests() {
+        let mut map = MerkleNodeMap::new();
+        assert_eq!(map.merkle_root_bytes(), [0u8; 64]);
+        assert_eq!(map.merkle_root_hex().len(), 128);
+
+        let val = BytesVal(b"alpha".to_vec());
+        let expected_key_hash: [u8; 64] = {
+            let mut h = Sha512::new();
+            h.update(b"ket-key-v2:");
+            h.update(b"k1");
+            h.finalize().into()
+        };
+        let expected_leaf_hash: [u8; 64] = {
+            let mut h = Sha512::new();
+            h.update(b"ket-merkle-leaf-v2:");
+            h.update(expected_key_hash);
+            h.update((2u64).to_be_bytes());
+            h.update(b"k1");
+            h.update(val.merkle_digest());
+            h.finalize().into()
+        };
+
+        map.insert("k1".to_string(), val);
+        assert_eq!(map.merkle_root_bytes(), expected_leaf_hash);
+        assert_eq!(map.merkle_root_hex(), hex::encode(expected_leaf_hash));
+        assert_eq!(map.merkle_root_hex().len(), MERKLE_DIGEST_LEN * 2);
+
+        map.insert("k2".to_string(), BytesVal(b"beta".to_vec()));
+        assert_eq!(map.merkle_root_hex().len(), 128);
+        assert_ne!(map.merkle_root_bytes(), expected_leaf_hash);
+    }
+
+    #[test]
+    fn persistent_map_uses_keyed_per_process_hash_not_unkeyed_fnv() {
+        let fnv1a_empty: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut fnv_hello = fnv1a_empty;
+        for b in b"hello" {
+            fnv_hello ^= u64::from(*b);
+            fnv_hello = fnv_hello.wrapping_mul(0x0100_0000_01b3);
+        }
+        let h1 = hash_key_fast("hello");
+        let h2 = hash_key_fast("hello");
+        assert_eq!(h1, h2);
+        assert_ne!(h1, fnv_hello);
+
+        let mut map = PersistentMap::<u32>::new();
+        for i in 0..128u32 {
+            let k = format!("key_{i}");
+            map.mutate_entry(&k, |slot| {
+                *slot = Some(Arc::new(i));
+            });
+        }
+        assert_eq!(map.len(), 128);
+        for i in 0..128u32 {
+            assert_eq!(map.get(&format!("key_{i}")), Some(&i));
+        }
     }
 }

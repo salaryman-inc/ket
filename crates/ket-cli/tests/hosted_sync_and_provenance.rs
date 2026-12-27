@@ -264,7 +264,7 @@ fn cli_push_pull_and_provenance_export_against_hosted_ket_server() {
 
     let mut tampered: serde_json::Value =
         serde_json::from_slice(&fs::read(&local_bundle_path).unwrap()).unwrap();
-    tampered["subject"][0]["digest"]["sha256"] = serde_json::Value::String("0".repeat(64));
+    tampered["subject"][0]["digest"]["merkle_sha512"] = serde_json::Value::String("0".repeat(128));
     let tampered_path = client_a.path().join("tampered-slsa-bundle.json");
     fs::write(&tampered_path, serde_json::to_vec_pretty(&tampered).unwrap()).unwrap();
     let fail_tampered = Command::new(ket_bin())

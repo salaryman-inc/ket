@@ -1,11 +1,28 @@
-//! Timeout-bounded HTTPS/HTTP preview webhook dispatcher with retries and HMAC-SHA256 signing.
+//! Timeout-bounded HTTPS/HTTP preview webhook dispatcher with HMAC-SHA256 signing
+//! and a durable transactional outbox (`.ket/webhook_outbox.json`).
+
+use crate::write_atomic;
 use hmac::{Hmac, Mac};
 use ket_core::{PreviewDeployEvent, PreviewDeployHook};
+use ket_crypto::persistence::ensure_directory;
+use ket_crypto::schema;
+use rand_core::{OsRng, RngCore};
+use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Filename inside `.ket/` storing durable transactional webhook outbox entries.
+pub(crate) const WEBHOOK_OUTBOX_FILE: &str = "webhook_outbox.json";
+const WEBHOOK_OUTBOX_LOCK_FILE: &str = "webhook_outbox.lock";
+const MAX_OUTBOX_DELIVERED_HISTORY: usize = 256;
+const MAX_OUTBOX_TOTAL_ENTRIES: usize = 512;
+const MAX_OUTBOX_BACKOFF_SECS: u64 = 300;
 
 #[derive(Debug, Clone)]
 pub struct WebhookConfig {
@@ -13,6 +30,8 @@ pub struct WebhookConfig {
     pub request_timeout: Duration,
     pub max_attempts: usize,
     pub initial_backoff: Duration,
+    pub outbox_max_attempts: u32,
+    pub outbox_base_backoff_secs: u64,
 }
 
 impl Default for WebhookConfig {
@@ -22,8 +41,377 @@ impl Default for WebhookConfig {
             request_timeout: Duration::from_secs(10),
             max_attempts: 3,
             initial_backoff: Duration::from_millis(100),
+            outbox_max_attempts: 5,
+            outbox_base_backoff_secs: 2,
         }
     }
+}
+
+/// Delivery lifecycle state for a durable webhook outbox entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebhookOutboxStatus {
+    Pending,
+    Delivered,
+    DeadLetter,
+}
+
+/// Durable outbound preview webhook record persisted atomically with the workspace commit.
+///
+/// Signing secrets are never persisted in outbox entries; they are resolved at dispatch time
+/// from in-memory configuration or `KET_WEBHOOK_SECRET`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebhookOutboxEntry {
+    pub id: String,
+    pub url: String,
+    pub event_kind: String,
+    pub payload_json: String,
+    pub created_at_unix: u64,
+    pub attempts: u32,
+    pub max_attempts: u32,
+    pub next_attempt_at_unix: u64,
+    pub status: WebhookOutboxStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_status_code: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered_at_unix: Option<u64>,
+}
+
+/// Persisted durable webhook outbox stored at `.ket/webhook_outbox.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebhookOutbox {
+    #[serde(default)]
+    pub entries: Vec<WebhookOutboxEntry>,
+}
+
+/// Summary returned by flushing pending entries in the durable webhook outbox.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebhookFlushReport {
+    pub attempted: usize,
+    pub delivered: usize,
+    pub retried: usize,
+    pub dead_lettered: usize,
+    pub remaining_pending: usize,
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn random_entry_id() -> Result<String, String> {
+    let mut bytes = [0u8; 16];
+    OsRng
+        .try_fill_bytes(&mut bytes)
+        .map_err(|e| format!("Failed to generate webhook outbox ID: {e}"))?;
+    Ok(format!("wh_{}", hex::encode(bytes)))
+}
+
+pub(crate) struct OutboxLock {
+    _file: File,
+}
+
+impl OutboxLock {
+    fn acquire(ket_dir: &Path) -> Result<Self, String> {
+        ensure_directory(ket_dir)?;
+        let path = ket_dir.join(WEBHOOK_OUTBOX_LOCK_FILE);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|e| format!("Open {}: {e}", path.display()))?;
+        let start = Instant::now();
+        let timeout = Duration::from_secs(10);
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Self { _file: file }),
+                Err(TryLockError::WouldBlock) if start.elapsed() < timeout => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(TryLockError::WouldBlock) => {
+                    return Err(format!("Timed out waiting for {}", path.display()));
+                }
+                Err(TryLockError::Error(e)) => {
+                    return Err(format!("Lock {}: {e}", path.display()));
+                }
+            }
+        }
+    }
+}
+
+impl WebhookOutbox {
+    /// Append one pending outbox entry per `(event, url)` pair and enforce retention bounds.
+    pub fn enqueue_events(
+        &mut self,
+        events: &[PreviewDeployEvent],
+        urls: &[String],
+        now_unix: u64,
+        max_attempts: u32,
+    ) -> Result<usize, String> {
+        if events.is_empty() || urls.is_empty() {
+            return Ok(0);
+        }
+        let mut added = 0usize;
+        let max_attempts = max_attempts.max(1);
+        for event in events {
+            let payload_json = serde_json::to_string(event)
+                .map_err(|e| format!("Serialize webhook event: {e}"))?;
+            let event_kind = serde_json::to_value(&event.kind)
+                .ok()
+                .and_then(|v| v.as_str().map(String::from))
+                .unwrap_or_else(|| "preview".to_string());
+            for url in urls {
+                self.entries.push(WebhookOutboxEntry {
+                    id: random_entry_id()?,
+                    url: url.clone(),
+                    event_kind: event_kind.clone(),
+                    payload_json: payload_json.clone(),
+                    created_at_unix: now_unix,
+                    attempts: 0,
+                    max_attempts,
+                    next_attempt_at_unix: now_unix,
+                    status: WebhookOutboxStatus::Pending,
+                    last_error: None,
+                    last_status_code: None,
+                    delivered_at_unix: None,
+                });
+                added += 1;
+            }
+        }
+        self.prune();
+        Ok(added)
+    }
+
+    pub fn pending_count(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| e.status == WebhookOutboxStatus::Pending)
+            .count()
+    }
+
+    pub fn delivered_count(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| e.status == WebhookOutboxStatus::Delivered)
+            .count()
+    }
+
+    pub fn dead_letter_count(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| e.status == WebhookOutboxStatus::DeadLetter)
+            .count()
+    }
+
+    /// Keep outbox size bounded while preserving all `Pending` entries first.
+    pub fn prune(&mut self) {
+        let mut delivered_seen = 0usize;
+        let mut keep = vec![true; self.entries.len()];
+        for idx in (0..self.entries.len()).rev() {
+            if self.entries[idx].status == WebhookOutboxStatus::Delivered {
+                delivered_seen += 1;
+                if delivered_seen > MAX_OUTBOX_DELIVERED_HISTORY {
+                    keep[idx] = false;
+                }
+            }
+        }
+        let mut idx = 0usize;
+        self.entries.retain(|_| {
+            let k = keep[idx];
+            idx += 1;
+            k
+        });
+        if self.entries.len() > MAX_OUTBOX_TOTAL_ENTRIES {
+            let mut excess = self.entries.len() - MAX_OUTBOX_TOTAL_ENTRIES;
+            self.entries.retain(|entry| {
+                if excess > 0 && entry.status != WebhookOutboxStatus::Pending {
+                    excess -= 1;
+                    false
+                } else {
+                    true
+                }
+            });
+            if self.entries.len() > MAX_OUTBOX_TOTAL_ENTRIES {
+                let drain = self.entries.len() - MAX_OUTBOX_TOTAL_ENTRIES;
+                self.entries.drain(0..drain);
+            }
+        }
+    }
+}
+
+/// Load `.ket/webhook_outbox.json` from disk (returns empty outbox when absent).
+pub fn load_webhook_outbox(ket_dir: &Path) -> Result<WebhookOutbox, String> {
+    let path = ket_dir.join(WEBHOOK_OUTBOX_FILE);
+    match fs::read(&path) {
+        Ok(raw) => schema::decode(&raw).map_err(|e| format!("{}: {e}", path.display())),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(WebhookOutbox::default()),
+        Err(e) => Err(format!("Read {}: {e}", path.display())),
+    }
+}
+
+/// Read the current disk outbox under the outbox lock, enqueue staged events, and return
+/// the held lock plus schema-encoded JSON string ready to embed into a workspace
+/// [`crate::transaction::Transaction`]. The caller holds the lock across `Transaction::commit`
+/// so concurrent background outbox flushes cannot race with newly committed entries.
+pub(crate) fn stage_outbox_for_transaction(
+    ket_dir: &Path,
+    staged_events: &[PreviewDeployEvent],
+    urls: &[String],
+    config: &WebhookConfig,
+) -> Result<Option<(OutboxLock, String, usize)>, String> {
+    if staged_events.is_empty() || urls.is_empty() {
+        return Ok(None);
+    }
+    let guard = OutboxLock::acquire(ket_dir)?;
+    let mut outbox = load_webhook_outbox(ket_dir)?;
+    let added = outbox.enqueue_events(
+        staged_events,
+        urls,
+        unix_now_secs(),
+        config.outbox_max_attempts,
+    )?;
+    if added == 0 {
+        return Ok(None);
+    }
+    let encoded = schema::encode(&outbox)?;
+    Ok(Some((guard, encoded, added)))
+}
+
+/// Deliver due pending webhook outbox entries outside the workspace lock, recording delivery
+/// outcomes, backoff timestamps, and dead-letter transitions durably in `.ket/webhook_outbox.json`.
+pub fn flush_webhook_outbox(
+    ket_dir: &Path,
+    secrets: &BTreeMap<String, String>,
+    config: &WebhookConfig,
+    force: bool,
+) -> Result<WebhookFlushReport, String> {
+    let now = unix_now_secs();
+    let in_flight_lease_secs = config.request_timeout.as_secs().max(5);
+    let due_entries: Vec<WebhookOutboxEntry> = {
+        let _guard = OutboxLock::acquire(ket_dir)?;
+        let mut outbox = load_webhook_outbox(ket_dir)?;
+        let mut claimed = Vec::new();
+        for entry in &mut outbox.entries {
+            if entry.status == WebhookOutboxStatus::Pending
+                && (force || entry.next_attempt_at_unix <= now)
+            {
+                entry.next_attempt_at_unix = now.saturating_add(in_flight_lease_secs);
+                claimed.push(entry.clone());
+            }
+        }
+        if !claimed.is_empty() {
+            let encoded = schema::encode(&outbox)?;
+            write_atomic(&ket_dir.join(WEBHOOK_OUTBOX_FILE), encoded.as_bytes())?;
+        }
+        claimed
+    };
+
+    if due_entries.is_empty() {
+        let remaining_pending = load_webhook_outbox(ket_dir)?.pending_count();
+        return Ok(WebhookFlushReport {
+            remaining_pending,
+            ..WebhookFlushReport::default()
+        });
+    }
+
+    let fallback_secret = std::env::var("KET_WEBHOOK_SECRET")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let single_attempt_cfg = WebhookConfig {
+        max_attempts: 1,
+        ..config.clone()
+    };
+
+    let mut outcomes: BTreeMap<String, Result<u16, String>> = BTreeMap::new();
+    for entry in &due_entries {
+        let secret = secrets
+            .get(&entry.url)
+            .cloned()
+            .or_else(|| fallback_secret.clone());
+        let res = deliver_webhook_json(
+            &entry.url,
+            &entry.event_kind,
+            entry.payload_json.as_bytes(),
+            secret.as_deref(),
+            &single_attempt_cfg,
+        );
+        outcomes.insert(entry.id.clone(), res);
+    }
+
+    let finished_at = unix_now_secs();
+    let mut report = WebhookFlushReport {
+        attempted: due_entries.len(),
+        ..WebhookFlushReport::default()
+    };
+
+    {
+        let _guard = OutboxLock::acquire(ket_dir)?;
+        let mut outbox = load_webhook_outbox(ket_dir)?;
+        for entry in &mut outbox.entries {
+            let Some(outcome) = outcomes.get(&entry.id) else {
+                continue;
+            };
+            if entry.status != WebhookOutboxStatus::Pending {
+                continue;
+            }
+            entry.attempts = entry.attempts.saturating_add(1);
+            match outcome {
+                Ok(status) => {
+                    entry.status = WebhookOutboxStatus::Delivered;
+                    entry.last_status_code = Some(*status);
+                    entry.last_error = None;
+                    entry.delivered_at_unix = Some(finished_at);
+                    report.delivered += 1;
+                }
+                Err(err) => {
+                    entry.last_error = Some(err.clone());
+                    if entry.attempts >= entry.max_attempts {
+                        entry.status = WebhookOutboxStatus::DeadLetter;
+                        report.dead_lettered += 1;
+                    } else {
+                        let shift = entry.attempts.saturating_sub(1).min(8);
+                        let backoff = config
+                            .outbox_base_backoff_secs
+                            .saturating_mul(1u64 << shift)
+                            .min(MAX_OUTBOX_BACKOFF_SECS);
+                        entry.next_attempt_at_unix = finished_at.saturating_add(backoff);
+                        report.retried += 1;
+                    }
+                }
+            }
+        }
+        outbox.prune();
+        report.remaining_pending = outbox.pending_count();
+        let encoded = schema::encode(&outbox)?;
+        write_atomic(&ket_dir.join(WEBHOOK_OUTBOX_FILE), encoded.as_bytes())?;
+    }
+
+    Ok(report)
+}
+
+/// Spawn a non-blocking background thread to dispatch due pending outbox entries post-commit.
+pub(crate) fn spawn_outbox_flush(
+    ket_dir: PathBuf,
+    secrets: Arc<Mutex<BTreeMap<String, String>>>,
+    config: WebhookConfig,
+) {
+    let _ = thread::Builder::new()
+        .name("ket-webhook-outbox".into())
+        .spawn(move || {
+            let secret_snapshot = secrets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            let _ = flush_webhook_outbox(&ket_dir, &secret_snapshot, &config, false);
+        });
 }
 
 /// Compute `X-Ket-Signature` (`sha256=<hex>`) over raw JSON webhook body bytes.
@@ -116,6 +504,28 @@ pub fn deliver_webhook_json(
     Err(last_err)
 }
 
+/// Staging hook that captures preview deploy events during a transaction without performing
+/// any network I/O before commit succeeds.
+#[derive(Debug)]
+pub(crate) struct StagingPreviewWebhookHook {
+    pub(crate) staged: Arc<Mutex<Vec<PreviewDeployEvent>>>,
+}
+
+impl StagingPreviewWebhookHook {
+    pub(crate) const fn new(staged: Arc<Mutex<Vec<PreviewDeployEvent>>>) -> Self {
+        Self { staged }
+    }
+}
+
+impl PreviewDeployHook for StagingPreviewWebhookHook {
+    fn on_preview_event(&self, event: &PreviewDeployEvent) {
+        self.staged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(event.clone());
+    }
+}
+
 /// Issue #9 & #52: Vendor-neutral HTTPS/HTTP Preview Deploy Webhook dispatcher.
 #[derive(Debug)]
 pub struct HttpPreviewWebhookHook {
@@ -139,11 +549,19 @@ impl HttpPreviewWebhookHook {
 
 impl PreviewDeployHook for HttpPreviewWebhookHook {
     fn on_preview_event(&self, event: &PreviewDeployEvent) {
-        let urls = self.urls.lock().unwrap().clone();
+        let urls = self
+            .urls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         if urls.is_empty() {
             return;
         }
-        let secrets = self.secrets.lock().unwrap().clone();
+        let secrets = self
+            .secrets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let fallback_secret = std::env::var("KET_WEBHOOK_SECRET")
             .ok()
             .filter(|s| !s.trim().is_empty());

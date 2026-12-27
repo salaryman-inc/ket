@@ -21,7 +21,8 @@ pub use workspace::{
     open_human_lens, sign_read_args, sign_rpc_action, sync_human_lens, verify_webhook_signature,
     FileMetadataStamp, HttpPreviewWebhookHook, InitKeyMode, KetWorkspaceServer, LocalLensManifest,
     McpProfile, PersistedKetConfig, QuarantinedPatch, ReadOnlyWorkspaceSnapshot, StartupTimings,
-    WebhookConfig, WorkspaceDirFingerprint,
+    WebhookConfig, WebhookFlushReport, WebhookOutbox, WebhookOutboxEntry, WebhookOutboxStatus,
+    WorkspaceDirFingerprint,
 };
 
 #[cfg(test)]

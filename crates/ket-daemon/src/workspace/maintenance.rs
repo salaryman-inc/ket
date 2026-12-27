@@ -250,6 +250,9 @@ fn inspect(root: &Path, mut plan: Plan, tip: Option<&Path>) -> Result<String> {
             "daemon.json" => {
                 schema::current(&read(&path)?).map_err(io)?;
             }
+            "webhook_outbox.json" => {
+                schema::decode::<super::WebhookOutbox>(&read(&path)?)?;
+            }
             n if n.starts_with("git-") && path.extension().is_some_and(|ext| ext == "json") => {
                 plan.record::<crate::git::Cursor>(&path)?;
             }

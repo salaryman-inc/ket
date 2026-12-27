@@ -221,7 +221,7 @@ pub(crate) fn compute_state_trust_anchor_mac(
     config_mac: &str,
     state: &WorkspaceState,
 ) -> Result<String, String> {
-    let canonical = serde_json::json!({
+    let mut canonical = serde_json::json!({
         "configMac": config_mac,
         "logEntryCount": state.log_entry_count,
         "logTip": &state.log_tip,
@@ -234,6 +234,9 @@ pub(crate) fn compute_state_trust_anchor_mac(
         "quarantinedPatches": &state.quarantined_patches,
         "consumedActionNonces": &state.consumed_action_nonces,
     });
+    if !state.excision_records.is_empty() {
+        canonical["excisionRecords"] = serde_json::json!(&state.excision_records);
+    }
     let payload = serde_json::to_vec(&canonical).map_err(|e| e.to_string())?;
     hmac_sha512_hex(key, b"ket-trust-anchor-state-v1:", &payload)
 }

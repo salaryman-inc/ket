@@ -419,7 +419,7 @@ impl LspWorkspaceState {
             let recomputed = PatchLogStore::compute_entry_hash(&entry.prev_hash, &entry.patch);
             if entry.index != idx
                 || entry.prev_hash != expected_prev
-                || entry.entry_hash != recomputed
+                || recomputed.as_deref() != Ok(entry.entry_hash.as_str())
             {
                 chain_intact = false;
             }
@@ -1159,7 +1159,8 @@ mod tests {
         forged_rehashed[0].entry_hash = PatchLogStore::compute_entry_hash(
             &forged_rehashed[0].prev_hash,
             &forged_rehashed[0].patch,
-        );
+        )
+        .unwrap();
         fs::write(
             &log_path,
             format!("{}\n", schema::encode(&forged_rehashed[0]).unwrap()),
@@ -1221,7 +1222,7 @@ mod tests {
         let rogue_entry = LogEntry {
             index: 1,
             prev_hash: prev_hash.clone(),
-            entry_hash: PatchLogStore::compute_entry_hash(&prev_hash, &rogue_patch),
+            entry_hash: PatchLogStore::compute_entry_hash(&prev_hash, &rogue_patch).unwrap(),
             patch: rogue_patch,
         };
         entries.push(rogue_entry);

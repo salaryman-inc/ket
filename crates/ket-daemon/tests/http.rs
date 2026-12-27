@@ -378,6 +378,7 @@ fn outbound_webhook_signs_hmac_retries_503_enforces_timeout_and_accepts_https() 
         request_timeout: Duration::from_secs(2),
         max_attempts: 3,
         initial_backoff: Duration::from_millis(20),
+        ..WebhookConfig::default()
     };
     let status = deliver_webhook_json(
         &format!("http://{addr}/hook"),
@@ -420,6 +421,7 @@ fn outbound_webhook_signs_hmac_retries_503_enforces_timeout_and_accepts_https() 
         request_timeout: Duration::from_millis(250),
         max_attempts: 1,
         initial_backoff: Duration::from_millis(10),
+        ..WebhookConfig::default()
     };
     let start = Instant::now();
     let timed_out = deliver_webhook_json(

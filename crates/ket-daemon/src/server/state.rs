@@ -1,17 +1,18 @@
 use super::handle_json_rpc;
 use crate::workspace::{
-    check_tool_profile, unix_now_secs, KetWorkspaceServer, McpProfile, ReadAuthoritySnapshot,
-    ReadTracking,
+    check_tool_profile, unix_now_secs, KetWorkspaceServer, McpProfile, PreparedCheck,
+    ReadAuthoritySnapshot, ReadTracking,
 };
-use ket_core::{EdgeKind, GraphOp, SemanticGraph};
+use ket_core::{CausalPatch, EdgeKind, GraphOp, SemanticGraph};
 use ket_crypto::{verify_landing_approval, verify_patch_signature};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use tokio::sync::{broadcast, Mutex as AsyncMutex};
 
 pub(super) const EVENT_CAPACITY: usize = 128;
 pub(super) type Update = (&'static str, String);
+const MAX_OPTIMISTIC_VERIFICATION_RETRIES: usize = 3;
 
 /// A structurally shared graph and its matching metadata, published as one unit.
 /// Reads never acquire the solver's workspace mutex or the cross-process file lock.
@@ -374,7 +375,15 @@ pub(super) struct Dispatcher {
 impl Dispatcher {
     pub(super) fn new(workspace: Arc<Mutex<KetWorkspaceServer>>) -> Result<Self, String> {
         let (snapshot, tools, profile) = {
-            let mut ws = workspace.lock().map_err(|e| e.to_string())?;
+            let mut ws = match workspace.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => {
+                    let guard = poisoned.into_inner();
+                    guard.invalidate_disk_revision();
+                    workspace.clear_poison();
+                    guard
+                }
+            };
             let _lock = ws.lock_current()?;
             (Snapshot::capture(&mut ws)?, ws.get_tool_definitions(), ws.profile)
         };
@@ -387,8 +396,47 @@ impl Dispatcher {
             events: broadcast::channel(EVENT_CAPACITY).0,
         })
     }
+
     pub(super) fn snapshot(&self) -> Arc<Snapshot> {
-        self.snapshot.read().unwrap().clone()
+        self.snapshot
+            .read()
+            .unwrap_or_else(|poisoned| {
+                self.snapshot.clear_poison();
+                poisoned.into_inner()
+            })
+            .clone()
+    }
+
+    fn lock_workspace_recovered(
+        &self,
+    ) -> Result<(MutexGuard<'_, KetWorkspaceServer>, bool), String> {
+        match self.workspace.lock() {
+            Ok(guard) => Ok((guard, false)),
+            Err(poisoned) => {
+                let mut guard = poisoned.into_inner();
+                guard.invalidate_disk_revision();
+                self.workspace.clear_poison();
+                let _lock = guard.lock_current()?;
+                Ok((guard, true))
+            }
+        }
+    }
+
+    fn publish_snapshot_if_needed(
+        &self,
+        ws: &mut KetWorkspaceServer,
+        force: bool,
+    ) -> Result<(), String> {
+        let previous = self.snapshot();
+        if force || previous.revision != ws.revision_id()? {
+            let current = Arc::new(Snapshot::capture(ws)?);
+            *self.snapshot.write().unwrap_or_else(|poisoned| {
+                self.snapshot.clear_poison();
+                poisoned.into_inner()
+            }) = current.clone();
+            current.changes(&previous, &self.events);
+        }
+        Ok(())
     }
 
     /// Run a non-mutating workspace query against the latest committed disk revision.
@@ -398,12 +446,37 @@ impl Dispatcher {
     ) -> Result<T, String> {
         let state = self.clone();
         tokio::task::spawn_blocking(move || {
-            let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
+            let (mut ws, recovered) = state.lock_workspace_recovered()?;
             let _lock = ws.lock_current()?;
+            if recovered {
+                state.publish_snapshot_if_needed(&mut ws, true)?;
+            }
             operation(&mut ws)
         })
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("Workspace query task failed: {e}"))?
+    }
+
+    /// Execute dry-run `ket_check` with compiler/witness verification completely outside
+    /// `Mutex<KetWorkspaceServer>`, `self.writer`, and `.ket/lock`.
+    pub(super) async fn check(self: &Arc<Self>, args: Value) -> Result<Value, String> {
+        let state = self.clone();
+        let prepared = tokio::task::spawn_blocking(move || {
+            let (mut ws, recovered) = state.lock_workspace_recovered()?;
+            let _lock = ws.lock_current()?;
+            if recovered {
+                state.publish_snapshot_if_needed(&mut ws, true)?;
+            }
+            ws.prepare_check_locked(&args)
+        })
+        .await
+        .map_err(|e| format!("Workspace check preparation failed: {e}"))??;
+        match prepared {
+            PreparedCheck::Immediate(val) => Ok(val),
+            PreparedCheck::NeedsVerification(job) => tokio::task::spawn_blocking(move || job.execute())
+                .await
+                .map_err(|e| format!("Workspace check verification failed: {e}")),
+        }
     }
 
     /// Serialize writers before dispatch to the blocking pool. A cancelled HTTP
@@ -416,19 +489,164 @@ impl Dispatcher {
         let state = self.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
+            let (mut ws, recovered) = state.lock_workspace_recovered()?;
             let result = operation(&mut ws);
             let _lock = ws.lock_current()?;
-            let previous = state.snapshot();
-            if previous.revision != ws.revision_id()? {
-                let current = Arc::new(Snapshot::capture(&mut ws)?);
-                *state.snapshot.write().unwrap() = current.clone();
-                current.changes(&previous, &state.events);
-            }
+            state.publish_snapshot_if_needed(&mut ws, recovered)?;
             result
         })
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("Workspace write task failed: {e}"))?
+    }
+
+    /// Refresh snapshot if another process committed externally and retry due webhook outbox items.
+    pub(super) async fn poll_external_refresh(self: &Arc<Self>) -> Result<(), String> {
+        self.write(|ws| {
+            ws.spawn_due_webhook_flush();
+            Ok(())
+        })
+        .await
+    }
+
+    /// Land a signed lens patch running slow verification outside `Mutex<KetWorkspaceServer>`
+    /// and `.ket/lock` with optimistic re-validation before commit.
+    pub(super) async fn land_lens(
+        self: &Arc<Self>,
+        patch: CausalPatch,
+    ) -> Result<Option<String>, String> {
+        for _ in 0..MAX_OPTIMISTIC_VERIFICATION_RETRIES {
+            let state = self.clone();
+            let patch_for_prep = patch.clone();
+            let maybe_job = tokio::task::spawn_blocking(move || -> Result<_, String> {
+                let (mut ws, recovered) = state.lock_workspace_recovered()?;
+                let _lock = ws.lock_current()?;
+                if recovered {
+                    state.publish_snapshot_if_needed(&mut ws, true)?;
+                }
+                Ok(ws.prepare_speculative_lens_locked(&patch_for_prep))
+            })
+            .await
+            .map_err(|e| format!("Lens verification preparation failed: {e}"))??;
+
+            let Some(job) = maybe_job else {
+                return self.write(move |ws| ws.land_signed_lens(patch)).await;
+            };
+
+            let preverified = tokio::task::spawn_blocking(move || job.execute())
+                .await
+                .map_err(|e| format!("Lens verification task failed: {e}"))?;
+
+            let permit = self.writer.clone().lock_owned().await;
+            let state = self.clone();
+            let patch_for_commit = patch.clone();
+            let committed = tokio::task::spawn_blocking(move || -> Result<Option<Option<String>>, String> {
+                let _permit = permit;
+                let (mut ws, recovered) = state.lock_workspace_recovered()?;
+                let lock = ws.lock_current()?;
+                if recovered {
+                    state.publish_snapshot_if_needed(&mut ws, true)?;
+                }
+                if !ws.matches_preverified(&preverified) {
+                    return Ok(None);
+                }
+                drop(lock);
+                let res = ws.with_preverified_results(preverified.results, |ws| {
+                    ws.land_signed_lens(patch_for_commit)
+                });
+                let _lock = ws.lock_current()?;
+                state.publish_snapshot_if_needed(&mut ws, recovered)?;
+                res.map(Some)
+            })
+            .await
+            .map_err(|e| format!("Lens commit task failed: {e}"))??;
+
+            if let Some(outcome) = committed {
+                return Ok(outcome);
+            }
+        }
+        self.write(move |ws| ws.land_signed_lens(patch)).await
+    }
+
+    async fn rpc_with_detached_verification(
+        self: &Arc<Self>,
+        req: Value,
+    ) -> Result<Value, String> {
+        let name = req["params"]["name"].as_str().unwrap_or_default().to_string();
+        let args = req["params"]["arguments"].clone();
+        if let Err(err) = check_tool_profile(self.profile, &name) {
+            return Ok(handle_json_rpc(&req, &self.tools, |_, _| Err(err.clone())));
+        }
+
+        for _ in 0..MAX_OPTIMISTIC_VERIFICATION_RETRIES {
+            let state = self.clone();
+            let name_for_prep = name.clone();
+            let args_for_prep = args.clone();
+            let maybe_job = tokio::task::spawn_blocking(move || -> Result<_, String> {
+                let (mut ws, recovered) = state.lock_workspace_recovered()?;
+                let _lock = ws.lock_current()?;
+                if recovered {
+                    state.publish_snapshot_if_needed(&mut ws, true)?;
+                }
+                Ok(ws.prepare_speculative_tool_locked(&name_for_prep, &args_for_prep))
+            })
+            .await
+            .map_err(|e| format!("Verification preparation failed: {e}"))??;
+
+            let Some(job) = maybe_job else {
+                let state = self.clone();
+                return self
+                    .write(move |ws| {
+                        Ok(handle_json_rpc(&req, &state.tools, |tool, tool_args| {
+                            ws.call_tool(tool, tool_args)
+                        }))
+                    })
+                    .await;
+            };
+
+            let preverified = tokio::task::spawn_blocking(move || job.execute())
+                .await
+                .map_err(|e| format!("Detached verification task failed: {e}"))?;
+
+            let permit = self.writer.clone().lock_owned().await;
+            let state = self.clone();
+            let req_for_commit = req.clone();
+            let committed = tokio::task::spawn_blocking(move || -> Result<Option<Value>, String> {
+                let _permit = permit;
+                let (mut ws, recovered) = state.lock_workspace_recovered()?;
+                let lock = ws.lock_current()?;
+                if recovered {
+                    state.publish_snapshot_if_needed(&mut ws, true)?;
+                }
+                if !ws.matches_preverified(&preverified) {
+                    return Ok(None);
+                }
+                drop(lock);
+                let rpc_resp = ws.with_preverified_results(preverified.results, |ws| {
+                    Ok(handle_json_rpc(
+                        &req_for_commit,
+                        &state.tools,
+                        |tool, tool_args| ws.call_tool(tool, tool_args),
+                    ))
+                })?;
+                let _lock = ws.lock_current()?;
+                state.publish_snapshot_if_needed(&mut ws, recovered)?;
+                Ok(Some(rpc_resp))
+            })
+            .await
+            .map_err(|e| format!("Optimistic commit task failed: {e}"))??;
+
+            if let Some(resp) = committed {
+                return Ok(resp);
+            }
+        }
+
+        let state = self.clone();
+        self.write(move |ws| {
+            Ok(handle_json_rpc(&req, &state.tools, |tool, tool_args| {
+                ws.call_tool(tool, tool_args)
+            }))
+        })
+        .await
     }
 
     pub(super) async fn rpc(self: &Arc<Self>, req: Value) -> Result<Value, String> {
@@ -453,6 +671,23 @@ impl Dispatcher {
                 view.read(tool, args)
             }));
         }
+        if name == "ket_check" {
+            if let Err(err) = check_tool_profile(self.profile, name) {
+                return Ok(handle_json_rpc(&req, &self.tools, |_, _| Err(err.clone())));
+            }
+            let args = req["params"]["arguments"].clone();
+            let check_result = self.check(args).await;
+            return Ok(handle_json_rpc(&req, &self.tools, |_, _| {
+                check_result.clone()
+            }));
+        }
+        if matches!(
+            name,
+            "ket_land" | "ket_edit" | "ket_solve" | "ket_resolve" | "ket_resolve_superposition"
+        ) && req["params"]["arguments"]["prepareOnly"].as_bool() != Some(true)
+        {
+            return self.rpc_with_detached_verification(req).await;
+        }
         let state = self.clone();
         self.write(move |ws| {
             Ok(handle_json_rpc(&req, &state.tools, |tool, args| {
@@ -466,6 +701,7 @@ impl Dispatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn slow_consumer_lags_instead_of_retaining_history() {
@@ -478,5 +714,62 @@ mod tests {
             rx.try_recv(),
             Err(broadcast::error::TryRecvError::Lagged(1))
         ));
+    }
+
+    #[tokio::test]
+    async fn dispatcher_recovers_cleanly_from_poisoned_workspace_mutex() {
+        let src = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        fs::write(src.path().join("m.py"), "def f():\n    return 1\n").unwrap();
+
+        let ws = KetWorkspaceServer::new(
+            src.path(),
+            Some(store.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+        ws.persist_all().unwrap();
+        let shared = Arc::new(Mutex::new(ws));
+        let dispatcher = Arc::new(Dispatcher::new(shared.clone()).unwrap());
+
+        let panic_res: Result<(), String> = dispatcher
+            .write(|ws| {
+                ws.metrics.record("corrupt_in_memory_only", None, "panic");
+                panic!("simulated panic while holding workspace mutex");
+            })
+            .await;
+        assert!(panic_res.is_err());
+        assert!(shared.is_poisoned());
+
+        let recovered_frontier = dispatcher
+            .query(|ws| {
+                assert!(
+                    !ws.metrics
+                        .events
+                        .iter()
+                        .any(|e| e.kind == "corrupt_in_memory_only"),
+                    "poison recovery must reload clean persisted state from disk"
+                );
+                Ok(ws.repo.frontier_id())
+            })
+            .await
+            .unwrap();
+        assert_eq!(recovered_frontier, "F0");
+        assert!(!shared.is_poisoned());
+
+        let rpc_status = dispatcher
+            .rpc(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "ket_status", "arguments": {} }
+            }))
+            .await
+            .unwrap();
+        let status_text = rpc_status["result"]["content"][0]["text"]
+            .as_str()
+            .expect("expected JSON-RPC text payload");
+        let status_body: Value = serde_json::from_str(status_text).unwrap();
+        assert_eq!(status_body["ok"], true);
     }
 }

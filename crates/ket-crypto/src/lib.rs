@@ -1897,8 +1897,33 @@ impl PatchLogStore {
         prefix_entry_count: usize,
         prefix_tip_hash: &str,
         registry: Option<&KeyRegistry>,
-        _lock: &WorkspaceLock,
+        lock: &WorkspaceLock,
     ) -> Result<Option<(Self, [u8; 64], usize)>, String> {
+        Ok(Self::open_with_verified_prefix_state_locked(
+            path,
+            prefix_byte_len,
+            expected_prefix_sha512,
+            prefix_entry_count,
+            prefix_tip_hash,
+            registry,
+            lock,
+        )?
+        .map(|(store, _hasher, digest, total_bytes)| (store, digest, total_bytes)))
+    }
+
+    /// Variant of [`Self::open_with_verified_prefix_locked`] that also returns the running
+    /// `Sha512` state covering the full verified file bytes so callers can append suffixes
+    /// in `O(1)` without re-hashing the prefix.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn open_with_verified_prefix_state_locked(
+        path: PathBuf,
+        prefix_byte_len: usize,
+        expected_prefix_sha512: &str,
+        prefix_entry_count: usize,
+        prefix_tip_hash: &str,
+        registry: Option<&KeyRegistry>,
+        _lock: &WorkspaceLock,
+    ) -> Result<Option<(Self, Sha512, [u8; 64], usize)>, String> {
         if prefix_entry_count == 0 || prefix_byte_len == 0 {
             return Ok(None);
         }
@@ -2002,7 +2027,7 @@ impl PatchLogStore {
         }
 
         hasher.update(&suffix_bytes);
-        let full_digest: [u8; 64] = hasher.finalize().into();
+        let full_digest: [u8; 64] = hasher.clone().finalize().into();
         let total_bytes = prefix_byte_len + suffix_bytes.len();
 
         let store = Self {
@@ -2019,7 +2044,7 @@ impl PatchLogStore {
                 }),
             },
         };
-        Ok(Some((store, full_digest, total_bytes)))
+        Ok(Some((store, hasher, full_digest, total_bytes)))
     }
 
     pub fn tip_hash(&self) -> String {
@@ -2241,6 +2266,7 @@ impl PatchLogStore {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::fs;
     use super::*;
     use ket_core::{ActorType, Edge, GraphOp, Principal};
