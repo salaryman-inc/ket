@@ -1517,6 +1517,7 @@ mod tests {
                 external_imports: vec![],
                 symbol_spans: vec![],
                 span_indexed: false,
+                assumptions: vec![],
             });
         }
         let graph = SemanticGraph::new(nodes);
@@ -2157,6 +2158,7 @@ mod tests {
                             external_imports: vec![],
                             symbol_spans: vec![],
                             span_indexed: false,
+                            assumptions: vec![],
                         },
                     }
                 } else {
@@ -2281,6 +2283,7 @@ mod tests {
                 external_imports: vec![],
                 symbol_spans: vec![],
                 span_indexed: false,
+                assumptions: vec![],
             });
         }
         let binary_payload = vec![0x00, 0xff, 0x13, 0x37, 0x42];
@@ -2335,6 +2338,7 @@ mod tests {
             external_imports: vec![],
             symbol_spans: vec![],
             span_indexed: false,
+            assumptions: vec![],
         });
         let (s2, cp2) = store
             .write_incremental_checkpoint_with_limit("F2", 2, 2, &g1, "F1", &cp1, &g2, 3)

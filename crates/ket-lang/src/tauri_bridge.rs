@@ -101,43 +101,39 @@ pub fn link_tauri_commands(graph: &SemanticGraph) -> PolyglotResourceLinkResult 
             .unwrap_or_else(|_| node.contract.signature.clone());
         let tauri_id: NodeId = format!("tauri_cmd_{}", node.name);
 
-        let tauri_node = if let Some(existing) = graph.get_node(&tauri_id) {
-            existing.clone()
-        } else {
-            let n = SemanticNode {
-                id: tauri_id.clone(),
-                module: "__tauri__".to_string(),
-                kind: NodeKind::TauriCommand,
-                name: node.name.clone(),
-                language: "tauri".to_string(),
-                file_path: None,
-                directive: None,
-                order_rank: None,
-                leading_trivia: None,
-                previous_names: vec![],
-                exported: true,
-                is_default_export: false,
-                contract: Contract {
-                    signature: format!("tauri::command {resolved_sig}"),
-                    behavior_tags: vec![
-                        "tauri_ipc".to_string(),
-                        format!("rust_handler:{}", node.id),
-                    ],
-                    signature_spans: vec![],
-                },
-                body: format!(
-                    "// Tauri IPC Command Contract ({})\n// {}",
-                    node.file_path.as_deref().unwrap_or(&node.module),
-                    resolved_sig
-                ),
-                edges: vec![],
-                external_imports: vec![],
-                symbol_spans: vec![],
-                span_indexed: true,
-            };
-            added_nodes.push(n.clone());
-            n
+        let tauri_node = SemanticNode {
+            id: tauri_id,
+            module: "__tauri__".to_string(),
+            kind: NodeKind::TauriCommand,
+            name: node.name.clone(),
+            language: "tauri".to_string(),
+            file_path: None,
+            directive: None,
+            order_rank: None,
+            leading_trivia: None,
+            previous_names: vec![],
+            exported: true,
+            is_default_export: false,
+            contract: Contract {
+                signature: format!("tauri::command {resolved_sig}"),
+                behavior_tags: vec![
+                    "tauri_ipc".to_string(),
+                    format!("rust_handler:{}", node.id),
+                ],
+                signature_spans: vec![],
+            },
+            body: format!(
+                "// Tauri IPC Command Contract ({})\n// {}",
+                node.file_path.as_deref().unwrap_or(&node.module),
+                resolved_sig
+            ),
+            edges: vec![],
+            external_imports: vec![],
+            symbol_spans: vec![],
+            span_indexed: true,
+            assumptions: vec![],
         };
+        added_nodes.push(tauri_node.clone());
 
         command_by_name.insert(node.name.clone(), tauri_node.clone());
         added_edges.push((
@@ -152,7 +148,7 @@ pub fn link_tauri_commands(graph: &SemanticGraph) -> PolyglotResourceLinkResult 
     for node in graph.nodes.values() {
         if (node.language != "svelte" && node.language != "ts")
             || node.kind == NodeKind::Asset
-            || node.kind == NodeKind::TauriCommand
+            || node.kind.is_polyglot_resource()
         {
             continue;
         }

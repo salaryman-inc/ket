@@ -261,12 +261,13 @@ fn file_to_svelte_mod(root: &Path, abs: &Path) -> ModuleName {
 pub struct SvelteLanguageAdapter;
 
 impl LanguageAdapter for SvelteLanguageAdapter {
-    fn id(&self) -> &'static str {
+    #[allow(clippy::unnecessary_literal_bound)]
+    fn id(&self) -> &str {
         "svelte"
     }
 
-    fn extensions(&self) -> &'static [&'static str] {
-        &[".svelte"]
+    fn extensions(&self) -> Vec<&str> {
+        vec![".svelte"]
     }
 
     fn ingest(&self, source_dir: &Path) -> Result<LanguageIngestOutput, String> {
@@ -339,6 +340,7 @@ impl LanguageAdapter for SvelteLanguageAdapter {
                     external_imports: external_imports.clone(),
                     symbol_spans,
                     span_indexed: true,
+                    assumptions: vec![],
                 });
             }
 
@@ -368,6 +370,7 @@ impl LanguageAdapter for SvelteLanguageAdapter {
                     external_imports: vec![],
                     symbol_spans: markup_spans,
                     span_indexed: true,
+                    assumptions: vec![],
                 });
             }
 
@@ -395,6 +398,7 @@ impl LanguageAdapter for SvelteLanguageAdapter {
                     external_imports: vec![],
                     symbol_spans: vec![],
                     span_indexed: true,
+                    assumptions: vec![],
                 });
             }
         }
@@ -594,6 +598,7 @@ impl LanguageAdapter for SvelteLanguageAdapter {
                         external_imports: vec![],
                         symbol_spans,
                         span_indexed: true,
+                        assumptions: vec![],
                     },
                 });
             }

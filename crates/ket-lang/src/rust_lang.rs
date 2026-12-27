@@ -442,12 +442,13 @@ pub(super) fn test_cases(source: &str) -> Vec<(String, String)> {
 pub struct RustLanguageAdapter;
 
 impl LanguageAdapter for RustLanguageAdapter {
-    fn id(&self) -> &'static str {
+    #[allow(clippy::unnecessary_literal_bound)]
+    fn id(&self) -> &str {
         "rs"
     }
 
-    fn extensions(&self) -> &'static [&'static str] {
-        &[".rs"]
+    fn extensions(&self) -> Vec<&str> {
+        vec![".rs"]
     }
 
     fn ingest(&self, source_dir: &Path) -> Result<LanguageIngestOutput, String> {
@@ -593,6 +594,7 @@ impl LanguageAdapter for RustLanguageAdapter {
                     external_imports: parsed.external_imports.clone(),
                     symbol_spans,
                     span_indexed: true,
+                    assumptions: vec![],
                 });
             }
         }
@@ -824,6 +826,7 @@ impl LanguageAdapter for RustLanguageAdapter {
                         external_imports: vec![],
                         symbol_spans,
                         span_indexed: true,
+                        assumptions: vec![],
                     },
                 });
             }

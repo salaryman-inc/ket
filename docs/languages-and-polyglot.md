@@ -26,30 +26,54 @@ Across all four Tier-1 adapters (`ts_scope.rs`, `svelte.rs`, `rust_scope.rs`, an
 Real repositories contain much more than source code. Ket handles the full tree cleanly (`crates/ket-lang/src/files.rs`, `assets.rs`):
 
 - **Ignore rules:** Respects nested `.gitignore` and `.ketignore` files (reading `.ketignore` last within each directory). Always ignores `.git`, `.ket`, `.ket-lens`, `node_modules`, `target`, `.venv`, common build output directories, and symlinks.
-- **Opaque assets:** Everything else — `package.json`, `Cargo.lock`, CSS, SQL, images, fixtures, and standalone test files — is stored as content-addressed assets so checkouts and verifications have the exact files they need. Binary assets of at least 1 MiB are deduplicated by `SHA-384` digest across checkpoints.
+- **Opaque assets:** Everything else — `package.json`, `Cargo.lock`, CSS, SQL, OpenAPI, Prisma, GraphQL schemas, images, fixtures, and standalone test files — is stored as content-addressed assets so checkouts, cross-language contract linkers, and verifications have the exact files they need. Binary assets of at least 1 MiB are deduplicated by `SHA-384` digest across checkpoints.
 - **No-op preservation:** Untouched modules and files preserve their exact paths, declaration ordering, and assets.
 
-## 3. Cross-Language (Polyglot) Linking
+## 3. Live Incremental Cross-Language (Polyglot) Linking
 
-Modern applications rarely live in a single language. Ket unifies multiple languages into **one semantic graph** so cross-boundary contracts can be checked by the exact same causal assumption engine:
+Modern applications rarely live in a single language. Ket unifies multiple languages and schemas into **one semantic graph** where resource assumptions (`SemanticNode.assumptions`) are persisted, indexed (`SemanticGraph::assumption_dependents`), and incrementally re-linked on every `ket_check`, `ket_land`, `ket_edit`, `ket_solve`, and lens landing (`LanguageRegistry::relink_incremental`):
 
-- **Tauri Rust ↔ Svelte/TS IPC Bridge (`crates/ket-lang/src/tauri_bridge.rs`):**
-  - On ingestion, Ket extracts Rust `#[tauri::command]` functions as `TauriCommand` resource providers and Svelte/TS `invoke("command_name", ...)` calls as consumers, linking them via `ProvidesResource` / `ConsumesResource` edges.
-  - This catches frontend/backend IPC signature mismatches directly in the semantic graph before running `cargo tauri build`.
+| Contract Linker | Source Providers | Consumers & Emitted Resource Nodes |
+| --- | --- | --- |
+| **Tauri IPC** (`tauri_bridge.rs`) | Rust `#[tauri::command]` handlers | Emits `NodeKind::TauriCommand` nodes (`Implements` edge from Rust handler) and links Svelte/TS `invoke("cmd", ...)` callers with `UsesResource` edges and `Assumption::Contract`. Editing a Rust `#[tauri::command]` signature via `ket_land` updates the `TauriCommand` contract and immediately flags untouched Svelte/TS `invoke()` callers as `CausalConflict`s until updated. |
+| **OpenAPI / REST** (`contracts.rs`) | `openapi.json`, `openapi.yaml`, `openapi.yml`, `swagger.json`/`.yaml` + backend route decorators (`#[get(...)]`, `@app.post(...)`, `router.get(...)`, `.route(...)`) | Emits `NodeKind::HttpRoute` nodes with canonical parameter/body/response signatures and links frontend `fetch()`, `axios.*()`, `requests.*()`, and `httpx.*()` callers (normalizing `{id}` / `:id` / `${expr}` path parameters) with `UsesResource` + `Assumption::Contract`. |
+| **SQL / Prisma** (`contracts.rs`) | `*.prisma` (`model ...`) and `*.sql` (`CREATE TABLE ...`) schema assets | Emits `NodeKind::DbTable` and `NodeKind::DbColumn` resource nodes and links Prisma ORM calls (`prisma.<model>.*`) and SQL queries (`SELECT`/`INSERT`/`UPDATE`/`DELETE`/`JOIN`) with `UsesResource` + `Assumption::Contract`. Renaming or changing a column immediately flags stale query consumers. |
+| **GraphQL** (`contracts.rs`) | `*.graphql` and `*.gql` SDL schema assets (`Query`, `Mutation`, `Subscription`, `type`, `input`, `enum`, `interface`) | Emits `NodeKind::GraphQlOperation` and `NodeKind::GraphQlType` nodes, linking backend resolvers (`Implements`) and frontend `gql`/operation callers (`UsesResource` + `Assumption::Contract`). |
 
-> **Current limit & next step (#55):** Today, `link_tauri_commands` runs at initial ingest and `apply_link` inserts nodes/edges without incrementally re-linking or preserving `added_assumptions` across later `ket_land` edits. Issue **#55** wires live incremental polyglot re-linking on every edit, adds general schema/contract linkers (OpenAPI, GraphQL, SQL/Prisma), and exposes `BilingualMigrationTracker` via CLI/MCP.
+## 4. Tier-2 External Language Plugin ABI (`ket.plugin/v1`)
 
-## 4. Tier-2 External Language Plugins
+Not every programming language needs to live inside Ket's Rust binary. `crates/ket-lang/src/plugin.rs` implements `ExternalPluginAdapter` (a full `LanguageAdapter` implementation) over a versioned line-delimited **stdio JSON-RPC 2.0 protocol (`ket.plugin/v1`)**.
 
-Not every programming language needs to live inside Ket's Rust binary. Ket's foundation for external adapters (`ExternalLanguagePluginPin` in `crates/ket-lang/src/registry.rs`):
+### Security & Sandbox Guarantees
 
-- **Implemented today:** Mandatory `SHA-512` cryptographic digest pinning and fail-closed verification of external plugin binaries/scripts before they can be trusted.
-- **Planned next (#55 & #100 / #101):** Wiring the versioned external plugin execution ABI (JSON-RPC over stdio / WASM Component Model) under OS sandbox containment (#40), starting with a Tier-2 external plugin for [Blood (`blood-lang`)](https://blood-lang.org/) (#100) and later promoting Blood to a built-in Tier-1 adapter (#101) once its syntax and CLI stabilize.
+1. **Mandatory `SHA-512` Digest Pinning (Fail-Closed):** Every external plugin must be pinned by an `ExternalLanguagePluginPin` (`id`, `extensions`, `entryPath`, `expectedSha512` — 128 hex characters). `ExternalPluginAdapter` verifies the digest at construction **and re-verifies the exact file bytes on every invocation**, rejecting missing, malformed, or tampered binaries/scripts before launching any subprocess.
+2. **TOCTOU-Safe Scratch Staging:** Verified plugin bytes are copied into a fresh per-invocation temporary scratch directory and executed from that verified copy.
+3. **OS-Level Sandbox Isolation (#40):** Every plugin RPC invocation executes through `run_sandboxed_stdio_with_policy` (`crates/ket-lang/src/sandbox.rs`) — Linux `bwrap`/`unshare` + `prlimit`, macOS Seatbelt + `ulimit`, Windows `AppContainer` + Job Objects — with outbound network denied by default, read-only system mounts + isolated scratch directory, CPU/memory/process caps, and fail-closed enforcement unless `--unsafe-unsandboxed-witnesses` / `KET_UNSAFE_UNSANDBOXED_WITNESSES=1` is explicitly configured.
 
-## 5. Bilingual Migration Foundation (`BilingualMigrationTracker`)
+### `ket.plugin/v1` JSON-RPC Methods
 
-`crates/ket-core/src/migration.rs` (backed by formal proofs in `spec/KetSpec/Migration.lean`) implements the core state machine for safe **node-by-node cross-language migrations** (e.g., migrating a service from TypeScript to Rust or Python without halting feature work):
+Each invocation writes one JSON-RPC 2.0 request line to plugin `stdin` and reads one JSON-RPC 2.0 response line from `stdout`:
 
-- Tracks each node's migration status (`Unmigrated` → `Draft` → `Equivalent` → `Cutover`, plus `Stale` if the legacy node changes before cutover).
-- Enforces **bottom-up cutover** along the dependency DAG (a caller cannot cut over before its callees) and **moving-target invalidation** (any edit to the legacy implementation immediately marks its twin `Stale` and blocks cutover until re-verified).
-- Currently implemented and formally verified in `ket-core` + Lean 4; exposing it to CLI and MCP workflows is tracked in **#55**.
+| Method | Request `params` | Expected `result` |
+| --- | --- | --- |
+| `plugin/capabilities` | `{}` | `{ "protocol": "ket.plugin/v1", "id": "<lang>", "extensions": [".ext"], "spanIndexed": true, "supportsVerify": true, "supportsResources": true }` (fail-closed if `protocol != "ket.plugin/v1"`). |
+| `plugin/parse_file` | `{ "filePath": "...", "module": "...", "source": "..." }` | `{ "nodes": [ SemanticNode... ] }` — supports full #39 span-indexed `symbolSpans` and `spanIndexed: true`. |
+| `plugin/bind_edit` | `{ "module": "...", "code": "...", "targetNodeId": "...", "behaviorTags": [...], "nodes": [ SemanticNode... ] }` | `{ "ops": [ GraphOp... ], "assumes": [ Assumption... ], "boundSymbols": [ BoundSymbol... ] }`. |
+| `plugin/project_file` | `{ "module": "...", "filePath": "...", "nodes": [ SemanticNode... ], "renderedBodies": { "<nodeId>": "<span-projected source>" } }` | `ProjectedModule` (`{ "moduleName", "fileName", "filePath", "generatedImports", "code" }`). Ket pre-renders `renderedBodies` via `render_node_body` so plugins inherit lossless span-indexed rename projection automatically. |
+| `plugin/verify` | `{ "files": [{ "moduleName", "filePath", "code" }], "witnesses": [ Witness... ] }` | `{ "ok": true, "typeErrors": [...], "witnessResults": [ WitnessResult... ] }`. Ket attaches OS sandbox telemetry to `VerificationResult.sandbox`. |
+| `plugin/extract_resources` | `{ "nodes": [ SemanticNode... ] }` | `{ "addedNodes": [...], "addedEdges": [{ "from", "edge" }], "addedAssumptions": [{ "nodeId", "assumption" }] }` (invoked when `supportsResources: true`). |
+
+This protocol enables external adapters for Go, Java, C#, Ruby, and [Blood (`blood-lang`)](https://blood-lang.org/) (#100) before promoting mature ecosystems to built-in Tier-1 adapters (#101).
+
+## 5. Bilingual Migration Workflow (`BilingualMigrationTracker`)
+
+`crates/ket-core/src/migration.rs` (backed by formal proofs in `spec/KetSpec/Migration.lean`), persisted atomically in `.ket/migrations.json` by `ket-daemon`, enables safe **node-by-node cross-language migrations** (e.g., migrating a service from TypeScript to Rust or Python without halting feature work):
+
+- **State machine:** `Unmigrated` → `Draft` → `Equivalent { verified_hash }` → `Cutover`, plus automatic **moving-target invalidation** (`Stale { old_hash, new_hash }`) whenever a live `ket_land` / `ket_solve` mutates the legacy source node before cutover.
+- **Bottom-up DAG safety:** `cutover` fails closed unless the node is freshly `Equivalent` to the current graph body hash **and** every migrating dependency callee has already reached `Cutover`.
+- **CLI subcommands:**
+  - `ket migration register <SOURCE> --target-lang <LANG> [--target <TARGET>]` (or `--module <MOD> [--target-module <DST>]`)
+  - `ket migration verify <SOURCE> [--passed true|false] [--note "..."]`
+  - `ket migration status [SOURCE] [--json]`
+  - `ket migration cutover <SOURCE>` (or `--module <MOD>` for topological leaf-to-root cutover)
+- **MCP / RPC tools:** `ket_migration_register`, `ket_migration_verify`, `ket_migration_status`, and `ket_migration_cutover`.

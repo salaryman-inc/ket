@@ -2,7 +2,7 @@
 
 use ket_core::{
     extract_contract_refs, extract_span_refs, extract_template_refs, Assumption, BindingContext,
-    BindingContextCacheHint, BindingSymbolStub, Contract, EdgeKind, GraphOp, NodeId, NodeKind,
+    BindingContextCacheHint, BindingSymbolStub, Contract, EdgeKind, GraphOp, NodeId,
     SemanticGraph, SymbolSpanRef, BINDING_CONTEXT_VERSION,
 };
 use ket_lang::BoundSymbol;
@@ -137,7 +137,7 @@ pub(super) fn build_binding_context(
                 new_symbol_spans,
             } => {
                 if let Some(node) = graph.get_node(node_id) {
-                    if node.kind == NodeKind::TauriCommand {
+                    if node.kind.is_polyglot_resource() {
                         stub_ids.insert(node_id.clone());
                     } else {
                         target_ids.insert(node_id.clone());
@@ -155,7 +155,7 @@ pub(super) fn build_binding_context(
             }
             GraphOp::RenameSymbol { node_id, .. } => {
                 if let Some(node) = graph.get_node(node_id) {
-                    if node.kind == NodeKind::TauriCommand {
+                    if node.kind.is_polyglot_resource() {
                         stub_ids.insert(node_id.clone());
                     } else {
                         target_ids.insert(node_id.clone());

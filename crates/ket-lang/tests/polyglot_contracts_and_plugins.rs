@@ -1,0 +1,604 @@
+use ket_core::{
+    apply_patch_set, CausalPatch, EdgeKind, GraphOp, NodeKind, Witness,
+};
+use ket_lang::{
+    create_default_language_registry, ExternalLanguagePluginPin, ExternalPluginAdapter,
+    LanguageAdapter, LanguageBindRequest, SandboxPolicy, PLUGIN_PROTOCOL_VERSION,
+};
+use sha2::{Digest, Sha512};
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::Path;
+
+fn make_patch(id: &str, author: &str, mutates: Vec<GraphOp>) -> CausalPatch {
+    CausalPatch {
+        id: id.to_string(),
+        author: author.to_string(),
+        intent: id.to_string(),
+        goal_id: None,
+        base_frontier: "F0".to_string(),
+        parents: vec![],
+        assumes: vec![],
+        mutates,
+        witnesses: vec![],
+        principal: None,
+        signature: None,
+        read_deps: vec![],
+        removed_witnesses: vec![],
+        co_signed: false,
+        authorization: None,
+    }
+}
+
+fn sha512_file(path: &Path) -> String {
+    let bytes = fs::read(path).unwrap();
+    hex::encode(Sha512::digest(&bytes))
+}
+
+const SAMPLE_TOY_PLUGIN_PY: &str = r#"import json
+import re
+import sys
+
+PROTOCOL = "ket.plugin/v1"
+
+def parse_toy_source(module, file_path, source):
+    nodes = []
+    fn_pat = re.compile(r"fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)\s*->\s*([A-Za-z0-9_]+)\s*\{([^}]*)\}", re.M | re.S)
+    matches = list(fn_pat.finditer(source))
+    known = {}
+    for m in matches:
+        name = m.group(1)
+        known[name] = f"toy_fn_{module}_{name}"
+
+    for idx, m in enumerate(matches):
+        name = m.group(1)
+        params = m.group(2).strip()
+        ret = m.group(3).strip()
+        body_text = m.group(0)
+        node_id = known[name]
+        name_start = m.start(1) - m.start(0)
+        name_end = m.end(1) - m.start(0)
+        spans = [{
+            "start": name_start,
+            "end": name_end,
+            "target": {"kind": "self_decl"},
+            "kind": "declaration",
+            "bindingMode": "direct",
+        }]
+        edges = []
+        seen_edges = set()
+        inner_offset = m.start(4) - m.start(0)
+        inner = m.group(4)
+        for id_m in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_]*)\b", inner):
+            ident = id_m.group(1)
+            if ident in known and ident != name:
+                target_id = known[ident]
+                spans.append({
+                    "start": inner_offset + id_m.start(1),
+                    "end": inner_offset + id_m.end(1),
+                    "target": {"kind": "node", "nodeId": target_id},
+                    "kind": "reference",
+                    "bindingMode": "direct",
+                })
+                if target_id not in seen_edges:
+                    seen_edges.add(target_id)
+                    edges.append({"to": target_id, "kind": "calls"})
+        nodes.append({
+            "id": node_id,
+            "module": module,
+            "kind": "function",
+            "name": name,
+            "language": "toy",
+            "filePath": file_path,
+            "orderRank": (idx + 1) * 100,
+            "exported": True,
+            "isDefaultExport": False,
+            "contract": {
+                "signature": f"fn {name}({params}) -> {ret}",
+                "behaviorTags": ["toy_fn"],
+                "signatureSpans": [{
+                    "start": 3,
+                    "end": 3 + len(name),
+                    "target": {"kind": "self_decl"},
+                    "kind": "declaration",
+                    "bindingMode": "direct",
+                }],
+            },
+            "body": body_text,
+            "edges": edges,
+            "externalImports": [],
+            "symbolSpans": spans,
+            "spanIndexed": True,
+            "assumptions": [],
+        })
+    return nodes
+
+def handle(req):
+    method = req.get("method")
+    params = req.get("params") or {}
+    if method == "plugin/capabilities":
+        return {
+            "protocol": PROTOCOL,
+            "id": "toy",
+            "extensions": [".toy"],
+            "spanIndexed": True,
+            "supportsVerify": True,
+            "supportsResources": True,
+        }
+    if method == "plugin/parse_file":
+        nodes = parse_toy_source(params["module"], params["filePath"], params["source"])
+        return {"nodes": nodes}
+    if method == "plugin/bind_edit":
+        module = params["module"]
+        code = params["code"]
+        target_id = params.get("targetNodeId")
+        existing = {n["id"]: n for n in params.get("nodes", [])}
+        parsed = parse_toy_source(module, f"{module}.toy", code)
+        ops = []
+        for item in parsed:
+            ex = existing.get(target_id) if target_id else None
+            if ex is None:
+                for cand in existing.values():
+                    if cand.get("module") == module and cand.get("name") == item["name"]:
+                        ex = cand
+                        break
+            if ex is not None:
+                if ex["name"] != item["name"]:
+                    ops.append({
+                        "kind": "RenameSymbol",
+                        "nodeId": ex["id"],
+                        "newName": item["name"],
+                    })
+                ops.append({
+                    "kind": "ChangeContract",
+                    "nodeId": ex["id"],
+                    "newContract": item["contract"],
+                    "newBody": item["body"],
+                    "newEdges": item["edges"],
+                    "newSymbolSpans": item["symbolSpans"],
+                })
+            else:
+                ops.append({"kind": "AddNode", "node": item})
+        return {"ops": ops, "assumes": [], "boundSymbols": []}
+    if method == "plugin/project_file":
+        module = params["module"]
+        file_path = params["filePath"]
+        rendered = params.get("renderedBodies", {})
+        parts = []
+        for n in params.get("nodes", []):
+            parts.append(rendered.get(n["id"], n["body"]))
+        return {
+            "moduleName": module,
+            "fileName": f"{module}.toy",
+            "filePath": file_path,
+            "generatedImports": [],
+            "code": "\n\n".join(parts) + "\n",
+        }
+    if method == "plugin/verify":
+        files = params.get("files", [])
+        witnesses = params.get("witnesses", [])
+        type_errors = []
+        all_code = "\n".join(f.get("code", "") for f in files)
+        for f in files:
+            code = f.get("code", "")
+            if "TYPE_ERROR" in code:
+                type_errors.append(f"toy type error in {f.get('filePath')}")
+            if code.count("{") != code.count("}"):
+                type_errors.append(f"unbalanced braces in {f.get('filePath')}")
+        w_results = []
+        for w in witnesses:
+            needle = w.get("code", "")
+            passed = needle in all_code
+            w_results.append({
+                "witnessId": w["id"],
+                "description": w.get("description", ""),
+                "passed": passed,
+                "error": None if passed else f"expected pattern not found: {needle}",
+            })
+        return {
+            "ok": len(type_errors) == 0 and all(r["passed"] for r in w_results),
+            "typeErrors": type_errors,
+            "witnessResults": w_results,
+        }
+    if method == "plugin/extract_resources":
+        added_nodes = []
+        added_edges = []
+        for n in params.get("nodes", []):
+            if n.get("language") == "toy" and "@route(" in n.get("body", ""):
+                m = re.search(r'@route\("([^"]+)"\)', n["body"])
+                if m:
+                    path = m.group(1)
+                    rid = "http_route_toy_" + re.sub(r"[^a-z0-9]+", "_", path.lower()).strip("_")
+                    added_nodes.append({
+                        "id": rid,
+                        "module": "__toy_routes__",
+                        "kind": "http_route",
+                        "name": f"GET {path}",
+                        "language": "toy",
+                        "exported": True,
+                        "isDefaultExport": False,
+                        "contract": {"signature": f"toy::route GET {path}", "behaviorTags": ["toy_route"]},
+                        "body": f"toy route {path}",
+                        "edges": [],
+                        "externalImports": [],
+                        "symbolSpans": [],
+                        "spanIndexed": True,
+                        "assumptions": [],
+                    })
+                    added_edges.append({"from": n["id"], "edge": {"to": rid, "kind": "implements"}})
+        return {"addedNodes": added_nodes, "addedEdges": added_edges, "addedAssumptions": []}
+    raise RuntimeError(f"Unsupported method: {method}")
+
+def main():
+    raw = sys.stdin.read().strip()
+    req = json.loads(raw)
+    try:
+        res = handle(req)
+        out = {"jsonrpc": "2.0", "id": req.get("id", 1), "result": res}
+    except Exception as exc:
+        out = {"jsonrpc": "2.0", "id": req.get("id", 1), "error": {"code": -32000, "message": str(exc)}}
+    sys.stdout.write(json.dumps(out) + "\n")
+    sys.stdout.flush()
+
+if __name__ == "__main__":
+    main()
+"#;
+
+#[test]
+fn external_tier2_plugin_ingests_edits_projects_verifies_and_fails_closed_on_tampering() {
+    let plugin_dir = tempfile::tempdir().unwrap();
+    let plugin_path = plugin_dir.path().join("toy_plugin.py");
+    fs::write(&plugin_path, SAMPLE_TOY_PLUGIN_PY).unwrap();
+    let expected_sha512 = sha512_file(&plugin_path);
+
+    let bad_pin = ExternalLanguagePluginPin {
+        id: "toy".to_string(),
+        extensions: vec![".toy".to_string()],
+        entry_path: plugin_path.to_string_lossy().into_owned(),
+        expected_sha512: "not-a-valid-sha512".to_string(),
+    };
+    assert!(
+        ExternalPluginAdapter::new(bad_pin, SandboxPolicy::default()).is_err(),
+        "malformed SHA-512 pin must fail closed"
+    );
+
+    let pin = ExternalLanguagePluginPin {
+        id: "toy".to_string(),
+        extensions: vec![".toy".to_string()],
+        entry_path: plugin_path.to_string_lossy().into_owned(),
+        expected_sha512,
+    };
+
+    let policy = SandboxPolicy::default();
+    let mut reg = create_default_language_registry();
+    reg.register_external_plugin(pin.clone(), policy.clone())
+        .unwrap();
+
+    let repo_dir = tempfile::tempdir().unwrap();
+    fs::write(
+        repo_dir.path().join("billing.toy"),
+        "fn base_fee(x: int) -> int { return x + 5; }\n\nfn total_price(x: int) -> int { return base_fee(x) * 2; }\n",
+    )
+    .unwrap();
+
+    let adapter = ExternalPluginAdapter::new(pin, policy).unwrap();
+    let caps = adapter.capabilities().unwrap();
+    assert_eq!(caps.protocol, PLUGIN_PROTOCOL_VERSION);
+    assert_eq!(caps.id, "toy");
+    assert!(caps.span_indexed);
+
+    let ingested = reg.ingest_polyglot_repo(repo_dir.path()).unwrap();
+    assert_eq!(ingested.languages_detected, vec!["toy"]);
+    assert_eq!(ingested.files_ingested, 1);
+    let base_fee = ingested
+        .graph
+        .find_by_module_and_name("billing", "base_fee")
+        .unwrap();
+    let total_price = ingested
+        .graph
+        .find_by_module_and_name("billing", "total_price")
+        .unwrap();
+    assert!(total_price
+        .edges
+        .iter()
+        .any(|e| e.to == base_fee.id && e.kind == EdgeKind::Calls));
+
+    let bound = adapter
+        .bind_edit(
+            &ingested.graph,
+            &LanguageBindRequest {
+                module: "billing".to_string(),
+                code: "fn platform_fee(x: int) -> int { return x + 10; }".to_string(),
+                target_node_id: Some(base_fee.id.clone()),
+                behavior_tags: vec![],
+            },
+        )
+        .unwrap();
+    let applied = apply_patch_set(
+        &ingested.graph,
+        &[make_patch("p_toy_rename", "agent-toy", bound.ops)],
+    );
+    assert!(applied.structural_conflicts.is_empty());
+
+    let projected = adapter.project(&applied.graph).unwrap();
+    assert_eq!(projected.len(), 1);
+    assert!(
+        projected[0].code.contains("fn platform_fee(x: int) -> int { return x + 10; }"),
+        "expected renamed declaration in:\n{}",
+        projected[0].code
+    );
+    assert!(
+        projected[0].code.contains("return platform_fee(x) * 2;"),
+        "expected span-indexed rename propagation in caller:\n{}",
+        projected[0].code
+    );
+
+    let ver_ok = reg
+        .verify_polyglot_graph(
+            &applied.graph,
+            &[Witness {
+                id: "w_toy_renamed".to_string(),
+                description: "projected code references platform_fee".to_string(),
+                code: "platform_fee(x)".to_string(),
+                target_nodes: vec![total_price.id.clone()],
+            }],
+        )
+        .unwrap();
+    assert!(ver_ok.ok, "expected sandboxed plugin verification pass: {ver_ok:?}");
+    assert!(ver_ok.sandbox.is_some());
+
+    let broken = apply_patch_set(
+        &applied.graph,
+        &[make_patch(
+            "p_toy_bad",
+            "agent-toy",
+            vec![GraphOp::MutateBody {
+                node_id: base_fee.id.clone(),
+                new_body: "fn platform_fee(x: int) -> int { TYPE_ERROR }".to_string(),
+                new_edges: vec![],
+                new_symbol_spans: Some(vec![]),
+            }],
+        )],
+    );
+    let ver_fail = reg.verify_polyglot_graph(&broken.graph, &[]).unwrap();
+    assert!(!ver_fail.ok);
+    assert!(!ver_fail.type_errors.is_empty());
+
+    fs::write(
+        &plugin_path,
+        format!("{SAMPLE_TOY_PLUGIN_PY}\n# tampered byte\n"),
+    )
+    .unwrap();
+    let tampered_err = adapter
+        .project(&applied.graph)
+        .expect_err("tampered plugin must fail closed on SHA-512 mismatch");
+    assert!(
+        tampered_err.contains("SHA-512 mismatch"),
+        "unexpected error: {tampered_err}"
+    );
+}
+
+#[test]
+fn openapi_prisma_sql_and_graphql_linkers_wire_assumptions_and_flag_stale_consumers_on_relink() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    fs::write(
+        root.join("openapi.json"),
+        r#"{
+  "openapi": "3.0.0",
+  "paths": {
+    "/api/orders/{id}": {
+      "get": {
+        "operationId": "getOrder",
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["id", "totalCents"],
+                  "properties": {
+                    "id": { "type": "string" },
+                    "totalCents": { "type": "integer" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("schema.prisma"),
+        "model Order {\n  id String @id\n  totalCents Int\n}\n",
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("schema.sql"),
+        "CREATE TABLE invoices (\n  id TEXT PRIMARY KEY,\n  amount_cents INTEGER NOT NULL\n);\n",
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("schema.graphql"),
+        "type OrderSummary {\n  id: ID!\n  totalCents: Int!\n}\n\ntype Query {\n  orderSummary(id: ID!): OrderSummary!\n}\n",
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("client.ts"),
+        r#"export async function loadOrder(id: string) {
+  return fetch(`/api/orders/${id}`);
+}
+
+export async function listOrders(prisma: any) {
+  return prisma.order.findMany({ select: { id: true, totalCents: true } });
+}
+
+export async function fetchOrderGql(client: any) {
+  const q = gql`query GetOrder { orderSummary(id: "1") { id totalCents } }`;
+  return client.query(q);
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("billing.py"),
+        "def fetch_invoices(conn):\n    return conn.execute(\"SELECT id, amount_cents FROM invoices\")\n",
+    )
+    .unwrap();
+
+    let reg = create_default_language_registry();
+    let ingested = reg.ingest_polyglot_repo(root).unwrap();
+    let mut graph = ingested.graph;
+
+    let route_node = graph.get_node("http_route_get_api_orders_param").unwrap();
+    assert_eq!(route_node.kind, NodeKind::HttpRoute);
+    assert!(graph.get_node("db_table_order").is_some());
+    assert!(graph.get_node("db_col_order_totalcents").is_some());
+    assert!(graph.get_node("db_table_invoices").is_some());
+    assert!(graph.get_node("db_col_invoices_amount_cents").is_some());
+    assert!(graph.get_node("gql_op_query_ordersummary").is_some());
+    assert!(graph.get_node("gql_type_ordersummary").is_some());
+
+    let load_order_id = graph
+        .find_by_module_and_name("client", "loadOrder")
+        .unwrap()
+        .id
+        .clone();
+    let list_orders_id = graph
+        .find_by_module_and_name("client", "listOrders")
+        .unwrap()
+        .id
+        .clone();
+    let fetch_gql_id = graph
+        .find_by_module_and_name("client", "fetchOrderGql")
+        .unwrap()
+        .id
+        .clone();
+    let fetch_invoices_id = graph
+        .find_by_module_and_name("billing", "fetch_invoices")
+        .unwrap()
+        .id
+        .clone();
+
+    assert!(
+        !graph.node_assumptions(&load_order_id).is_empty(),
+        "OpenAPI consumer must store Contract assumption"
+    );
+    assert!(
+        !graph.node_assumptions(&list_orders_id).is_empty(),
+        "Prisma consumer must store Contract assumption"
+    );
+    assert!(
+        !graph.node_assumptions(&fetch_gql_id).is_empty(),
+        "GraphQL consumer must store Contract assumption"
+    );
+    assert!(
+        !graph.node_assumptions(&fetch_invoices_id).is_empty(),
+        "SQL consumer must store Contract assumption"
+    );
+    assert!(graph.collect_stale_assumption_conflicts(&[]).is_empty());
+
+    let openapi_asset_id = graph
+        .nodes
+        .values()
+        .find(|n| n.kind == NodeKind::Asset && n.name == "openapi.json")
+        .unwrap()
+        .id
+        .clone();
+    let prisma_asset_id = graph
+        .nodes
+        .values()
+        .find(|n| n.kind == NodeKind::Asset && n.name == "schema.prisma")
+        .unwrap()
+        .id
+        .clone();
+    let gql_asset_id = graph
+        .nodes
+        .values()
+        .find(|n| n.kind == NodeKind::Asset && n.name == "schema.graphql")
+        .unwrap()
+        .id
+        .clone();
+    let sql_asset_id = graph
+        .nodes
+        .values()
+        .find(|n| n.kind == NodeKind::Asset && n.name == "schema.sql")
+        .unwrap()
+        .id
+        .clone();
+
+    let mut oa = graph.get_node(&openapi_asset_id).unwrap().clone();
+    oa.body = oa.body.replace("totalCents", "totalMinorUnits");
+    graph.upsert_node(oa);
+
+    let mut pr = graph.get_node(&prisma_asset_id).unwrap().clone();
+    pr.body = "model Order {\n  id String @id\n  totalCents BigInt\n}\n".to_string();
+    graph.upsert_node(pr);
+
+    let mut gql = graph.get_node(&gql_asset_id).unwrap().clone();
+    gql.body = "type OrderSummary {\n  id: ID!\n  totalCents: Int!\n}\n\ntype Query {\n  orderSummary(id: ID!, currency: String!): OrderSummary!\n}\n".to_string();
+    graph.upsert_node(gql);
+
+    let mut sql = graph.get_node(&sql_asset_id).unwrap().clone();
+    sql.body = "CREATE TABLE invoices (\n  id TEXT PRIMARY KEY,\n  amount_cents BIGINT NOT NULL\n);\n".to_string();
+    graph.upsert_node(sql);
+
+    let touched: BTreeSet<String> = [
+        openapi_asset_id,
+        prisma_asset_id,
+        gql_asset_id,
+        sql_asset_id,
+    ]
+    .into_iter()
+    .collect();
+    let relink = reg.relink_incremental(&mut graph, &touched);
+    assert!(
+        relink.updated_resource_ids.len() >= 4,
+        "expected OpenAPI, Prisma, SQL, and GraphQL resources updated: {relink:?}"
+    );
+
+    let conflicts = graph.collect_stale_assumption_conflicts(&["p_schema_break".to_string()]);
+    assert!(
+        conflicts.iter().any(|c| c.patch_id.contains(&load_order_id)),
+        "expected OpenAPI consumer flagged: {conflicts:?}"
+    );
+    assert!(
+        conflicts.iter().any(|c| c.patch_id.contains(&list_orders_id)),
+        "expected Prisma consumer flagged: {conflicts:?}"
+    );
+    assert!(
+        conflicts.iter().any(|c| c.patch_id.contains(&fetch_gql_id)),
+        "expected GraphQL consumer flagged: {conflicts:?}"
+    );
+    assert!(
+        conflicts
+            .iter()
+            .any(|c| c.patch_id.contains(&fetch_invoices_id)),
+        "expected SQL consumer flagged: {conflicts:?}"
+    );
+
+    let consumer_ids: BTreeSet<String> = [
+        load_order_id,
+        list_orders_id,
+        fetch_gql_id,
+        fetch_invoices_id,
+    ]
+    .into_iter()
+    .collect();
+    reg.relink_incremental(&mut graph, &consumer_ids);
+    assert!(
+        graph.collect_stale_assumption_conflicts(&[]).is_empty(),
+        "updating consumers must clear all stale schema assumption conflicts"
+    );
+}

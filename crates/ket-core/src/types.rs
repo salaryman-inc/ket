@@ -21,6 +21,8 @@ pub enum NodeKind {
     DbMigration,
     HttpRoute,
     TauriCommand,
+    GraphQlType,
+    GraphQlOperation,
     EnvVar,
     PackageDep,
 }
@@ -36,11 +38,30 @@ impl NodeKind {
             Self::DbTable => 5,
             Self::DbColumn => 6,
             Self::DbMigration => 7,
-            Self::HttpRoute | Self::TauriCommand => 8,
+            Self::HttpRoute
+            | Self::TauriCommand
+            | Self::GraphQlType
+            | Self::GraphQlOperation => 8,
             Self::EnvVar => 9,
             Self::PackageDep => 10,
             Self::Asset => 11,
         }
+    }
+
+    /// Returns `true` for cross-language resource/contract nodes synthesized by polyglot linkers.
+    pub const fn is_polyglot_resource(&self) -> bool {
+        matches!(
+            self,
+            Self::DbTable
+                | Self::DbColumn
+                | Self::DbMigration
+                | Self::HttpRoute
+                | Self::TauriCommand
+                | Self::GraphQlType
+                | Self::GraphQlOperation
+                | Self::EnvVar
+                | Self::PackageDep
+        )
     }
 }
 
@@ -192,6 +213,9 @@ pub struct SemanticNode {
     /// for backward compatibility with pre-#39 persisted snapshots.
     #[serde(default, skip_serializing_if = "is_false")]
     pub span_indexed: bool,
+    /// Cross-language resource/contract assumptions recorded for this node.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assumptions: Vec<Assumption>,
 }
 
 fn default_ts_lang() -> String {
@@ -267,6 +291,7 @@ impl SemanticNode {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind")]
+#[allow(clippy::large_enum_variant)]
 pub enum GraphOp {
     SetProjection {
         #[serde(rename = "nodeId")]

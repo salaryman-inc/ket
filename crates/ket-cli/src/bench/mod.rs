@@ -214,6 +214,7 @@ fn node(i: usize, module: &str) -> SemanticNode {
         external_imports: vec![],
         symbol_spans: vec![],
         span_indexed: false,
+        assumptions: vec![],
     }
 }
 

@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
 use std::fmt;
 #[cfg(not(windows))]
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 #[cfg(not(windows))]
 use std::process::{Command, Stdio};
@@ -297,6 +297,31 @@ pub fn run_sandboxed_witness_with_policy(
     cwd: &Path,
     policy: &SandboxPolicy,
 ) -> std::io::Result<WitnessExecOutput> {
+    run_sandboxed_inner(program, args, cwd, None, policy)
+}
+
+/// Execute a sandboxed process with piped stdin bytes under an explicit [`SandboxPolicy`].
+///
+/// Used by Tier-2 external language plugins speaking line-delimited JSON-RPC over stdio
+/// (`ket.plugin/v1`) so plugin execution inherits the exact same OS-level network, filesystem,
+/// and resource containment as witness runs.
+pub fn run_sandboxed_stdio_with_policy(
+    program: &str,
+    args: &[&str],
+    cwd: &Path,
+    stdin_bytes: &[u8],
+    policy: &SandboxPolicy,
+) -> std::io::Result<WitnessExecOutput> {
+    run_sandboxed_inner(program, args, cwd, Some(stdin_bytes), policy)
+}
+
+fn run_sandboxed_inner(
+    program: &str,
+    args: &[&str],
+    cwd: &Path,
+    stdin_bytes: Option<&[u8]>,
+    policy: &SandboxPolicy,
+) -> std::io::Result<WitnessExecOutput> {
     let caps = if policy.force_unavailable_for_test {
         SandboxCapabilities::unavailable("OS sandbox forced unavailable by test policy")
     } else {
@@ -343,19 +368,20 @@ pub fn run_sandboxed_witness_with_policy(
     let unsafe_fallback = allow_unsandboxed;
 
     #[cfg(target_os = "linux")]
-    let mut output = execute_linux(program, args, cwd, policy, &caps, unsafe_fallback)?;
+    let mut output = execute_linux(program, args, cwd, stdin_bytes, policy, &caps, unsafe_fallback)?;
 
     #[cfg(target_os = "macos")]
-    let mut output = execute_macos(program, args, cwd, policy, &caps, unsafe_fallback)?;
+    let mut output = execute_macos(program, args, cwd, stdin_bytes, policy, &caps, unsafe_fallback)?;
 
     #[cfg(windows)]
-    let mut output = execute_windows(program, args, cwd, policy, &caps, unsafe_fallback)?;
+    let mut output = execute_windows(program, args, cwd, stdin_bytes, policy, &caps, unsafe_fallback)?;
 
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     let mut output = execute_unsandboxed_command(
         program,
         args,
         cwd,
+        stdin_bytes,
         policy,
         SandboxBackend::UnsandboxedFallback,
         false,
@@ -595,14 +621,27 @@ fn apply_scrubbed_env(cmd: &mut Command, program: &str, cwd: &Path) {
 #[cfg(not(windows))]
 fn run_command_with_timeout(
     cmd: &mut Command,
+    stdin_bytes: Option<&[u8]>,
     timeout: Duration,
     telemetry: SandboxTelemetry,
 ) -> std::io::Result<WitnessExecOutput> {
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    if stdin_bytes.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
     let mut child = cmd.spawn()?;
+    let in_handle = if let (Some(bytes), Some(mut in_pipe)) = (stdin_bytes, child.stdin.take()) {
+        let owned = bytes.to_vec();
+        Some(thread::spawn(move || {
+            let _ = in_pipe.write_all(&owned);
+            let _ = in_pipe.flush();
+        }))
+    } else {
+        None
+    };
     let mut out_pipe = child.stdout.take();
     let mut err_pipe = child.stderr.take();
 
@@ -636,6 +675,9 @@ fn run_command_with_timeout(
         thread::sleep(Duration::from_millis(10));
     };
 
+    if let Some(h) = in_handle {
+        let _ = h.join();
+    }
     let stdout = out_handle.join().unwrap_or_default();
     let stderr = err_handle.join().unwrap_or_default();
 
@@ -669,6 +711,7 @@ fn execute_unsandboxed_command(
     program: &str,
     args: &[&str],
     cwd: &Path,
+    stdin_bytes: Option<&[u8]>,
     policy: &SandboxPolicy,
     backend: SandboxBackend,
     network_isolated: bool,
@@ -694,7 +737,7 @@ fn execute_unsandboxed_command(
             None
         },
     };
-    run_command_with_timeout(&mut cmd, policy.timeout, telemetry)
+    run_command_with_timeout(&mut cmd, stdin_bytes, policy.timeout, telemetry)
 }
 
 #[cfg(unix)]
@@ -1019,6 +1062,7 @@ fn execute_linux(
     program: &str,
     args: &[&str],
     cwd: &Path,
+    stdin_bytes: Option<&[u8]>,
     policy: &SandboxPolicy,
     caps: &SandboxCapabilities,
     unsafe_unsandboxed: bool,
@@ -1136,7 +1180,7 @@ fn execute_linux(
                 violations: Vec::new(),
                 detail: None,
             };
-            run_command_with_timeout(&mut cmd, policy.timeout, telemetry)
+            run_command_with_timeout(&mut cmd, stdin_bytes, policy.timeout, telemetry)
         }
         SandboxBackend::LinuxUnshare => {
             let mut cmd = if policy.allow_network {
@@ -1166,7 +1210,7 @@ fn execute_linux(
                     None
                 },
             };
-            run_command_with_timeout(&mut cmd, policy.timeout, telemetry)
+            run_command_with_timeout(&mut cmd, stdin_bytes, policy.timeout, telemetry)
         }
         SandboxBackend::LinuxPrlimitOnly => {
             let mut cmd = Command::new(&inner_cmd[0]);
@@ -1183,7 +1227,7 @@ fn execute_linux(
                 violations: Vec::new(),
                 detail: Some("Running with prlimit only under --unsafe-unsandboxed-witnesses".to_string()),
             };
-            run_command_with_timeout(&mut cmd, policy.timeout, telemetry)
+            run_command_with_timeout(&mut cmd, stdin_bytes, policy.timeout, telemetry)
         }
         _ => {
             let mut cmd = Command::new(program);
@@ -1200,7 +1244,7 @@ fn execute_linux(
                 violations: Vec::new(),
                 detail: Some("Running unsandboxed under --unsafe-unsandboxed-witnesses".to_string()),
             };
-            run_command_with_timeout(&mut cmd, policy.timeout, telemetry)
+            run_command_with_timeout(&mut cmd, stdin_bytes, policy.timeout, telemetry)
         }
     }
 }
@@ -1327,6 +1371,7 @@ fn execute_macos(
     program: &str,
     args: &[&str],
     cwd: &Path,
+    stdin_bytes: Option<&[u8]>,
     policy: &SandboxPolicy,
     caps: &SandboxCapabilities,
     unsafe_unsandboxed: bool,
@@ -1362,7 +1407,7 @@ fn execute_macos(
             violations: Vec::new(),
             detail: None,
         };
-        run_command_with_timeout(&mut cmd, policy.timeout, telemetry)
+        run_command_with_timeout(&mut cmd, stdin_bytes, policy.timeout, telemetry)
     } else {
         let mut cmd = Command::new(program);
         cmd.args(args).current_dir(cwd);
@@ -1378,7 +1423,7 @@ fn execute_macos(
             violations: Vec::new(),
             detail: Some("Running unsandboxed under --unsafe-unsandboxed-witnesses".to_string()),
         };
-        run_command_with_timeout(&mut cmd, policy.timeout, telemetry)
+        run_command_with_timeout(&mut cmd, stdin_bytes, policy.timeout, telemetry)
     }
 }
 
@@ -1392,7 +1437,7 @@ mod win_impl {
     use std::collections::BTreeSet;
     use std::ffi::OsStr;
     use std::fs::File;
-    use std::io::{self, Read};
+    use std::io::{self, Read, Write};
     use std::path::{Path, PathBuf};
     use std::sync::{Mutex, OnceLock};
     use std::thread;
@@ -1952,6 +1997,7 @@ mod win_impl {
         program: &str,
         args: &[&str],
         cwd: &Path,
+        stdin_bytes: Option<&[u8]>,
         policy: &SandboxPolicy,
         caps: &SandboxCapabilities,
         unsafe_unsandboxed: bool,
@@ -2025,7 +2071,12 @@ mod win_impl {
 
         let (out_read, out_write) = anonymous_pipe()?;
         let (err_read, err_write) = anonymous_pipe()?;
-        let null_in = null_device()?;
+        let (stdin_read_pipe, stdin_write_pipe, null_in) = if stdin_bytes.is_some() {
+            let (r, w) = anonymous_pipe()?;
+            (Some(r), Some(w), None)
+        } else {
+            (None, None, Some(null_device()?))
+        };
 
         let mut launch = Launch::new(&exe);
         launch.args(&prefix_args).args(args).current_dir(cwd);
@@ -2096,7 +2147,12 @@ mod win_impl {
                 }
             }
         }
-        launch.stdin(&null_in).stdout(&out_write).stderr(&err_write);
+        if let Some(ref in_r) = stdin_read_pipe {
+            launch.stdin(in_r);
+        } else if let Some(ref null_in) = null_in {
+            launch.stdin(null_in);
+        }
+        launch.stdout(&out_write).stderr(&err_write);
         if let Some(p) = profile {
             launch.app_container(p);
         }
@@ -2109,7 +2165,19 @@ mod win_impl {
 
         drop(out_write);
         drop(err_write);
+        drop(stdin_read_pipe);
         drop(null_in);
+
+        let in_handle = if let (Some(bytes), Some(in_w)) = (stdin_bytes, stdin_write_pipe) {
+            let owned = bytes.to_vec();
+            Some(thread::spawn(move || {
+                let mut file = File::from(in_w);
+                let _ = file.write_all(&owned);
+                let _ = file.flush();
+            }))
+        } else {
+            None
+        };
 
         let out_handle = thread::spawn(move || {
             let mut file = File::from(out_read);
@@ -2144,6 +2212,9 @@ mod win_impl {
         };
         drop(job);
 
+        if let Some(h) = in_handle {
+            let _ = h.join();
+        }
         let stdout = out_handle.join().unwrap_or_default();
         let stderr = err_handle.join().unwrap_or_default();
 

@@ -568,12 +568,13 @@ pub fn project_asset_nodes(graph: &SemanticGraph) -> Vec<ProjectedAsset> {
 pub struct TypeScriptLanguageAdapter;
 
 impl LanguageAdapter for TypeScriptLanguageAdapter {
-    fn id(&self) -> &'static str {
+    #[allow(clippy::unnecessary_literal_bound)]
+    fn id(&self) -> &str {
         "ts"
     }
 
-    fn extensions(&self) -> &'static [&'static str] {
-        &[".ts", ".tsx"]
+    fn extensions(&self) -> Vec<&str> {
+        vec![".ts", ".tsx"]
     }
 
     fn ingest(&self, source_dir: &Path) -> Result<LanguageIngestOutput, String> {
@@ -720,6 +721,7 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
                     external_imports: external_imports.clone(),
                     symbol_spans,
                     span_indexed: true,
+                    assumptions: vec![],
                 });
             }
         }
@@ -931,6 +933,7 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
                         external_imports: vec![],
                         symbol_spans,
                         span_indexed: true,
+                        assumptions: vec![],
                     },
                 });
             }

@@ -61,12 +61,13 @@ pub fn extract_py_signature(body: &str) -> String {
 pub struct PythonLanguageAdapter;
 
 impl LanguageAdapter for PythonLanguageAdapter {
-    fn id(&self) -> &'static str {
+    #[allow(clippy::unnecessary_literal_bound)]
+    fn id(&self) -> &str {
         "py"
     }
 
-    fn extensions(&self) -> &'static [&'static str] {
-        &[".py"]
+    fn extensions(&self) -> Vec<&str> {
+        vec![".py"]
     }
 
     fn ingest(&self, source_dir: &Path) -> Result<LanguageIngestOutput, String> {
@@ -206,6 +207,7 @@ impl LanguageAdapter for PythonLanguageAdapter {
                     external_imports,
                     symbol_spans: vec![],
                     span_indexed: true,
+                    assumptions: vec![],
                 });
                 continue;
             }
@@ -254,6 +256,7 @@ impl LanguageAdapter for PythonLanguageAdapter {
                     external_imports: external_imports.clone(),
                     symbol_spans,
                     span_indexed: true,
+                    assumptions: vec![],
                 });
             }
         }
@@ -432,6 +435,7 @@ impl LanguageAdapter for PythonLanguageAdapter {
                         external_imports,
                         symbol_spans,
                         span_indexed: true,
+                        assumptions: vec![],
                     },
                 });
             }

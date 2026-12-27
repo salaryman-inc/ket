@@ -1,8 +1,8 @@
 use crate::merkle::{MerkleNodeMap, MerkleValue, PersistentMap};
 use crate::types::{
-    Assumption, Contract, Edge, EdgeKind, GraphOp, ModuleName, NodeId, NodeKind, QueryKind,
-    SemanticNode, SpanBindingMode, SuperpositionVariant, SymbolRefTarget, SymbolSpanKind,
-    SymbolSpanRef, Witness,
+    Assumption, CausalConflict, Contract, Edge, EdgeKind, GraphOp, ModuleName, NodeId, NodeKind,
+    PatchId, QueryKind, SemanticNode, SpanBindingMode, SuperpositionVariant, SymbolRefTarget,
+    SymbolSpanKind, SymbolSpanRef, Witness,
 };
 use crate::witness::{WitnessIndex, WitnessSelection};
 use serde::ser::SerializeMap;
@@ -75,7 +75,65 @@ impl MerkleValue for SemanticNode {
         }
         h.update([u8::from(self.span_indexed)]);
         feed_spans(&mut h, &self.symbol_spans);
+        if !self.assumptions.is_empty() {
+            h.update(b"ket-node-assumptions-v1:");
+            feed_assumptions(&mut h, &self.assumptions);
+        }
         h.finalize().into()
+    }
+}
+
+const fn assumption_target_id(assumption: &Assumption) -> Option<&str> {
+    match assumption {
+        Assumption::Contract { node_id, .. } | Assumption::BehaviorTag { node_id, .. } => {
+            Some(node_id.as_str())
+        }
+        Assumption::Query { .. } => None,
+    }
+}
+
+fn feed_assumptions(h: &mut Sha256, assumptions: &[Assumption]) {
+    h.update((assumptions.len() as u64).to_be_bytes());
+    for a in assumptions {
+        match a {
+            Assumption::Contract {
+                node_id,
+                expected_contract_hash,
+                expected_summary,
+            } => {
+                h.update([0u8]);
+                feed_str(h, node_id);
+                feed_str(h, expected_contract_hash);
+                feed_str(h, expected_summary);
+            }
+            Assumption::BehaviorTag {
+                node_id,
+                tag,
+                expected_present,
+            } => {
+                h.update([1u8]);
+                feed_str(h, node_id);
+                feed_str(h, tag);
+                h.update([u8::from(*expected_present)]);
+            }
+            Assumption::Query {
+                query,
+                target,
+                expected_node_ids,
+            } => {
+                h.update([2u8]);
+                h.update([match query {
+                    QueryKind::ModuleNodes => 0u8,
+                    QueryKind::Implementors => 1u8,
+                    QueryKind::Callers => 2u8,
+                }]);
+                feed_str(h, target);
+                h.update((expected_node_ids.len() as u64).to_be_bytes());
+                for id in expected_node_ids {
+                    feed_str(h, id);
+                }
+            }
+        }
     }
 }
 
@@ -538,6 +596,7 @@ pub fn render_contract_signature_normalized(
             external_imports: Vec::new(),
             symbol_spans: Vec::new(),
             span_indexed: false,
+            assumptions: Vec::new(),
         };
         dummy.name = self_placeholder.to_string();
         resolve_template(&contract.signature, graph, Some(&dummy))
@@ -642,6 +701,8 @@ pub struct SemanticGraph {
     by_module: PersistentMap<PersistentNodeSet>,
     by_name: PersistentMap<PersistentNodeSet>,
     reverse_edges: PersistentMap<PersistentNodeSet>,
+    by_assumed_resource: PersistentMap<PersistentNodeSet>,
+    nodes_with_assumptions: PersistentNodeSet,
     tombstones: PersistentMap<bool>,
     project_root: Option<Arc<std::path::Path>>,
 }
@@ -714,44 +775,61 @@ impl SemanticGraph {
         let unique_nodes: Vec<Arc<SemanticNode>> = deduped.into_values().collect();
         let slice = unique_nodes.as_slice();
 
-        let (mut primary, by_module, by_name, reverse_edges) = thread::scope(|scope| {
-            let h_mod = scope.spawn(|| {
-                let mut map = PersistentMap::new();
-                for n in slice {
-                    set_insert(&mut map, &n.module, &n.id);
-                }
-                map
-            });
-            let h_name = scope.spawn(|| {
-                let mut map = PersistentMap::new();
-                for n in slice {
-                    set_insert(&mut map, &n.name, &n.id);
-                }
-                map
-            });
-            let h_rev = scope.spawn(|| {
-                let mut map = PersistentMap::new();
-                for n in slice {
-                    for e in &n.edges {
-                        set_insert(&mut map, &e.to, &n.id);
+        let (mut primary, by_module, by_name, reverse_edges, (by_assumed_resource, nodes_with_assumptions)) =
+            thread::scope(|scope| {
+                let h_mod = scope.spawn(|| {
+                    let mut map = PersistentMap::new();
+                    for n in slice {
+                        set_insert(&mut map, &n.module, &n.id);
                     }
-                    visit_node_refs(n, |r| {
-                        set_insert(&mut map, r, &n.id);
-                    });
+                    map
+                });
+                let h_name = scope.spawn(|| {
+                    let mut map = PersistentMap::new();
+                    for n in slice {
+                        set_insert(&mut map, &n.name, &n.id);
+                    }
+                    map
+                });
+                let h_rev = scope.spawn(|| {
+                    let mut map = PersistentMap::new();
+                    for n in slice {
+                        for e in &n.edges {
+                            set_insert(&mut map, &e.to, &n.id);
+                        }
+                        visit_node_refs(n, |r| {
+                            set_insert(&mut map, r, &n.id);
+                        });
+                    }
+                    map
+                });
+                let h_assumes = scope.spawn(|| {
+                    let mut by_res = PersistentMap::new();
+                    let mut with_assumes = PersistentMap::new();
+                    for n in slice {
+                        if !n.assumptions.is_empty() {
+                            with_assumes.insert_key(&n.id);
+                            for a in &n.assumptions {
+                                if let Some(target) = assumption_target_id(a) {
+                                    set_insert(&mut by_res, target, &n.id);
+                                }
+                            }
+                        }
+                    }
+                    (by_res, with_assumes)
+                });
+                let mut primary = MerkleNodeMap::new();
+                for n in slice {
+                    primary.insert_deferred_arc(n.id.clone(), Arc::clone(n));
                 }
-                map
+                (
+                    primary,
+                    h_mod.join().expect("by_module builder thread"),
+                    h_name.join().expect("by_name builder thread"),
+                    h_rev.join().expect("reverse_edges builder thread"),
+                    h_assumes.join().expect("assumptions builder thread"),
+                )
             });
-            let mut primary = MerkleNodeMap::new();
-            for n in slice {
-                primary.insert_deferred_arc(n.id.clone(), Arc::clone(n));
-            }
-            (
-                primary,
-                h_mod.join().expect("by_module builder thread"),
-                h_name.join().expect("by_name builder thread"),
-                h_rev.join().expect("reverse_edges builder thread"),
-            )
-        });
 
         primary.finalize_hashes();
 
@@ -760,6 +838,8 @@ impl SemanticGraph {
             by_module,
             by_name,
             reverse_edges,
+            by_assumed_resource,
+            nodes_with_assumptions,
             tombstones: PersistentMap::new(),
             project_root: None,
         }
@@ -839,6 +919,169 @@ impl SemanticGraph {
         true
     }
 
+    /// Append or update a typed assumption on `node_id` and update the assumption index.
+    pub fn add_assumption(&mut self, node_id: &str, assumption: Assumption) -> bool {
+        let Some(old) = self.nodes.get(node_id).cloned() else {
+            return false;
+        };
+        if old.assumptions.contains(&assumption) {
+            return false;
+        }
+        let mut node = old.clone();
+        match &assumption {
+            Assumption::Contract {
+                node_id: target, ..
+            } => {
+                node.assumptions.retain(|existing| {
+                    !matches!(
+                        existing,
+                        Assumption::Contract { node_id: cur, .. } if cur == target
+                    )
+                });
+            }
+            Assumption::BehaviorTag {
+                node_id: target,
+                tag,
+                ..
+            } => {
+                node.assumptions.retain(|existing| {
+                    !matches!(
+                        existing,
+                        Assumption::BehaviorTag {
+                            node_id: cur,
+                            tag: cur_tag,
+                            ..
+                        } if cur == target && cur_tag == tag
+                    )
+                });
+            }
+            Assumption::Query { query, target, .. } => {
+                node.assumptions.retain(|existing| {
+                    !matches!(
+                        existing,
+                        Assumption::Query {
+                            query: cur_q,
+                            target: cur_t,
+                            ..
+                        } if cur_q == query && cur_t == target
+                    )
+                });
+            }
+        }
+        node.assumptions.push(assumption);
+        self.update_assumptions_index_diff(&old.id, &old.assumptions, &node.assumptions);
+        self.nodes.insert(node.id.clone(), node);
+        true
+    }
+
+    /// Replace all stored resource/contract assumptions on `node_id` and update indexes.
+    pub fn replace_assumptions(&mut self, node_id: &str, assumptions: Vec<Assumption>) -> bool {
+        let Some(old) = self.nodes.get(node_id).cloned() else {
+            return false;
+        };
+        if old.assumptions == assumptions {
+            return false;
+        }
+        let mut node = old.clone();
+        node.assumptions = assumptions;
+        self.update_assumptions_index_diff(&old.id, &old.assumptions, &node.assumptions);
+        self.nodes.insert(node.id.clone(), node);
+        true
+    }
+
+    /// Replace polyglot resource edges (`UsesResource` and `Implements` targeting resource nodes)
+    /// on `node_id` while preserving all non-resource semantic edges.
+    pub fn replace_resource_edges(&mut self, node_id: &str, new_resource_edges: Vec<Edge>) -> bool {
+        let Some(old) = self.nodes.get(node_id).cloned() else {
+            return false;
+        };
+        let mut next_edges: Vec<Edge> = old
+            .edges
+            .iter()
+            .filter(|e| {
+                if e.kind == EdgeKind::UsesResource {
+                    return false;
+                }
+                if e.kind == EdgeKind::Implements {
+                    let points_to_resource = self
+                        .nodes
+                        .get(&e.to)
+                        .is_none_or(|target| target.kind.is_polyglot_resource());
+                    if points_to_resource {
+                        return false;
+                    }
+                }
+                true
+            })
+            .cloned()
+            .collect();
+        for edge in new_resource_edges {
+            if !next_edges
+                .iter()
+                .any(|e| e.to == edge.to && e.kind == edge.kind)
+            {
+                next_edges.push(edge);
+            }
+        }
+        if old.edges == next_edges {
+            return false;
+        }
+        let mut node = old.clone();
+        node.edges = next_edges;
+        self.update_reverse_edges_diff(&old.id, &old, &node);
+        self.nodes.insert(node.id.clone(), node);
+        true
+    }
+
+    /// Return stored cross-language assumptions attached to `node_id`.
+    pub fn node_assumptions(&self, node_id: &str) -> &[Assumption] {
+        self.nodes
+            .get(node_id)
+            .map_or(&[], |n| n.assumptions.as_slice())
+    }
+
+    /// Return all consumer node IDs holding stored assumptions targeting `resource_id`.
+    pub fn assumption_dependents(&self, resource_id: &str) -> BTreeSet<NodeId> {
+        self.by_assumed_resource
+            .get(resource_id)
+            .map_or_else(BTreeSet::new, PersistentMap::keys_sorted)
+    }
+
+    /// Return all node IDs that currently store one or more assumptions.
+    pub fn nodes_with_assumptions(&self) -> BTreeSet<NodeId> {
+        self.nodes_with_assumptions.keys_sorted()
+    }
+
+    /// Evaluate every node's stored resource assumptions against the current graph and emit
+    /// a `CausalConflict` for each broken assumption.
+    pub fn collect_stale_assumption_conflicts(
+        &self,
+        caused_by_patch_ids: &[PatchId],
+    ) -> Vec<CausalConflict> {
+        let mut conflicts = Vec::new();
+        for consumer_id in self.nodes_with_assumptions.keys_sorted() {
+            let Some(consumer) = self.nodes.get(&consumer_id) else {
+                continue;
+            };
+            for assumption in &consumer.assumptions {
+                if let Err((reason, old_reality, new_reality)) = self.check_assumption(assumption) {
+                    conflicts.push(CausalConflict {
+                        patch_id: format!("stale_consumer:{}", consumer.id),
+                        caused_by_patch_ids: caused_by_patch_ids.to_vec(),
+                        assumption: assumption.clone(),
+                        reason: format!(
+                            "Stale consumer {} ({}) broken by resource contract change: {reason}",
+                            consumer.name, consumer.id
+                        ),
+                        old_reality,
+                        new_reality,
+                    });
+                }
+            }
+        }
+        conflicts
+    }
+
     fn index_node(&mut self, node: &SemanticNode) {
         set_insert(&mut self.by_module, &node.module, &node.id);
         set_insert(&mut self.by_name, &node.name, &node.id);
@@ -848,6 +1091,14 @@ impl SemanticGraph {
         visit_node_refs(node, |r| {
             set_insert(&mut self.reverse_edges, r, &node.id);
         });
+        if !node.assumptions.is_empty() {
+            self.nodes_with_assumptions.insert_key(&node.id);
+            for a in &node.assumptions {
+                if let Some(target) = assumption_target_id(a) {
+                    set_insert(&mut self.by_assumed_resource, target, &node.id);
+                }
+            }
+        }
     }
 
     fn unindex_node(&mut self, node: &SemanticNode) {
@@ -859,6 +1110,44 @@ impl SemanticGraph {
         visit_node_refs(node, |r| {
             set_remove(&mut self.reverse_edges, r, &node.id);
         });
+        if !node.assumptions.is_empty() {
+            self.nodes_with_assumptions.remove_key(&node.id);
+            for a in &node.assumptions {
+                if let Some(target) = assumption_target_id(a) {
+                    set_remove(&mut self.by_assumed_resource, target, &node.id);
+                }
+            }
+        }
+    }
+
+    fn update_assumptions_index_diff(
+        &mut self,
+        node_id: &str,
+        old_assumptions: &[Assumption],
+        new_assumptions: &[Assumption],
+    ) {
+        if old_assumptions == new_assumptions {
+            return;
+        }
+        if old_assumptions.is_empty() && !new_assumptions.is_empty() {
+            self.nodes_with_assumptions.insert_key(node_id);
+        } else if !old_assumptions.is_empty() && new_assumptions.is_empty() {
+            self.nodes_with_assumptions.remove_key(node_id);
+        }
+        let old_targets: BTreeSet<&str> = old_assumptions
+            .iter()
+            .filter_map(assumption_target_id)
+            .collect();
+        let new_targets: BTreeSet<&str> = new_assumptions
+            .iter()
+            .filter_map(assumption_target_id)
+            .collect();
+        for removed in old_targets.difference(&new_targets) {
+            set_remove(&mut self.by_assumed_resource, removed, node_id);
+        }
+        for added in new_targets.difference(&old_targets) {
+            set_insert(&mut self.by_assumed_resource, added, node_id);
+        }
     }
 
     fn update_reverse_edges_diff(&mut self, node_id: &str, old: &SemanticNode, new: &SemanticNode) {
@@ -908,6 +1197,7 @@ impl SemanticGraph {
             set_insert(&mut self.by_name, &new.name, &new.id);
         }
         self.update_reverse_edges_diff(&old.id, old, new);
+        self.update_assumptions_index_diff(&old.id, &old.assumptions, &new.assumptions);
     }
 
     pub(crate) fn rehash_dirty(&mut self) {
@@ -1023,7 +1313,8 @@ impl SemanticGraph {
             let Some(node) = self.get_node(&cur) else {
                 continue;
             };
-            if !matches!(node.kind, NodeKind::Asset | NodeKind::TauriCommand)
+            if node.kind != NodeKind::Asset
+                && !node.kind.is_polyglot_resource()
                 && expanded_modules.insert(node.module.clone())
             {
                 for sibling in self.get_nodes_by_module(&node.module) {
@@ -1060,7 +1351,7 @@ impl SemanticGraph {
                 affected.insert(id.clone());
                 if self.get_node(&id).is_none() {
                     if let Some(old_node) = prev.get_node(&id) {
-                        if !matches!(old_node.kind, NodeKind::Asset | NodeKind::TauriCommand) {
+                        if old_node.kind != NodeKind::Asset && !old_node.kind.is_polyglot_resource() {
                             for sibling in self.get_nodes_by_module(&old_node.module) {
                                 affected.insert(sibling.id.clone());
                             }
@@ -1301,6 +1592,7 @@ impl SemanticGraph {
                     external_imports: projection.external_imports.clone(),
                     symbol_spans: old.symbol_spans.clone(),
                     span_indexed: old.span_indexed,
+                    assumptions: old.assumptions.clone(),
                 };
                 self.insert_node_with_mode(node_id, kh, node, defer_merkle_hash);
             }
@@ -1333,6 +1625,7 @@ impl SemanticGraph {
                     external_imports: old.external_imports.clone(),
                     symbol_spans,
                     span_indexed,
+                    assumptions: old.assumptions.clone(),
                 };
                 self.update_reverse_edges_diff(node_id, old, &node);
                 self.insert_node_with_mode(node_id, kh, node, defer_merkle_hash);
@@ -1367,6 +1660,7 @@ impl SemanticGraph {
                     external_imports: old.external_imports.clone(),
                     symbol_spans,
                     span_indexed,
+                    assumptions: old.assumptions.clone(),
                 };
                 self.update_reverse_edges_diff(node_id, old, &node);
                 self.insert_node_with_mode(node_id, kh, node, defer_merkle_hash);
@@ -1507,6 +1801,7 @@ impl SemanticGraph {
                     external_imports: old.external_imports.clone(),
                     symbol_spans,
                     span_indexed,
+                    assumptions: old.assumptions.clone(),
                 };
                 self.update_reverse_edges_diff(node_id, &old, &node);
                 self.insert_node_with_mode(node_id, kh, node, defer_merkle_hash);

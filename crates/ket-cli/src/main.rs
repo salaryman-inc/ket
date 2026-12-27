@@ -3,6 +3,7 @@ mod agent_proxy;
 mod bench;
 mod bridge;
 mod maintenance;
+mod migration;
 mod daily;
 mod release;
 
@@ -40,6 +41,8 @@ enum Commands {
     Access(access::Commands),
     #[command(flatten)]
     Maintenance(maintenance::Commands),
+    #[command(flatten)]
+    Migration(migration::Commands),
     /// Report saved lens edits and incoming Frontiers until interrupted
     Watch(watch::Watch),
     /// Initialize durable .ket/ workspace config & local ML-DSA-87 signing keypair
@@ -172,6 +175,7 @@ fn run(cli: Cli) -> Result<(), String> {
         Commands::Access(command) => access::run(command)?,
         Commands::Bridge(command) => bridge::run(command)?,
         Commands::Maintenance(command) => return maintenance::run(command),
+        Commands::Migration(command) => return migration::run(command),
         Commands::Watch(options) => return options.run(),
         Commands::AgentProxy(options) => return options.run(),
         Commands::Init {

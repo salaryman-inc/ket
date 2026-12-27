@@ -37,7 +37,7 @@ impl BindingSymbolStub {
             file_path: node.file_path.clone(),
             directive: node.directive.clone(),
             contract: node.contract.clone(),
-            edges: if node.kind == NodeKind::TauriCommand {
+            edges: if node.kind.is_polyglot_resource() {
                 node.edges.clone()
             } else {
                 Vec::new()
@@ -66,6 +66,7 @@ impl BindingSymbolStub {
             external_imports: Vec::new(),
             symbol_spans: Vec::new(),
             span_indexed: true,
+            assumptions: Vec::new(),
         }
     }
 }

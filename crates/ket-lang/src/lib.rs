@@ -1,8 +1,10 @@
 mod assets;
 pub mod cache;
+pub mod contracts;
 mod files;
 pub use assets::{asset_bytes, asset_node, binary_asset_digest};
 pub use files::{project_files, ProjectIgnores};
+pub mod plugin;
 pub mod python;
 pub(crate) mod py_scope;
 pub mod registry;
@@ -21,18 +23,25 @@ pub use cache::{
     inspect_cache_dir, CacheInspection, CachedVerificationPayload, DeterminismTier,
     VerificationCache, VerificationCacheConfig, VerificationCacheKey, VerificationCacheStats,
 };
+pub use contracts::{
+    extract_http_client_calls, extract_http_route_handlers, link_graphql_contracts,
+    link_openapi_contracts, link_sql_prisma_contracts, normalize_route_path,
+};
+pub use plugin::{
+    ExternalPluginAdapter, ExternalPluginCapabilities, PLUGIN_PROTOCOL_VERSION,
+};
 pub use python::PythonLanguageAdapter;
 pub use registry::{
-    verify_external_plugin_digest, BoundSymbol, ExternalLanguagePluginPin, LanguageAdapter,
-    LanguageBindRequest, LanguageBindResult, LanguageIngestOutput, LanguageRegistry,
-    PolyglotIngestSummary, PolyglotResourceLinkResult,
+    verify_external_plugin_digest, BoundSymbol, ExternalLanguagePluginPin, IncrementalRelinkReport,
+    LanguageAdapter, LanguageBindRequest, LanguageBindResult, LanguageIngestOutput,
+    LanguageRegistry, PolyglotIngestSummary, PolyglotResourceLinkResult,
 };
 pub use rust_lang::RustLanguageAdapter;
 pub use sandbox::{
     aggregate_sandbox_telemetry, probe_sandbox_capabilities, probe_sandbox_capabilities_uncached,
-    run_sandboxed_witness, run_sandboxed_witness_with_policy, unsafe_unsandboxed_env_enabled,
-    SandboxBackend, SandboxCapabilities, SandboxPolicy, WitnessExecOutput,
-    DEFAULT_MAX_MEMORY_BYTES, DEFAULT_MAX_PROCESSES, DEFAULT_WITNESS_TIMEOUT,
+    run_sandboxed_stdio_with_policy, run_sandboxed_witness, run_sandboxed_witness_with_policy,
+    unsafe_unsandboxed_env_enabled, SandboxBackend, SandboxCapabilities, SandboxPolicy,
+    WitnessExecOutput, DEFAULT_MAX_MEMORY_BYTES, DEFAULT_MAX_PROCESSES, DEFAULT_WITNESS_TIMEOUT,
     UNSAFE_UNSANDBOXED_ENV,
 };
 pub use svelte::SvelteLanguageAdapter;
@@ -59,6 +68,9 @@ pub fn create_default_language_registry() -> LanguageRegistry {
     registry.register_lazy("svelte", &[".svelte"], || Arc::new(SvelteLanguageAdapter));
     registry.register_lazy("rs", &[".rs"], || Arc::new(RustLanguageAdapter));
     registry.register_resource_linker(link_tauri_commands);
+    registry.register_resource_linker(link_openapi_contracts);
+    registry.register_resource_linker(link_sql_prisma_contracts);
+    registry.register_resource_linker(link_graphql_contracts);
     registry
 }
 
