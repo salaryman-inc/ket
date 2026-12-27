@@ -302,6 +302,34 @@ impl LanguageAdapter for SvelteLanguageAdapter {
                 })
                 .collect();
 
+            if !external_imports.is_empty() {
+                nodes.push(SemanticNode {
+                    id: format!("sv_imports_{module}"),
+                    module: module.clone(),
+                    kind: NodeKind::Statement,
+                    name: "__svelte_imports__".to_string(),
+                    language: "svelte".to_string(),
+                    file_path: Some(rel.clone()),
+                    directive: Some(sfc.script_open_tag.clone()),
+                    order_rank: Some(0),
+                    leading_trivia: None,
+                    previous_names: vec![],
+                    exported: false,
+                    is_default_export: false,
+                    contract: Contract {
+                        signature: "svelte:imports".to_string(),
+                        behavior_tags: vec!["svelte_imports".to_string()],
+                        signature_spans: vec![],
+                    },
+                    body: String::new(),
+                    edges: vec![],
+                    external_imports,
+                    symbol_spans: vec![],
+                    span_indexed: true,
+                    assumptions: vec![],
+                });
+            }
+
             let mut local_ids: BTreeMap<String, (NodeId, ModuleName, NodeKind)> = BTreeMap::new();
             for d in &parsed.decls {
                 let prefix = match d.kind {
@@ -337,7 +365,7 @@ impl LanguageAdapter for SvelteLanguageAdapter {
                     contract,
                     body: d.text,
                     edges,
-                    external_imports: external_imports.clone(),
+                    external_imports: vec![],
                     symbol_spans,
                     span_indexed: true,
                     assumptions: vec![],
@@ -636,7 +664,12 @@ impl LanguageAdapter for SvelteLanguageAdapter {
             let script_nodes: Vec<&SemanticNode> = sv_nodes
                 .iter()
                 .copied()
-                .filter(|n| n.name != "__svelte_markup__" && n.name != "__svelte_style__")
+                .filter(|n| {
+                    !matches!(
+                        n.name.as_str(),
+                        "__svelte_imports__" | "__svelte_markup__" | "__svelte_style__"
+                    )
+                })
                 .collect();
             let markup_node = sv_nodes.iter().copied().find(|n| n.name == "__svelte_markup__");
             let style_node = sv_nodes.iter().copied().find(|n| n.name == "__svelte_style__");
@@ -649,28 +682,36 @@ impl LanguageAdapter for SvelteLanguageAdapter {
                 .find_map(|n| n.file_path.clone())
                 .unwrap_or_else(|| format!("{module}.svelte"));
 
-            let mut imports = BTreeSet::new();
-            for n in &script_nodes {
+            let mut generated_imports = Vec::new();
+            let mut import_seen = BTreeSet::new();
+            for n in &sv_nodes {
                 for ei in &n.external_imports {
                     let line = if ei.is_type_only {
                         format!("import type {} from \"{}\";", ei.clause, ei.specifier)
                     } else {
                         format!("import {} from \"{}\";", ei.clause, ei.specifier)
                     };
-                    imports.insert(line);
+                    if import_seen.insert(line.clone()) {
+                        generated_imports.push(line);
+                    }
                 }
             }
 
             let mut script_lines = Vec::new();
-            if !imports.is_empty() {
-                script_lines.push(imports.iter().cloned().collect::<Vec<_>>().join("\n"));
+            if !generated_imports.is_empty() {
+                script_lines.push(generated_imports.join("\n"));
             }
             for n in &script_nodes {
                 let rendered = render_ts_node_capture_safe(n, graph)?;
+                let trimmed = rendered.trim();
                 if let Some(trivia) = n.leading_trivia.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    script_lines.push(format!("{trivia}\n{}", rendered.trim()));
-                } else {
-                    script_lines.push(rendered.trim().to_string());
+                    if trimmed.is_empty() {
+                        script_lines.push(trivia.to_string());
+                    } else {
+                        script_lines.push(format!("{trivia}\n{trimmed}"));
+                    }
+                } else if !trimmed.is_empty() {
+                    script_lines.push(trimmed.to_string());
                 }
             }
 
@@ -692,7 +733,7 @@ impl LanguageAdapter for SvelteLanguageAdapter {
                 module_name: module.clone(),
                 file_name: format!("{module}.svelte"),
                 file_path: Some(exact_path),
-                generated_imports: imports.into_iter().collect(),
+                generated_imports,
                 code: format!("{}\n", sections.join("\n\n")),
             });
         }

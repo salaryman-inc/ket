@@ -602,3 +602,150 @@ export async function fetchOrderGql(client: any) {
         "updating consumers must clear all stale schema assumption conflicts"
     );
 }
+
+#[test]
+fn openapi_extractors_and_linker_handle_multibyte_utf8_across_window_boundaries() {
+    for pad in 0..8 {
+        let prefix_pad = "a".repeat(pad);
+        let client_code = format!(
+            "// 注文処理 🚀 café\n\
+             const label = \"\\é 注文 🚀\";\n\
+             const msg = \"日本語テスト🚀{prefix_pad}12345678901234\"; axios.post(\"/api/orders\");\n\
+             const cjk = \"漢字データ🎉{prefix_pad}1234567890123\"; client.delete(\"/api/orders/42\");\n\
+             fetch(\"/api/orders\", {{ /* {}{} */ method: \"PATCH\" }});\n\
+             fetch(`/api/items/${{id}}`, {{ /* {}{} */ method: \"POST\" }});\n",
+            "a".repeat(180 + pad),
+            "🚀注文é".repeat(10),
+            "b".repeat(190 + pad),
+            "漢".repeat(10),
+        );
+        let calls = ket_lang::extract_http_client_calls(&client_code);
+        assert!(
+            calls.contains(&("POST".to_string(), "/api/orders".to_string())),
+            "missing axios.post call for pad={pad}: {calls:?}"
+        );
+        assert!(
+            calls.contains(&("DELETE".to_string(), "/api/orders/42".to_string())),
+            "missing client.delete call for pad={pad}: {calls:?}"
+        );
+        assert!(
+            calls.iter().any(|(_, p)| p == "/api/items/{param}"),
+            "missing fetch template call for pad={pad}: {calls:?}"
+        );
+
+        let fetch_in_window = format!(
+            "fetch(\"/api/checkout\", {{ /* {} */ method: \"POST\", note: \"{}注文🚀\" }});",
+            "🚀".repeat(10),
+            "x".repeat(130 + pad),
+        );
+        let window_calls = ket_lang::extract_http_client_calls(&fetch_in_window);
+        assert_eq!(
+            window_calls,
+            vec![("POST".to_string(), "/api/checkout".to_string())],
+            "failed to detect POST inside UTF-8 fetch window for pad={pad}"
+        );
+
+        let handler_node = ket_core::SemanticNode {
+            id: "test_handler".to_string(),
+            module: "routes".to_string(),
+            kind: NodeKind::Function,
+            name: "create_order".to_string(),
+            language: "py".to_string(),
+            file_path: Some("routes.py".to_string()),
+            directive: None,
+            order_rank: Some(100),
+            leading_trivia: Some(format!("# 注文作成 🚀 café {prefix_pad}123456789012345")),
+            previous_names: vec![],
+            exported: true,
+            is_default_export: false,
+            contract: ket_core::Contract {
+                signature: "def create_order():".to_string(),
+                behavior_tags: vec![],
+                signature_spans: vec![],
+            },
+            body: format!(
+                "# 日本語コメント🚀{prefix_pad}123456789012345\n\
+                 @router.post(\"/api/orders\")\n\
+                 def create_order():\n\
+                     return app.route(\"/api/health\", /* {}注文🚀 */ get(health))\n",
+                "x".repeat(32 + pad),
+            ),
+            edges: vec![],
+            external_imports: vec![],
+            symbol_spans: vec![],
+            span_indexed: true,
+            assumptions: vec![],
+        };
+        let routes = ket_lang::extract_http_route_handlers(&handler_node);
+        assert!(
+            routes.contains(&("POST".to_string(), "/api/orders".to_string())),
+            "missing @router.post route for pad={pad}: {routes:?}"
+        );
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("openapi.json"),
+        r#"{
+  "openapi": "3.0.0",
+  "paths": {
+    "/api/orders": {
+      "post": {
+        "operationId": "createOrder",
+        "responses": { "201": { "description": "作成完了 🚀" } }
+      }
+    }
+  }
+}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("client.ts"),
+        "// 注文クライアント 🚀 café\n\
+         export async function submitOrder(payload: unknown) {\n\
+           const note = \"日本語の注文データ 🚀 — très bien\";\n\
+           return fetch(\"/api/orders\", { method: \"POST\", body: JSON.stringify({ note, payload }) });\n\
+         }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("server.py"),
+        "# サーバーハンドラ 🚀\n\
+         @router.post(\"/api/orders\")\n\
+         def handle_create_order():\n\
+             return {\"message\": \"注文を受け付けました 🎉\"}\n",
+    )
+    .unwrap();
+
+    let reg = create_default_language_registry();
+    let ingested = reg.ingest_polyglot_repo(root).unwrap();
+    let graph = ingested.graph;
+
+    assert!(
+        graph.get_node("http_route_post_api_orders").is_some(),
+        "expected OpenAPI POST /api/orders route node"
+    );
+    let ts_consumer = graph
+        .find_by_module_and_name("client", "submitOrder")
+        .unwrap();
+    assert!(
+        ts_consumer
+            .edges
+            .iter()
+            .any(|e| e.to == "http_route_post_api_orders" && e.kind == EdgeKind::UsesResource),
+        "expected TS consumer UsesResource edge: {:?}",
+        ts_consumer.edges
+    );
+    let py_handler = graph
+        .find_by_module_and_name("server", "handle_create_order")
+        .unwrap();
+    assert!(
+        py_handler
+            .edges
+            .iter()
+            .any(|e| e.to == "http_route_post_api_orders" && e.kind == EdgeKind::Implements),
+        "expected Python handler Implements edge: {:?}",
+        py_handler.edges
+    );
+}

@@ -171,7 +171,10 @@ fn plan_file(
     for id in nodes.keys() {
         if !seen.contains(id)
             && graph.get_node(id).is_some_and(|node| {
-                !matches!(node.name.as_str(), "__svelte_markup__" | "__svelte_style__")
+                !matches!(
+                    node.name.as_str(),
+                    "__svelte_imports__" | "__svelte_markup__" | "__svelte_style__"
+                )
             })
         {
             ops.push(GraphOp::RemoveNode {

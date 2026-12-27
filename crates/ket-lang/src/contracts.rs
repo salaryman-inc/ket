@@ -336,7 +336,10 @@ fn extract_quoted_string_at(code: &str, start: usize) -> Option<(String, usize)>
     let s_start = p;
     while p < bytes.len() {
         if bytes[p] == b'\\' {
-            p += 2;
+            p += 1;
+            if p < bytes.len() {
+                p += code[p..].chars().next().map_or(1, char::len_utf8);
+            }
             continue;
         }
         if bytes[p] == quote {
@@ -348,7 +351,7 @@ fn extract_quoted_string_at(code: &str, start: usize) -> Option<(String, usize)>
 }
 
 fn detect_fetch_method(after_url: &str) -> String {
-    let window_end = after_url.len().min(200);
+    let window_end = after_url.floor_char_boundary(after_url.len().min(200));
     let slice = &after_url[..window_end];
     if let Some(idx) = slice.find("method") {
         let rest = &slice[idx + 6..];
@@ -364,13 +367,34 @@ fn detect_fetch_method(after_url: &str) -> String {
     "GET".to_string()
 }
 
+const HTTP_METHOD_DOT_PATS: &[(&str, &[u8])] = &[
+    ("GET", b".get("),
+    ("POST", b".post("),
+    ("PUT", b".put("),
+    ("PATCH", b".patch("),
+    ("DELETE", b".delete("),
+    ("HEAD", b".head("),
+    ("OPTIONS", b".options("),
+];
+
+const HTTP_CLIENT_PREFIXES: &[&[u8]] = &[
+    b"axios",
+    b"client",
+    b"Client",
+    b"api",
+    b"http",
+    b"requests",
+    b"httpx",
+];
+
+const HTTP_ROUTER_PREFIXES: &[&[u8]] = &[b"app", b"router", b"Router", b"server"];
+
 /// Extract HTTP client calls `(METHOD, normalized_path)` from source code.
 pub fn extract_http_client_calls(code: &str) -> Vec<(String, String)> {
     let mut found = BTreeSet::new();
     let bytes = code.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if code[i..].starts_with("fetch") {
+    for (i, ch) in code.char_indices() {
+        if ch == 'f' && bytes[i..].starts_with(b"fetch") {
             let prev_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
             if prev_ok {
                 let mut p = i + 5;
@@ -386,29 +410,23 @@ pub fn extract_http_client_calls(code: &str) -> Vec<(String, String)> {
                     }
                 }
             }
-        }
-        for method in HTTP_METHODS {
-            let pat = format!(".{method}(");
-            if code[i..].starts_with(&pat) {
-                let prefix_start = i.saturating_sub(24);
-                let prefix = &code[prefix_start..i];
-                let is_client = prefix.ends_with("axios")
-                    || prefix.ends_with("client")
-                    || prefix.ends_with("Client")
-                    || prefix.ends_with("api")
-                    || prefix.ends_with("http")
-                    || prefix.ends_with("requests")
-                    || prefix.ends_with("httpx");
-                if is_client {
-                    if let Some((url, _)) = extract_quoted_string_at(code, i + pat.len()) {
-                        if url.contains('/') {
-                            found.insert((method.to_ascii_uppercase(), normalize_route_path(&url)));
+        } else if ch == '.' {
+            for &(method_upper, pat) in HTTP_METHOD_DOT_PATS {
+                if bytes[i..].starts_with(pat) {
+                    let is_client = HTTP_CLIENT_PREFIXES
+                        .iter()
+                        .any(|prefix| bytes[..i].ends_with(prefix));
+                    if is_client {
+                        if let Some((url, _)) = extract_quoted_string_at(code, i + pat.len()) {
+                            if url.contains('/') {
+                                found.insert((method_upper.to_string(), normalize_route_path(&url)));
+                            }
                         }
                     }
+                    break;
                 }
             }
         }
-        i += 1;
     }
     found.into_iter().collect()
 }
@@ -432,13 +450,10 @@ pub fn extract_http_route_handlers(node: &SemanticNode) -> Vec<(String, String)>
             }
         }
         for (idx, _) in combined.match_indices(&py_dec_app) {
-            let prefix_start = idx.saturating_sub(24);
-            let prefix = &combined[prefix_start..idx];
-            let is_router = prefix.ends_with("app")
-                || prefix.ends_with("router")
-                || prefix.ends_with("Router")
-                || prefix.ends_with("server");
-            if is_router && idx < bytes.len() {
+            let is_router = HTTP_ROUTER_PREFIXES
+                .iter()
+                .any(|prefix| bytes[..idx].ends_with(prefix));
+            if is_router {
                 if let Some((url, _)) = extract_quoted_string_at(&combined, idx + py_dec_app.len()) {
                     if url.starts_with('/') {
                         found.insert((method.to_ascii_uppercase(), normalize_route_path(&url)));
@@ -450,7 +465,8 @@ pub fn extract_http_route_handlers(node: &SemanticNode) -> Vec<(String, String)>
     for (idx, _) in combined.match_indices(".route(") {
         if let Some((url, after)) = extract_quoted_string_at(&combined, idx + 7) {
             if url.starts_with('/') {
-                let tail = &combined[after..combined.len().min(after + 48)];
+                let tail_end = combined.floor_char_boundary(combined.len().min(after + 48));
+                let tail = &combined[after..tail_end];
                 for method in HTTP_METHODS {
                     if tail.contains(&format!("{method}(")) {
                         found.insert((method.to_ascii_uppercase(), normalize_route_path(&url)));

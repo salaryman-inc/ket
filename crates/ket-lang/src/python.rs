@@ -98,6 +98,9 @@ impl LanguageAdapter for PythonLanguageAdapter {
             let (parsed_imports, raw_imports) = parse_py_imports_detailed(&src);
             let defs = parse_py_items(&src);
             for item in &defs {
+                if item.kind == NodeKind::Statement && item.name.starts_with("__stmt_") {
+                    continue;
+                }
                 let prefix = match item.kind {
                     NodeKind::Class => "py_cls",
                     NodeKind::Const => "py_const",
@@ -239,6 +242,8 @@ impl LanguageAdapter for PythonLanguageAdapter {
                 }
                 total_edges += edges.len();
                 let contract = extract_py_contract(&item.kind, &item.body, &symbol_spans, vec![]);
+                let exported =
+                    !(item.kind == NodeKind::Statement && item.name.starts_with("__stmt_"));
                 nodes.push(SemanticNode {
                     id,
                     module: module.clone(),
@@ -250,7 +255,7 @@ impl LanguageAdapter for PythonLanguageAdapter {
                     order_rank: Some(item.order_rank),
                     leading_trivia: item.leading_trivia,
                     previous_names: vec![],
-                    exported: true,
+                    exported,
                     is_default_export: false,
                     contract,
                     body: item.body,
@@ -415,6 +420,8 @@ impl LanguageAdapter for PythonLanguageAdapter {
                     })
                     .cloned()
                     .collect();
+                let exported =
+                    !(item.kind == NodeKind::Statement && item.name.starts_with("__stmt_"));
                 ops.push(GraphOp::AddNode {
                     node: SemanticNode {
                         id: node_id,
@@ -429,7 +436,7 @@ impl LanguageAdapter for PythonLanguageAdapter {
                         order_rank: None,
                         leading_trivia: item.leading_trivia,
                         previous_names: vec![],
-                        exported: true,
+                        exported,
                         is_default_export: false,
                         contract: new_contract,
                         body: item.body,
