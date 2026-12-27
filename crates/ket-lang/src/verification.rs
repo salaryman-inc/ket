@@ -161,6 +161,7 @@ pub(crate) fn configs_in(root: &Path, files: &[PathBuf], name: &str) -> BTreeSet
         .collect()
 }
 
+#[allow(clippy::missing_const_for_fn)]
 fn strip_verbatim(path: PathBuf) -> PathBuf {
     #[cfg(windows)]
     {
