@@ -246,7 +246,6 @@ fn fast_forward_sync_push_scales_o_new_entries_on_2000_entry_repo() {
     let mut pub_keys = BTreeMap::new();
     pub_keys.insert(alice.actor_id.clone(), alice.public_key_b64.clone());
 
-    // Build 2,000 signed historical entries and bootstrap ket-server once.
     for i in 0..2000usize {
         let pid = format!("p_{}_alice", i + 1);
         let parents = last_pid.iter().cloned().collect();
@@ -272,11 +271,9 @@ fn fast_forward_sync_push_scales_o_new_entries_on_2000_entry_repo() {
     assert_eq!(mgr.full_replay_push_count(), 1);
     assert_eq!(mgr.incremental_push_count(), 0);
 
-    // Push 5 single-entry fast-forward updates (entries 2001..=2005) using incremental path.
     let mut incremental_times = Vec::new();
     for step in 2000..2005usize {
         if step == 2003 {
-            // Also verify cold-cache restart takes the incremental path cleanly!
             mgr.clear_tip_cache();
         }
         let pid = format!("p_{}_alice", step + 1);
@@ -315,7 +312,6 @@ fn fast_forward_sync_push_scales_o_new_entries_on_2000_entry_repo() {
     assert_eq!(mgr.incremental_push_count(), 5);
     assert_eq!(mgr.full_replay_push_count(), 1);
 
-    // Compare 1 single-entry push via ForceFullReplay vs incremental hot push on the 2,005-entry repo.
     let pid = "p_2006_alice".to_string();
     let entry = make_signed_entry(
         2005,
@@ -347,7 +343,6 @@ fn fast_forward_sync_push_scales_o_new_entries_on_2000_entry_repo() {
     assert_eq!(full_resp.frontier, "F2006");
     assert_eq!(mgr.full_replay_push_count(), 2);
 
-    // Incremental single-entry pushes must be drastically faster than full 2,000-entry genesis replay!
     let hot_inc = incremental_times[1];
     assert!(
         hot_inc * 5 < full_elapsed,
@@ -393,7 +388,6 @@ fn differential_parity_between_incremental_and_full_replay_across_valid_and_adve
         h1
     };
 
-    // 1. Bootstrap F1 (Alice).
     let e0 = make_signed_entry(
         0,
         &PatchLogStore::genesis_hash(),
@@ -423,7 +417,6 @@ fn differential_parity_between_incremental_and_full_replay_across_valid_and_adve
         .unwrap();
     assert_eq!(r_inc, r_full);
 
-    // 2. Valid fast-forward F2 (Bob) -> incremental path on mgr_inc vs full replay on mgr_full.
     let e1 = make_signed_entry(
         1,
         &e0.entry_hash,
@@ -454,7 +447,6 @@ fn differential_parity_between_incremental_and_full_replay_across_valid_and_adve
     assert_eq!(r_inc, r_full);
     assert_eq!(mgr_inc.incremental_push_count(), 1);
 
-    // 3. Adversarial case A: broken prev_hash chain -> BOTH must reject!
     let bad_prev = make_signed_entry(
         2,
         "0000badprev",
@@ -490,7 +482,6 @@ fn differential_parity_between_incremental_and_full_replay_across_valid_and_adve
         )
         .is_err());
 
-    // 4. Adversarial case B: dangling causal parent -> BOTH must reject!
     let bad_parent = make_signed_entry(
         2,
         &e1.entry_hash,
@@ -523,7 +514,6 @@ fn differential_parity_between_incremental_and_full_replay_across_valid_and_adve
         )
         .is_err());
 
-    // 5. Adversarial case C: tampered signature -> BOTH must reject!
     let mut bad_sig = make_signed_entry(
         2,
         &e1.entry_hash,
@@ -554,7 +544,6 @@ fn differential_parity_between_incremental_and_full_replay_across_valid_and_adve
         .commit_sync_push_with_mode(&caller_full, req_badsig, SyncVerificationMode::ForceFullReplay)
         .is_err());
 
-    // 6. Adversarial case D: mismatched checkpoint Merkle root -> BOTH must reject!
     let good_e2 = make_signed_entry(
         2,
         &e1.entry_hash,
@@ -599,7 +588,6 @@ fn differential_parity_between_incremental_and_full_replay_across_valid_and_adve
         )
         .is_err());
 
-    // 7. Valid F3 after rejecting adversarial pushes -> BOTH accept identically!
     let req3 = build_push_request(
         &alice,
         g_inc.clone(),
@@ -616,7 +604,6 @@ fn differential_parity_between_incremental_and_full_replay_across_valid_and_adve
         .unwrap();
     assert_eq!(r_inc, r_full);
 
-    // 8. Revoke Bob via CA CRL (with excise_history = true) -> BOTH must reject further pushes until excised!
     mgr_inc
         .ca
         .revoke_cert_with_options(
@@ -662,7 +649,6 @@ fn differential_parity_between_incremental_and_full_replay_across_valid_and_adve
         .commit_sync_push_with_mode(&caller_full, req4, SyncVerificationMode::ForceFullReplay)
         .is_err());
 
-    // Verify both repos have identical committed metadata tips!
     let repo_inc = mgr_inc.metadata.get_repo("acme", "diff").unwrap().unwrap();
     let repo_full = mgr_full.metadata.get_repo("acme", "diff").unwrap().unwrap();
     assert_eq!(repo_inc.latest_frontier, repo_full.latest_frontier);

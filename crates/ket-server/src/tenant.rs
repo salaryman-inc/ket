@@ -1230,7 +1230,6 @@ impl TenantManager {
                 .as_ref()
                 .ok_or_else(|| TenantError::Internal("missing tip state".into()))?;
 
-            // Historical CRL verification in O(|crl.entries|) using persisted actor summaries.
             for crl_entry in &crl.entries {
                 let Some(revoked_actor) = crl_entry.actor_id.as_deref() else {
                     continue;
@@ -1256,7 +1255,6 @@ impl TenantManager {
                 }
             }
 
-            // Load or hydrate ONLY the prior tip graph (O(1) on cache hit, 1 checkpoint on cold start).
             let cached_opt = {
                 let cache = self
                     .tip_cache
@@ -1296,7 +1294,6 @@ impl TenantManager {
                 (hydrated_prev, ids)
             };
 
-            // Load and verify ONLY the newly appended entries `prev_audit_len..total`.
             let new_hashes = &req.inventory.audit[prev_audit_len..];
             let mut new_entries = Vec::with_capacity(new_hashes.len());
             let mut new_unique_ids = HashSet::with_capacity(new_hashes.len());
@@ -1345,7 +1342,6 @@ impl TenantManager {
                 .flat_map(|r| r.excised_patch_ids.iter().cloned())
                 .collect();
 
-            // Replay ONLY frontiers `(prev_frontier_index + 1)..=latest_cp.frontier_index`.
             let mut iter = new_entries
                 .iter()
                 .filter(|e| !verified_excised.contains(&e.patch.id));
