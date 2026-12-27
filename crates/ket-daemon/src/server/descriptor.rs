@@ -80,6 +80,11 @@ impl std::fmt::Debug for DaemonClient {
 }
 
 impl DaemonClient {
+    /// Return the live loopback origin URL discovered from `.ket/daemon.json`.
+    pub fn addr(&self) -> &str {
+        &self.0.addr
+    }
+
     /// Return the bearer token only for the exact live loopback origin.
     pub fn token_for(&self, origin: &str) -> Option<&str> {
         (origin == self.0.addr).then_some(&self.0.token)

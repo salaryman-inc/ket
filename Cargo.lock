@@ -929,6 +929,7 @@ dependencies = [
 name = "ket-cli"
 version = "0.2.0"
 dependencies = [
+ "base64 0.22.1",
  "clap",
  "ctrlc",
  "hex",
@@ -937,6 +938,7 @@ dependencies = [
  "ket-crypto",
  "ket-daemon",
  "ket-lang",
+ "ket-lsp",
  "serde",
  "serde_json",
  "sha2",
@@ -977,6 +979,7 @@ name = "ket-daemon"
 version = "0.2.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "futures-util",
  "hex",
  "hmac",
@@ -1016,6 +1019,20 @@ dependencies = [
  "tempfile",
  "thiserror",
  "win-custody",
+]
+
+[[package]]
+name = "ket-lsp"
+version = "0.2.0"
+dependencies = [
+ "ket-core",
+ "ket-crypto",
+ "ket-daemon",
+ "ket-lang",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "ureq",
 ]
 
 [[package]]

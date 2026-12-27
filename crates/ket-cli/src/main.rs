@@ -124,6 +124,22 @@ enum Commands {
     },
     /// Connect a stdio MCP host to a loopback daemon and sign edits locally
     AgentProxy(agent_proxy::Options),
+    /// Run Language Server Protocol (`ket-lsp`) over stdio for live IDE diagnostics
+    Lsp {
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+    },
+    /// Sign a base64-encoded canonical payload locally with an ML-DSA-87 private key
+    Sign {
+        #[arg(long)]
+        payload_b64: String,
+        #[arg(long)]
+        key_file: Option<PathBuf>,
+        #[arg(long)]
+        store: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Run shared multi-agent HTTP + SSE + JSON-RPC daemon
     ServeHttp {
         src_dir: PathBuf,
@@ -178,6 +194,42 @@ fn run(cli: Cli) -> Result<(), String> {
         Commands::Migration(command) => return migration::run(command),
         Commands::Watch(options) => return options.run(),
         Commands::AgentProxy(options) => return options.run(),
+        Commands::Lsp { workspace } => return ket_lsp::run_stdio(workspace),
+        Commands::Sign {
+            payload_b64,
+            key_file,
+            store,
+            json,
+        } => {
+            use base64::engine::general_purpose::STANDARD as B64;
+            use base64::Engine;
+            let bytes = B64
+                .decode(payload_b64.trim())
+                .map_err(|e| format!("Invalid --payload-b64: {e}"))?;
+            let key = if let Some(path) = key_file {
+                let raw = std::fs::read(&path)
+                    .map_err(|e| format!("Read {}: {e}", path.display()))?;
+                ket_crypto::schema::decode::<ket_crypto::ActorKeyPair>(&raw)?
+            } else {
+                let root = daily::work_dir(store)?;
+                let ws = KetWorkspaceServer::new(&root, None, McpProfile::Full)?;
+                daily::signer(&ws)?
+            };
+            let sig = key.sign_bytes(&bytes)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "actorId": key.actor_id,
+                        "algorithm": key.algorithm,
+                        "signature": sig,
+                    })
+                );
+            } else {
+                println!("{sig}");
+            }
+            return Ok(());
+        }
         Commands::Init {
             src_dir,
             store,

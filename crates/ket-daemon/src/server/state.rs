@@ -1,8 +1,9 @@
 use super::handle_json_rpc;
 use crate::workspace::{KetWorkspaceServer, ReadTracking};
-use ket_core::SemanticGraph;
+use ket_core::{EdgeKind, GraphOp, SemanticGraph};
+use ket_crypto::verify_patch_signature;
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::{broadcast, Mutex as AsyncMutex};
 
@@ -17,20 +18,277 @@ pub(super) struct Snapshot {
     pub(super) frontier: String,
     pub(super) graph: SemanticGraph,
     pub(super) tips: Vec<String>,
+    pub(super) ui_state: Value,
     tracking: ReadTracking,
     excised: BTreeSet<String>,
     finality: ket_core::FinalityController,
     pub(super) revision: String,
 }
 
+const fn op_kind_name(op: &GraphOp) -> &'static str {
+    match op {
+        GraphOp::SetProjection { .. } => "SetProjection",
+        GraphOp::AddNode { .. } => "AddNode",
+        GraphOp::RemoveNode { .. } => "RemoveNode",
+        GraphOp::MutateBody { .. } => "MutateBody",
+        GraphOp::ChangeContract { .. } => "ChangeContract",
+        GraphOp::RenameSymbol { .. } => "RenameSymbol",
+        GraphOp::MoveNode { .. } => "MoveNode",
+        GraphOp::ResolveSuperposition { .. } => "ResolveSuperposition",
+    }
+}
+
+fn build_ui_state(
+    ws: &KetWorkspaceServer,
+    status: &Value,
+    envs: &Value,
+    frontier: &str,
+    tips: &[String],
+) -> Result<Value, String> {
+    let merkle_root = ws.repo.graph.merkle_root_hex();
+    let mut latest_provenance: BTreeMap<String, Value> = BTreeMap::new();
+    let entries = ws.log.entries.try_as_slice()?;
+    let mut audit_entries = Vec::with_capacity(entries.len());
+
+    for entry in entries {
+        let patch = &entry.patch;
+        let has_signature = patch.signature.is_some();
+        let signature_verified = ws
+            .keys
+            .get(&patch.author)
+            .is_some_and(|kp| verify_patch_signature(patch, kp));
+        let mutated_nodes: Vec<String> = patch
+            .mutates
+            .iter()
+            .map(|op| op.target_node_id().to_string())
+            .collect();
+        let op_kinds: Vec<&'static str> = patch.mutates.iter().map(op_kind_name).collect();
+        let excised = ws.excised_patch_ids.contains(&patch.id);
+        let finality = ws
+            .finality
+            .records
+            .get(&patch.id)
+            .map(|r| &r.state);
+        let cosigner_id = patch
+            .authorization
+            .as_ref()
+            .and_then(|a| a.cosigner_id.clone());
+
+        if !excised {
+            let prov = json!({
+                "patchId": patch.id,
+                "author": patch.author,
+                "intent": patch.intent,
+                "goalId": patch.goal_id,
+                "baseFrontier": patch.base_frontier,
+                "signatureVerified": signature_verified,
+            });
+            for nid in &mutated_nodes {
+                latest_provenance.insert(nid.clone(), prov.clone());
+            }
+        }
+
+        audit_entries.push(json!({
+            "index": entry.index,
+            "prevHash": entry.prev_hash,
+            "entryHash": entry.entry_hash,
+            "patchId": patch.id,
+            "author": patch.author,
+            "intent": patch.intent,
+            "goalId": patch.goal_id,
+            "baseFrontier": patch.base_frontier,
+            "parents": patch.parents,
+            "mutatedNodes": mutated_nodes,
+            "opKinds": op_kinds,
+            "coSigned": patch.co_signed,
+            "cosignerId": cosigner_id,
+            "hasSignature": has_signature,
+            "signatureVerified": signature_verified,
+            "excised": excised,
+            "finality": finality,
+        }));
+    }
+
+    let superpositions: Vec<Value> = ws
+        .repo
+        .active_superpositions
+        .iter()
+        .map(|sup| {
+            let base_code = ket_core::render_node_body(&sup.base, &ws.repo.graph)
+                .unwrap_or_else(|_| sup.base.body.clone());
+            let variants: Vec<Value> = sup
+                .variants
+                .iter()
+                .map(|v| {
+                    let rendered = ket_core::render_variant_body(v, &ws.repo.graph, &sup.base)
+                        .unwrap_or_else(|_| v.body.clone());
+                    let contract_changed = v.contract.signature != sup.base.contract.signature
+                        || v.contract.behavior_tags != sup.base.contract.behavior_tags;
+                    let has_effect_net = v.edges.iter().any(|e| e.kind == EdgeKind::EffectNet);
+                    let has_effect_db = v.edges.iter().any(|e| e.kind == EdgeKind::EffectDb);
+                    json!({
+                        "patchId": v.patch_id,
+                        "author": v.author,
+                        "intent": v.intent,
+                        "baseFrontier": v.base_frontier,
+                        "signature": v.contract.signature,
+                        "behaviorTags": v.contract.behavior_tags,
+                        "contractChanged": contract_changed,
+                        "renderedCode": rendered,
+                        "edges": v.edges,
+                        "hasEffectNet": has_effect_net,
+                        "hasEffectDb": has_effect_db,
+                        "witnesses": v.witnesses,
+                    })
+                })
+                .collect();
+            json!({
+                "nodeId": sup.node_id,
+                "symbol": format!("{}::{}", sup.base.module, sup.base.name),
+                "module": sup.base.module,
+                "name": sup.base.name,
+                "kind": sup.base.kind,
+                "language": sup.base.language,
+                "filePath": sup.base.file_path,
+                "baseSignature": sup.base.contract.signature,
+                "baseBehaviorTags": sup.base.contract.behavior_tags,
+                "baseCode": base_code,
+                "baseEdges": sup.base.edges,
+                "variants": variants,
+            })
+        })
+        .collect();
+
+    let pending_patches: Vec<Value> = ws
+        .repo
+        .pending_patches
+        .iter()
+        .map(|p| {
+            let has_net = p
+                .mutates
+                .iter()
+                .any(|op| op.edges().iter().any(|e| e.kind == EdgeKind::EffectNet));
+            let has_db = p
+                .mutates
+                .iter()
+                .any(|op| op.edges().iter().any(|e| e.kind == EdgeKind::EffectDb));
+            json!({
+                "id": p.id,
+                "author": p.author,
+                "intent": p.intent,
+                "goalId": p.goal_id,
+                "baseFrontier": p.base_frontier,
+                "parents": p.parents,
+                "mutatedNodes": p.mutates.iter().map(GraphOp::target_node_id).collect::<Vec<_>>(),
+                "hasEffectNet": has_net,
+                "hasEffectDb": has_db,
+                "coSigned": p.co_signed,
+            })
+        })
+        .collect();
+
+    let mut narrative_goals: BTreeMap<String, Vec<&ket_core::NarrativeEntry>> = BTreeMap::new();
+    for item in &ws.narrative.entries {
+        narrative_goals
+            .entry(item.goal_id.clone())
+            .or_default()
+            .push(item);
+    }
+
+    let mut actor_ids: BTreeSet<&String> = ws.keys.keys.keys().collect();
+    actor_ids.extend(ws.policies.keys());
+    let actors: Vec<Value> = actor_ids
+        .into_iter()
+        .map(|id| {
+            let pol = ws.policies.get(id);
+            json!({
+                "actorId": id,
+                "role": ws.actor_role(id),
+                "revoked": ws.access.revoked_actors.contains_key(id),
+                "enrolled": pol.is_some(),
+                "activeCertId": ws.access.active_certs.get(id),
+                "capabilities": pol.map(|p| json!({
+                    "allowedNodes": p.allowed_nodes,
+                    "allowNewNetworkEffect": p.allow_new_network_effect,
+                    "allowNewDbEffect": p.allow_new_db_effect,
+                    "allowProtectedWitnessEdits": p.allow_protected_witness_edits,
+                    "canApprovePreviews": p.can_approve_previews,
+                    "canApproveEffects": p.can_approve_effects,
+                    "canApproveProtectedWitnesses": p.can_approve_protected_witnesses,
+                    "canApproveEnvs": p.can_approve_envs,
+                    "canIssueCerts": p.can_issue_certs,
+                    "canLandLens": p.can_land_lens,
+                    "canSyncRemote": p.can_sync_remote,
+                    "canExciseActors": p.can_excise_actors,
+                    "canManagePolicy": p.can_manage_policy,
+                    "requireApproval": ws.access.require_approval.contains(id),
+                })),
+            })
+        })
+        .collect();
+
+    let nodes: Vec<Value> = ws
+        .repo
+        .graph
+        .nodes
+        .values()
+        .map(|n| {
+            json!({
+                "id": n.id,
+                "symbol": format!("{}::{}", n.module, n.name),
+                "module": n.module,
+                "name": n.name,
+                "kind": n.kind,
+                "language": n.language,
+                "filePath": n.file_path,
+                "signature": n.contract.signature,
+                "behaviorTags": n.contract.behavior_tags,
+                "edges": n.edges,
+                "recentProvenance": latest_provenance.get(&n.id),
+            })
+        })
+        .collect();
+
+    Ok(json!({
+        "ok": true,
+        "frontier": frontier,
+        "merkleRoot": merkle_root,
+        "workspaceId": ws.workspace_id(),
+        "sourceDir": ws.source_dir.to_string_lossy(),
+        "nodeCount": ws.repo.graph.nodes.len(),
+        "tips": tips,
+        "status": status,
+        "envs": envs,
+        "superpositions": superpositions,
+        "causalConflicts": ws.repo.active_causal_conflicts,
+        "pendingPatches": pending_patches,
+        "auditLog": {
+            "integrity": status["logIntegrity"],
+            "entries": audit_entries,
+        },
+        "narrative": {
+            "entries": ws.narrative.entries,
+            "goals": narrative_goals,
+        },
+        "actors": actors,
+        "nodes": nodes,
+    }))
+}
+
 impl Snapshot {
     pub(super) fn capture(ws: &mut KetWorkspaceServer) -> Result<Self, String> {
+        let status = ws.call_tool_locked("ket_status", &Value::Null)?;
+        let envs = ws.call_tool_locked("ket_envs", &Value::Null)?;
+        let frontier = ws.repo.frontier_id();
+        let tips = ws.repo.tip_patch_ids_at(&frontier);
+        let ui_state = build_ui_state(ws, &status, &envs, &frontier, &tips)?;
         Ok(Self {
-            status: ws.call_tool_locked("ket_status", &Value::Null)?,
-            envs: ws.call_tool_locked("ket_envs", &Value::Null)?,
-            frontier: ws.repo.frontier_id(),
+            status,
+            envs,
+            frontier,
             graph: ws.repo.graph.clone(),
-            tips: ws.repo.tip_patch_ids_at(&ws.repo.frontier_id()),
+            tips,
+            ui_state,
             tracking: ws.read_tracking.clone(),
             excised: ws.excised_patch_ids.clone(),
             finality: ws.finality.clone(),
@@ -103,6 +361,21 @@ impl Dispatcher {
     }
     pub(super) fn snapshot(&self) -> Arc<Snapshot> {
         self.snapshot.read().unwrap().clone()
+    }
+
+    /// Run a non-mutating workspace query against the latest committed disk revision.
+    pub(super) async fn query<T: Send + 'static>(
+        self: &Arc<Self>,
+        operation: impl FnOnce(&mut KetWorkspaceServer) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
+        let state = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
+            let _lock = ws.lock_current()?;
+            operation(&mut ws)
+        })
+        .await
+        .map_err(|e| e.to_string())?
     }
 
     /// Serialize writers before dispatch to the blocking pool. A cancelled HTTP

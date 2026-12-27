@@ -14,12 +14,12 @@ pub use server::{serve_stdio, KetHttpDaemon};
 #[allow(deprecated)]
 pub use workspace::{canonical_client_edit_payload, canonical_human_cosign_payload};
 pub use workspace::{
-    canonical_preview_approval_payload, compute_webhook_signature, deliver_webhook_json,
-    export_frontier_to_git, human_lens_status, init_ket_workspace, init_ket_workspace_in,
-    init_ket_workspace_with_mode, land_human_lens, load_pinned_release_trust_roots,
-    open_human_lens, sync_human_lens, verify_webhook_signature, HttpPreviewWebhookHook,
-    InitKeyMode, KetWorkspaceServer, LocalLensManifest, McpProfile, PersistedKetConfig,
-    StartupTimings, WebhookConfig,
+    canonical_excise_payload, canonical_preview_approval_payload, canonical_promote_payload,
+    compute_webhook_signature, deliver_webhook_json, export_frontier_to_git, human_lens_status,
+    init_ket_workspace, init_ket_workspace_in, init_ket_workspace_with_mode, land_human_lens,
+    load_pinned_release_trust_roots, open_human_lens, sync_human_lens, verify_webhook_signature,
+    HttpPreviewWebhookHook, InitKeyMode, KetWorkspaceServer, LocalLensManifest, McpProfile,
+    PersistedKetConfig, StartupTimings, WebhookConfig,
 };
 
 #[cfg(test)]

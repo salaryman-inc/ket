@@ -3,6 +3,7 @@ mod http;
 mod mcp;
 mod resources;
 mod state;
+mod ui;
 
 pub use descriptor::DaemonClient;
 pub use http::KetHttpDaemon;
