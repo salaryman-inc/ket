@@ -2234,9 +2234,21 @@ impl PatchLogStore {
                 };
             }
         };
+        Self::verify_suffix_integrity(0, &Self::genesis_hash(), entries, registry)
+    }
+
+    /// Verify a contiguous suffix of log entries starting at `start_index` chained off
+    /// `expected_prev_hash` in `O(entries.len())` time without re-verifying earlier history.
+    pub fn verify_suffix_integrity(
+        start_index: usize,
+        expected_prev_hash: &str,
+        entries: &[LogEntry],
+        registry: Option<&KeyRegistry>,
+    ) -> LogIntegrityReport {
         let mut errors = Vec::new();
-        let mut expected_prev = Self::genesis_hash();
-        for (i, entry) in entries.iter().enumerate() {
+        let mut expected_prev = expected_prev_hash.to_string();
+        for (offset, entry) in entries.iter().enumerate() {
+            let i = start_index + offset;
             if entry.index != i {
                 errors.push(format!("Entry {i} has mismatched index {}", entry.index));
             }
@@ -2255,10 +2267,13 @@ impl PatchLogStore {
             Self::verify_entry_invariants(i, entry, registry, &mut errors);
             expected_prev.clone_from(&entry.entry_hash);
         }
+        let tip_hash = entries
+            .last()
+            .map_or_else(|| expected_prev_hash.to_string(), |e| e.entry_hash.clone());
         LogIntegrityReport {
             ok: errors.is_empty(),
             checked_entries: entries.len(),
-            tip_hash: self.tip_hash(),
+            tip_hash,
             errors,
         }
     }

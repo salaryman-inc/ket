@@ -1099,6 +1099,22 @@ pub struct OrgRecord {
     pub created_at: u64,
 }
 
+/// Compact verified tip metadata persisted in [`RepoRecord`] so fast-forward pushes
+/// can verify strictly `O(new_entries)` without replaying from genesis.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoTipVerificationState {
+    pub tip_entry_count: usize,
+    pub tip_entry_hash: String,
+    pub tip_frontier_index: usize,
+    pub tip_checkpoint_hash: String,
+    pub tip_merkle_root: String,
+    #[serde(default)]
+    pub actor_max_recorded_at: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub non_excised_actors: std::collections::BTreeSet<String>,
+}
+
 /// Repository metadata record stored in [`MetadataStore`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1120,6 +1136,8 @@ pub struct RepoRecord {
     pub audit_tip_hash: Option<String>,
     #[serde(default)]
     pub audit_entry_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tip_state: Option<RepoTipVerificationState>,
     #[serde(default)]
     pub release_trust_roots: Vec<ReleaseTrustRoot>,
     #[serde(default)]
@@ -2453,6 +2471,7 @@ mod tests {
             latest_merkle_root: None,
             audit_tip_hash: None,
             audit_entry_count: 0,
+            tip_state: None,
             release_trust_roots: vec![],
             release_attestations: vec![],
             env_state: PersistedEnvState::default(),

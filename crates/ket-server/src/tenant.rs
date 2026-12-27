@@ -6,7 +6,7 @@
 use crate::oidc::{CaError, CaService};
 use crate::storage::{
     hash_bearer_token, validate_identifier, AuditIndexEntry, MetadataStore, ObjectStore, OrgRecord,
-    RepoRecord, StorageError, SyncCommit, TenantTokenRecord,
+    RepoRecord, RepoTipVerificationState, StorageError, SyncCommit, TenantTokenRecord,
 };
 use ket_core::{
     validate_preview_url, CausalPatch, EnvironmentManager, GraphOp, KetRepo, NodeKind,
@@ -29,8 +29,9 @@ use ket_daemon::remote::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha384, Sha512};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
@@ -163,6 +164,27 @@ pub struct AttachReleaseRequest {
     pub attestation: LmsReleaseAttestation,
 }
 
+/// Verification mode for [`TenantManager::commit_sync_push_with_mode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncVerificationMode {
+    /// Use `O(new_entries)` incremental tip verification on eligible fast-forward pushes,
+    /// falling back automatically to full genesis replay on bootstrap or authorized excisions.
+    Auto,
+    /// Always run full genesis replay from index 0 (used for audits and differential parity tests).
+    ForceFullReplay,
+}
+
+#[derive(Debug, Clone)]
+struct CachedRepoTip {
+    tip_entry_count: usize,
+    tip_entry_hash: String,
+    tip_frontier_index: usize,
+    tip_checkpoint_hash: String,
+    tip_merkle_root: String,
+    tip_graph: SemanticGraph,
+    committed_patch_ids: HashSet<String>,
+}
+
 /// Core multi-tenant coordinator holding pluggable storage, CA, telemetry, and per-repo SSE channels.
 pub struct TenantManager {
     pub objects: Arc<dyn ObjectStore>,
@@ -175,6 +197,9 @@ pub struct TenantManager {
     org_write_locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
     repo_write_locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
     pop_nonces: Mutex<BTreeMap<(String, String), u64>>,
+    tip_cache: Mutex<BTreeMap<String, CachedRepoTip>>,
+    incremental_push_count: AtomicU64,
+    full_replay_push_count: AtomicU64,
 }
 
 impl fmt::Debug for TenantManager {
@@ -205,7 +230,28 @@ impl TenantManager {
             org_write_locks: Mutex::new(BTreeMap::new()),
             repo_write_locks: Mutex::new(BTreeMap::new()),
             pop_nonces: Mutex::new(BTreeMap::new()),
+            tip_cache: Mutex::new(BTreeMap::new()),
+            incremental_push_count: AtomicU64::new(0),
+            full_replay_push_count: AtomicU64::new(0),
         }
+    }
+
+    /// Number of pushes verified via the `O(new_entries)` incremental fast-forward path.
+    pub fn incremental_push_count(&self) -> u64 {
+        self.incremental_push_count.load(Ordering::Relaxed)
+    }
+
+    /// Number of pushes verified via full genesis replay (bootstrap, excision, or forced audit).
+    pub fn full_replay_push_count(&self) -> u64 {
+        self.full_replay_push_count.load(Ordering::Relaxed)
+    }
+
+    /// Clear the in-memory tip cache (useful for testing cold-cache incremental restarts).
+    pub fn clear_tip_cache(&self) {
+        self.tip_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
 
     /// Check whether a raw bearer token matches the server admin token.
@@ -296,6 +342,7 @@ impl TenantManager {
             latest_merkle_root: None,
             audit_tip_hash: None,
             audit_entry_count: 0,
+            tip_state: None,
             release_trust_roots: Vec::new(),
             release_attestations: Vec::new(),
             env_state: EnvironmentManager::new(SemanticGraph::default()).export_persisted_state(),
@@ -851,11 +898,23 @@ impl TenantManager {
     ///
     /// Validates `SyncHead` ML-DSA-87 signature, optional cert + CRL, fast-forward
     /// audit chain, every new `LogEntry`'s SHA-512 link & ML-DSA-87 patch signature,
-    /// and checkpoint Merkle roots before advancing the repository head.
+    /// Commit a zero-trust push after verifying ML-DSA-87 signatures, hash chains,
+    /// capability policies, and checkpoint Merkle roots before advancing the repository head.
     pub fn commit_sync_push(
         &self,
         caller: &TenantCaller,
         req: SyncPushRequest,
+    ) -> Result<SyncPushResponse, TenantError> {
+        self.commit_sync_push_with_mode(caller, req, SyncVerificationMode::Auto)
+    }
+
+    /// Variant of [`Self::commit_sync_push`] accepting an explicit [`SyncVerificationMode`]
+    /// (allowing full genesis replay audits and differential parity tests).
+    pub fn commit_sync_push_with_mode(
+        &self,
+        caller: &TenantCaller,
+        req: SyncPushRequest,
+        mode: SyncVerificationMode,
     ) -> Result<SyncPushResponse, TenantError> {
         let ns = format!("{}/{}", caller.org, caller.repo);
         let _span = tracing::info_span!(
@@ -1166,305 +1225,188 @@ impl TenantManager {
             0
         };
 
-        let genesis_cp: FrontierCheckpoint =
-            self.load_verified_json_object(&ns, &req.inventory.genesis)?;
         let latest_cp: FrontierCheckpoint =
             self.load_verified_json_object(&ns, &req.inventory.latest)?;
-        if genesis_cp.frontier_id != "F0"
-            || genesis_cp.log_entry_count != 0
-            || latest_cp.log_entry_count != req.inventory.audit.len()
+        if latest_cp.log_entry_count != req.inventory.audit.len()
             || latest_cp.frontier_id != format!("F{}", latest_cp.frontier_index)
+            || latest_cp.frontier_index > latest_cp.log_entry_count
         {
             return Err(TenantError::BadRequest(
-                "inconsistent genesis or latest checkpoint metadata".into(),
+                "inconsistent latest checkpoint metadata".into(),
             ));
         }
 
-        let existing_audit_rows = self
-            .metadata
-            .list_audit_entries(&caller.org, &caller.repo)?;
-        let recorded_at_by_index: BTreeMap<usize, u64> = existing_audit_rows
-            .into_iter()
-            .map(|row| (row.index, row.recorded_at))
-            .collect();
+        let can_incremental = mode == SyncVerificationMode::Auto
+            && repo.inventory.as_ref().is_some_and(|prev_inv| {
+                req.inventory.excision_epoch == prev_inv.excision_epoch
+                    && req.inventory.excision_records == prev_inv.excision_records
+                    && repo.tip_state.as_ref().is_some_and(|ts| {
+                        ts.tip_entry_count == prev_inv.audit.len()
+                            && ts.tip_checkpoint_hash == prev_inv.latest
+                            && repo.audit_tip_hash.as_deref() == Some(ts.tip_entry_hash.as_str())
+                            && repo.latest_merkle_root.as_deref()
+                                == Some(ts.tip_merkle_root.as_str())
+                            && latest_cp.frontier_index >= ts.tip_frontier_index
+                            && (1..=ts.tip_frontier_index).all(|idx| {
+                                let fid = format!("F{idx}");
+                                req.inventory.frontier_tips.get(&fid)
+                                    == prev_inv.frontier_tips.get(&fid)
+                            })
+                    })
+            });
 
-        let mut all_entries = Vec::with_capacity(req.inventory.audit.len());
-        let mut unique_ids = BTreeSet::new();
-        for (idx, hash) in req.inventory.audit.iter().enumerate() {
-            let entry: LogEntry = self.load_verified_json_object(&ns, hash)?;
-            if entry
-                .patch
-                .principal
+        let commit_now = unix_now();
+        let (
+            new_entries,
+            new_tip_hash,
+            new_tip_state,
+            new_tip_graph,
+            committed_ids_for_cache,
+            verified_excised,
+            genesis_for_env,
+        ) = if can_incremental {
+            let prev_inv = repo
+                .inventory
                 .as_ref()
-                .is_some_and(|p| p.actor_id != entry.patch.author)
-            {
-                let msg = format!(
-                    "Patch '{}' principal.actor_id disagrees with patch.author",
-                    entry.patch.id
-                );
-                self.record_security_denial("invalid_signature", &entry.patch.author, &msg, Some(ns));
-                return Err(TenantError::Unauthorized(msg));
-            }
-            if entry.patch.co_signed && entry.patch.authorization.is_none() {
-                let msg = format!(
-                    "Patch '{}' sets co_signed without a LandingAuthorization envelope",
-                    entry.patch.id
-                );
-                self.record_security_denial("capability_escalation", &entry.patch.author, &msg, Some(ns));
-                return Err(TenantError::Forbidden(msg));
-            }
-            let is_historical = idx < prev_audit_len;
-            let principal_actor = entry
-                .patch
-                .principal
+                .ok_or_else(|| TenantError::Internal("missing prev inventory".into()))?;
+            let prev_ts = repo
+                .tip_state
                 .as_ref()
-                .map(|p| p.actor_id.as_str());
-            let principal_delegator = entry
-                .patch
-                .principal
-                .as_ref()
-                .map(|p| p.delegated_by.as_str())
-                .filter(|s| !s.is_empty());
-            let cosigner_actor = entry
-                .patch
-                .authorization
-                .as_ref()
-                .and_then(|a| a.cosigner_id.as_deref());
+                .ok_or_else(|| TenantError::Internal("missing tip state".into()))?;
+
             for crl_entry in &crl.entries {
-                let matches_actor = crl_entry.actor_id.as_deref().is_some_and(|revoked| {
-                    revoked == entry.patch.author.as_str()
-                        || principal_actor == Some(revoked)
-                        || principal_delegator == Some(revoked)
-                        || cosigner_actor == Some(revoked)
-                });
-                if !matches_actor {
+                let Some(revoked_actor) = crl_entry.actor_id.as_deref() else {
                     continue;
-                }
-                let matched_id = crl_entry
-                    .actor_id
-                    .as_deref()
-                    .unwrap_or(entry.patch.author.as_str());
-                if is_historical {
-                    let recorded_at = recorded_at_by_index
-                        .get(&idx)
-                        .copied()
-                        .unwrap_or(repo.created_at);
-                    let covered_by_excision = req
-                        .inventory
-                        .excision_records
-                        .iter()
-                        .any(|r| r.excised_patch_ids.contains(&entry.patch.id));
-                    if crl_entry.excise_history && !covered_by_excision {
-                        let msg = format!(
-                            "Historical patch '{}' involving excised actor '{}' requires excision",
-                            entry.patch.id, matched_id
-                        );
-                        self.record_security_denial("revoked_crl", matched_id, &msg, Some(ns));
-                        return Err(TenantError::Unauthorized(msg));
-                    }
-                    if recorded_at > crl_entry.revoked_at {
-                        let msg = format!(
-                            "Patch '{}' involving '{}' was recorded after revocation at {}",
-                            entry.patch.id, matched_id, crl_entry.revoked_at
-                        );
-                        self.record_security_denial("revoked_crl", matched_id, &msg, Some(ns));
-                        return Err(TenantError::Unauthorized(msg));
-                    }
-                } else if now >= crl_entry.revoked_at {
+                };
+                if crl_entry.excise_history && prev_ts.non_excised_actors.contains(revoked_actor) {
                     let msg = format!(
-                        "New patch '{}' signed or co-signed by CRL-revoked actor '{}'",
-                        entry.patch.id, matched_id
+                        "Historical patch involving excised actor '{revoked_actor}' requires excision"
                     );
-                    self.record_security_denial("revoked_crl", matched_id, &msg, Some(ns));
+                    self.record_security_denial("revoked_crl", revoked_actor, &msg, Some(ns));
+                    return Err(TenantError::Unauthorized(msg));
+                }
+                if prev_ts
+                    .actor_max_recorded_at
+                    .get(revoked_actor)
+                    .is_some_and(|&max_recorded_at| max_recorded_at > crl_entry.revoked_at)
+                {
+                    let msg = format!(
+                        "Historical patch involving '{revoked_actor}' was recorded after revocation at {}",
+                        crl_entry.revoked_at
+                    );
+                    self.record_security_denial("revoked_crl", revoked_actor, &msg, Some(ns));
                     return Err(TenantError::Unauthorized(msg));
                 }
             }
-            if !unique_ids.insert(entry.patch.id.clone()) {
-                return Err(TenantError::BadRequest(format!(
-                    "duplicate patch id '{}'",
-                    entry.patch.id
-                )));
-            }
-            let author_registry = if is_historical {
-                &historical_keys
-            } else {
-                if self.ca.has_issued_cert_for_actor(&entry.patch.author)
-                    && !verified_certs.contains_key(&entry.patch.author)
-                {
-                    let msg = format!(
-                        "Patch '{}' author '{}' is certificate-scoped and must present a valid certificate",
-                        entry.patch.id, entry.patch.author
-                    );
-                    self.record_security_denial(
-                        "capability_escalation",
-                        &entry.patch.author,
-                        &msg,
-                        Some(ns),
-                    );
-                    return Err(TenantError::Forbidden(msg));
-                }
-                &trusted_keys
+
+            let cached_opt = {
+                let cache = self
+                    .tip_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                cache
+                    .get(&ns)
+                    .filter(|c| {
+                        c.tip_entry_count == prev_ts.tip_entry_count
+                            && c.tip_entry_hash == prev_ts.tip_entry_hash
+                            && c.tip_frontier_index == prev_ts.tip_frontier_index
+                            && c.tip_checkpoint_hash == prev_ts.tip_checkpoint_hash
+                            && c.tip_merkle_root == prev_ts.tip_merkle_root
+                    })
+                    .cloned()
             };
-            let author_kp = author_registry.get(&entry.patch.author).ok_or_else(|| {
+            let (mut working_graph, prior_committed_ids) = if let Some(cached) = cached_opt {
+                (cached.tip_graph, cached.committed_patch_ids)
+            } else {
+                let prev_cp: FrontierCheckpoint =
+                    self.load_verified_json_object(&ns, &prev_inv.latest)?;
+                let hydrated_prev = self.hydrate_checkpoint_graph(&ns, &prev_cp)?;
+                if hydrated_prev.merkle_root_hex() != prev_ts.tip_merkle_root {
+                    return Err(TenantError::Internal(
+                        "cached tip checkpoint Merkle root mismatch".into(),
+                    ));
+                }
+                let mut ids: HashSet<String> = prev_inv
+                    .frontier_tips
+                    .values()
+                    .flatten()
+                    .cloned()
+                    .collect();
+                for rec in &prev_inv.excision_records {
+                    ids.extend(rec.excised_patch_ids.iter().cloned());
+                }
+                (hydrated_prev, ids)
+            };
+
+            let new_hashes = &req.inventory.audit[prev_audit_len..];
+            let mut new_entries = Vec::with_capacity(new_hashes.len());
+            let mut new_unique_ids = HashSet::with_capacity(new_hashes.len());
+            for hash in new_hashes {
+                let entry: LogEntry = self.load_verified_json_object(&ns, hash)?;
+                self.validate_new_entry_security_and_sigs(
+                    &ns,
+                    &entry,
+                    &crl,
+                    now,
+                    &trusted_keys,
+                    &verified_certs,
+                )?;
+                if prior_committed_ids.contains(&entry.patch.id)
+                    || !new_unique_ids.insert(entry.patch.id.clone())
+                {
+                    return Err(TenantError::BadRequest(format!(
+                        "duplicate patch id '{}'",
+                        entry.patch.id
+                    )));
+                }
+                validate_patch_causal_parents(&entry.patch, &prior_committed_ids, &new_unique_ids)
+                    .map_err(TenantError::BadRequest)?;
+                new_entries.push(entry);
+            }
+
+            let suffix_integrity = PatchLogStore::verify_suffix_integrity(
+                prev_audit_len,
+                &prev_ts.tip_entry_hash,
+                &new_entries,
+                Some(&trusted_keys),
+            );
+            if !suffix_integrity.ok {
                 let msg = format!(
-                    "Untrusted patch author '{}': not enrolled in '{ns}' or backed by a valid CA certificate",
-                    entry.patch.author
+                    "audit log integrity failed: {}",
+                    suffix_integrity.errors.join("; ")
                 );
-                self.record_security_denial(
-                    "invalid_signature",
-                    &entry.patch.author,
-                    &msg,
-                    Some(ns.clone()),
-                );
-                TenantError::Unauthorized(msg)
-            })?;
-            if !verify_patch_signature(&entry.patch, author_kp) {
-                let msg = format!(
-                    "invalid ML-DSA-87 signature on patch '{}' by '{}'",
-                    entry.patch.id, entry.patch.author
-                );
-                self.record_security_denial("invalid_signature", &entry.patch.author, &msg, Some(ns));
+                self.record_security_denial("invalid_signature", &req.head.signer, &msg, Some(ns));
                 return Err(TenantError::Unauthorized(msg));
             }
-            if !is_historical {
-                let needs_cosign = entry.patch.co_signed
-                    || entry.patch.authorization.as_ref().is_some_and(|a| {
-                        a.cosigner_id.is_some() || a.cosignature.is_some()
-                    });
-                if needs_cosign {
-                    let auth = entry.patch.authorization.as_ref().ok_or_else(|| {
-                        let msg = format!(
-                            "Co-signed patch '{}' missing LandingAuthorization envelope",
-                            entry.patch.id
-                        );
-                        self.record_security_denial(
-                            "capability_escalation",
-                            &entry.patch.author,
-                            &msg,
-                            Some(ns.clone()),
-                        );
-                        TenantError::Forbidden(msg)
-                    })?;
-                    let cid = auth.cosigner_id.as_deref().ok_or_else(|| {
-                        let msg = format!(
-                            "Co-signed patch '{}' missing cosignerId",
-                            entry.patch.id
-                        );
-                        self.record_security_denial(
-                            "capability_escalation",
-                            &entry.patch.author,
-                            &msg,
-                            Some(ns.clone()),
-                        );
-                        TenantError::Forbidden(msg)
-                    })?;
-                    if self.ca.has_issued_cert_for_actor(cid) && !verified_certs.contains_key(cid) {
-                        let msg = format!(
-                            "Co-signer '{cid}' for patch '{}' is certificate-scoped and must present a valid certificate",
-                            entry.patch.id
-                        );
-                        self.record_security_denial(
-                            "capability_escalation",
-                            cid,
-                            &msg,
-                            Some(ns),
-                        );
-                        return Err(TenantError::Forbidden(msg));
-                    }
-                    let cosigner_kp = trusted_keys.get(cid).ok_or_else(|| {
-                        let msg = format!(
-                            "Untrusted co-signer '{cid}' on patch '{}': not enrolled in '{ns}' or backed by a valid CA certificate",
-                            entry.patch.id
-                        );
-                        self.record_security_denial(
-                            "invalid_signature",
-                            cid,
-                            &msg,
-                            Some(ns.clone()),
-                        );
-                        TenantError::Unauthorized(msg)
-                    })?;
-                    if !verify_landing_approval(auth, cosigner_kp) {
-                        let msg = format!(
-                            "Invalid ML-DSA-87 co-signature on patch '{}' by '{cid}'",
-                            entry.patch.id
-                        );
-                        self.record_security_denial("invalid_signature", cid, &msg, Some(ns));
-                        return Err(TenantError::Unauthorized(msg));
-                    }
-                }
-            }
-            all_entries.push(entry);
-        }
 
-        let log_store = PatchLogStore::from_entries(std::path::PathBuf::new(), all_entries.clone());
-        let integrity = log_store.verify_integrity(Some(&historical_keys));
-        if !integrity.ok {
-            let msg = format!("audit log integrity failed: {}", integrity.errors.join("; "));
-            self.record_security_denial("invalid_signature", &req.head.signer, &msg, Some(ns));
-            return Err(TenantError::Unauthorized(msg));
-        }
-
-        let genesis_graph = self.hydrate_checkpoint_graph(&ns, &genesis_cp)?;
-        let latest_graph = self.hydrate_checkpoint_graph(&ns, &latest_cp)?;
-
-        let verified_excised = verify_excision_sync_records(
-            &genesis_graph,
-            &all_entries,
-            req.inventory.excision_epoch,
-            &req.inventory.excision_records,
-            &trusted_keys,
-            |signer_id| {
-                let revoked = crl
-                    .entries
-                    .iter()
-                    .any(|e| e.actor_id.as_deref() == Some(signer_id));
-                if revoked {
-                    return false;
-                }
-                if self.ca.has_issued_cert_for_actor(signer_id)
-                    && !verified_certs.contains_key(signer_id)
-                {
-                    return false;
-                }
-                effective_sync_actor_policy(
-                    &repo_policy,
-                    repo.enrolled_policies.get(signer_id),
-                    verified_certs.get(signer_id),
-                )
-                .can_excise_actors
-            },
-        )
-        .map_err(|msg| {
-            self.record_security_denial(
-                "capability_escalation",
-                &req.head.signer,
-                &msg,
-                Some(ns.clone()),
-            );
-            TenantError::Forbidden(msg)
-        })?;
-
-        let mut replay_repo = KetRepo::new(genesis_graph.clone(), vec![]);
-        let mut iter = all_entries
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| !verified_excised.contains(&e.patch.id));
-        for index in 1..=latest_cp.frontier_index {
-            let fid = format!("F{index}");
-            let tips = req
+            let verified_excised: BTreeSet<String> = req
                 .inventory
-                .frontier_tips
-                .get(&fid)
-                .filter(|t| !t.is_empty())
-                .ok_or_else(|| TenantError::BadRequest(format!("missing frontier tips for {fid}")))?;
-            let mut batch = Vec::with_capacity(tips.len());
-            for pid in tips {
-                let (entry_idx, entry) = iter
-                    .next()
-                    .filter(|(_, e)| e.patch.id == *pid)
-                    .ok_or_else(|| TenantError::BadRequest(format!("inconsistent frontier {fid}")))?;
-                if entry_idx >= prev_audit_len {
+                .excision_records
+                .iter()
+                .flat_map(|r| r.excised_patch_ids.iter().cloned())
+                .collect();
+
+            let mut iter = new_entries
+                .iter()
+                .filter(|e| !verified_excised.contains(&e.patch.id));
+            for index in (prev_ts.tip_frontier_index + 1)..=latest_cp.frontier_index {
+                let fid = format!("F{index}");
+                let tips = req
+                    .inventory
+                    .frontier_tips
+                    .get(&fid)
+                    .filter(|t| !t.is_empty())
+                    .ok_or_else(|| {
+                        TenantError::BadRequest(format!("missing frontier tips for {fid}"))
+                    })?;
+                let mut batch = Vec::with_capacity(tips.len());
+                for pid in tips {
+                    let entry = iter
+                        .next()
+                        .filter(|e| e.patch.id == *pid)
+                        .ok_or_else(|| {
+                            TenantError::BadRequest(format!("inconsistent frontier {fid}"))
+                        })?;
                     if let Err(err) = authorize_hosted_synced_patch(
                         &repo,
                         &repo_policy,
@@ -1472,7 +1414,7 @@ impl TenantManager {
                         &allowed_envs,
                         &allowed_modules,
                         &verified_certs,
-                        &replay_repo.graph,
+                        &working_graph,
                         &entry.patch,
                     ) {
                         self.record_security_denial(
@@ -1483,31 +1425,364 @@ impl TenantManager {
                         );
                         return Err(TenantError::Forbidden(err));
                     }
+                    batch.push(entry.patch.clone());
                 }
-                batch.push(entry.patch.clone());
+                let (next_graph, _) =
+                    ket_lang::replay_frontier_batch_on_graph(&self.registry, &working_graph, &batch)
+                        .map_err(TenantError::BadRequest)?;
+                working_graph = next_graph;
             }
-            ket_lang::replay_frontier_batch_on_repo(&self.registry, &mut replay_repo, &batch)
-                .map_err(TenantError::BadRequest)?;
-        }
-        if iter.next().is_some()
-            || replay_repo.graph.merkle_root_hex() != latest_graph.merkle_root_hex()
-        {
-            return Err(TenantError::BadRequest(
-                "signed audit history does not reproduce pushed checkpoint Merkle root".into(),
-            ));
-        }
+
+            let latest_graph = self.hydrate_checkpoint_graph(&ns, &latest_cp)?;
+            if iter.next().is_some()
+                || working_graph.merkle_root_hex() != latest_graph.merkle_root_hex()
+            {
+                return Err(TenantError::BadRequest(
+                    "signed audit history does not reproduce pushed checkpoint Merkle root".into(),
+                ));
+            }
+
+            let mut updated_ts = prev_ts.clone();
+            updated_ts.tip_entry_count = req.inventory.audit.len();
+            updated_ts.tip_entry_hash.clone_from(&suffix_integrity.tip_hash);
+            updated_ts.tip_frontier_index = latest_cp.frontier_index;
+            updated_ts.tip_checkpoint_hash.clone_from(&req.inventory.latest);
+            updated_ts.tip_merkle_root.clone_from(&latest_cp.merkle_root_hex);
+            for entry in &new_entries {
+                for actor in collect_entry_actors(entry) {
+                    let slot = updated_ts
+                        .actor_max_recorded_at
+                        .entry(actor.to_string())
+                        .or_insert(0);
+                    *slot = (*slot).max(commit_now);
+                    if !verified_excised.contains(&entry.patch.id) {
+                        updated_ts.non_excised_actors.insert(actor.to_string());
+                    }
+                }
+            }
+
+            let genesis_for_env = if repo.env_state.previews.is_empty() {
+                SemanticGraph::default()
+            } else {
+                let genesis_cp: FrontierCheckpoint =
+                    self.load_verified_json_object(&ns, &req.inventory.genesis)?;
+                self.hydrate_checkpoint_graph(&ns, &genesis_cp)?
+            };
+
+            let mut next_committed = prior_committed_ids;
+            next_committed.extend(new_unique_ids);
+            self.incremental_push_count.fetch_add(1, Ordering::Relaxed);
+            (
+                new_entries,
+                suffix_integrity.tip_hash,
+                updated_ts,
+                working_graph,
+                next_committed,
+                verified_excised,
+                genesis_for_env,
+            )
+        } else {
+            let genesis_cp: FrontierCheckpoint =
+                self.load_verified_json_object(&ns, &req.inventory.genesis)?;
+            if genesis_cp.frontier_id != "F0" || genesis_cp.log_entry_count != 0 {
+                return Err(TenantError::BadRequest(
+                    "inconsistent genesis checkpoint metadata".into(),
+                ));
+            }
+
+            let existing_audit_rows = self
+                .metadata
+                .list_audit_entries(&caller.org, &caller.repo)?;
+            let recorded_at_by_index: BTreeMap<usize, u64> = existing_audit_rows
+                .into_iter()
+                .map(|row| (row.index, row.recorded_at))
+                .collect();
+
+            let mut all_entries = Vec::with_capacity(req.inventory.audit.len());
+            let mut committed_ids = HashSet::with_capacity(req.inventory.audit.len());
+            for (idx, hash) in req.inventory.audit.iter().enumerate() {
+                let entry: LogEntry = self.load_verified_json_object(&ns, hash)?;
+                let is_historical = idx < prev_audit_len;
+                if is_historical {
+                    if entry
+                        .patch
+                        .principal
+                        .as_ref()
+                        .is_some_and(|p| p.actor_id != entry.patch.author)
+                    {
+                        let msg = format!(
+                            "Patch '{}' principal.actor_id disagrees with patch.author",
+                            entry.patch.id
+                        );
+                        self.record_security_denial(
+                            "invalid_signature",
+                            &entry.patch.author,
+                            &msg,
+                            Some(ns),
+                        );
+                        return Err(TenantError::Unauthorized(msg));
+                    }
+                    if entry.patch.co_signed && entry.patch.authorization.is_none() {
+                        let msg = format!(
+                            "Patch '{}' sets co_signed without a LandingAuthorization envelope",
+                            entry.patch.id
+                        );
+                        self.record_security_denial(
+                            "capability_escalation",
+                            &entry.patch.author,
+                            &msg,
+                            Some(ns),
+                        );
+                        return Err(TenantError::Forbidden(msg));
+                    }
+                    let actors = collect_entry_actors(&entry);
+                    for crl_entry in &crl.entries {
+                        let Some(revoked) = crl_entry.actor_id.as_deref() else {
+                            continue;
+                        };
+                        if !actors.contains(&revoked) {
+                            continue;
+                        }
+                        let recorded_at = recorded_at_by_index
+                            .get(&idx)
+                            .copied()
+                            .unwrap_or(repo.created_at);
+                        let covered_by_excision = req
+                            .inventory
+                            .excision_records
+                            .iter()
+                            .any(|r| r.excised_patch_ids.contains(&entry.patch.id));
+                        if crl_entry.excise_history && !covered_by_excision {
+                            let msg = format!(
+                                "Historical patch '{}' involving excised actor '{revoked}' requires excision",
+                                entry.patch.id
+                            );
+                            self.record_security_denial("revoked_crl", revoked, &msg, Some(ns));
+                            return Err(TenantError::Unauthorized(msg));
+                        }
+                        if recorded_at > crl_entry.revoked_at {
+                            let msg = format!(
+                                "Patch '{}' involving '{revoked}' was recorded after revocation at {}",
+                                entry.patch.id, crl_entry.revoked_at
+                            );
+                            self.record_security_denial("revoked_crl", revoked, &msg, Some(ns));
+                            return Err(TenantError::Unauthorized(msg));
+                        }
+                    }
+                    let author_kp = historical_keys.get(&entry.patch.author).ok_or_else(|| {
+                        let msg = format!(
+                            "Untrusted patch author '{}': not enrolled in '{ns}' or backed by a valid CA certificate",
+                            entry.patch.author
+                        );
+                        self.record_security_denial(
+                            "invalid_signature",
+                            &entry.patch.author,
+                            &msg,
+                            Some(ns.clone()),
+                        );
+                        TenantError::Unauthorized(msg)
+                    })?;
+                    if !verify_patch_signature(&entry.patch, author_kp) {
+                        let msg = format!(
+                            "invalid ML-DSA-87 signature on patch '{}' by '{}'",
+                            entry.patch.id, entry.patch.author
+                        );
+                        self.record_security_denial(
+                            "invalid_signature",
+                            &entry.patch.author,
+                            &msg,
+                            Some(ns),
+                        );
+                        return Err(TenantError::Unauthorized(msg));
+                    }
+                } else {
+                    self.validate_new_entry_security_and_sigs(
+                        &ns,
+                        &entry,
+                        &crl,
+                        now,
+                        &trusted_keys,
+                        &verified_certs,
+                    )?;
+                }
+                if !committed_ids.insert(entry.patch.id.clone()) {
+                    return Err(TenantError::BadRequest(format!(
+                        "duplicate patch id '{}'",
+                        entry.patch.id
+                    )));
+                }
+                validate_patch_causal_parents(&entry.patch, &committed_ids, &HashSet::new())
+                    .map_err(TenantError::BadRequest)?;
+                all_entries.push(entry);
+            }
+
+            let log_store =
+                PatchLogStore::from_entries(std::path::PathBuf::new(), all_entries.clone());
+            let integrity = log_store.verify_integrity(Some(&historical_keys));
+            if !integrity.ok {
+                let msg = format!("audit log integrity failed: {}", integrity.errors.join("; "));
+                self.record_security_denial("invalid_signature", &req.head.signer, &msg, Some(ns));
+                return Err(TenantError::Unauthorized(msg));
+            }
+
+            let genesis_graph = self.hydrate_checkpoint_graph(&ns, &genesis_cp)?;
+            let latest_graph = self.hydrate_checkpoint_graph(&ns, &latest_cp)?;
+
+            let verified_excised = verify_excision_sync_records(
+                &genesis_graph,
+                &all_entries,
+                req.inventory.excision_epoch,
+                &req.inventory.excision_records,
+                &trusted_keys,
+                |signer_id| {
+                    let revoked = crl
+                        .entries
+                        .iter()
+                        .any(|e| e.actor_id.as_deref() == Some(signer_id));
+                    if revoked {
+                        return false;
+                    }
+                    if self.ca.has_issued_cert_for_actor(signer_id)
+                        && !verified_certs.contains_key(signer_id)
+                    {
+                        return false;
+                    }
+                    effective_sync_actor_policy(
+                        &repo_policy,
+                        repo.enrolled_policies.get(signer_id),
+                        verified_certs.get(signer_id),
+                    )
+                    .can_excise_actors
+                },
+            )
+            .map_err(|msg| {
+                self.record_security_denial(
+                    "capability_escalation",
+                    &req.head.signer,
+                    &msg,
+                    Some(ns.clone()),
+                );
+                TenantError::Forbidden(msg)
+            })?;
+
+            let mut replay_repo = KetRepo::new(genesis_graph.clone(), vec![]);
+            let mut iter = all_entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| !verified_excised.contains(&e.patch.id));
+            for index in 1..=latest_cp.frontier_index {
+                let fid = format!("F{index}");
+                let tips = req
+                    .inventory
+                    .frontier_tips
+                    .get(&fid)
+                    .filter(|t| !t.is_empty())
+                    .ok_or_else(|| {
+                        TenantError::BadRequest(format!("missing frontier tips for {fid}"))
+                    })?;
+                let mut batch = Vec::with_capacity(tips.len());
+                for pid in tips {
+                    let (entry_idx, entry) = iter
+                        .next()
+                        .filter(|(_, e)| e.patch.id == *pid)
+                        .ok_or_else(|| {
+                            TenantError::BadRequest(format!("inconsistent frontier {fid}"))
+                        })?;
+                    if entry_idx >= prev_audit_len {
+                        if let Err(err) = authorize_hosted_synced_patch(
+                            &repo,
+                            &repo_policy,
+                            repo_require_approval,
+                            &allowed_envs,
+                            &allowed_modules,
+                            &verified_certs,
+                            &replay_repo.graph,
+                            &entry.patch,
+                        ) {
+                            self.record_security_denial(
+                                "capability_escalation",
+                                &entry.patch.author,
+                                &err,
+                                Some(ns),
+                            );
+                            return Err(TenantError::Forbidden(err));
+                        }
+                    }
+                    batch.push(entry.patch.clone());
+                }
+                ket_lang::replay_frontier_batch_on_repo(&self.registry, &mut replay_repo, &batch)
+                    .map_err(TenantError::BadRequest)?;
+            }
+            if iter.next().is_some()
+                || replay_repo.graph.merkle_root_hex() != latest_graph.merkle_root_hex()
+            {
+                return Err(TenantError::BadRequest(
+                    "signed audit history does not reproduce pushed checkpoint Merkle root".into(),
+                ));
+            }
+
+            let mut actor_max_recorded_at: BTreeMap<String, u64> = BTreeMap::new();
+            let mut non_excised_actors: BTreeSet<String> = BTreeSet::new();
+            for (idx, entry) in all_entries.iter().enumerate() {
+                let ts = if idx < prev_audit_len {
+                    recorded_at_by_index
+                        .get(&idx)
+                        .copied()
+                        .unwrap_or(repo.created_at)
+                } else {
+                    commit_now
+                };
+                for actor in collect_entry_actors(entry) {
+                    let slot = actor_max_recorded_at
+                        .entry(actor.to_string())
+                        .or_insert(0);
+                    *slot = (*slot).max(ts);
+                    if !verified_excised.contains(&entry.patch.id) {
+                        non_excised_actors.insert(actor.to_string());
+                    }
+                }
+            }
+
+            let tip_hash = log_store.tip_hash();
+            let new_ts = RepoTipVerificationState {
+                tip_entry_count: all_entries.len(),
+                tip_entry_hash: tip_hash.clone(),
+                tip_frontier_index: latest_cp.frontier_index,
+                tip_checkpoint_hash: req.inventory.latest.clone(),
+                tip_merkle_root: latest_cp.merkle_root_hex.clone(),
+                actor_max_recorded_at,
+                non_excised_actors,
+            };
+            let new_entries: Vec<LogEntry> = all_entries.into_iter().skip(prev_audit_len).collect();
+            self.full_replay_push_count.fetch_add(1, Ordering::Relaxed);
+            (
+                new_entries,
+                tip_hash,
+                new_ts,
+                replay_repo.graph,
+                committed_ids,
+                verified_excised,
+                genesis_graph,
+            )
+        };
 
         self.objects
             .put_object(&ns, &format!("{}.json", req.head.manifest), &inv_bytes)?;
 
-        let mut env_mgr = EnvironmentManager::new(genesis_graph);
+        let mut env_mgr = EnvironmentManager::new(genesis_for_env);
         env_mgr.restore_persisted_state(repo.env_state.clone());
-        for entry in all_entries.iter().skip(prev_audit_len) {
+        for entry in &new_entries {
             env_mgr.record_patch(entry.patch.clone());
             if !verified_excised.contains(&entry.patch.id) {
-                env_mgr
-                    .land_in_env("dev", entry.patch.clone())
-                    .map_err(TenantError::BadRequest)?;
+                if can_incremental {
+                    env_mgr
+                        .land_preverified_in_env("dev", entry.patch.clone())
+                        .map_err(TenantError::BadRequest)?;
+                } else {
+                    env_mgr
+                        .land_in_env("dev", entry.patch.clone())
+                        .map_err(TenantError::BadRequest)?;
+                }
             }
         }
         if !verified_excised.is_empty() {
@@ -1515,11 +1790,9 @@ impl TenantManager {
         }
         repo.env_state = env_mgr.export_persisted_state();
 
-        let new_entries_count = all_entries.len().saturating_sub(prev_audit_len);
-        let now = unix_now();
-        let new_index_rows: Vec<AuditIndexEntry> = all_entries
+        let new_entries_count = new_entries.len();
+        let new_index_rows: Vec<AuditIndexEntry> = new_entries
             .iter()
-            .skip(prev_audit_len)
             .map(|e| AuditIndexEntry {
                 org: caller.org.clone(),
                 repo: caller.repo.clone(),
@@ -1527,17 +1800,19 @@ impl TenantManager {
                 patch_id: e.patch.id.clone(),
                 author: e.patch.author.clone(),
                 entry_hash: e.entry_hash.clone(),
-                recorded_at: now,
+                recorded_at: commit_now,
             })
             .collect();
 
         let frontier = latest_cp.frontier_id.clone();
+        let total_entries = req.inventory.audit.len();
         repo.head = Some(req.head);
         repo.inventory = Some(req.inventory);
         repo.latest_frontier = Some(frontier.clone());
         repo.latest_merkle_root = Some(latest_cp.merkle_root_hex);
-        repo.audit_tip_hash = Some(log_store.tip_hash());
-        repo.audit_entry_count = all_entries.len();
+        repo.audit_tip_hash = Some(new_tip_hash.clone());
+        repo.audit_entry_count = total_entries;
+        repo.tip_state = Some(new_tip_state.clone());
         self.metadata
             .commit_sync_atomic(SyncCommit {
                 expected_version,
@@ -1547,6 +1822,25 @@ impl TenantManager {
             })
             .map_err(map_storage_error)?;
 
+        {
+            let mut cache = self
+                .tip_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache.insert(
+                ns.clone(),
+                CachedRepoTip {
+                    tip_entry_count: new_tip_state.tip_entry_count,
+                    tip_entry_hash: new_tip_state.tip_entry_hash,
+                    tip_frontier_index: new_tip_state.tip_frontier_index,
+                    tip_checkpoint_hash: new_tip_state.tip_checkpoint_hash,
+                    tip_merkle_root: new_tip_state.tip_merkle_root,
+                    tip_graph: new_tip_graph,
+                    committed_patch_ids: committed_ids_for_cache,
+                },
+            );
+        }
+
         self.broadcast_repo_event(
             &ns,
             "frontier",
@@ -1554,7 +1848,7 @@ impl TenantManager {
                 "tenant": ns,
                 "frontier": frontier,
                 "newEntries": new_entries_count,
-                "auditTipHash": log_store.tip_hash(),
+                "auditTipHash": new_tip_hash,
             })
             .to_string(),
         );
@@ -1565,6 +1859,172 @@ impl TenantManager {
             new_entries: new_entries_count,
             unchanged: false,
         })
+    }
+
+    fn validate_new_entry_security_and_sigs(
+        &self,
+        ns: &str,
+        entry: &LogEntry,
+        crl: &SignedCrl,
+        now: u64,
+        trusted_keys: &KeyRegistry,
+        verified_certs: &BTreeMap<String, ShortLivedCert>,
+    ) -> Result<(), TenantError> {
+        if entry
+            .patch
+            .principal
+            .as_ref()
+            .is_some_and(|p| p.actor_id != entry.patch.author)
+        {
+            let msg = format!(
+                "Patch '{}' principal.actor_id disagrees with patch.author",
+                entry.patch.id
+            );
+            self.record_security_denial(
+                "invalid_signature",
+                &entry.patch.author,
+                &msg,
+                Some(ns.to_string()),
+            );
+            return Err(TenantError::Unauthorized(msg));
+        }
+        if entry.patch.co_signed && entry.patch.authorization.is_none() {
+            let msg = format!(
+                "Patch '{}' sets co_signed without a LandingAuthorization envelope",
+                entry.patch.id
+            );
+            self.record_security_denial(
+                "capability_escalation",
+                &entry.patch.author,
+                &msg,
+                Some(ns.to_string()),
+            );
+            return Err(TenantError::Forbidden(msg));
+        }
+        for op in &entry.patch.mutates {
+            ket_core::validate_graph_op_paths(op, None).map_err(TenantError::BadRequest)?;
+        }
+        let actors = collect_entry_actors(entry);
+        for crl_entry in &crl.entries {
+            let Some(revoked) = crl_entry.actor_id.as_deref() else {
+                continue;
+            };
+            if actors.contains(&revoked) && now >= crl_entry.revoked_at {
+                let msg = format!(
+                    "New patch '{}' signed or co-signed by CRL-revoked actor '{revoked}'",
+                    entry.patch.id
+                );
+                self.record_security_denial("revoked_crl", revoked, &msg, Some(ns.to_string()));
+                return Err(TenantError::Unauthorized(msg));
+            }
+        }
+        if self.ca.has_issued_cert_for_actor(&entry.patch.author)
+            && !verified_certs.contains_key(&entry.patch.author)
+        {
+            let msg = format!(
+                "Patch '{}' author '{}' is certificate-scoped and must present a valid certificate",
+                entry.patch.id, entry.patch.author
+            );
+            self.record_security_denial(
+                "capability_escalation",
+                &entry.patch.author,
+                &msg,
+                Some(ns.to_string()),
+            );
+            return Err(TenantError::Forbidden(msg));
+        }
+        let author_kp = trusted_keys.get(&entry.patch.author).ok_or_else(|| {
+            let msg = format!(
+                "Untrusted patch author '{}': not enrolled in '{ns}' or backed by a valid CA certificate",
+                entry.patch.author
+            );
+            self.record_security_denial(
+                "invalid_signature",
+                &entry.patch.author,
+                &msg,
+                Some(ns.to_string()),
+            );
+            TenantError::Unauthorized(msg)
+        })?;
+        if !verify_patch_signature(&entry.patch, author_kp) {
+            let msg = format!(
+                "invalid ML-DSA-87 signature on patch '{}' by '{}'",
+                entry.patch.id, entry.patch.author
+            );
+            self.record_security_denial(
+                "invalid_signature",
+                &entry.patch.author,
+                &msg,
+                Some(ns.to_string()),
+            );
+            return Err(TenantError::Unauthorized(msg));
+        }
+        let needs_cosign = entry.patch.co_signed
+            || entry
+                .patch
+                .authorization
+                .as_ref()
+                .is_some_and(|a| a.cosigner_id.is_some() || a.cosignature.is_some());
+        if needs_cosign {
+            let auth = entry.patch.authorization.as_ref().ok_or_else(|| {
+                let msg = format!(
+                    "Co-signed patch '{}' missing LandingAuthorization envelope",
+                    entry.patch.id
+                );
+                self.record_security_denial(
+                    "capability_escalation",
+                    &entry.patch.author,
+                    &msg,
+                    Some(ns.to_string()),
+                );
+                TenantError::Forbidden(msg)
+            })?;
+            let cid = auth.cosigner_id.as_deref().ok_or_else(|| {
+                let msg = format!("Co-signed patch '{}' missing cosignerId", entry.patch.id);
+                self.record_security_denial(
+                    "capability_escalation",
+                    &entry.patch.author,
+                    &msg,
+                    Some(ns.to_string()),
+                );
+                TenantError::Forbidden(msg)
+            })?;
+            if self.ca.has_issued_cert_for_actor(cid) && !verified_certs.contains_key(cid) {
+                let msg = format!(
+                    "Co-signer '{cid}' for patch '{}' is certificate-scoped and must present a valid certificate",
+                    entry.patch.id
+                );
+                self.record_security_denial(
+                    "capability_escalation",
+                    cid,
+                    &msg,
+                    Some(ns.to_string()),
+                );
+                return Err(TenantError::Forbidden(msg));
+            }
+            let cosigner_kp = trusted_keys.get(cid).ok_or_else(|| {
+                let msg = format!(
+                    "Untrusted co-signer '{cid}' on patch '{}': not enrolled in '{ns}' or backed by a valid CA certificate",
+                    entry.patch.id
+                );
+                self.record_security_denial(
+                    "invalid_signature",
+                    cid,
+                    &msg,
+                    Some(ns.to_string()),
+                );
+                TenantError::Unauthorized(msg)
+            })?;
+            if !verify_landing_approval(auth, cosigner_kp) {
+                let msg = format!(
+                    "Invalid ML-DSA-87 co-signature on patch '{}' by '{cid}'",
+                    entry.patch.id
+                );
+                self.record_security_denial("invalid_signature", cid, &msg, Some(ns.to_string()));
+                return Err(TenantError::Unauthorized(msg));
+            }
+        }
+        Ok(())
     }
 
     /// Subscribe to isolated live SSE events for `<org>/<repo>`.
@@ -3125,6 +3585,61 @@ fn authorize_hosted_synced_patch(
         )?;
     }
 
+    Ok(())
+}
+
+fn collect_entry_actors(entry: &LogEntry) -> Vec<&str> {
+    let mut actors = Vec::with_capacity(4);
+    actors.push(entry.patch.author.as_str());
+    if let Some(ref principal) = entry.patch.principal {
+        if !principal.actor_id.is_empty() && !actors.contains(&principal.actor_id.as_str()) {
+            actors.push(principal.actor_id.as_str());
+        }
+        if !principal.delegated_by.is_empty() && !actors.contains(&principal.delegated_by.as_str()) {
+            actors.push(principal.delegated_by.as_str());
+        }
+    }
+    if let Some(cosigner) = entry
+        .patch
+        .authorization
+        .as_ref()
+        .and_then(|a| a.cosigner_id.as_deref())
+        .filter(|s| !s.is_empty())
+    {
+        if !actors.contains(&cosigner) {
+            actors.push(cosigner);
+        }
+    }
+    actors
+}
+
+fn validate_patch_causal_parents(
+    patch: &CausalPatch,
+    committed_ids: &HashSet<String>,
+    batch_ids: &HashSet<String>,
+) -> Result<(), String> {
+    let superseded: BTreeSet<&str> = patch
+        .mutates
+        .iter()
+        .filter_map(|op| match op {
+            GraphOp::ResolveSuperposition { supersedes, .. } => {
+                Some(supersedes.iter().map(String::as_str))
+            }
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    for parent in &patch.parents {
+        if !committed_ids.contains(parent)
+            && !batch_ids.contains(parent)
+            && !superseded.contains(parent.as_str())
+        {
+            return Err(format!(
+                "Patch '{}' references unknown causal parent '{parent}'",
+                patch.id
+            ));
+        }
+    }
     Ok(())
 }
 
