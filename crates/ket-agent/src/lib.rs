@@ -444,7 +444,7 @@ impl AgentSigner {
                 expected.base_frontier, context.frontier
             ));
         }
-        if context.frontier_root.len() != 64
+        if context.frontier_root.len() != 128
             || !context
                 .frontier_root
                 .bytes()
@@ -850,7 +850,7 @@ mod tests {
 
     #[test]
     fn binding_context_cache_bounds_entries_and_preserves_active_ids() {
-        let root = "a".repeat(64);
+        let root = "a".repeat(128);
         let mut cache = BindingContextCache::fresh(Some("ws".into()), "F0".into(), root.clone());
         let batch: Vec<SemanticNode> = (0..(MAX_CACHED_FULL_NODES + 8))
             .map(|i| make_node(&format!("n_{i:04}"), "m", &format!("f_{i}")))
@@ -889,7 +889,7 @@ mod tests {
 
     #[test]
     fn binding_context_rejects_duplicate_and_conflicting_stub_entries() {
-        let root = "b".repeat(64);
+        let root = "b".repeat(128);
         let node = make_node("fn_a", "m", "a");
         let stub = BindingSymbolStub::from_node(&node);
         let mut cache = BindingContextCache::fresh(Some("ws".into()), "F0".into(), root.clone());

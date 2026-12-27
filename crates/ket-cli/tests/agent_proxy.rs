@@ -512,7 +512,7 @@ fn minimal_binding_context_omits_unrelated_modules_and_dependency_bodies() {
         serde_json::from_value(prepare_payload["bindingContext"].clone()).unwrap();
     assert_eq!(ctx.version, BINDING_CONTEXT_VERSION);
     assert_eq!(ctx.frontier, "F0");
-    assert_eq!(ctx.frontier_root.len(), 64);
+    assert_eq!(ctx.frontier_root.len(), 128);
     assert_eq!(ctx.targets.len(), 1);
     assert_eq!(ctx.targets[0].id, "py_fn_billing_pay");
     assert_eq!(ctx.stubs.len(), 1);
@@ -765,7 +765,7 @@ fn frontier_cache_hits_on_same_frontier_and_invalidates_on_advance_and_root_chan
         .forward(changed_root_req, |msg| {
             let args = &msg["params"]["arguments"];
             let mut result = ws.call_tool("ket_land", args)?;
-            result["bindingContext"]["frontierRoot"] = json!("0".repeat(64));
+            result["bindingContext"]["frontierRoot"] = json!("0".repeat(128));
             Ok(json!({
                 "result": {
                     "isError": false,
