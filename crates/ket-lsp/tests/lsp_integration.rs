@@ -538,7 +538,7 @@ fn lsp_offline_fallback_is_read_only_and_verifies_hover_signatures() {
         ket_crypto::schema::decode(raw_log.trim().as_bytes()).unwrap();
     entry.patch.signature = Some("FORGED_SIGNATURE".to_string());
     entry.entry_hash =
-        ket_crypto::PatchLogStore::compute_entry_hash(&entry.prev_hash, &entry.patch);
+        ket_crypto::PatchLogStore::compute_entry_hash(&entry.prev_hash, &entry.patch).unwrap();
     fs::write(
         &log_path,
         format!("{}\n", ket_crypto::schema::encode(&entry).unwrap()),
