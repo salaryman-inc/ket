@@ -22,6 +22,7 @@ Every design document below describes **how Ket actually works today** (honestly
 
 | Document | What It Explains |
 | --- | --- |
+| [Architecture Overview](architecture-overview.md) | End-to-end crate map (`ket-core` through hosted multi-tenant `ket-server`), pluggable storage backends, OIDC/SSO CA, OpenTelemetry observability, and SLSA v1.0 provenance. |
 | [Semantic Graph & Patch Algebra](semantic-graph-and-patch-algebra.md) | How code is stored as functions, types, and edges; why unrelated edits combine cleanly without merge commits; how superpositions (`A ⊕ B`), causal assumptions, and the Frontier Solver work. |
 | [Verification & Finality](verification-and-finality.md) | How Ket checks edits before and after landing: warm incremental typechecking, dirty-cone test selection, strict per-case red-to-green evidence, and two-stage finality (`Tentative` → `Settled` / `RolledBack`). |
 | [Languages & Polyglot Support](languages-and-polyglot.md) | How Ket handles real TypeScript/TSX, Rust, Svelte, and Python projects without custom syntax, how assets and ignores work, Tauri cross-language IPC linking, and Tier-2 plugin pinning. |

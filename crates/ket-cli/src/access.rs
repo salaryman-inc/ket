@@ -127,6 +127,8 @@ pub(super) struct Issue {
     can_sync_remote: bool,
     #[arg(long)]
     can_excise_actors: bool,
+    #[arg(long, value_delimiter = ',')]
+    allowed_repos: Vec<String>,
 }
 
 #[derive(Subcommand)]
@@ -219,6 +221,7 @@ fn issue(ws: &mut KetWorkspaceServer, args: Issue) -> Result<(), String> {
         can_land_lens: args.can_land_lens,
         can_sync_remote: args.can_sync_remote,
         can_excise_actors: args.can_excise_actors,
+        allowed_repos: args.allowed_repos,
     };
     let cert = if let Some(issuer_key_path) = args.issuer_key {
         let issuer_key: ActorKeyPair = read(&issuer_key_path)?;

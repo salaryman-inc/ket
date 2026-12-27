@@ -1,0 +1,31 @@
+//! Hosted multi-tenant Ket server foundation (`ket-server`).
+//!
+//! Combines pluggable object & metadata storage, zero-trust per-repo remote sync,
+//! OIDC/SSO short-lived ML-DSA-87 Certificate Authority with signed CRL distribution,
+//! org-wide `CapabilityPolicy` inheritance, multi-tenant MCP Streamable HTTP & SSE,
+//! OpenTelemetry observability, and SLSA v1.0 / audit provenance export.
+
+pub mod http;
+pub mod oidc;
+pub mod otlp;
+pub mod storage;
+pub mod tenant;
+
+pub use http::{KetServerConfig, KetServerHandle};
+pub use oidc::{
+    verify_jwt_with_jwks, CaError, CaService, Ed25519OidcSigner, Es256OidcSigner,
+    HttpJwksProvider, Jwk, JwksDocument, JwksProvider, OidcClaimPolicyRule, OidcIssueRequest,
+    OidcIssueResponse, OidcProviderConfig, OidcProviderKind, RevokeCertRequest,
+    StaticJwksProvider, SubDelegateRequest, VerifiedOidcClaims,
+};
+pub use otlp::export_otlp_traces_http;
+pub use storage::{
+    hash_bearer_token, validate_identifier, validate_namespace, AuditIndexEntry,
+    InMemorySqlBackend, LocalFsObjectStore, LocalJsonMetadataStore, MetadataStore, ObjectStore,
+    OrgRecord, RepoRecord, S3Config, S3ObjectStore, SqlTableBackend, StorageError,
+    StructuredSqlMetadataStore, TenantTokenRecord,
+};
+pub use tenant::{
+    ApprovePreviewRequest, AttachReleaseRequest, CreatePreviewRequest, TenantCaller, TenantError,
+    TenantManager, UpdatePreviewDeploymentRequest,
+};

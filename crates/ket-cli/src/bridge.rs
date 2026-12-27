@@ -1,5 +1,7 @@
 use clap::{Args, Subcommand};
+use ket_crypto::ShortLivedCert;
 use ket_daemon::{git, remote, KetWorkspaceServer, McpProfile};
+use std::fs;
 use std::path::PathBuf;
 
 #[derive(Args)]
@@ -12,6 +14,43 @@ pub(super) struct Workspace {
 impl Workspace {
     fn open(self) -> Result<KetWorkspaceServer, String> {
         KetWorkspaceServer::new(self.src_dir, self.store, McpProfile::Full)
+    }
+}
+
+#[derive(Args)]
+pub(super) struct RemoteAuthArgs {
+    /// Optional bearer token for hosted HTTP(S) ket-server remotes (or `KET_REMOTE_TOKEN`)
+    #[arg(long)]
+    token: Option<String>,
+    /// Optional short-lived ML-DSA-87 certificate JSON file (or `KET_REMOTE_CERT`)
+    #[arg(long)]
+    cert: Option<PathBuf>,
+}
+
+impl RemoteAuthArgs {
+    pub(super) fn resolve(self) -> Result<Option<remote::RemoteAuth>, String> {
+        let bearer_token = self
+            .token
+            .or_else(|| std::env::var("KET_REMOTE_TOKEN").ok())
+            .filter(|v| !v.trim().is_empty());
+        let cert_path = self
+            .cert
+            .or_else(|| std::env::var_os("KET_REMOTE_CERT").map(PathBuf::from));
+        let cert = match cert_path {
+            Some(path) => {
+                let raw = fs::read(&path)
+                    .map_err(|e| format!("Read remote cert {}: {e}", path.display()))?;
+                let parsed: ShortLivedCert = serde_json::from_slice(&raw)
+                    .map_err(|e| format!("Invalid remote cert {}: {e}", path.display()))?;
+                Some(parsed)
+            }
+            None => None,
+        };
+        if bearer_token.is_none() && cert.is_none() {
+            Ok(None)
+        } else {
+            Ok(Some(remote::RemoteAuth { bearer_token, cert }))
+        }
     }
 }
 
@@ -38,17 +77,23 @@ pub(super) enum Commands {
         #[arg(long, default_value = "main")]
         branch: String,
     },
-    /// Publish a signed checkpoint and missing objects to a local Ket object store
+    /// Publish a signed checkpoint and missing objects to a local directory or hosted HTTP(S) ket-server
     Push {
         #[command(flatten)]
         workspace: Workspace,
-        remote_dir: PathBuf,
+        /// Local Ket remote directory or hosted HTTP(S) repo URL (e.g. `<http://host:4180/v1/repos/org/repo>`)
+        remote: String,
+        #[command(flatten)]
+        auth: RemoteAuthArgs,
     },
-    /// Fast-forward from a trusted local Ket object store
+    /// Fast-forward from a trusted local Ket object store or hosted HTTP(S) ket-server
     Pull {
         #[command(flatten)]
         workspace: Workspace,
-        remote_dir: PathBuf,
+        /// Local Ket remote directory or hosted HTTP(S) repo URL (e.g. `<http://host:4180/v1/repos/org/repo>`)
+        remote: String,
+        #[command(flatten)]
+        auth: RemoteAuthArgs,
     },
 }
 
@@ -80,9 +125,11 @@ pub(super) fn run(command: Commands) -> Result<(), String> {
         }
         Commands::Push {
             workspace,
-            remote_dir,
+            remote,
+            auth,
         } => {
-            let stats = remote::push(&workspace.open()?, &remote_dir)?;
+            let auth = auth.resolve()?;
+            let stats = remote::push_target(&workspace.open()?, &remote, auth.as_ref())?;
             println!(
                 "{}",
                 serde_json::to_string(&stats).map_err(|e| e.to_string())?
@@ -90,9 +137,11 @@ pub(super) fn run(command: Commands) -> Result<(), String> {
         }
         Commands::Pull {
             workspace,
-            remote_dir,
+            remote,
+            auth,
         } => {
-            let stats = remote::pull(&mut workspace.open()?, &remote_dir)?;
+            let auth = auth.resolve()?;
+            let stats = remote::pull_target(&mut workspace.open()?, &remote, auth.as_ref())?;
             println!(
                 "{}",
                 serde_json::to_string(&stats).map_err(|e| e.to_string())?

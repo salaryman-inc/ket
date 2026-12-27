@@ -36,5 +36,8 @@ sha2.workspace = true
 tempfile.workspace = true
 similar = "2.7"
 
+[dev-dependencies]
+ket-server.workspace = true
+
 [lints]
 workspace = true

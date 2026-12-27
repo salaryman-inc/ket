@@ -878,7 +878,14 @@ impl KetRepo {
     }
 
     pub fn solve_with_context(&mut self, verifier: Option<ComponentVerifier<'_>>) -> SolveReport {
+        let solve_started = std::time::Instant::now();
         let previous_frontier = self.frontier_id();
+        let _solve_span = tracing::info_span!(
+            "ket.solve",
+            previous_frontier = %previous_frontier,
+            pending = self.pending_patches.len(),
+        )
+        .entered();
         if self.pending_patches.is_empty() {
             self.active_superpositions.clear();
             self.active_causal_conflicts.clear();
@@ -1064,6 +1071,21 @@ impl KetRepo {
         self.active_superpositions.clone_from(&next_superpositions);
         self.active_causal_conflicts
             .clone_from(&next_causal_conflicts);
+
+        let structural_conflicts: u64 = component_reports
+            .iter()
+            .map(|c| c.structural_conflicts.len() as u64)
+            .sum();
+        let duration_ms = solve_started.elapsed().as_secs_f64() * 1000.0;
+        tracing::info!(
+            target: "ket.telemetry",
+            event = "frontier_solve",
+            duration_ms = duration_ms,
+            advanced_patches = advanced_all.len() as u64,
+            superpositions = next_superpositions.len() as u64,
+            causal_conflicts = next_causal_conflicts.len() as u64,
+            structural_conflicts = structural_conflicts,
+        );
 
         SolveReport {
             previous_frontier,

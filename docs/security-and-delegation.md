@@ -71,6 +71,15 @@ Instead of enrolling every ephemeral worker agent permanently, any active princi
 - **Cert-authenticated approvers:** Even reviewer, security, and release agents can authenticate with short-lived scoped certificates (`cosignerCert` / `approverCert`) rather than permanent static keys.
 - **Cascading revocation:** Revoking an actor (`ket actor revoke <id>`) removes its active policy, withdraws its pending patches, strips its preview approvals, revokes its active cert, and **transitively revokes every child certificate it issued** across the delegation chain. Its public audit key is retained solely to verify historical log entries.
 
+### OIDC/SSO Short-Lived CA, Signed CRLs & Org-Wide Policy Inheritance (`ket-server`)
+
+For teams and ephemeral CI/cloud coding agents, `ket-server` operates a zero-trust **`ML-DSA-87` Certificate Authority** (`crates/ket-server/src/oidc.rs`) that never sees or stores client private keys:
+
+- **Cryptographic OIDC/SSO JWT verification:** Validates `EdDSA` (Ed25519), `ES256` (P-256), and `RS256` JWTs against pinned or HTTP-fetched JWKS endpoints (`iss`, `aud`, `exp`, `nbf`, `sub`), mapping GitHub Actions OIDC, GitHub SSO, Google SSO, and Okta SSO claims onto scoped `<org>/<repo>` identities.
+- **Org-wide `CapabilityPolicy` inheritance (`OrgCapabilityPolicy::merge_repo_override`):** Organizations define a baseline policy ceiling, mandatory `protectedWitnesses`, optional `requireApproval` lock, max certificate TTL, and explicit repo allowlists for `EffectNet`/`EffectDb`. Per-repository overrides (`RepoCapabilityOverride`) can attenuate permissions or add extra protected witnesses, and fail closed on any unauthorized escalation.
+- **Signed CRL distribution & emergency excision:** `GET /v1/ca/crl` publishes `ML-DSA-87`-signed `SignedCrl` documents (`ket-crl-v1:`), and `POST /v1/ca/revoke` increments the CRL sequence and broadcasts `excision` events over live SSE. Both `ket-server` and local `KetWorkspaceServer` instances (`sync_crl_from_url` / `import_signed_crl`) verify CRL signatures offline and immediately reject revoked certificates and actors.
+- **SLSA v1.0 / Audit Provenance Bundles:** `GET /v1/repos/{org}/{repo}/provenance` and `ket provenance export` / `ket provenance verify` produce and offline-verify in-toto SLSA v1.0 provenance statements binding the `SHA-512` audit hash chain to RFC 8554 / NIST SP 800-208 LMS/HSS release attestations.
+
 ## 4. Post-Compromise Causal Taint Tracing & Surgical Excision
 
 If an agent or operator key is compromised after landing malicious work while innocent work continued landing concurrently:

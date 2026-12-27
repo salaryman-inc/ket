@@ -1,0 +1,1382 @@
+//! End-to-end integration tests for `ket-server`:
+//! - Multi-tenant HTTP `ket push` / `ket pull`, Frontier convergence, strict repo isolation,
+//!   MCP Streamable HTTP, live SSE, and shared preview environments.
+//! - Real cryptographic OIDC/SSO JWT verification (`EdDSA` + `ES256`, HTTP JWKS),
+//!   ML-DSA-87 short-lived CA minting, attenuated sub-delegation, and signed CRL revocation
+//!   enforced both locally and on `ket-server`.
+//! - Org-wide `CapabilityPolicy` inheritance and fail-closed repo override guardrails.
+//! - OpenTelemetry / structured `tracing` metrics, Prometheus export, and OTLP/HTTP trace export.
+//! - SLSA v1.0 / audit provenance bundle export linking `SHA-512` audit chains and RFC 8554 LMS/HSS releases.
+//! - S3-compatible `SigV4` object store adapter and SQL-compatible structured metadata store.
+
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
+use ket_core::{
+    Assumption, CausalPatch, Contract, GraphOp, KetRepo, KetTelemetryLayer, NodeKind,
+    PreviewDeployStatus, SemanticGraph, SemanticNode, TelemetryCollector, Witness,
+};
+use ket_crypto::{
+    sign_cert, verify_crl_offline, verify_signed_cert_with_crl, verify_slsa_provenance_bundle,
+    ActorKeyPair, CapabilityPolicy, CertDecision, CertScope, LmsReleaseKeyPair,
+    OrgCapabilityPolicy, ReleaseTrustRoot, RepoCapabilityOverride, ShortLivedCert, SignedCrl,
+    SlsaProvenanceBundle, IN_TOTO_STATEMENT_V1, SLSA_PROVENANCE_V1,
+};
+use ket_daemon::remote::{self, RemoteAuth};
+use ket_daemon::workspace::canonical_preview_approval_payload;
+use ket_daemon::{init_ket_workspace_in, KetWorkspaceServer, McpProfile};
+use ket_lang::{
+    create_default_language_registry, SandboxPolicy, VerificationCache, VerificationCacheConfig,
+    WarmVerificationPool,
+};
+use ket_server::{
+    export_otlp_traces_http, ApprovePreviewRequest, AttachReleaseRequest, CreatePreviewRequest,
+    Ed25519OidcSigner, Es256OidcSigner, HttpJwksProvider, InMemorySqlBackend, KetServerConfig,
+    KetServerHandle, MetadataStore, ObjectStore, OidcIssueRequest, OidcIssueResponse,
+    OidcProviderConfig, OidcProviderKind, RevokeCertRequest, S3Config, S3ObjectStore,
+    StaticJwksProvider, StructuredSqlMetadataStore, SubDelegateRequest,
+};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tempfile::{tempdir, TempDir};
+use tracing_subscriber::layer::SubscriberExt;
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+fn http_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .max_idle_connections(0)
+        .build()
+        .into()
+}
+
+fn open_workspace(dir: &Path) -> KetWorkspaceServer {
+    let root = dir.join("project");
+    let _ = fs::create_dir_all(&root);
+    let mut ws = KetWorkspaceServer::new(&root, None, McpProfile::Full)
+        .unwrap()
+        .with_key_home(dir.join("ket-home"));
+    ws.set_custom_verifier(Some(Arc::new(|graph, witnesses| {
+        ket_lang::verify_ts_syntax_and_witnesses(graph, witnesses).unwrap()
+    })));
+    ws
+}
+
+fn make_ts_fixture(actor: &str) -> (TempDir, KetWorkspaceServer, ActorKeyPair) {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("project");
+    let home = dir.path().join("ket-home");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(
+        root.join("lib.ts"),
+        "export function price(): number { return 1; }\n\nexport function tax(): number { return 2; }\n",
+    )
+    .unwrap();
+    let (_, _, key) = init_ket_workspace_in(&root, actor, Some(&home)).unwrap();
+    let ws = open_workspace(dir.path());
+    (dir, ws, key)
+}
+
+fn land_price_edit(ws: &mut KetWorkspaceServer, key: &ActorKeyPair, value: usize) {
+    let id = "fn_lib_price".to_string();
+    let node = ws.repo.graph.get_node(&id).unwrap();
+    let op = GraphOp::MutateBody {
+        node_id: id,
+        new_body: format!("export function @{{self}}(): number {{ return {value}; }}"),
+        new_edges: node.edges.clone(),
+        new_symbol_spans: None,
+    };
+    assert!(ws
+        .land_ops_patch_with_signer(
+            &key.actor_id,
+            &format!("Update price to {value}"),
+            ws.repo.frontier_id(),
+            vec![],
+            vec![op],
+            Some(key),
+        )
+        .unwrap()
+        .is_some());
+    ws.persist_all().unwrap();
+}
+
+fn start_local_server(
+    data_dir: &Path,
+    admin_token: &str,
+    providers: Vec<OidcProviderConfig>,
+    telemetry: Option<Arc<TelemetryCollector>>,
+) -> KetServerHandle {
+    let mut cfg = KetServerConfig::local(data_dir, "127.0.0.1:0", admin_token).unwrap();
+    cfg.oidc_providers = providers;
+    if let Some(tel) = telemetry {
+        cfg.telemetry = tel;
+    }
+    KetServerHandle::start(cfg).unwrap()
+}
+
+fn make_fn_node(id: &str, module: &str, name: &str, body: &str) -> SemanticNode {
+    SemanticNode {
+        id: id.to_string(),
+        module: module.to_string(),
+        kind: NodeKind::Function,
+        name: name.to_string(),
+        language: "ts".to_string(),
+        file_path: None,
+        directive: None,
+        order_rank: None,
+        leading_trivia: None,
+        previous_names: vec![],
+        exported: true,
+        is_default_export: false,
+        contract: Contract {
+            signature: format!("export function {name}(): number"),
+            behavior_tags: vec![],
+            signature_spans: vec![],
+        },
+        body: body.to_string(),
+        edges: vec![],
+        external_imports: vec![],
+        symbol_spans: vec![],
+        span_indexed: false,
+        assumptions: vec![],
+    }
+}
+
+#[test]
+fn multi_tenant_push_pull_convergence_and_strict_repo_isolation() {
+    let srv_dir = tempdir().unwrap();
+    let admin = "admin-secret-59";
+    let mut server = start_local_server(srv_dir.path(), admin, vec![], None);
+    let agent = http_agent();
+
+    let org_policy = OrgCapabilityPolicy::new("acme", CapabilityPolicy::operator_full());
+    let mut resp = agent
+        .post(&format!("{}/v1/orgs", server.addr))
+        .header("Authorization", &format!("Bearer {admin}"))
+        .send_json(json!({
+            "orgId": "acme",
+            "displayName": "Acme Corp",
+            "policy": org_policy,
+        }))
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 201, "{}", resp.body_mut().read_to_string().unwrap());
+
+    for repo in ["payments", "billing"] {
+        let mut r = agent
+            .post(&format!("{}/v1/orgs/acme/repos", server.addr))
+            .header("Authorization", &format!("Bearer {admin}"))
+            .send_json(json!({ "repo": repo }))
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 201, "{}", r.body_mut().read_to_string().unwrap());
+    }
+
+    let pay_tok: Value = agent
+        .post(&format!("{}/v1/repos/acme/payments/tokens", server.addr))
+        .header("Authorization", &format!("Bearer {admin}"))
+        .send_json(json!({ "actorId": "dev-a", "canWrite": true }))
+        .unwrap()
+        .body_mut()
+        .read_json()
+        .unwrap();
+    let pay_token = pay_tok["token"].as_str().unwrap().to_string();
+
+    let bill_tok: Value = agent
+        .post(&format!("{}/v1/repos/acme/billing/tokens", server.addr))
+        .header("Authorization", &format!("Bearer {admin}"))
+        .send_json(json!({ "actorId": "dev-b", "canWrite": true }))
+        .unwrap()
+        .body_mut()
+        .read_json()
+        .unwrap();
+    let bill_token = bill_tok["token"].as_str().unwrap().to_string();
+
+    let (_dir_a1, mut ws_a1, key_a1) = make_ts_fixture("dev-a");
+    land_price_edit(&mut ws_a1, &key_a1, 42);
+
+    let pay_url = format!("{}/v1/repos/acme/payments", server.addr);
+    let bill_url = format!("{}/v1/repos/acme/billing", server.addr);
+    let pay_auth = RemoteAuth::bearer(&pay_token);
+    let bill_auth = RemoteAuth::bearer(&bill_token);
+
+    let pushed = remote::push_url(&ws_a1, &pay_url, Some(&pay_auth)).unwrap();
+    assert_eq!(pushed.frontier, "F1");
+    assert_eq!(pushed.new_entries, 1);
+    assert!(pushed.new_objects >= 4);
+
+    let cross_push_err = remote::push_url(&ws_a1, &bill_url, Some(&pay_auth)).unwrap_err();
+    assert!(
+        cross_push_err.contains("403"),
+        "expected 403 cross-tenant denial, got: {cross_push_err}"
+    );
+
+    let dir_a2 = tempdir().unwrap();
+    let mut ws_a2 = open_workspace(dir_a2.path());
+    let cross_pull_err = remote::pull_url(&mut ws_a2, &pay_url, Some(&bill_auth)).unwrap_err();
+    assert!(
+        cross_pull_err.contains("403"),
+        "expected 403 cross-tenant pull denial, got: {cross_pull_err}"
+    );
+
+    let pulled = remote::pull_url(&mut ws_a2, &pay_url, Some(&pay_auth)).unwrap();
+    assert_eq!(pulled.frontier, "F1");
+    assert_eq!(pulled.new_entries, 1);
+    assert_eq!(ws_a2.repo.graph, ws_a1.repo.graph);
+    assert!(!ws_a2.keys.has_private_key("dev-a"));
+
+    let mcp_init = agent
+        .post(&format!("{pay_url}/mcp"))
+        .header("Authorization", &format!("Bearer {pay_token}"))
+        .send_json(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {}
+        }))
+        .unwrap();
+    assert_eq!(mcp_init.status().as_u16(), 200);
+    let mcp_session = mcp_init
+        .headers()
+        .get("mcp-session-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    let mcp_read: Value = agent
+        .post(&format!("{pay_url}/mcp"))
+        .header("Authorization", &format!("Bearer {pay_token}"))
+        .header("mcp-session-id", &mcp_session)
+        .send_json(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "ket_read", "arguments": { "symbol": "price" } }
+        }))
+        .unwrap()
+        .body_mut()
+        .read_json()
+        .unwrap();
+    let mcp_text = mcp_read["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(mcp_text.contains("return 42"), "unexpected MCP read: {mcp_text}");
+
+    let cross_mcp = agent
+        .post(&format!("{bill_url}/mcp"))
+        .header("Authorization", &format!("Bearer {bill_token}"))
+        .header("mcp-session-id", &mcp_session)
+        .send_json(json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "ket_status", "arguments": {} }
+        }))
+        .unwrap();
+    assert_eq!(cross_mcp.status().as_u16(), 403);
+
+    let host_port = server.addr.strip_prefix("http://").unwrap().to_string();
+    let sse_token = pay_token.clone();
+    let sse_handle = thread::spawn(move || {
+        let mut stream = TcpStream::connect(&host_port).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let req = format!(
+            "GET /v1/repos/acme/payments/events HTTP/1.1\r\nHost: {host_port}\r\nAuthorization: Bearer {sse_token}\r\nAccept: text/event-stream\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut seen_connected = false;
+        let mut seen_frontier = false;
+        let mut line = String::new();
+        for _ in 0..80 {
+            line.clear();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                break;
+            }
+            if line.contains("event: connected") {
+                seen_connected = true;
+            }
+            if line.contains("event: frontier") {
+                seen_frontier = true;
+                break;
+            }
+        }
+        (seen_connected, seen_frontier)
+    });
+
+    thread::sleep(Duration::from_millis(150));
+    land_price_edit(&mut ws_a1, &key_a1, 77);
+    let pushed2 = remote::push_url(&ws_a1, &pay_url, Some(&pay_auth)).unwrap();
+    assert_eq!(pushed2.frontier, "F2");
+    assert_eq!(pushed2.new_entries, 1);
+
+    let (seen_connected, seen_frontier) = sse_handle.join().unwrap();
+    assert!(seen_connected, "expected initial connected SSE event");
+    assert!(seen_frontier, "expected live frontier SSE event on push");
+
+    let pulled2 = remote::pull_url(&mut ws_a2, &pay_url, Some(&pay_auth)).unwrap();
+    assert_eq!(pulled2.frontier, "F2");
+    assert!(ws_a2
+        .repo
+        .graph
+        .get_node("fn_lib_price")
+        .unwrap()
+        .body
+        .contains("return 77"));
+
+    let reviewer_key = ActorKeyPair::generate("reviewer-bot").unwrap();
+    ws_a1.register_public_key_agent(
+        "reviewer-bot",
+        &reviewer_key.public_key_b64,
+        CapabilityPolicy::operator_enrolled(),
+    );
+    ws_a1.persist_all().unwrap();
+    land_price_edit(&mut ws_a1, &key_a1, 88);
+    remote::push_url(&ws_a1, &pay_url, Some(&pay_auth)).unwrap();
+
+    let patch_id = ws_a1.log.entries.last().unwrap().patch.id.clone();
+    let pv_create = agent
+        .post(&format!("{pay_url}/previews"))
+        .header("Authorization", &format!("Bearer {pay_token}"))
+        .send_json(CreatePreviewRequest {
+            slug: "promo-59".to_string(),
+            author: "dev-a".to_string(),
+            base_env: "prod".to_string(),
+            patch_ids: vec![patch_id],
+        })
+        .unwrap();
+    assert_eq!(pv_create.status().as_u16(), 201);
+
+    let self_sig = key_a1
+        .sign_bytes(&canonical_preview_approval_payload("promo-59", "dev-a"))
+        .unwrap();
+    let self_approve = agent
+        .post(&format!("{pay_url}/previews/promo-59/approve"))
+        .header("Authorization", &format!("Bearer {pay_token}"))
+        .send_json(ApprovePreviewRequest {
+            approver_id: "dev-a".to_string(),
+            approver_signature: self_sig,
+            approver_cert: None,
+        })
+        .unwrap();
+    assert_eq!(self_approve.status().as_u16(), 403);
+
+    let rev_sig = reviewer_key
+        .sign_bytes(&canonical_preview_approval_payload(
+            "promo-59",
+            "reviewer-bot",
+        ))
+        .unwrap();
+    let rev_approve = agent
+        .post(&format!("{pay_url}/previews/promo-59/approve"))
+        .header("Authorization", &format!("Bearer {pay_token}"))
+        .send_json(ApprovePreviewRequest {
+            approver_id: "reviewer-bot".to_string(),
+            approver_signature: rev_sig,
+            approver_cert: None,
+        })
+        .unwrap();
+    assert_eq!(rev_approve.status().as_u16(), 200);
+
+    let deploy_resp = agent
+        .post(&format!("{pay_url}/previews/promo-59/deployment"))
+        .header("Authorization", &format!("Bearer {pay_token}"))
+        .send_json(ket_server::UpdatePreviewDeploymentRequest {
+            preview_url: Some("https://promo-59.preview.acme.dev".to_string()),
+            status: PreviewDeployStatus::Ready,
+            message: Some("Deployed".to_string()),
+        })
+        .unwrap();
+    assert_eq!(deploy_resp.status().as_u16(), 200);
+
+    let tampered_push = agent
+        .post(&format!("{pay_url}/sync/push"))
+        .header("Authorization", &format!("Bearer {pay_token}"))
+        .send_json(json!({
+            "head": {
+                "manifest": "0".repeat(96),
+                "signer": "dev-a",
+                "signature": "forged"
+            },
+            "inventory": {
+                "version": 1,
+                "genesis": "0".repeat(96),
+                "latest": "0".repeat(96),
+                "audit": [],
+                "frontier_tips": {},
+                "public_keys": { "dev-a": key_a1.public_key_b64 }
+            }
+        }))
+        .unwrap();
+    assert!(
+        matches!(tampered_push.status().as_u16(), 400 | 401),
+        "tampered push must fail closed, got {}",
+        tampered_push.status().as_u16()
+    );
+
+    server.stop();
+}
+
+#[test]
+fn oidc_workload_identity_ca_minting_offline_verification_subdelegation_and_crl_revocation() {
+    let gha_idp = Ed25519OidcSigner::generate("gha-kid-1").unwrap();
+    let okta_idp = Es256OidcSigner::generate("okta-kid-1").unwrap();
+    let gha_jwks_json = serde_json::to_string(&gha_idp.jwks()).unwrap();
+
+    let jwks_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let jwks_addr = jwks_listener.local_addr().unwrap();
+    let jwks_body = gha_jwks_json;
+    thread::spawn(move || {
+        for stream in jwks_listener.incoming().flatten().take(4) {
+            let mut s = stream;
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                jwks_body.len(),
+                jwks_body
+            );
+            let _ = s.write_all(resp.as_bytes());
+        }
+    });
+
+    let gha_provider = OidcProviderConfig {
+        provider_id: "github-actions".to_string(),
+        kind: OidcProviderKind::GitHubActions,
+        issuer: "https://token.actions.githubusercontent.com".to_string(),
+        audience: "ket-server".to_string(),
+        default_org: "acme".to_string(),
+        default_policy_ceiling: CapabilityPolicy::operator_full(),
+        default_require_approval: false,
+        allowed_repos: vec!["acme/*".to_string()],
+        claim_rules: vec![],
+        clock_skew_secs: 30,
+        jwks_provider: Arc::new(HttpJwksProvider::new(
+            format!("http://{jwks_addr}/jwks"),
+            300,
+        )),
+    };
+
+    let okta_provider = OidcProviderConfig {
+        provider_id: "acme-okta".to_string(),
+        kind: OidcProviderKind::OktaSso,
+        issuer: "https://acme.okta.com/oauth2/default".to_string(),
+        audience: "ket-server".to_string(),
+        default_org: "acme".to_string(),
+        default_policy_ceiling: CapabilityPolicy::operator_enrolled(),
+        default_require_approval: false,
+        allowed_repos: vec!["acme/payments".to_string()],
+        claim_rules: vec![],
+        clock_skew_secs: 30,
+        jwks_provider: Arc::new(StaticJwksProvider::new(okta_idp.jwks())),
+    };
+
+    let srv_dir = tempdir().unwrap();
+    let admin = "ca-admin-token";
+    let mut server = start_local_server(
+        srv_dir.path(),
+        admin,
+        vec![gha_provider, okta_provider],
+        None,
+    );
+    let agent = http_agent();
+
+    let mut org_policy = OrgCapabilityPolicy::new("acme", CapabilityPolicy::operator_full());
+    org_policy.max_cert_ttl_secs = 1800;
+    agent
+        .post(&format!("{}/v1/orgs", server.addr))
+        .header("Authorization", &format!("Bearer {admin}"))
+        .send_json(json!({
+            "orgId": "acme",
+            "displayName": "Acme",
+            "policy": org_policy,
+        }))
+        .unwrap();
+    for repo in ["payments", "billing"] {
+        agent
+            .post(&format!("{}/v1/orgs/acme/repos", server.addr))
+            .header("Authorization", &format!("Bearer {admin}"))
+            .send_json(json!({ "repo": repo }))
+            .unwrap();
+    }
+
+    let now = unix_now();
+    let (_cert_sync_dir, mut cert_ws, ci_key) = make_ts_fixture("gha:acme_payments:ci-bot");
+
+    let expired_jwt = gha_idp
+        .sign_jwt(&json!({
+            "iss": "https://token.actions.githubusercontent.com",
+            "aud": "ket-server",
+            "sub": "repo:acme/payments:ref:refs/heads/main",
+            "repository": "acme/payments",
+            "actor": "ci-bot",
+            "exp": now - 600,
+        }))
+        .unwrap();
+    let expired_resp = agent
+        .post(&format!("{}/v1/ca/issue", server.addr))
+        .send_json(OidcIssueRequest {
+            id_token: expired_jwt,
+            subject_public_key_b64: ci_key.public_key_b64.clone(),
+            org: "acme".to_string(),
+            repo: "payments".to_string(),
+            ttl_secs: 600,
+            allowed_nodes: vec!["*".to_string()],
+            requested_scope: CertScope {
+                can_sync_remote: true,
+                can_issue_certs: true,
+                ..CertScope::default()
+            },
+            actor_id_hint: None,
+        })
+        .unwrap();
+    assert_eq!(expired_resp.status().as_u16(), 401);
+
+    let valid_gha_jwt = gha_idp
+        .sign_jwt(&json!({
+            "iss": "https://token.actions.githubusercontent.com",
+            "aud": "ket-server",
+            "sub": "repo:acme/payments:ref:refs/heads/main",
+            "repository": "acme/payments",
+            "actor": "ci-bot",
+            "exp": now + 600,
+            "nbf": now - 10,
+        }))
+        .unwrap();
+
+    let mut issue_resp = agent
+        .post(&format!("{}/v1/ca/issue", server.addr))
+        .send_json(OidcIssueRequest {
+            id_token: valid_gha_jwt,
+            subject_public_key_b64: ci_key.public_key_b64.clone(),
+            org: "acme".to_string(),
+            repo: "payments".to_string(),
+            ttl_secs: 600,
+            allowed_nodes: vec!["*".to_string()],
+            requested_scope: CertScope {
+                allowed_modules: vec!["*".to_string()],
+                allowed_envs: vec!["dev".to_string()],
+                can_sync_remote: true,
+                can_issue_certs: true,
+                ..CertScope::default()
+            },
+            actor_id_hint: None,
+        })
+        .unwrap();
+    assert_eq!(issue_resp.status().as_u16(), 200);
+    let issued: OidcIssueResponse = issue_resp.body_mut().read_json().unwrap();
+    assert_eq!(issued.cert.actor_id, "gha:acme_payments:ci-bot");
+    assert_eq!(
+        issued.cert.scope.as_ref().unwrap().allowed_repos,
+        vec!["acme/payments".to_string()]
+    );
+
+    let okta_key = ActorKeyPair::generate("okta:alice@acme.dev").unwrap();
+    let okta_jwt = okta_idp
+        .sign_jwt(&json!({
+            "iss": "https://acme.okta.com/oauth2/default",
+            "aud": "ket-server",
+            "sub": "00u1234",
+            "preferred_username": "alice@acme.dev",
+            "exp": now + 600,
+        }))
+        .unwrap();
+    let mut okta_resp = agent
+        .post(&format!("{}/v1/ca/issue", server.addr))
+        .send_json(OidcIssueRequest {
+            id_token: okta_jwt,
+            subject_public_key_b64: okta_key.public_key_b64,
+            org: "acme".to_string(),
+            repo: "payments".to_string(),
+            ttl_secs: 600,
+            allowed_nodes: vec!["*".to_string()],
+            requested_scope: CertScope {
+                can_sync_remote: true,
+                can_approve_previews: true,
+                ..CertScope::default()
+            },
+            actor_id_hint: None,
+        })
+        .unwrap();
+    assert_eq!(okta_resp.status().as_u16(), 200);
+    let okta_issued: OidcIssueResponse = okta_resp.body_mut().read_json().unwrap();
+    assert_eq!(okta_issued.cert.actor_id, "okta:alice@acme.dev");
+
+    let cert_header = B64.encode(serde_json::to_vec(&issued.cert).unwrap());
+    let refs_ok = agent
+        .get(&format!("{}/v1/repos/acme/payments/sync/refs", server.addr))
+        .header("X-Ket-Cert", &cert_header)
+        .call()
+        .unwrap();
+    assert_eq!(refs_ok.status().as_u16(), 200);
+
+    let refs_other_repo = agent
+        .get(&format!("{}/v1/repos/acme/billing/sync/refs", server.addr))
+        .header("X-Ket-Cert", &cert_header)
+        .call()
+        .unwrap();
+    assert_eq!(refs_other_repo.status().as_u16(), 403);
+
+    cert_ws.add_trusted_ca(&issued.ca_public_key);
+    land_price_edit(&mut cert_ws, &ci_key, 99);
+    let cert_repo_url = format!("{}/v1/repos/acme/payments", server.addr);
+    let cert_auth = RemoteAuth::with_cert(issued.cert.clone());
+    let cert_push = remote::push_url(&cert_ws, &cert_repo_url, Some(&cert_auth)).unwrap();
+    assert_eq!(cert_push.frontier, "F1");
+
+    let worker_key = ActorKeyPair::generate("worker-ephemeral").unwrap();
+    let child_unsigned = ShortLivedCert {
+        cert_id: "child-cert-1".to_string(),
+        actor_id: "worker-ephemeral".to_string(),
+        issuer_id: ci_key.actor_id.clone(),
+        not_before: issued.cert.not_before,
+        not_after: issued.cert.not_after - 60,
+        subject_public_key_b64: worker_key.public_key_b64.clone(),
+        allowed_nodes: vec!["fn_lib_price".to_string()],
+        scope: Some(CertScope {
+            allowed_modules: vec!["lib".to_string()],
+            allowed_envs: vec!["dev".to_string()],
+            allowed_repos: vec!["acme/payments".to_string()],
+            ..CertScope::default()
+        }),
+        issuer_cert_id: Some(issued.cert.cert_id.clone()),
+        issuer_signature: None,
+    };
+    let child_signed = sign_cert(&ci_key, child_unsigned).unwrap();
+    let delegate_ok = agent
+        .post(&format!("{}/v1/ca/delegate", server.addr))
+        .send_json(SubDelegateRequest {
+            parent_cert: issued.cert.clone(),
+            child_cert: child_signed,
+        })
+        .unwrap();
+    assert_eq!(delegate_ok.status().as_u16(), 200);
+
+    let escalated_child = sign_cert(
+        &ci_key,
+        ShortLivedCert {
+            cert_id: "child-cert-esc".to_string(),
+            actor_id: "worker-ephemeral".to_string(),
+            issuer_id: ci_key.actor_id.clone(),
+            not_before: issued.cert.not_before,
+            not_after: issued.cert.not_after - 60,
+            subject_public_key_b64: worker_key.public_key_b64,
+            allowed_nodes: vec!["*".to_string()],
+            scope: Some(CertScope {
+                allowed_modules: vec!["*".to_string()],
+                allowed_envs: vec!["dev".to_string()],
+                allow_network_effects: true,
+                allowed_repos: vec!["acme/payments".to_string()],
+                ..CertScope::default()
+            }),
+            issuer_cert_id: Some(issued.cert.cert_id.clone()),
+            issuer_signature: None,
+        },
+    )
+    .unwrap();
+    let delegate_denied = agent
+        .post(&format!("{}/v1/ca/delegate", server.addr))
+        .send_json(SubDelegateRequest {
+            parent_cert: issued.cert.clone(),
+            child_cert: escalated_child,
+        })
+        .unwrap();
+    assert_eq!(delegate_denied.status().as_u16(), 403);
+
+    let (_local_dir, mut local_ws, _local_key) = make_ts_fixture("local-op");
+    local_ws.add_trusted_ca(&issued.ca_public_key);
+    assert!(local_ws.verify_agent_cert(&issued.cert).is_ok());
+
+    let mut trusted_cas = BTreeMap::new();
+    trusted_cas.insert(issued.ca_public_key.actor_id.clone(), issued.ca_public_key.clone());
+    let verify_now = unix_now().max(issued.cert.not_before);
+    assert_eq!(
+        verify_signed_cert_with_crl(&trusted_cas, &[], &[issued.crl], verify_now, &issued.cert),
+        CertDecision::Valid
+    );
+
+    let mut revoke_resp = agent
+        .post(&format!("{}/v1/ca/revoke", server.addr))
+        .header("Authorization", &format!("Bearer {admin}"))
+        .send_json(RevokeCertRequest {
+            cert_id: issued.cert.cert_id.clone(),
+            actor_id: Some(issued.cert.actor_id.clone()),
+            reason: "emergency_excision".to_string(),
+        })
+        .unwrap();
+    assert_eq!(revoke_resp.status().as_u16(), 200);
+    let new_crl: SignedCrl = revoke_resp.body_mut().read_json().unwrap();
+    assert!(new_crl.sequence >= 2);
+    assert!(verify_crl_offline(&trusted_cas, &new_crl).is_ok());
+
+    let refs_after_revoke = agent
+        .get(&format!("{}/v1/repos/acme/payments/sync/refs", server.addr))
+        .header("X-Ket-Cert", &cert_header)
+        .call()
+        .unwrap();
+    assert_eq!(refs_after_revoke.status().as_u16(), 401);
+
+    let push_after_revoke = remote::push_url(&cert_ws, &cert_repo_url, Some(&cert_auth)).unwrap_err();
+    assert!(
+        push_after_revoke.contains("401"),
+        "revoked cert push must fail with 401, got: {push_after_revoke}"
+    );
+
+    let fetched_crl = local_ws
+        .sync_crl_from_url(&format!("{}/v1/ca/crl", server.addr))
+        .unwrap();
+    assert_eq!(fetched_crl.sequence, new_crl.sequence);
+    assert!(matches!(
+        local_ws.verify_agent_cert(&issued.cert),
+        Err(CertDecision::DeniedRevoked { .. })
+    ));
+
+    server.stop();
+}
+
+#[test]
+fn org_capability_policy_inheritance_rejects_escalation_and_allows_attenuation() {
+    let srv_dir = tempdir().unwrap();
+    let admin = "policy-admin";
+    let mut server = start_local_server(srv_dir.path(), admin, vec![], None);
+    let agent = http_agent();
+
+    let baseline = CapabilityPolicy {
+        allowed_nodes: vec!["*".to_string()],
+        allow_new_network_effect: false,
+        allow_new_db_effect: false,
+        protected_witnesses: vec!["w_org_invariant".to_string()],
+        allow_protected_witness_edits: false,
+        can_approve_effects: true,
+        can_approve_protected_witnesses: false,
+        can_approve_previews: true,
+        can_approve_envs: vec!["staging".to_string(), "prod".to_string()],
+        can_issue_certs: true,
+        can_land_lens: true,
+        can_sync_remote: true,
+        can_excise_actors: false,
+        can_manage_policy: false,
+    };
+    let mut org_policy = OrgCapabilityPolicy::new("acme", baseline);
+    org_policy.require_approval = true;
+    org_policy.network_effect_allowed_repos = vec!["gateway".to_string()];
+
+    agent
+        .post(&format!("{}/v1/orgs", server.addr))
+        .header("Authorization", &format!("Bearer {admin}"))
+        .send_json(json!({
+            "orgId": "acme",
+            "displayName": "Acme",
+            "policy": org_policy,
+        }))
+        .unwrap();
+
+    let create_pay = agent
+        .post(&format!("{}/v1/orgs/acme/repos", server.addr))
+        .header("Authorization", &format!("Bearer {admin}"))
+        .send_json(json!({ "repo": "payments" }))
+        .unwrap();
+    assert_eq!(create_pay.status().as_u16(), 201);
+
+    for bad_override in [
+        RepoCapabilityOverride {
+            allow_new_network_effect: Some(true),
+            ..RepoCapabilityOverride::default()
+        },
+        RepoCapabilityOverride {
+            require_approval: Some(false),
+            ..RepoCapabilityOverride::default()
+        },
+        RepoCapabilityOverride {
+            can_approve_envs: Some(vec!["*".to_string()]),
+            ..RepoCapabilityOverride::default()
+        },
+        RepoCapabilityOverride {
+            can_excise_actors: Some(true),
+            ..RepoCapabilityOverride::default()
+        },
+    ] {
+        let denied = agent
+            .put(&format!("{}/v1/repos/acme/payments/policy", server.addr))
+            .header("Authorization", &format!("Bearer {admin}"))
+            .send_json(&bad_override)
+            .unwrap();
+        assert_eq!(
+            denied.status().as_u16(),
+            403,
+            "disallowed repo override must fail closed: {bad_override:?}"
+        );
+    }
+
+    let valid_attenuation = RepoCapabilityOverride {
+        allowed_nodes: Some(vec!["fn_pricing_tax".to_string()]),
+        can_approve_envs: Some(vec!["staging".to_string()]),
+        extra_protected_witnesses: vec!["w_payments_guard".to_string()],
+        ..RepoCapabilityOverride::default()
+    };
+    let ok_resp = agent
+        .put(&format!("{}/v1/repos/acme/payments/policy", server.addr))
+        .header("Authorization", &format!("Bearer {admin}"))
+        .send_json(&valid_attenuation)
+        .unwrap();
+    assert_eq!(ok_resp.status().as_u16(), 200);
+
+    let (merged, req_approval) = org_policy
+        .merge_repo_override("payments", &valid_attenuation)
+        .unwrap();
+    assert!(req_approval);
+    assert_eq!(merged.allowed_nodes, vec!["fn_pricing_tax".to_string()]);
+    assert_eq!(merged.can_approve_envs, vec!["staging".to_string()]);
+    assert!(merged
+        .protected_witnesses
+        .contains(&"w_org_invariant".to_string()));
+    assert!(merged
+        .protected_witnesses
+        .contains(&"w_payments_guard".to_string()));
+
+    let gateway_create = agent
+        .post(&format!("{}/v1/orgs/acme/repos", server.addr))
+        .header("Authorization", &format!("Bearer {admin}"))
+        .send_json(json!({
+            "repo": "gateway",
+            "repoOverride": RepoCapabilityOverride {
+                allow_new_network_effect: Some(true),
+                ..RepoCapabilityOverride::default()
+            }
+        }))
+        .unwrap();
+    assert_eq!(gateway_create.status().as_u16(), 201);
+
+    server.stop();
+}
+
+#[test]
+fn opentelemetry_structured_telemetry_and_otlp_export_capture_solve_verify_conflicts_and_denials() {
+    let collector = TelemetryCollector::new("ket-observability-test");
+    let subscriber = tracing_subscriber::registry().with(KetTelemetryLayer::new(collector.clone()));
+
+    let srv_dir = tempdir().unwrap();
+    let admin = "obs-admin";
+    let mut server = start_local_server(srv_dir.path(), admin, vec![], Some(collector.clone()));
+    let agent = http_agent();
+
+    tracing::subscriber::with_default(subscriber, || {
+        let base = SemanticGraph::new([make_fn_node(
+            "fn_tax",
+            "pricing",
+            "computeTax",
+            "export function computeTax(): number { return 1; }",
+        )]);
+        let mut repo = KetRepo::new(base.clone(), vec![]);
+        repo.submit_patch(CausalPatch {
+            id: "p_a".to_string(),
+            author: "agent-a".to_string(),
+            intent: "variant a".to_string(),
+            goal_id: None,
+            base_frontier: "F0".to_string(),
+            parents: vec![],
+            assumes: vec![],
+            mutates: vec![GraphOp::MutateBody {
+                node_id: "fn_tax".to_string(),
+                new_body: "export function computeTax(): number { return 2; }".to_string(),
+                new_edges: vec![],
+                new_symbol_spans: None,
+            }],
+            witnesses: vec![],
+            principal: None,
+            signature: None,
+            read_deps: vec![],
+            removed_witnesses: vec![],
+            co_signed: false,
+            authorization: None,
+        });
+        repo.submit_patch(CausalPatch {
+            id: "p_b".to_string(),
+            author: "agent-b".to_string(),
+            intent: "variant b".to_string(),
+            goal_id: None,
+            base_frontier: "F0".to_string(),
+            parents: vec![],
+            assumes: vec![],
+            mutates: vec![GraphOp::MutateBody {
+                node_id: "fn_tax".to_string(),
+                new_body: "export function computeTax(): number { return 3; }".to_string(),
+                new_edges: vec![],
+                new_symbol_spans: None,
+            }],
+            witnesses: vec![],
+            principal: None,
+            signature: None,
+            read_deps: vec![],
+            removed_witnesses: vec![],
+            co_signed: false,
+            authorization: None,
+        });
+        let sup_report = repo.solve(None);
+        assert_eq!(sup_report.active_superpositions.len(), 1);
+
+        let mut repo2 = KetRepo::new(base, vec![]);
+        repo2.submit_patch(CausalPatch {
+            id: "p_bad_assume".to_string(),
+            author: "agent-c".to_string(),
+            intent: "stale assumption".to_string(),
+            goal_id: None,
+            base_frontier: "F0".to_string(),
+            parents: vec![],
+            assumes: vec![Assumption::Contract {
+                node_id: "fn_tax".to_string(),
+                expected_contract_hash: "0000".to_string(),
+                expected_summary: "stale".to_string(),
+            }],
+            mutates: vec![GraphOp::AddNode {
+                node: make_fn_node(
+                    "fn_extra",
+                    "pricing",
+                    "extra",
+                    "export function extra(): number { return 5; }",
+                ),
+            }],
+            witnesses: vec![],
+            principal: None,
+            signature: None,
+            read_deps: vec![],
+            removed_witnesses: vec![],
+            co_signed: false,
+            authorization: None,
+        });
+        let conflict_report = repo2.solve(None);
+        assert_eq!(conflict_report.active_causal_conflicts.len(), 1);
+
+        let cache_dir = tempdir().unwrap();
+        let registry = create_default_language_registry();
+        let pool = WarmVerificationPool::default();
+        let cache = VerificationCache::open(
+            cache_dir.path(),
+            VerificationCacheConfig::default(),
+        );
+        let py_graph = SemanticGraph::new([SemanticNode {
+            id: "fn_py_add".to_string(),
+            module: "math_ops".to_string(),
+            kind: NodeKind::Function,
+            name: "add".to_string(),
+            language: "py".to_string(),
+            file_path: Some("math_ops.py".to_string()),
+            directive: None,
+            order_rank: None,
+            leading_trivia: None,
+            previous_names: vec![],
+            exported: true,
+            is_default_export: false,
+            contract: Contract {
+                signature: "def add(a, b):".to_string(),
+                behavior_tags: vec![],
+                signature_spans: vec![],
+            },
+            body: "def add(a, b):\n    return a + b\n".to_string(),
+            edges: vec![],
+            external_imports: vec![],
+            symbol_spans: vec![],
+            span_indexed: true,
+            assumptions: vec![],
+        }]);
+        let witness = Witness {
+            id: "w_add".to_string(),
+            description: "add returns sum".to_string(),
+            code: "assert add(2, 3) == 5".to_string(),
+            target_nodes: vec!["fn_py_add".to_string()],
+        };
+        let sandbox = SandboxPolicy::default().with_unsafe_allow_unsandboxed(true);
+        let r1 = registry
+            .verify_polyglot_graph_cached_with_sandbox(
+                &pool,
+                "obs",
+                None,
+                false,
+                &py_graph,
+                std::slice::from_ref(&witness),
+                &cache,
+                &sandbox,
+            )
+            .unwrap();
+        assert!(r1.ok);
+        let r2 = registry
+            .verify_polyglot_graph_cached_with_sandbox(
+                &pool,
+                "obs",
+                None,
+                false,
+                &py_graph,
+                std::slice::from_ref(&witness),
+                &cache,
+                &sandbox,
+            )
+            .unwrap();
+        assert!(r2.ok);
+    });
+
+    agent
+        .post(&format!("{}/v1/orgs", server.addr))
+        .header("Authorization", &format!("Bearer {admin}"))
+        .send_json(json!({
+            "orgId": "acme",
+            "displayName": "Acme",
+            "policy": OrgCapabilityPolicy::new("acme", CapabilityPolicy::default()),
+        }))
+        .unwrap();
+    agent
+        .post(&format!("{}/v1/orgs/acme/repos", server.addr))
+        .header("Authorization", &format!("Bearer {admin}"))
+        .send_json(json!({ "repo": "payments" }))
+        .unwrap();
+
+    let denied = agent
+        .get(&format!("{}/v1/repos/acme/payments/sync/refs", server.addr))
+        .header("Authorization", "Bearer bad-token")
+        .call()
+        .unwrap();
+    assert_eq!(denied.status().as_u16(), 401);
+
+    let metrics_json: Value = agent
+        .get(&format!("{}/v1/metrics", server.addr))
+        .call()
+        .unwrap()
+        .body_mut()
+        .read_json()
+        .unwrap();
+    assert!(metrics_json["metrics"]["solveCount"].as_u64().unwrap() >= 2);
+    assert!(metrics_json["metrics"]["superpositionsCreated"].as_u64().unwrap() >= 1);
+    assert!(metrics_json["metrics"]["causalConflictsCreated"].as_u64().unwrap() >= 1);
+    assert!(metrics_json["metrics"]["witnessVerificationCount"].as_u64().unwrap() >= 2);
+    assert!(metrics_json["metrics"]["witnessCacheHits"].as_u64().unwrap() >= 1);
+    assert!(metrics_json["metrics"]["witnessCacheMisses"].as_u64().unwrap() >= 1);
+    assert!(metrics_json["metrics"]["securityDenialsTotal"].as_u64().unwrap() >= 1);
+
+    let prom_text = agent
+        .get(&format!("{}/v1/metrics?format=prometheus", server.addr))
+        .call()
+        .unwrap()
+        .body_mut()
+        .read_to_string()
+        .unwrap();
+    assert!(prom_text.contains("ket_frontier_solve_total"));
+    assert!(prom_text.contains("ket_witness_cache_hits_total"));
+    assert!(prom_text.contains("ket_security_denials_total"));
+
+    let otlp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let otlp_addr = otlp_listener.local_addr().unwrap();
+    let captured = Arc::new(Mutex::new(None::<Value>));
+    let cap_clone = captured.clone();
+    let otlp_thread = thread::spawn(move || {
+        if let Ok((mut stream, _)) = otlp_listener.accept() {
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut expected = None;
+            while let Ok(n) = stream.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if expected.is_none() {
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&raw[..pos]);
+                        let cl = head
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        expected = Some(pos + 4 + cl);
+                    }
+                }
+                if expected.is_some_and(|t| raw.len() >= t) {
+                    break;
+                }
+            }
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                if let Ok(v) = serde_json::from_slice::<Value>(&raw[pos + 4..]) {
+                    *cap_clone.lock().unwrap() = Some(v);
+                }
+            }
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+        }
+    });
+
+    export_otlp_traces_http(&collector, &format!("http://{otlp_addr}/v1/traces")).unwrap();
+    otlp_thread.join().unwrap();
+    let exported = captured.lock().unwrap().clone().expect("OTLP payload received");
+    let spans = exported["resourceSpans"][0]["scopeSpans"][0]["spans"]
+        .as_array()
+        .unwrap();
+    assert!(spans.iter().any(|s| s["name"] == "ket.solve"));
+    assert!(spans.iter().any(|s| s["name"] == "ket.verify"));
+
+    server.stop();
+}
+
+#[test]
+fn slsa_v1_provenance_export_links_sha512_audit_chain_and_rfc8554_lms_hss_attestation() {
+    let srv_dir = tempdir().unwrap();
+    let admin = "prov-admin";
+    let mut server = start_local_server(srv_dir.path(), admin, vec![], None);
+    let agent = http_agent();
+
+    agent
+        .post(&format!("{}/v1/orgs", server.addr))
+        .header("Authorization", &format!("Bearer {admin}"))
+        .send_json(json!({
+            "orgId": "acme",
+            "displayName": "Acme",
+            "policy": OrgCapabilityPolicy::new("acme", CapabilityPolicy::operator_full()),
+        }))
+        .unwrap();
+    agent
+        .post(&format!("{}/v1/orgs/acme/repos", server.addr))
+        .header("Authorization", &format!("Bearer {admin}"))
+        .send_json(json!({ "repo": "payments" }))
+        .unwrap();
+    let tok_val: Value = agent
+        .post(&format!("{}/v1/repos/acme/payments/tokens", server.addr))
+        .header("Authorization", &format!("Bearer {admin}"))
+        .send_json(json!({ "actorId": "rel-bot", "canWrite": true }))
+        .unwrap()
+        .body_mut()
+        .read_json()
+        .unwrap();
+    let token = tok_val["token"].as_str().unwrap().to_string();
+    let repo_url = format!("{}/v1/repos/acme/payments", server.addr);
+    let auth = RemoteAuth::bearer(&token);
+
+    let (_dir, mut ws, key) = make_ts_fixture("rel-bot");
+    land_price_edit(&mut ws, &key, 100);
+    land_price_edit(&mut ws, &key, 200);
+    remote::push_url(&ws, &repo_url, Some(&auth)).unwrap();
+
+    let mut lms_kp = LmsReleaseKeyPair::generate("acme-release-root").unwrap();
+    let attestation = ws.sign_release_snapshot(&mut lms_kp, "v1.0.0").unwrap();
+    let trust_root =
+        ReleaseTrustRoot::active_from_public(&lms_kp.public, unix_now(), None).unwrap();
+
+    let attach_resp = agent
+        .post(&format!("{repo_url}/releases"))
+        .header("Authorization", &format!("Bearer {token}"))
+        .send_json(AttachReleaseRequest {
+            trust_root: Some(trust_root.clone()),
+            attestation,
+        })
+        .unwrap();
+    assert_eq!(attach_resp.status().as_u16(), 201);
+
+    let bundle: SlsaProvenanceBundle =
+        remote::fetch_provenance_url(&repo_url, Some(&auth)).unwrap();
+    assert_eq!(bundle.statement_type, IN_TOTO_STATEMENT_V1);
+    assert_eq!(bundle.predicate_type, SLSA_PROVENANCE_V1);
+    assert_eq!(bundle.ket_audit.entry_count, 2);
+    assert_eq!(bundle.release_attestations.len(), 1);
+
+    let report = verify_slsa_provenance_bundle(&bundle, Some(&ws.keys), std::slice::from_ref(&trust_root));
+    assert!(report.ok, "unexpected provenance errors: {:?}", report.errors);
+    assert!(report.audit_chain_valid);
+    assert_eq!(report.checked_audit_entries, 2);
+    assert_eq!(report.verified_release_attestations, 1);
+
+    let mut tampered = bundle;
+    tampered.ket_audit.entries[1].entry_hash = "f".repeat(128);
+    let tampered_report =
+        verify_slsa_provenance_bundle(&tampered, Some(&ws.keys), &[trust_root]);
+    assert!(!tampered_report.ok);
+    assert!(!tampered_report.audit_chain_valid);
+
+    server.stop();
+}
+
+#[test]
+fn s3_object_store_sigv4_and_structured_sql_metadata_store_roundtrip() {
+    let objects: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::new(Mutex::new(BTreeMap::new()));
+    let saw_sigv4 = Arc::new(Mutex::new(0usize));
+    let obj_clone = objects;
+    let sig_clone = saw_sigv4.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut s = stream;
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            while let Ok(n) = s.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos);
+                        let head = String::from_utf8_lossy(&raw[..pos]);
+                        content_len = head
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                    }
+                }
+                if let Some(end) = header_end {
+                    if raw.len() >= end + 4 + content_len {
+                        break;
+                    }
+                }
+            }
+            let Some(end) = header_end else {
+                continue;
+            };
+            let head = String::from_utf8_lossy(&raw[..end]).to_string();
+            let body = raw[end + 4..].to_vec();
+            let first_line = head.lines().next().unwrap_or("");
+            let mut parts = first_line.split_whitespace();
+            let method = parts.next().unwrap_or("");
+            let path_and_q = parts.next().unwrap_or("/");
+            let (path, query) = path_and_q.split_once('?').unwrap_or((path_and_q, ""));
+
+            let has_sigv4 = head
+                .lines()
+                .any(|l| l.starts_with("Authorization: AWS4-HMAC-SHA256 ") || l.starts_with("authorization: AWS4-HMAC-SHA256 "));
+            if has_sigv4 {
+                *sig_clone.lock().unwrap() += 1;
+            }
+
+            let key = path.trim_start_matches("/ket-bucket/").to_string();
+            let (status, resp_body) = match method {
+                "PUT" => {
+                    obj_clone.lock().unwrap().insert(key, body);
+                    ("200 OK", Vec::new())
+                }
+                "GET" if query.contains("list-type=2") => {
+                    let keys: Vec<String> = obj_clone.lock().unwrap().keys().cloned().collect();
+                    let mut xml = String::from("<ListBucketResult>");
+                    for k in keys {
+                        xml.push_str("<Contents><Key>");
+                        xml.push_str(&k);
+                        xml.push_str("</Key></Contents>");
+                    }
+                    xml.push_str("</ListBucketResult>");
+                    ("200 OK", xml.into_bytes())
+                }
+                "GET" => {
+                    let found = obj_clone.lock().unwrap().get(&key).cloned();
+                    match found {
+                        Some(data) => ("200 OK", data),
+                        None => ("404 Not Found", Vec::new()),
+                    }
+                }
+                "HEAD" => {
+                    if obj_clone.lock().unwrap().contains_key(&key) {
+                        ("200 OK", Vec::new())
+                    } else {
+                        ("404 Not Found", Vec::new())
+                    }
+                }
+                "DELETE" => {
+                    obj_clone.lock().unwrap().remove(&key);
+                    ("204 No Content", Vec::new())
+                }
+                _ => ("405 Method Not Allowed", Vec::new()),
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                resp_body.len()
+            );
+            let _ = s.write_all(resp.as_bytes());
+            let _ = s.write_all(&resp_body);
+        }
+    });
+
+    let s3 = Arc::new(S3ObjectStore::new(S3Config {
+        endpoint: format!("http://{addr}"),
+        region: "us-east-1".to_string(),
+        bucket: "ket-bucket".to_string(),
+        prefix: "prod".to_string(),
+        access_key_id: "AKIAIOSFODNN7EXAMPLE".to_string(),
+        secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
+        session_token: None,
+        path_style: true,
+    }));
+
+    assert!(s3.put_object("acme/app", "blob1.json", b"hello-s3").unwrap());
+    assert!(s3.has_object("acme/app", "blob1.json").unwrap());
+    assert_eq!(
+        s3.get_object("acme/app", "blob1.json").unwrap(),
+        Some(b"hello-s3".to_vec())
+    );
+    assert_eq!(s3.get_object("acme/other", "blob1.json").unwrap(), None);
+    let listed = s3.list_objects("acme/app", "blob").unwrap();
+    assert_eq!(listed, vec!["blob1.json".to_string()]);
+    s3.delete_object("acme/app", "blob1.json").unwrap();
+    assert!(!s3.has_object("acme/app", "blob1.json").unwrap());
+    assert!(*saw_sigv4.lock().unwrap() >= 6);
+
+    let sql_meta = Arc::new(StructuredSqlMetadataStore::new(InMemorySqlBackend::default()));
+    let ca_keys = ActorKeyPair::generate("sql-s3-ca").unwrap();
+    let mut server = KetServerHandle::start(KetServerConfig {
+        bind_addr: "127.0.0.1:0".to_string(),
+        ca_id: ca_keys.actor_id.clone(),
+        admin_token: "cloud-admin".to_string(),
+        object_store: s3,
+        metadata_store: sql_meta.clone(),
+        ca_keys,
+        oidc_providers: vec![],
+        telemetry: TelemetryCollector::new("ket-cloud-test"),
+    })
+    .unwrap();
+
+    let org = server
+        .manager
+        .create_or_update_org(
+            "cloudorg",
+            "Cloud Org",
+            OrgCapabilityPolicy::new("cloudorg", CapabilityPolicy::operator_full()),
+        )
+        .unwrap();
+    assert_eq!(sql_meta.get_org("cloudorg").unwrap().unwrap(), org);
+    server
+        .manager
+        .create_repo("cloudorg", "service", RepoCapabilityOverride::default())
+        .unwrap();
+    let tok = server
+        .manager
+        .issue_tenant_token("cloudorg", "service", "cloud-dev", true)
+        .unwrap();
+
+    let (_dir, mut ws, key) = make_ts_fixture("cloud-dev");
+    land_price_edit(&mut ws, &key, 555);
+    let repo_url = format!("{}/v1/repos/cloudorg/service", server.addr);
+    let auth = RemoteAuth::bearer(tok);
+    remote::push_url(&ws, &repo_url, Some(&auth)).unwrap();
+
+    let replica_dir = tempdir().unwrap();
+    let mut replica = open_workspace(replica_dir.path());
+    remote::pull_url(&mut replica, &repo_url, Some(&auth)).unwrap();
+    assert_eq!(replica.repo.graph, ws.repo.graph);
+    assert_eq!(
+        sql_meta.list_audit_entries("cloudorg", "service").unwrap().len(),
+        1
+    );
+
+    server.stop();
+}

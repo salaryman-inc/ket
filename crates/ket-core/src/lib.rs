@@ -6,6 +6,7 @@ pub mod graph;
 pub mod merkle;
 pub mod migration;
 pub mod solver;
+pub mod telemetry;
 pub mod types;
 pub mod witness;
 
@@ -35,6 +36,9 @@ pub use migration::{
     MigrationSummary,
 };
 pub use solver::{CausalDag, KetRepo};
+pub use telemetry::{
+    KetTelemetryLayer, OtlpSpanRecord, SecurityDenialEvent, TelemetryCollector, TelemetrySnapshot,
+};
 pub use types::*;
 pub use witness::{WitnessIndex, WitnessSelection};
 

@@ -24,11 +24,13 @@ use ket_core::{
 use ket_crypto::persistence::{read_json_lines_with_bytes, WorkspaceLock};
 use ket_crypto::schema;
 use ket_crypto::{
-    allows_pattern, authorize_cosigner_with_context, partition_for_excision, patch_digest_sha512,
-    sign_patch, verify_landing_approval, verify_patch_signature,
-    verify_release_rotation_attestation, ActorKeyPair, AuthDecision, CapabilityPolicy, KeyRegistry,
-    LmsReleaseAttestation, LmsReleaseKeyPair, LmsReleasePublicKey, PatchLogStore, ReleaseManifest,
+    allows_pattern, authorize_cosigner_with_context, build_slsa_provenance_bundle,
+    partition_for_excision, patch_digest_sha512, sign_patch, verify_crl_offline,
+    verify_landing_approval, verify_patch_signature, verify_release_rotation_attestation,
+    ActorKeyPair, AuthDecision, CapabilityPolicy, KeyRegistry, LmsReleaseAttestation,
+    LmsReleaseKeyPair, LmsReleasePublicKey, PatchLogStore, ProvenanceBuildInput, ReleaseManifest,
     ReleaseRotationAttestation, ReleaseTrustRoot, ReleaseTrustRootStatus, ShortLivedCert,
+    SignedCrl, SlsaProvenanceBundle,
 };
 use ket_lang::cache::{
     config_and_asset_digest, hash_witness_batch, verifier_fingerprint_for_custom,
@@ -82,6 +84,8 @@ pub struct PersistedKetConfig {
     pub trusted_ca_keys: BTreeMap<String, String>,
     #[serde(default)]
     pub revoked_cert_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signed_crls: Vec<SignedCrl>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub release_trust_roots: Vec<ReleaseTrustRoot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -833,6 +837,7 @@ pub struct KetWorkspaceServer {
     pub access: AccessControl,
     pub trusted_cas: BTreeMap<String, ActorKeyPair>,
     pub revoked_cert_ids: Vec<String>,
+    pub signed_crls: Vec<SignedCrl>,
     pub release_trust_roots: Vec<ReleaseTrustRoot>,
     pub log: PatchLogStore,
     pub object_store: ContentObjectStore,
@@ -1094,6 +1099,7 @@ impl KetWorkspaceServer {
             access: AccessControl::default(),
             trusted_cas: BTreeMap::new(),
             revoked_cert_ids: Vec::new(),
+            signed_crls: Vec::new(),
             release_trust_roots: Vec::new(),
             log,
             object_store,
@@ -1979,8 +1985,95 @@ impl KetWorkspaceServer {
         }
     }
 
+    /// Verify and persist a CA-signed Certificate Revocation List offline.
+    pub fn import_signed_crl(&mut self, crl: &SignedCrl) -> Result<(), String> {
+        self.mutate(false, |ws| ws.import_signed_crl_locked(crl))
+    }
+
+    pub(crate) fn import_signed_crl_locked(&mut self, crl: &SignedCrl) -> Result<(), String> {
+        verify_crl_offline(&self.trusted_cas, crl)?;
+        if let Some(existing) = self
+            .signed_crls
+            .iter_mut()
+            .find(|c| c.issuer_id == crl.issuer_id)
+        {
+            if crl.sequence < existing.sequence {
+                return Err(format!(
+                    "Refusing stale CRL sequence {} (current {}) for '{}'",
+                    crl.sequence, existing.sequence, crl.issuer_id
+                ));
+            }
+            existing.clone_from(crl);
+        } else {
+            self.signed_crls.push(crl.clone());
+        }
+        for entry in &crl.entries {
+            self.revoke_cert(entry.cert_id.clone());
+        }
+        Ok(())
+    }
+
+    /// Fetch a signed CRL from an HTTP(S) CA endpoint (e.g. `GET /v1/ca/crl`), verify its
+    /// ML-DSA-87 signature offline against trusted CAs, and install it locally.
+    pub fn sync_crl_from_url(&mut self, crl_url: &str) -> Result<SignedCrl, String> {
+        let mut resp = ureq::get(crl_url)
+            .call()
+            .map_err(|e| format!("Failed to fetch CRL from {crl_url}: {e}"))?;
+        let crl: SignedCrl = resp
+            .body_mut()
+            .read_json()
+            .map_err(|e| format!("Invalid CRL response from {crl_url}: {e}"))?;
+        self.import_signed_crl(&crl)?;
+        Ok(crl)
+    }
+
+    /// Export a SLSA v1.0 / audit provenance bundle derived from this workspace's verified
+    /// `SHA-512` audit log and optional RFC 8554 / SP 800-208 LMS/HSS release attestations.
+    pub fn export_provenance_bundle(
+        &self,
+        builder_id: &str,
+        repo_uri: &str,
+        release_attestations: Vec<LmsReleaseAttestation>,
+    ) -> Result<SlsaProvenanceBundle, String> {
+        let entries = self.log.entries.try_as_slice()?;
+        let tip_attestation = self
+            .local_signer()
+            .ok()
+            .and_then(|kp| self.log.sign_tip(&kp).ok());
+        let generated_at_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        Ok(build_slsa_provenance_bundle(ProvenanceBuildInput {
+            builder_id,
+            repo_uri,
+            frontier_id: &self.repo.frontier_id(),
+            frontier_index: self.repo.frontier_index,
+            merkle_root_hex: &self.repo.graph.merkle_root_hex(),
+            node_count: self.repo.graph.nodes.len(),
+            generated_at_unix,
+            entries,
+            registry: Some(&self.keys),
+            tip_attestation,
+            release_attestations,
+        }))
+    }
+
     fn reject(&mut self, actor: &str, reason: &str) -> Value {
         self.metrics.record("security_rejected", None, actor);
+        let category = if reason.contains("signature") || reason.contains("cert") {
+            "invalid_signature"
+        } else if reason.contains("revoked") {
+            "revoked_crl"
+        } else {
+            "capability_escalation"
+        };
+        tracing::warn!(
+            target: "ket.telemetry",
+            event = "security_denial",
+            category = category,
+            actor = actor,
+            reason = reason,
+        );
         json!({"ok": false, "status": "security_rejected", "reason": reason})
     }
 
@@ -2332,6 +2425,7 @@ impl KetWorkspaceServer {
             access: self.access.clone(),
             trusted_ca_keys: self.trusted_cas.iter().map(|(id, k)| (id.clone(), k.public_key_b64.clone())).collect(),
             revoked_cert_ids: self.revoked_cert_ids.clone(),
+            signed_crls: self.signed_crls.clone(),
             release_trust_roots: self.release_trust_roots.clone(),
             deploy_webhook_urls: self.deploy_webhook_urls.lock().unwrap().clone(),
             tests: self.tests.clone(),
@@ -2461,6 +2555,7 @@ impl KetWorkspaceServer {
         self.persisted_actors.replace(cfg.public_keys.keys().cloned().collect());
         self.access = cfg.access;
         self.revoked_cert_ids = cfg.revoked_cert_ids;
+        self.signed_crls = cfg.signed_crls;
         self.release_trust_roots = cfg.release_trust_roots;
         for (id, public_key_b64) in cfg.trusted_ca_keys {
             self.trusted_cas.insert(id.clone(), ActorKeyPair {
@@ -4681,6 +4776,7 @@ pub fn init_ket_workspace_with_mode(
         access: AccessControl::default(),
         trusted_ca_keys: BTreeMap::new(),
         revoked_cert_ids: Vec::new(),
+        signed_crls: Vec::new(),
         release_trust_roots: Vec::new(),
         deploy_webhook_urls: vec![],
         tests: TestPolicy::default(),
