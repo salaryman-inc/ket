@@ -144,7 +144,17 @@ pub fn validate_graph_op_paths(
 ) -> Result<(), String> {
     match op {
         GraphOp::AddNode { node } => validate_node_paths(node),
-        GraphOp::MoveNode { target_module, .. } => validate_relative_path(target_module),
+        GraphOp::MoveNode {
+            target_module,
+            target_file_path,
+            ..
+        } => {
+            validate_relative_path(target_module)?;
+            if let Some(ref fp) = target_file_path {
+                validate_relative_path(fp)?;
+            }
+            Ok(())
+        }
         GraphOp::SetProjection { projection, .. } => {
             if let Some(ref fp) = projection.file_path {
                 validate_relative_path(fp)?;

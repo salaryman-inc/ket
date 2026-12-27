@@ -377,9 +377,26 @@ fn lens_projection_and_graph_op_ingress_block_ntfs_path_bypasses() {
             vec![GraphOp::MoveNode {
                 node_id: "fn_m_a".into(),
                 target_module: bad.into(),
+                target_file_path: None,
             }],
         );
         assert!(move_err.is_err(), "land_ops MoveNode should reject '{bad}'");
+
+        let move_path_err = ws.land_ops_patch(
+            "dev",
+            "bad move file path",
+            ws.repo.frontier_id(),
+            vec![],
+            vec![GraphOp::MoveNode {
+                node_id: "fn_m_a".into(),
+                target_module: "safe_mod".into(),
+                target_file_path: Some(bad.into()),
+            }],
+        );
+        assert!(
+            move_path_err.is_err(),
+            "land_ops MoveNode target_file_path should reject '{bad}'"
+        );
 
         let proj_err = ws.land_ops_patch(
             "dev",

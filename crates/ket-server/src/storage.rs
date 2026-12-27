@@ -1359,6 +1359,7 @@ mod tests {
             release_trust_roots: vec![],
             release_attestations: vec![],
             env_state: PersistedEnvState::default(),
+            github_repository_id: None,
             created_at: 1,
         }
     }
