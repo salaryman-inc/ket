@@ -19,8 +19,9 @@ pub use workspace::{
     generate_action_nonce, human_lens_status, init_ket_workspace, init_ket_workspace_in,
     init_ket_workspace_with_mode, land_human_lens, load_pinned_release_trust_roots,
     open_human_lens, sign_read_args, sign_rpc_action, sync_human_lens, verify_webhook_signature,
-    HttpPreviewWebhookHook, InitKeyMode, KetWorkspaceServer, LocalLensManifest, McpProfile,
-    PersistedKetConfig, QuarantinedPatch, StartupTimings, WebhookConfig,
+    FileMetadataStamp, HttpPreviewWebhookHook, InitKeyMode, KetWorkspaceServer, LocalLensManifest,
+    McpProfile, PersistedKetConfig, QuarantinedPatch, ReadOnlyWorkspaceSnapshot, StartupTimings,
+    WebhookConfig, WorkspaceDirFingerprint,
 };
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 //! Local daemon discovery, `/api/ui/state` fetcher, and zero-polling SSE subscription thread.
 
-use crate::model::LspWorkspaceState;
+use crate::model::{LocalWorkspaceCache, LspWorkspaceState};
 use crate::server::ServerEvent;
 use ket_daemon::server::DaemonClient;
 use serde_json::Value;
@@ -126,24 +126,33 @@ pub(crate) fn fetch_ui_state(endpoint: &DaemonEndpoint) -> Result<Value, String>
 }
 
 /// Best-effort synchronous initial state load during LSP `initialize`.
-pub(crate) fn load_initial_state(workspace_root: &Path) -> LspWorkspaceState {
+pub(crate) fn load_initial_state(
+    workspace_root: &Path,
+) -> (LspWorkspaceState, LocalWorkspaceCache) {
+    let mut local_cache = LocalWorkspaceCache::default();
     if let Some(ep) = discover_endpoint(workspace_root) {
         if let Ok(ui) = fetch_ui_state(&ep) {
-            return LspWorkspaceState::from_ui_state(&ui, Some(ep.addr), "connected_sse");
+            return (
+                LspWorkspaceState::from_ui_state(&ui, Some(ep.addr), "connected_sse"),
+                local_cache,
+            );
         }
     }
     for dir in workspace_root.ancestors() {
         if dir.join(".ket").join("config.json").is_file() {
-            if let Ok(local) = LspWorkspaceState::from_local_workspace(dir) {
-                return local;
+            if let Ok(local) = local_cache.load(dir) {
+                return (local, local_cache);
             }
         }
     }
-    LspWorkspaceState {
-        frontier: "F0".to_string(),
-        sync_state: "disconnected".to_string(),
-        ..LspWorkspaceState::default()
-    }
+    (
+        LspWorkspaceState {
+            frontier: "F0".to_string(),
+            sync_state: "disconnected".to_string(),
+            ..LspWorkspaceState::default()
+        },
+        local_cache,
+    )
 }
 
 fn sleep_interruptible(stop: &AtomicBool, total: Duration) {
@@ -161,7 +170,8 @@ fn consume_sse_stream(
     stop: &AtomicBool,
 ) -> Result<(), String> {
     if let Ok(ui) = fetch_ui_state(endpoint) {
-        let state = LspWorkspaceState::from_ui_state(&ui, Some(endpoint.addr.clone()), "connected_sse");
+        let state =
+            LspWorkspaceState::from_ui_state(&ui, Some(endpoint.addr.clone()), "connected_sse");
         let _ = tx.send(ServerEvent::StateUpdated(state));
     }
 
@@ -211,24 +221,27 @@ fn consume_sse_stream(
 }
 
 /// Spawn a background thread subscribing to the local daemon's `/events` SSE stream
-/// so state updates push immediately with zero manual polling.
+/// so state updates push immediately with zero manual polling, falling back to a cached
+/// read-only `.ket/` snapshot reader when no daemon is active.
 pub(crate) fn spawn_sse_watcher(
     workspace_root: PathBuf,
     tx: mpsc::Sender<ServerEvent>,
     stop: Arc<AtomicBool>,
+    mut local_cache: LocalWorkspaceCache,
 ) -> JoinHandle<()> {
     thread::Builder::new()
         .name("ket-lsp-sse".to_string())
         .spawn(move || {
             while !stop.load(Ordering::Relaxed) {
                 if let Some(ep) = discover_endpoint(&workspace_root) {
+                    local_cache.invalidate();
                     if consume_sse_stream(&ep, &tx, &stop).is_ok() {
                         break;
                     }
                 } else {
                     for dir in workspace_root.ancestors() {
                         if dir.join(".ket").join("config.json").is_file() {
-                            if let Ok(local) = LspWorkspaceState::from_local_workspace(dir) {
+                            if let Ok(Some(local)) = local_cache.poll_if_changed(dir) {
                                 if tx.send(ServerEvent::StateUpdated(local)).is_err() {
                                     return;
                                 }
