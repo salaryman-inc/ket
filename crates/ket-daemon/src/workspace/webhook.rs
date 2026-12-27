@@ -147,7 +147,9 @@ impl PreviewDeployHook for HttpPreviewWebhookHook {
         let fallback_secret = std::env::var("KET_WEBHOOK_SECRET")
             .ok()
             .filter(|s| !s.trim().is_empty());
-        let body = serde_json::to_vec(event).unwrap_or_default();
+        let Ok(body) = serde_json::to_vec(event) else {
+            return;
+        };
         let event_kind = serde_json::to_value(&event.kind)
             .ok()
             .and_then(|v| v.as_str().map(String::from))

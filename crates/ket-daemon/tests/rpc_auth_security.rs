@@ -836,7 +836,7 @@ fn read_tracking_requires_signed_authentication_and_enforces_bounded_lru_evictio
     assert_eq!(ws.tracked_read_node_count("actor-1"), 0);
 
     let forged_sig = k2
-        .sign_bytes(&canonical_read_payload("actor-1", "a", now_unix()))
+        .sign_bytes(&canonical_read_payload("actor-1", "a", now_unix()).unwrap())
         .unwrap();
     let forged = ws
         .call_tool(
@@ -854,7 +854,7 @@ fn read_tracking_requires_signed_authentication_and_enforces_bounded_lru_evictio
 
     let stale_ts = now_unix().saturating_sub(600);
     let stale_sig = k1
-        .sign_bytes(&canonical_read_payload("actor-1", "a", stale_ts))
+        .sign_bytes(&canonical_read_payload("actor-1", "a", stale_ts).unwrap())
         .unwrap();
     let stale = ws
         .call_tool(
@@ -919,7 +919,8 @@ fn read_tracking_requires_signed_authentication_and_enforces_bounded_lru_evictio
         &json!({"actorId": "actor-2"}),
         "nonce-1",
         now_unix(),
-    );
+    )
+    .unwrap();
     assert!(!r3_check.is_empty());
 }
 
@@ -1093,7 +1094,7 @@ fn preview_approvals_bind_workspace_env_frontier_digest_derive_authors_reject_ov
     ];
     for (label, w, s, e, f, d) in cases {
         let nonce = generate_action_nonce().unwrap();
-        let payload = canonical_preview_approval_payload(w, s, e, f, &d, "reviewer", None, &nonce, ts);
+        let payload = canonical_preview_approval_payload(w, s, e, f, &d, "reviewer", None, &nonce, ts).unwrap();
         let sig = reviewer.sign_bytes(&payload).unwrap();
         let res = ws
             .call_tool(
@@ -1575,7 +1576,7 @@ fn enforces_cosign_envelope_log_reload_signatures_trust_anchor_seals_and_lens_ef
     };
     stripped_net_patch.authorization = Some(ket_core::LandingAuthorization {
         version: 1,
-        patch_digest_sha512: ket_crypto::patch_digest_sha512(&stripped_net_patch),
+        patch_digest_sha512: ket_crypto::patch_digest_sha512(&stripped_net_patch).unwrap(),
         workspace_id: ws_id.clone(),
         target_env: "dev".to_string(),
         solve_mode: "immediate".to_string(),
@@ -1610,7 +1611,7 @@ fn enforces_cosign_envelope_log_reload_signatures_trust_anchor_seals_and_lens_ef
     forged_fake_net_patch.signature = None;
     forged_fake_net_patch.authorization = Some(ket_core::LandingAuthorization {
         version: 1,
-        patch_digest_sha512: ket_crypto::patch_digest_sha512(&forged_fake_net_patch),
+        patch_digest_sha512: ket_crypto::patch_digest_sha512(&forged_fake_net_patch).unwrap(),
         workspace_id: ws_id.clone(),
         target_env: "dev".to_string(),
         solve_mode: "immediate".to_string(),
@@ -1643,7 +1644,7 @@ fn enforces_cosign_envelope_log_reload_signatures_trust_anchor_seals_and_lens_ef
     clean_lens_patch.signature = None;
     clean_lens_patch.authorization = Some(ket_core::LandingAuthorization {
         version: 1,
-        patch_digest_sha512: ket_crypto::patch_digest_sha512(&clean_lens_patch),
+        patch_digest_sha512: ket_crypto::patch_digest_sha512(&clean_lens_patch).unwrap(),
         workspace_id: ws_id,
         target_env: "dev".to_string(),
         solve_mode: "immediate".to_string(),
@@ -1758,7 +1759,8 @@ fn enforces_cosign_envelope_log_reload_signatures_trust_anchor_seals_and_lens_ef
         entry_hash: ket_crypto::PatchLogStore::compute_entry_hash(
             &log_entry.entry_hash,
             &forged_suffix_patch,
-        ),
+        )
+        .unwrap(),
         patch: forged_suffix_patch,
     };
     let mut extended_log = good_log.clone();
@@ -1783,7 +1785,8 @@ fn enforces_cosign_envelope_log_reload_signatures_trust_anchor_seals_and_lens_ef
 
     log_entry.patch.signature = Some("invalid-sig".to_string());
     log_entry.entry_hash =
-        ket_crypto::PatchLogStore::compute_entry_hash(&log_entry.prev_hash, &log_entry.patch);
+        ket_crypto::PatchLogStore::compute_entry_hash(&log_entry.prev_hash, &log_entry.patch)
+            .unwrap();
     let bad_prefix = format!("{}\n", ket_crypto::schema::encode(&log_entry).unwrap());
     fs::write(&log_path, bad_prefix.as_bytes()).unwrap();
     let prefix_err = KetWorkspaceServer::new_with_key_home(

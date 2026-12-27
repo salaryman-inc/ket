@@ -850,7 +850,7 @@ fn history(report: &mut Report<'_>, count: usize) -> Result<()> {
         }
         ws.repo.replay_committed_patch(p.clone())?;
         ws.repo.frontier_snapshots.clear();
-        ws.log.stage(p);
+        ws.log.stage(p)?;
         git.commit(
             "history",
             i + 1,

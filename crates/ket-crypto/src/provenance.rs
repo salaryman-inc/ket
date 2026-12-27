@@ -735,8 +735,8 @@ mod tests {
         let mut reg = KeyRegistry::default();
         let kp = reg.generate_for("alice").unwrap();
         let mut log = PatchLogStore::from_entries(std::path::PathBuf::new(), Vec::new());
-        log.stage(signed_patch("p1", &kp, "return 1;"));
-        log.stage(signed_patch("p2", &kp, "return 2;"));
+        log.stage(signed_patch("p1", &kp, "return 1;")).unwrap();
+        log.stage(signed_patch("p2", &kp, "return 2;")).unwrap();
         let tip_att = log.sign_tip(&kp).unwrap();
         let entries = log.entries.try_as_slice().unwrap();
         let merkle = "a".repeat(64);
@@ -885,7 +885,7 @@ mod tests {
         let mut forged_log = PatchLogStore::from_entries(std::path::PathBuf::new(), Vec::new());
         let mut bad_patch = signed_patch("p1", &kp, "return 1;");
         bad_patch.intent = "forged-after-signing".to_string();
-        forged_log.stage(bad_patch);
+        forged_log.stage(bad_patch).unwrap();
         let forged_entries = forged_log.entries.try_as_slice().unwrap();
         let tip_att = forged_log.sign_tip(&builder_kp).unwrap();
         let mut forged_bundle = build_slsa_provenance_bundle(ProvenanceBuildInput {

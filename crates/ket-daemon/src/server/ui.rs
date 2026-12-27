@@ -10,9 +10,7 @@ use axum::{Json, Router};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use ket_core::{CausalPatch, LandingAuthorization};
-use ket_crypto::{
-    canonical_landing_approval_payload, canonical_patch_payload, partition_for_excision,
-};
+use ket_crypto::{canonical_landing_approval_payload, canonical_patch_payload};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -144,14 +142,7 @@ async fn ui_taint_preview(State(state): State<Shared>, Json(body): Json<Value>) 
     let actor_for_query = actor_id.clone();
     match state
         .query(move |ws| {
-            let all_patches: Vec<CausalPatch> = ws
-                .log
-                .entries
-                .try_as_slice()?
-                .iter()
-                .map(|e| e.patch.clone())
-                .collect();
-            let partition = partition_for_excision(&all_patches, &actor_for_query);
+            let partition = ws.partition_for_excision(&actor_for_query)?;
             Ok(json!({
                 "ok": true,
                 "actorId": actor_for_query,
@@ -213,7 +204,10 @@ async fn ui_prepare_resolve(State(state): State<Shared>, Json(mut body): Json<Va
             else {
                 return bad_request("Failed to decode prepared unsignedPatch");
             };
-            let patch_b64 = B64.encode(canonical_patch_payload(&patch));
+            let Ok(patch_payload) = canonical_patch_payload(&patch) else {
+                return bad_request("Failed to serialize canonical patch payload");
+            };
+            let patch_b64 = B64.encode(patch_payload);
             prepared["canonicalPayloadB64"] = json!(patch_b64);
             prepared["signingCommand"] = json!(signing_command(&patch_b64));
 
@@ -221,8 +215,10 @@ async fn ui_prepare_resolve(State(state): State<Shared>, Json(mut body): Json<Va
                 if let Ok(auth) =
                     serde_json::from_value::<LandingAuthorization>(prepared["authorization"].clone())
                 {
-                    let cosign_b64 =
-                        B64.encode(canonical_landing_approval_payload(&auth, &cid));
+                    let Ok(cosign_payload) = canonical_landing_approval_payload(&auth, &cid) else {
+                        return bad_request("Failed to serialize canonical landing approval payload");
+                    };
+                    let cosign_b64 = B64.encode(cosign_payload);
                     prepared["cosignCanonicalPayloadB64"] = json!(cosign_b64);
                     prepared["cosignSigningCommand"] = json!(signing_command(&cosign_b64));
                 }
@@ -360,14 +356,7 @@ fn prepare_excise_actor(
     if prepared["ok"] != true {
         return Ok((StatusCode::FORBIDDEN, prepared));
     }
-    let all_patches: Vec<CausalPatch> = ws
-        .log
-        .entries
-        .try_as_slice()?
-        .iter()
-        .map(|e| e.patch.clone())
-        .collect();
-    let partition = partition_for_excision(&all_patches, bad_actor);
+    let partition = ws.partition_for_excision(bad_actor)?;
     let payload_b64 = prepared["canonicalPayloadB64"]
         .as_str()
         .unwrap_or_default()
@@ -437,9 +426,16 @@ async fn ui_prepare_approve(State(state): State<Shared>, Json(mut body): Json<Va
                     ) else {
                         return bad_request("Failed to decode prepared authorization");
                     };
-                    let patch_b64 = B64.encode(canonical_patch_payload(&patch));
-                    let cosign_b64 =
-                        B64.encode(canonical_landing_approval_payload(&auth, &cosigner_id));
+                    let Ok(patch_payload) = canonical_patch_payload(&patch) else {
+                        return bad_request("Failed to serialize canonical patch payload");
+                    };
+                    let Ok(cosign_payload) =
+                        canonical_landing_approval_payload(&auth, &cosigner_id)
+                    else {
+                        return bad_request("Failed to serialize canonical landing approval payload");
+                    };
+                    let patch_b64 = B64.encode(patch_payload);
+                    let cosign_b64 = B64.encode(cosign_payload);
                     prepared["kind"] = json!("effect_cosign");
                     prepared["canonicalPayloadB64"] = json!(patch_b64);
                     prepared["signingCommand"] = json!(signing_command(&patch_b64));

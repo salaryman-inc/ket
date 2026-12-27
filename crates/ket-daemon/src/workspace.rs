@@ -1,9 +1,11 @@
 mod binding;
 mod probes;
 mod read;
+mod readonly;
 mod webhook;
 pub(crate) use access::ReadAuthoritySnapshot;
 pub(crate) use read::ReadTracking;
+pub use readonly::{FileMetadataStamp, ReadOnlyWorkspaceSnapshot, WorkspaceDirFingerprint};
 pub use ket_crypto::{
     canonical_preview_approval_payload, canonical_read_payload, canonical_rpc_action_payload,
 };
@@ -34,11 +36,12 @@ use ket_crypto::persistence::{read_json_lines_with_bytes, WorkspaceLock};
 use ket_crypto::schema;
 use ket_crypto::{
     allows_pattern, authorize_cosigner_with_context, build_signed_slsa_provenance_bundle,
-    build_slsa_provenance_bundle, canonical_release_root_recovery_bytes, partition_for_excision,
-    patch_digest_sha512, sign_patch, verify_crl_offline, verify_landing_approval,
-    verify_patch_signature, verify_release_rotation_attestation, ActorKeyPair, AuthDecision,
-    CapabilityPolicy, KeyRegistry, LmsReleaseAttestation, LmsReleaseKeyPair, LmsReleasePublicKey,
-    PatchLogStore, ProvenanceBuildInput, ReleaseManifest, ReleaseRootRecoveryAuthorization,
+    build_slsa_provenance_bundle, canonical_release_root_recovery_bytes,
+    partition_entries_for_excision, patch_digest_sha512, sign_patch, verify_crl_offline,
+    verify_landing_approval, verify_patch_signature, verify_release_rotation_attestation,
+    ActorKeyPair, AuthDecision, CapabilityPolicy, ExcisionPartition, KeyRegistry,
+    LmsReleaseAttestation, LmsReleaseKeyPair, LmsReleasePublicKey, PatchLogStore,
+    ProvenanceBuildInput, ReleaseManifest, ReleaseRootRecoveryAuthorization,
     ReleaseRotationAttestation, ReleaseTrustRoot, ReleaseTrustRootStatus, ShortLivedCert,
     SignedCrl, SlsaProvenanceBundle,
 };
@@ -158,7 +161,7 @@ pub fn sign_rpc_action(
         target,
         nonce,
         timestamp,
-    );
+    )?;
     signer.sign_bytes(&payload)
 }
 
@@ -174,7 +177,8 @@ pub fn sign_read_args(
         .ok_or_else(|| "ket_read requires nodeId or symbol".to_string())?
         .to_string();
     let timestamp = unix_now_secs();
-    let sig = signer.sign_bytes(&canonical_read_payload(&signer.actor_id, &target, timestamp))?;
+    let payload = canonical_read_payload(&signer.actor_id, &target, timestamp)?;
+    let sig = signer.sign_bytes(&payload)?;
     args["actorId"] = json!(signer.actor_id);
     args["timestamp"] = json!(timestamp);
     args["readSignature"] = json!(sig);
@@ -1953,7 +1957,7 @@ impl KetWorkspaceServer {
                     report.new_frontier.clone(),
                 );
             }
-            self.log.stage(landed_patch.clone());
+            self.log.stage(landed_patch.clone())?;
             self.finality.mark_tentative(&pid);
             let verified_ms = report.components.iter().find_map(|cr| {
                 if cr.advanced_patch_ids.contains(&pid) {
@@ -2030,7 +2034,7 @@ impl KetWorkspaceServer {
         if mutates.is_empty() {
             return Ok(None);
         }
-        let mut patch = self.lens_patch(actor_id, intent, base_frontier, assumes, mutates);
+        let mut patch = self.lens_patch(actor_id, intent, base_frontier, assumes, mutates)?;
         let signer = local_signer.or_else(|| self.keys.get(actor_id))
             .ok_or_else(|| format!("Unknown actor {actor_id}: actor is not registered"))?;
         if signer.private_key_b64.is_none() {
@@ -2049,7 +2053,7 @@ impl KetWorkspaceServer {
         base_frontier: FrontierId,
         assumes: Vec<Assumption>,
         mutates: Vec<GraphOp>,
-    ) -> CausalPatch {
+    ) -> Result<CausalPatch, String> {
         let patch_id = format!("p_{}_{}", self.patch_counter + 1, actor_id);
         let parents = self.repo.tip_patch_ids_at(&base_frontier);
 
@@ -2081,14 +2085,14 @@ impl KetWorkspaceServer {
         };
         patch.authorization = Some(LandingAuthorization {
             version: 1,
-            patch_digest_sha512: patch_digest_sha512(&patch),
+            patch_digest_sha512: patch_digest_sha512(&patch)?,
             workspace_id: self.workspace_id(),
             target_env: "dev".to_string(),
             solve_mode: "immediate".to_string(),
             cosigner_id: None,
             cosignature: None,
         });
-        patch
+        Ok(patch)
     }
 
     fn verify_lens_effect_edges(&self, patch: &CausalPatch) -> Result<(), String> {
@@ -2286,7 +2290,7 @@ impl KetWorkspaceServer {
             let mut expected = ws.lens_patch(
                 &patch.author, &patch.intent, patch.base_frontier.clone(),
                 patch.assumes.clone(), patch.mutates.clone(),
-            );
+            )?;
             if patch.id != expected.id || patch.parents != expected.parents {
                 return Err("Stale or invalid lens patch. Sync and retry.".into());
             }
@@ -2517,9 +2521,37 @@ impl KetWorkspaceServer {
     /// Fetch a signed CRL from an HTTP(S) CA endpoint (e.g. `GET /v1/ca/crl`), verify its
     /// ML-DSA-87 signature offline against trusted CAs, and install it locally.
     pub fn sync_crl_from_url(&mut self, crl_url: &str) -> Result<SignedCrl, String> {
-        let mut resp = ureq::get(crl_url)
+        self.sync_crl_from_url_with_timeouts(
+            crl_url,
+            crate::remote::DEFAULT_CRL_CONNECT_TIMEOUT,
+            crate::remote::DEFAULT_CRL_REQUEST_TIMEOUT,
+        )
+    }
+
+    /// Fetch a signed CRL from an HTTP(S) CA endpoint using explicit connect and request timeouts,
+    /// enforcing HTTPS for non-loopback hosts unless `KET_ALLOW_INSECURE_HTTP=1`.
+    pub fn sync_crl_from_url_with_timeouts(
+        &mut self,
+        crl_url: &str,
+        connect_timeout: std::time::Duration,
+        request_timeout: std::time::Duration,
+    ) -> Result<SignedCrl, String> {
+        crate::remote::validate_remote_http_url(
+            crl_url,
+            crate::remote::allow_insecure_http_from_env(),
+        )?;
+        let agent = crate::remote::build_remote_http_agent(connect_timeout, request_timeout);
+        let mut resp = agent
+            .get(crl_url.trim())
             .call()
             .map_err(|e| format!("Failed to fetch CRL from {crl_url}: {e}"))?;
+        let status = resp.status().as_u16();
+        if !(200..300).contains(&status) {
+            let body = resp.body_mut().read_to_string().unwrap_or_default();
+            return Err(format!(
+                "Failed to fetch CRL from {crl_url}: HTTP {status}: {body}"
+            ));
+        }
         let crl: SignedCrl = resp
             .body_mut()
             .read_json()
@@ -2633,7 +2665,7 @@ impl KetWorkspaceServer {
                 patch.id
             ));
         }
-        if auth.patch_digest_sha512 != patch_digest_sha512(patch) {
+        if auth.patch_digest_sha512 != patch_digest_sha512(patch)? {
             return Err(format!(
                 "Authorization digest mismatch for pending patch {}",
                 patch.id
@@ -2746,7 +2778,7 @@ impl KetWorkspaceServer {
                 patch.co_signed = false;
                 let auth = LandingAuthorization {
                     version: 1,
-                    patch_digest_sha512: patch_digest_sha512(patch),
+                    patch_digest_sha512: patch_digest_sha512(patch)?,
                     workspace_id: self.workspace_id(),
                     target_env: target_env.to_string(),
                     solve_mode: solve_mode.to_string(),
@@ -2783,7 +2815,7 @@ impl KetWorkspaceServer {
                 patch.co_signed = true;
                 let auth = LandingAuthorization {
                     version: 1,
-                    patch_digest_sha512: patch_digest_sha512(patch),
+                    patch_digest_sha512: patch_digest_sha512(patch)?,
                     workspace_id: self.workspace_id(),
                     target_env: target_env.to_string(),
                     solve_mode: solve_mode.to_string(),
@@ -2820,7 +2852,7 @@ impl KetWorkspaceServer {
                 patch.co_signed = true;
                 let auth = LandingAuthorization {
                     version: 1,
-                    patch_digest_sha512: patch_digest_sha512(patch),
+                    patch_digest_sha512: patch_digest_sha512(patch)?,
                     workspace_id: self.workspace_id(),
                     target_env: target_env.to_string(),
                     solve_mode: solve_mode.to_string(),
@@ -3559,7 +3591,7 @@ impl KetWorkspaceServer {
                 return false;
             }
         }
-        let payload = canonical_preview_approval_payload(
+        let Ok(payload) = canonical_preview_approval_payload(
             &rec.workspace_id,
             &rec.slug,
             &rec.target_env,
@@ -3569,7 +3601,9 @@ impl KetWorkspaceServer {
             rec.cert_id.as_deref(),
             &rec.nonce,
             rec.timestamp,
-        );
+        ) else {
+            return false;
+        };
         kp.verify_bytes(&payload, &rec.signature)
     }
 
@@ -3612,7 +3646,7 @@ impl KetWorkspaceServer {
                 },
             };
             let timestamp = args["timestamp"].as_u64().unwrap_or(now_unix);
-            let payload = canonical_rpc_action_payload(
+            let payload = match canonical_rpc_action_payload(
                 action,
                 &workspace_id,
                 &frontier,
@@ -3620,7 +3654,10 @@ impl KetWorkspaceServer {
                 target,
                 &nonce,
                 timestamp,
-            );
+            ) {
+                Ok(p) => p,
+                Err(e) => return Err(self.reject(actor_id, &e)),
+            };
             return Ok(Some(json!({
                 "ok": true,
                 "action": action,
@@ -3684,7 +3721,7 @@ impl KetWorkspaceServer {
                 &format!("Replay rejected: nonce '{nonce}' has already been consumed"),
             ));
         }
-        let payload = canonical_rpc_action_payload(
+        let payload = match canonical_rpc_action_payload(
             action,
             &workspace_id,
             &frontier,
@@ -3692,7 +3729,10 @@ impl KetWorkspaceServer {
             target,
             nonce,
             timestamp,
-        );
+        ) {
+            Ok(p) => p,
+            Err(e) => return Err(self.reject(actor_id, &e)),
+        };
         if !kp.verify_bytes(&payload, sig) {
             let mut rej = self.reject(
                 actor_id,
@@ -4939,7 +4979,7 @@ impl KetWorkspaceServer {
                         cert_id.as_deref(),
                         &nonce,
                         timestamp,
-                    );
+                    )?;
                     return Ok(json!({
                         "ok": true,
                         "action": "ket_preview_approve",
@@ -5021,7 +5061,7 @@ impl KetWorkspaceServer {
                     cert_id.as_deref(),
                     nonce,
                     timestamp,
-                );
+                )?;
                 if !kp.verify_bytes(&payload, sig) {
                     let mut rej = self.reject(
                         &approver,
@@ -5347,9 +5387,7 @@ impl KetWorkspaceServer {
                 } {
                     return Ok(prep);
                 }
-                let all_patches: Vec<CausalPatch> =
-                    self.log.entries.iter().map(|e| e.patch.clone()).collect();
-                let part = partition_for_excision(&all_patches, bad_actor);
+                let part = self.partition_for_excision(bad_actor)?;
                 for pid in part.malicious.iter().chain(part.tainted.iter()) {
                     self.excised_patch_ids.insert(pid.clone());
                     self.finality
@@ -5360,6 +5398,7 @@ impl KetWorkspaceServer {
                 let mut entries = self
                     .log
                     .entries
+                    .try_as_slice()?
                     .iter()
                     .filter(|entry| !self.excised_patch_ids.contains(&entry.patch.id))
                     .peekable();
@@ -5402,7 +5441,12 @@ impl KetWorkspaceServer {
                     .pending_patches
                     .iter()
                     .filter(|p| {
+                        let effective_actor = p
+                            .principal
+                            .as_ref()
+                            .map_or(p.author.as_str(), |pr| pr.actor_id.as_str());
                         p.author != bad_actor
+                            && effective_actor != bad_actor
                             && !self.excised_patch_ids.contains(&p.id)
                             && !p
                                 .parents
@@ -5411,8 +5455,12 @@ impl KetWorkspaceServer {
                     })
                     .cloned()
                     .collect();
-                self.pending_certs.retain(|id, _| remaining_pending.iter().any(|p| &p.id == id));
-                self.pending_cosigner_certs.retain(|id, _| remaining_pending.iter().any(|p| &p.id == id));
+                let remaining_pending_ids: std::collections::HashSet<&str> =
+                    remaining_pending.iter().map(|p| p.id.as_str()).collect();
+                self.pending_certs
+                    .retain(|id, _| remaining_pending_ids.contains(id.as_str()));
+                self.pending_cosigner_certs
+                    .retain(|id, _| remaining_pending_ids.contains(id.as_str()));
                 rebuilt.pending_patches = remaining_pending;
                 let tip_ids = rebuilt.tip_patch_ids_at(&rebuilt.frontier_id());
                 rebuilt.active_causal_conflicts =
@@ -5445,6 +5493,20 @@ impl KetWorkspaceServer {
             "ket_pin_counterexample" => self.tool_pin_counterexample(args),
             other => Err(format!("Unknown ket tool: {other}")),
         }
+    }
+
+    /// Partition committed log entries for excising `bad_actor`, using `self.genesis_graph`
+    /// to resolve modules and prior edges of genesis nodes.
+    pub(crate) fn partition_for_excision(
+        &self,
+        bad_actor: &str,
+    ) -> Result<ExcisionPartition, String> {
+        let entries = self.log.entries.try_as_slice()?;
+        Ok(partition_entries_for_excision(
+            Some(&self.genesis_graph),
+            entries,
+            bad_actor,
+        ))
     }
 
     fn resolve_counterexample_for_pin(
@@ -5799,7 +5861,7 @@ impl KetWorkspaceServer {
         if let Some((cosigner_kp, _)) = cosigner_grant {
             self.remember_signer(&cosigner_kp);
         }
-        self.log.stage(patch);
+        self.log.stage(patch)?;
         self.finality
             .settle_with_reason(&patch_id, "Pinned counterexample regression witness");
         self.metrics.record("edit_collapsed", None, &patch_id);

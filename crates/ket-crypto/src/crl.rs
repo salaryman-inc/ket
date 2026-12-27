@@ -64,12 +64,10 @@ pub fn prune_expired_crl_entries(entries: &mut Vec<CrlEntry>, now: u64) -> usize
 }
 
 /// Produce the canonical signing bytes for a [`SignedCrl`].
-pub fn canonical_crl_payload(crl: &SignedCrl) -> Vec<u8> {
+pub fn canonical_crl_payload(crl: &SignedCrl) -> Result<Vec<u8>, String> {
     let mut unsigned = crl.clone();
     unsigned.issuer_signature = None;
-    let mut out = b"ket-crl-v1:".to_vec();
-    out.extend_from_slice(&serde_json::to_vec(&unsigned).unwrap_or_default());
-    out
+    crate::canonical_domain_payload(b"ket-crl-v1:", &unsigned)
 }
 
 /// Sign a [`SignedCrl`] with the CA's ML-DSA-87 private key.
@@ -83,7 +81,7 @@ pub fn sign_crl(ca_keys: &ActorKeyPair, mut crl: SignedCrl) -> Result<SignedCrl,
     if crl.next_update < crl.issued_at {
         return Err("CRL next_update cannot precede issued_at".into());
     }
-    let payload = canonical_crl_payload(&crl);
+    let payload = canonical_crl_payload(&crl)?;
     let sig = ca_keys.sign_bytes(&payload)?;
     if !ca_keys.verify_bytes(&payload, &sig) {
         return Err("CA private key does not match public key".into());
@@ -100,7 +98,10 @@ pub fn verify_crl_signature(ca_pub: &ActorKeyPair, crl: &SignedCrl) -> bool {
     let Some(sig) = crl.issuer_signature.as_deref() else {
         return false;
     };
-    ca_pub.verify_bytes(&canonical_crl_payload(crl), sig)
+    let Ok(payload) = canonical_crl_payload(crl) else {
+        return false;
+    };
+    ca_pub.verify_bytes(&payload, sig)
 }
 
 /// Verify a [`SignedCrl`] completely offline against trusted CA public keys at explicit timestamp `now`,

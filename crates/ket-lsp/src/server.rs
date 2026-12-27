@@ -30,8 +30,7 @@ pub(crate) fn is_valid_node_id(node_id: &str) -> bool {
     if first == b'-' {
         return false;
     }
-    let is_allowed =
-        |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-');
+    let is_allowed = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-');
     is_allowed(first) && bytes.all(is_allowed)
 }
 
@@ -106,16 +105,15 @@ impl LspServer {
             let Some(uri) = self.state.superposition_uri(ws_root, sup) else {
                 continue;
             };
-            let range = document_text(&self.open_docs, &uri)
-                .map_or(
-                    LspRange {
-                        start_line: 0,
-                        start_char: 0,
-                        end_line: 0,
-                        end_char: 0,
-                    },
-                    |text| find_symbol_range(&text, &sup.name),
-                );
+            let range = document_text(&self.open_docs, &uri).map_or(
+                LspRange {
+                    start_line: 0,
+                    start_char: 0,
+                    end_line: 0,
+                    end_char: 0,
+                },
+                |text| find_symbol_range(&text, &sup.name),
+            );
             let authors: Vec<String> = sup
                 .variants
                 .iter()
@@ -312,13 +310,17 @@ impl LspServer {
             let _ = writeln!(md, "- **Contract:** `{}`", node.signature);
         }
         if !node.behavior_tags.is_empty() {
-            let _ = writeln!(md, "- **Behavior Tags:** `{}`", node.behavior_tags.join(", "));
+            let _ = writeln!(
+                md,
+                "- **Behavior Tags:** `{}`",
+                node.behavior_tags.join(", ")
+            );
         }
         if let Some(ref prov) = node.recent_provenance {
             let badge = if prov.signature_verified {
                 "ML-DSA-87 verified"
             } else {
-                "unsigned"
+                "unverified"
             };
             let _ = writeln!(
                 md,
@@ -328,7 +330,12 @@ impl LspServer {
         } else {
             md.push_str("- **Recent Provenance:** Genesis frontier snapshot\n");
         }
-        if let Some(sup) = self.state.superpositions.iter().find(|s| s.node_id == node.id) {
+        if let Some(sup) = self
+            .state
+            .superpositions
+            .iter()
+            .find(|s| s.node_id == node.id)
+        {
             let variants: Vec<String> = sup
                 .variants
                 .iter()
@@ -428,7 +435,8 @@ impl LspServer {
                 |content| find_symbol_range(content, &sup.name),
             );
             let line_near = range.overlaps(req_range)
-                || (req_range.start_line <= range.end_line && req_range.end_line >= range.start_line);
+                || (req_range.start_line <= range.end_line
+                    && req_range.end_line >= range.start_line);
             if line_near {
                 actions.push(json!({
                     "title": format!("Open Superposition Diff for {}", sup.symbol),
@@ -469,11 +477,16 @@ impl LspServer {
             "initialize" => {
                 self.resolve_root_from_init(&params);
                 if let Some(root) = self.workspace_root.clone() {
-                    self.state = load_initial_state(&root);
+                    let (initial_state, local_cache) = load_initial_state(&root);
+                    self.state = initial_state;
                     if !self.watcher_started {
                         self.watcher_started = true;
-                        let _handle =
-                            spawn_sse_watcher(root, tx.clone(), self.stop_watcher.clone());
+                        let _handle = spawn_sse_watcher(
+                            root,
+                            tx.clone(),
+                            self.stop_watcher.clone(),
+                            local_cache,
+                        );
                     }
                 }
                 if let Some(req_id) = id {
@@ -627,13 +640,21 @@ pub fn run_stdio(workspace_override: Option<PathBuf>) -> Result<(), String> {
             let stdin = io::stdin();
             let mut reader = stdin.lock();
             loop {
-                if let Ok(Some(msg)) = read_message(&mut reader) {
-                    if stdin_tx.send(ServerEvent::ClientMessage(msg)).is_err() {
+                match read_message(&mut reader) {
+                    Ok(Some(msg)) => {
+                        if stdin_tx.send(ServerEvent::ClientMessage(msg)).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => {
+                        let _ = stdin_tx.send(ServerEvent::ClientEof);
                         break;
                     }
-                } else {
-                    let _ = stdin_tx.send(ServerEvent::ClientEof);
-                    break;
+                    Err(err) => {
+                        eprintln!("ket-lsp transport error: {err}");
+                        let _ = stdin_tx.send(ServerEvent::ClientEof);
+                        break;
+                    }
                 }
             }
         })
@@ -687,13 +708,7 @@ mod tests {
 
     #[test]
     fn is_valid_node_id_accepts_safe_ids_and_rejects_injection_or_flags() {
-        for good in [
-            "fn_m_f",
-            "mod::sym",
-            "pkg.mod:node-1",
-            "A_B-C.D:1",
-            "P42",
-        ] {
+        for good in ["fn_m_f", "mod::sym", "pkg.mod:node-1", "A_B-C.D:1", "P42"] {
             assert!(is_valid_node_id(good), "expected valid nodeId: {good:?}");
         }
 

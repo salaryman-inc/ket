@@ -1,6 +1,17 @@
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 
+export type ConnectionState = "connected" | "reconnecting" | "disconnected";
+
+export interface ConnectionStateEvent {
+  state: ConnectionState;
+  attempt?: number;
+  reason?: string;
+  reconnected?: boolean;
+  refreshRequired?: boolean;
+  retryAfterMs?: number;
+}
+
 export interface AgentOptions {
   /** Loopback origin printed by ket serve-http. */
   daemon: string;
@@ -11,6 +22,8 @@ export interface AgentOptions {
   /** Path to the ket executable. */
   ket?: string;
   onUpdate?: (uri: string) => void;
+  /** Invoked whenever the MCP SSE event stream transitions between connected, reconnecting, and disconnected. */
+  onConnectionStateChange?: (event: ConnectionStateEvent) => void;
 }
 
 type Pending = { resolve: (value: any) => void; reject: (error: Error) => void };
@@ -26,10 +39,19 @@ export async function connectAgent(options: AgentOptions) {
   });
   let next = 0;
   let closed = false;
+  let initialized = false;
+  let connectionState: ConnectionState = "disconnected";
   const pending = new Map<number, Pending>();
+  function setConnectionState(event: ConnectionStateEvent) {
+    connectionState = event.state;
+    options.onConnectionStateChange?.(event);
+  }
   function close(error = new Error("Ket proxy closed")) {
     if (closed) return;
     closed = true;
+    if (initialized && connectionState !== "disconnected") {
+      setConnectionState({ state: "disconnected", reason: error.message });
+    }
     child.stdin.end();
     for (const entry of pending.values()) entry.reject(error);
     pending.clear();
@@ -47,6 +69,21 @@ export async function connectAgent(options: AgentOptions) {
     }
     if (message.method === "notifications/resources/updated") {
       options.onUpdate?.(message.params.uri);
+      return;
+    }
+    if (message.method === "notifications/ket/connection") {
+      const params = message.params ?? {};
+      const state = params.state;
+      if (state === "connected" || state === "reconnecting" || state === "disconnected") {
+        setConnectionState({
+          state,
+          attempt: typeof params.attempt === "number" ? params.attempt : undefined,
+          reason: typeof params.reason === "string" ? params.reason : undefined,
+          reconnected: typeof params.reconnected === "boolean" ? params.reconnected : undefined,
+          refreshRequired: typeof params.refreshRequired === "boolean" ? params.refreshRequired : undefined,
+          retryAfterMs: typeof params.retryAfterMs === "number" ? params.retryAfterMs : undefined,
+        });
+      }
       return;
     }
     const entry = pending.get(message.id);
@@ -70,12 +107,18 @@ export async function connectAgent(options: AgentOptions) {
       clientInfo: { name: "@ket/agent", version: "0.2.0" },
     });
     child.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
+    initialized = true;
+    setConnectionState({ state: "connected", reconnected: false, attempt: 0 });
   } catch (error) {
     close();
     throw error;
   }
   return {
     request,
+    /** Current MCP event stream connection state. */
+    get connectionState(): ConnectionState {
+      return connectionState;
+    },
     /** Tool rejections are returned as Ket results with ok=false. */
     async call(name: string, args: object = {}): Promise<Record<string, unknown>> {
       const result = await request("tools/call", { name, arguments: args });

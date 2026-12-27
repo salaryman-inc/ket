@@ -1892,7 +1892,8 @@ impl TenantManager {
             cert_id.as_deref(),
             &req.nonce,
             req.timestamp,
-        );
+        )
+        .map_err(TenantError::Internal)?;
         if !approver_key.verify_bytes(&payload, &req.approver_signature) {
             self.record_security_denial(
                 "invalid_signature",

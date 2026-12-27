@@ -373,7 +373,7 @@ pub fn land_human_lens_with_daemon(
             let signer = signer
                 .as_ref()
                 .ok_or("A local signing key is required for daemon landing")?;
-            let mut patch = server.lens_patch(actor_id, intent, parent, edit.assumes, edit.ops);
+            let mut patch = server.lens_patch(actor_id, intent, parent, edit.assumes, edit.ops)?;
             ket_crypto::sign_patch(&mut patch, signer)?;
             drop(lock);
             let result = client.land(&patch);

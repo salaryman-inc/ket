@@ -250,7 +250,7 @@ fn check_state(
                 && rec.patch_ids_digest == digest
                 && !authors.contains(&rec.approver_id)
                 && keys.get(&rec.approver_id).is_some_and(|kp| {
-                    let payload = canonical_preview_approval_payload(
+                    canonical_preview_approval_payload(
                         &rec.workspace_id,
                         &rec.slug,
                         &rec.target_env,
@@ -260,8 +260,8 @@ fn check_state(
                         rec.cert_id.as_deref(),
                         &rec.nonce,
                         rec.timestamp,
-                    );
-                    kp.verify_bytes(&payload, &rec.signature)
+                    )
+                    .is_ok_and(|payload| kp.verify_bytes(&payload, &rec.signature))
                 })
         });
         if name != &preview.slug
