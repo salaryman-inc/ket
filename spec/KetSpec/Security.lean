@@ -11,7 +11,9 @@ structure CapabilityPolicy where
   canApproveEffects : Bool := false
   canApproveProtectedWitnesses : Bool := false
   canApprovePreviews : Bool := false
+  canApproveEnvs : List String := []
   canIssueCerts : Bool := false
+  canExciseActors : Bool := false
   deriving DecidableEq, Repr, BEq
 
 inductive AuthDecision where
@@ -31,61 +33,200 @@ def opEdges : GraphOp → List Edge
 def introducesEffect (p : SignedPatch) (kind : EdgeKind) : Bool :=
   p.mutates.any (fun op => (opEdges op).any (fun e => e.kind == kind))
 
-def dropsProtectedWitness (pol : CapabilityPolicy) (p : SignedPatch) : Bool :=
-  p.removedWitnesses.any (fun w => pol.protectedWitnesses.contains w)
+def allowsPattern (patterns : List String) (value : String) : Bool :=
+  patterns.any (fun pat => pat == "*" || pat == value)
+
+def patternsAttenuate (issuerPatterns childPatterns : List String) : Bool :=
+  if issuerPatterns.any (fun p => p == "*") then
+    true
+  else
+    childPatterns.all (fun child =>
+      child != "*" && issuerPatterns.any (fun issuer => issuer == child))
+
+def nodeAllowed (pol : CapabilityPolicy) (nodeId : NodeID) : Bool :=
+  allowsPattern pol.allowedNodes nodeId
+
+def hasAnyApprovalCapability (pol : CapabilityPolicy) (targetEnv : String) : Bool :=
+  pol.canApproveEffects ||
+  pol.canApproveProtectedWitnesses ||
+  pol.canApprovePreviews ||
+  allowsPattern pol.canApproveEnvs targetEnv
+
+def normalizePatternChars (cs : List Char) : List Char :=
+  let slash := cs.map (fun c => if c == '\\' then '/' else c)
+  match slash with
+  | '.' :: '/' :: rest => rest
+  | other => other
+
+def stripSuiteChars : List Char → List Char
+  | 's' :: 'u' :: 'i' :: 't' :: 'e' :: ':' :: rest => rest
+  | other => other
+
+def basenameChars (cs : List Char) : List Char :=
+  let rec go (acc : List Char) : List Char → List Char
+    | [] => acc.reverse
+    | '/' :: rest => go [] rest
+    | c :: rest => go (c :: acc) rest
+  go [] cs
+
+def globMatchChars (starCrossesSlash : Bool) : List Char → List Char → Bool
+  | [], [] => true
+  | '*' :: '*' :: '/' :: ps, ts =>
+      globMatchChars starCrossesSlash ps ts ||
+      match ts with
+      | [] => false
+      | _ :: ts' => globMatchChars starCrossesSlash ('*' :: '*' :: '/' :: ps) ts'
+  | '*' :: '*' :: ps, ts =>
+      globMatchChars starCrossesSlash ps ts ||
+      match ts with
+      | [] => false
+      | _ :: ts' => globMatchChars starCrossesSlash ('*' :: '*' :: ps) ts'
+  | '*' :: ps, ts =>
+      globMatchChars starCrossesSlash ps ts ||
+      match ts with
+      | [] => false
+      | c :: ts' =>
+          (starCrossesSlash || c != '/') && globMatchChars starCrossesSlash ('*' :: ps) ts'
+  | '?' :: ps, c :: ts =>
+      c != '/' && globMatchChars starCrossesSlash ps ts
+  | p :: ps, c :: ts =>
+      p == c && globMatchChars starCrossesSlash ps ts
+  | _, _ => false
+termination_by p t => p.length + t.length
+
+def matchesProtectedPattern (rawPat candidate : String) : Bool :=
+  let patNorm := normalizePatternChars rawPat.toList
+  if patNorm.isEmpty then
+    false
+  else if patNorm == ['*'] || patNorm == ['*', '*'] then
+    true
+  else
+    let candNorm := normalizePatternChars candidate.toList
+    let candStripped := stripSuiteChars candNorm
+    let candBase := basenameChars candStripped
+    let patHasSlash := patNorm.contains '/'
+    globMatchChars false patNorm candNorm ||
+    globMatchChars false patNorm candStripped ||
+    (!patHasSlash && globMatchChars true patNorm candBase)
+
+def matchesProtectedWitness (patterns : List WitnessID) (candidate : String) : Bool :=
+  patterns.any (fun pat => matchesProtectedPattern pat candidate)
+
+def opProtectedCandidates : GraphOp → List String
+  | .addNode node =>
+      match node.filePath with
+      | some fp => [fp, node.name]
+      | none => [node.name]
+  | _ => []
+
+def firstProtectedWitnessViolation
+    (patterns : List WitnessID)
+    (p : SignedPatch)
+    (touchedTargets : List String := []) : Option WitnessID :=
+  if patterns.isEmpty then
+    none
+  else
+    let candidates :=
+      p.removedWitnesses ++
+      p.witnesses ++
+      p.touchedTargets ++
+      touchedTargets ++
+      p.mutates.flatMap opProtectedCandidates
+    candidates.find? (fun c => matchesProtectedWitness patterns c)
+
+def dropsProtectedWitness
+    (pol : CapabilityPolicy)
+    (p : SignedPatch)
+    (extraProtectedPatterns : List WitnessID := [])
+    (touchedTargets : List String := []) : Bool :=
+  (firstProtectedWitnessViolation
+    (pol.protectedWitnesses ++ extraProtectedPatterns) p touchedTargets).isSome
 
 def allOpsInScope (pol : CapabilityPolicy) (p : SignedPatch) : Bool :=
-  p.mutates.all (fun op => pol.allowedNodes.contains (opTargetNodeId op))
+  p.mutates.all (fun op => nodeAllowed pol (opTargetNodeId op))
 
 /--
-  Deterministic Capability & Effect-Escalation Gate enforced by the Frontier Resolver
+  Context-aware Capability & Effect-Escalation Gate enforced by the Frontier Resolver
   BEFORE projection, compilation, or witness execution.
 -/
-def authorizePatch (pol : CapabilityPolicy) (p : SignedPatch) : AuthDecision :=
+def authorizePatchWithContext
+    (pol : CapabilityPolicy)
+    (p : SignedPatch)
+    (extraProtectedPatterns : List WitnessID := [])
+    (touchedTargets : List String := []) : AuthDecision :=
   if !allOpsInScope pol p then
-    match p.mutates.find? (fun op => !pol.allowedNodes.contains (opTargetNodeId op)) with
+    match p.mutates.find? (fun op => !nodeAllowed pol (opTargetNodeId op)) with
     | some badOp => .deniedOutOfScopeNode (opTargetNodeId badOp)
     | none => .deniedEscalationRequired "out_of_scope"
   else if !pol.allowNewNetworkEffect && !p.coSigned && introducesEffect p .effect_net then
     .deniedEscalationRequired "new_network_effect_requires_cosign"
   else if !pol.allowNewDbEffect && !p.coSigned && introducesEffect p .effect_db then
     .deniedEscalationRequired "new_db_effect_requires_cosign"
-  else if !pol.allowProtectedWitnessEdits && !p.coSigned && dropsProtectedWitness pol p then
-    match p.removedWitnesses.find? (fun w => pol.protectedWitnesses.contains w) with
+  else if !pol.allowProtectedWitnessEdits && !p.coSigned then
+    match firstProtectedWitnessViolation
+        (pol.protectedWitnesses ++ extraProtectedPatterns) p touchedTargets with
     | some w => .deniedProtectedWitness w
-    | none => .deniedEscalationRequired "protected_witness"
+    | none => .allowed
   else
     .allowed
 
+def authorizePatch (pol : CapabilityPolicy) (p : SignedPatch) : AuthDecision :=
+  authorizePatchWithContext pol p [] []
+
 /--
   Capability-based independent co-signer authorization (separation of duties + least privilege).
-  Any principal (human, agent, or CI) holding the matching approval capabilities within scope
-  may co-sign another actor's patch, while self-cosigning is always rejected.
+  Matches `ket_crypto::authorize_cosigner_with_context`: verifies non-self-approval,
+  node scope (including `"*"` wildcards), escalated effect approval, protected witness/glob
+  approval, target environment approval, and fallback general approval capability.
 -/
-def authorizeCosigner
+def authorizeCosignerWithContext
     (authorPol cosignerPol : CapabilityPolicy)
+    (authorRequiresApproval : Bool)
     (p : SignedPatch)
-    (cosignerId : ActorID) : Bool :=
+    (cosignerId : ActorID)
+    (targetEnv : String)
+    (envRequiresApproval : Bool)
+    (extraProtectedPatterns : List WitnessID := [])
+    (touchedTargets : List String := []) : Bool :=
   let needsEffectApproval :=
     (!authorPol.allowNewNetworkEffect && introducesEffect p .effect_net) ||
     (!authorPol.allowNewDbEffect && introducesEffect p .effect_db)
   let needsWitnessApproval :=
-    !authorPol.allowProtectedWitnessEdits && dropsProtectedWitness authorPol p
+    !authorPol.allowProtectedWitnessEdits &&
+    dropsProtectedWitness authorPol p extraProtectedPatterns touchedTargets
+  let needsFallbackApproval :=
+    !needsEffectApproval && !needsWitnessApproval && !envRequiresApproval
+  let _ := authorRequiresApproval
   cosignerId != p.principal.actorId &&
   allOpsInScope cosignerPol p &&
   (!needsEffectApproval || cosignerPol.canApproveEffects) &&
-  (!needsWitnessApproval || cosignerPol.canApproveProtectedWitnesses)
+  (!needsWitnessApproval || cosignerPol.canApproveProtectedWitnesses) &&
+  (!envRequiresApproval || allowsPattern cosignerPol.canApproveEnvs targetEnv) &&
+  (!needsFallbackApproval || hasAnyApprovalCapability cosignerPol targetEnv)
+
+def authorizeCosigner
+    (authorPol cosignerPol : CapabilityPolicy)
+    (p : SignedPatch)
+    (cosignerId : ActorID)
+    (targetEnv : String := "dev")
+    (envRequiresApproval : Bool := false)
+    (authorRequiresApproval : Bool := false) : Bool :=
+  authorizeCosignerWithContext
+    authorPol cosignerPol authorRequiresApproval p cosignerId targetEnv envRequiresApproval [] []
 
 /-- Strict capability attenuation for delegated certificates. -/
 def attenuatesPolicy (issuer child : CapabilityPolicy) : Bool :=
   issuer.canIssueCerts &&
+  patternsAttenuate issuer.allowedNodes child.allowedNodes &&
   (!child.allowNewNetworkEffect || issuer.allowNewNetworkEffect) &&
   (!child.allowNewDbEffect || issuer.allowNewDbEffect) &&
   (!child.allowProtectedWitnessEdits || issuer.allowProtectedWitnessEdits) &&
   (!child.canApproveEffects || issuer.canApproveEffects) &&
   (!child.canApproveProtectedWitnesses || issuer.canApproveProtectedWitnesses) &&
   (!child.canApprovePreviews || issuer.canApprovePreviews) &&
-  (!child.canIssueCerts || issuer.canIssueCerts)
+  patternsAttenuate issuer.canApproveEnvs child.canApproveEnvs &&
+  (!child.canIssueCerts || issuer.canIssueCerts) &&
+  (!child.canExciseActors || issuer.canExciseActors)
 
 /-- Strict validity-window attenuation for delegated certificates. -/
 def attenuatesCertWindow (issuerNotBefore issuerNotAfter childNotBefore childNotAfter : Nat) : Bool :=
@@ -118,19 +259,47 @@ theorem submit_preserves_verifiable_queue (verify : SignedPatch -> Bool)
     · exact h
   · exact h
 
-/-- Theorem 5: An authorized patch NEVER mutates a NodeID outside the policy's allowed scope. -/
+theorem allowsPattern_iff (patterns : List String) (value : String) :
+    allowsPattern patterns value = true ↔ "*" ∈ patterns ∨ value ∈ patterns := by
+  unfold allowsPattern
+  constructor
+  · intro h
+    rw [List.any_eq_true] at h
+    rcases h with ⟨pat, hmem, hcond⟩
+    simp only [Bool.or_eq_true, beq_iff_eq] at hcond
+    rcases hcond with rfl | rfl
+    · exact Or.inl hmem
+    · exact Or.inr hmem
+  · intro h
+    rw [List.any_eq_true]
+    rcases h with hstar | hval
+    · exact ⟨"*", hstar, by simp⟩
+    · exact ⟨value, hval, by simp⟩
+
+/-- Theorem 5: An authorized patch NEVER mutates a NodeID outside the policy's allowed scope
+    (either explicitly listed or authorized by the `"*"` wildcard). -/
 theorem admit_implies_node_authorized (pol : CapabilityPolicy) (p : SignedPatch)
     (h : authorizePatch pol p = .allowed) :
-    ∀ op ∈ p.mutates, opTargetNodeId op ∈ pol.allowedNodes := by
+    ∀ op ∈ p.mutates, "*" ∈ pol.allowedNodes ∨ opTargetNodeId op ∈ pol.allowedNodes := by
   intro op hop
-  unfold authorizePatch at h
+  unfold authorizePatch authorizePatchWithContext at h
   by_cases hscope : allOpsInScope pol p = true
   · unfold allOpsInScope at hscope
     rw [List.all_eq_true] at hscope
-    exact List.mem_of_elem_eq_true (hscope op hop)
+    have hnode : nodeAllowed pol (opTargetNodeId op) = true := hscope op hop
+    exact (allowsPattern_iff pol.allowedNodes (opTargetNodeId op)).mp hnode
   · have hfalse : allOpsInScope pol p = false := Bool.eq_false_iff.mpr hscope
     simp only [hfalse, Bool.not_false, ↓reduceIte] at h
     split at h <;> cases h
+
+/-- A policy containing `"*"` in `allowedNodes` brings every operation into scope. -/
+theorem wildcard_policy_allows_all_ops (pol : CapabilityPolicy) (p : SignedPatch)
+    (hWild : "*" ∈ pol.allowedNodes) :
+    allOpsInScope pol p = true := by
+  unfold allOpsInScope
+  rw [List.all_eq_true]
+  intro op _
+  exact (allowsPattern_iff pol.allowedNodes (opTargetNodeId op)).mpr (Or.inl hWild)
 
 /-- Theorem 6: Without an authorized co-signature, no patch can introduce an unauthorized `effect_net` edge. -/
 theorem admit_blocks_unauthorized_network_exfil (pol : CapabilityPolicy) (p : SignedPatch)
@@ -139,7 +308,7 @@ theorem admit_blocks_unauthorized_network_exfil (pol : CapabilityPolicy) (p : Si
     (hHasNet : introducesEffect p .effect_net = true) :
     authorizePatch pol p ≠ .allowed := by
   intro h
-  unfold authorizePatch at h
+  unfold authorizePatch authorizePatchWithContext at h
   by_cases hscope : allOpsInScope pol p = true
   · simp [hscope, hNoNet, hNoCosign, hHasNet] at h
   · have hfalse : allOpsInScope pol p = false := Bool.eq_false_iff.mpr hscope
@@ -156,40 +325,54 @@ theorem resolution_requires_db_permission (pol : CapabilityPolicy) (p : SignedPa
   have effect : introducesEffect p .effect_db = true := by
     simp [introducesEffect, hOp, opEdges, hDb]
   intro h
-  unfold authorizePatch at h
+  unfold authorizePatch authorizePatchWithContext at h
   split at h
   · split at h <;> cases h
   · split at h
     · cases h
     · simp [hDenied, hNoCosign, effect] at h
 
-/-- Theorem 7: Without explicit witness-edit permission or an authorized co-signature, no actor can remove a protected Frontier witness. -/
-theorem admit_protects_frontier_witnesses (pol : CapabilityPolicy) (p : SignedPatch)
+/-- Theorem 7: Without explicit witness-edit permission or an authorized co-signature,
+    no actor can touch or remove a protected Frontier witness or protected spec glob. -/
+theorem admit_protects_frontier_witnesses_with_context
+    (pol : CapabilityPolicy) (p : SignedPatch)
+    (extraPatterns : List WitnessID) (touched : List String)
     (hNoDirect : pol.allowProtectedWitnessEdits = false)
     (hNoCosign : p.coSigned = false)
-    (hDrops : dropsProtectedWitness pol p = true) :
-    authorizePatch pol p ≠ .allowed := by
+    (hDrops : dropsProtectedWitness pol p extraPatterns touched = true) :
+    authorizePatchWithContext pol p extraPatterns touched ≠ .allowed := by
   intro h
-  unfold authorizePatch at h
+  unfold authorizePatchWithContext at h
   split at h
   · split at h <;> cases h
   · split at h
     · cases h
     · split at h
       · cases h
-      · split at h
-        · split at h <;> cases h
-        · rename_i hNotDrop
-          have hDropTrue : (!pol.allowProtectedWitnessEdits && !p.coSigned && dropsProtectedWitness pol p) = true := by
-            simp [hNoDirect, hNoCosign, hDrops]
-          exact hNotDrop hDropTrue
+      · simp only [hNoDirect, hNoCosign, Bool.not_false, Bool.and_self, ↓reduceIte] at h
+        unfold dropsProtectedWitness at hDrops
+        cases hfind : firstProtectedWitnessViolation (pol.protectedWitnesses ++ extraPatterns) p touched with
+        | none => simp [hfind] at hDrops
+        | some w => simp [hfind] at h
+
+theorem admit_protects_frontier_witnesses (pol : CapabilityPolicy) (p : SignedPatch)
+    (hNoDirect : pol.allowProtectedWitnessEdits = false)
+    (hNoCosign : p.coSigned = false)
+    (hDrops : dropsProtectedWitness pol p = true) :
+    authorizePatch pol p ≠ .allowed :=
+  admit_protects_frontier_witnesses_with_context pol p [] [] hNoDirect hNoCosign hDrops
+
+theorem wildcard_protected_pattern_matches_any (candidate : String) :
+    matchesProtectedPattern "*" candidate = true ∧
+    matchesProtectedPattern "**" candidate = true := by
+  constructor <;> simp [matchesProtectedPattern, normalizePatternChars]
 
 /-- Separation of duties: no actor (human, agent, or CI) can co-sign its own patch. -/
 theorem cosigner_cannot_self_approve (authorPol cosignerPol : CapabilityPolicy)
     (p : SignedPatch) (cosignerId : ActorID)
     (hSelf : cosignerId = p.principal.actorId) :
     authorizeCosigner authorPol cosignerPol p cosignerId = false := by
-  simp [authorizeCosigner, hSelf]
+  simp [authorizeCosigner, authorizeCosignerWithContext, hSelf]
 
 /-- Least-privilege co-signing: an actor without `canApproveEffects` cannot co-sign an unauthorized network effect. -/
 theorem cosigner_requires_effect_capability (authorPol cosignerPol : CapabilityPolicy)
@@ -198,16 +381,69 @@ theorem cosigner_requires_effect_capability (authorPol cosignerPol : CapabilityP
     (hHasNet : introducesEffect p .effect_net = true)
     (hNoCap : cosignerPol.canApproveEffects = false) :
     authorizeCosigner authorPol cosignerPol p cosignerId = false := by
-  simp [authorizeCosigner, hNoNet, hHasNet, hNoCap]
+  simp [authorizeCosigner, authorizeCosignerWithContext, hNoNet, hHasNet, hNoCap]
 
-/-- Least-privilege co-signing: an actor without `canApproveProtectedWitnesses` cannot co-sign protected witness removal. -/
+/-- Least-privilege co-signing: an actor without `canApproveProtectedWitnesses` cannot co-sign protected witness edits. -/
 theorem cosigner_requires_witness_capability (authorPol cosignerPol : CapabilityPolicy)
     (p : SignedPatch) (cosignerId : ActorID)
     (hNoDirect : authorPol.allowProtectedWitnessEdits = false)
     (hDrops : dropsProtectedWitness authorPol p = true)
     (hNoCap : cosignerPol.canApproveProtectedWitnesses = false) :
     authorizeCosigner authorPol cosignerPol p cosignerId = false := by
-  simp [authorizeCosigner, hNoDirect, hDrops, hNoCap]
+  simp [authorizeCosigner, authorizeCosignerWithContext, hNoDirect, hDrops, hNoCap]
+
+/-- Environment-gated co-signing: when `targetEnv` requires approval, the co-signer must hold matching `canApproveEnvs`. -/
+theorem cosigner_requires_env_approval_capability
+    (authorPol cosignerPol : CapabilityPolicy)
+    (authorReq : Bool) (p : SignedPatch) (cosignerId : ActorID)
+    (targetEnv : String) (extraPat : List WitnessID) (touched : List String)
+    (hNoEnv : allowsPattern cosignerPol.canApproveEnvs targetEnv = false) :
+    authorizeCosignerWithContext authorPol cosignerPol authorReq p cosignerId targetEnv true extraPat touched = false := by
+  simp [authorizeCosignerWithContext, hNoEnv]
+
+/-- A co-signer holding zero approval capabilities for `targetEnv` is always rejected,
+    even when no effect, witness, or environment escalation gate fired. -/
+theorem cosigner_requires_some_approval_capability
+    (authorPol cosignerPol : CapabilityPolicy)
+    (authorReq envReq : Bool) (p : SignedPatch) (cosignerId : ActorID)
+    (targetEnv : String) (extraPat : List WitnessID) (touched : List String)
+    (hEff : cosignerPol.canApproveEffects = false)
+    (hWit : cosignerPol.canApproveProtectedWitnesses = false)
+    (hPrev : cosignerPol.canApprovePreviews = false)
+    (hEnv : allowsPattern cosignerPol.canApproveEnvs targetEnv = false) :
+    authorizeCosignerWithContext authorPol cosignerPol authorReq p cosignerId targetEnv envReq extraPat touched = false := by
+  unfold authorizeCosignerWithContext hasAnyApprovalCapability
+  simp only [hEff, hWit, hPrev, hEnv, Bool.or_false]
+  cases envReq <;>
+  cases ((!authorPol.allowNewNetworkEffect && introducesEffect p .effect_net) ||
+         (!authorPol.allowNewDbEffect && introducesEffect p .effect_db)) <;>
+  cases (!authorPol.allowProtectedWitnessEdits &&
+         dropsProtectedWitness authorPol p extraPat touched) <;>
+  simp
+
+theorem patternsAttenuate_preserves_allows (issuer child : List String) (v : String)
+    (hAtt : patternsAttenuate issuer child = true)
+    (hChild : allowsPattern child v = true) :
+    allowsPattern issuer v = true := by
+  unfold patternsAttenuate at hAtt
+  by_cases hStar : issuer.any (fun p => p == "*") = true
+  · rw [List.any_eq_true] at hStar
+    rcases hStar with ⟨p, hmem, hp⟩
+    simp only [beq_iff_eq] at hp
+    subst hp
+    exact (allowsPattern_iff issuer v).mpr (Or.inl hmem)
+  · have hStarFalse : issuer.any (fun p => p == "*") = false := Bool.eq_false_iff.mpr hStar
+    simp only [hStarFalse, Bool.false_eq_true, ↓reduceIte] at hAtt
+    rw [List.all_eq_true] at hAtt
+    have hv := (allowsPattern_iff child v).mp hChild
+    rcases hv with hChildStar | hChildVal
+    · have hbad := hAtt "*" hChildStar
+      simp at hbad
+    · have hok := hAtt v hChildVal
+      simp only [Bool.and_eq_true, List.any_eq_true, beq_iff_eq] at hok
+      rcases hok.2 with ⟨iss, hissMem, hissEq⟩
+      rw [← hissEq]
+      exact (allowsPattern_iff issuer iss).mpr (Or.inr hissMem)
 
 /-- Attenuated sub-delegation: a child certificate cannot escalate network effects beyond its issuer. -/
 theorem attenuated_child_cannot_escalate_net (issuer child : CapabilityPolicy)
@@ -216,6 +452,23 @@ theorem attenuated_child_cannot_escalate_net (issuer child : CapabilityPolicy)
     child.allowNewNetworkEffect = false := by
   unfold attenuatesPolicy at hAtt
   cases hc : child.allowNewNetworkEffect <;> simp [hNoNet, hc] at hAtt ⊢
+
+/-- Attenuated sub-delegation: a child certificate cannot escalate environment approval beyond its issuer. -/
+theorem attenuated_child_cannot_escalate_env_approval (issuer child : CapabilityPolicy) (env : String)
+    (hAtt : attenuatesPolicy issuer child = true)
+    (hChildEnv : allowsPattern child.canApproveEnvs env = true) :
+    allowsPattern issuer.canApproveEnvs env = true := by
+  unfold attenuatesPolicy at hAtt
+  simp only [Bool.and_eq_true] at hAtt
+  exact patternsAttenuate_preserves_allows issuer.canApproveEnvs child.canApproveEnvs env hAtt.1.1.2 hChildEnv
+
+/-- Attenuated sub-delegation: a child certificate cannot escalate actor excision beyond its issuer. -/
+theorem attenuated_child_cannot_escalate_excise (issuer child : CapabilityPolicy)
+    (hAtt : attenuatesPolicy issuer child = true)
+    (hNoExcise : issuer.canExciseActors = false) :
+    child.canExciseActors = false := by
+  unfold attenuatesPolicy at hAtt
+  cases hc : child.canExciseActors <;> simp [hNoExcise, hc] at hAtt ⊢
 
 /-- Attenuated sub-delegation: a child certificate cannot exceed its issuer's validity window. -/
 theorem attenuated_child_cannot_outlive_issuer (inb ina cnb cna : Nat)
@@ -227,32 +480,48 @@ theorem attenuated_child_cannot_outlive_issuer (inb ina cnb cna : Nat)
 
 -- ============================================================================
 -- Post-Compromise Causal Taint Tracing & Malicious Excision (M / T / C)
+-- Log-order sensitive over parents, supersedes, readDeps, assumes, mutations,
+-- and outgoing edge references (matches `ket_crypto::partition_for_excision`).
 -- ============================================================================
 
 def patchWrittenNodes (p : SignedPatch) : List NodeID :=
   p.mutates.map opTargetNodeId
 
-def taintedNodesFrom (log : List SignedPatch) (taintedIds : List PatchID) : List NodeID :=
-  (log.filter (fun p => taintedIds.contains p.id)).flatMap patchWrittenNodes
+def patchSupersedes (p : SignedPatch) : List PatchID :=
+  p.supersedes ++ p.mutates.flatMap (fun op =>
+    match op with
+    | .resolveSuperposition _ _ _ _ sup => sup
+    | _ => [])
 
-def patchDependsOnTaint (log : List SignedPatch) (taintedIds : List PatchID)
-    (p : SignedPatch) : Bool :=
-  let badNodes := taintedNodesFrom log taintedIds
+def patchReferencedNodes (p : SignedPatch) : List NodeID :=
+  p.readDeps ++
+  p.assumes ++
+  patchWrittenNodes p ++
+  (p.mutates.flatMap opEdges).map (·.to)
+
+def priorTaintedNodes (log : List SignedPatch) (taintedIds : List PatchID) (idx : Nat) :
+    List NodeID :=
+  ((log.take idx).filter (fun q => taintedIds.contains q.id)).flatMap patchWrittenNodes
+
+def patchDependsOnTaintAt (log : List SignedPatch) (taintedIds : List PatchID)
+    (idx : Nat) (p : SignedPatch) : Bool :=
+  let priorBadNodes := priorTaintedNodes log taintedIds idx
   p.parents.any (fun pid => taintedIds.contains pid) ||
-  p.supersedes.any (fun sid => taintedIds.contains sid) ||
-  p.readDeps.any (fun nid => badNodes.contains nid)
+  (patchSupersedes p).any (fun sid => taintedIds.contains sid) ||
+  (patchReferencedNodes p).any (fun nid => priorBadNodes.contains nid)
 
 def taintStep (log : List SignedPatch) (current : List PatchID) : List PatchID :=
   let newlyTainted :=
-    (log.filter (fun p =>
-      !current.contains p.id && patchDependsOnTaint log current p)).map (·.id)
+    (log.zipIdx.filter (fun entry =>
+      !current.contains entry.1.id &&
+      patchDependsOnTaintAt log current entry.2 entry.1)).map (fun entry => entry.1.id)
   current ++ newlyTainted
 
 def iterateTaint (log : List SignedPatch) : Nat → List PatchID → List PatchID
   | 0, acc => acc
   | n + 1, acc => iterateTaint log n (taintStep log acc)
 
-/-- Full causal taint closure starting from all patches authored by `badActor`. -/
+/-- Full order-sensitive causal taint closure starting from all patches authored by `badActor`. -/
 def taintClosure (log : List SignedPatch) (badActor : ActorID) : List PatchID :=
   let seeds := (log.filter (fun p => p.principal.actorId == badActor)).map (·.id)
   iterateTaint log log.length seeds
@@ -368,6 +637,19 @@ private theorem length_filter_lt_of_imp_and_witness {α : Type} (l : List α)
       have hbad := himp hd (by simp) hp
       rw [hq] at hbad; cases hbad
 
+private theorem mem_of_mem_zipIdx_aux {α : Type} :
+    ∀ (xs : List α) (n : Nat) (x : α) (i : Nat), (x, i) ∈ xs.zipIdx n → x ∈ xs
+  | [], _, _, _, h => by cases h
+  | hd :: tl, n, x, i, h => by
+    simp only [List.zipIdx] at h
+    cases h with
+    | head => exact List.mem_cons_self
+    | tail _ htl => exact List.mem_cons_of_mem hd (mem_of_mem_zipIdx_aux tl (n + 1) x i htl)
+
+private theorem mem_of_mem_zipIdx_fst {α : Type} (xs : List α) (x : α) (i : Nat)
+    (h : (x, i) ∈ xs.zipIdx) : x ∈ xs :=
+  mem_of_mem_zipIdx_aux xs 0 x i h
+
 private theorem iterateTaint_stationary_of_step_eq (log : List SignedPatch) :
     ∀ n acc, taintStep log acc = acc → iterateTaint log n acc = acc
   | 0, _, _ => rfl
@@ -378,34 +660,37 @@ private theorem iterateTaint_stationary_of_step_eq (log : List SignedPatch) :
 private theorem taintStep_strict_decrease_or_fixed (log : List SignedPatch) (acc : List PatchID) :
     taintStep log acc = acc ∨ untaintedCount log (taintStep log acc) < untaintedCount log acc := by
   unfold taintStep
-  cases hN : log.filter (fun p => !acc.contains p.id && patchDependsOnTaint log acc p) with
+  cases hN : log.zipIdx.filter (fun entry =>
+      !acc.contains entry.1.id && patchDependsOnTaintAt log acc entry.2 entry.1) with
   | nil =>
     left
     simp
   | cons w rest =>
     right
-    have hwInFilter : w ∈ log.filter (fun p => !acc.contains p.id && patchDependsOnTaint log acc p) := by
+    have hwInFilter : w ∈ log.zipIdx.filter (fun entry =>
+        !acc.contains entry.1.id && patchDependsOnTaintAt log acc entry.2 entry.1) := by
       rw [hN]; exact List.mem_cons_self
     rw [List.mem_filter] at hwInFilter
-    have hwInLog : w ∈ log := hwInFilter.1
+    have hwInLog : w.1 ∈ log := mem_of_mem_zipIdx_fst log w.1 w.2 hwInFilter.1
     have hwAnd := hwInFilter.2
     rw [Bool.and_eq_true] at hwAnd
-    have hwNotAcc : (!acc.contains w.id) = true := hwAnd.1
-    have hwInStep : w.id ∈ acc ++ (w :: rest).map (·.id) := by
+    have hwNotAcc : (!acc.contains w.1.id) = true := hwAnd.1
+    have hwInStep : w.1.id ∈ acc ++ (w :: rest).map (fun entry => entry.1.id) := by
       apply List.mem_append_right
       exact List.mem_cons_self
-    have hwInStepBool : (acc ++ (w :: rest).map (·.id)).contains w.id = true :=
+    have hwInStepBool : (acc ++ (w :: rest).map (fun entry => entry.1.id)).contains w.1.id = true :=
       List.elem_eq_true_of_mem hwInStep
     unfold untaintedCount
     apply length_filter_lt_of_imp_and_witness log
-      (fun p => !(acc ++ (w :: rest).map (·.id)).contains p.id)
+      (fun p => !(acc ++ (w :: rest).map (fun entry => entry.1.id)).contains p.id)
       (fun p => !acc.contains p.id)
     · intro x _ hx
       cases hc : acc.contains x.id
       · rfl
       · have hMemAcc : x.id ∈ acc := List.mem_of_elem_eq_true hc
-        have hMemApp : x.id ∈ acc ++ (w :: rest).map (·.id) := List.mem_append_left _ hMemAcc
-        have hAppTrue : (acc ++ (w :: rest).map (·.id)).contains x.id = true :=
+        have hMemApp : x.id ∈ acc ++ (w :: rest).map (fun entry => entry.1.id) :=
+          List.mem_append_left _ hMemAcc
+        have hAppTrue : (acc ++ (w :: rest).map (fun entry => entry.1.id)).contains x.id = true :=
           List.elem_eq_true_of_mem hMemApp
         rw [hAppTrue] at hx
         cases hx
@@ -438,14 +723,15 @@ theorem taintClosure_fixed_point (log : List SignedPatch) (badActor : ActorID) :
   exact List.length_filter_le _ _
 
 /--
-  Theorem 17 (Transitive Taint-Closure Completeness):
-  For EVERY patch `p ∈ log`, if `p` depends on any tainted parent, tainted superposition
-  variant, or reads any node written by a tainted patch, then `p` is GUARANTEED to be in
-  `taintClosure log badActor` (zero tainted patches can ever escape into `clean`!).
+  Theorem 17 (Order-Sensitive Transitive Taint-Closure Completeness):
+  For EVERY indexed patch `(p, idx) ∈ log.zipIdx`, if `p` depends on any tainted parent,
+  tainted superseded patch, or references (via `readDeps`, `assumes`, same-node mutations,
+  or outgoing edges) any node written by a prior (`i < idx`) tainted patch, then `p` is
+  GUARANTEED to be in `taintClosure log badActor`.
 -/
 theorem taintClosure_closed_under_deps (log : List SignedPatch) (badActor : ActorID)
-    (p : SignedPatch) (hIn : p ∈ log)
-    (hDep : patchDependsOnTaint log (taintClosure log badActor) p = true) :
+    (p : SignedPatch) (idx : Nat) (hIn : (p, idx) ∈ log.zipIdx)
+    (hDep : patchDependsOnTaintAt log (taintClosure log badActor) idx p = true) :
     p.id ∈ taintClosure log badActor := by
   by_cases hMem : (taintClosure log badActor).contains p.id = true
   · exact List.mem_of_elem_eq_true hMem
@@ -455,11 +741,54 @@ theorem taintClosure_closed_under_deps (log : List SignedPatch) (badActor : Acto
       unfold taintStep
       apply List.mem_append_right
       rw [List.mem_map]
-      refine ⟨p, ?_, rfl⟩
+      refine ⟨(p, idx), ?_, rfl⟩
       rw [List.mem_filter]
       exact ⟨hIn, by rw [hFalse, hDep]; rfl⟩
     rw [hFix] at hInNew
     exact hInNew
+
+/-- Corollary: a patch referencing a prior tainted node via an outgoing edge is guaranteed tainted. -/
+theorem taintClosure_closed_under_edges (log : List SignedPatch) (badActor : ActorID)
+    (p : SignedPatch) (idx : Nat) (op : GraphOp) (e : Edge)
+    (hIn : (p, idx) ∈ log.zipIdx)
+    (hOp : op ∈ p.mutates)
+    (hEdge : e ∈ opEdges op)
+    (hPrior : e.to ∈ priorTaintedNodes log (taintClosure log badActor) idx) :
+    p.id ∈ taintClosure log badActor := by
+  apply taintClosure_closed_under_deps log badActor p idx hIn
+  unfold patchDependsOnTaintAt
+  have hRef : e.to ∈ patchReferencedNodes p := by
+    unfold patchReferencedNodes
+    apply List.mem_append_right
+    rw [List.mem_map]
+    refine ⟨e, ?_, rfl⟩
+    rw [List.mem_flatMap]
+    exact ⟨op, hOp, hEdge⟩
+  simp only [Bool.or_eq_true, List.any_eq_true, List.contains_eq_mem, decide_eq_true_eq]
+  exact Or.inr ⟨e.to, hRef, hPrior⟩
+
+/-- Corollary: a patch assuming a prior tainted node is guaranteed tainted. -/
+theorem taintClosure_closed_under_assumes (log : List SignedPatch) (badActor : ActorID)
+    (p : SignedPatch) (idx : Nat) (nid : NodeID)
+    (hIn : (p, idx) ∈ log.zipIdx)
+    (hAss : nid ∈ p.assumes)
+    (hPrior : nid ∈ priorTaintedNodes log (taintClosure log badActor) idx) :
+    p.id ∈ taintClosure log badActor := by
+  apply taintClosure_closed_under_deps log badActor p idx hIn
+  unfold patchDependsOnTaintAt
+  have hRef : nid ∈ patchReferencedNodes p := by
+    unfold patchReferencedNodes
+    apply List.mem_append_left
+    apply List.mem_append_left
+    exact List.mem_append_right _ hAss
+  simp only [Bool.or_eq_true, List.any_eq_true, List.contains_eq_mem, decide_eq_true_eq]
+  exact Or.inr ⟨nid, hRef, hPrior⟩
+
+/-- Order sensitivity: at index 0, `priorTaintedNodes` is empty, so later malicious patches
+    cannot retroactively taint an earlier node-only edit through node references. -/
+theorem priorTaintedNodes_zero_empty (log : List SignedPatch) (taintedIds : List PatchID) :
+    priorTaintedNodes log taintedIds 0 = [] := by
+  simp [priorTaintedNodes]
 
 -- ============================================================================
 -- Issue #10: Short-Lived ML-DSA-87 Certificate TTL & Revocation Gate

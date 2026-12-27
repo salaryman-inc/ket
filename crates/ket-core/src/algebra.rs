@@ -44,16 +44,26 @@ pub fn classify_op_pair(op1: &GraphOp, op2: &GraphOp) -> PairRelation {
         | (_, GraphOp::AddNode { .. } | GraphOp::RemoveNode { .. } | GraphOp::SetProjection { .. }) => {
             PairRelation::StructuralConflict
         }
-        (GraphOp::RenameSymbol { new_name: a, .. }, GraphOp::RenameSymbol { new_name: b, .. })
-        | (
+        (GraphOp::RenameSymbol { new_name: a, .. }, GraphOp::RenameSymbol { new_name: b, .. }) => {
+            if a == b {
+                PairRelation::Commutes
+            } else {
+                PairRelation::StructuralConflict
+            }
+        }
+        (
             GraphOp::MoveNode {
-                target_module: a, ..
+                target_module: a,
+                target_file_path: fp_a,
+                ..
             },
             GraphOp::MoveNode {
-                target_module: b, ..
+                target_module: b,
+                target_file_path: fp_b,
+                ..
             },
         ) => {
-            if a == b {
+            if a == b && fp_a == fp_b {
                 PairRelation::Commutes
             } else {
                 PairRelation::StructuralConflict

@@ -1746,19 +1746,16 @@ impl SemanticGraph {
             GraphOp::MoveNode {
                 node_id,
                 target_module,
+                target_file_path,
             } => {
                 let kh = MerkleNodeMap::<SemanticNode>::key_hash(node_id);
                 let old = self
                     .nodes
                     .get_arc_with_hash(node_id, &kh)
                     .ok_or_else(|| format!("MoveNode on missing node {node_id}"))?;
-                let target_file_path = self
-                    .get_nodes_by_module(target_module)
-                    .into_iter()
-                    .find_map(|n| n.file_path.clone());
                 let mut node = (*old).clone();
                 node.module.clone_from(target_module);
-                node.file_path = target_file_path;
+                node.file_path.clone_from(target_file_path);
                 if old.module != node.module {
                     set_remove(&mut self.by_module, &old.module, node_id);
                     set_insert(&mut self.by_module, &node.module, node_id);

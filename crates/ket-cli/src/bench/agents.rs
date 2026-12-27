@@ -195,6 +195,7 @@ fn swarm(report: &mut Report<'_>, n: usize, system: System) -> Result<()> {
                     GraphOp::MoveNode {
                         node_id: format!("f{i}"),
                         target_module: "helpers".into(),
+                        target_file_path: None,
                     },
                     format!("helpers::f{i}"),
                     i,

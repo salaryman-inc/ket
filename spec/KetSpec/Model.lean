@@ -32,6 +32,7 @@ structure Contract where
 structure SemanticNode where
   id : NodeID
   projection : String := ""
+  filePath : Option String := none
   moduleName : ModuleName
   name : String
   contract : Contract
@@ -95,10 +96,10 @@ inductive GraphOp where
   | mutateBody (nodeId : NodeID) (newBody : String) (newEdges : List Edge)
   | changeContract (nodeId : NodeID) (newContract : Contract) (newBody : String) (newEdges : List Edge)
   | renameSymbol (nodeId : NodeID) (newName : String)
-  | moveNode (nodeId : NodeID) (targetModule : ModuleName)
+  | moveNode (nodeId : NodeID) (targetModule : ModuleName) (targetFilePath : Option String := none)
   | resolveSuperposition (nodeId : NodeID) (unifiedContract : Contract) (unifiedBody : String)
       (unifiedEdges : List Edge) (supersedes : List PatchID)
-  | setProjection (nodeId : NodeID) (projection : String)
+  | setProjection (nodeId : NodeID) (projection : String) (filePath : Option String := none)
   deriving DecidableEq, Repr, BEq
 
 def opTargetNodeId : GraphOp → NodeID
@@ -107,9 +108,9 @@ def opTargetNodeId : GraphOp → NodeID
   | .mutateBody id _ _ => id
   | .changeContract id _ _ _ => id
   | .renameSymbol id _ => id
-  | .moveNode id _ => id
+  | .moveNode id _ _ => id
   | .resolveSuperposition id _ _ _ _ => id
-  | .setProjection id _ => id
+  | .setProjection id _ _ => id
 
 inductive PairRelation where
   | commutes
@@ -150,6 +151,9 @@ structure SignedPatch where
   mutates : List GraphOp
   removedWitnesses : List WitnessID
   coSigned : Bool
+  witnesses : List WitnessID := []
+  touchedTargets : List String := []
+  assumes : List NodeID := []
   deriving DecidableEq, Repr, BEq
 
 end KetSpec

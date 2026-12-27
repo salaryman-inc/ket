@@ -4,15 +4,19 @@ open KetSpec
 
 /--
   Executable Conformance Oracle (`spec-oracle`):
-  Exposes the machine-checked Lean 4 kernel as a fast native CLI so the TypeScript
+  Exposes the machine-checked Lean 4 kernel as a fast native CLI so the Rust
   runtime can differentially verify its decisions against the formal specification!
 -/
 
-private def parseOp (tag nodeId arg1 arg2 : String) : Except String GraphOp :=
+private def parseOptField (s : String) : Option String :=
+  if s == "" || s == "_" then none else some s
+
+private def parseOp (tag nodeId arg1 arg2 : String) (arg3 : String := "_") : Except String GraphOp :=
   match tag with
   | "AddNode" =>
     .ok (.addNode {
       id := nodeId,
+      filePath := parseOptField arg3,
       moduleName := arg1,
       name := arg2,
       contract := { signature := "", behaviorTags := [] },
@@ -24,8 +28,8 @@ private def parseOp (tag nodeId arg1 arg2 : String) : Except String GraphOp :=
   | "ChangeContract" =>
     .ok (.changeContract nodeId { signature := arg1, behaviorTags := [] } arg2 [])
   | "RenameSymbol" => .ok (.renameSymbol nodeId arg1)
-  | "MoveNode" => .ok (.moveNode nodeId arg1)
-  | "SetProjection" => .ok (.setProjection nodeId arg1)
+  | "MoveNode" => .ok (.moveNode nodeId arg1 (parseOptField arg2))
+  | "SetProjection" => .ok (.setProjection nodeId arg1 (parseOptField arg2))
   | "ResolveSuperposition" =>
     .ok (.resolveSuperposition nodeId { signature := arg1, behaviorTags := [] } arg2 [] [])
   | other => .error s!"Unknown op tag: {other}"
@@ -41,6 +45,49 @@ private def formatAuth : AuthDecision → String
   | .deniedEscalationRequired r => s!"denied_escalation:{r}"
   | .deniedProtectedWitness w => s!"denied_protected_witness:{w}"
 
+private def splitCsv (s : String) : List String :=
+  if s == "" then [] else s.splitOn ","
+
+private def splitSemi (s : String) : List String :=
+  if s == "" then [] else s.splitOn ";"
+
+private def parseExcisePatch (row : String) : Option SignedPatch :=
+  let mkPatch (pid actor parS supS readS writeS edgeS assumeS : String) : SignedPatch :=
+    let sups := splitCsv supS
+    let edges : List Edge := (splitCsv edgeS).map (fun toId => { to := toId, kind := .calls })
+    let writes := splitCsv writeS
+    let muts : List GraphOp :=
+      if !sups.isEmpty then
+        match writes with
+        | first :: rest =>
+          (.resolveSuperposition first { signature := "", behaviorTags := [] } "" edges sups) ::
+          rest.map (fun nid => .mutateBody nid "" [])
+        | [] =>
+          [.resolveSuperposition pid { signature := "", behaviorTags := [] } "" edges sups]
+      else
+        match writes with
+        | first :: rest =>
+          (.mutateBody first "" edges) :: rest.map (fun nid => .mutateBody nid "" [])
+        | [] =>
+          if edges.isEmpty then [] else [.mutateBody pid "" edges]
+    {
+      id := pid,
+      principal := { actorId := actor, actorType := .agent, delegatedBy := "op" },
+      parents := splitCsv parS,
+      supersedes := [],
+      readDeps := splitCsv readS,
+      mutates := muts,
+      removedWitnesses := [],
+      coSigned := false,
+      assumes := splitCsv assumeS
+    }
+  match row.splitOn ":" with
+  | [pid, actor, parS, supS, readS, writeS] =>
+    some (mkPatch pid actor parS supS readS writeS "" "")
+  | [pid, actor, parS, supS, readS, writeS, edgeS, assumeS] =>
+    some (mkPatch pid actor parS supS readS writeS edgeS assumeS)
+  | _ => none
+
 private def handleBatchLine (line : String) : String :=
   let parts := line.splitOn "|"
   match parts with
@@ -50,12 +97,22 @@ private def handleBatchLine (line : String) : String :=
     | .error e, _ => s!"ERROR:{e}"
     | _, .error e => s!"ERROR:{e}"
   | ["apply-seq", baseCsv, opsCsv, queryIdsCsv] =>
-    let splitSemi (s : String) : List String := if s == "" then [] else s.splitOn ";"
     let baseNodes : List SemanticNode := (splitSemi baseCsv).filterMap (fun row =>
       match row.splitOn "," with
       | [nid, m, nm, sig, body] =>
         some {
           id := nid,
+          filePath := none,
+          moduleName := m,
+          name := nm,
+          contract := { signature := sig, behaviorTags := [] },
+          body := body,
+          edges := []
+        }
+      | [nid, m, nm, sig, body, fp] =>
+        some {
+          id := nid,
+          filePath := parseOptField fp,
           moduleName := m,
           name := nm,
           contract := { signature := sig, behaviorTags := [] },
@@ -69,32 +126,34 @@ private def handleBatchLine (line : String) : String :=
         match parseOp tag nid a1 a2 with
         | .ok op => some op
         | .error _ => none
+      | [tag, nid, a1, a2, a3] =>
+        match parseOp tag nid a1 a2 a3 with
+        | .ok op => some op
+        | .error _ => none
       | _ => none)
     let finalG := applyOps (SemanticGraph.ofList baseNodes) ops
-    let qids := if queryIdsCsv == "" then [] else queryIdsCsv.splitOn ","
+    let qids := splitCsv queryIdsCsv
     let rendered := qids.map (fun id =>
       match finalG.nodes id with
       | none => s!"{id}=NONE"
-      | some n => s!"{id}={n.moduleName}/{n.name}/{n.contract.signature}/{n.body}")
+      | some n =>
+        let fpStr := n.filePath.getD "_"
+        s!"{id}={n.moduleName}/{n.name}/{n.contract.signature}/{n.body}/{fpStr}")
     String.intercalate ";" rendered
   | ["dag-ancestor", dagSpec, anc, start] =>
-    let splitSemi (s : String) : List String := if s == "" then [] else s.splitOn ";"
-    let splitComma (s : String) : List String := if s == "" then [] else s.splitOn ","
     let dag : List (PatchID × List PatchID) := (splitSemi dagSpec).filterMap (fun row =>
       match row.splitOn ":" with
       | [pid] => some (pid, [])
-      | [pid, pars] => some (pid, splitComma pars)
+      | [pid, pars] => some (pid, splitCsv pars)
       | _ => none)
     toString (isDagAncestor dag anc start)
   | [cmd, allowedCsv, allowNet, allowDb, protCsv, targetNode, hasNet, hasDb, removedW, coSigned] =>
     if cmd != "authorize" && cmd != "authorize-resolution" then "unknown" else
-    let allowedNodes := if allowedCsv == "" then [] else allowedCsv.splitOn ","
-    let protW := if protCsv == "" then [] else protCsv.splitOn ","
     let policy : CapabilityPolicy := {
-      allowedNodes := allowedNodes,
+      allowedNodes := splitCsv allowedCsv,
       allowNewNetworkEffect := allowNet == "true",
       allowNewDbEffect := allowDb == "true",
-      protectedWitnesses := protW
+      protectedWitnesses := splitCsv protCsv
     }
     let edges : List Edge :=
       (if hasNet == "true" then [{ to := "ext_net", kind := .effect_net }] else []) ++
@@ -108,31 +167,115 @@ private def handleBatchLine (line : String) : String :=
       mutates := if cmd == "authorize-resolution" then
           [.resolveSuperposition targetNode { signature := "sig", behaviorTags := [] } "body" edges ["a", "b"]]
         else [.mutateBody targetNode "body" edges],
-      removedWitnesses := if removedW == "" then [] else removedW.splitOn ",",
+      removedWitnesses := splitCsv removedW,
       coSigned := coSigned == "true"
     }
     formatAuth (authorizePatch policy patch)
+  | [cmd, allowedCsv, allowNet, allowDb, protCsv, targetNode, hasNet, hasDb, removedW, coSigned, extraProtCsv, touchedCsv] =>
+    if cmd != "authorize" && cmd != "authorize-resolution" then "unknown" else
+    let policy : CapabilityPolicy := {
+      allowedNodes := splitCsv allowedCsv,
+      allowNewNetworkEffect := allowNet == "true",
+      allowNewDbEffect := allowDb == "true",
+      protectedWitnesses := splitCsv protCsv
+    }
+    let edges : List Edge :=
+      (if hasNet == "true" then [{ to := "ext_net", kind := .effect_net }] else []) ++
+      (if hasDb == "true" then [{ to := "ext_db", kind := .effect_db }] else [])
+    let patch : SignedPatch := {
+      id := "p_fuzz",
+      principal := { actorId := "agent", actorType := .agent, delegatedBy := "operator" },
+      parents := [],
+      supersedes := [],
+      readDeps := [],
+      mutates := if cmd == "authorize-resolution" then
+          [.resolveSuperposition targetNode { signature := "sig", behaviorTags := [] } "body" edges ["a", "b"]]
+        else [.mutateBody targetNode "body" edges],
+      removedWitnesses := splitCsv removedW,
+      coSigned := coSigned == "true"
+    }
+    formatAuth (authorizePatchWithContext policy patch (splitCsv extraProtCsv) (splitCsv touchedCsv))
+  | ["authorize-cosigner", authorAllowed, authorNet, authorDb, authorProt, authorAllowProtEdits,
+      authorReqApp, cosignerAllowed, cosigEff, cosigWit, cosigPrev, cosigEnvs,
+      authorId, cosignerId, targetNode, hasNet, hasDb, removedW, targetEnv, envReqApp,
+      extraProtCsv, touchedCsv] =>
+    let authorPol : CapabilityPolicy := {
+      allowedNodes := splitCsv authorAllowed,
+      allowNewNetworkEffect := authorNet == "true",
+      allowNewDbEffect := authorDb == "true",
+      protectedWitnesses := splitCsv authorProt,
+      allowProtectedWitnessEdits := authorAllowProtEdits == "true"
+    }
+    let cosignerPol : CapabilityPolicy := {
+      allowedNodes := splitCsv cosignerAllowed,
+      allowNewNetworkEffect := false,
+      allowNewDbEffect := false,
+      protectedWitnesses := [],
+      canApproveEffects := cosigEff == "true",
+      canApproveProtectedWitnesses := cosigWit == "true",
+      canApprovePreviews := cosigPrev == "true",
+      canApproveEnvs := splitCsv cosigEnvs
+    }
+    let edges : List Edge :=
+      (if hasNet == "true" then [{ to := "ext_net", kind := .effect_net }] else []) ++
+      (if hasDb == "true" then [{ to := "ext_db", kind := .effect_db }] else [])
+    let patch : SignedPatch := {
+      id := "p_cosign",
+      principal := { actorId := authorId, actorType := .agent, delegatedBy := "operator" },
+      parents := [],
+      supersedes := [],
+      readDeps := [],
+      mutates := [.mutateBody targetNode "body" edges],
+      removedWitnesses := splitCsv removedW,
+      coSigned := false
+    }
+    toString (authorizeCosignerWithContext
+      authorPol cosignerPol (authorReqApp == "true") patch cosignerId
+      targetEnv (envReqApp == "true") (splitCsv extraProtCsv) (splitCsv touchedCsv))
   | ["excise", badActor, entriesCsv] =>
-    -- Each entry: id;actor;parentsCsv;supersedesCsv;readsCsv;writesCsv
-    let rawEntries := if entriesCsv == "" then [] else entriesCsv.splitOn ";"
-    let splitComma (s : String) : List String := if s == "" then [] else s.splitOn ","
-    let log : List SignedPatch := rawEntries.filterMap (fun row =>
-      match row.splitOn ":" with
-      | [pid, actor, parS, supS, readS, writeS] =>
-        some {
-          id := pid,
-          principal := { actorId := actor, actorType := .agent, delegatedBy := "op" },
-          parents := splitComma parS,
-          supersedes := splitComma supS,
-          readDeps := splitComma readS,
-          mutates := (splitComma writeS).map (fun nid => .mutateBody nid "" []),
-          removedWitnesses := [],
-          coSigned := false
-        }
-      | _ => none)
+    let log : List SignedPatch := (splitSemi entriesCsv).filterMap parseExcisePatch
     let part := partitionForExcision log badActor
     let joinIds (ps : List SignedPatch) := String.intercalate "," (ps.map (·.id))
     s!"{joinIds part.malicious}|{joinIds part.tainted}|{joinIds part.clean}"
+  | ["finality-probe", settledCsv, tentativeSpec, probeId, failureWitness] =>
+    let mkSimple (pid actor : String) (reqs : List PatchID) : SignedPatch := {
+      id := pid,
+      principal := { actorId := actor, actorType := .agent, delegatedBy := "op" },
+      parents := reqs,
+      supersedes := [],
+      readDeps := [],
+      mutates := [],
+      removedWitnesses := [],
+      coSigned := false
+    }
+    let settled : List SignedPatch := (splitCsv settledCsv).map (fun pid => mkSimple pid "op" [])
+    let tentative : List SignedPatch := (splitSemi tentativeSpec).filterMap (fun row =>
+      match row.splitOn ":" with
+      | [pid, reqsS] => some (mkSimple pid "agent" (splitCsv reqsS))
+      | [pid] => some (mkSimple pid "agent" [])
+      | _ => none)
+    let st : FinalityState := {
+      settled := settled,
+      tentative := tentative,
+      crystallizedWitnesses := []
+    }
+    let canReplay (kept : List SignedPatch) (p : SignedPatch) : Bool :=
+      p.parents.all (fun req => kept.any (fun q => q.id == req))
+    let failure : Option WitnessID := parseOptField failureWitness
+    let next := finishProbeCascade canReplay st probeId failure
+    let joinIds (ps : List SignedPatch) := String.intercalate "," (ps.map (·.id))
+    s!"{joinIds next.settled}|{joinIds next.tentative}|{String.intercalate "," next.crystallizedWitnesses}"
+  | ["finality-excise-actor", badActor, settledSpec, tentativeSpec] =>
+    let settled : List SignedPatch := (splitSemi settledSpec).filterMap parseExcisePatch
+    let tentative : List SignedPatch := (splitSemi tentativeSpec).filterMap parseExcisePatch
+    let st : FinalityState := {
+      settled := settled,
+      tentative := tentative,
+      crystallizedWitnesses := []
+    }
+    let next := exciseActorFromFinality st badActor
+    let joinIds (ps : List SignedPatch) := String.intercalate "," (ps.map (·.id))
+    s!"{joinIds next.settled}|{joinIds next.tentative}"
   | ["migration", eventKind, statusTag, srcHash, arg1, arg2] =>
     let initStatus : MigrationStatus :=
       match statusTag with
@@ -165,14 +308,12 @@ private def handleBatchLine (line : String) : String :=
     | .stale h1 h2 => s!"stale:{h1}->{h2}"
     | .cutover => "cutover"
   | ["pull-check", allowNet, rootsCsv, nodesSpec] =>
-    -- nodesSpec: id:dep1,dep2:hasNet;id2::false
-    let splitComma (s : String) : List String := if s == "" then [] else s.splitOn ","
-    let roots := splitComma rootsCsv
+    let roots := splitCsv rootsCsv
     let upstream : List SemanticNode :=
-      (if nodesSpec == "" then [] else nodesSpec.splitOn ";").filterMap (fun row =>
+      (splitSemi nodesSpec).filterMap (fun row =>
         match row.splitOn ":" with
         | [nid, depsS, hasNetS] =>
-          let callEdges := (splitComma depsS).map (fun d => { to := d, kind := .calls })
+          let callEdges := (splitCsv depsS).map (fun d => { to := d, kind := .calls })
           let netEdge := if hasNetS == "true" then [{ to := "ext_net", kind := .effect_net }] else []
           some {
             id := nid,
@@ -188,7 +329,6 @@ private def handleBatchLine (line : String) : String :=
     let pulledNames := String.intercalate "," (pulled.map (·.id))
     s!"{allowed}|{pulledNames}"
   | ["cert-check", issuersCsv, revokedCsv, nowS, certId, actorId, issuerId, nbS, naS] =>
-    let splitComma (s : String) : List String := if s == "" then [] else s.splitOn ","
     let now := nowS.toNat?.getD 0
     let nb := nbS.toNat?.getD 0
     let na := naS.toNat?.getD 0
@@ -199,7 +339,7 @@ private def handleBatchLine (line : String) : String :=
       notBefore := nb,
       notAfter := na
     }
-    match verifyCertGate (splitComma issuersCsv) (splitComma revokedCsv) now cert with
+    match verifyCertGate (splitCsv issuersCsv) (splitCsv revokedCsv) now cert with
     | .valid => "valid"
     | .deniedUntrustedIssuer i => s!"denied_untrusted_issuer:{i}"
     | .deniedRevoked c => s!"denied_revoked:{c}"
@@ -231,7 +371,6 @@ def main (args : List String) : IO UInt32 := do
       return 1
 
   | ["demo-security"] =>
-    -- Demonstrate proven Capability Gate + Taint Excision directly from Lean 4 kernel
     let policy : CapabilityPolicy := {
       allowedNodes := ["fn_quoteWithVipDiscount", "fn_calculateFee"],
       allowNewNetworkEffect := false,

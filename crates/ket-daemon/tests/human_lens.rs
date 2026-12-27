@@ -253,7 +253,7 @@ fn move_to_new_module_retains_identity_edges_and_updates_projected_imports() {
     .unwrap();
     assert_eq!(land(&mut ws, &lens), ["m.ts", "new.ts"]);
     assert!(
-        matches!(&ws.log.entries[0].patch.mutates[..],[GraphOp::MoveNode{node_id,target_module}] if node_id=="fn_m_a" && target_module=="new")
+        matches!(&ws.log.entries[0].patch.mutates[..],[GraphOp::MoveNode{node_id,target_module,target_file_path}] if node_id=="fn_m_a" && target_module=="new" && target_file_path.as_deref()==Some("new.ts"))
     );
     assert_eq!(ws.repo.graph.get_node("fn_m_a").unwrap().module, "new");
     assert_eq!(

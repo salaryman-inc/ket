@@ -83,6 +83,9 @@ impl KetWorkspaceServer {
     /// Rebuild the current view from the latest log, never from a saved copy
     /// of the pre-probe frontier. Ordinary parent links include unrelated work.
     fn rollback_probe(&mut self, id: &str, failure: &ProbeFailure) -> Result<(), String> {
+        if !self.tentative(id) {
+            return Err(format!("Refusing Loop-2 rollback of non-tentative patch {id}"));
+        }
         let mut rebuilt = KetRepo::new(self.genesis_graph.clone(), vec![]);
         let mut removed = vec![id.to_owned()];
         let entries: std::collections::BTreeMap<_, _> = self
@@ -123,8 +126,14 @@ impl KetWorkspaceServer {
         {
             return Err("Incomplete frontier history, refusing Loop-2 rollback".into());
         }
+        for pid in &removed {
+            if !self.tentative(pid) {
+                return Err(format!(
+                    "Refusing Loop-2 rollback of non-tentative patch {pid}"
+                ));
+            }
+        }
         for pid in removed {
-            self.excised_patch_ids.insert(pid.clone());
             let is_primary = pid == id;
             let message = if is_primary {
                 failure.reason.clone()
@@ -135,10 +144,11 @@ impl KetWorkspaceServer {
             };
             if failure.is_structured_probe {
                 let ce = is_primary.then(|| failure.counterexample.clone()).flatten();
-                self.finality.roll_back(&pid, &message, ce);
+                self.finality.roll_back_tentative(&pid, &message, ce)?;
             } else {
-                self.finality.excise(&pid, &message);
+                self.finality.excise_tentative(&pid, &message)?;
             }
+            self.excised_patch_ids.insert(pid);
         }
         rebuilt.pending_patches = std::mem::take(&mut self.repo.pending_patches);
         rebuilt.active_superpositions = std::mem::take(&mut self.repo.active_superpositions);
@@ -222,5 +232,143 @@ pub fn run_probe_worker(source: &Path, store: &Path) -> Result<(), String> {
             }
         }
         ws.publish_locked()?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ket_core::{CounterexampleTrace, FinalityState};
+    use serde_json::json;
+    use std::fs;
+
+    #[test]
+    fn rollback_probe_cascades_dependent_tentative_while_preserving_settled_and_independent() {
+        let src = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        fs::write(
+            src.path().join("m.py"),
+            "def settled_fn():\n    return 1\n\ndef unrelated_fn():\n    return 10\n",
+        )
+        .unwrap();
+
+        let mut ws = KetWorkspaceServer::new(
+            src.path(),
+            Some(store.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+        ws.ensure_agent("alice").unwrap();
+
+        let r0 = ws
+            .call_tool(
+                "ket_land",
+                &json!({
+                    "actorId": "alice",
+                    "module": "m",
+                    "symbol": "settled_fn",
+                    "code": "def settled_fn():\n    return 2\n"
+                }),
+            )
+            .unwrap();
+        assert_eq!(r0["ok"], true, "{r0}");
+        let p0 = ws.log.entries[0].patch.id.clone();
+        assert_eq!(ws.finality.records[&p0].state, FinalityState::Settled);
+
+        let r1 = ws
+            .call_tool(
+                "ket_land",
+                &json!({
+                    "actorId": "alice",
+                    "module": "m",
+                    "language": "py",
+                    "symbol": "ephemeral_fn",
+                    "code": "def ephemeral_fn():\n    return 100\n"
+                }),
+            )
+            .unwrap();
+        assert_eq!(r1["ok"], true, "{r1}");
+        let p1 = ws.log.entries[1].patch.id.clone();
+
+        let r2 = ws
+            .call_tool(
+                "ket_land",
+                &json!({
+                    "actorId": "alice",
+                    "module": "m",
+                    "language": "py",
+                    "symbol": "ephemeral_fn",
+                    "code": "def ephemeral_fn():\n    return 200\n"
+                }),
+            )
+            .unwrap();
+        assert_eq!(r2["ok"], true, "{r2}");
+        let p2 = ws.log.entries[2].patch.id.clone();
+        assert!(matches!(
+            ws.log.entries[1].patch.mutates.as_slice(),
+            [ket_core::GraphOp::AddNode { .. }]
+        ));
+        assert!(matches!(
+            ws.log.entries[2].patch.mutates.as_slice(),
+            [ket_core::GraphOp::MutateBody { .. }]
+        ));
+
+        let r3 = ws
+            .call_tool(
+                "ket_land",
+                &json!({
+                    "actorId": "alice",
+                    "module": "m",
+                    "symbol": "unrelated_fn",
+                    "code": "def unrelated_fn():\n    return 20\n"
+                }),
+            )
+            .unwrap();
+        assert_eq!(r3["ok"], true, "{r3}");
+        let p3 = ws.log.entries[3].patch.id.clone();
+
+        ws.finality.mark_tentative(&p1);
+        ws.finality.mark_tentative(&p2);
+        ws.finality.mark_tentative(&p3);
+
+        let failure = ProbeFailure {
+            probe_id: "ephemeral-fsm".to_string(),
+            reason: "invariant violated".to_string(),
+            is_structured_probe: true,
+            counterexample: Some(CounterexampleTrace {
+                runner_kind: "quint".to_string(),
+                probe_id: Some("ephemeral-fsm".to_string()),
+                property_name: Some("ephemeral_ok".to_string()),
+                seed: Some("7".to_string()),
+                minimal_input: Some("x = 1".to_string()),
+                shrunk: true,
+                steps: vec![],
+                invariant_violated: Some("x > 0".to_string()),
+                spec_file: None,
+                target_nodes: vec![],
+                replay_code: None,
+                raw_excerpt: None,
+            }),
+        };
+
+        assert!(ws.rollback_probe(&p0, &failure).is_err());
+        assert_eq!(ws.finality.records[&p0].state, FinalityState::Settled);
+
+        ws.rollback_probe(&p1, &failure).unwrap();
+
+        assert_eq!(ws.finality.records[&p0].state, FinalityState::Settled);
+        assert_eq!(ws.finality.records[&p1].state, FinalityState::RolledBack);
+        assert!(ws.finality.records[&p1].counterexample.is_some());
+        assert_eq!(ws.finality.records[&p2].state, FinalityState::RolledBack);
+        assert!(ws.finality.records[&p2].counterexample.is_none());
+        assert_eq!(ws.finality.records[&p3].state, FinalityState::Tentative);
+
+        assert!(ws.repo.graph.find_by_name("ephemeral_fn").is_empty());
+        assert!(ws.repo.graph.find_by_name("settled_fn")[0]
+            .body
+            .contains("return 2"));
+        assert!(ws.repo.graph.find_by_name("unrelated_fn")[0]
+            .body
+            .contains("return 20"));
     }
 }

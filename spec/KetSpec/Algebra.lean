@@ -18,29 +18,29 @@ def classifyOpPair (a b : GraphOp) : PairRelation :=
   else
     match a, b with
     | .removeNode _, .removeNode _ => .commutes
-    | .setProjection _ _, .renameSymbol _ _ | .renameSymbol _ _, .setProjection _ _
-    | .setProjection _ _, .mutateBody _ _ _ | .mutateBody _ _ _, .setProjection _ _
-    | .setProjection _ _, .changeContract _ _ _ _ | .changeContract _ _ _ _, .setProjection _ _
-    | .setProjection _ _, .resolveSuperposition _ _ _ _ _
-    | .resolveSuperposition _ _ _ _ _, .setProjection _ _ => .commutes
+    | .setProjection _ _ _, .renameSymbol _ _ | .renameSymbol _ _, .setProjection _ _ _
+    | .setProjection _ _ _, .mutateBody _ _ _ | .mutateBody _ _ _, .setProjection _ _ _
+    | .setProjection _ _ _, .changeContract _ _ _ _ | .changeContract _ _ _ _, .setProjection _ _ _
+    | .setProjection _ _ _, .resolveSuperposition _ _ _ _ _
+    | .resolveSuperposition _ _ _ _ _, .setProjection _ _ _ => .commutes
     | .renameSymbol _ n1, .renameSymbol _ n2 =>
       if n1 = n2 then .commutes else .structuralConflict
-    | .moveNode _ m1, .moveNode _ m2 =>
-      if m1 = m2 then .commutes else .structuralConflict
-    | .renameSymbol _ _, .moveNode _ _ => .commutes
-    | .moveNode _ _, .renameSymbol _ _ => .commutes
+    | .moveNode _ m1 fp1, .moveNode _ m2 fp2 =>
+      if m1 = m2 ∧ fp1 = fp2 then .commutes else .structuralConflict
+    | .renameSymbol _ _, .moveNode _ _ _ => .commutes
+    | .moveNode _ _ _, .renameSymbol _ _ => .commutes
     | .renameSymbol _ _, .mutateBody _ _ _ => .commutes
     | .mutateBody _ _ _, .renameSymbol _ _ => .commutes
     | .renameSymbol _ _, .changeContract _ _ _ _ => .commutes
     | .changeContract _ _ _ _, .renameSymbol _ _ => .commutes
     | .renameSymbol _ _, .resolveSuperposition _ _ _ _ _ => .commutes
     | .resolveSuperposition _ _ _ _ _, .renameSymbol _ _ => .commutes
-    | .moveNode _ _, .mutateBody _ _ _ => .commutes
-    | .mutateBody _ _ _, .moveNode _ _ => .commutes
-    | .moveNode _ _, .changeContract _ _ _ _ => .commutes
-    | .changeContract _ _ _ _, .moveNode _ _ => .commutes
-    | .moveNode _ _, .resolveSuperposition _ _ _ _ _ => .commutes
-    | .resolveSuperposition _ _ _ _ _, .moveNode _ _ => .commutes
+    | .moveNode _ _ _, .mutateBody _ _ _ => .commutes
+    | .mutateBody _ _ _, .moveNode _ _ _ => .commutes
+    | .moveNode _ _ _, .changeContract _ _ _ _ => .commutes
+    | .changeContract _ _ _ _, .moveNode _ _ _ => .commutes
+    | .moveNode _ _ _, .resolveSuperposition _ _ _ _ _ => .commutes
+    | .resolveSuperposition _ _ _ _ _, .moveNode _ _ _ => .commutes
     | .mutateBody _ _ _, .mutateBody _ _ _ => .superposition
     | .mutateBody _ _ _, .changeContract _ _ _ _ => .superposition
     | .mutateBody _ _ _, .resolveSuperposition _ _ _ _ _ => .superposition
@@ -77,11 +77,14 @@ theorem classifyOpPair_symm (a b : GraphOp) :
       · simp [h]
       · have h' : n2 ≠ n1 := fun e => h e.symm
         simp [h, h']
-    · rename_i _ m1 _ m2
-      by_cases h : m1 = m2
-      · simp [h]
-      · have h' : m2 ≠ m1 := fun e => h e.symm
-        simp [h, h']
+    · rename_i _ m1 fp1 _ m2 fp2
+      by_cases hm : m1 = m2
+      · by_cases hfp : fp1 = fp2
+        · simp [hm, hfp]
+        · have hfp' : fp2 ≠ fp1 := fun e => hfp e.symm
+          simp [hm, hfp, hfp']
+      · have hm' : m2 ≠ m1 := fun e => hm e.symm
+        simp [hm, hm']
 
 /-- Pure single-operation transition on a SemanticGraph. -/
 def applyOp (g : SemanticGraph) : GraphOp → SemanticGraph
@@ -89,9 +92,9 @@ def applyOp (g : SemanticGraph) : GraphOp → SemanticGraph
     g.set node.id (some node)
   | .removeNode id =>
     g.set id none
-  | .setProjection id p =>
+  | .setProjection id p fp =>
     match g.nodes id with
-    | some node => g.set id (some { node with projection := p })
+    | some node => g.set id (some { node with projection := p, filePath := fp })
     | none => g
   | .mutateBody id newBody newEdges =>
     match g.nodes id with
@@ -106,9 +109,9 @@ def applyOp (g : SemanticGraph) : GraphOp → SemanticGraph
     match g.nodes id with
     | some node => g.set id (some { node with name := newName })
     | none => g
-  | .moveNode id targetMod =>
+  | .moveNode id targetMod targetFp =>
     match g.nodes id with
-    | some node => g.set id (some { node with moduleName := targetMod })
+    | some node => g.set id (some { node with moduleName := targetMod, filePath := targetFp })
     | none => g
   | .resolveSuperposition id unifiedContract unifiedBody unifiedEdges _ =>
     match g.nodes id with
@@ -124,15 +127,15 @@ def applyOp (g : SemanticGraph) : GraphOp → SemanticGraph
 private def opNextVal (cur : Option SemanticNode) : GraphOp → Option SemanticNode
   | .addNode node => some node
   | .removeNode _ => none
-  | .setProjection _ p => cur.map (fun node => { node with projection := p })
+  | .setProjection _ p fp => cur.map (fun node => { node with projection := p, filePath := fp })
   | .mutateBody _ newBody newEdges =>
     cur.map (fun node => { node with body := newBody, edges := newEdges })
   | .changeContract _ newContract newBody newEdges =>
     cur.map (fun node => { node with contract := newContract, body := newBody, edges := newEdges })
   | .renameSymbol _ newName =>
     cur.map (fun node => { node with name := newName })
-  | .moveNode _ targetMod =>
-    cur.map (fun node => { node with moduleName := targetMod })
+  | .moveNode _ targetMod targetFp =>
+    cur.map (fun node => { node with moduleName := targetMod, filePath := targetFp })
   | .resolveSuperposition _ unifiedContract unifiedBody unifiedEdges _ =>
     cur.map (fun node => {
       node with
@@ -154,7 +157,7 @@ private theorem applyOp_eq_set (g : SemanticGraph) (op : GraphOp) :
   cases op with
   | addNode node => rfl
   | removeNode id => rfl
-  | setProjection id p =>
+  | setProjection id p fp =>
     simp only [applyOp, opTargetNodeId, opNextVal]
     cases h : g.nodes id with
     | none => simp [set_same_none g id h]
@@ -174,7 +177,7 @@ private theorem applyOp_eq_set (g : SemanticGraph) (op : GraphOp) :
     cases h : g.nodes id with
     | none => simp [set_same_none g id h]
     | some node => rfl
-  | moveNode id m =>
+  | moveNode id m fp =>
     simp only [applyOp, opTargetNodeId, opNextVal]
     cases h : g.nodes id with
     | none => simp [set_same_none g id h]
@@ -290,10 +293,12 @@ theorem applyOp_commutes (g : SemanticGraph) (a b : GraphOp)
       cases h : g.nodes _ with
       | none => simp [h]
       | some node => simp [SemanticGraph.get_set_same, set_set_same]
-    · -- moveNode + moveNode (same targetModule)
+    · -- moveNode + moveNode (same targetModule and targetFilePath)
       split at hcomm
       · rename_i hsame
-        subst hsame
+        rcases hsame with ⟨hm, hfp⟩
+        subst hm
+        subst hfp
         rfl
       · cases hcomm
     · -- moveNode + resolveSuperposition
@@ -316,6 +321,30 @@ theorem applyOp_commutes (g : SemanticGraph) (a b : GraphOp)
       cases h : g.nodes _ with
       | none => simp [h]
       | some node => simp [SemanticGraph.get_set_same, set_set_same]
+
+/-- Explicit confluence guarantee for purely local `MoveNode`: moving `n1` into `targetMod`
+    always commutes with updating projection or adding a distinct node `n2` in `targetMod`,
+    producing identical `filePath` and full `SemanticNode` state in both orders. -/
+theorem moveNode_commutes_with_distinct_setProjection (g : SemanticGraph)
+    (n1 n2 : NodeID) (targetMod : ModuleName) (targetFp : Option String)
+    (proj : String) (projFp : Option String) (hne : n1 ≠ n2) :
+    applyOp (applyOp g (.moveNode n1 targetMod targetFp)) (.setProjection n2 proj projFp) =
+    applyOp (applyOp g (.setProjection n2 proj projFp)) (.moveNode n1 targetMod targetFp) := by
+  apply applyOp_commutes
+  simp [classifyOpPair, opTargetNodeId, hne]
+
+theorem moveNode_commutes_with_distinct_addNode (g : SemanticGraph)
+    (n1 : NodeID) (targetMod : ModuleName) (targetFp : Option String)
+    (n2 : SemanticNode) (hne : n1 ≠ n2.id) :
+    applyOp (applyOp g (.moveNode n1 targetMod targetFp)) (.addNode n2) =
+    applyOp (applyOp g (.addNode n2)) (.moveNode n1 targetMod targetFp) := by
+  apply applyOp_commutes
+  simp [classifyOpPair, opTargetNodeId, hne]
+
+theorem moveNode_different_filePath_conflicts (id : NodeID) (m : ModuleName)
+    (fp1 fp2 : Option String) (hne : fp1 ≠ fp2) :
+    classifyOpPair (.moveNode id m fp1) (.moveNode id m fp2) = .structuralConflict := by
+  simp [classifyOpPair, opTargetNodeId, hne]
 
 /-- Two Superpositions represent the same unordered variant set. -/
 def sameVariantSet (s1 s2 : Superposition) : Prop :=

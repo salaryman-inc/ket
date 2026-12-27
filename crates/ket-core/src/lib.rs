@@ -360,19 +360,28 @@ mod tests {
                             new_name: nm.to_string(),
                         },
                     ),
-                    5 => (
-                        format!("MoveNode|{nid}|{m}|_"),
-                        GraphOp::MoveNode {
-                            node_id: nid.to_string(),
-                            target_module: m.to_string(),
-                        },
-                    ),
+                    5 => {
+                        let fp = if (rng() & 1) == 0 {
+                            None
+                        } else {
+                            Some(format!("{m}.ts"))
+                        };
+                        let fp_arg = fp.as_deref().unwrap_or("_");
+                        (
+                            format!("MoveNode|{nid}|{m}|{fp_arg}"),
+                            GraphOp::MoveNode {
+                                node_id: nid.to_string(),
+                                target_module: m.to_string(),
+                                target_file_path: fp,
+                            },
+                        )
+                    }
                     6 => (
-                        format!("SetProjection|{nid}|{nm}|_"),
+                        format!("SetProjection|{nid}|{nm}|{nm}.ts"),
                         GraphOp::SetProjection {
                             node_id: nid.to_string(),
                             projection: NodeProjection {
-                                file_path: Some(nm.to_string()),
+                                file_path: Some(format!("{nm}.ts")),
                                 ..NodeProjection::default()
                             },
                         },
@@ -548,21 +557,42 @@ mod tests {
                 unified_symbol_spans: None,
                 },
             };
+            let mv_fp = if (next_u64() & 1) == 0 {
+                None
+            } else {
+                Some(format!("{new_mod}_moved.ts"))
+            };
+            let mv_fp_spec = mv_fp.as_deref().unwrap_or("_");
+            let proj_fp = format!("{new_mod}_proj_{idx}.ts");
+            let add_fp = format!("{new_mod}_added_{idx}.ts");
             let write_spec = if write_tag == "MutateBody" {
                 format!("MutateBody,n1,{new_body},_")
             } else {
                 format!("{write_tag},n1,{new_sig},{new_body}")
             };
-            let base_csv = "n1,m1,init1,s0,b0;n2,m2,init2,s0,b0";
-            let ops_csv = format!(
-                "RenameSymbol,n1,{new_name},_;MoveNode,n1,{new_mod},_;{write_spec};MutateBody,n2,{new_body},_"
-            );
-            batch_lines.push(format!("apply-seq|{base_csv}|{ops_csv}|n1,n2"));
+            let base_csv = "n1,m1,init1,s0,b0,m1.ts;n2,m2,init2,s0,b0,m2.ts";
+            let ops_list = vec![
+                format!("RenameSymbol,n1,{new_name},_"),
+                format!("MoveNode,n1,{new_mod},{mv_fp_spec}"),
+                write_spec,
+                format!("MutateBody,n2,{new_body},_"),
+                format!("SetProjection,n2,proj,{proj_fp}"),
+                format!("AddNode,n3,{new_mod},extra_{idx},{add_fp}"),
+            ];
+            let ops_csv_fwd = ops_list.join(";");
+            let ops_csv_rev = ops_list.into_iter().rev().collect::<Vec<_>>().join(";");
+            batch_lines.push(format!("apply-seq|{base_csv}|{ops_csv_fwd}|n1,n2,n3"));
+            batch_lines.push(format!("apply-seq|{base_csv}|{ops_csv_rev}|n1,n2,n3"));
 
             let mut n1 = make_fn("n1", "m1", "init1", "b0");
             n1.contract.signature = "s0".to_string();
+            n1.file_path = Some("m1.ts".to_string());
             let mut n2 = make_fn("n2", "m2", "init2", "b0");
             n2.contract.signature = "s0".to_string();
+            n2.file_path = Some("m2.ts".to_string());
+            let mut n3 = make_fn("n3", new_mod, &format!("extra_{idx}"), "");
+            n3.contract.signature = String::new();
+            n3.file_path = Some(add_fp);
             let base = SemanticGraph::new([n1, n2]);
             let patches = vec![
                 make_patch(
@@ -579,6 +609,7 @@ mod tests {
                     vec![GraphOp::MoveNode {
                         node_id: "n1".to_string(),
                         target_module: new_mod.to_string(),
+                        target_file_path: mv_fp,
                     }],
                 ),
                 make_patch("p_wr", "c", vec![write_op]),
@@ -589,29 +620,81 @@ mod tests {
                         node_id: "n2".to_string(),
                         new_body: new_body.to_string(),
                         new_edges: vec![],
-                new_symbol_spans: None,
+                        new_symbol_spans: None,
                     }],
                 ),
+                make_patch(
+                    "p_proj",
+                    "e",
+                    vec![GraphOp::SetProjection {
+                        node_id: "n2".to_string(),
+                        projection: NodeProjection {
+                            file_path: Some(proj_fp),
+                            ..NodeProjection::default()
+                        },
+                    }],
+                ),
+                make_patch("p_add", "f", vec![GraphOp::AddNode { node: n3 }]),
             ];
+            let mut seq_fwd = base.clone();
+            for patch in &patches {
+                for op in &patch.mutates {
+                    seq_fwd.apply_op(op).unwrap();
+                }
+            }
+            let mut seq_rev = base.clone();
+            for patch in patches.iter().rev() {
+                for op in &patch.mutates {
+                    seq_rev.apply_op(op).unwrap();
+                }
+            }
             let fwd = apply_patch_set(&base, &patches);
             let rev_patches: Vec<CausalPatch> = patches.into_iter().rev().collect();
             let rev = apply_patch_set(&base, &rev_patches);
             assert!(fwd.structural_conflicts.is_empty());
             assert!(fwd.superpositions.is_empty());
+            assert_eq!(seq_fwd.merkle_root_hex(), seq_rev.merkle_root_hex());
             assert_eq!(fwd.graph.merkle_root_hex(), rev.graph.merkle_root_hex());
+            assert_eq!(seq_fwd.merkle_root_hex(), fwd.graph.merkle_root_hex());
             let render = |g: &SemanticGraph, id: &str| match g.get_node(id) {
                 None => format!("{id}=NONE"),
                 Some(n) => format!(
-                    "{id}={}/{}/{}/{}",
-                    n.module, n.name, n.contract.signature, n.body
+                    "{id}={}/{}/{}/{}/{}",
+                    n.module,
+                    n.name,
+                    n.contract.signature,
+                    n.body,
+                    n.file_path.as_deref().unwrap_or("_")
                 ),
             };
-            rust_answers.push(format!(
-                "{};{}",
+            let fwd_rendered = format!(
+                "{};{};{}",
                 render(&fwd.graph, "n1"),
-                render(&fwd.graph, "n2")
-            ));
+                render(&fwd.graph, "n2"),
+                render(&fwd.graph, "n3")
+            );
+            let rev_rendered = format!(
+                "{};{};{}",
+                render(&rev.graph, "n1"),
+                render(&rev.graph, "n2"),
+                render(&rev.graph, "n3")
+            );
+            assert_eq!(fwd_rendered, rev_rendered);
+            rust_answers.push(fwd_rendered);
+            rust_answers.push(rev_rendered);
         }
+
+        batch_lines.push("finality-probe|p0|p1:;p2:p1;p3:|p1|w_repro".to_string());
+        rust_answers.push("p0|p3|w_repro".to_string());
+        batch_lines.push("finality-probe|p0|p1:;p2:p1;p3:|p1|_".to_string());
+        rust_answers.push("p0,p1|p2,p3|".to_string());
+        batch_lines.push("finality-probe|p0|p1:;p2:p1;p3:|p0|w_stale".to_string());
+        rust_answers.push("p0|p1,p2,p3|".to_string());
+        batch_lines.push(
+            "finality-excise-actor|mallory|p0:alice::::fn_a::;p1:mallory::::fn_a::|p2:bob::::fn_b:fn_a:;p3:carol::::fn_c::"
+                .to_string(),
+        );
+        rust_answers.push("p0|p3".to_string());
 
         let mut child = Command::new(&oracle)
             .arg("batch-oracle")
@@ -635,7 +718,7 @@ mod tests {
             .filter(|l| !l.is_empty())
             .collect();
 
-        assert_eq!(lean_lines.len(), 600);
+        assert_eq!(lean_lines.len(), rust_answers.len());
         for (i, (r, l)) in rust_answers.iter().zip(lean_lines.iter()).enumerate() {
             assert_eq!(
                 r, l,
@@ -891,6 +974,7 @@ mod tests {
             vec![GraphOp::MoveNode {
                 node_id: "fn_a".to_string(),
                 target_module: "refunds".to_string(),
+                target_file_path: None,
             }],
         ));
         assert!(move_repo.solve(None).advanced_patch_ids.is_empty());
@@ -1850,6 +1934,7 @@ mod tests {
         g.apply_op(&GraphOp::MoveNode {
             node_id: "n2".to_string(),
             target_module: "m0".to_string(),
+            target_file_path: None,
         })
         .unwrap();
         g.apply_op(&GraphOp::SetProjection {
@@ -2468,5 +2553,126 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rendered_sig, "export function quote(x: number): number");
+    }
+
+    #[test]
+    fn move_node_commutes_with_distinct_set_projection_and_add_node_preserving_merkle_root() {
+        let mut n1 = make_fn("n1", "src_mod", "fn1", "return 1;");
+        n1.file_path = Some("src_mod.ts".to_string());
+        let mut n2 = make_fn("n2", "target_mod", "fn2", "return 2;");
+        n2.file_path = None;
+        let base = SemanticGraph::new([n1, n2]);
+
+        for target_file_path in [None, Some("explicit_target.ts".to_string())] {
+            let move_op = GraphOp::MoveNode {
+                node_id: "n1".to_string(),
+                target_module: "target_mod".to_string(),
+                target_file_path: target_file_path.clone(),
+            };
+            let proj_op = GraphOp::SetProjection {
+                node_id: "n2".to_string(),
+                projection: NodeProjection {
+                    file_path: Some("target_mod_custom.ts".to_string()),
+                    ..NodeProjection::default()
+                },
+            };
+            assert_eq!(classify_op_pair(&move_op, &proj_op), PairRelation::Commutes);
+
+            let mut ab = base.clone();
+            ab.apply_op(&move_op).unwrap();
+            ab.apply_op(&proj_op).unwrap();
+            let mut ba = base.clone();
+            ba.apply_op(&proj_op).unwrap();
+            ba.apply_op(&move_op).unwrap();
+            assert_eq!(ab.get_node("n1"), ba.get_node("n1"));
+            assert_eq!(ab.get_node("n2"), ba.get_node("n2"));
+            assert_eq!(ab.get_node("n1").unwrap().file_path, target_file_path);
+            assert_eq!(ab.merkle_root_hex(), ba.merkle_root_hex());
+
+            let p_mv = make_patch("p_mv", "a", vec![move_op.clone()]);
+            let p_proj = make_patch("p_proj", "b", vec![proj_op.clone()]);
+            let res_ab = apply_patch_set(&base, &[p_mv.clone(), p_proj.clone()]);
+            let res_ba = apply_patch_set(&base, &[p_proj, p_mv]);
+            assert!(res_ab.structural_conflicts.is_empty());
+            assert!(res_ba.structural_conflicts.is_empty());
+            assert_eq!(res_ab.graph.merkle_root_hex(), res_ba.graph.merkle_root_hex());
+            assert_eq!(res_ab.graph.merkle_root_hex(), ab.merkle_root_hex());
+
+            let mut added_node = make_fn("n3", "target_mod", "fn3", "return 3;");
+            added_node.file_path = Some("target_mod_added.ts".to_string());
+            let add_op = GraphOp::AddNode { node: added_node };
+            assert_eq!(classify_op_pair(&move_op, &add_op), PairRelation::Commutes);
+
+            let mut mv_then_add = base.clone();
+            mv_then_add.apply_op(&move_op).unwrap();
+            mv_then_add.apply_op(&add_op).unwrap();
+            let mut add_then_mv = base.clone();
+            add_then_mv.apply_op(&add_op).unwrap();
+            add_then_mv.apply_op(&move_op).unwrap();
+            assert_eq!(mv_then_add.get_node("n1"), add_then_mv.get_node("n1"));
+            assert_eq!(mv_then_add.get_node("n3"), add_then_mv.get_node("n3"));
+            assert_eq!(
+                mv_then_add.get_node("n1").unwrap().file_path,
+                target_file_path
+            );
+            assert_eq!(mv_then_add.merkle_root_hex(), add_then_mv.merkle_root_hex());
+        }
+
+        let mv_a = GraphOp::MoveNode {
+            node_id: "n1".to_string(),
+            target_module: "target_mod".to_string(),
+            target_file_path: Some("a.ts".to_string()),
+        };
+        let mv_b = GraphOp::MoveNode {
+            node_id: "n1".to_string(),
+            target_module: "target_mod".to_string(),
+            target_file_path: Some("b.ts".to_string()),
+        };
+        assert_eq!(
+            classify_op_pair(&mv_a, &mv_b),
+            PairRelation::StructuralConflict
+        );
+        assert_eq!(classify_op_pair(&mv_a, &mv_a), PairRelation::Commutes);
+
+        let legacy_move_json = r#"{"kind":"MoveNode","nodeId":"n1","targetModule":"target_mod"}"#;
+        let parsed: GraphOp = serde_json::from_str(legacy_move_json).unwrap();
+        assert_eq!(
+            parsed,
+            GraphOp::MoveNode {
+                node_id: "n1".to_string(),
+                target_module: "target_mod".to_string(),
+                target_file_path: None,
+            }
+        );
+        assert!(!serde_json::to_string(&parsed)
+            .unwrap()
+            .contains("targetFilePath"));
+    }
+
+    #[test]
+    fn finality_controller_enforces_settled_immunity_for_tentative_rollback_and_allows_compromised_excision() {
+        let mut fc = FinalityController::default();
+        fc.mark_tentative("p_settled");
+        fc.settle("p_settled");
+        fc.mark_tentative("p_tent_excise");
+        fc.mark_tentative("p_tent_rollback");
+
+        assert!(fc.excise_tentative("p_settled", "probe failed").is_err());
+        assert!(fc
+            .roll_back_tentative("p_settled", "probe failed", None)
+            .is_err());
+        assert_eq!(fc.records["p_settled"].state, FinalityState::Settled);
+
+        fc.excise_tentative("p_tent_excise", "probe failed").unwrap();
+        assert_eq!(fc.records["p_tent_excise"].state, FinalityState::Excised);
+        fc.roll_back_tentative("p_tent_rollback", "counterexample", None)
+            .unwrap();
+        assert_eq!(
+            fc.records["p_tent_rollback"].state,
+            FinalityState::RolledBack
+        );
+
+        fc.excise_compromised("p_settled", "compromised actor");
+        assert_eq!(fc.records["p_settled"].state, FinalityState::Excised);
     }
 }
