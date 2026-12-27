@@ -307,6 +307,14 @@ pub fn canonical_preview_approval_payload(slug: &str, approver_id: &str) -> Vec<
     format!("ket-preview-approve-v1:{slug}:{approver_id}").into_bytes()
 }
 
+pub fn canonical_promote_payload(slug: &str, to_env: &str, actor_id: &str) -> Vec<u8> {
+    format!("ket-promote-v1:{slug}:{to_env}:{actor_id}").into_bytes()
+}
+
+pub fn canonical_excise_payload(bad_actor_id: &str, requester_id: &str) -> Vec<u8> {
+    format!("ket-excise-v1:{bad_actor_id}:{requester_id}").into_bytes()
+}
+
 pub type CustomVerifierFn =
     Arc<dyn Fn(&SemanticGraph, &[Witness]) -> VerificationResult + Send + Sync>;
 

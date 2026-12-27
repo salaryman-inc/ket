@@ -8,7 +8,7 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{
     sse::{Event, KeepAlive},
-    Html, IntoResponse, Response, Sse,
+    IntoResponse, Response, Sse,
 };
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -152,24 +152,6 @@ async fn snapshot(State(state): State<Shared>) -> Json<Value> {
     Json(json!({"status":view.status,"envs":view.envs}))
 }
 
-async fn dashboard(State(state): State<Shared>) -> Html<String> {
-    let view = state.snapshot();
-    let frontier = &view.frontier;
-    let nodes = &view.status["nodeCount"];
-    let previews = view.envs["previews"].as_array().map_or(0, Vec::len);
-    Html(format!(
-        r#"<!doctype html><html><head><meta charset="utf-8">
-        <title>ket daemon</title></head>
-        <body style="font-family:system-ui;background:#0b0e14;color:#e6edf7;padding:24px">
-        <h1>ket Frontier Daemon</h1>
-        <p>Frontier: <strong>{frontier}</strong> | Nodes: <strong>{nodes}</strong> |
-        Previews: <strong>{previews}</strong></p>
-        <p>Endpoints: <code>POST /rpc</code>, <code>GET /api/snapshot</code>,
-        <code>POST /api/preview/deployment</code>, <code>GET /events</code></p>
-        </body></html>"#
-    ))
-}
-
 async fn events(State(state): State<Shared>) -> impl IntoResponse {
     let rx = state.events.subscribe();
     let initial = json!({"frontier":state.snapshot().frontier}).to_string();
@@ -196,13 +178,13 @@ async fn events(State(state): State<Shared>) -> impl IntoResponse {
 fn router(state: Shared, access: Arc<Access>) -> Router {
     Router::new()
         .merge(super::mcp::routes())
+        .merge(super::ui::routes())
         .route("/rpc", post(rpc))
         .route("/api/preview/deployment", post(webhook))
         .route("/api/lens/land", post(land))
         .route("/api/lens/sync", post(sync))
         .route("/api/snapshot", get(snapshot))
         .route("/events", get(events))
-        .route("/", get(dashboard))
         .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
         .layer(axum::Extension(access.clone()))
         .layer(middleware::from_fn_with_state(access, authorize))

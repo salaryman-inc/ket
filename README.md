@@ -100,7 +100,7 @@ curl -fsS -H "$auth" -H 'Content-Type: application/json' "$addr/rpc" \
 curl -fsSN -H "$auth" "$addr/events"
 ```
 
-The dashboard, snapshot, RPC, lens and event endpoints require the bearer token. During verification, `ket_read`, `ket_status`, `ket_explore`, `ket_envs` and the dashboard use the last committed snapshot. The event stream starts with `connected` and publishes `frontier` (a Frontier ID), `superposition` and `excision` updates. The daemon retains at most 128 updates in the broadcast buffer. Fetch a fresh snapshot on reconnect or a `reset` event, which reports the number of skipped updates.
+The dashboard (`GET /`), snapshot, UI API (`/api/ui/*`), RPC, lens and event endpoints require the bearer token. `GET /` serves the self-contained, zero-CDN **Interactive Local Web Review UI** with live SSE updates (`/events`), environment and `preview:<slug>` deployment views, side-by-side **Superposition Collapse** (with live non-mutating `ket_check`), a **Causal DAG & Audit Log** explorer (per-entry ML-DSA-87 verification badges, `ket_story` timelines, and causal taint preview), and a **Cryptographic Approval & Co-Sign** console for any independent authorized principal (human or permissioned agent). Every state-mutating UI action uses the prepare-sign-submit API (`/api/ui/prepare-resolve`, `/api/ui/prepare-approve`, `/api/ui/submit-signed`) and fails closed without an explicit client-side ML-DSA-87 signature — generate one locally with `ket sign --payload-b64 <payload>` without ever giving private keys to the daemon. During verification, `ket_read`, `ket_status`, `ket_explore`, `ket_envs` and the dashboard use the last committed snapshot. The event stream starts with `connected` and publishes `frontier` (a Frontier ID), `superposition` and `excision` updates. The daemon retains at most 128 updates in the broadcast buffer. Fetch a fresh snapshot on reconnect or a `reset` event, which reports the number of skipped updates.
 
 `ket land` signs each lens patch locally and submits it to the running daemon for verification and commit. `ket sync` asks the daemon for the current store revision and checks it under the workspace lock before projecting files locally. Use the same store root for both commands. A stale or unauthenticated submission fails without retrying the write. Inspect `ket log` after a lost response. Without a live daemon, both commands work directly on disk. The lifetime lock on `.ket/daemon.lock` lets the CLI ignore a descriptor left by a crashed process. The daemon also checks for external commits every half second.
 
@@ -175,6 +175,8 @@ Sync updates clean symbols in a locally edited file and leaves overlapping edits
 
 `ket watch` reports local saves and incoming Frontiers once per second. Add `--sync` to apply incoming changes automatically, `--interval-ms 2000` to change the polling interval, or `--once` for a single check. Watching never lands your edits.
 
+For live inline IDE awareness in **VS Code, Cursor, or any LSP editor**, run `ket lsp` (or the standalone `ket-lsp` binary) alongside `ket serve-http`. `ket-lsp` auto-discovers `.ket/daemon.json`, subscribes to `/events` over SSE for zero-polling push diagnostics (`textDocument/publishDiagnostics`) on active superpositions and causal/contract conflicts, provides `NodeId` + Frontier + provenance on hover, emits one-click `Open Superposition Diff` / `ket resolve` CodeLenses and CodeActions, and pushes `ket/status` updates (`Ket: F<n> | <k> conflicts`) for the status bar. See [editors/vscode/README.md](editors/vscode/README.md) for the VS Code / Cursor extension.
+
 ### Project tests and behavioral probes
 
 Ket discovers TypeScript and JavaScript `*.test` / `*.spec` files (including TSX), Python `test_*.py` / `*_test.py`, and Rust `#[test]` functions, including inline test modules. `ket_status` and `ket_explore` list `testWitnesses` with their target node IDs. Standalone test files are stored as assets to preserve fixture code and registration calls. Selection follows imported symbols, calls and their reverse dependencies on both sides of an edit. Unresolved names may select several matching symbols. Dynamic imports and generated tests can require a full-suite probe.
@@ -239,8 +241,10 @@ Legacy signatures over just the actor, module and code are rejected. Withdraw an
 | [crates/ket-core/](crates/ket-core/) | Semantic graph, Patch Algebra, Superpositions, Frontier Solver, Promotions/Previews & 600-trace Lean 4 oracle verifier |
 | [crates/ket-crypto/](crates/ket-crypto/) | `ML-DSA-87` (FIPS 204), `SHA-512` hash-chained log with tip attestations, capability gate, taint excision, short-lived cert TTL/CRL & persistent stateful **RFC 8554 / SP 800-208 LMS/HSS** release signing |
 | [crates/ket-lang/](crates/ket-lang/) | Pluggable lazy `LanguageRegistry`, `oxc_parser` TS/TSX + Next.js, Rust (`rustc`), Svelte SFC, Python & Tauri IPC bridge |
-| [crates/ket-daemon/](crates/ket-daemon/) | Shared HTTP/SSE/MCP daemon, 5-verb agent profile, preview deploy webhooks, durable `.ket/` store, IDE workspace loop & Git bridge |
+| [crates/ket-daemon/](crates/ket-daemon/) | Shared HTTP/SSE/MCP daemon, offline Interactive Web Review UI (`GET /`, `/api/ui/*`), 5-verb agent profile, preview deploy webhooks, durable `.ket/` store, IDE workspace loop & Git bridge |
+| [crates/ket-lsp/](crates/ket-lsp/) | Zero-`unsafe` JSON-RPC 2.0 Language Server (`ket lsp` / `ket-lsp`) with zero-polling SSE push diagnostics, hover provenance, CodeLens/CodeActions & `ket/status` |
 | [crates/ket-cli/](crates/ket-cli/) | Single static `ket` CLI binary |
+| [editors/vscode/](editors/vscode/) | VS Code & Cursor extension launching `ket lsp`, rendering Frontier status bar & opening Web Review UI superposition diffs |
 | [spec/KetSpec/](spec/KetSpec/) | Machine-checked Lean 4 formal specification (including per-patch finality proofs) & compiled oracle |
 | [sample-app/](sample-app/) | Sample TypeScript app for quick testing |
 

@@ -38,9 +38,9 @@ pub enum ActorRole {
     Ci,
 }
 
-pub(super) struct EffectivePolicy {
-    pub(super) policy: CapabilityPolicy,
-    pub(super) cert: Option<ShortLivedCert>,
+pub(crate) struct EffectivePolicy {
+    pub(crate) policy: CapabilityPolicy,
+    pub(crate) cert: Option<ShortLivedCert>,
 }
 
 fn allows(patterns: &[String], value: &str) -> bool {
@@ -456,7 +456,7 @@ impl KetWorkspaceServer {
         Ok(())
     }
 
-    pub(super) fn resolve_actor_authority(
+    pub(crate) fn resolve_actor_authority(
         &self,
         actor: &str,
         cert_val: &Value,

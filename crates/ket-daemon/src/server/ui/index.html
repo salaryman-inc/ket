@@ -1,0 +1,393 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ket — Local Semantic Review UI</title>
+  <style>/*__KET_STYLE__*/</style>
+</head>
+<body data-initial-frontier="__KET_FRONTIER__" data-initial-nodes="__KET_NODES__" data-initial-previews="__KET_PREVIEWS__">
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-glyph" aria-hidden="true">|&psi;&rang;</span>
+      <div>
+        <h1>ket Review UI</h1>
+        <p class="subtitle">Semantic Frontier &amp; Zero-Trust Cryptographic Review</p>
+      </div>
+    </div>
+    <div class="topbar-meta">
+      <span id="sse-pill" class="pill pill-muted">SSE: Connecting</span>
+      <span id="frontier-pill" class="pill pill-accent">Frontier: __KET_FRONTIER__</span>
+      <span id="merkle-pill" class="pill pill-mono" title="Merkle Root">Merkle: &mdash;</span>
+      <span id="conflict-pill" class="pill pill-ok">0 Conflicts</span>
+      <button id="auth-btn" class="btn btn-ghost" type="button">Auth Token</button>
+    </div>
+  </header>
+
+  <nav class="tabs" role="tablist" aria-label="Review sections">
+    <button class="tab active" data-tab="overview" role="tab" aria-selected="true" type="button">Frontier &amp; Environments</button>
+    <button class="tab" data-tab="superpositions" role="tab" aria-selected="false" type="button">
+      Superpositions <span id="tab-sup-count" class="badge">0</span>
+    </button>
+    <button class="tab" data-tab="dag" role="tab" aria-selected="false" type="button">Causal DAG &amp; Audit Log</button>
+    <button class="tab" data-tab="approvals" role="tab" aria-selected="false" type="button">Cryptographic Approvals</button>
+  </nav>
+
+  <main class="container">
+    <section id="panel-overview" class="panel active" role="tabpanel">
+      <div class="metrics-grid">
+        <div class="card metric">
+          <span class="metric-label">Active Frontier</span>
+          <strong id="m-frontier" class="metric-value">__KET_FRONTIER__</strong>
+          <span id="m-tips" class="metric-sub">Tips: &mdash;</span>
+        </div>
+        <div class="card metric">
+          <span class="metric-label">Semantic Nodes</span>
+          <strong id="m-nodes" class="metric-value">__KET_NODES__</strong>
+          <span id="m-merkle" class="metric-sub mono">Merkle: &mdash;</span>
+        </div>
+        <div class="card metric">
+          <span class="metric-label">Superpositions / Conflicts</span>
+          <strong id="m-conflicts" class="metric-value">0</strong>
+          <span id="m-pending" class="metric-sub">Pending patches: 0</span>
+        </div>
+        <div class="card metric">
+          <span class="metric-label">Audit Log Integrity</span>
+          <strong id="m-integrity" class="metric-value">Verified</strong>
+          <span id="m-checked" class="metric-sub">ML-DSA-87 + SHA-512</span>
+        </div>
+      </div>
+
+      <div class="split-2">
+        <div class="card">
+          <div class="card-head">
+            <h2>Environments (dev / staging / prod)</h2>
+            <button id="refresh-btn" class="btn btn-sm" type="button">Refresh</button>
+          </div>
+          <div id="envs-list" class="env-grid"></div>
+        </div>
+        <div class="card">
+          <div class="card-head">
+            <h2>Live SSE Event Stream</h2>
+            <span class="hint">/events</span>
+          </div>
+          <ul id="sse-log" class="event-log"></ul>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>Active Preview Lenses (preview:&lt;slug&gt;)</h2>
+          <span class="hint">Auto-rebasing lenses with signed deployment status &amp; independent approval</span>
+        </div>
+        <div id="previews-list" class="preview-list"></div>
+      </div>
+    </section>
+
+    <section id="panel-superpositions" class="panel" role="tabpanel">
+      <div class="sup-layout">
+        <aside class="card sup-sidebar">
+          <div class="card-head">
+            <h2>Active Superpositions</h2>
+          </div>
+          <div id="sup-list" class="sup-list"></div>
+          <div class="divider"></div>
+          <h3>Causal &amp; Contract Conflicts</h3>
+          <div id="causal-conflict-list" class="conflict-list"></div>
+        </aside>
+
+        <div class="sup-main">
+          <div id="sup-empty" class="card empty-state">
+            <h2>No Superposition Selected</h2>
+            <p>Select an active superposition on the left to compare base code, competing agent variants, contract/witness diffs, dry-run <code>ket_check</code>, and submit a client-signed <code>ResolveSuperposition</code> patch.</p>
+          </div>
+
+          <div id="sup-detail" class="hidden">
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h2 id="sup-title">Symbol</h2>
+                  <p id="sup-meta" class="hint mono"></p>
+                </div>
+                <span id="sup-lang" class="pill pill-muted"></span>
+              </div>
+              <details open class="base-details">
+                <summary>Base Node (Frontier Snapshot)</summary>
+                <div id="sup-base-sig" class="sig-bar mono"></div>
+                <pre id="sup-base-code" class="code-block"></pre>
+              </details>
+              <h3>Competing Agent Variants</h3>
+              <div id="sup-variants" class="variants-grid"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <h2>Unified Resolution Editor</h2>
+                <div class="btn-row">
+                  <button id="btn-check-res" class="btn btn-secondary" type="button">Run ket_check (Dry Run)</button>
+                  <button id="btn-prepare-res" class="btn btn-primary" type="button">Prepare Unsigned Patch</button>
+                </div>
+              </div>
+              <div class="form-grid">
+                <label>
+                  <span>Signer Actor ID (Authorized Principal)</span>
+                  <input id="res-actor" type="text" placeholder="e.g. reviewer or synthesizer-agent">
+                </label>
+                <label>
+                  <span>Rationale</span>
+                  <input id="res-rationale" type="text" value="Synthesize unified superposition resolution">
+                </label>
+                <label>
+                  <span>Optional Co-Signer ID (for escalated EffectNet/EffectDb)</span>
+                  <input id="res-cosigner" type="text" placeholder="independent approver != actorId">
+                </label>
+                <label>
+                  <span>Optional Short-Lived Cert JSON</span>
+                  <input id="res-cert" type="text" placeholder='{"certId":...} (leave blank for enrolled key)'>
+                </label>
+              </div>
+              <label class="editor-label">
+                <span>Unified Code</span>
+                <textarea id="res-code" class="code-editor" rows="12" spellcheck="false"></textarea>
+              </label>
+
+              <div id="check-output" class="result-box hidden"></div>
+
+              <div id="prepare-res-box" class="sign-box hidden">
+                <h3>Client-Side ML-DSA-87 Signing (Zero-Trust)</h3>
+                <p class="hint">The daemon never signs on your behalf. Sign the prepared payload locally with your ML-DSA-87 private key or local signer proxy, then paste the signature below.</p>
+                <label>
+                  <span>CLI Sign Command (Author Patch Signature)</span>
+                  <pre id="res-sign-cmd" class="code-block compact"></pre>
+                </label>
+                <label>
+                  <span>ML-DSA-87 Client Signature (Base64)</span>
+                  <textarea id="res-signature" rows="2" class="mono-input" placeholder="Paste ML-DSA-87 signature over unsignedPatch"></textarea>
+                </label>
+                <div id="res-cosign-section" class="hidden">
+                  <label>
+                    <span>CLI Sign Command (Independent Co-Signer Approval)</span>
+                    <pre id="res-cosign-cmd" class="code-block compact"></pre>
+                  </label>
+                  <label>
+                    <span>Co-Signer ML-DSA-87 Signature (Base64)</span>
+                    <textarea id="res-cosignature" rows="2" class="mono-input" placeholder="Paste independent co-signer ML-DSA-87 signature"></textarea>
+                  </label>
+                </div>
+                <div class="btn-row">
+                  <button id="btn-submit-res" class="btn btn-success" type="button">Sign &amp; Land Resolution</button>
+                </div>
+                <div id="submit-res-output" class="result-box hidden"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="panel-dag" class="panel" role="tabpanel">
+      <div class="card">
+        <div class="card-head">
+          <h2>Verified Audit Log &amp; Causal DAG (log.jsonl)</h2>
+          <div class="btn-row">
+            <input id="dag-filter" type="search" placeholder="Filter by patch, actor, goal, node...">
+            <span id="dag-integrity-badge" class="pill pill-ok">SHA-512 + ML-DSA-87</span>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Patch ID</th>
+                <th>Author</th>
+                <th>Intent / Goal</th>
+                <th>Causal Parents</th>
+                <th>Mutated Nodes</th>
+                <th>ML-DSA-87 Signature</th>
+                <th>Finality</th>
+              </tr>
+            </thead>
+            <tbody id="dag-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="split-2">
+        <div class="card">
+          <div class="card-head">
+            <h2>Narrative Goal Timelines (ket_story)</h2>
+            <select id="goal-select"></select>
+          </div>
+          <div id="story-timeline" class="timeline"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>Actor Causal Taint &amp; Excision Explorer</h2>
+            <span class="hint">Requires canExciseActors + ML-DSA-87 signature</span>
+          </div>
+          <div class="form-grid">
+            <label>
+              <span>Target Actor to Analyze / Excise</span>
+              <input id="excise-target" type="text" placeholder="e.g. compromised-agent">
+            </label>
+            <label>
+              <span>Authorized Requester Actor ID</span>
+              <input id="excise-requester" type="text" placeholder="actor with canExciseActors">
+            </label>
+          </div>
+          <div class="btn-row">
+            <button id="btn-taint-preview" class="btn btn-secondary" type="button">Preview Causal Taint</button>
+            <button id="btn-prepare-excise" class="btn btn-danger" type="button">Prepare Signed Excision</button>
+          </div>
+          <div id="taint-output" class="result-box hidden"></div>
+          <div id="excise-sign-box" class="sign-box hidden">
+            <pre id="excise-sign-cmd" class="code-block compact"></pre>
+            <textarea id="excise-sig" rows="2" class="mono-input" placeholder="Paste ML-DSA-87 signature for ket-excise-v1"></textarea>
+            <button id="btn-submit-excise" class="btn btn-danger" type="button">Submit Signed Excision</button>
+            <div id="excise-result" class="result-box hidden"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="panel-approvals" class="panel" role="tabpanel">
+      <div class="banner">
+        <strong>Zero-Trust Capability-Based Approval (#46 / #48 / #102):</strong>
+        Any independent authorized principal (human operator, reviewer agent, security agent, or release agent with matching capability flags and <code>approver != author</code>) can cryptographically approve previews, promote to <code>prod</code>, or co-sign escalated <code>EffectNet</code>/<code>EffectDb</code> capabilities using client-side ML-DSA-87 signatures.
+      </div>
+
+      <div class="split-2">
+        <div class="card">
+          <div class="card-head">
+            <h2>Preview Approval &amp; Promotion</h2>
+          </div>
+          <div class="form-grid">
+            <label>
+              <span>Preview Slug</span>
+              <input id="apr-slug" type="text" placeholder="e.g. checkout">
+            </label>
+            <label>
+              <span>Action</span>
+              <select id="apr-kind">
+                <option value="preview_approve">Approve Preview (canApprovePreviews)</option>
+                <option value="promote_preview">Promote Preview to Environment</option>
+              </select>
+            </label>
+            <label>
+              <span>Authorized Principal Actor ID</span>
+              <input id="apr-actor" type="text" placeholder="independent principal != author">
+            </label>
+            <label>
+              <span>Target Environment</span>
+              <select id="apr-env">
+                <option value="prod">prod</option>
+                <option value="staging">staging</option>
+                <option value="dev">dev</option>
+              </select>
+            </label>
+          </div>
+          <label>
+            <span>Optional Principal Certificate JSON</span>
+            <input id="apr-cert" type="text" placeholder='{"certId":...}'>
+          </label>
+          <div class="btn-row">
+            <button id="btn-prepare-apr" class="btn btn-primary" type="button">Prepare Approval Payload</button>
+          </div>
+          <div id="apr-sign-box" class="sign-box hidden">
+            <pre id="apr-sign-cmd" class="code-block compact"></pre>
+            <textarea id="apr-sig" rows="2" class="mono-input" placeholder="Paste ML-DSA-87 signature (Base64)"></textarea>
+            <button id="btn-submit-apr" class="btn btn-success" type="button">Submit Signed Approval / Promotion</button>
+            <div id="apr-result" class="result-box hidden"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>Escalated Effect Co-Sign (EffectNet / EffectDb)</h2>
+          </div>
+          <div class="form-grid">
+            <label>
+              <span>Author Actor ID</span>
+              <input id="cos-author" type="text" placeholder="e.g. coding-agent">
+            </label>
+            <label>
+              <span>Independent Co-Signer ID (canApproveEffects)</span>
+              <input id="cos-cosigner" type="text" placeholder="e.g. security-agent or reviewer">
+            </label>
+            <label>
+              <span>Target Node ID or Symbol</span>
+              <input id="cos-symbol" type="text" placeholder="e.g. pricing::fetchRates">
+            </label>
+            <label>
+              <span>Target Environment</span>
+              <select id="cos-env">
+                <option value="dev">dev</option>
+                <option value="staging">staging</option>
+                <option value="prod">prod</option>
+              </select>
+            </label>
+          </div>
+          <label>
+            <span>Code with Escalated Effect</span>
+            <textarea id="cos-code" class="code-editor" rows="5" spellcheck="false" placeholder="export async function ..."></textarea>
+          </label>
+          <div class="btn-row">
+            <button id="btn-prepare-cos" class="btn btn-primary" type="button">Prepare Co-Signed Landing</button>
+          </div>
+          <div id="cos-sign-box" class="sign-box hidden">
+            <label><span>Author Sign Command</span><pre id="cos-author-cmd" class="code-block compact"></pre></label>
+            <textarea id="cos-author-sig" rows="2" class="mono-input" placeholder="Author ML-DSA-87 signature"></textarea>
+            <label><span>Co-Signer Sign Command</span><pre id="cos-cosigner-cmd" class="code-block compact"></pre></label>
+            <textarea id="cos-cosigner-sig" rows="2" class="mono-input" placeholder="Independent Co-Signer ML-DSA-87 signature"></textarea>
+            <button id="btn-submit-cos" class="btn btn-success" type="button">Submit Co-Signed Patch</button>
+            <div id="cos-result" class="result-box hidden"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>Enrolled Principals &amp; Capability Policies</h2>
+          <span class="hint">Public identities only &mdash; private keys never touch the daemon</span>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Actor ID</th>
+                <th>Role</th>
+                <th>Status</th>
+                <th>Approve Previews</th>
+                <th>Approve Effects</th>
+                <th>Approve Envs</th>
+                <th>Excise Actors</th>
+                <th>Allowed Nodes</th>
+              </tr>
+            </thead>
+            <tbody id="actors-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <dialog id="auth-dialog" class="modal">
+    <form method="dialog" id="auth-form">
+      <h2>Authenticate Local Daemon Session</h2>
+      <p class="hint">Paste the per-session bearer token from <code>.ket/daemon.json</code>. Stored only in this browser tab's <code>sessionStorage</code>.</p>
+      <label>
+        <span>Bearer Token</span>
+        <input id="token-input" type="password" autocomplete="off" placeholder="64-hex token from .ket/daemon.json">
+      </label>
+      <div class="btn-row">
+        <button id="token-save" class="btn btn-primary" type="submit">Connect</button>
+        <button id="token-cancel" class="btn btn-ghost" type="button">Cancel</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script>/*__KET_SCRIPT__*/</script>
+</body>
+</html>
