@@ -1,0 +1,283 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Version tag for dry-run build & packaging (does not publish a GitHub Release)"
+        required: false
+        default: "v0.0.0-dryrun"
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            archive: tar.gz
+            bin_ext: ""
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            archive: tar.gz
+            bin_ext: ""
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
+            bin_ext: ""
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
+            bin_ext: ""
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+            bin_ext: ".exe"
+    env:
+      CARGO_TERM_COLOR: always
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$REF_NAME"
+          fi
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9A-Za-z._-]+$'; then
+            echo "ERROR: invalid release tag format: $TAG"
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo registry and build artifacts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: release-cargo-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            release-cargo-${{ matrix.target }}-
+
+      - name: Build release binary
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target "$TARGET" -p ket-cli
+
+      - name: Package Unix archive (.tar.gz)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          BIN="target/${TARGET}/release/ket"
+          chmod 0755 "$BIN"
+          HOST_ARCH="$(uname -m)"
+          if [ "$TARGET" = "x86_64-unknown-linux-gnu" ] || \
+             [ "$TARGET" = "aarch64-unknown-linux-gnu" ] || \
+             { [ "$TARGET" = "aarch64-apple-darwin" ] && [ "$HOST_ARCH" = "arm64" ]; }; then
+            "$BIN" --version
+          fi
+          STAGE="$(mktemp -d)"
+          trap 'rm -rf "$STAGE"' EXIT
+          cp "$BIN" "$STAGE/ket"
+          cp README.md "$STAGE/README.md"
+          mkdir -p dist
+          tar -czf "dist/ket-${RELEASE_TAG}-${TARGET}.tar.gz" -C "$STAGE" ket README.md
+
+      - name: Package Windows archive (.zip)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $bin = "target\$env:TARGET\release\ket.exe"
+          & $bin --version
+          $stage = Join-Path $env:RUNNER_TEMP "ket-stage-$env:TARGET"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item $bin (Join-Path $stage "ket.exe")
+          Copy-Item "README.md" (Join-Path $stage "README.md")
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+          $archive = "dist\ket-$env:RELEASE_TAG-$env:TARGET.zip"
+          Compress-Archive -Path (Join-Path $stage "ket.exe"), (Join-Path $stage "README.md") -DestinationPath $archive -Force
+
+      - name: Upload release archive artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ket-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    name: Checksums, Attestation & Publish Release
+    needs: [build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$REF_NAME"
+          fi
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9A-Za-z._-]+$'; then
+            echo "ERROR: invalid release tag format: $TAG"
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Download all release archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ket-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA-512 checksums and dogfooded release attestation
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          COMMIT_SHA: ${{ github.sha }}
+          KET_RELEASE_SIGNING_KEY: ${{ secrets.KET_RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+
+          (
+            cd release-assets
+            LC_ALL=C sha512sum ket-*.tar.gz ket-*.zip > SHA512SUMS
+            sha512sum -c SHA512SUMS
+          )
+
+          LINUX_ARCHIVE="release-assets/ket-${RELEASE_TAG}-x86_64-unknown-linux-gnu.tar.gz"
+          tar -xzf "$LINUX_ARCHIVE" -C "$TMP_DIR" ket
+          KET_BIN="$TMP_DIR/ket"
+          chmod 0755 "$KET_BIN"
+          "$KET_BIN" --version
+
+          ATT_WS="$TMP_DIR/attestation-workspace"
+          mkdir -p "$ATT_WS"
+          cp release-assets/SHA512SUMS "$ATT_WS/SHA512SUMS"
+          SHA512SUMS_DIGEST="$(sha512sum release-assets/SHA512SUMS | awk '{print $1}')"
+          cat > "$ATT_WS/release-manifest.json" <<EOF
+          {
+            "releaseTag": "${RELEASE_TAG}",
+            "commitSha": "${COMMIT_SHA}",
+            "sha512SumsSha512": "${SHA512SUMS_DIGEST}"
+          }
+          EOF
+
+          export KET_HOME="$TMP_DIR/ket-home"
+          "$KET_BIN" init "$ATT_WS" --actor release-ci
+
+          if [ -n "${KET_RELEASE_SIGNING_KEY}" ]; then
+            KEY_FILE="$TMP_DIR/lms-release-key.json"
+            umask 077
+            if printf '%s' "$KET_RELEASE_SIGNING_KEY" | grep -Eq '^\s*\{'; then
+              printf '%s' "$KET_RELEASE_SIGNING_KEY" > "$KEY_FILE"
+            else
+              printf '%s' "$KET_RELEASE_SIGNING_KEY" | base64 -d > "$KEY_FILE"
+            fi
+            ATT_OUT="release-assets/ket-${RELEASE_TAG}-attestation.json"
+            PUB_OUT="release-assets/ket-${RELEASE_TAG}-release.pub"
+            "$KET_BIN" release sign "$ATT_WS" \
+              --tag "$RELEASE_TAG" \
+              --out "$ATT_OUT" \
+              --pubkey-out "$PUB_OUT" \
+              --key-file "$KEY_FILE"
+            "$KET_BIN" release verify "$ATT_OUT" --pubkey "$PUB_OUT"
+            echo "Signed and verified release attestation for ${RELEASE_TAG}."
+          else
+            echo "::notice::KET_RELEASE_SIGNING_KEY secret is not configured; running ephemeral dry-run attestation verification only (not uploaded)."
+            DRY_ATT="$TMP_DIR/dryrun-attestation.json"
+            DRY_PUB="$TMP_DIR/dryrun-release.pub"
+            "$KET_BIN" release sign "$ATT_WS" \
+              --tag "$RELEASE_TAG" \
+              --out "$DRY_ATT" \
+              --pubkey-out "$DRY_PUB"
+            "$KET_BIN" release verify "$DRY_ATT" --pubkey "$DRY_PUB"
+          fi
+
+      - name: Upload combined release bundle artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ket-release-bundle-${{ steps.meta.outputs.tag }}
+          path: release-assets/
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" release-assets/* --clobber
+          else
+            gh release create "$RELEASE_TAG" release-assets/* \
+              --verify-tag \
+              --title "ket ${RELEASE_TAG}" \
+              --generate-notes
+          fi

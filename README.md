@@ -8,7 +8,7 @@ When two edits disagree, ket keeps both versions side by side for review. Unrela
 
 **Why "ket"?** In quantum physics, a *ket* (`|ψ⟩`) describes a state that can hold multiple possibilities at once until you measure it. In the same way, ket lets competing edits coexist safely until tests and review collapse them into one verified version.
 
-> **Active prototype.** We’re using ket on its own codebase. Start with the included examples.
+> **Active prototype.** We’re using ket on its own codebase with multi-OS CI (Linux, macOS, Windows), lossless span-indexed AST projection (#39), content-addressed verification caching (#98), OS-level witness sandboxing (#40), capability-based delegation with separation of duties (#102), and automated cross-platform release packaging (#57). Start with the [5-minute Quickstart](docs/quickstart-existing-repo.md) or the included examples.
 
 ## Five agents, one payments module
 
@@ -33,14 +33,45 @@ In [ket-core](crates/ket-core/src/algebra.rs), ket combines all five edits in on
 | **Stale branches and preview deploys** — Open PRs and preview URLs drift out of date every time `main` moves, and testing two PRs together requires a throwaway branch. | **Live auto-rebasing previews.** Previews re-evaluate automatically whenever production changes, can be combined to test features together, and promote straight to `prod`. |
 | **Coarse agent permissions and messy reverts** — Git guards whole repos/branches and spoofs author names easily; reverting one compromised agent causes conflict cascades. | **Scoped agent keys + surgical removal.** Every change is signed client-side, checked against module/effect permissions, and a bad actor's changes (and anything tainted by them) can be excised cleanly without disturbing unrelated work. |
 
-## Quick start
+## Install & Quick Start
 
-Use **stable Rust** (`cargo`). Build the single static `ket` binary and run the full test suite (including the 500-trace Lean 4 differential oracle):
+### Prebuilt binaries (SHA-512 verified)
+
+**Linux & macOS:**
 
 ```sh
-cargo test --workspace
-cargo build --release -p ket-cli
+curl --proto '=https' --tlsv1.2 -fsSL \
+  https://raw.githubusercontent.com/salaryman-inc/ket/main/packaging/install.sh | sh
 ```
+
+**Windows (PowerShell 5.1+):**
+
+```powershell
+irm https://raw.githubusercontent.com/salaryman-inc/ket/main/packaging/install.ps1 | iex
+```
+
+**`cargo-binstall`:**
+
+```sh
+cargo binstall --git https://github.com/salaryman-inc/ket ket-cli
+```
+
+**Homebrew:** Use the formula template at [packaging/homebrew/ket.rb](packaging/homebrew/ket.rb) (supports macOS `arm64`/`x86_64` and Linux `arm64`/`x86_64`).
+
+### Build from source (Rust 1.101+)
+
+Requires **Rust 1.101+** (`rust-version = "1.101"`). Build the single static `ket` binary and run the full workspace test suite (including the Lean 4 differential oracle when `spec/` is built):
+
+```sh
+cargo test --workspace --locked
+cargo build --release --locked -p ket-cli
+```
+
+### Onboarding guides
+
+- [Quickstart on an Existing Git Repo](docs/quickstart-existing-repo.md) — adopt `ket` on an existing repo in under 5 minutes
+- [Connecting Coding Agents](docs/connecting-coding-agents.md) — configure Claude Code, Cursor, and Codex via MCP (`ket serve-http` + `ket agent-proxy`) and attenuated capability delegation
+- [Security & Capability Policy Playbook](docs/security-capability-policy-guide.md) — `.ket/config.json`, separation of duties (`approver != author`), OS witness sandboxing, excision, and release verification
 
 ### Explore a repository (TypeScript, Rust, Svelte, or Python)
 
