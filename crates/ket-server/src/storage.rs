@@ -11,7 +11,8 @@ use hmac::{Hmac, Mac};
 use ket_core::PersistedEnvState;
 use ket_crypto::persistence::{ensure_directory, write_atomic, WorkspaceLock};
 use ket_crypto::{
-    LmsReleaseAttestation, OrgCapabilityPolicy, ReleaseTrustRoot, RepoCapabilityOverride, SignedCrl,
+    LmsReleaseAttestation, OrgCapabilityPolicy, ReleaseTrustRoot, RepoCapabilityOverride,
+    ShortLivedCert, SignedCrl,
 };
 use ket_daemon::remote::{SyncHead, SyncInventory};
 use serde::{Deserialize, Serialize};
@@ -598,6 +599,8 @@ pub struct RepoRecord {
     pub release_attestations: Vec<LmsReleaseAttestation>,
     #[serde(default)]
     pub env_state: PersistedEnvState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_repository_id: Option<String>,
     pub created_at: u64,
 }
 
@@ -626,15 +629,25 @@ pub struct AuditIndexEntry {
 #[serde(rename_all = "camelCase")]
 pub struct TenantTokenRecord {
     pub token_sha256: String,
+    #[serde(default)]
+    pub token_id: String,
     pub org: String,
     pub repo: String,
     pub actor_id: String,
     pub can_write: bool,
+    #[serde(default)]
+    pub can_manage_policy: bool,
     pub created_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
+    #[serde(default)]
+    pub revoked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<u64>,
 }
 
 /// Pluggable metadata store for organizations, repositories, Frontier heads, CRLs,
-/// policy hierarchies, tenant tokens, and audit indices.
+/// policy hierarchies, tenant tokens, delegated certificates, and audit indices.
 pub trait MetadataStore: Send + Sync + fmt::Debug {
     fn upsert_org(&self, org: OrgRecord) -> Result<(), StorageError>;
     fn get_org(&self, org_id: &str) -> Result<Option<OrgRecord>, StorageError>;
@@ -655,6 +668,21 @@ pub trait MetadataStore: Send + Sync + fmt::Debug {
         &self,
         token_sha256: &str,
     ) -> Result<Option<TenantTokenRecord>, StorageError>;
+    fn revoke_tenant_token(
+        &self,
+        org: &str,
+        repo: &str,
+        token_id_or_sha256: &str,
+        revoked_at: u64,
+    ) -> Result<bool, StorageError>;
+    fn list_tenant_tokens(
+        &self,
+        org: &str,
+        repo: &str,
+    ) -> Result<Vec<TenantTokenRecord>, StorageError>;
+
+    fn save_delegated_cert(&self, cert: ShortLivedCert) -> Result<(), StorageError>;
+    fn load_delegated_certs(&self) -> Result<Vec<ShortLivedCert>, StorageError>;
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -665,6 +693,8 @@ struct JsonMetadataDocument {
     crl: Option<SignedCrl>,
     audit_index: BTreeMap<String, Vec<AuditIndexEntry>>,
     tenant_tokens: BTreeMap<String, TenantTokenRecord>,
+    #[serde(default)]
+    delegated_certs: BTreeMap<String, ShortLivedCert>,
 }
 
 /// Durable local JSON [`MetadataStore`] backed by atomic writes and file locking.
@@ -834,6 +864,62 @@ impl MetadataStore for LocalJsonMetadataStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         Ok(self.load_doc()?.tenant_tokens.remove(token_sha256))
+    }
+
+    fn revoke_tenant_token(
+        &self,
+        org: &str,
+        repo: &str,
+        token_id_or_sha256: &str,
+        revoked_at: u64,
+    ) -> Result<bool, StorageError> {
+        self.mutate_doc(|doc| {
+            let mut found = false;
+            for record in doc.tenant_tokens.values_mut() {
+                if record.org == org
+                    && record.repo == repo
+                    && (record.token_sha256 == token_id_or_sha256
+                        || (!record.token_id.is_empty() && record.token_id == token_id_or_sha256))
+                {
+                    record.revoked = true;
+                    record.revoked_at = Some(revoked_at);
+                    found = true;
+                }
+            }
+            Ok(found)
+        })
+    }
+
+    fn list_tenant_tokens(
+        &self,
+        org: &str,
+        repo: &str,
+    ) -> Result<Vec<TenantTokenRecord>, StorageError> {
+        let _in_proc = self
+            .guard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(self
+            .load_doc()?
+            .tenant_tokens
+            .into_values()
+            .filter(|t| t.org == org && t.repo == repo)
+            .collect())
+    }
+
+    fn save_delegated_cert(&self, cert: ShortLivedCert) -> Result<(), StorageError> {
+        self.mutate_doc(|doc| {
+            doc.delegated_certs.insert(cert.cert_id.clone(), cert);
+            Ok(())
+        })
+    }
+
+    fn load_delegated_certs(&self) -> Result<Vec<ShortLivedCert>, StorageError> {
+        let _in_proc = self
+            .guard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(self.load_doc()?.delegated_certs.into_values().collect())
     }
 }
 
@@ -1013,6 +1099,67 @@ impl<B: SqlTableBackend> MetadataStore for StructuredSqlMetadataStore<B> {
             .select_row("tenant_tokens", token_sha256)?
             .map(|raw| serde_json::from_str(&raw).map_err(|e| StorageError::Codec(e.to_string())))
             .transpose()
+    }
+
+    fn revoke_tenant_token(
+        &self,
+        org: &str,
+        repo: &str,
+        token_id_or_sha256: &str,
+        revoked_at: u64,
+    ) -> Result<bool, StorageError> {
+        let rows = self.backend.select_rows_by_prefix("tenant_tokens", "")?;
+        let mut found = false;
+        for (pk, raw) in rows {
+            let mut record: TenantTokenRecord =
+                serde_json::from_str(&raw).map_err(|e| StorageError::Codec(e.to_string()))?;
+            if record.org == org
+                && record.repo == repo
+                && (record.token_sha256 == token_id_or_sha256
+                    || (!record.token_id.is_empty() && record.token_id == token_id_or_sha256))
+            {
+                record.revoked = true;
+                record.revoked_at = Some(revoked_at);
+                let json = serde_json::to_string(&record)
+                    .map_err(|e| StorageError::Codec(e.to_string()))?;
+                self.backend.upsert_row("tenant_tokens", &pk, &json)?;
+                found = true;
+            }
+        }
+        Ok(found)
+    }
+
+    fn list_tenant_tokens(
+        &self,
+        org: &str,
+        repo: &str,
+    ) -> Result<Vec<TenantTokenRecord>, StorageError> {
+        let rows = self.backend.select_rows_by_prefix("tenant_tokens", "")?;
+        let mut out = Vec::new();
+        for (_, raw) in rows {
+            let record: TenantTokenRecord =
+                serde_json::from_str(&raw).map_err(|e| StorageError::Codec(e.to_string()))?;
+            if record.org == org && record.repo == repo {
+                out.push(record);
+            }
+        }
+        Ok(out)
+    }
+
+    fn save_delegated_cert(&self, cert: ShortLivedCert) -> Result<(), StorageError> {
+        let pk = cert.cert_id.clone();
+        let json = serde_json::to_string(&cert).map_err(|e| StorageError::Codec(e.to_string()))?;
+        self.backend.upsert_row("delegated_certs", &pk, &json)
+    }
+
+    fn load_delegated_certs(&self) -> Result<Vec<ShortLivedCert>, StorageError> {
+        self.backend
+            .select_rows_by_prefix("delegated_certs", "")?
+            .into_iter()
+            .map(|(_, raw)| {
+                serde_json::from_str(&raw).map_err(|e| StorageError::Codec(e.to_string()))
+            })
+            .collect()
     }
 }
 

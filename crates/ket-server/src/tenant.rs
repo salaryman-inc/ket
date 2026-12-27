@@ -13,17 +13,19 @@ use ket_core::{
     SemanticGraph, SemanticNode, TelemetryCollector,
 };
 use ket_crypto::{
-    build_slsa_provenance_bundle, verify_lms_release_against_pinned_roots,
-    verify_patch_signature, ActorKeyPair, KeyRegistry, LmsReleaseAttestation, LogEntry,
-    OrgCapabilityPolicy, PatchLogStore, ProvenanceBuildInput, ReleaseTrustRoot,
-    RepoCapabilityOverride, ShortLivedCert, SignedCrl, SlsaProvenanceBundle,
+    build_slsa_provenance_bundle, verify_cert_pop_request,
+    verify_lms_release_against_pinned_roots, verify_patch_signature,
+    verify_release_rotation_attestation, ActorKeyPair, KeyRegistry, LmsReleaseAttestation,
+    LogEntry, OrgCapabilityPolicy, PatchLogStore, ProvenanceBuildInput, ReleaseTrustRoot,
+    ReleaseTrustRootStatus, RepoCapabilityOverride, ShortLivedCert, SignedCrl,
+    SlsaProvenanceBundle,
 };
 use ket_daemon::object_store::FrontierCheckpoint;
 use ket_daemon::remote::{SyncPushRequest, SyncPushResponse, SyncRefsResponse};
 use ket_daemon::workspace::canonical_preview_approval_payload;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha384};
+use sha2::{Digest, Sha384, Sha512};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -32,6 +34,12 @@ use thiserror::Error;
 use tokio::sync::broadcast;
 
 const EVENT_CHANNEL_CAPACITY: usize = 128;
+const CERT_POP_MAX_SKEW_SECS: u64 = 300;
+const MAX_POP_NONCE_CACHE: usize = 65_536;
+/// Default tenant bearer token lifetime in seconds (24 hours).
+pub const DEFAULT_TENANT_TOKEN_TTL_SECS: u64 = 86_400;
+/// Maximum tenant bearer token lifetime in seconds (30 days).
+pub const MAX_TENANT_TOKEN_TTL_SECS: u64 = 30 * 86_400;
 
 /// Tenant operation error mapped to structured HTTP status codes.
 #[derive(Debug, Error)]
@@ -61,7 +69,37 @@ pub struct TenantCaller {
     pub org: String,
     pub repo: String,
     pub can_write: bool,
+    pub can_manage_policy: bool,
+    pub is_admin: bool,
     pub cert: Option<ShortLivedCert>,
+    pub cert_chain: Vec<ShortLivedCert>,
+}
+
+/// Proof-of-possession material accompanying an `X-Ket-Cert` authenticated HTTP request.
+#[derive(Debug, Clone)]
+pub struct CertPopAuth<'a> {
+    pub cert: ShortLivedCert,
+    pub cert_chain: Vec<ShortLivedCert>,
+    pub method: &'a str,
+    pub path_and_query: &'a str,
+    pub body: &'a [u8],
+    pub timestamp: u64,
+    pub nonce: &'a str,
+    pub signature_b64: &'a str,
+}
+
+/// Result returned when issuing a repo-scoped tenant bearer token.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IssuedTenantToken {
+    pub token: String,
+    pub token_id: String,
+    pub org: String,
+    pub repo: String,
+    pub actor_id: String,
+    pub can_write: bool,
+    pub can_manage_policy: bool,
+    pub expires_at: u64,
 }
 
 /// Request to create a shared preview environment inside a hosted repository.
@@ -88,6 +126,8 @@ pub struct ApprovePreviewRequest {
     pub approver_signature: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approver_cert: Option<ShortLivedCert>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approver_cert_chain: Vec<ShortLivedCert>,
 }
 
 /// Request to update a shared preview deployment URL and status.
@@ -119,6 +159,7 @@ pub struct TenantManager {
     admin_token_sha256: String,
     repo_events: Mutex<BTreeMap<String, broadcast::Sender<(String, String)>>>,
     repo_write_locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
+    pop_nonces: Mutex<BTreeMap<(String, String), u64>>,
 }
 
 impl fmt::Debug for TenantManager {
@@ -146,6 +187,7 @@ impl TenantManager {
             admin_token_sha256: hash_bearer_token(admin_token),
             repo_events: Mutex::new(BTreeMap::new()),
             repo_write_locks: Mutex::new(BTreeMap::new()),
+            pop_nonces: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -236,6 +278,7 @@ impl TenantManager {
             release_trust_roots: Vec::new(),
             release_attestations: Vec::new(),
             env_state: EnvironmentManager::new(SemanticGraph::default()).export_persisted_state(),
+            github_repository_id: None,
             created_at: unix_now(),
         };
         self.metadata.upsert_repo(record.clone())?;
@@ -271,7 +314,7 @@ impl TenantManager {
         Ok(repo)
     }
 
-    /// Issue a repo-scoped bearer token strictly bound to `(org, repo)`.
+    /// Issue a repo-scoped bearer token strictly bound to `(org, repo)` with the default 24h TTL.
     pub fn issue_tenant_token(
         &self,
         org_id: &str,
@@ -279,34 +322,106 @@ impl TenantManager {
         actor_id: &str,
         can_write: bool,
     ) -> Result<String, TenantError> {
+        let issued = self.issue_tenant_token_with_options(
+            org_id,
+            repo_name,
+            actor_id,
+            can_write,
+            false,
+            DEFAULT_TENANT_TOKEN_TTL_SECS,
+        )?;
+        Ok(issued.token)
+    }
+
+    /// Issue a repo-scoped bearer token with explicit policy capability and TTL bounds.
+    pub fn issue_tenant_token_with_options(
+        &self,
+        org_id: &str,
+        repo_name: &str,
+        actor_id: &str,
+        can_write: bool,
+        can_manage_policy: bool,
+        ttl_secs: u64,
+    ) -> Result<IssuedTenantToken, TenantError> {
         if self.metadata.get_repo(org_id, repo_name)?.is_none() {
             return Err(TenantError::NotFound(format!(
                 "repo '{org_id}/{repo_name}' not found"
             )));
         }
+        if ttl_secs == 0 || ttl_secs > MAX_TENANT_TOKEN_TTL_SECS {
+            return Err(TenantError::BadRequest(format!(
+                "token ttlSecs must be between 1 and {MAX_TENANT_TOKEN_TTL_SECS}"
+            )));
+        }
         let mut raw = [0u8; 24];
         rand_core::RngCore::try_fill_bytes(&mut rand_core::OsRng, &mut raw)
             .map_err(|e| TenantError::Internal(e.to_string()))?;
+        let mut id_bytes = [0u8; 8];
+        rand_core::RngCore::try_fill_bytes(&mut rand_core::OsRng, &mut id_bytes)
+            .map_err(|e| TenantError::Internal(e.to_string()))?;
         let token = format!("ket_tok_{}", hex::encode(raw));
+        let token_id = format!("tok_{}", hex::encode(id_bytes));
+        let now = unix_now();
+        let expires_at = now.saturating_add(ttl_secs);
         self.metadata.register_tenant_token(TenantTokenRecord {
             token_sha256: hash_bearer_token(&token),
+            token_id: token_id.clone(),
             org: org_id.to_string(),
             repo: repo_name.to_string(),
             actor_id: actor_id.to_string(),
             can_write,
-            created_at: unix_now(),
+            can_manage_policy,
+            created_at: now,
+            expires_at: Some(expires_at),
+            revoked: false,
+            revoked_at: None,
         })?;
-        Ok(token)
+        Ok(IssuedTenantToken {
+            token,
+            token_id,
+            org: org_id.to_string(),
+            repo: repo_name.to_string(),
+            actor_id: actor_id.to_string(),
+            can_write,
+            can_manage_policy,
+            expires_at,
+        })
+    }
+
+    /// Revoke a previously issued repo-scoped bearer token by `token_id`, raw token, or SHA-256 digest.
+    pub fn revoke_tenant_token(
+        &self,
+        org_id: &str,
+        repo_name: &str,
+        token_id_or_raw: &str,
+    ) -> Result<(), TenantError> {
+        validate_identifier(org_id, "org")?;
+        validate_identifier(repo_name, "repo")?;
+        let lookup = if token_id_or_raw.starts_with("ket_tok_") {
+            hash_bearer_token(token_id_or_raw)
+        } else {
+            token_id_or_raw.to_string()
+        };
+        let found = self
+            .metadata
+            .revoke_tenant_token(org_id, repo_name, &lookup, unix_now())?;
+        if !found {
+            return Err(TenantError::NotFound(format!(
+                "tenant token not found in '{org_id}/{repo_name}'"
+            )));
+        }
+        Ok(())
     }
 
     /// Authenticate a request targeting `<org>/<repo>` via either a CA-signed ML-DSA-87
-    /// `ShortLivedCert` or a repo-scoped tenant bearer token, enforcing strict tenant isolation.
+    /// `ShortLivedCert` with per-request proof-of-possession or a non-expired, non-revoked
+    /// repo-scoped tenant bearer token, enforcing strict tenant isolation.
     pub fn authenticate_tenant(
         &self,
         org_id: &str,
         repo_name: &str,
         bearer_token: Option<&str>,
-        cert: Option<ShortLivedCert>,
+        cert_pop: Option<CertPopAuth<'_>>,
         require_write: bool,
     ) -> Result<TenantCaller, TenantError> {
         validate_identifier(org_id, "org")?;
@@ -316,17 +431,43 @@ impl TenantManager {
             return Err(TenantError::NotFound(format!("repo '{ns}' not found")));
         }
 
-        if let Some(cert) = cert {
+        if let Some(pop) = cert_pop {
             let now = unix_now();
-            if let Err(err) = self.ca.verify_cert(&cert, now, Some(&ns)) {
+            if pop.nonce.is_empty()
+                || pop.nonce.len() > 128
+                || !pop
+                    .nonce
+                    .bytes()
+                    .all(|b| b.is_ascii_graphic() && !b.is_ascii_whitespace())
+            {
+                let msg = "invalid X-Ket-Cert-Nonce header";
+                self.record_security_denial("invalid_signature", &pop.cert.actor_id, msg, Some(ns));
+                return Err(TenantError::Unauthorized(msg.into()));
+            }
+            if now.abs_diff(pop.timestamp) > CERT_POP_MAX_SKEW_SECS {
+                let msg = format!(
+                    "X-Ket-Cert-Timestamp {} outside replay window ({}s)",
+                    pop.timestamp, CERT_POP_MAX_SKEW_SECS
+                );
+                self.record_security_denial("replay_attack", &pop.cert.actor_id, &msg, Some(ns));
+                return Err(TenantError::Unauthorized(msg));
+            }
+            if let Err(err) =
+                self.ca
+                    .verify_cert_with_chain(&pop.cert, &pop.cert_chain, now, Some(&ns))
+            {
                 let category = match &err {
-                    CaError::InvalidCert(msg) if msg.contains("revoked") => "revoked_crl",
+                    CaError::InvalidCert(msg)
+                        if msg.contains("revoked") || msg.contains("stale_crl") =>
+                    {
+                        "revoked_crl"
+                    }
                     CaError::Forbidden(_) => "unauthorized_tenant",
                     _ => "invalid_signature",
                 };
                 self.record_security_denial(
                     category,
-                    &cert.actor_id,
+                    &pop.cert.actor_id,
                     &err.to_string(),
                     Some(ns),
                 );
@@ -335,21 +476,84 @@ impl TenantManager {
                     _ => TenantError::Unauthorized(err.to_string()),
                 });
             }
-            let can_write = cert.scope.as_ref().is_some_and(|s| s.can_sync_remote);
+            if !verify_cert_pop_request(
+                &pop.cert,
+                pop.method,
+                pop.path_and_query,
+                pop.body,
+                pop.timestamp,
+                pop.nonce,
+                pop.signature_b64,
+            ) {
+                let msg = format!(
+                    "Invalid ML-DSA-87 proof-of-possession signature for certificate '{}'",
+                    pop.cert.cert_id
+                );
+                self.record_security_denial(
+                    "invalid_signature",
+                    &pop.cert.actor_id,
+                    &msg,
+                    Some(ns),
+                );
+                return Err(TenantError::Unauthorized(msg));
+            }
+            {
+                let mut cache = self
+                    .pop_nonces
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                cache.retain(|_, exp| *exp >= now);
+                let nonce_key = (pop.cert.cert_id.clone(), pop.nonce.to_string());
+                if cache.contains_key(&nonce_key) {
+                    let msg = format!(
+                        "Replayed X-Ket-Cert proof-of-possession nonce for '{}'",
+                        pop.cert.cert_id
+                    );
+                    self.record_security_denial(
+                        "replay_attack",
+                        &pop.cert.actor_id,
+                        &msg,
+                        Some(ns),
+                    );
+                    return Err(TenantError::Unauthorized(msg));
+                }
+                if cache.len() >= MAX_POP_NONCE_CACHE {
+                    if let Some(oldest_key) = cache
+                        .iter()
+                        .min_by_key(|(_, exp)| **exp)
+                        .map(|(k, _)| k.clone())
+                    {
+                        cache.remove(&oldest_key);
+                    }
+                }
+                cache.insert(
+                    nonce_key,
+                    pop.timestamp.saturating_add(CERT_POP_MAX_SKEW_SECS),
+                );
+            }
+            let can_write = pop.cert.scope.as_ref().is_some_and(|s| s.can_sync_remote);
             if require_write && !can_write {
                 let msg = format!(
                     "Certificate '{}' for '{}' lacks canSyncRemote capability",
-                    cert.cert_id, cert.actor_id
+                    pop.cert.cert_id, pop.cert.actor_id
                 );
-                self.record_security_denial("capability_escalation", &cert.actor_id, &msg, Some(ns));
+                self.record_security_denial(
+                    "capability_escalation",
+                    &pop.cert.actor_id,
+                    &msg,
+                    Some(ns),
+                );
                 return Err(TenantError::Forbidden(msg));
             }
             return Ok(TenantCaller {
-                actor_id: cert.actor_id.clone(),
+                actor_id: pop.cert.actor_id.clone(),
                 org: org_id.to_string(),
                 repo: repo_name.to_string(),
                 can_write,
-                cert: Some(cert),
+                can_manage_policy: false,
+                is_admin: false,
+                cert: Some(pop.cert),
+                cert_chain: pop.cert_chain,
             });
         }
 
@@ -375,6 +579,17 @@ impl TenantManager {
             );
             return Err(TenantError::Unauthorized("invalid tenant token".into()));
         };
+        if record.revoked {
+            let msg = format!("Tenant token for '{}' has been revoked", record.actor_id);
+            self.record_security_denial("revoked_token", &record.actor_id, &msg, Some(ns));
+            return Err(TenantError::Unauthorized(msg));
+        }
+        let now = unix_now();
+        if record.expires_at.is_some_and(|exp| now >= exp) {
+            let msg = format!("Tenant token for '{}' has expired", record.actor_id);
+            self.record_security_denial("expired_token", &record.actor_id, &msg, Some(ns));
+            return Err(TenantError::Unauthorized(msg));
+        }
         if record.org != org_id || record.repo != repo_name {
             let msg = format!(
                 "Cross-tenant access denied: token for '{}/{}' cannot access '{ns}'",
@@ -393,7 +608,10 @@ impl TenantManager {
             org: record.org,
             repo: record.repo,
             can_write: record.can_write,
+            can_manage_policy: record.can_manage_policy,
+            is_admin: false,
             cert: None,
+            cert_chain: Vec::new(),
         })
     }
 
@@ -500,16 +718,34 @@ impl TenantManager {
             .ok_or_else(|| TenantError::NotFound(format!("repo '{ns}' not found")))?;
 
         let crl = self.ca.current_crl();
+        let now = unix_now();
+        if let (Some(req_cert), Some(caller_cert)) = (req.signer_cert.as_ref(), caller.cert.as_ref())
+        {
+            if req_cert.cert_id != caller_cert.cert_id {
+                let msg = "Push signerCert does not match authenticated X-Ket-Cert";
+                self.record_security_denial("invalid_signature", &caller.actor_id, msg, Some(ns));
+                return Err(TenantError::Forbidden(msg.into()));
+            }
+        }
         if let Some(cert) = req.signer_cert.as_ref().or(caller.cert.as_ref()) {
-            let now = unix_now();
-            if let Err(err) = self.ca.verify_cert(cert, now, Some(&ns)) {
-                let cat = if err.to_string().contains("revoked") {
+            let mut chain = caller.cert_chain.clone();
+            chain.extend(req.signer_cert_chain.iter().cloned());
+            if let Err(err) = self.ca.verify_cert_with_chain(cert, &chain, now, Some(&ns)) {
+                let cat = if err.to_string().contains("revoked") || err.to_string().contains("stale_crl") {
                     "revoked_crl"
                 } else {
                     "invalid_signature"
                 };
                 self.record_security_denial(cat, &cert.actor_id, &err.to_string(), Some(ns));
                 return Err(TenantError::Unauthorized(err.to_string()));
+            }
+            if !cert.scope.as_ref().is_some_and(|s| s.can_sync_remote) {
+                let msg = format!(
+                    "Signer certificate '{}' lacks canSyncRemote capability",
+                    cert.cert_id
+                );
+                self.record_security_denial("capability_escalation", &cert.actor_id, &msg, Some(ns));
+                return Err(TenantError::Forbidden(msg));
             }
             if cert.actor_id != req.head.signer {
                 let msg = "HEAD signer does not match authenticated certificate actorId";
@@ -525,11 +761,9 @@ impl TenantManager {
             }
         }
 
-        if crl
-            .entries
-            .iter()
-            .any(|e| e.actor_id.as_deref() == Some(req.head.signer.as_str()))
-        {
+        if crl.entries.iter().any(|e| {
+            e.actor_id.as_deref() == Some(req.head.signer.as_str()) && now >= e.revoked_at
+        }) {
             let msg = format!("HEAD signer '{}' is revoked in CA CRL", req.head.signer);
             self.record_security_denial("revoked_crl", &req.head.signer, &msg, Some(ns));
             return Err(TenantError::Unauthorized(msg));
@@ -633,21 +867,83 @@ impl TenantManager {
             ));
         }
 
+        let existing_audit_rows = self
+            .metadata
+            .list_audit_entries(&caller.org, &caller.repo)?;
+        let recorded_at_by_index: BTreeMap<usize, u64> = existing_audit_rows
+            .into_iter()
+            .map(|row| (row.index, row.recorded_at))
+            .collect();
+
         let mut all_entries = Vec::with_capacity(req.inventory.audit.len());
         let mut unique_ids = BTreeSet::new();
-        for hash in &req.inventory.audit {
+        for (idx, hash) in req.inventory.audit.iter().enumerate() {
             let entry: LogEntry = self.load_verified_json_object(&ns, hash)?;
-            if crl
-                .entries
-                .iter()
-                .any(|e| e.actor_id.as_deref() == Some(entry.patch.author.as_str()))
-            {
-                let msg = format!(
-                    "Patch '{}' authored by CRL-revoked actor '{}'",
-                    entry.patch.id, entry.patch.author
-                );
-                self.record_security_denial("revoked_crl", &entry.patch.author, &msg, Some(ns));
-                return Err(TenantError::Unauthorized(msg));
+            let is_historical = idx < prev_audit_len;
+            let principal_actor = entry
+                .patch
+                .principal
+                .as_ref()
+                .map(|p| p.actor_id.as_str());
+            let principal_delegator = entry
+                .patch
+                .principal
+                .as_ref()
+                .map(|p| p.delegated_by.as_str())
+                .filter(|s| !s.is_empty());
+            for crl_entry in &crl.entries {
+                let matches_author = crl_entry.actor_id.as_deref().is_some_and(|revoked| {
+                    revoked == entry.patch.author.as_str()
+                        || principal_actor == Some(revoked)
+                        || principal_delegator == Some(revoked)
+                });
+                if !matches_author {
+                    continue;
+                }
+                if is_historical {
+                    let recorded_at = recorded_at_by_index
+                        .get(&idx)
+                        .copied()
+                        .unwrap_or(repo.created_at);
+                    if crl_entry.excise_history {
+                        let msg = format!(
+                            "Historical patch '{}' authored by excised actor '{}' requires excision",
+                            entry.patch.id, entry.patch.author
+                        );
+                        self.record_security_denial(
+                            "revoked_crl",
+                            &entry.patch.author,
+                            &msg,
+                            Some(ns),
+                        );
+                        return Err(TenantError::Unauthorized(msg));
+                    }
+                    if recorded_at > crl_entry.revoked_at {
+                        let msg = format!(
+                            "Patch '{}' authored by '{}' was recorded after revocation at {}",
+                            entry.patch.id, entry.patch.author, crl_entry.revoked_at
+                        );
+                        self.record_security_denial(
+                            "revoked_crl",
+                            &entry.patch.author,
+                            &msg,
+                            Some(ns),
+                        );
+                        return Err(TenantError::Unauthorized(msg));
+                    }
+                } else if now >= crl_entry.revoked_at {
+                    let msg = format!(
+                        "New patch '{}' authored by CRL-revoked actor '{}'",
+                        entry.patch.id, entry.patch.author
+                    );
+                    self.record_security_denial(
+                        "revoked_crl",
+                        &entry.patch.author,
+                        &msg,
+                        Some(ns),
+                    );
+                    return Err(TenantError::Unauthorized(msg));
+                }
             }
             if !unique_ids.insert(entry.patch.id.clone()) {
                 return Err(TenantError::BadRequest(format!(
@@ -773,12 +1069,23 @@ impl TenantManager {
         self.repo_event_sender(&ns).subscribe()
     }
 
-    /// Broadcast an emergency actor excision / CRL update across all active repo SSE channels.
-    pub fn broadcast_crl_excision(&self, crl: &SignedCrl, excised_actor: Option<&str>) {
+    /// Broadcast an emergency actor excision / CRL update strictly scoped to channels within `org`.
+    ///
+    /// Never broadcasts actor identifiers across unrelated tenant organizations.
+    pub fn broadcast_crl_excision(
+        &self,
+        org: Option<&str>,
+        crl: &SignedCrl,
+        excised_actor: Option<&str>,
+    ) {
+        let Some(target_org) = org else {
+            return;
+        };
+        let prefix = format!("{target_org}/");
         let payload = json!({
+            "org": target_org,
             "sequence": crl.sequence,
             "issuerId": crl.issuer_id,
-            "revokedCount": crl.entries.len(),
             "excisedActor": excised_actor,
         })
         .to_string();
@@ -786,8 +1093,9 @@ impl TenantManager {
             .repo_events
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .values()
-            .cloned()
+            .iter()
+            .filter(|(ns, _)| ns.starts_with(&prefix))
+            .map(|(_, tx)| tx.clone())
             .collect();
         for tx in senders {
             let _ = tx.send(("excision".to_string(), payload.clone()));
@@ -856,7 +1164,8 @@ impl TenantManager {
 
         let approver_key = if let Some(ref cert) = req.approver_cert {
             let now = unix_now();
-            self.ca.verify_cert(cert, now, Some(&ns))?;
+            self.ca
+                .verify_cert_with_chain(cert, &req.approver_cert_chain, now, Some(&ns))?;
             if cert.actor_id != req.approver_id {
                 return Err(TenantError::Forbidden(
                     "approver cert actorId mismatch".into(),
@@ -959,7 +1268,87 @@ impl TenantManager {
         Ok(pv)
     }
 
+    /// Pin an initial or rotated RFC 8554 / NIST SP 800-208 [`ReleaseTrustRoot`] on `<org>/<repo>`
+    /// (requires server/org policy administrator authority).
+    pub fn pin_release_trust_root(
+        &self,
+        org_id: &str,
+        repo_name: &str,
+        root: ReleaseTrustRoot,
+    ) -> Result<ReleaseTrustRoot, TenantError> {
+        validate_identifier(org_id, "org")?;
+        validate_identifier(repo_name, "repo")?;
+        validate_release_trust_root(&root)?;
+        let ns = format!("{org_id}/{repo_name}");
+        let lock = self.repo_lock(&ns);
+        let _guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut repo = self
+            .metadata
+            .get_repo(org_id, repo_name)?
+            .ok_or_else(|| TenantError::NotFound(format!("repo '{ns}' not found")))?;
+        if repo
+            .release_trust_roots
+            .iter()
+            .any(|existing| {
+                existing.key_id == root.key_id
+                    || existing.hss_public_key_hex == root.hss_public_key_hex
+            })
+        {
+            return Err(TenantError::Conflict(format!(
+                "Release trust root '{}' (or its public key) is already pinned on '{ns}'",
+                root.key_id
+            )));
+        }
+        if let Some(ref rot) = root.rotation_attestation {
+            apply_verified_root_rotation(&mut repo.release_trust_roots, &root, rot)?;
+        } else {
+            repo.release_trust_roots.push(root.clone());
+        }
+        self.metadata.upsert_repo(repo)?;
+        Ok(root)
+    }
+
+    /// Revoke a pinned [`ReleaseTrustRoot`] on `<org>/<repo>`.
+    pub fn revoke_release_trust_root(
+        &self,
+        org_id: &str,
+        repo_name: &str,
+        key_id: &str,
+    ) -> Result<ReleaseTrustRoot, TenantError> {
+        validate_identifier(org_id, "org")?;
+        validate_identifier(repo_name, "repo")?;
+        let ns = format!("{org_id}/{repo_name}");
+        let lock = self.repo_lock(&ns);
+        let _guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut repo = self
+            .metadata
+            .get_repo(org_id, repo_name)?
+            .ok_or_else(|| TenantError::NotFound(format!("repo '{ns}' not found")))?;
+        let target = repo
+            .release_trust_roots
+            .iter_mut()
+            .find(|r| r.key_id == key_id)
+            .ok_or_else(|| {
+                TenantError::NotFound(format!(
+                    "Release trust root '{key_id}' not found on '{ns}'"
+                ))
+            })?;
+        target.status = ReleaseTrustRootStatus::Revoked;
+        let updated = target.clone();
+        self.metadata.upsert_repo(repo)?;
+        Ok(updated)
+    }
+
     /// Attach and verify an RFC 8554 / NIST SP 800-208 LMS/HSS release attestation to `<org>/<repo>`.
+    ///
+    /// Rejects unpinned caller-supplied trust roots unless authorized by policy admin privileges
+    /// or accompanied by a cryptographically verified [`ket_crypto::ReleaseRotationAttestation`]
+    /// signed by an already-pinned active root, and verifies `manifest.graph_sha512`,
+    /// `manifest.log_tip_sha512`, and `manifest.frontier_id` against the repository's verified frontier.
     pub fn attach_release_attestation(
         &self,
         caller: &TenantCaller,
@@ -976,33 +1365,193 @@ impl TenantManager {
             .ok_or_else(|| TenantError::NotFound(format!("repo '{ns}' not found")))?;
 
         if let Some(root) = req.trust_root {
-            if !repo
+            validate_release_trust_root(&root)?;
+            if let Some(existing) = repo
                 .release_trust_roots
                 .iter()
-                .any(|existing| existing.key_id == root.key_id)
+                .find(|existing| existing.key_id == root.key_id)
             {
+                if existing.hss_public_key_hex != root.hss_public_key_hex {
+                    let msg = format!(
+                        "Conflicting HSS public key supplied for already-pinned release trust root '{}'",
+                        root.key_id
+                    );
+                    self.record_security_denial(
+                        "capability_escalation",
+                        &caller.actor_id,
+                        &msg,
+                        Some(ns),
+                    );
+                    return Err(TenantError::Conflict(msg));
+                }
+            } else if let Some(ref rot) = root.rotation_attestation {
+                if let Err(err) =
+                    apply_verified_root_rotation(&mut repo.release_trust_roots, &root, rot)
+                {
+                    self.record_security_denial(
+                        "invalid_signature",
+                        &caller.actor_id,
+                        &err.to_string(),
+                        Some(ns),
+                    );
+                    return Err(err);
+                }
+            } else if caller.is_admin || caller.can_manage_policy {
+                if repo
+                    .release_trust_roots
+                    .iter()
+                    .any(|existing| existing.hss_public_key_hex == root.hss_public_key_hex)
+                {
+                    return Err(TenantError::Conflict(format!(
+                        "Release trust root public key is already pinned on '{ns}'"
+                    )));
+                }
                 repo.release_trust_roots.push(root);
+            } else {
+                let msg = format!(
+                    "Pinning unpinned release trust root '{}' requires admin/policy authorization or a valid signed ReleaseRotationAttestation",
+                    root.key_id
+                );
+                self.record_security_denial(
+                    "capability_escalation",
+                    &caller.actor_id,
+                    &msg,
+                    Some(ns),
+                );
+                return Err(TenantError::Forbidden(msg));
             }
         }
         verify_lms_release_against_pinned_roots(&repo.release_trust_roots, &req.attestation)
             .map_err(|err| {
-                self.record_security_denial("invalid_signature", &caller.actor_id, &err, Some(ns.clone()));
+                self.record_security_denial(
+                    "invalid_signature",
+                    &caller.actor_id,
+                    &err,
+                    Some(ns.clone()),
+                );
                 TenantError::Unauthorized(err)
             })?;
 
-        let entries = self.load_repo_audit_entries(&ns, &repo)?;
-        let mut known_tips: BTreeSet<String> = entries.iter().map(|e| e.entry_hash.clone()).collect();
-        known_tips.insert(PatchLogStore::genesis_hash());
-        if !known_tips.contains(&req.attestation.manifest.log_tip_sha512) {
-            return Err(TenantError::BadRequest(
-                "Release attestation logTipSha512 does not match any verified audit entry in this repo".into(),
-            ));
-        }
+        self.verify_release_manifest_against_repo(&ns, &repo, &req.attestation.manifest)
+            .inspect_err(|err| {
+                self.record_security_denial(
+                    "invalid_signature",
+                    &caller.actor_id,
+                    &err.to_string(),
+                    Some(ns.clone()),
+                );
+            })?;
 
         repo.release_attestations.push(req.attestation);
         let count = repo.release_attestations.len();
         self.metadata.upsert_repo(repo)?;
         Ok(count)
+    }
+
+    fn verify_release_manifest_against_repo(
+        &self,
+        ns: &str,
+        repo: &RepoRecord,
+        manifest: &ket_crypto::ReleaseManifest,
+    ) -> Result<(), TenantError> {
+        let latest_tip = repo
+            .audit_tip_hash
+            .clone()
+            .unwrap_or_else(PatchLogStore::genesis_hash);
+        if manifest.log_tip_sha512 == latest_tip {
+            let expected_merkle = repo
+                .latest_merkle_root
+                .clone()
+                .unwrap_or_else(|| SemanticGraph::default().merkle_root_hex());
+            let expected_graph_sha512 = frontier_graph_sha512(&expected_merkle);
+            if manifest.graph_sha512 != expected_graph_sha512 {
+                return Err(TenantError::BadRequest(
+                    "Release attestation graphSha512 does not match repository frontier digest"
+                        .into(),
+                ));
+            }
+            let expected_fid = repo.latest_frontier.as_deref().unwrap_or("F0");
+            if !frontier_id_matches(&manifest.frontier_id, expected_fid) {
+                return Err(TenantError::BadRequest(format!(
+                    "Release attestation frontierId '{}' does not match repository frontier '{expected_fid}'",
+                    manifest.frontier_id
+                )));
+            }
+            return Ok(());
+        }
+
+        let genesis_graph = self.load_repo_genesis_graph(ns, repo)?;
+        if manifest.log_tip_sha512 == PatchLogStore::genesis_hash() {
+            let expected_graph_sha512 = frontier_graph_sha512(&genesis_graph.merkle_root_hex());
+            if manifest.graph_sha512 != expected_graph_sha512 {
+                return Err(TenantError::BadRequest(
+                    "Release attestation graphSha512 does not match genesis frontier digest".into(),
+                ));
+            }
+            if !frontier_id_matches(&manifest.frontier_id, "F0") {
+                return Err(TenantError::BadRequest(format!(
+                    "Release attestation frontierId '{}' does not match genesis frontier 'F0'",
+                    manifest.frontier_id
+                )));
+            }
+            return Ok(());
+        }
+
+        let Some(ref inv) = repo.inventory else {
+            return Err(TenantError::BadRequest(
+                "Release attestation logTipSha512 does not match any verified audit entry in this repo"
+                    .into(),
+            ));
+        };
+        let entries = self.load_repo_audit_entries(ns, repo)?;
+        let latest_cp: FrontierCheckpoint = self.load_verified_json_object(ns, &inv.latest)?;
+        let mut replay_repo = KetRepo::new(genesis_graph, vec![]);
+        let mut iter = entries.iter();
+        for index in 1..=latest_cp.frontier_index {
+            let fid = format!("F{index}");
+            let tips = inv
+                .frontier_tips
+                .get(&fid)
+                .filter(|t| !t.is_empty())
+                .ok_or_else(|| {
+                    TenantError::Internal(format!("missing stored frontier tips for {fid}"))
+                })?;
+            let mut last_tip_hash = None;
+            for pid in tips {
+                let entry = iter
+                    .next()
+                    .filter(|e| e.patch.id == *pid)
+                    .ok_or_else(|| {
+                        TenantError::Internal(format!("inconsistent stored frontier {fid}"))
+                    })?;
+                replay_repo.frontier_index = index - 1;
+                replay_repo
+                    .replay_committed_patch(entry.patch.clone())
+                    .map_err(TenantError::Internal)?;
+                last_tip_hash = Some(entry.entry_hash.as_str());
+            }
+            if last_tip_hash == Some(manifest.log_tip_sha512.as_str()) {
+                let expected_graph_sha512 =
+                    frontier_graph_sha512(&replay_repo.graph.merkle_root_hex());
+                if manifest.graph_sha512 != expected_graph_sha512 {
+                    return Err(TenantError::BadRequest(format!(
+                        "Release attestation graphSha512 does not match historical frontier {fid} digest"
+                    )));
+                }
+                if !frontier_id_matches(&manifest.frontier_id, &fid) {
+                    return Err(TenantError::BadRequest(format!(
+                        "Release attestation frontierId '{}' does not match historical frontier '{fid}'",
+                        manifest.frontier_id
+                    )));
+                }
+                return Ok(());
+            }
+        }
+
+        Err(TenantError::BadRequest(
+            "Release attestation logTipSha512 does not match any verified frontier in this repo"
+                .into(),
+        ))
     }
 
     /// Export a SLSA v1.0 / audit provenance bundle for `<org>/<repo>` linking the verified
@@ -1350,6 +1899,92 @@ impl TenantManager {
         }
         Ok(out)
     }
+}
+
+fn validate_release_trust_root(root: &ReleaseTrustRoot) -> Result<(), TenantError> {
+    if root.key_id.trim().is_empty() {
+        return Err(TenantError::BadRequest(
+            "Release trust root keyId must not be empty".into(),
+        ));
+    }
+    if root.status != ReleaseTrustRootStatus::Active {
+        return Err(TenantError::BadRequest(format!(
+            "New release trust root '{}' must have active status",
+            root.key_id
+        )));
+    }
+    if root.total_capacity == 0 {
+        return Err(TenantError::BadRequest(format!(
+            "Release trust root '{}' must have non-zero totalCapacity",
+            root.key_id
+        )));
+    }
+    root.decode_wire()
+        .map_err(|e| TenantError::BadRequest(format!("Invalid release trust root wire key: {e}")))?;
+    Ok(())
+}
+
+fn apply_verified_root_rotation(
+    pinned: &mut Vec<ReleaseTrustRoot>,
+    next_root: &ReleaseTrustRoot,
+    rot: &ket_crypto::ReleaseRotationAttestation,
+) -> Result<(), TenantError> {
+    if rot.payload.new_key_id != next_root.key_id
+        || rot.payload.new_hss_public_key_hex != next_root.hss_public_key_hex
+    {
+        return Err(TenantError::Forbidden(
+            "Release rotation attestation successor does not match supplied trust root".into(),
+        ));
+    }
+    let active_exists = pinned
+        .iter()
+        .any(|r| r.status == ReleaseTrustRootStatus::Active);
+    let predecessor = pinned
+        .iter()
+        .find(|r| {
+            let eligible = if active_exists {
+                r.status == ReleaseTrustRootStatus::Active
+            } else {
+                r.status != ReleaseTrustRootStatus::Revoked
+            };
+            eligible
+                && r.key_id == rot.payload.previous_key_id
+                && r.hss_public_key_hex == rot.payload.previous_hss_public_key_hex
+        })
+        .ok_or_else(|| {
+            TenantError::Forbidden(format!(
+                "Release rotation attestation predecessor '{}' is not a currently pinned active trust root",
+                rot.payload.previous_key_id
+            ))
+        })?;
+    if !verify_release_rotation_attestation(&predecessor.hss_public_key_hex, rot) {
+        return Err(TenantError::Forbidden(
+            "Release rotation attestation cryptographic verification failed".into(),
+        ));
+    }
+    for existing in pinned.iter_mut() {
+        if existing.status == ReleaseTrustRootStatus::Active {
+            existing.status = ReleaseTrustRootStatus::Archived;
+            existing.rotated_at_unix = Some(rot.payload.rotated_at_unix);
+            existing.superseded_by = Some(next_root.key_id.clone());
+        }
+    }
+    pinned.push(next_root.clone());
+    Ok(())
+}
+
+fn frontier_graph_sha512(merkle_root_hex: &str) -> String {
+    let mut h = Sha512::new();
+    h.update(b"ket-merkle-frontier-v1:");
+    h.update(merkle_root_hex.as_bytes());
+    hex::encode(h.finalize())
+}
+
+fn frontier_id_matches(manifest_frontier_id: &str, expected_fid: &str) -> bool {
+    manifest_frontier_id == expected_fid
+        || manifest_frontier_id
+            .rsplit_once('@')
+            .is_some_and(|(env, fid)| !env.is_empty() && fid == expected_fid)
 }
 
 fn validate_sha384(hash: &str) -> Result<(), TenantError> {

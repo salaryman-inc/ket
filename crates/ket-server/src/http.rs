@@ -13,24 +13,27 @@ use crate::storage::{
     LocalFsObjectStore, LocalJsonMetadataStore, MetadataStore, ObjectStore,
 };
 use crate::tenant::{
-    ApprovePreviewRequest, AttachReleaseRequest, CreatePreviewRequest, TenantCaller, TenantError,
-    TenantManager, UpdatePreviewDeploymentRequest,
+    ApprovePreviewRequest, AttachReleaseRequest, CertPopAuth, CreatePreviewRequest,
+    IssuedTenantToken, TenantCaller, TenantError, TenantManager, UpdatePreviewDeploymentRequest,
+    DEFAULT_TENANT_TOKEN_TTL_SECS,
 };
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, Method, StatusCode, Uri};
 use axum::response::sse::{Event, KeepAlive};
 use axum::response::{IntoResponse, Response, Sse};
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use futures_util::stream;
 use ket_core::TelemetryCollector;
 use ket_crypto::persistence::{ensure_directory, write_private};
-use ket_crypto::{ActorKeyPair, OrgCapabilityPolicy, RepoCapabilityOverride, ShortLivedCert};
+use ket_crypto::{
+    ActorKeyPair, OrgCapabilityPolicy, ReleaseTrustRoot, RepoCapabilityOverride, ShortLivedCert,
+};
 use ket_daemon::remote::SyncPushRequest;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -132,20 +135,23 @@ struct IssueTokenBody {
     actor_id: String,
     #[serde(default = "default_true")]
     can_write: bool,
+    #[serde(default)]
+    can_manage_policy: bool,
+    #[serde(default)]
+    ttl_secs: Option<u64>,
 }
 
 const fn default_true() -> bool {
     true
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct IssueTokenResponse {
-    token: String,
-    org: String,
-    repo: String,
-    actor_id: String,
-    can_write: bool,
+struct RevokeTokenBody {
+    #[serde(default)]
+    token_id: Option<String>,
+    #[serde(default)]
+    token: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -171,7 +177,15 @@ fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
         .and_then(|v| v.strip_prefix("Bearer "))
 }
 
-fn extract_cert(headers: &HeaderMap) -> Result<Option<ShortLivedCert>, TenantError> {
+struct ExtractedCertPop {
+    cert: ShortLivedCert,
+    cert_chain: Vec<ShortLivedCert>,
+    timestamp: u64,
+    nonce: String,
+    signature_b64: String,
+}
+
+fn extract_cert_pop(headers: &HeaderMap) -> Result<Option<ExtractedCertPop>, TenantError> {
     let Some(raw_hdr) = headers.get("x-ket-cert").and_then(|v| v.to_str().ok()) else {
         return Ok(None);
     };
@@ -180,7 +194,64 @@ fn extract_cert(headers: &HeaderMap) -> Result<Option<ShortLivedCert>, TenantErr
         .map_err(|e| TenantError::Unauthorized(format!("invalid X-Ket-Cert base64: {e}")))?;
     let cert: ShortLivedCert = serde_json::from_slice(&decoded)
         .map_err(|e| TenantError::Unauthorized(format!("invalid X-Ket-Cert JSON: {e}")))?;
-    Ok(Some(cert))
+
+    let cert_chain = if let Some(raw_chain) = headers
+        .get("x-ket-cert-chain")
+        .and_then(|v| v.to_str().ok())
+    {
+        let chain_bytes = B64.decode(raw_chain).map_err(|e| {
+            TenantError::Unauthorized(format!("invalid X-Ket-Cert-Chain base64: {e}"))
+        })?;
+        serde_json::from_slice::<Vec<ShortLivedCert>>(&chain_bytes).map_err(|e| {
+            TenantError::Unauthorized(format!("invalid X-Ket-Cert-Chain JSON: {e}"))
+        })?
+    } else {
+        Vec::new()
+    };
+
+    let ts_raw = headers
+        .get("x-ket-cert-timestamp")
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| {
+            TenantError::Unauthorized(
+                "X-Ket-Cert requires X-Ket-Cert-Timestamp proof-of-possession header".into(),
+            )
+        })?;
+    let timestamp = ts_raw.trim().parse::<u64>().map_err(|_| {
+        TenantError::Unauthorized("invalid X-Ket-Cert-Timestamp integer".into())
+    })?;
+
+    let nonce = headers
+        .get("x-ket-cert-nonce")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            TenantError::Unauthorized(
+                "X-Ket-Cert requires X-Ket-Cert-Nonce proof-of-possession header".into(),
+            )
+        })?
+        .to_string();
+
+    let signature_b64 = headers
+        .get("x-ket-cert-signature")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            TenantError::Unauthorized(
+                "X-Ket-Cert requires X-Ket-Cert-Signature proof-of-possession header".into(),
+            )
+        })?
+        .to_string();
+
+    Ok(Some(ExtractedCertPop {
+        cert,
+        cert_chain,
+        timestamp,
+        nonce,
+        signature_b64,
+    }))
 }
 
 fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<(), TenantError> {
@@ -193,18 +264,40 @@ fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<(), TenantErro
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn authenticate_repo(
     state: &AppState,
     org: &str,
     repo: &str,
+    method: &Method,
+    uri: &Uri,
     headers: &HeaderMap,
+    body: &[u8],
     require_write: bool,
 ) -> Result<TenantCaller, TenantError> {
     let bearer = extract_bearer(headers);
-    let cert = extract_cert(headers)?;
+    let extracted = extract_cert_pop(headers)?;
+    let path_and_query = uri
+        .path_and_query()
+        .map_or_else(|| uri.path(), |pq| pq.as_str());
+    let cert_pop = extracted.as_ref().map(|e| CertPopAuth {
+        cert: e.cert.clone(),
+        cert_chain: e.cert_chain.clone(),
+        method: method.as_str(),
+        path_and_query,
+        body,
+        timestamp: e.timestamp,
+        nonce: &e.nonce,
+        signature_b64: &e.signature_b64,
+    });
     state
         .manager
-        .authenticate_tenant(org, repo, bearer, cert, require_write)
+        .authenticate_tenant(org, repo, bearer, cert_pop, require_write)
+}
+
+fn parse_json_body<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, TenantError> {
+    serde_json::from_slice(body)
+        .map_err(|e| TenantError::BadRequest(format!("invalid JSON body: {e}")))
 }
 
 fn error_response(err: &TenantError) -> Response {
@@ -248,6 +341,9 @@ async fn metrics_handler(
     Query(query): Query<MetricsQuery>,
     headers: HeaderMap,
 ) -> Response {
+    if let Err(err) = require_admin(&state, &headers) {
+        return error_response(&err);
+    }
     let wants_prom = query
         .format
         .as_deref()
@@ -332,7 +428,7 @@ async fn ca_delegate(
     State(state): State<AppState>,
     Json(req): Json<SubDelegateRequest>,
 ) -> Response {
-    let target_repo = req
+    let first_repo = req
         .child_cert
         .scope
         .as_ref()
@@ -341,7 +437,7 @@ async fn ca_delegate(
     match state
         .manager
         .ca
-        .verify_sub_delegation(&req, unix_now(), target_repo)
+        .verify_sub_delegation(&req, unix_now(), None)
     {
         Ok(()) => (
             StatusCode::OK,
@@ -358,7 +454,7 @@ async fn ca_delegate(
                 "capability_escalation",
                 &req.parent_cert.actor_id,
                 err.to_string(),
-                target_repo.map(String::from),
+                first_repo.map(String::from),
             );
             ca_error_response(&err)
         }
@@ -374,15 +470,23 @@ async fn ca_revoke(
         return error_response(&err);
     }
     let actor_for_broadcast = req.actor_id.clone();
-    match state
-        .manager
-        .ca
-        .revoke_cert(req.cert_id, req.actor_id, req.reason)
-    {
+    let target_org = req
+        .org
+        .clone()
+        .or_else(|| state.manager.ca.cert_org(&req.cert_id));
+    match state.manager.ca.revoke_cert_with_options(
+        req.cert_id,
+        req.actor_id,
+        req.reason,
+        req.expires_at,
+        req.excise_history,
+    ) {
         Ok(crl) => {
-            state
-                .manager
-                .broadcast_crl_excision(&crl, actor_for_broadcast.as_deref());
+            state.manager.broadcast_crl_excision(
+                target_org.as_deref(),
+                &crl,
+                actor_for_broadcast.as_deref(),
+            );
             (StatusCode::OK, Json(crl)).into_response()
         }
         Err(err) => ca_error_response(&err),
@@ -490,31 +594,91 @@ async fn issue_repo_token(
     if let Err(err) = require_admin(&state, &headers) {
         return error_response(&err);
     }
-    match state
-        .manager
-        .issue_tenant_token(&org, &repo, &body.actor_id, body.can_write)
-    {
-        Ok(token) => (
-            StatusCode::CREATED,
-            Json(IssueTokenResponse {
-                token,
-                org,
-                repo,
-                actor_id: body.actor_id,
-                can_write: body.can_write,
-            }),
-        )
-            .into_response(),
+    let ttl_secs = body.ttl_secs.unwrap_or(DEFAULT_TENANT_TOKEN_TTL_SECS);
+    match state.manager.issue_tenant_token_with_options(
+        &org,
+        &repo,
+        &body.actor_id,
+        body.can_write,
+        body.can_manage_policy,
+        ttl_secs,
+    ) {
+        Ok(issued) => (StatusCode::CREATED, Json::<IssuedTenantToken>(issued)).into_response(),
+        Err(err) => error_response(&err),
+    }
+}
+
+async fn revoke_repo_token_post(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org, repo)): Path<(String, String)>,
+    Json(body): Json<RevokeTokenBody>,
+) -> Response {
+    if let Err(err) = require_admin(&state, &headers) {
+        return error_response(&err);
+    }
+    let Some(target) = body.token_id.or(body.token) else {
+        return error_response(&TenantError::BadRequest(
+            "tokenId or token is required".into(),
+        ));
+    };
+    match state.manager.revoke_tenant_token(&org, &repo, &target) {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true, "revoked": true }))).into_response(),
+        Err(err) => error_response(&err),
+    }
+}
+
+async fn revoke_repo_token_delete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org, repo, token_id)): Path<(String, String, String)>,
+) -> Response {
+    if let Err(err) = require_admin(&state, &headers) {
+        return error_response(&err);
+    }
+    match state.manager.revoke_tenant_token(&org, &repo, &token_id) {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true, "revoked": true }))).into_response(),
+        Err(err) => error_response(&err),
+    }
+}
+
+async fn pin_release_root(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org, repo)): Path<(String, String)>,
+    Json(root): Json<ReleaseTrustRoot>,
+) -> Response {
+    if let Err(err) = require_admin(&state, &headers) {
+        return error_response(&err);
+    }
+    match state.manager.pin_release_trust_root(&org, &repo, root) {
+        Ok(pinned) => (StatusCode::CREATED, Json(pinned)).into_response(),
+        Err(err) => error_response(&err),
+    }
+}
+
+async fn revoke_release_root(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org, repo, key_id)): Path<(String, String, String)>,
+) -> Response {
+    if let Err(err) = require_admin(&state, &headers) {
+        return error_response(&err);
+    }
+    match state.manager.revoke_release_trust_root(&org, &repo, &key_id) {
+        Ok(revoked) => (StatusCode::OK, Json(revoked)).into_response(),
         Err(err) => error_response(&err),
     }
 }
 
 async fn sync_refs(
     State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
     headers: HeaderMap,
     Path((org, repo)): Path<(String, String)>,
 ) -> Response {
-    let caller = match authenticate_repo(&state, &org, &repo, &headers, false) {
+    let caller = match authenticate_repo(&state, &org, &repo, &method, &uri, &headers, &[], false) {
         Ok(c) => c,
         Err(err) => return error_response(&err),
     };
@@ -526,13 +690,17 @@ async fn sync_refs(
 
 async fn sync_pull(
     State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
     headers: HeaderMap,
     Path((org, repo)): Path<(String, String)>,
+    body: Bytes,
 ) -> Response {
-    let caller = match authenticate_repo(&state, &org, &repo, &headers, false) {
-        Ok(c) => c,
-        Err(err) => return error_response(&err),
-    };
+    let caller =
+        match authenticate_repo(&state, &org, &repo, &method, &uri, &headers, &body, false) {
+            Ok(c) => c,
+            Err(err) => return error_response(&err),
+        };
     match state.manager.get_sync_refs(&caller) {
         Ok(refs) => (StatusCode::OK, Json(refs)).into_response(),
         Err(err) => error_response(&err),
@@ -541,11 +709,13 @@ async fn sync_pull(
 
 async fn sync_get_object(
     State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
     headers: HeaderMap,
     Path((org, repo, hash)): Path<(String, String, String)>,
     Query(query): Query<ObjectQuery>,
 ) -> Response {
-    let caller = match authenticate_repo(&state, &org, &repo, &headers, false) {
+    let caller = match authenticate_repo(&state, &org, &repo, &method, &uri, &headers, &[], false) {
         Ok(c) => c,
         Err(err) => return error_response(&err),
     };
@@ -562,32 +732,44 @@ async fn sync_get_object(
 
 async fn sync_put_object(
     State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
     headers: HeaderMap,
     Path((org, repo, hash)): Path<(String, String, String)>,
     Query(query): Query<ObjectQuery>,
     body: Bytes,
 ) -> Response {
-    let caller = match authenticate_repo(&state, &org, &repo, &headers, true) {
-        Ok(c) => c,
-        Err(err) => return error_response(&err),
-    };
+    let caller =
+        match authenticate_repo(&state, &org, &repo, &method, &uri, &headers, &body, true) {
+            Ok(c) => c,
+            Err(err) => return error_response(&err),
+        };
     match state
         .manager
         .put_sync_object(&caller, &hash, &query.ext, &body)
     {
-        Ok(created) => (StatusCode::OK, Json(json!({ "ok": true, "created": created }))).into_response(),
+        Ok(created) => {
+            (StatusCode::OK, Json(json!({ "ok": true, "created": created }))).into_response()
+        }
         Err(err) => error_response(&err),
     }
 }
 
 async fn sync_push(
     State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
     headers: HeaderMap,
     Path((org, repo)): Path<(String, String)>,
-    Json(req): Json<SyncPushRequest>,
+    body: Bytes,
 ) -> Response {
-    let caller = match authenticate_repo(&state, &org, &repo, &headers, true) {
-        Ok(c) => c,
+    let caller =
+        match authenticate_repo(&state, &org, &repo, &method, &uri, &headers, &body, true) {
+            Ok(c) => c,
+            Err(err) => return error_response(&err),
+        };
+    let req: SyncPushRequest = match parse_json_body(&body) {
+        Ok(r) => r,
         Err(err) => return error_response(&err),
     };
     match state.manager.commit_sync_push(&caller, req) {
@@ -598,10 +780,12 @@ async fn sync_push(
 
 async fn repo_events(
     State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
     headers: HeaderMap,
     Path((org, repo)): Path<(String, String)>,
 ) -> Response {
-    let caller = match authenticate_repo(&state, &org, &repo, &headers, false) {
+    let caller = match authenticate_repo(&state, &org, &repo, &method, &uri, &headers, &[], false) {
         Ok(c) => c,
         Err(err) => return error_response(&err),
     };
@@ -644,18 +828,25 @@ async fn repo_events(
 
 async fn repo_mcp_post(
     State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
     headers: HeaderMap,
     Path((org, repo)): Path<(String, String)>,
-    Json(req): Json<Value>,
+    body: Bytes,
 ) -> Response {
-    let caller = match authenticate_repo(&state, &org, &repo, &headers, false) {
-        Ok(c) => c,
+    let caller =
+        match authenticate_repo(&state, &org, &repo, &method, &uri, &headers, &body, false) {
+            Ok(c) => c,
+            Err(err) => return error_response(&err),
+        };
+    let req: Value = match parse_json_body(&body) {
+        Ok(r) => r,
         Err(err) => return error_response(&err),
     };
     let ns = format!("{org}/{repo}");
-    let method = req["method"].as_str().unwrap_or_default();
+    let method_name = req["method"].as_str().unwrap_or_default();
     let mut out_headers = HeaderMap::new();
-    if method == "initialize" {
+    if method_name == "initialize" {
         let mut raw = [0u8; 16];
         if rand_core::RngCore::try_fill_bytes(&mut rand_core::OsRng, &mut raw).is_ok() {
             let sid = hex::encode(raw);
@@ -689,10 +880,12 @@ async fn repo_mcp_post(
 
 async fn repo_mcp_delete(
     State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
     headers: HeaderMap,
     Path((org, repo)): Path<(String, String)>,
 ) -> Response {
-    if let Err(err) = authenticate_repo(&state, &org, &repo, &headers, false) {
+    if let Err(err) = authenticate_repo(&state, &org, &repo, &method, &uri, &headers, &[], false) {
         return error_response(&err);
     }
     if let Some(sid) = headers.get("mcp-session-id").and_then(|v| v.to_str().ok()) {
@@ -707,10 +900,12 @@ async fn repo_mcp_delete(
 
 async fn list_previews(
     State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
     headers: HeaderMap,
     Path((org, repo)): Path<(String, String)>,
 ) -> Response {
-    let caller = match authenticate_repo(&state, &org, &repo, &headers, false) {
+    let caller = match authenticate_repo(&state, &org, &repo, &method, &uri, &headers, &[], false) {
         Ok(c) => c,
         Err(err) => return error_response(&err),
     };
@@ -722,12 +917,19 @@ async fn list_previews(
 
 async fn create_preview(
     State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
     headers: HeaderMap,
     Path((org, repo)): Path<(String, String)>,
-    Json(req): Json<CreatePreviewRequest>,
+    body: Bytes,
 ) -> Response {
-    let caller = match authenticate_repo(&state, &org, &repo, &headers, true) {
-        Ok(c) => c,
+    let caller =
+        match authenticate_repo(&state, &org, &repo, &method, &uri, &headers, &body, true) {
+            Ok(c) => c,
+            Err(err) => return error_response(&err),
+        };
+    let req: CreatePreviewRequest = match parse_json_body(&body) {
+        Ok(r) => r,
         Err(err) => return error_response(&err),
     };
     match state.manager.create_preview(&caller, req) {
@@ -738,12 +940,19 @@ async fn create_preview(
 
 async fn approve_preview(
     State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
     headers: HeaderMap,
     Path((org, repo, slug)): Path<(String, String, String)>,
-    Json(req): Json<ApprovePreviewRequest>,
+    body: Bytes,
 ) -> Response {
-    let caller = match authenticate_repo(&state, &org, &repo, &headers, true) {
-        Ok(c) => c,
+    let caller =
+        match authenticate_repo(&state, &org, &repo, &method, &uri, &headers, &body, true) {
+            Ok(c) => c,
+            Err(err) => return error_response(&err),
+        };
+    let req: ApprovePreviewRequest = match parse_json_body(&body) {
+        Ok(r) => r,
         Err(err) => return error_response(&err),
     };
     match state.manager.approve_preview(&caller, &slug, &req) {
@@ -754,12 +963,19 @@ async fn approve_preview(
 
 async fn update_preview_deployment(
     State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
     headers: HeaderMap,
     Path((org, repo, slug)): Path<(String, String, String)>,
-    Json(req): Json<UpdatePreviewDeploymentRequest>,
+    body: Bytes,
 ) -> Response {
-    let caller = match authenticate_repo(&state, &org, &repo, &headers, true) {
-        Ok(c) => c,
+    let caller =
+        match authenticate_repo(&state, &org, &repo, &method, &uri, &headers, &body, true) {
+            Ok(c) => c,
+            Err(err) => return error_response(&err),
+        };
+    let req: UpdatePreviewDeploymentRequest = match parse_json_body(&body) {
+        Ok(r) => r,
         Err(err) => return error_response(&err),
     };
     match state.manager.set_preview_deployment(&caller, &slug, req) {
@@ -770,12 +986,19 @@ async fn update_preview_deployment(
 
 async fn attach_release(
     State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
     headers: HeaderMap,
     Path((org, repo)): Path<(String, String)>,
-    Json(req): Json<AttachReleaseRequest>,
+    body: Bytes,
 ) -> Response {
-    let caller = match authenticate_repo(&state, &org, &repo, &headers, true) {
-        Ok(c) => c,
+    let caller =
+        match authenticate_repo(&state, &org, &repo, &method, &uri, &headers, &body, true) {
+            Ok(c) => c,
+            Err(err) => return error_response(&err),
+        };
+    let req: AttachReleaseRequest = match parse_json_body(&body) {
+        Ok(r) => r,
         Err(err) => return error_response(&err),
     };
     match state.manager.attach_release_attestation(&caller, req) {
@@ -790,10 +1013,12 @@ async fn attach_release(
 
 async fn export_provenance(
     State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
     headers: HeaderMap,
     Path((org, repo)): Path<(String, String)>,
 ) -> Response {
-    let caller = match authenticate_repo(&state, &org, &repo, &headers, false) {
+    let caller = match authenticate_repo(&state, &org, &repo, &method, &uri, &headers, &[], false) {
         Ok(c) => c,
         Err(err) => return error_response(&err),
     };
@@ -818,6 +1043,22 @@ fn build_router(state: AppState) -> Router {
         .route("/v1/orgs/{org}/repos", post(create_repo))
         .route("/v1/repos/{org}/{repo}/policy", put(update_repo_policy))
         .route("/v1/repos/{org}/{repo}/tokens", post(issue_repo_token))
+        .route(
+            "/v1/repos/{org}/{repo}/tokens/revoke",
+            post(revoke_repo_token_post),
+        )
+        .route(
+            "/v1/repos/{org}/{repo}/tokens/{token_id}",
+            delete(revoke_repo_token_delete),
+        )
+        .route(
+            "/v1/repos/{org}/{repo}/release-roots",
+            post(pin_release_root),
+        )
+        .route(
+            "/v1/repos/{org}/{repo}/release-roots/{key_id}/revoke",
+            post(revoke_release_root),
+        )
         .route("/v1/repos/{org}/{repo}/sync/refs", get(sync_refs))
         .route(
             "/v1/repos/{org}/{repo}/sync/objects/{hash}",

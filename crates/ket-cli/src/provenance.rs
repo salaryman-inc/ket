@@ -29,6 +29,12 @@ pub(crate) enum ProvenanceAction {
         /// Optional short-lived ML-DSA-87 cert JSON file for hosted provenance fetch
         #[arg(long)]
         cert: Option<PathBuf>,
+        /// Optional ML-DSA-87 subject private key JSON file for `X-Ket-Cert` proof-of-possession
+        #[arg(long)]
+        key: Option<PathBuf>,
+        /// Optional delegation certificate chain JSON array file for sub-delegated certs
+        #[arg(long)]
+        cert_chain: Option<PathBuf>,
         /// Optional RFC 8554 LMS/HSS release attestation JSON file(s) to link into local exports
         #[arg(long = "release-attestation")]
         release_attestations: Vec<PathBuf>,
@@ -114,6 +120,8 @@ pub(crate) fn run(action: ProvenanceAction) -> Result<(), String> {
             remote: remote_url,
             token,
             cert,
+            key,
+            cert_chain,
             release_attestations,
             repo_uri,
             out,
@@ -129,10 +137,31 @@ pub(crate) fn run(action: ProvenanceAction) -> Result<(), String> {
                     }
                     None => None,
                 };
+                let parsed_key = match key {
+                    Some(path) => {
+                        let raw = fs::read(&path)
+                            .map_err(|e| format!("Read key {}: {e}", path.display()))?;
+                        let k: ActorKeyPair = serde_json::from_slice(&raw)
+                            .map_err(|e| format!("Invalid key {}: {e}", path.display()))?;
+                        Some(k)
+                    }
+                    None => None,
+                };
+                let parsed_chain = match cert_chain {
+                    Some(path) => {
+                        let raw = fs::read(&path)
+                            .map_err(|e| format!("Read cert chain {}: {e}", path.display()))?;
+                        serde_json::from_slice::<Vec<ShortLivedCert>>(&raw)
+                            .map_err(|e| format!("Invalid cert chain {}: {e}", path.display()))?
+                    }
+                    None => Vec::new(),
+                };
                 let auth = if token.is_some() || parsed_cert.is_some() {
                     Some(remote::RemoteAuth {
                         bearer_token: token,
                         cert: parsed_cert,
+                        cert_key: parsed_key,
+                        cert_chain: parsed_chain,
                     })
                 } else {
                     None

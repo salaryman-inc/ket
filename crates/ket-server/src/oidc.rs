@@ -6,14 +6,14 @@
 //! `OrgCapabilityPolicy` guardrails, and mints offline-verifiable ML-DSA-87
 //! [`ShortLivedCert`]s and [`SignedCrl`]s without ever holding client private keys.
 
-use crate::storage::{MetadataStore, OrgRecord, RepoRecord};
+use crate::storage::{validate_namespace, MetadataStore, OrgRecord, RepoRecord};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
 use base64::Engine;
 use ket_crypto::{
-    allows_pattern, patterns_attenuate, sign_cert, sign_crl, sign_slsa_provenance_bundle,
-    verify_cert_attenuation, verify_signed_cert_with_crl, ActorKeyPair, CapabilityPolicy,
-    CertDecision, CertScope, CrlEntry, LogTipAttestation, PatchLogStore, ShortLivedCert, SignedCrl,
-    SlsaProvenanceBundle, StatementSignature,
+    allows_pattern, patterns_attenuate, prune_expired_crl_entries, sign_cert, sign_crl,
+    sign_slsa_provenance_bundle, verify_cert_attenuation, verify_cert_chain_with_crl,
+    ActorKeyPair, CapabilityPolicy, CertScope, CrlEntry, LogTipAttestation, PatchLogStore,
+    ShortLivedCert, SignedCrl, SlsaProvenanceBundle, StatementSignature,
 };
 use ring::rand::SystemRandom;
 use ring::signature::{
@@ -24,8 +24,12 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
+
+const DEFAULT_JWKS_TIMEOUT_SECS: u64 = 10;
+const DEFAULT_JWKS_CONNECT_TIMEOUT_SECS: u64 = 5;
+const DEFAULT_CRL_TTL_SECS: u64 = 3600;
 
 /// Error returned by the OIDC verifier or ML-DSA-87 CA service.
 #[derive(Debug, Error)]
@@ -94,27 +98,108 @@ impl JwksProvider for StaticJwksProvider {
     }
 }
 
-/// HTTP(S) JWKS provider that fetches and caches a remote JWKS URI.
+/// Validate that a JWKS URI uses `https://` (or strict loopback `http://` when explicitly enabled).
+pub fn validate_jwks_uri(uri: &str, allow_loopback_http: bool) -> Result<(), CaError> {
+    let trimmed = uri.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(CaError::BadRequest("Invalid JWKS URI".into()));
+    }
+    let (is_https, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return Err(CaError::BadRequest(format!(
+            "JWKS URI '{trimmed}' must use https://"
+        )));
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() || authority.contains('@') {
+        return Err(CaError::BadRequest(format!(
+            "JWKS URI '{trimmed}' has an invalid authority"
+        )));
+    }
+    if is_https {
+        return Ok(());
+    }
+    if !allow_loopback_http {
+        return Err(CaError::BadRequest(format!(
+            "Plaintext HTTP JWKS URI '{trimmed}' is forbidden; use https://"
+        )));
+    }
+    let is_loopback = is_strict_loopback_authority(authority);
+    if !is_loopback {
+        return Err(CaError::BadRequest(format!(
+            "Plaintext HTTP JWKS URI '{trimmed}' is only permitted for loopback hosts"
+        )));
+    }
+    Ok(())
+}
+
+fn is_strict_loopback_authority(authority: &str) -> bool {
+    if let Some(rest) = authority.strip_prefix("[::1]") {
+        return rest.is_empty()
+            || rest
+                .strip_prefix(':')
+                .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    if let Some(p) = port {
+        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+    }
+    host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost")
+}
+
+/// HTTP(S) JWKS provider that fetches and caches a remote JWKS URI with HTTPS enforcement and strict timeouts.
 #[derive(Debug)]
 pub struct HttpJwksProvider {
     jwks_uri: String,
     cache_ttl_secs: u64,
+    allow_loopback_http: bool,
+    timeout: Duration,
     cache: Mutex<Option<(u64, JwksDocument)>>,
 }
 
 impl HttpJwksProvider {
-    /// Create a provider targeting `jwks_uri` with cache TTL `cache_ttl_secs`.
+    /// Create an HTTPS-only JWKS provider targeting `jwks_uri` with cache TTL `cache_ttl_secs`.
     pub fn new(jwks_uri: impl Into<String>, cache_ttl_secs: u64) -> Self {
         Self {
             jwks_uri: jwks_uri.into(),
             cache_ttl_secs,
+            allow_loopback_http: false,
+            timeout: Duration::from_secs(DEFAULT_JWKS_TIMEOUT_SECS),
             cache: Mutex::new(None),
         }
+    }
+
+    /// Explicitly allow plaintext `http://` ONLY for strict loopback hosts (`127.0.0.1`, `[::1]`, `localhost`)
+    /// in local development or integration tests.
+    #[must_use]
+    pub const fn with_allow_loopback_http(mut self, allow: bool) -> Self {
+        self.allow_loopback_http = allow;
+        self
+    }
+
+    /// Override the global HTTP request timeout used for JWKS fetches.
+    #[must_use]
+    pub const fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
     }
 }
 
 impl JwksProvider for HttpJwksProvider {
     fn get_jwks(&self) -> Result<JwksDocument, CaError> {
+        validate_jwks_uri(&self.jwks_uri, self.allow_loopback_http)?;
         let now = unix_now();
         {
             let guard = self
@@ -127,7 +212,17 @@ impl JwksProvider for HttpJwksProvider {
                 }
             }
         }
-        let mut resp = ureq::get(&self.jwks_uri)
+        let connect_timeout = self
+            .timeout
+            .min(Duration::from_secs(DEFAULT_JWKS_CONNECT_TIMEOUT_SECS));
+        let agent_cfg = ureq::Agent::config_builder()
+            .timeout_global(Some(self.timeout))
+            .timeout_connect(Some(connect_timeout))
+            .max_redirects(0)
+            .build();
+        let agent: ureq::Agent = agent_cfg.into();
+        let mut resp = agent
+            .get(&self.jwks_uri)
             .call()
             .map_err(|e| CaError::Internal(format!("JWKS fetch {}: {e}", self.jwks_uri)))?;
         let doc: JwksDocument = resp
@@ -155,6 +250,9 @@ pub enum OidcProviderKind {
 }
 
 /// Policy mapping rule matching a JWT claim value (string or string-array membership).
+///
+/// Multiple matching rules combine monotonically via policy intersection, logical OR on
+/// `require_approval`, and set intersection on repo/environment/module allowlists.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OidcClaimPolicyRule {
@@ -165,6 +263,10 @@ pub struct OidcClaimPolicyRule {
     pub require_approval: bool,
     #[serde(default)]
     pub allowed_repos: Vec<String>,
+    #[serde(default)]
+    pub allowed_envs: Vec<String>,
+    #[serde(default)]
+    pub allowed_modules: Vec<String>,
 }
 
 /// Configuration for a trusted OIDC / SSO identity provider registered with the CA.
@@ -178,6 +280,10 @@ pub struct OidcProviderConfig {
     pub default_policy_ceiling: CapabilityPolicy,
     pub default_require_approval: bool,
     pub allowed_repos: Vec<String>,
+    /// Required immutable GitHub `repository_owner_id` allowlist for `GitHubActions` providers.
+    pub allowed_repository_owner_ids: Vec<String>,
+    /// Optional explicit `<org>/<repo>` -> immutable GitHub `repository_id` bindings.
+    pub repo_id_bindings: BTreeMap<String, String>,
     pub claim_rules: Vec<OidcClaimPolicyRule>,
     pub clock_skew_secs: u64,
     pub jwks_provider: Arc<dyn JwksProvider>,
@@ -192,6 +298,10 @@ impl fmt::Debug for OidcProviderConfig {
             .field("audience", &self.audience)
             .field("default_org", &self.default_org)
             .field("allowed_repos", &self.allowed_repos)
+            .field(
+                "allowed_repository_owner_ids",
+                &self.allowed_repository_owner_ids,
+            )
             .finish_non_exhaustive()
     }
 }
@@ -214,6 +324,8 @@ pub struct VerifiedOidcClaims {
     pub actor_id: String,
     pub org: String,
     pub mapped_repos: Vec<String>,
+    pub repository_id: Option<String>,
+    pub repository_owner_id: Option<String>,
     pub raw_claims: Value,
 }
 
@@ -415,10 +527,52 @@ fn sanitize_actor_fragment(raw: &str) -> String {
         .collect()
 }
 
+fn extract_claim_id(claims: &Value, key: &str) -> Option<String> {
+    match claims.get(key) {
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty()
+                || !trimmed
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        Some(Value::Number(n)) => n.as_u64().filter(|v| *v > 0).map(|v| v.to_string()),
+        _ => None,
+    }
+}
+
+fn validate_github_actions_audience(audience: &str) -> Result<(), CaError> {
+    let trimmed = audience.trim();
+    if trimmed.is_empty()
+        || trimmed == "*"
+        || trimmed.starts_with("https://github.com/")
+        || trimmed.starts_with("http://github.com/")
+    {
+        return Err(CaError::Forbidden(format!(
+            "GitHubActions OIDC provider must configure a server-specific audience (got '{trimmed}')"
+        )));
+    }
+    Ok(())
+}
+
+struct MappedProviderClaims {
+    verified: VerifiedOidcClaims,
+    ceiling: CapabilityPolicy,
+    require_approval: bool,
+    mapped_repos: Vec<String>,
+    mapped_envs: Vec<String>,
+    mapped_modules: Vec<String>,
+}
+
 fn map_provider_claims(
     provider: &OidcProviderConfig,
     claims: &Value,
-) -> (VerifiedOidcClaims, CapabilityPolicy, bool, Vec<String>) {
+) -> Result<MappedProviderClaims, CaError> {
     let iss = claims["iss"].as_str().unwrap_or_default().to_string();
     let sub = claims["sub"].as_str().unwrap_or_default().to_string();
     let aud = match claims.get("aud") {
@@ -432,30 +586,88 @@ fn map_provider_claims(
     let exp = claims["exp"].as_u64().unwrap_or(0);
     let nbf = claims.get("nbf").and_then(Value::as_u64);
 
-    let (actor_id, org, mut mapped_repos) = match provider.kind {
+    let (actor_id, org, mut mapped_repos, repository_id, repository_owner_id) = match provider.kind
+    {
         OidcProviderKind::GitHubActions => {
+            validate_github_actions_audience(&provider.audience)?;
             let repo_full = claims
                 .get("repository")
                 .and_then(Value::as_str)
-                .unwrap_or_default();
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    CaError::InvalidToken(
+                        "GitHub Actions OIDC token missing 'repository' claim".into(),
+                    )
+                })?;
+            let (repo_org, _repo_name) = validate_namespace(repo_full).map_err(|_| {
+                CaError::InvalidToken(format!(
+                    "Malformed GitHub Actions 'repository' claim '{repo_full}'"
+                ))
+            })?;
+            let repo_id = extract_claim_id(claims, "repository_id").ok_or_else(|| {
+                CaError::InvalidToken(
+                    "GitHub Actions OIDC token missing immutable 'repository_id' claim".into(),
+                )
+            })?;
+            let repo_owner_id =
+                extract_claim_id(claims, "repository_owner_id").ok_or_else(|| {
+                    CaError::InvalidToken(
+                        "GitHub Actions OIDC token missing immutable 'repository_owner_id' claim"
+                            .into(),
+                    )
+                })?;
+            if provider.allowed_repository_owner_ids.is_empty()
+                || !provider
+                    .allowed_repository_owner_ids
+                    .iter()
+                    .any(|id| id == &repo_owner_id)
+            {
+                return Err(CaError::Forbidden(format!(
+                    "GitHub Actions repository_owner_id '{repo_owner_id}' is not authorized by provider '{}'",
+                    provider.provider_id
+                )));
+            }
+            if !provider.repo_id_bindings.is_empty() {
+                match provider.repo_id_bindings.get(repo_full) {
+                    Some(expected_id) if expected_id == &repo_id => {}
+                    Some(expected_id) => {
+                        return Err(CaError::Forbidden(format!(
+                            "GitHub Actions repository_id '{repo_id}' does not match bound id '{expected_id}' for '{repo_full}'"
+                        )));
+                    }
+                    None => {
+                        return Err(CaError::Forbidden(format!(
+                            "GitHub Actions repository '{repo_full}' (id '{repo_id}') is not bound in provider '{}'",
+                            provider.provider_id
+                        )));
+                    }
+                }
+            }
+            let intersected =
+                intersect_patterns(&provider.allowed_repos, &[repo_full.to_string()]);
+            if intersected.is_empty() {
+                return Err(CaError::Forbidden(format!(
+                    "GitHub Actions repository '{repo_full}' is outside provider allowedRepos"
+                )));
+            }
             let gha_actor = claims
                 .get("actor")
                 .and_then(Value::as_str)
                 .unwrap_or(&sub);
-            let org = repo_full
-                .split_once('/')
-                .map_or_else(|| provider.default_org.clone(), |(o, _)| o.to_string());
-            let repos = if repo_full.contains('/') {
-                vec![repo_full.to_string()]
-            } else {
-                provider.allowed_repos.clone()
-            };
             let actor = format!(
-                "gha:{}:{}",
-                sanitize_actor_fragment(repo_full),
+                "gha:{}:{}:{}",
+                sanitize_actor_fragment(&repo_owner_id),
+                sanitize_actor_fragment(&repo_id),
                 sanitize_actor_fragment(gha_actor)
             );
-            (actor, org, repos)
+            (
+                actor,
+                repo_org,
+                intersected,
+                Some(repo_id),
+                Some(repo_owner_id),
+            )
         }
         OidcProviderKind::GitHubSso => {
             let login = claims
@@ -468,6 +680,8 @@ fn map_provider_claims(
                 format!("github:{}", sanitize_actor_fragment(login)),
                 provider.default_org.clone(),
                 provider.allowed_repos.clone(),
+                None,
+                None,
             )
         }
         OidcProviderKind::GoogleSso => {
@@ -479,6 +693,8 @@ fn map_provider_claims(
                 format!("google:{}", sanitize_actor_fragment(email)),
                 provider.default_org.clone(),
                 provider.allowed_repos.clone(),
+                None,
+                None,
             )
         }
         OidcProviderKind::OktaSso => {
@@ -491,23 +707,35 @@ fn map_provider_claims(
                 format!("okta:{}", sanitize_actor_fragment(user)),
                 provider.default_org.clone(),
                 provider.allowed_repos.clone(),
+                None,
+                None,
             )
         }
         OidcProviderKind::GenericOidc => (
             format!("oidc:{}", sanitize_actor_fragment(&sub)),
             provider.default_org.clone(),
             provider.allowed_repos.clone(),
+            None,
+            None,
         ),
     };
 
     let mut ceiling = provider.default_policy_ceiling.clone();
     let mut require_approval = provider.default_require_approval;
+    let mut mapped_envs = vec!["*".to_string()];
+    let mut mapped_modules = vec!["*".to_string()];
     for rule in &provider.claim_rules {
         if claim_matches(claims, &rule.claim_key, &rule.claim_value) {
-            ceiling = rule.policy_ceiling.clone();
-            require_approval = rule.require_approval;
+            ceiling = intersect_policies(&ceiling, &rule.policy_ceiling);
+            require_approval |= rule.require_approval;
             if !rule.allowed_repos.is_empty() {
-                mapped_repos.clone_from(&rule.allowed_repos);
+                mapped_repos = intersect_patterns(&mapped_repos, &rule.allowed_repos);
+            }
+            if !rule.allowed_envs.is_empty() {
+                mapped_envs = intersect_patterns(&mapped_envs, &rule.allowed_envs);
+            }
+            if !rule.allowed_modules.is_empty() {
+                mapped_modules = intersect_patterns(&mapped_modules, &rule.allowed_modules);
             }
         }
     }
@@ -521,9 +749,18 @@ fn map_provider_claims(
         actor_id,
         org,
         mapped_repos: mapped_repos.clone(),
+        repository_id,
+        repository_owner_id,
         raw_claims: claims.clone(),
     };
-    (verified, ceiling, require_approval, mapped_repos)
+    Ok(MappedProviderClaims {
+        verified,
+        ceiling,
+        require_approval,
+        mapped_repos,
+        mapped_envs,
+        mapped_modules,
+    })
 }
 
 /// Request payload for `POST /v1/ca/issue` to exchange an OIDC token for a short-lived ML-DSA-87 cert.
@@ -570,6 +807,12 @@ pub struct RevokeCertRequest {
     pub actor_id: Option<String>,
     #[serde(default = "default_revoke_reason")]
     pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
+    #[serde(default)]
+    pub excise_history: bool,
 }
 
 fn default_revoke_reason() -> String {
@@ -583,6 +826,15 @@ pub struct SubDelegateRequest {
     pub parent_cert: ShortLivedCert,
     /// Client-created child certificate signed by the parent's ML-DSA-87 key.
     pub child_cert: ShortLivedCert,
+    /// Optional ancestor chain when `parent_cert` is itself a delegated certificate.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cert_chain: Vec<ShortLivedCert>,
+}
+
+#[derive(Debug, Clone)]
+struct IssuedCertMeta {
+    org: Option<String>,
+    not_after: u64,
 }
 
 /// Hosted ML-DSA-87 Certificate Authority and OIDC/SSO verifier.
@@ -591,6 +843,8 @@ pub struct CaService {
     providers: RwLock<Vec<OidcProviderConfig>>,
     metadata: Arc<dyn MetadataStore>,
     crl: Mutex<SignedCrl>,
+    delegated_certs: Mutex<BTreeMap<String, ShortLivedCert>>,
+    issued_cert_meta: Mutex<BTreeMap<String, IssuedCertMeta>>,
 }
 
 impl fmt::Debug for CaService {
@@ -621,7 +875,30 @@ impl CaService {
             .load_crl()
             .map_err(|e| CaError::Internal(e.to_string()))?
         {
-            Some(existing) if existing.issuer_id == ca_keys.actor_id => existing,
+            Some(existing) if existing.issuer_id == ca_keys.actor_id && now <= existing.next_update => {
+                existing
+            }
+            Some(existing) if existing.issuer_id == ca_keys.actor_id => {
+                let mut entries = existing.entries;
+                prune_expired_crl_entries(&mut entries, now);
+                let refreshed = sign_crl(
+                    &ca_keys,
+                    SignedCrl {
+                        version: 1,
+                        issuer_id: ca_keys.actor_id.clone(),
+                        sequence: existing.sequence.saturating_add(1),
+                        issued_at: now,
+                        next_update: now + DEFAULT_CRL_TTL_SECS,
+                        entries,
+                        issuer_signature: None,
+                    },
+                )
+                .map_err(CaError::Internal)?;
+                metadata
+                    .save_crl(refreshed.clone())
+                    .map_err(|e| CaError::Internal(e.to_string()))?;
+                refreshed
+            }
             _ => {
                 let fresh = sign_crl(
                     &ca_keys,
@@ -630,7 +907,7 @@ impl CaService {
                         issuer_id: ca_keys.actor_id.clone(),
                         sequence: 1,
                         issued_at: now,
-                        next_update: now + 3600,
+                        next_update: now + DEFAULT_CRL_TTL_SECS,
                         entries: Vec::new(),
                         issuer_signature: None,
                     },
@@ -642,12 +919,39 @@ impl CaService {
                 fresh
             }
         };
+        let loaded_delegated = metadata
+            .load_delegated_certs()
+            .map_err(|e| CaError::Internal(e.to_string()))?;
+        let mut delegated_map = BTreeMap::new();
+        let mut meta_map = BTreeMap::new();
+        for cert in loaded_delegated {
+            let org = infer_org_from_cert(&cert);
+            meta_map.insert(
+                cert.cert_id.clone(),
+                IssuedCertMeta {
+                    org,
+                    not_after: cert.not_after,
+                },
+            );
+            delegated_map.insert(cert.cert_id.clone(), cert);
+        }
         Ok(Self {
             ca_keys,
             providers: RwLock::new(providers),
             metadata,
             crl: Mutex::new(initial_crl),
+            delegated_certs: Mutex::new(delegated_map),
+            issued_cert_meta: Mutex::new(meta_map),
         })
+    }
+
+    /// Resolve the organization associated with a previously issued or delegated certificate ID.
+    pub fn cert_org(&self, cert_id: &str) -> Option<String> {
+        self.issued_cert_meta
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(cert_id)
+            .and_then(|m| m.org.clone())
     }
 
     /// Register an additional OIDC/SSO identity provider at runtime.
@@ -677,12 +981,31 @@ impl CaService {
         sign_slsa_provenance_bundle(bundle, &self.ca_keys).map_err(CaError::Internal)
     }
 
-    /// Return the latest ML-DSA-87 signed CRL.
+    /// Return the latest ML-DSA-87 signed CRL, refreshing and pruning expired entries when stale.
     pub fn current_crl(&self) -> SignedCrl {
-        self.crl
+        let mut guard = self
+            .crl
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = unix_now();
+        if now >= guard.next_update || guard.next_update < guard.issued_at {
+            let mut entries = guard.entries.clone();
+            prune_expired_crl_entries(&mut entries, now);
+            let next = SignedCrl {
+                version: 1,
+                issuer_id: self.ca_keys.actor_id.clone(),
+                sequence: guard.sequence.saturating_add(1),
+                issued_at: now,
+                next_update: now + DEFAULT_CRL_TTL_SECS,
+                entries,
+                issuer_signature: None,
+            };
+            if let Ok(signed) = sign_crl(&self.ca_keys, next) {
+                let _ = self.metadata.save_crl(signed.clone());
+                *guard = signed;
+            }
+        }
+        guard.clone()
     }
 
     /// Verify an OIDC JWT and mint a scoped, offline-verifiable ML-DSA-87 [`ShortLivedCert`].
@@ -717,6 +1040,10 @@ impl CaService {
                 CaError::UntrustedIssuer(format!("unregistered OIDC issuer '{unverified_iss}'"))
             })?;
 
+        if provider.kind == OidcProviderKind::GitHubActions {
+            validate_github_actions_audience(&provider.audience)?;
+        }
+
         let jwks = provider.jwks_provider.get_jwks()?;
         let claims = verify_jwt_with_jwks(
             &req.id_token,
@@ -726,13 +1053,22 @@ impl CaService {
             now_unix,
             provider.clock_skew_secs,
         )?;
-        let (verified, oidc_ceiling, oidc_require_approval, mapped_repos) =
-            map_provider_claims(provider, &claims);
+        let mapped = map_provider_claims(provider, &claims)?;
 
-        if !allows_pattern(&mapped_repos, &target_namespace) {
+        if provider.kind == OidcProviderKind::GitHubActions {
+            if let Some(ref pinned_repo_id) = repo.github_repository_id {
+                if mapped.verified.repository_id.as_deref() != Some(pinned_repo_id.as_str()) {
+                    return Err(CaError::Forbidden(format!(
+                        "GitHub Actions repository_id does not match pinned repository id '{pinned_repo_id}' for '{target_namespace}'"
+                    )));
+                }
+            }
+        }
+
+        if !allows_pattern(&mapped.mapped_repos, &target_namespace) {
             return Err(CaError::Forbidden(format!(
                 "OIDC identity '{}' is not authorized for repository '{target_namespace}'",
-                verified.actor_id
+                mapped.verified.actor_id
             )));
         }
 
@@ -740,9 +1076,16 @@ impl CaService {
             .policy
             .merge_repo_override(&repo.repo, &repo.repo_override)
             .map_err(CaError::Forbidden)?;
+        let (org_repo_envs, org_repo_modules) = org
+            .policy
+            .effective_scope_bounds(&repo.repo, &repo.repo_override)
+            .map_err(CaError::Forbidden)?;
 
-        let effective_ceiling = intersect_policies(&org_repo_policy, &oidc_ceiling);
-        let effective_require_approval = org_repo_require_approval || oidc_require_approval;
+        let effective_ceiling = intersect_policies(&org_repo_policy, &mapped.ceiling);
+        let effective_require_approval = org_repo_require_approval || mapped.require_approval;
+        let effective_allowed_envs = intersect_patterns(&org_repo_envs, &mapped.mapped_envs);
+        let effective_allowed_modules =
+            intersect_patterns(&org_repo_modules, &mapped.mapped_modules);
 
         let max_ttl = org.policy.max_cert_ttl_secs.clamp(1, 86_400);
         if req.ttl_secs == 0 || req.ttl_secs > max_ttl {
@@ -755,8 +1098,8 @@ impl CaService {
         let actor_id = req
             .actor_id_hint
             .as_deref()
-            .filter(|h| *h == verified.actor_id)
-            .map_or_else(|| verified.actor_id.clone(), String::from);
+            .filter(|h| *h == mapped.verified.actor_id)
+            .map_or_else(|| mapped.verified.actor_id.clone(), String::from);
 
         let subject_check = ActorKeyPair {
             actor_id: actor_id.clone(),
@@ -776,9 +1119,26 @@ impl CaService {
                 "Requested allowedRepos escapes target repository '{target_namespace}'"
             )));
         }
+        if !patterns_attenuate(&effective_allowed_envs, &scope.allowed_envs) {
+            return Err(CaError::Forbidden(format!(
+                "Requested allowedEnvs {:?} exceeds org/OIDC policy {:?}",
+                scope.allowed_envs, effective_allowed_envs
+            )));
+        }
+        if !patterns_attenuate(&effective_allowed_modules, &scope.allowed_modules) {
+            return Err(CaError::Forbidden(format!(
+                "Requested allowedModules {:?} exceeds org/OIDC policy {:?}",
+                scope.allowed_modules, effective_allowed_modules
+            )));
+        }
+        if scope.can_issue_certs && !effective_ceiling.can_issue_certs {
+            return Err(CaError::Forbidden(
+                "Requested canIssueCerts capability is disallowed by org/OIDC policy".into(),
+            ));
+        }
 
-        let mut issuer_policy_with_cert_cap = effective_ceiling;
-        issuer_policy_with_cert_cap.can_issue_certs = true;
+        let mut ca_attenuation_ceiling = effective_ceiling;
+        ca_attenuation_ceiling.can_issue_certs = true;
 
         let cert_id = self
             .ca_keys
@@ -798,7 +1158,7 @@ impl CaService {
         };
 
         verify_cert_attenuation(
-            &issuer_policy_with_cert_cap,
+            &ca_attenuation_ceiling,
             effective_require_approval,
             None,
             &unsigned,
@@ -806,6 +1166,16 @@ impl CaService {
         .map_err(CaError::Forbidden)?;
 
         let signed = sign_cert(&self.ca_keys, unsigned).map_err(CaError::Internal)?;
+        self.issued_cert_meta
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                signed.cert_id.clone(),
+                IssuedCertMeta {
+                    org: Some(req.org.clone()),
+                    not_after: signed.not_after,
+                },
+            );
         Ok(OidcIssueResponse {
             cert: signed,
             ca_public_key: self.ca_public_key(),
@@ -813,48 +1183,70 @@ impl CaService {
         })
     }
 
-    /// Verify a client-signed attenuated sub-delegation chain (`parent_cert` -> `child_cert`)
-    /// where any principal holding `canIssueCerts` can delegate without hardcoded human-only gates.
+    /// Verify and persist a client-signed attenuated sub-delegation chain (`parent_cert` -> `child_cert`)
+    /// against this CA, checking CRL freshness, root CA CRLs, and all `allowedRepos` scopes.
     pub fn verify_sub_delegation(
         &self,
         req: &SubDelegateRequest,
         now_unix: u64,
         target_repo: Option<&str>,
     ) -> Result<(), CaError> {
-        self.verify_cert(&req.parent_cert, now_unix, target_repo)?;
-        let parent_scope = req
-            .parent_cert
+        let child_scope = req
+            .child_cert
             .scope
             .as_ref()
-            .ok_or_else(|| CaError::Forbidden("parent certificate lacks explicit scope".into()))?;
-        if !parent_scope.can_issue_certs {
+            .ok_or_else(|| CaError::Forbidden("child certificate must declare explicit scope".into()))?;
+        if child_scope.allowed_repos.is_empty() {
             return Err(CaError::Forbidden(
-                "parent certificate lacks canIssueCerts capability".into(),
+                "child certificate must specify non-empty allowedRepos".into(),
             ));
         }
 
-        let parent_key = ActorKeyPair {
-            actor_id: req.parent_cert.actor_id.clone(),
-            algorithm: "ML-DSA-87".to_string(),
-            public_key_b64: req.parent_cert.subject_public_key_b64.clone(),
-            private_key_b64: None,
-        };
-        let mut trusted = BTreeMap::new();
-        trusted.insert(parent_key.actor_id.clone(), parent_key);
-        let crl = self.current_crl();
-        let decision = verify_signed_cert_with_crl(&trusted, &[], &[crl], now_unix, &req.child_cert);
-        if decision != CertDecision::Valid {
-            return Err(CaError::InvalidCert(decision.as_oracle_str()));
+        let mut presented_chain = req.cert_chain.clone();
+        presented_chain.push(req.parent_cert.clone());
+
+        let mut repos_to_check: Vec<&str> = child_scope
+            .allowed_repos
+            .iter()
+            .map(String::as_str)
+            .collect();
+        if let Some(tr) = target_repo {
+            if !repos_to_check.contains(&tr) {
+                repos_to_check.push(tr);
+            }
         }
 
-        let parent_policy = policy_from_cert(&req.parent_cert);
-        verify_cert_attenuation(
-            &parent_policy,
-            parent_scope.require_approval,
-            Some(&req.parent_cert),
+        let verified_chain = self.verify_chain_internal(
             &req.child_cert,
-        )
-        .map_err(CaError::Forbidden)?;
+            &presented_chain,
+            now_unix,
+            &repos_to_check,
+        )?;
+
+        {
+            let mut delegated = self
+                .delegated_certs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut meta = self
+                .issued_cert_meta
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for cert in &verified_chain {
+                delegated.insert(cert.cert_id.clone(), cert.clone());
+                meta.insert(
+                    cert.cert_id.clone(),
+                    IssuedCertMeta {
+                        org: infer_org_from_cert(cert),
+                        not_after: cert.not_after,
+                    },
+                );
+                self.metadata
+                    .save_delegated_cert(cert.clone())
+                    .map_err(|e| CaError::Internal(e.to_string()))?;
+            }
+        }
+
         Ok(())
     }
 
@@ -865,21 +1257,57 @@ impl CaService {
         actor_id: Option<String>,
         reason: String,
     ) -> Result<SignedCrl, CaError> {
+        self.revoke_cert_with_options(cert_id, actor_id, reason, None, false)
+    }
+
+    /// Revoke a certificate with optional expiration metadata and retroactive history excision flag,
+    /// pruning expired cert-only entries before publishing a freshly signed CRL.
+    pub fn revoke_cert_with_options(
+        &self,
+        cert_id: String,
+        actor_id: Option<String>,
+        reason: String,
+        expires_at: Option<u64>,
+        excise_history: bool,
+    ) -> Result<SignedCrl, CaError> {
         if cert_id.trim().is_empty() {
             return Err(CaError::BadRequest("certId must not be empty".into()));
         }
+        let resolved_expires = expires_at.or_else(|| {
+            if actor_id.is_none() && !excise_history {
+                self.issued_cert_meta
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&cert_id)
+                    .map(|m| m.not_after)
+            } else {
+                None
+            }
+        });
         let mut guard = self
             .crl
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = unix_now();
         let mut entries = guard.entries.clone();
-        if !entries.iter().any(|e| e.cert_id == cert_id) {
+        prune_expired_crl_entries(&mut entries, now);
+        if let Some(existing) = entries.iter_mut().find(|e| e.cert_id == cert_id) {
+            if actor_id.is_some() {
+                existing.actor_id = actor_id;
+            }
+            existing.excise_history |= excise_history;
+            existing.reason = reason;
+            if resolved_expires.is_some() {
+                existing.expires_at = resolved_expires;
+            }
+        } else {
             entries.push(CrlEntry {
                 cert_id,
                 actor_id,
                 revoked_at: now,
                 reason,
+                expires_at: resolved_expires,
+                excise_history,
             });
         }
         let next = SignedCrl {
@@ -887,7 +1315,7 @@ impl CaService {
             issuer_id: self.ca_keys.actor_id.clone(),
             sequence: guard.sequence.saturating_add(1),
             issued_at: now,
-            next_update: now + 3600,
+            next_update: now + DEFAULT_CRL_TTL_SECS,
             entries,
             issuer_signature: None,
         };
@@ -899,34 +1327,109 @@ impl CaService {
         Ok(signed)
     }
 
-    /// Verify a [`ShortLivedCert`] against this CA's public key, TTL, signed CRL, and optional tenant repo scope.
+    /// Verify a [`ShortLivedCert`] against this CA's public key, TTL, signed CRL, persisted delegation
+    /// chains, and optional tenant repo scope.
     pub fn verify_cert(
         &self,
         cert: &ShortLivedCert,
         now_unix: u64,
         target_repo: Option<&str>,
     ) -> Result<(), CaError> {
-        let mut trusted = BTreeMap::new();
-        trusted.insert(self.ca_keys.actor_id.clone(), self.ca_public_key());
-        let crl = self.current_crl();
-        let decision = verify_signed_cert_with_crl(&trusted, &[], &[crl], now_unix, cert);
-        if decision != CertDecision::Valid {
-            return Err(CaError::InvalidCert(decision.as_oracle_str()));
-        }
-        if let Some(repo_ns) = target_repo {
-            let allowed = cert
-                .scope
-                .as_ref()
-                .is_some_and(|s| allows_pattern(&s.allowed_repos, repo_ns));
-            if !allowed {
-                return Err(CaError::Forbidden(format!(
-                    "Certificate '{}' is not scoped for repository '{repo_ns}'",
-                    cert.cert_id
-                )));
-            }
-        }
+        self.verify_cert_with_chain(cert, &[], now_unix, target_repo)
+    }
+
+    /// Verify a [`ShortLivedCert`] with an optional caller-supplied delegation chain (`X-Ket-Cert-Chain`)
+    /// plus persisted chains, applying root CA CRLs across every link in the chain.
+    pub fn verify_cert_with_chain(
+        &self,
+        cert: &ShortLivedCert,
+        presented_chain: &[ShortLivedCert],
+        now_unix: u64,
+        target_repo: Option<&str>,
+    ) -> Result<(), CaError> {
+        let repos: Vec<&str> = target_repo.into_iter().collect();
+        self.verify_chain_internal(cert, presented_chain, now_unix, &repos)?;
         Ok(())
     }
+
+    fn verify_chain_internal(
+        &self,
+        leaf: &ShortLivedCert,
+        presented_chain: &[ShortLivedCert],
+        now_unix: u64,
+        required_repos: &[&str],
+    ) -> Result<Vec<ShortLivedCert>, CaError> {
+        let mut root_cas = BTreeMap::new();
+        root_cas.insert(self.ca_keys.actor_id.clone(), self.ca_public_key());
+
+        let mut combined_chain: Vec<ShortLivedCert> = {
+            self.delegated_certs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .values()
+                .cloned()
+                .collect()
+        };
+        combined_chain.extend(presented_chain.iter().cloned());
+
+        let crl = self.current_crl();
+        let verified_chain = verify_cert_chain_with_crl(
+            &root_cas,
+            &[],
+            &[crl],
+            now_unix,
+            leaf,
+            &combined_chain,
+        )
+        .map_err(|err| {
+            if err.contains("exceeds")
+                || err.contains("cannot grant")
+                || err.contains("lacks canIssueCerts")
+                || err.contains("lacks explicit scope")
+                || err.contains("Approval-gated")
+                || err.contains("allowedRepos")
+            {
+                CaError::Forbidden(err)
+            } else {
+                CaError::InvalidCert(err)
+            }
+        })?;
+
+        for repo_ns in required_repos {
+            for cert in &verified_chain {
+                let allowed = cert
+                    .scope
+                    .as_ref()
+                    .is_some_and(|s| allows_pattern(&s.allowed_repos, repo_ns));
+                if !allowed {
+                    return Err(CaError::Forbidden(format!(
+                        "Certificate '{}' is not scoped for repository '{repo_ns}'",
+                        cert.cert_id
+                    )));
+                }
+            }
+        }
+        Ok(verified_chain)
+    }
+}
+
+fn infer_org_from_cert(cert: &ShortLivedCert) -> Option<String> {
+    let scope = cert.scope.as_ref()?;
+    let mut org: Option<&str> = None;
+    for pattern in &scope.allowed_repos {
+        let candidate = pattern.split_once('/')?.0;
+        if candidate.is_empty() || candidate == "*" {
+            return None;
+        }
+        if let Some(prev) = org {
+            if prev != candidate {
+                return None;
+            }
+        } else {
+            org = Some(candidate);
+        }
+    }
+    org.map(String::from)
 }
 
 fn extract_unverified_iss(token: &str) -> Result<String, CaError> {
@@ -953,10 +1456,26 @@ fn intersect_patterns(a: &[String], b: &[String]) -> Vec<String> {
     if b.iter().any(|p| p == "*") {
         return a.to_vec();
     }
-    a.iter()
-        .filter(|p| b.iter().any(|q| q == *p))
-        .cloned()
-        .collect()
+    let mut out = Vec::new();
+    for pa in a {
+        for pb in b {
+            let candidate = if pa == pb {
+                Some(pa.clone())
+            } else if allows_pattern(std::slice::from_ref(pa), pb) {
+                Some(pb.clone())
+            } else if allows_pattern(std::slice::from_ref(pb), pa) {
+                Some(pa.clone())
+            } else {
+                None
+            };
+            if let Some(item) = candidate {
+                if !out.contains(&item) {
+                    out.push(item);
+                }
+            }
+        }
+    }
+    out
 }
 
 fn intersect_policies(a: &CapabilityPolicy, b: &CapabilityPolicy) -> CapabilityPolicy {
@@ -984,27 +1503,6 @@ fn intersect_policies(a: &CapabilityPolicy, b: &CapabilityPolicy) -> CapabilityP
         can_excise_actors: a.can_excise_actors && b.can_excise_actors,
         can_manage_policy: a.can_manage_policy && b.can_manage_policy,
     }
-}
-
-fn policy_from_cert(cert: &ShortLivedCert) -> CapabilityPolicy {
-    let mut policy = CapabilityPolicy {
-        allowed_nodes: cert.allowed_nodes.clone(),
-        ..CapabilityPolicy::default()
-    };
-    if let Some(scope) = &cert.scope {
-        policy.allow_new_network_effect = scope.allow_network_effects;
-        policy.allow_new_db_effect = scope.allow_db_effects;
-        policy.allow_protected_witness_edits = scope.allow_protected_witness_edits;
-        policy.can_approve_effects = scope.can_approve_effects;
-        policy.can_approve_protected_witnesses = scope.can_approve_protected_witnesses;
-        policy.can_approve_previews = scope.can_approve_previews;
-        policy.can_approve_envs.clone_from(&scope.can_approve_envs);
-        policy.can_issue_certs = scope.can_issue_certs;
-        policy.can_land_lens = scope.can_land_lens;
-        policy.can_sync_remote = scope.can_sync_remote;
-        policy.can_excise_actors = scope.can_excise_actors;
-    }
-    policy
 }
 
 fn unix_now() -> u64 {

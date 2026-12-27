@@ -1,5 +1,5 @@
 use clap::{Args, Subcommand};
-use ket_crypto::ShortLivedCert;
+use ket_crypto::{ActorKeyPair, ShortLivedCert};
 use ket_daemon::{git, remote, KetWorkspaceServer, McpProfile};
 use std::fs;
 use std::path::PathBuf;
@@ -25,6 +25,12 @@ pub(super) struct RemoteAuthArgs {
     /// Optional short-lived ML-DSA-87 certificate JSON file (or `KET_REMOTE_CERT`)
     #[arg(long)]
     cert: Option<PathBuf>,
+    /// Optional ML-DSA-87 subject private key JSON file for `X-Ket-Cert` proof-of-possession (or `KET_REMOTE_KEY`)
+    #[arg(long)]
+    key: Option<PathBuf>,
+    /// Optional delegation certificate chain JSON array file for sub-delegated certs (or `KET_REMOTE_CERT_CHAIN`)
+    #[arg(long)]
+    cert_chain: Option<PathBuf>,
 }
 
 impl RemoteAuthArgs {
@@ -46,10 +52,40 @@ impl RemoteAuthArgs {
             }
             None => None,
         };
+        let key_path = self
+            .key
+            .or_else(|| std::env::var_os("KET_REMOTE_KEY").map(PathBuf::from));
+        let cert_key = match key_path {
+            Some(path) => {
+                let raw = fs::read(&path)
+                    .map_err(|e| format!("Read remote key {}: {e}", path.display()))?;
+                let parsed: ActorKeyPair = serde_json::from_slice(&raw)
+                    .map_err(|e| format!("Invalid remote key {}: {e}", path.display()))?;
+                Some(parsed)
+            }
+            None => None,
+        };
+        let chain_path = self
+            .cert_chain
+            .or_else(|| std::env::var_os("KET_REMOTE_CERT_CHAIN").map(PathBuf::from));
+        let cert_chain = match chain_path {
+            Some(path) => {
+                let raw = fs::read(&path)
+                    .map_err(|e| format!("Read remote cert chain {}: {e}", path.display()))?;
+                serde_json::from_slice::<Vec<ShortLivedCert>>(&raw)
+                    .map_err(|e| format!("Invalid remote cert chain {}: {e}", path.display()))?
+            }
+            None => Vec::new(),
+        };
         if bearer_token.is_none() && cert.is_none() {
             Ok(None)
         } else {
-            Ok(Some(remote::RemoteAuth { bearer_token, cert }))
+            Ok(Some(remote::RemoteAuth {
+                bearer_token,
+                cert,
+                cert_key,
+                cert_chain,
+            }))
         }
     }
 }
