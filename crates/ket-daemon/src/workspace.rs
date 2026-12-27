@@ -1847,22 +1847,31 @@ impl KetWorkspaceServer {
         if landed {
             return Ok(Some(patch_id));
         }
-        if !self.tests.runners.is_empty() || self.tests.has_background_probes() {
-            if let Some(failure) = report
-                .components
-                .iter()
-                .find(|component| component.patch_ids.contains(&patch_id))
-                .and_then(|component| component.verification.as_ref())
-                .filter(|result| !result.ok)
-            {
-                let mut errors = failure.type_errors.clone();
-                for check in failure.witness_results.iter().filter(|check| !check.passed) {
-                    errors.push(format!(
-                        "{}: {}",
-                        check.witness_id,
-                        check.error.as_deref().unwrap_or("failed")
-                    ));
+        if let Some(failure) = report
+            .components
+            .iter()
+            .find(|component| component.patch_ids.contains(&patch_id))
+            .and_then(|component| component.verification.as_ref())
+            .filter(|result| !result.ok)
+        {
+            let mut errors = failure.type_errors.clone();
+            for check in failure.witness_results.iter().filter(|check| !check.passed) {
+                errors.push(format!(
+                    "{}: {}",
+                    check.witness_id,
+                    check.error.as_deref().unwrap_or("failed")
+                ));
+            }
+            if errors.is_empty() {
+                if let Some(detail) = failure
+                    .sandbox
+                    .as_ref()
+                    .and_then(|s| s.detail.as_deref())
+                {
+                    errors.push(detail.to_string());
                 }
+            }
+            if !errors.is_empty() {
                 return Err(format!("Lens verification failed: {}", errors.join("\n")));
             }
         }

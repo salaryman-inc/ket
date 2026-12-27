@@ -6,17 +6,19 @@ use crate::registry::{
     BoundSymbol, LanguageAdapter, LanguageBindRequest, LanguageBindResult, LanguageIngestOutput,
 };
 use crate::sandbox::{
-    aggregate_sandbox_telemetry, run_sandboxed_witness_with_policy, SandboxPolicy,
+    aggregate_sandbox_telemetry, merge_sandbox_telemetry, run_sandboxed_witness_with_policy,
+    SandboxPolicy, DEFAULT_COMPILER_MEMORY_BYTES, DEFAULT_COMPILER_TIMEOUT,
 };
 use ket_core::{
     render_contract_signature_normalized, render_span_indexed, resolve_template, Edge,
-    ExternalImport, GraphOp, ModuleName, NodeId, NodeKind, ProjectedModule, SemanticGraph,
-    SemanticNode, VerificationResult, VerificationTimings, Witness, WitnessResult,
+    ExternalImport, GraphOp, ModuleName, NodeId, NodeKind, ProjectedModule, SandboxTelemetry,
+    SemanticGraph, SemanticNode, VerificationResult, VerificationTimings, Witness, WitnessResult,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+use std::sync::OnceLock;
 use std::time::Instant;
 
 fn ket_module_to_py_import(module: &str) -> Option<String> {
@@ -603,33 +605,40 @@ impl LanguageAdapter for PythonLanguageAdapter {
 
         let t_type = Instant::now();
         let mut type_errors = Vec::new();
+        let mut compiler_telemetry: Option<SandboxTelemetry> = None;
+        let compiler_policy =
+            policy.for_compiler(DEFAULT_COMPILER_TIMEOUT, DEFAULT_COMPILER_MEMORY_BYTES);
         for file in &written {
             let interpreter = python_interpreter(&workspace, file);
-            let mut command = Command::new(&interpreter);
             let project = workspace
                 .ancestors(file)
                 .find(|dir| dir.join("pyproject.toml").is_file());
-            if project.is_some() || Path::new(&interpreter).is_absolute() {
-                command.args(["-c", CHECK_PROJECT_IMPORTS]);
+            let check_dir = project.unwrap_or(&workspace.root);
+            let file_str = file.to_string_lossy().into_owned();
+            let dir_str = check_dir.to_string_lossy().into_owned();
+            let run = if project.is_some() || Path::new(&interpreter).is_absolute() {
+                run_sandboxed_witness_with_policy(
+                    &interpreter,
+                    &["-I", "-B", "-c", CHECK_PROJECT_IMPORTS, &file_str, &dir_str],
+                    &workspace.root,
+                    &compiler_policy,
+                )
             } else {
-                command.args(["-m", "py_compile"]);
-            }
-            let run = command
-                .arg(file)
-                .current_dir(project.unwrap_or(&workspace.root))
-                .output();
+                run_sandboxed_witness_with_policy(
+                    &interpreter,
+                    &["-I", "-B", "-c", CHECK_SYNTAX_ONLY, &file_str],
+                    &workspace.root,
+                    &compiler_policy,
+                )
+            };
             match run {
                 Ok(out) => {
-                    if !out.status.success() {
-                        let msg = format!(
-                            "{}\n{}",
-                            String::from_utf8_lossy(&out.stdout),
-                            String::from_utf8_lossy(&out.stderr)
-                        )
-                        .trim()
-                        .to_string();
-                        type_errors.push(if msg.is_empty() {
-                            format!("py_compile failed with status {}", out.status)
+                    compiler_telemetry =
+                        merge_sandbox_telemetry(compiler_telemetry, Some(out.telemetry));
+                    if !out.success {
+                        let msg = format!("{}\n{}", out.stdout, out.stderr).trim().to_string();
+                        type_errors.push(if out.timed_out || msg.is_empty() {
+                            out.status_desc
                         } else {
                             msg
                         });
@@ -728,7 +737,8 @@ impl LanguageAdapter for PythonLanguageAdapter {
             }
         }
         let wit_ms = t_wit.elapsed().as_secs_f64() * 1000.0;
-        let sandbox = aggregate_sandbox_telemetry(&witness_results);
+        let sandbox =
+            merge_sandbox_telemetry(compiler_telemetry, aggregate_sandbox_telemetry(&witness_results));
         Ok(VerificationResult {
             ok: type_errors.is_empty() && witness_results.iter().all(|r| r.passed),
             type_errors,
@@ -745,25 +755,49 @@ impl LanguageAdapter for PythonLanguageAdapter {
     }
 }
 
-pub(crate) const CHECK_PROJECT_IMPORTS: &str = r"
-import ast, importlib.util, os, py_compile, sys, tokenize
+pub(crate) const CHECK_SYNTAX_ONLY: &str = r"
+import sys
 path = sys.argv[1]
-py_compile.compile(path, doraise=True)
-sys.path[:0] = [os.path.dirname(path), os.path.join(os.getcwd(), 'src')]
-with tokenize.open(path) as source:
-    tree = ast.parse(source.read(), filename=path)
-for stmt in tree.body:
-    if isinstance(stmt, ast.Import):
-        names = [alias.name for alias in stmt.names]
-    elif isinstance(stmt, ast.ImportFrom) and not stmt.level:
-        names = [stmt.module]
-    else:
-        continue
-    for name in names:
-        package = name.partition('.')[0]
-        if importlib.util.find_spec(package) is None:
-            raise ModuleNotFoundError(package)
+with open(path, 'rb') as source:
+    compile(source.read(), path, 'exec', dont_inherit=True)
 ";
+
+pub(crate) const CHECK_PROJECT_IMPORTS: &str = r"
+import ast, importlib.util, os, sys
+path = sys.argv[1]
+project_dir = sys.argv[2] if len(sys.argv) > 2 else os.path.dirname(path)
+base_path = list(sys.path)
+with open(path, 'rb') as source:
+    raw = source.read()
+compile(raw, path, 'exec', dont_inherit=True)
+tree = ast.parse(raw, filename=path)
+try:
+    sys.path[:] = [os.path.dirname(path), os.path.join(project_dir, 'src')] + base_path
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Import):
+            names = [alias.name for alias in stmt.names]
+        elif isinstance(stmt, ast.ImportFrom) and not stmt.level:
+            names = [stmt.module]
+        else:
+            continue
+        for name in names:
+            package = name.partition('.')[0]
+            if importlib.util.find_spec(package) is None:
+                raise ModuleNotFoundError(package)
+finally:
+    sys.path[:] = base_path
+";
+
+fn default_system_python() -> &'static str {
+    static CACHED: OnceLock<&'static str> = OnceLock::new();
+    CACHED.get_or_init(|| {
+        if cfg!(windows) || Command::new("python").arg("--version").output().is_ok() {
+            "python"
+        } else {
+            "python3"
+        }
+    })
+}
 
 pub(crate) fn python_interpreter_in(
     root: &Path,
@@ -792,11 +826,7 @@ pub(crate) fn python_interpreter_in(
             }
         }
     }
-    if cfg!(windows) || Command::new("python").arg("--version").output().is_ok() {
-        "python".into()
-    } else {
-        "python3".into()
-    }
+    default_system_python().into()
 }
 
 fn python_interpreter(workspace: &crate::verification::Workspace, file: &Path) -> String {

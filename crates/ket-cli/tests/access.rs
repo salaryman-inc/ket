@@ -268,7 +268,8 @@ fn certificates_limit_actual_patches_and_survive_daemon_reload() {
     let mut patch: CausalPatch = serde_json::from_value(prep["unsignedPatch"].clone()).unwrap();
     args["clientSignature"] = json!(sign_patch(&mut patch, &key).unwrap());
     args["prepareOnly"] = json!(false);
-    assert_eq!(ws.call_tool("ket_land", &args).unwrap()["ok"], true);
+    let landed = ws.call_tool("ket_land", &args).unwrap();
+    assert_eq!(landed["ok"], true, "{landed}");
     args["prepareOnly"] = json!(true);
     args["code"] = json!("def pay():\n    return 43\n");
     args["solve"] = json!(false);

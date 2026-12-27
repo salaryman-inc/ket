@@ -14,6 +14,7 @@ const SKIP: &[&str] = &[
     "target",
     "__pycache__",
     ".venv",
+    ".cargo",
 ];
 
 /// Nested Git-style rules for existing files and proposed writes or deletions.

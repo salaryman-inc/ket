@@ -760,13 +760,14 @@ impl LanguageAdapter for SvelteLanguageAdapter {
         let workspace = ts_workspace(graph, &modules)?;
         let proj_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let t_type = Instant::now();
-        let type_errors = if scripts.is_empty() {
-            vec![]
+        let (type_errors, compiler_telemetry) = if scripts.is_empty() {
+            (vec![], None)
         } else {
-            check_typescript(graph, &workspace, &scripts, true)?
+            check_typescript(graph, &workspace, &scripts, true, policy)?
         };
         let type_ms = t_type.elapsed().as_secs_f64() * 1000.0;
         let t_wit = Instant::now();
+        let wit_policy = workspace.policy_with_deps(policy);
         let witness_results = if type_errors.is_empty() {
             run_ts_witnesses(
                 graph,
@@ -774,14 +775,17 @@ impl LanguageAdapter for SvelteLanguageAdapter {
                 &scripts,
                 witnesses,
                 "svelte",
-                policy,
+                &wit_policy,
             )?
         } else {
             vec![]
         };
         let wit_ms = t_wit.elapsed().as_secs_f64() * 1000.0;
         let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let sandbox = crate::aggregate_sandbox_telemetry(&witness_results);
+        let sandbox = crate::merge_sandbox_telemetry(
+            compiler_telemetry,
+            crate::aggregate_sandbox_telemetry(&witness_results),
+        );
         Ok(VerificationResult {
             ok: type_errors.is_empty() && witness_results.iter().all(|r| r.passed),
             type_errors,

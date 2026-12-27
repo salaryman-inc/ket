@@ -13,33 +13,39 @@ use crate::cache::{
 use crate::files::output_path;
 use crate::python::{
     python_interpreter_in, run_python_witnesses, PythonLanguageAdapter, CHECK_PROJECT_IMPORTS,
+    CHECK_SYNTAX_ONLY,
 };
 use crate::registry::{LanguageAdapter, LanguageRegistry};
-use crate::rust_lang::{cargo_command, locate_cargo_roots, run_cargo_witnesses, RustLanguageAdapter};
+use crate::rust_lang::{
+    locate_cargo_roots, run_cargo_witnesses, run_sandboxed_cargo, validate_cargo_workspace_safety,
+    RustLanguageAdapter,
+};
 use crate::sandbox::{
-    aggregate_sandbox_telemetry, run_sandboxed_witness_with_policy, SandboxPolicy,
+    aggregate_sandbox_telemetry, merge_sandbox_telemetry, run_sandboxed_witness_with_policy,
+    spawn_sandboxed_interactive, SandboxPolicy, SandboxSpawnError, SandboxedChild,
+    DEFAULT_COMPILER_MEMORY_BYTES, DEFAULT_COMPILER_TIMEOUT, DEFAULT_WITNESS_TIMEOUT,
+    DEFAULT_WORKER_REQUEST_TIMEOUT,
 };
 use crate::svelte::{split_svelte_sfc, SvelteLanguageAdapter};
 use crate::ts::{
-    check_projected_ts_syntax, ensure_ts_configs, run_ts_witnesses_for_files,
-    TypeScriptLanguageAdapter,
+    check_projected_ts_syntax, ensure_ts_configs, extra_read_paths_for_tsc_cmd,
+    resolve_tsc_cmd_js_entrypoint, run_ts_witnesses_for_files, TypeScriptLanguageAdapter,
 };
 use crate::verification::{
-    ancestors_in, configs_in, link_dependencies_in, Workspace,
+    ancestors_in, clone_overlay_for_witness, configs_in, link_dependencies_in, Workspace,
 };
 use ket_core::{
-    resolve_template, EdgeKind, ModuleName, NodeId, NodeKind, SemanticGraph, VerificationResult,
-    VerificationTimings, Witness, WitnessResult,
+    resolve_template, EdgeKind, ModuleName, NodeId, NodeKind, SandboxTelemetry, SemanticGraph,
+    VerificationResult, VerificationTimings, Witness, WitnessResult,
 };
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const MAX_POOLED_SCOPES: usize = 8;
 
@@ -179,30 +185,32 @@ rl.on('close', () => process.exit(0));
 ";
 
 const PY_WORKER_SCRIPT: &str = r#"
-import ast, importlib, importlib.util, json, os, py_compile, sys, tempfile, tokenize
+import ast, importlib, importlib.util, json, os, sys
 
 base_path = list(sys.path)
-temp_dir = tempfile.mkdtemp(prefix='ket_py_warm_')
-pyc_path = os.path.join(temp_dir, 'check.pyc')
 
 def check_one(path, cwd, check_imports):
-    py_compile.compile(path, cfile=pyc_path, doraise=True)
+    with open(path, 'rb') as source:
+        raw = source.read()
+    compile(raw, path, 'exec', dont_inherit=True)
     if check_imports:
+        tree = ast.parse(raw, filename=path)
         importlib.invalidate_caches()
-        sys.path[:] = [os.path.dirname(path), os.path.join(cwd, 'src')] + base_path
-        with tokenize.open(path) as source:
-            tree = ast.parse(source.read(), filename=path)
-        for stmt in tree.body:
-            if isinstance(stmt, ast.Import):
-                names = [alias.name for alias in stmt.names]
-            elif isinstance(stmt, ast.ImportFrom) and not stmt.level:
-                names = [stmt.module]
-            else:
-                continue
-            for name in names:
-                package = name.partition('.')[0]
-                if importlib.util.find_spec(package) is None:
-                    raise ModuleNotFoundError(package)
+        try:
+            sys.path[:] = [os.path.dirname(path), os.path.join(cwd, 'src')] + base_path
+            for stmt in tree.body:
+                if isinstance(stmt, ast.Import):
+                    names = [alias.name for alias in stmt.names]
+                elif isinstance(stmt, ast.ImportFrom) and not stmt.level:
+                    names = [stmt.module]
+                else:
+                    continue
+                for name in names:
+                    package = name.partition('.')[0]
+                    if importlib.util.find_spec(package) is None:
+                        raise ModuleNotFoundError(package)
+        finally:
+            sys.path[:] = base_path
 
 sys.stdout.write(json.dumps({"ready": True}) + "\n")
 sys.stdout.flush()
@@ -227,34 +235,36 @@ for line in sys.stdin:
 "#;
 
 const PY_BATCH_SCRIPT: &str = r#"
-import ast, importlib.util, json, os, py_compile, sys, tempfile, tokenize
+import ast, importlib.util, json, os, sys
 
 check_imports = sys.argv[1] == "1"
 cwd = sys.argv[2]
 files = sys.argv[3:]
 base_path = list(sys.path)
-temp_dir = tempfile.mkdtemp(prefix='ket_py_batch_')
-pyc_path = os.path.join(temp_dir, 'check.pyc')
 errors = []
 
 for path in files:
     try:
-        py_compile.compile(path, cfile=pyc_path, doraise=True)
+        with open(path, 'rb') as source:
+            raw = source.read()
+        compile(raw, path, 'exec', dont_inherit=True)
         if check_imports:
-            sys.path[:] = [os.path.dirname(path), os.path.join(cwd, 'src')] + base_path
-            with tokenize.open(path) as source:
-                tree = ast.parse(source.read(), filename=path)
-            for stmt in tree.body:
-                if isinstance(stmt, ast.Import):
-                    names = [alias.name for alias in stmt.names]
-                elif isinstance(stmt, ast.ImportFrom) and not stmt.level:
-                    names = [stmt.module]
-                else:
-                    continue
-                for name in names:
-                    package = name.partition('.')[0]
-                    if importlib.util.find_spec(package) is None:
-                        raise ModuleNotFoundError(package)
+            tree = ast.parse(raw, filename=path)
+            try:
+                sys.path[:] = [os.path.dirname(path), os.path.join(cwd, 'src')] + base_path
+                for stmt in tree.body:
+                    if isinstance(stmt, ast.Import):
+                        names = [alias.name for alias in stmt.names]
+                    elif isinstance(stmt, ast.ImportFrom) and not stmt.level:
+                        names = [stmt.module]
+                    else:
+                        continue
+                    for name in names:
+                        package = name.partition('.')[0]
+                        if importlib.util.find_spec(package) is None:
+                            raise ModuleNotFoundError(package)
+            finally:
+                sys.path[:] = base_path
     except Exception as exc:
         errors.append({"file": path, "error": f"{type(exc).__name__}: {exc}"})
 
@@ -279,6 +289,12 @@ fn global_npm_root() -> Option<&'static Path> {
             }
         })
         .as_deref()
+}
+
+pub(crate) fn global_tsc_js() -> Option<PathBuf> {
+    let root = global_npm_root()?;
+    let candidate = root.join("typescript/bin/tsc");
+    candidate.is_file().then_some(candidate)
 }
 
 fn resolve_typescript_module(
@@ -482,6 +498,34 @@ fn remove_file_and_empty_parents(path: &Path, stop_at: &Path) {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WorkerSandboxKey {
+    unsafe_allow_unsandboxed: bool,
+    force_unavailable_for_test: bool,
+    extra_read_paths: Vec<PathBuf>,
+}
+
+impl WorkerSandboxKey {
+    fn from_policy(policy: &SandboxPolicy) -> Self {
+        let mut extra = policy.extra_read_paths.clone();
+        extra.sort();
+        extra.dedup();
+        Self {
+            unsafe_allow_unsandboxed: policy.unsafe_allow_unsandboxed,
+            force_unavailable_for_test: policy.force_unavailable_for_test,
+            extra_read_paths: extra,
+        }
+    }
+}
+
+fn worker_request_timeout(policy: &SandboxPolicy) -> Duration {
+    if policy.timeout < DEFAULT_WITNESS_TIMEOUT {
+        policy.timeout
+    } else {
+        policy.timeout.max(DEFAULT_WORKER_REQUEST_TIMEOUT)
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct TsWorkerReply {
     ok: bool,
@@ -492,11 +536,10 @@ struct TsWorkerReply {
 }
 
 struct TsWarmWorker {
-    child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    child: SandboxedChild,
     ts_module: PathBuf,
     config_path: PathBuf,
+    sandbox_key: WorkerSandboxKey,
 }
 
 impl std::fmt::Debug for TsWarmWorker {
@@ -509,39 +552,54 @@ impl std::fmt::Debug for TsWarmWorker {
 }
 
 impl TsWarmWorker {
-    fn spawn(ts_module: &Path, config_path: &Path, cwd: &Path) -> Option<Self> {
-        let mut child = Command::new("node")
-            .current_dir(cwd)
-            .args(["-e", TS_WORKER_SCRIPT])
-            .arg(ts_module)
-            .arg(config_path)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
-        let stdin = child.stdin.take()?;
-        let stdout_pipe = child.stdout.take()?;
-        let mut stdout = BufReader::new(stdout_pipe);
-        let mut ready_line = String::new();
-        if stdout.read_line(&mut ready_line).ok()? == 0 {
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
+    fn spawn(
+        ts_module: &Path,
+        config_path: &Path,
+        cwd: &Path,
+        policy: &SandboxPolicy,
+    ) -> Result<Self, SandboxSpawnError> {
+        let mut worker_policy = policy
+            .for_compiler(DEFAULT_WORKER_REQUEST_TIMEOUT, DEFAULT_COMPILER_MEMORY_BYTES);
+        if let Some(ts_pkg_root) = ts_module.parent().and_then(Path::parent) {
+            if ts_pkg_root.is_dir() {
+                worker_policy = worker_policy.with_extra_read_path(ts_pkg_root);
+            }
+        } else if let Some(parent) = ts_module.parent() {
+            if parent.is_dir() {
+                worker_policy = worker_policy.with_extra_read_path(parent);
+            }
         }
-        let parsed: serde_json::Value = serde_json::from_str(&ready_line).ok()?;
+        let sandbox_key = WorkerSandboxKey::from_policy(&worker_policy);
+        let ts_mod_str = ts_module.to_string_lossy().into_owned();
+        let cfg_str = config_path.to_string_lossy().into_owned();
+        let mut child = spawn_sandboxed_interactive(
+            "node",
+            &["-e", TS_WORKER_SCRIPT, &ts_mod_str, &cfg_str],
+            cwd,
+            &worker_policy,
+        )?;
+        let timeout = worker_request_timeout(policy);
+        let ready_line = child
+            .read_line_timeout(timeout)
+            .map_err(|e| SandboxSpawnError::Io(std::io::Error::other(e)))?;
+        let parsed: serde_json::Value = serde_json::from_str(&ready_line)
+            .map_err(|e| SandboxSpawnError::Io(std::io::Error::other(e)))?;
         if parsed.get("ready").and_then(serde_json::Value::as_bool) != Some(true) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
+            child.kill();
+            return Err(SandboxSpawnError::Io(std::io::Error::other(
+                "ts worker failed ready handshake",
+            )));
         }
-        Some(Self {
+        Ok(Self {
             child,
-            stdin,
-            stdout,
             ts_module: ts_module.to_path_buf(),
             config_path: config_path.to_path_buf(),
+            sandbox_key,
         })
+    }
+
+    fn telemetry(&self) -> SandboxTelemetry {
+        self.child.telemetry().clone()
     }
 
     fn check(
@@ -550,6 +608,7 @@ impl TsWarmWorker {
         added: &[PathBuf],
         removed: &[PathBuf],
         reload_config: bool,
+        timeout: Duration,
     ) -> Result<Vec<String>, String> {
         let req = json!({
             "changed": changed.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>(),
@@ -557,18 +616,13 @@ impl TsWarmWorker {
             "removed": removed.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>(),
             "reloadConfig": reload_config,
         });
-        writeln!(self.stdin, "{req}").map_err(|e| format!("ts worker write failed: {e}"))?;
-        self.stdin
-            .flush()
-            .map_err(|e| format!("ts worker flush failed: {e}"))?;
-        let mut line = String::new();
-        let n = self
-            .stdout
-            .read_line(&mut line)
+        self.child
+            .write_line(&req.to_string())
+            .map_err(|e| format!("ts worker write failed: {e}"))?;
+        let line = self
+            .child
+            .read_line_timeout(timeout)
             .map_err(|e| format!("ts worker read failed: {e}"))?;
-        if n == 0 {
-            return Err("ts worker exited unexpectedly".into());
-        }
         let reply: TsWorkerReply =
             serde_json::from_str(&line).map_err(|e| format!("ts worker protocol error: {e}"))?;
         if let Some(fatal) = reply.fatal {
@@ -584,10 +638,8 @@ impl TsWarmWorker {
 
 impl Drop for TsWarmWorker {
     fn drop(&mut self) {
-        let _ = writeln!(self.stdin, r#"{{"cmd":"shutdown"}}"#);
-        let _ = self.stdin.flush();
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let _ = self.child.write_line(r#"{"cmd":"shutdown"}"#);
+        self.child.kill();
     }
 }
 
@@ -605,10 +657,9 @@ struct PyWorkerReply {
 }
 
 struct PyWarmWorker {
-    child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    child: SandboxedChild,
     interpreter: String,
+    sandbox_key: WorkerSandboxKey,
 }
 
 impl std::fmt::Debug for PyWarmWorker {
@@ -620,36 +671,41 @@ impl std::fmt::Debug for PyWarmWorker {
 }
 
 impl PyWarmWorker {
-    fn spawn(interpreter: &str, cwd: &Path) -> Option<Self> {
-        let mut child = Command::new(interpreter)
-            .current_dir(cwd)
-            .args(["-B", "-c", PY_WORKER_SCRIPT])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
-        let stdin = child.stdin.take()?;
-        let stdout_pipe = child.stdout.take()?;
-        let mut stdout = BufReader::new(stdout_pipe);
-        let mut ready_line = String::new();
-        if stdout.read_line(&mut ready_line).ok()? == 0 {
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
-        }
-        let parsed: serde_json::Value = serde_json::from_str(&ready_line).ok()?;
+    fn spawn(
+        interpreter: &str,
+        cwd: &Path,
+        policy: &SandboxPolicy,
+    ) -> Result<Self, SandboxSpawnError> {
+        let worker_policy = policy
+            .for_compiler(DEFAULT_WORKER_REQUEST_TIMEOUT, DEFAULT_COMPILER_MEMORY_BYTES);
+        let sandbox_key = WorkerSandboxKey::from_policy(&worker_policy);
+        let mut child = spawn_sandboxed_interactive(
+            interpreter,
+            &["-I", "-B", "-c", PY_WORKER_SCRIPT],
+            cwd,
+            &worker_policy,
+        )?;
+        let timeout = worker_request_timeout(policy);
+        let ready_line = child
+            .read_line_timeout(timeout)
+            .map_err(|e| SandboxSpawnError::Io(std::io::Error::other(e)))?;
+        let parsed: serde_json::Value = serde_json::from_str(&ready_line)
+            .map_err(|e| SandboxSpawnError::Io(std::io::Error::other(e)))?;
         if parsed.get("ready").and_then(serde_json::Value::as_bool) != Some(true) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
+            child.kill();
+            return Err(SandboxSpawnError::Io(std::io::Error::other(
+                "py worker failed ready handshake",
+            )));
         }
-        Some(Self {
+        Ok(Self {
             child,
-            stdin,
-            stdout,
             interpreter: interpreter.to_owned(),
+            sandbox_key,
         })
+    }
+
+    fn telemetry(&self) -> SandboxTelemetry {
+        self.child.telemetry().clone()
     }
 
     fn check(
@@ -657,34 +713,28 @@ impl PyWarmWorker {
         files: &[PathBuf],
         cwd: &Path,
         check_imports: bool,
+        timeout: Duration,
     ) -> Result<PyWorkerReply, String> {
         let req = json!({
             "cwd": cwd.to_string_lossy().into_owned(),
             "checkImports": check_imports,
             "files": files.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>(),
         });
-        writeln!(self.stdin, "{req}").map_err(|e| format!("py worker write failed: {e}"))?;
-        self.stdin
-            .flush()
-            .map_err(|e| format!("py worker flush failed: {e}"))?;
-        let mut line = String::new();
-        let n = self
-            .stdout
-            .read_line(&mut line)
+        self.child
+            .write_line(&req.to_string())
+            .map_err(|e| format!("py worker write failed: {e}"))?;
+        let line = self
+            .child
+            .read_line_timeout(timeout)
             .map_err(|e| format!("py worker read failed: {e}"))?;
-        if n == 0 {
-            return Err("py worker exited unexpectedly".into());
-        }
         serde_json::from_str(&line).map_err(|e| format!("py worker protocol error: {e}"))
     }
 }
 
 impl Drop for PyWarmWorker {
     fn drop(&mut self) {
-        let _ = writeln!(self.stdin, r#"{{"cmd":"shutdown"}}"#);
-        let _ = self.stdin.flush();
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let _ = self.child.write_line(r#"{"cmd":"shutdown"}"#);
+        self.child.kill();
     }
 }
 
@@ -695,6 +745,8 @@ struct TsWarmState {
     original: Option<PathBuf>,
     project_fingerprint: String,
     linked_dirs: BTreeSet<PathBuf>,
+    linked_dep_paths: BTreeSet<PathBuf>,
+    dep_links: BTreeMap<PathBuf, PathBuf>,
     last_graph: Option<SemanticGraph>,
     written_ts: BTreeMap<ModuleName, (PathBuf, String)>,
     written_svelte: BTreeMap<ModuleName, (PathBuf, String)>,
@@ -735,6 +787,8 @@ impl TsWarmState {
             original,
             project_fingerprint,
             linked_dirs: BTreeSet::new(),
+            linked_dep_paths: BTreeSet::new(),
+            dep_links: BTreeMap::new(),
             last_graph: None,
             written_ts: BTreeMap::new(),
             written_svelte: BTreeMap::new(),
@@ -748,6 +802,12 @@ impl TsWarmState {
             pending_removed: Vec::new(),
             pending_reload: false,
         })
+    }
+
+    fn policy_with_deps(&self, policy: &SandboxPolicy) -> SandboxPolicy {
+        policy
+            .clone()
+            .with_extra_read_paths(self.linked_dep_paths.iter().cloned())
     }
 
     fn sync_overlay(&mut self, graph: &SemanticGraph, has_svelte: bool) -> Result<(), String> {
@@ -890,6 +950,8 @@ impl TsWarmState {
                 self.original.as_deref(),
                 &newly_touched,
                 &mut self.linked_dirs,
+                &mut self.linked_dep_paths,
+                &mut self.dep_links,
             )?;
         }
 
@@ -899,6 +961,32 @@ impl TsWarmState {
         self.pending_reload |= reload_config;
         self.last_graph = Some(graph.clone());
         Ok(())
+    }
+
+    fn run_isolated_witnesses(
+        &self,
+        graph: &SemanticGraph,
+        files: &[(ModuleName, String)],
+        witnesses: &[Witness],
+        lang: &str,
+        policy: &SandboxPolicy,
+    ) -> Result<Vec<WitnessResult>, String> {
+        let ephemeral = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let ephemeral_sources = clone_overlay_for_witness(
+            &self.root,
+            &self.sources,
+            ephemeral.path(),
+            &self.dep_links,
+        )?;
+        let wit_policy = self.policy_with_deps(policy);
+        run_ts_witnesses_for_files(
+            graph,
+            &ephemeral_sources,
+            files,
+            witnesses,
+            lang,
+            &wit_policy,
+        )
     }
 
     fn verify_witnesses_only(
@@ -924,8 +1012,7 @@ impl TsWarmState {
                 .map(|(m, (_, rel))| (m.clone(), rel.clone()))
                 .collect()
         };
-        let results =
-            run_ts_witnesses_for_files(graph, &self.sources, &files, witnesses, lang, policy)?;
+        let results = self.run_isolated_witnesses(graph, &files, witnesses, lang, policy)?;
         Ok((results, proj_ms, t_wit.elapsed().as_secs_f64() * 1000.0))
     }
 
@@ -952,6 +1039,7 @@ impl TsWarmState {
             .values()
             .flat_map(|v| v.iter().cloned())
             .collect();
+        let mut compiler_telemetry: Option<SandboxTelemetry> = None;
 
         let has_any_files = !self.written_ts.is_empty() || !self.written_svelte.is_empty();
         if has_any_files {
@@ -973,13 +1061,15 @@ impl TsWarmState {
             }
             let configs: Vec<PathBuf> = self.cached_configs.iter().cloned().collect();
             for config in configs {
-                let errs = self.check_ts_config(
+                let (errs, tel) = self.check_ts_config(
                     &config,
                     &changed_files,
                     &added_files,
                     &removed_files,
                     reload_config,
+                    policy,
                 )?;
+                compiler_telemetry = merge_sandbox_telemetry(compiler_telemetry, tel);
                 type_errors.extend(errs);
             }
         }
@@ -994,14 +1084,9 @@ impl TsWarmState {
                     .iter()
                     .map(|(m, (_, rel))| (m.clone(), rel.clone()))
                     .collect();
-                witness_results.extend(run_ts_witnesses_for_files(
-                    graph,
-                    &self.sources,
-                    &ts_files,
-                    witnesses,
-                    "ts",
-                    policy,
-                )?);
+                witness_results.extend(
+                    self.run_isolated_witnesses(graph, &ts_files, witnesses, "ts", policy)?,
+                );
             }
             if has_svelte {
                 let sv_files: Vec<(ModuleName, String)> = self
@@ -1009,18 +1094,14 @@ impl TsWarmState {
                     .iter()
                     .map(|(m, (_, rel))| (m.clone(), rel.clone()))
                     .collect();
-                witness_results.extend(run_ts_witnesses_for_files(
-                    graph,
-                    &self.sources,
-                    &sv_files,
-                    witnesses,
-                    "svelte",
-                    policy,
-                )?);
+                witness_results.extend(
+                    self.run_isolated_witnesses(graph, &sv_files, witnesses, "svelte", policy)?,
+                );
             }
         }
         let wit_ms = t_wit.elapsed().as_secs_f64() * 1000.0;
-        let sandbox = aggregate_sandbox_telemetry(&witness_results);
+        let sandbox =
+            merge_sandbox_telemetry(compiler_telemetry, aggregate_sandbox_telemetry(&witness_results));
 
         Ok(VerificationResult {
             ok: type_errors.is_empty() && witness_results.iter().all(|r| r.passed),
@@ -1044,25 +1125,71 @@ impl TsWarmState {
         added: &[PathBuf],
         removed: &[PathBuf],
         reload_config: bool,
-    ) -> Result<Vec<String>, String> {
+        policy: &SandboxPolicy,
+    ) -> Result<(Vec<String>, Option<SandboxTelemetry>), String> {
         let dir = config.parent().ok_or("No project directory")?;
+        let mut base_policy = self
+            .policy_with_deps(policy)
+            .for_compiler(DEFAULT_COMPILER_TIMEOUT, DEFAULT_COMPILER_MEMORY_BYTES);
+        if dir != self.root {
+            base_policy = base_policy.with_extra_read_path(&self.root);
+        }
+        let req_timeout = worker_request_timeout(policy);
+
         if let Some(ts_module) =
             resolve_typescript_module(&self.root, self.original.as_deref(), config)
         {
-            if !self.workers.contains_key(config) {
-                if let Some(worker) = TsWarmWorker::spawn(&ts_module, config, dir) {
-                    self.workers.insert(config.to_path_buf(), worker);
+            let mut worker_policy = base_policy.clone();
+            if let Some(ts_pkg_root) = ts_module.parent().and_then(Path::parent) {
+                if ts_pkg_root.is_dir() {
+                    worker_policy = worker_policy.with_extra_read_path(ts_pkg_root);
+                }
+            }
+            let desired_key = WorkerSandboxKey::from_policy(&worker_policy);
+            if self
+                .workers
+                .get(config)
+                .is_some_and(|w| w.sandbox_key != desired_key)
+            {
+                self.workers.remove(config);
+            }
+            let was_existing = self.workers.contains_key(config);
+            if !was_existing {
+                match TsWarmWorker::spawn(&ts_module, config, dir, &worker_policy) {
+                    Ok(worker) => {
+                        self.workers.insert(config.to_path_buf(), worker);
+                    }
+                    Err(SandboxSpawnError::Unavailable { message, telemetry }) => {
+                        return Ok((vec![message], Some(telemetry)));
+                    }
+                    Err(SandboxSpawnError::Io(_)) => {}
                 }
             }
             if let Some(worker) = self.workers.get_mut(config) {
-                if let Ok(errs) = worker.check(changed, added, removed, reload_config) {
-                    return Ok(errs);
-                }
-                self.workers.remove(config);
-                if let Some(mut fresh) = TsWarmWorker::spawn(&ts_module, config, dir) {
-                    if let Ok(errs) = fresh.check(&[], &[], &[], true) {
-                        self.workers.insert(config.to_path_buf(), fresh);
-                        return Ok(errs);
+                match worker.check(changed, added, removed, reload_config, req_timeout) {
+                    Ok(errs) => {
+                        let tel = worker.telemetry();
+                        return Ok((errs, Some(tel)));
+                    }
+                    Err(first_err) => {
+                        self.workers.remove(config);
+                        if was_existing {
+                            match TsWarmWorker::spawn(&ts_module, config, dir, &worker_policy) {
+                                Ok(mut fresh) => {
+                                    if let Ok(errs) = fresh.check(&[], &[], &[], true, req_timeout) {
+                                        let tel = fresh.telemetry();
+                                        self.workers.insert(config.to_path_buf(), fresh);
+                                        return Ok((errs, Some(tel)));
+                                    }
+                                }
+                                Err(SandboxSpawnError::Unavailable { message, telemetry }) => {
+                                    return Ok((vec![message], Some(telemetry)));
+                                }
+                                Err(SandboxSpawnError::Io(_)) => {}
+                            }
+                        } else if first_err.contains("timed out") {
+                            return Ok((vec![first_err], None));
+                        }
                     }
                 }
             }
@@ -1075,16 +1202,8 @@ impl TsWarmState {
         let custom = std::env::var("KET_TSC_CMD")
             .ok()
             .filter(|v| !v.trim().is_empty());
-        let mut cmd = if let Some(path) = custom {
-            Command::new(path.trim())
-        } else if let Some(tsc) = local {
-            let mut node = Command::new("node");
-            node.arg(tsc);
-            node
-        } else {
-            Command::new(if cfg!(windows) { "tsc.cmd" } else { "tsc" })
-        };
         let buildinfo_str = buildinfo.to_string_lossy().into_owned();
+        let config_str = config.to_string_lossy().into_owned();
         let args = [
             "--noEmit",
             "--incremental",
@@ -1092,35 +1211,73 @@ impl TsWarmState {
             &buildinfo_str,
             "--allowImportingTsExtensions",
             "-p",
+            &config_str,
         ];
-        let result = cmd
-            .current_dir(dir)
-            .args(args)
-            .arg(config)
-            .output()
-            .or_else(|e| {
+        let result = if let Some(ref path) = custom {
+            let trimmed = path.trim();
+            let cmd_policy =
+                base_policy.with_extra_read_paths(extra_read_paths_for_tsc_cmd(trimmed));
+            if let Some(js_entry) = resolve_tsc_cmd_js_entrypoint(trimmed) {
+                let js_str = js_entry.to_string_lossy().into_owned();
+                let mut node_args = vec![js_str.as_str()];
+                node_args.extend_from_slice(&args);
+                run_sandboxed_witness_with_policy("node", &node_args, dir, &cmd_policy)
+            } else {
+                run_sandboxed_witness_with_policy(trimmed, &args, dir, &cmd_policy)
+            }
+        } else if let Some(ref tsc) = local {
+            let tsc_str = tsc.to_string_lossy().into_owned();
+            let mut node_args = vec![tsc_str.as_str()];
+            node_args.extend_from_slice(&args);
+            run_sandboxed_witness_with_policy("node", &node_args, dir, &base_policy)
+        } else if let Some(global_tsc) = global_tsc_js() {
+            let mut global_policy = base_policy;
+            if let Some(pkg_root) = global_tsc.parent().and_then(Path::parent) {
+                if pkg_root.is_dir() {
+                    global_policy = global_policy.with_extra_read_path(pkg_root);
+                }
+            }
+            let tsc_str = global_tsc.to_string_lossy().into_owned();
+            let mut node_args = vec![tsc_str.as_str()];
+            node_args.extend_from_slice(&args);
+            run_sandboxed_witness_with_policy("node", &node_args, dir, &global_policy)
+        } else {
+            let tsc_bin = if cfg!(windows) { "tsc.cmd" } else { "tsc" };
+            run_sandboxed_witness_with_policy(tsc_bin, &args, dir, &base_policy).or_else(|e| {
                 if std::env::var("KET_TSC_CMD").is_ok() || e.kind() != std::io::ErrorKind::NotFound
                 {
                     return Err(e);
                 }
-                Command::new(if cfg!(windows) { "npx.cmd" } else { "npx" })
-                    .current_dir(dir)
-                    .args(["--no-install", "tsc"])
-                    .args(args)
-                    .arg(config)
-                    .output()
-            });
+                let npx_bin = if cfg!(windows) { "npx.cmd" } else { "npx" };
+                let mut npx_args = vec!["--no-install", "tsc"];
+                npx_args.extend_from_slice(&args);
+                run_sandboxed_witness_with_policy(npx_bin, &npx_args, dir, &base_policy)
+            })
+        };
         match result {
-            Ok(out) if out.status.success() => Ok(Vec::new()),
-            Ok(out) => Ok(vec![format!(
-                "TypeScript compiler exited with status {}:\n{}{}",
-                out.status,
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            )]),
-            Err(e) => Ok(vec![format!(
-                "TypeScript compiler unavailable (fail-closed): {e}"
-            )]),
+            Ok(out) => {
+                let tel = Some(out.telemetry);
+                if out.success {
+                    Ok((Vec::new(), tel))
+                } else {
+                    let combined = format!("{}{}", out.stdout, out.stderr);
+                    let detail = if out.timed_out || combined.trim().is_empty() {
+                        out.status_desc
+                    } else {
+                        format!(
+                            "TypeScript compiler exited with {}:\n{}",
+                            out.status_desc, combined
+                        )
+                    };
+                    Ok((vec![detail], tel))
+                }
+            }
+            Err(e) => Ok((
+                vec![format!(
+                    "TypeScript compiler unavailable (fail-closed): {e}"
+                )],
+                None,
+            )),
         }
     }
 }
@@ -1333,20 +1490,40 @@ impl RustWarmState {
         let test_bin = self
             .root
             .join(if cfg!(windows) { "ket_test.exe" } else { "ket_test" });
-        let compile_out = Command::new("rustc")
-            .args(["--test", "--edition", "2021", "-C", &inc_arg, "-o"])
-            .arg(&test_bin)
-            .arg(&witness_lib_path)
-            .output()
-            .map_err(|e| e.to_string())?;
+        let test_bin_str = test_bin.to_string_lossy().into_owned();
+        let witness_lib_str = witness_lib_path.to_string_lossy().into_owned();
+        let compiler_policy =
+            policy.for_compiler(DEFAULT_COMPILER_TIMEOUT, DEFAULT_COMPILER_MEMORY_BYTES);
+        let compile_out = run_sandboxed_witness_with_policy(
+            "rustc",
+            &[
+                "--test",
+                "--edition",
+                "2021",
+                "-C",
+                &inc_arg,
+                "-o",
+                &test_bin_str,
+                &witness_lib_str,
+            ],
+            &self.root,
+            &compiler_policy,
+        )
+        .map_err(|e| e.to_string())?;
         let _ = fs::remove_file(&witness_lib_path);
 
-        if compile_out.status.success() {
-            let test_bin_str = test_bin.to_string_lossy().to_string();
+        if compile_out.success {
+            let ephemeral = tempfile::tempdir().map_err(|e| e.to_string())?;
+            let ephemeral_bin = ephemeral
+                .path()
+                .join(if cfg!(windows) { "ket_test.exe" } else { "ket_test" });
+            fs::copy(&test_bin, &ephemeral_bin).map_err(|e| e.to_string())?;
+            let _ = fs::remove_file(&test_bin);
+            let ephemeral_bin_str = ephemeral_bin.to_string_lossy().to_string();
             let run_out = run_sandboxed_witness_with_policy(
-                &test_bin_str,
+                &ephemeral_bin_str,
                 &["--nocapture"],
-                &self.root,
+                ephemeral.path(),
                 policy,
             )
             .map_err(|e| e.to_string())?;
@@ -1368,16 +1545,19 @@ impl RustWarmState {
                 });
             }
         } else {
-            let err = String::from_utf8_lossy(&compile_out.stderr)
-                .trim()
-                .to_string();
+            let err = compile_out.stderr.trim();
+            let detail = if err.is_empty() {
+                compile_out.status_desc
+            } else {
+                err.to_string()
+            };
             for w in rs_witnesses {
                 witness_results.push(WitnessResult {
                     witness_id: w.id.clone(),
                     description: w.description.clone(),
                     passed: false,
-                    error: Some(format!("Rust witness compile failed: {err}")),
-                    sandbox: None,
+                    error: Some(format!("Rust witness compile failed: {detail}")),
+                    sandbox: Some(compile_out.telemetry.clone()),
                     counterexample: None,
                 });
             }
@@ -1402,14 +1582,14 @@ impl RustWarmState {
             let roots = if let Some(cached) = &self.cached_cargo_roots {
                 cached.clone()
             } else {
-                let located = locate_cargo_roots(&manifests)?;
+                let located = locate_cargo_roots(&self.root, &manifests)?;
                 self.cached_cargo_roots = Some(located.clone());
                 located
             };
             let proj_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let t_wit = Instant::now();
             let mut type_errors = Vec::new();
-            let results = run_cargo_witnesses(
+            let (results, _) = run_cargo_witnesses(
                 graph,
                 witnesses,
                 &self.root,
@@ -1486,28 +1666,37 @@ impl RustWarmState {
             let roots = if let Some(cached) = &self.cached_cargo_roots {
                 cached.clone()
             } else {
-                let located = locate_cargo_roots(&manifests)?;
+                let located = locate_cargo_roots(&self.root, &manifests)?;
                 self.cached_cargo_roots = Some(located.clone());
                 located
             };
             let projection_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let t_type = Instant::now();
             let mut type_errors = Vec::new();
-            for root in &roots {
-                let out = cargo_command("check", root)
-                    .output()
-                    .map_err(|e| format!("Failed to invoke cargo check: {e}"))?;
-                if !out.status.success() {
-                    type_errors.push(format!(
-                        "cargo check failed: {}{}",
-                        String::from_utf8_lossy(&out.stderr),
-                        String::from_utf8_lossy(&out.stdout)
-                    ));
+            let mut compiler_telemetry: Option<SandboxTelemetry> = None;
+            if let Err(reason) = validate_cargo_workspace_safety(&self.root, &roots) {
+                type_errors.push(reason);
+            } else {
+                for root in &roots {
+                    let out = run_sandboxed_cargo("check", root, &[], policy)
+                        .map_err(|e| format!("Failed to invoke cargo check: {e}"))?;
+                    compiler_telemetry =
+                        merge_sandbox_telemetry(compiler_telemetry, Some(out.telemetry.clone()));
+                    if !out.success {
+                        let detail =
+                            if out.stderr.trim().is_empty() && out.stdout.trim().is_empty() {
+                                out.status_desc
+                            } else {
+                                format!("{}{}", out.stderr, out.stdout)
+                            };
+                        type_errors.push(format!("cargo check failed: {detail}"));
+                    }
                 }
             }
             let typecheck_ms = t_type.elapsed().as_secs_f64() * 1000.0;
             let t_wit = Instant::now();
-            let witness_results = if type_errors.is_empty() && !witnesses.is_empty() {
+            let (witness_results, wit_compile_tel) = if type_errors.is_empty() && !witnesses.is_empty()
+            {
                 run_cargo_witnesses(
                     graph,
                     witnesses,
@@ -1519,9 +1708,12 @@ impl RustWarmState {
                     policy,
                 )?
             } else {
-                vec![]
+                (vec![], None)
             };
-            let sandbox = aggregate_sandbox_telemetry(&witness_results);
+            let sandbox = merge_sandbox_telemetry(
+                merge_sandbox_telemetry(compiler_telemetry, wit_compile_tel),
+                aggregate_sandbox_telemetry(&witness_results),
+            );
             return Ok(VerificationResult {
                 ok: type_errors.is_empty() && witness_results.iter().all(|w| w.passed),
                 type_errors,
@@ -1542,9 +1734,14 @@ impl RustWarmState {
         let proj_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let t_type = Instant::now();
         let rmeta_path = self.root.join("libket_verify.rmeta");
+        let rmeta_str = rmeta_path.to_string_lossy().into_owned();
+        let lib_str = lib_path.to_string_lossy().into_owned();
         let inc_arg = format!("incremental={}", self.incremental_dir.display());
-        let output = Command::new("rustc")
-            .args([
+        let compiler_policy =
+            policy.for_compiler(DEFAULT_COMPILER_TIMEOUT, DEFAULT_COMPILER_MEMORY_BYTES);
+        let output = run_sandboxed_witness_with_policy(
+            "rustc",
+            &[
                 "--crate-type",
                 "lib",
                 "--edition",
@@ -1553,15 +1750,23 @@ impl RustWarmState {
                 "-C",
                 &inc_arg,
                 "-o",
-            ])
-            .arg(&rmeta_path)
-            .arg(&lib_path)
-            .output()
-            .map_err(|e| format!("Failed to invoke rustc: {e}"))?;
+                &rmeta_str,
+                &lib_str,
+            ],
+            &self.root,
+            &compiler_policy,
+        )
+        .map_err(|e| format!("Failed to invoke rustc: {e}"))?;
 
+        let compiler_telemetry = Some(output.telemetry.clone());
         let mut type_errors = Vec::new();
-        if !output.status.success() {
-            type_errors.push(String::from_utf8_lossy(&output.stderr).trim().to_string());
+        if !output.success {
+            let err = output.stderr.trim();
+            type_errors.push(if err.is_empty() {
+                output.status_desc
+            } else {
+                err.to_string()
+            });
         }
         let type_ms = t_type.elapsed().as_secs_f64() * 1000.0;
 
@@ -1583,7 +1788,8 @@ impl RustWarmState {
         };
 
         let wit_ms = t_wit.elapsed().as_secs_f64() * 1000.0;
-        let sandbox = aggregate_sandbox_telemetry(&witness_results);
+        let sandbox =
+            merge_sandbox_telemetry(compiler_telemetry, aggregate_sandbox_telemetry(&witness_results));
 
         Ok(VerificationResult {
             ok: type_errors.is_empty() && witness_results.iter().all(|r| r.passed),
@@ -1719,6 +1925,41 @@ impl PyWarmState {
         Ok(())
     }
 
+    fn run_isolated_witnesses(
+        &self,
+        graph: &SemanticGraph,
+        witnesses: &[Witness],
+        policy: &SandboxPolicy,
+    ) -> Result<Vec<WitnessResult>, String> {
+        let ephemeral = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let ephemeral_sources = clone_overlay_for_witness(
+            &self.root,
+            &self.sources,
+            ephemeral.path(),
+            &BTreeMap::new(),
+        )?;
+        let module_names: Vec<ModuleName> = self.written_py.keys().cloned().collect();
+        let first_rel = self
+            .written_py
+            .values()
+            .next()
+            .and_then(|p| p.strip_prefix(&self.root).ok())
+            .map_or_else(
+                || ephemeral_sources.clone(),
+                |rel| ephemeral.path().join(rel),
+            );
+        run_python_witnesses(
+            graph,
+            ephemeral.path(),
+            &ephemeral_sources,
+            self.original.as_deref(),
+            &module_names,
+            &first_rel,
+            witnesses,
+            policy,
+        )
+    }
+
     fn verify_witnesses_only(
         &mut self,
         graph: &SemanticGraph,
@@ -1732,18 +1973,7 @@ impl PyWarmState {
             return Ok((vec![], proj_ms, 0.0));
         }
         let t_wit = Instant::now();
-        let module_names: Vec<ModuleName> = self.written_py.keys().cloned().collect();
-        let default_file = self.written_py.values().next().unwrap();
-        let results = run_python_witnesses(
-            graph,
-            &self.root,
-            &self.sources,
-            self.original.as_deref(),
-            &module_names,
-            default_file,
-            witnesses,
-            policy,
-        )?;
+        let results = self.run_isolated_witnesses(graph, witnesses, policy)?;
         Ok((results, proj_ms, t_wit.elapsed().as_secs_f64() * 1000.0))
     }
 
@@ -1776,6 +2006,7 @@ impl PyWarmState {
 
         let t_type = Instant::now();
         let mut type_errors = Vec::new();
+        let mut compiler_telemetry: Option<SandboxTelemetry> = None;
         let mut groups: BTreeMap<(String, PathBuf, bool), Vec<(ModuleName, PathBuf)>> =
             BTreeMap::new();
         for module in &check_mods {
@@ -1800,8 +2031,9 @@ impl PyWarmState {
                 .iter()
                 .map(|(m, p)| (p.to_string_lossy().into_owned(), m.clone()))
                 .collect();
-            match self.check_py_group(&interpreter, &cwd, check_imports, &paths) {
-                Ok(reply) => {
+            match self.check_py_group(&interpreter, &cwd, check_imports, &paths, policy) {
+                Ok((reply, tel)) => {
+                    compiler_telemetry = merge_sandbox_telemetry(compiler_telemetry, tel);
                     for (m, _) in &items {
                         self.failing_modules.remove(m);
                     }
@@ -1814,7 +2046,8 @@ impl PyWarmState {
                         }
                     }
                 }
-                Err(msg) => {
+                Err((msg, tel)) => {
+                    compiler_telemetry = merge_sandbox_telemetry(compiler_telemetry, tel);
                     for (m, _) in &items {
                         self.failing_modules.insert(m.clone());
                     }
@@ -1827,23 +2060,13 @@ impl PyWarmState {
 
         let t_wit = Instant::now();
         let witness_results = if type_errors.is_empty() && !witnesses.is_empty() {
-            let module_names: Vec<ModuleName> = self.written_py.keys().cloned().collect();
-            let default_file = self.written_py.values().next().unwrap();
-            run_python_witnesses(
-                graph,
-                &self.root,
-                &self.sources,
-                self.original.as_deref(),
-                &module_names,
-                default_file,
-                witnesses,
-                policy,
-            )?
+            self.run_isolated_witnesses(graph, witnesses, policy)?
         } else {
             vec![]
         };
         let wit_ms = t_wit.elapsed().as_secs_f64() * 1000.0;
-        let sandbox = aggregate_sandbox_telemetry(&witness_results);
+        let sandbox =
+            merge_sandbox_telemetry(compiler_telemetry, aggregate_sandbox_telemetry(&witness_results));
 
         Ok(VerificationResult {
             ok: type_errors.is_empty() && witness_results.iter().all(|r| r.passed),
@@ -1866,89 +2089,170 @@ impl PyWarmState {
         cwd: &Path,
         check_imports: bool,
         files: &[PathBuf],
-    ) -> Result<PyWorkerReply, String> {
+        policy: &SandboxPolicy,
+    ) -> Result<(PyWorkerReply, Option<SandboxTelemetry>), (String, Option<SandboxTelemetry>)> {
+        let compiler_policy =
+            policy.for_compiler(DEFAULT_COMPILER_TIMEOUT, DEFAULT_COMPILER_MEMORY_BYTES);
+        let req_timeout = worker_request_timeout(policy);
         let use_worker = std::env::var("KET_PYTHON_CMD")
             .ok()
             .is_none_or(|v| v.trim().is_empty());
         if use_worker {
-            if !self.workers.contains_key(interpreter) {
-                if let Some(worker) = PyWarmWorker::spawn(interpreter, &self.root) {
-                    self.workers.insert(interpreter.to_owned(), worker);
+            let worker_policy = policy
+                .for_compiler(DEFAULT_WORKER_REQUEST_TIMEOUT, DEFAULT_COMPILER_MEMORY_BYTES);
+            let desired_key = WorkerSandboxKey::from_policy(&worker_policy);
+            if self
+                .workers
+                .get(interpreter)
+                .is_some_and(|w| w.sandbox_key != desired_key)
+            {
+                self.workers.remove(interpreter);
+            }
+            let was_existing = self.workers.contains_key(interpreter);
+            if !was_existing {
+                match PyWarmWorker::spawn(interpreter, &self.root, &worker_policy) {
+                    Ok(worker) => {
+                        self.workers.insert(interpreter.to_owned(), worker);
+                    }
+                    Err(SandboxSpawnError::Unavailable { message, telemetry }) => {
+                        return Err((message, Some(telemetry)));
+                    }
+                    Err(SandboxSpawnError::Io(_)) => {}
                 }
             }
             if let Some(worker) = self.workers.get_mut(interpreter) {
-                if let Ok(reply) = worker.check(files, cwd, check_imports) {
-                    return Ok(reply);
-                }
-                self.workers.remove(interpreter);
-                if let Some(mut fresh) = PyWarmWorker::spawn(interpreter, &self.root) {
-                    if let Ok(reply) = fresh.check(files, cwd, check_imports) {
-                        self.workers.insert(interpreter.to_owned(), fresh);
-                        return Ok(reply);
+                match worker.check(files, cwd, check_imports, req_timeout) {
+                    Ok(reply) => {
+                        let tel = worker.telemetry();
+                        return Ok((reply, Some(tel)));
+                    }
+                    Err(first_err) => {
+                        self.workers.remove(interpreter);
+                        if was_existing {
+                            match PyWarmWorker::spawn(interpreter, &self.root, &worker_policy) {
+                                Ok(mut fresh) => {
+                                    if let Ok(reply) =
+                                        fresh.check(files, cwd, check_imports, req_timeout)
+                                    {
+                                        let tel = fresh.telemetry();
+                                        self.workers.insert(interpreter.to_owned(), fresh);
+                                        return Ok((reply, Some(tel)));
+                                    }
+                                }
+                                Err(SandboxSpawnError::Unavailable { message, telemetry }) => {
+                                    return Err((message, Some(telemetry)));
+                                }
+                                Err(SandboxSpawnError::Io(_)) => {}
+                            }
+                        } else if first_err.contains("timed out") {
+                            return Err((first_err, None));
+                        }
                     }
                 }
             }
         }
 
-        let out = Command::new(interpreter)
-            .current_dir(cwd)
-            .args([
-                "-B",
-                "-c",
-                PY_BATCH_SCRIPT,
-                if check_imports { "1" } else { "0" },
-            ])
-            .arg(cwd)
-            .args(files)
-            .output()
-            .map_err(|e| format!("Python interpreter unavailable (fail-closed): {e}"))?;
-        if let Ok(reply) = serde_json::from_slice::<PyWorkerReply>(&out.stdout) {
-            return Ok(reply);
+        let cwd_str = cwd.to_string_lossy().into_owned();
+        let file_strs: Vec<String> = files
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        let mut batch_args: Vec<&str> = vec![
+            "-I",
+            "-B",
+            "-c",
+            PY_BATCH_SCRIPT,
+            if check_imports { "1" } else { "0" },
+            &cwd_str,
+        ];
+        for fs_path in &file_strs {
+            batch_args.push(fs_path.as_str());
         }
-        if out.status.success() {
-            return Ok(PyWorkerReply {
-                ok: true,
-                errors: Vec::new(),
-            });
+        let out = run_sandboxed_witness_with_policy(
+            interpreter,
+            &batch_args,
+            &self.root,
+            &compiler_policy,
+        )
+        .map_err(|e| {
+            (
+                format!("Python interpreter unavailable (fail-closed): {e}"),
+                None,
+            )
+        })?;
+        let batch_tel = Some(out.telemetry.clone());
+        if !out.telemetry.violations.is_empty() && !out.success {
+            return Err((
+                if out.stderr.trim().is_empty() {
+                    out.status_desc
+                } else {
+                    out.stderr.trim().to_string()
+                },
+                batch_tel,
+            ));
+        }
+        if let Ok(reply) = serde_json::from_str::<PyWorkerReply>(&out.stdout) {
+            return Ok((reply, batch_tel));
+        }
+        if out.success {
+            return Ok((
+                PyWorkerReply {
+                    ok: true,
+                    errors: Vec::new(),
+                },
+                batch_tel,
+            ));
         }
 
         let mut errors = Vec::new();
+        let mut merged_tel = batch_tel;
         for file in files {
-            let mut command = Command::new(interpreter);
-            if check_imports {
-                command.args(["-B", "-c", CHECK_PROJECT_IMPORTS]);
+            let file_str = file.to_string_lossy().into_owned();
+            let run = if check_imports {
+                run_sandboxed_witness_with_policy(
+                    interpreter,
+                    &["-I", "-B", "-c", CHECK_PROJECT_IMPORTS, &file_str, &cwd_str],
+                    &self.root,
+                    &compiler_policy,
+                )
             } else {
-                command.args(["-B", "-m", "py_compile"]);
-            }
-            let run = command.arg(file).current_dir(cwd).output();
+                run_sandboxed_witness_with_policy(
+                    interpreter,
+                    &["-I", "-B", "-c", CHECK_SYNTAX_ONLY, &file_str],
+                    &self.root,
+                    &compiler_policy,
+                )
+            };
             match run {
-                Ok(o) if o.status.success() => {}
                 Ok(o) => {
-                    let msg = format!(
-                        "{}\n{}",
-                        String::from_utf8_lossy(&o.stdout),
-                        String::from_utf8_lossy(&o.stderr)
-                    )
-                    .trim()
-                    .to_string();
-                    errors.push(PyCheckError {
-                        file: file.to_string_lossy().into_owned(),
-                        error: if msg.is_empty() {
-                            format!("py_compile failed with status {}", o.status)
-                        } else {
-                            msg
-                        },
-                    });
+                    merged_tel = merge_sandbox_telemetry(merged_tel, Some(o.telemetry));
+                    if !o.success {
+                        let msg = format!("{}\n{}", o.stdout, o.stderr).trim().to_string();
+                        errors.push(PyCheckError {
+                            file: file_str,
+                            error: if o.timed_out || msg.is_empty() {
+                                o.status_desc
+                            } else {
+                                msg
+                            },
+                        });
+                    }
                 }
                 Err(e) => {
-                    return Err(format!("Python interpreter unavailable (fail-closed): {e}"));
+                    return Err((
+                        format!("Python interpreter unavailable (fail-closed): {e}"),
+                        merged_tel,
+                    ));
                 }
             }
         }
-        Ok(PyWorkerReply {
-            ok: errors.is_empty(),
-            errors,
-        })
+        Ok((
+            PyWorkerReply {
+                ok: errors.is_empty(),
+                errors,
+            },
+            merged_tel,
+        ))
     }
 }
 
@@ -2030,6 +2334,7 @@ impl WarmVerifier {
 
         let mut type_errors = Vec::new();
         let mut witness_results = Vec::new();
+        let mut compiler_telemetry: Option<SandboxTelemetry> = None;
         let mut proj_ms = 0.0;
         let mut type_ms = 0.0;
         let mut wit_ms = 0.0;
@@ -2053,6 +2358,7 @@ impl WarmVerifier {
                 .verify(graph, witnesses, has_ts, has_svelte, policy)?;
             type_errors.extend(res.type_errors);
             witness_results.extend(res.witness_results);
+            compiler_telemetry = merge_sandbox_telemetry(compiler_telemetry, res.sandbox);
             proj_ms += res.timings.projection_ms;
             type_ms += res.timings.typecheck_ms;
             wit_ms += res.timings.witnesses_ms;
@@ -2073,6 +2379,7 @@ impl WarmVerifier {
             let res = self.rust.as_mut().unwrap().verify(graph, witnesses, policy)?;
             type_errors.extend(res.type_errors);
             witness_results.extend(res.witness_results);
+            compiler_telemetry = merge_sandbox_telemetry(compiler_telemetry, res.sandbox);
             proj_ms += res.timings.projection_ms;
             type_ms += res.timings.typecheck_ms;
             wit_ms += res.timings.witnesses_ms;
@@ -2097,6 +2404,7 @@ impl WarmVerifier {
                 .verify(graph, witnesses, policy)?;
             type_errors.extend(res.type_errors);
             witness_results.extend(res.witness_results);
+            compiler_telemetry = merge_sandbox_telemetry(compiler_telemetry, res.sandbox);
             proj_ms += res.timings.projection_ms;
             type_ms += res.timings.typecheck_ms;
             wit_ms += res.timings.witnesses_ms;
@@ -2113,6 +2421,7 @@ impl WarmVerifier {
                 let res = adapter.verify_with_sandbox(graph, witnesses, policy)?;
                 type_errors.extend(res.type_errors);
                 witness_results.extend(res.witness_results);
+                compiler_telemetry = merge_sandbox_telemetry(compiler_telemetry, res.sandbox);
                 proj_ms += res.timings.projection_ms;
                 type_ms += res.timings.typecheck_ms;
                 wit_ms += res.timings.witnesses_ms;
@@ -2120,7 +2429,8 @@ impl WarmVerifier {
             }
         }
 
-        let sandbox = aggregate_sandbox_telemetry(&witness_results);
+        let sandbox =
+            merge_sandbox_telemetry(compiler_telemetry, aggregate_sandbox_telemetry(&witness_results));
         let ok = type_errors.is_empty() && witness_results.iter().all(|w| w.passed);
         Ok(VerificationResult {
             ok,
@@ -2183,6 +2493,7 @@ impl WarmVerifier {
 
         let mut type_errors = Vec::new();
         let mut witness_results = Vec::new();
+        let mut compiler_telemetry: Option<SandboxTelemetry> = None;
         let mut proj_ms = 0.0;
         let mut type_ms = 0.0;
         let mut wit_ms = 0.0;
@@ -2204,6 +2515,7 @@ impl WarmVerifier {
                 graph,
                 &cfg_digest,
                 salt.as_deref(),
+                policy.force_unavailable_for_test,
                 || {
                     self.ensure_ts_state(graph)?;
                     let res = self
@@ -2211,13 +2523,19 @@ impl WarmVerifier {
                         .as_mut()
                         .unwrap()
                         .verify(graph, &[], has_ts, has_svelte, policy)?;
-                    Ok((res.type_errors, res.timings.projection_ms, res.timings.typecheck_ms))
+                    Ok((
+                        res.type_errors,
+                        res.timings.projection_ms,
+                        res.timings.typecheck_ms,
+                        res.sandbox,
+                    ))
                 },
             )?;
             proj_ms += tc_outcome.proj_ms;
             type_ms += tc_outcome.type_ms;
             cache_hits += tc_outcome.hits;
             cache_misses += tc_outcome.misses;
+            compiler_telemetry = merge_sandbox_telemetry(compiler_telemetry, tc_outcome.sandbox);
             let ts_ok = tc_outcome.type_errors.is_empty();
             type_errors.extend(tc_outcome.type_errors);
 
@@ -2294,16 +2612,23 @@ impl WarmVerifier {
                 graph,
                 &cfg_digest,
                 salt.as_deref(),
+                policy.force_unavailable_for_test,
                 || {
                     self.ensure_rust_state(graph)?;
                     let res = self.rust.as_mut().unwrap().verify(graph, &[], policy)?;
-                    Ok((res.type_errors, res.timings.projection_ms, res.timings.typecheck_ms))
+                    Ok((
+                        res.type_errors,
+                        res.timings.projection_ms,
+                        res.timings.typecheck_ms,
+                        res.sandbox,
+                    ))
                 },
             )?;
             proj_ms += tc_outcome.proj_ms;
             type_ms += tc_outcome.type_ms;
             cache_hits += tc_outcome.hits;
             cache_misses += tc_outcome.misses;
+            compiler_telemetry = merge_sandbox_telemetry(compiler_telemetry, tc_outcome.sandbox);
             let rs_ok = tc_outcome.type_errors.is_empty();
             type_errors.extend(tc_outcome.type_errors);
 
@@ -2349,16 +2674,23 @@ impl WarmVerifier {
                 graph,
                 &cfg_digest,
                 salt.as_deref(),
+                policy.force_unavailable_for_test,
                 || {
                     self.ensure_py_state(graph)?;
                     let res = self.python.as_mut().unwrap().verify(graph, &[], policy)?;
-                    Ok((res.type_errors, res.timings.projection_ms, res.timings.typecheck_ms))
+                    Ok((
+                        res.type_errors,
+                        res.timings.projection_ms,
+                        res.timings.typecheck_ms,
+                        res.sandbox,
+                    ))
                 },
             )?;
             proj_ms += tc_outcome.proj_ms;
             type_ms += tc_outcome.type_ms;
             cache_hits += tc_outcome.hits;
             cache_misses += tc_outcome.misses;
+            compiler_telemetry = merge_sandbox_telemetry(compiler_telemetry, tc_outcome.sandbox);
             let py_ok = tc_outcome.type_errors.is_empty();
             type_errors.extend(tc_outcome.type_errors);
 
@@ -2461,7 +2793,8 @@ impl WarmVerifier {
             }
         }
 
-        let sandbox = aggregate_sandbox_telemetry(&witness_results);
+        let sandbox =
+            merge_sandbox_telemetry(compiler_telemetry, aggregate_sandbox_telemetry(&witness_results));
         let ok = type_errors.is_empty() && witness_results.iter().all(|w| w.passed);
         Ok(VerificationResult {
             ok,
@@ -2522,7 +2855,10 @@ struct CachedTypecheckOutcome {
     type_ms: f64,
     hits: u32,
     misses: u32,
+    sandbox: Option<SandboxTelemetry>,
 }
+
+type WarmTypecheckResult = Result<(Vec<String>, f64, f64, Option<SandboxTelemetry>), String>;
 
 #[allow(clippy::too_many_arguments)]
 fn cached_typecheck_for_lang(
@@ -2535,9 +2871,22 @@ fn cached_typecheck_for_lang(
     graph: &SemanticGraph,
     cfg_digest: &str,
     salt: Option<&str>,
-    run_warm: impl FnOnce() -> Result<(Vec<String>, f64, f64), String>,
+    bypass_cache: bool,
+    run_warm: impl FnOnce() -> WarmTypecheckResult,
 ) -> Result<CachedTypecheckOutcome, String> {
     let tier = DeterminismTier::DeterministicTypecheck;
+    if bypass_cache {
+        cache.record_bypass();
+        let (errs, proj_ms, type_ms, sandbox) = run_warm()?;
+        return Ok(CachedTypecheckOutcome {
+            type_errors: errs,
+            proj_ms,
+            type_ms,
+            hits: 0,
+            misses: 0,
+            sandbox,
+        });
+    }
     if base_known_clean {
         if let Some(prev) = base {
             if !changed_ids.is_empty()
@@ -2549,6 +2898,7 @@ fn cached_typecheck_for_lang(
                     type_ms: 0.0,
                     hits: 1,
                     misses: 0,
+                    sandbox: None,
                 });
             }
         }
@@ -2588,13 +2938,14 @@ fn cached_typecheck_for_lang(
     };
     if bypass_net {
         cache.record_bypass();
-        let (errs, proj_ms, type_ms) = run_warm()?;
+        let (errs, proj_ms, type_ms, sandbox) = run_warm()?;
         return Ok(CachedTypecheckOutcome {
             type_errors: errs,
             proj_ms,
             type_ms,
             hits: 0,
             misses: 0,
+            sandbox,
         });
     }
 
@@ -2605,6 +2956,7 @@ fn cached_typecheck_for_lang(
             type_ms: 0.0,
             hits: 1,
             misses: 0,
+            sandbox: None,
         });
     }
 
@@ -2619,12 +2971,13 @@ fn cached_typecheck_for_lang(
                     type_ms: 0.0,
                     hits: 1,
                     misses: 0,
+                    sandbox: None,
                 });
             }
         }
     }
 
-    let (errs, proj_ms, type_ms) = run_warm()?;
+    let (errs, proj_ms, type_ms, sandbox) = run_warm()?;
     let payload = CachedVerificationPayload::Typecheck {
         type_errors: errs.clone(),
     };
@@ -2642,6 +2995,7 @@ fn cached_typecheck_for_lang(
         type_ms,
         hits: 0,
         misses: 1,
+        sandbox,
     })
 }
 
@@ -3323,7 +3677,7 @@ mod tests {
         let pool = WarmVerificationPool::new();
         let cold_base = reg.verify_polyglot_graph(&base, &[]).unwrap();
         let warm_base = reg.verify_polyglot_graph_warm(&pool, "ts", &base, &[]).unwrap();
-        assert_eq!(warm_base.ok, cold_base.ok);
+        assert_eq!(warm_base.ok, cold_base.ok, "warm={warm_base:?} cold={cold_base:?}");
 
         if !cold_base.ok {
             assert!(!warm_base.type_errors.is_empty());
@@ -3433,5 +3787,68 @@ mod tests {
         let config = root.join("tsconfig.json");
         fs::write(&config, "{}").unwrap();
         assert_eq!(resolve_typescript_module(root, Some(root), &config), None);
+    }
+
+    #[test]
+    fn wedged_py_warm_worker_times_out_gets_killed_and_respawns_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(
+            root.join("ok_mod.py"),
+            "def add_two(x: int) -> int:\n    return x + 2\n",
+        )
+        .unwrap();
+
+        let reg = create_default_language_registry();
+        let graph = reg.ingest_polyglot_repo(root).unwrap().graph;
+        let mut state = PyWarmState::create(&graph).unwrap();
+        let interp = python_interpreter_in(&state.root, state.original.as_deref(), &state.root);
+
+        let caps = crate::sandbox::probe_sandbox_capabilities_uncached();
+        let short_policy = SandboxPolicy::for_timeout(Duration::from_millis(400))
+            .with_unsafe_allow_unsandboxed(!caps.full_isolation());
+        let worker_policy = short_policy
+            .for_compiler(DEFAULT_WORKER_REQUEST_TIMEOUT, DEFAULT_COMPILER_MEMORY_BYTES);
+        let sandbox_key = WorkerSandboxKey::from_policy(&worker_policy);
+
+        let wedged_script = concat!(
+            "import json, sys, time\n",
+            "sys.stdout.write(json.dumps({'ready': True}) + '\\n')\n",
+            "sys.stdout.flush()\n",
+            "for _ in sys.stdin:\n",
+            "    time.sleep(30)\n",
+        );
+        let mut wedged_child = spawn_sandboxed_interactive(
+            &interp,
+            &["-I", "-B", "-c", wedged_script],
+            &state.root,
+            &worker_policy,
+        )
+        .unwrap();
+        let ready = wedged_child
+            .read_line_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert!(ready.contains("\"ready\""));
+
+        state.workers.insert(
+            interp.clone(),
+            PyWarmWorker {
+                child: wedged_child,
+                interpreter: interp,
+                sandbox_key,
+            },
+        );
+
+        let started = Instant::now();
+        let res = state.verify(&graph, &[], &short_policy).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "warm worker recovery must not hang on wedged worker: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            res.ok,
+            "warm verifier should kill wedged worker, respawn cleanly, and succeed: {res:?}"
+        );
     }
 }

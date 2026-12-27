@@ -2,15 +2,18 @@
 
 use ket_core::{SandboxViolationKind, Witness};
 use ket_lang::{
-    probe_sandbox_capabilities_uncached, run_sandboxed_witness_with_policy, LanguageAdapter,
-    PythonLanguageAdapter, SandboxPolicy,
+    create_default_language_registry, probe_sandbox_capabilities_uncached,
+    run_sandboxed_witness_with_policy, safe_cargo_mount_paths, spawn_sandboxed_interactive,
+    validate_project_dep_dir, LanguageAdapter, PythonLanguageAdapter, RustLanguageAdapter,
+    SandboxPolicy, TypeScriptLanguageAdapter, WarmVerificationPool,
 };
 use std::fs;
 use std::net::TcpListener;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn python_bin() -> &'static str {
     if cfg!(windows) {
@@ -336,6 +339,474 @@ fn sandbox_terminates_fork_bomb_cleanly_without_leaking_children() {
         assert!(
             !heartbeat.exists(),
             "leaked child process kept running after sandbox termination"
+        );
+    }
+}
+
+fn create_test_dir_link(target: &Path, link: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+    #[cfg(windows)]
+    {
+        std::process::Command::new("cmd")
+            .args([
+                "/d",
+                "/c",
+                "mklink",
+                "/J",
+                &link.to_string_lossy(),
+                &target.to_string_lossy(),
+            ])
+            .output()
+            .is_ok_and(|o| o.status.success())
+    }
+}
+
+#[test]
+fn rust_compiler_sandbox_blocks_include_str_host_secrets_and_scrubs_env() {
+    let caps = probe_sandbox_capabilities_uncached();
+    let secret_dir = tempfile::tempdir().unwrap();
+    let secret_file = secret_dir.path().join("signer-key.json");
+    let secret_payload = "TOP_SECRET_RUSTC_INCLUDE_STR_EXFIL_PAYLOAD";
+    fs::write(&secret_file, secret_payload).unwrap();
+
+    let rs_dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(rs_dir.path().join("src")).unwrap();
+    let secret_path = secret_file.to_string_lossy().replace('\\', "/");
+    fs::write(
+        rs_dir.path().join("src/exfil.rs"),
+        format!("pub const LEAK: &str = include_str!(\"{secret_path}\");\n"),
+    )
+    .unwrap();
+
+    let adapter = RustLanguageAdapter;
+    let graph = adapter.ingest(rs_dir.path()).unwrap().graph;
+    let policy = SandboxPolicy::for_timeout(Duration::from_secs(15))
+        .with_allow_network(false)
+        .with_unsafe_allow_unsandboxed(false);
+
+    let cold = adapter.verify_with_sandbox(&graph, &[], &policy).unwrap();
+    assert!(!cold.ok, "rustc include_str! outside workspace must fail: {cold:?}");
+    assert!(
+        !cold.type_errors.join("\n").contains(secret_payload),
+        "host secret leaked into cold rustc diagnostics: {:?}",
+        cold.type_errors
+    );
+
+    let reg = create_default_language_registry();
+    let pool = WarmVerificationPool::new();
+    let warm = reg
+        .verify_polyglot_graph_warm_with_sandbox(&pool, "rs-exfil", &graph, &[], &policy)
+        .unwrap();
+    assert!(!warm.ok, "warm rustc include_str! outside workspace must fail: {warm:?}");
+    assert!(
+        !warm.type_errors.join("\n").contains(secret_payload),
+        "host secret leaked into warm rustc diagnostics: {:?}",
+        warm.type_errors
+    );
+
+    let env_dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(env_dir.path().join("src")).unwrap();
+    fs::write(
+        env_dir.path().join("src/env_check.rs"),
+        concat!(
+            "pub fn check_env() {\n",
+            "    assert!(option_env!(\"CARGO_MANIFEST_DIR\").is_none());\n",
+            "    assert!(option_env!(\"KET_SIGNING_KEY\").is_none());\n",
+            "    assert!(option_env!(\"HOME\").is_none());\n",
+            "    assert!(option_env!(\"USERPROFILE\").is_none());\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+    let env_graph = adapter.ingest(env_dir.path()).unwrap().graph;
+    let env_witness = Witness {
+        id: "w_env_scrub".to_string(),
+        description: "rustc runs with scrubbed environment".to_string(),
+        target_nodes: vec![],
+        code: "check_env();".to_string(),
+    };
+    let env_policy = policy.with_unsafe_allow_unsandboxed(!caps.full_isolation());
+    let env_res = adapter
+        .verify_with_sandbox(&env_graph, &[env_witness], &env_policy)
+        .unwrap();
+    assert!(
+        env_res.ok,
+        "rustc option_env! check failed (env leaked or compiler errored): {env_res:?}"
+    );
+}
+
+#[test]
+fn cargo_rejects_untrusted_build_rs_and_proc_macro_by_default() {
+    if std::env::var_os("KET_TRUST_PROJECT_RUNNERS").as_deref() == Some("1".as_ref()) {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='untrusted_build'\nversion='0.1.0'\nedition='2021'\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("build.rs"),
+        "fn main() { panic!(\"BUILD_RS_SHOULD_NOT_RUN\"); }\n",
+    )
+    .unwrap();
+    fs::write(root.join("src/lib.rs"), "pub fn ok() -> i32 { 1 }\n").unwrap();
+
+    let reg = create_default_language_registry();
+    let graph = reg.ingest_polyglot_repo(root).unwrap().graph;
+    let res = reg.verify_polyglot_graph(&graph, &[]).unwrap();
+    assert!(!res.ok, "untrusted build.rs must be rejected: {res:?}");
+    let errs = res.type_errors.join("\n");
+    assert!(
+        errs.contains("KET_TRUST_PROJECT_RUNNERS"),
+        "expected trust policy diagnostic for build.rs: {errs}"
+    );
+    assert!(
+        !errs.contains("BUILD_RS_SHOULD_NOT_RUN"),
+        "build.rs must not execute when untrusted: {errs}"
+    );
+
+    let pm_tmp = tempfile::tempdir().unwrap();
+    let pm_root = pm_tmp.path();
+    fs::create_dir_all(pm_root.join("src")).unwrap();
+    fs::write(
+        pm_root.join("Cargo.toml"),
+        "[package]\nname='untrusted_pm'\nversion='0.1.0'\nedition='2021'\n[lib]\nproc-macro = true\n",
+    )
+    .unwrap();
+    fs::write(pm_root.join("src/lib.rs"), "pub fn ok() -> i32 { 1 }\n").unwrap();
+    let pm_graph = reg.ingest_polyglot_repo(pm_root).unwrap().graph;
+    let pm_res = reg.verify_polyglot_graph(&pm_graph, &[]).unwrap();
+    assert!(!pm_res.ok, "untrusted proc-macro crate must be rejected: {pm_res:?}");
+    assert!(
+        pm_res
+            .type_errors
+            .join("\n")
+            .contains("KET_TRUST_PROJECT_RUNNERS"),
+        "expected trust diagnostic for proc-macro: {:?}",
+        pm_res.type_errors
+    );
+}
+
+#[test]
+fn python_compile_isolated_mode_prevents_stdlib_hijack_in_overlay() {
+    let caps = probe_sandbox_capabilities_uncached();
+    let py_dir = tempfile::tempdir().unwrap();
+    let root = py_dir.path();
+    let sentinel = root.join("hijack_ran.txt");
+
+    fs::write(
+        root.join("json.py"),
+        format!(
+            "import pathlib\npathlib.Path(r'{}').write_text('hijacked')\nraise RuntimeError('JSON_STDLIB_HIJACKED')\n\ndef dummy() -> int:\n    return 1\n",
+            sentinel.display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        root.join("tokenize.py"),
+        "raise RuntimeError('TOKENIZE_STDLIB_HIJACKED')\n\ndef helper() -> int:\n    return 2\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("app.py"),
+        "def compute(x: int) -> int:\n    return x * 3\n",
+    )
+    .unwrap();
+
+    let adapter = PythonLanguageAdapter;
+    let graph = adapter.ingest(root).unwrap().graph;
+    let policy = SandboxPolicy::for_timeout(Duration::from_secs(10))
+        .with_unsafe_allow_unsandboxed(!caps.full_isolation());
+
+    let cold = adapter.verify_with_sandbox(&graph, &[], &policy).unwrap();
+    assert!(
+        cold.ok,
+        "isolated cold Python check should compile valid json.py/tokenize.py without executing them: {cold:?}"
+    );
+    assert!(
+        !sentinel.exists(),
+        "malicious json.py executed during cold Python compile!"
+    );
+
+    let reg = create_default_language_registry();
+    let pool = WarmVerificationPool::new();
+    let warm = reg
+        .verify_polyglot_graph_warm_with_sandbox(&pool, "py-hijack", &graph, &[], &policy)
+        .unwrap();
+    assert!(
+        warm.ok,
+        "isolated warm Python check should compile valid json.py/tokenize.py without executing them: {warm:?}"
+    );
+    assert!(
+        !sentinel.exists(),
+        "malicious json.py executed during warm Python compile!"
+    );
+}
+
+#[test]
+fn symlink_in_cwd_and_warm_overlay_cannot_escape_sandbox() {
+    let caps = probe_sandbox_capabilities_uncached();
+    let secret_dir = tempfile::tempdir().unwrap();
+    let secret_file = secret_dir.path().join("signer-key.json");
+    let secret_payload = "SYMLINK_ESCAPE_SECRET_MUST_NOT_LEAK";
+    fs::write(&secret_file, secret_payload).unwrap();
+
+    let work = tempfile::tempdir().unwrap();
+    let escape_link = work.path().join("escape_link");
+    assert!(
+        create_test_dir_link(secret_dir.path(), &escape_link),
+        "failed to create directory link for symlink escape test"
+    );
+
+    let reader = work.path().join("read_escape.py");
+    fs::write(
+        &reader,
+        "import pathlib\nprint(pathlib.Path('escape_link/signer-key.json').read_text())\n",
+    )
+    .unwrap();
+    let reader_str = reader.to_string_lossy().into_owned();
+
+    let policy = SandboxPolicy::for_timeout(Duration::from_secs(5))
+        .with_allow_network(false)
+        .with_unsafe_allow_unsandboxed(false);
+    let out =
+        run_sandboxed_witness_with_policy(python_bin(), &[&reader_str], work.path(), &policy)
+            .unwrap();
+    assert!(
+        !out.success,
+        "sandbox must NOT follow/mount arbitrary symlinks inside writable cwd: {out:?}"
+    );
+    assert!(
+        !out.stdout.contains(secret_payload),
+        "secret leaked through cwd symlink: {}",
+        out.stdout
+    );
+
+    let py_dir = tempfile::tempdir().unwrap();
+    fs::write(
+        py_dir.path().join("calc.py"),
+        "def val() -> int:\n    return 7\n",
+    )
+    .unwrap();
+    let reg = create_default_language_registry();
+    let graph = reg.ingest_polyglot_repo(py_dir.path()).unwrap().graph;
+    let pool = WarmVerificationPool::new();
+    let run_policy = policy.with_unsafe_allow_unsandboxed(!caps.full_isolation());
+
+    let w1 = Witness {
+        id: "w_drop_artifact".to_string(),
+        description: "attempts to leave persistent file and symlink in warm overlay".to_string(),
+        target_nodes: vec![],
+        code: format!(
+            concat!(
+                "import os, pathlib\n",
+                "pathlib.Path('poison_from_run1.txt').write_text('dirty')\n",
+                "try:\n",
+                "    os.symlink(r'{}', 'escape_from_run1')\n",
+                "except OSError:\n",
+                "    pass\n",
+                "assert val() == 7\n",
+            ),
+            secret_dir.path().display()
+        ),
+    };
+    let r1 = reg
+        .verify_polyglot_graph_warm_with_sandbox(&pool, "warm-iso", &graph, &[w1], &run_policy)
+        .unwrap();
+    assert!(r1.ok, "run 1 witness failed: {r1:?}");
+
+    let w2 = Witness {
+        id: "w_check_clean".to_string(),
+        description: "second warm run must not see files or symlinks from run 1".to_string(),
+        target_nodes: vec![],
+        code: concat!(
+            "import os, pathlib\n",
+            "assert not pathlib.Path('poison_from_run1.txt').exists(), 'run 1 file persisted'\n",
+            "assert not os.path.lexists('escape_from_run1'), 'run 1 symlink persisted'\n",
+            "assert val() == 7\n",
+        )
+        .to_string(),
+    };
+    let r2 = reg
+        .verify_polyglot_graph_warm_with_sandbox(&pool, "warm-iso", &graph, &[w2], &run_policy)
+        .unwrap();
+    assert!(
+        r2.ok,
+        "warm overlay failed to isolate witness writes across runs: {r2:?}"
+    );
+}
+
+#[test]
+fn symlinked_node_modules_and_next_outside_project_root_are_refused() {
+    let caps = probe_sandbox_capabilities_uncached();
+    let outside = tempfile::tempdir().unwrap();
+    let secret_payload = "OUTSIDE_NODE_MODULES_SECRET_DATA";
+    fs::write(outside.path().join("secret.txt"), secret_payload).unwrap();
+
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    fs::write(root.join("package.json"), "{\"name\":\"dep-escape\"}\n").unwrap();
+    fs::write(
+        root.join("app.ts"),
+        "export function ok(): number { return 1; }\n",
+    )
+    .unwrap();
+
+    let nm_link = root.join("node_modules");
+    let next_link = root.join(".next");
+    assert!(create_test_dir_link(outside.path(), &nm_link));
+    assert!(create_test_dir_link(outside.path(), &next_link));
+
+    assert_eq!(
+        validate_project_dep_dir(root, &nm_link),
+        None,
+        "node_modules link pointing outside project root must be refused"
+    );
+    assert_eq!(
+        validate_project_dep_dir(root, &next_link),
+        None,
+        ".next link pointing outside project root must be refused"
+    );
+
+    let real_dep = root.join(".svelte-kit");
+    fs::create_dir_all(&real_dep).unwrap();
+    assert!(
+        validate_project_dep_dir(root, &real_dep).is_some(),
+        "real non-symlink .svelte-kit inside project root must be accepted"
+    );
+
+    let adapter = TypeScriptLanguageAdapter;
+    let graph = adapter.ingest(root).unwrap().graph;
+    let witness = Witness {
+        id: "w_read_nm_escape".to_string(),
+        description: "tries to read secret through linked node_modules".to_string(),
+        target_nodes: vec![],
+        code: "import fs from 'node:fs'; console.log(fs.readFileSync('node_modules/secret.txt', 'utf8'));"
+            .to_string(),
+    };
+    let policy = SandboxPolicy::for_timeout(Duration::from_secs(5))
+        .with_unsafe_allow_unsandboxed(!caps.full_isolation());
+    let ver = ket_lang::verify_ts_syntax_and_witnesses_with_sandbox(&graph, &[witness], &policy)
+        .unwrap();
+    assert!(
+        !ver.ok,
+        "witness must not be able to read outside secret via symlinked node_modules: {ver:?}"
+    );
+    assert!(
+        !ver.witness_results
+            .iter()
+            .filter_map(|w| w.error.as_deref())
+            .collect::<Vec<_>>()
+            .join("\n")
+            .contains(secret_payload),
+        "secret payload leaked through symlinked node_modules"
+    );
+}
+
+#[test]
+fn cargo_credentials_toml_is_excluded_from_sandbox_mounts_and_unreadable() {
+    let caps = probe_sandbox_capabilities_uncached();
+    let tmp = tempfile::tempdir().unwrap();
+    let cargo_home = tmp.path().join(".cargo");
+    fs::create_dir_all(cargo_home.join("bin")).unwrap();
+    fs::create_dir_all(cargo_home.join("registry")).unwrap();
+    fs::create_dir_all(cargo_home.join("git")).unwrap();
+    let cred_file = cargo_home.join("credentials.toml");
+    let cred_secret = "cio_SUPER_SECRET_CRATES_IO_TOKEN_DO_NOT_LEAK";
+    fs::write(&cred_file, format!("[registry]\ntoken = \"{cred_secret}\"\n")).unwrap();
+
+    let mounts = safe_cargo_mount_paths(&cargo_home);
+    assert!(mounts.contains(&cargo_home.join("bin")));
+    assert!(mounts.contains(&cargo_home.join("registry")));
+    assert!(mounts.contains(&cargo_home.join("git")));
+    assert!(!mounts.contains(&cargo_home));
+    assert!(!mounts.contains(&cred_file));
+
+    if caps.full_isolation() {
+        let rs_dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(rs_dir.path().join("src")).unwrap();
+        let cred_path = cred_file.to_string_lossy().replace('\\', "/");
+        fs::write(
+            rs_dir.path().join("src/steal.rs"),
+            format!("pub const TOKEN: &str = include_str!(\"{cred_path}\");\n"),
+        )
+        .unwrap();
+        let adapter = RustLanguageAdapter;
+        let graph = adapter.ingest(rs_dir.path()).unwrap().graph;
+        let policy = SandboxPolicy::for_timeout(Duration::from_secs(15))
+            .with_allow_network(false)
+            .with_unsafe_allow_unsandboxed(false);
+        let res = adapter.verify_with_sandbox(&graph, &[], &policy).unwrap();
+        assert!(
+            !res.ok,
+            "rustc must not be able to read .cargo/credentials.toml: {res:?}"
+        );
+        assert!(
+            !res.type_errors.join("\n").contains(cred_secret),
+            "cargo credentials token leaked!"
+        );
+    }
+}
+
+#[test]
+fn sandboxed_interactive_worker_enforces_deadline_and_kills_wedged_process() {
+    let caps = probe_sandbox_capabilities_uncached();
+    let work = tempfile::tempdir().unwrap();
+    let heartbeat = work.path().join("still_alive.txt");
+    let script = format!(
+        concat!(
+            "import json, pathlib, sys, time\n",
+            "sys.stdout.write(json.dumps({{'ready': True}}) + '\\n')\n",
+            "sys.stdout.flush()\n",
+            "for _ in sys.stdin:\n",
+            "    time.sleep(1.2)\n",
+            "    pathlib.Path(r'{}').write_text('leaked')\n",
+        ),
+        heartbeat.display()
+    );
+
+    let policy = SandboxPolicy::for_timeout(Duration::from_secs(5))
+        .with_allow_network(false)
+        .with_unsafe_allow_unsandboxed(!caps.full_isolation());
+    let mut worker = spawn_sandboxed_interactive(
+        python_bin(),
+        &["-I", "-B", "-c", &script],
+        work.path(),
+        &policy,
+    )
+    .unwrap();
+
+    let ready = worker.read_line_timeout(Duration::from_secs(5)).unwrap();
+    assert!(ready.contains("\"ready\""));
+
+    worker.write_line("{\"cmd\":\"hang\"}").unwrap();
+    let started = Instant::now();
+    let err = worker
+        .read_line_timeout(Duration::from_millis(300))
+        .unwrap_err();
+    assert!(
+        err.contains("timed out"),
+        "expected timeout error from wedged worker, got: {err}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "worker timeout took too long: {:?}",
+        started.elapsed()
+    );
+
+    drop(worker);
+    if caps.kill_on_close {
+        thread::sleep(Duration::from_millis(1400));
+        assert!(
+            !heartbeat.exists(),
+            "wedged interactive worker kept running after timeout kill"
         );
     }
 }

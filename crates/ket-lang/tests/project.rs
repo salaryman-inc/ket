@@ -259,7 +259,18 @@ fn python_witness_imports_dependency_installed_only_in_project_venv() {
         "import unavailable_ket_module\n\ndef check():\n    return 1\n",
     );
     let graph = registry.ingest_polyglot_repo(root).unwrap().graph;
-    let bad = registry.verify_polyglot_graph(&graph, &[]).unwrap();
+    let mut bad = registry.verify_polyglot_graph(&graph, &[]).unwrap();
+    if !bad.ok
+        && bad.sandbox.as_ref().is_some_and(|s| {
+            s.violations
+                .contains(&ket_core::SandboxViolationKind::SandboxUnavailable)
+        })
+    {
+        let opt_in = ket_lang::SandboxPolicy::default().with_unsafe_allow_unsandboxed(true);
+        bad = registry
+            .verify_polyglot_graph_with_sandbox(&graph, &[], &opt_in)
+            .unwrap();
+    }
     assert!(
         !bad.ok && bad.type_errors.join("").contains("unavailable_ket_module"),
         "{bad:?}"

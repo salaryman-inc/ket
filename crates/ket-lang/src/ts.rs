@@ -2,15 +2,16 @@ use crate::registry::{
     BoundSymbol, LanguageAdapter, LanguageBindRequest, LanguageBindResult, LanguageIngestOutput,
 };
 use crate::sandbox::{
-    aggregate_sandbox_telemetry, run_sandboxed_witness_with_policy, SandboxPolicy,
+    aggregate_sandbox_telemetry, merge_sandbox_telemetry, run_sandboxed_witness_with_policy,
+    SandboxPolicy, DEFAULT_COMPILER_MEMORY_BYTES, DEFAULT_COMPILER_TIMEOUT,
 };
 use crate::tauri_bridge::extract_tauri_invoke_calls;
 use crate::ts_scope::{bind_ts_body_scoped, render_ts_node_capture_safe};
 use ket_core::{
     normalize_ws_with_spans, render_contract_signature_normalized, render_span_indexed,
     resolve_template, Contract, Edge, EdgeKind, ExternalImport, GraphOp, ModuleName, NodeId,
-    NodeKind, ProjectedAsset, ProjectedModule, SemanticGraph, SemanticNode, SymbolSpanRef,
-    VerificationResult, VerificationTimings, Witness, WitnessResult,
+    NodeKind, ProjectedAsset, ProjectedModule, SandboxTelemetry, SemanticGraph, SemanticNode,
+    SymbolSpanRef, VerificationResult, VerificationTimings, Witness, WitnessResult,
 };
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
@@ -23,7 +24,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::thread;
 use std::time::Instant;
 
@@ -1107,20 +1107,33 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
         let proj_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let t_type = Instant::now();
         let mut type_errors = check_projected_ts_syntax(&projected);
-        if !projected.is_empty() {
-            type_errors.extend(check_typescript(graph, &workspace, &projected, false)?);
-        }
+        let compiler_telemetry = if projected.is_empty() {
+            None
+        } else {
+            let (errs, tel) = check_typescript(graph, &workspace, &projected, false, policy)?;
+            type_errors.extend(errs);
+            tel
+        };
         let type_ms = t_type.elapsed().as_secs_f64() * 1000.0;
 
         let t_wit = Instant::now();
+        let wit_policy = workspace.policy_with_deps(policy);
         let witness_results = if type_errors.is_empty() {
-            run_ts_witnesses(graph, &workspace.sources, &projected, witnesses, "ts", policy)?
+            run_ts_witnesses(
+                graph,
+                &workspace.sources,
+                &projected,
+                witnesses,
+                "ts",
+                &wit_policy,
+            )?
         } else {
             vec![]
         };
         let wit_ms = t_wit.elapsed().as_secs_f64() * 1000.0;
         let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let sandbox = aggregate_sandbox_telemetry(&witness_results);
+        let sandbox =
+            merge_sandbox_telemetry(compiler_telemetry, aggregate_sandbox_telemetry(&witness_results));
 
         Ok(VerificationResult {
             ok: type_errors.is_empty() && witness_results.iter().all(|r| r.passed),
@@ -1142,13 +1155,53 @@ pub(crate) fn ts_workspace(
     graph: &SemanticGraph,
     projected: &[ProjectedModule],
 ) -> Result<crate::verification::Workspace, String> {
-    let workspace = crate::verification::Workspace::new(
+    let mut workspace = crate::verification::Workspace::new(
         graph,
         &["tsconfig.json", "package.json", "node_modules"],
     )?;
     let files = workspace.write(projected)?;
     workspace.link_dependencies(&files)?;
     Ok(workspace)
+}
+
+pub(crate) fn resolve_tsc_cmd_js_entrypoint(cmd_path: &str) -> Option<PathBuf> {
+    let p = Path::new(cmd_path);
+    let is_batch = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
+    if !is_batch {
+        return None;
+    }
+    let parent = p.parent()?;
+    [
+        parent.join("../typescript/bin/tsc"),
+        parent.join("node_modules/typescript/bin/tsc"),
+        parent.join("../node_modules/typescript/bin/tsc"),
+    ]
+    .into_iter()
+    .find(|candidate| candidate.is_file())
+}
+
+pub(crate) fn extra_read_paths_for_tsc_cmd(cmd_path: &str) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let p = Path::new(cmd_path);
+    if let Some(parent) = p.parent() {
+        if parent.is_dir() {
+            paths.push(parent.canonicalize().unwrap_or_else(|_| parent.to_path_buf()));
+        }
+        for candidate in [
+            parent.join("../typescript"),
+            parent.join("node_modules/typescript"),
+            parent.join("../node_modules/typescript"),
+            parent.join("../lib"),
+        ] {
+            if candidate.is_dir() {
+                paths.push(candidate.canonicalize().unwrap_or(candidate));
+            }
+        }
+    }
+    paths
 }
 
 pub(crate) fn ensure_ts_configs(
@@ -1200,7 +1253,8 @@ pub(crate) fn check_typescript(
     workspace: &crate::verification::Workspace,
     projected: &[ProjectedModule],
     svelte: bool,
-) -> Result<Vec<String>, String> {
+    policy: &SandboxPolicy,
+) -> Result<(Vec<String>, Option<SandboxTelemetry>), String> {
     let files: Vec<_> = projected
         .iter()
         .map(|m| {
@@ -1212,8 +1266,10 @@ pub(crate) fn check_typescript(
     let configs = ensure_ts_configs(graph, &workspace.root, &files, svelte)?;
 
     let mut errors = Vec::new();
+    let mut telemetry: Option<SandboxTelemetry> = None;
     for config in configs {
         let dir = config.parent().ok_or("No project directory")?;
+        let config_str = config.to_string_lossy().into_owned();
         let local = workspace
             .ancestors(&config)
             .map(|base| base.join("node_modules/typescript/bin/tsc"))
@@ -1221,47 +1277,124 @@ pub(crate) fn check_typescript(
         let custom = std::env::var("KET_TSC_CMD")
             .ok()
             .filter(|v| !v.trim().is_empty());
-        let mut cmd = if let Some(path) = custom {
-            Command::new(path.trim())
-        } else if let Some(tsc) = local {
-            let mut node = Command::new("node");
-            node.arg(tsc);
-            node
+
+        let mut compiler_policy = workspace
+            .policy_with_deps(policy)
+            .for_compiler(DEFAULT_COMPILER_TIMEOUT, DEFAULT_COMPILER_MEMORY_BYTES);
+        if dir != workspace.root {
+            compiler_policy = compiler_policy.with_extra_read_path(&workspace.root);
+        }
+
+        let result = if let Some(ref path) = custom {
+            let trimmed = path.trim();
+            compiler_policy =
+                compiler_policy.with_extra_read_paths(extra_read_paths_for_tsc_cmd(trimmed));
+            if let Some(js_entry) = resolve_tsc_cmd_js_entrypoint(trimmed) {
+                let js_str = js_entry.to_string_lossy().into_owned();
+                run_sandboxed_witness_with_policy(
+                    "node",
+                    &[
+                        &js_str,
+                        "--noEmit",
+                        "--allowImportingTsExtensions",
+                        "-p",
+                        &config_str,
+                    ],
+                    dir,
+                    &compiler_policy,
+                )
+            } else {
+                run_sandboxed_witness_with_policy(
+                    trimmed,
+                    &["--noEmit", "--allowImportingTsExtensions", "-p", &config_str],
+                    dir,
+                    &compiler_policy,
+                )
+            }
+        } else if let Some(ref tsc) = local {
+            let tsc_str = tsc.to_string_lossy().into_owned();
+            run_sandboxed_witness_with_policy(
+                "node",
+                &[
+                    &tsc_str,
+                    "--noEmit",
+                    "--allowImportingTsExtensions",
+                    "-p",
+                    &config_str,
+                ],
+                dir,
+                &compiler_policy,
+            )
+        } else if let Some(global_tsc) = crate::warm::global_tsc_js() {
+            if let Some(pkg_root) = global_tsc.parent().and_then(Path::parent) {
+                if pkg_root.is_dir() {
+                    compiler_policy = compiler_policy.with_extra_read_path(pkg_root);
+                }
+            }
+            let tsc_str = global_tsc.to_string_lossy().into_owned();
+            run_sandboxed_witness_with_policy(
+                "node",
+                &[
+                    &tsc_str,
+                    "--noEmit",
+                    "--allowImportingTsExtensions",
+                    "-p",
+                    &config_str,
+                ],
+                dir,
+                &compiler_policy,
+            )
         } else {
-            Command::new(if cfg!(windows) { "tsc.cmd" } else { "tsc" })
-        };
-        let args = ["--noEmit", "--allowImportingTsExtensions", "-p"];
-        let result = cmd
-            .current_dir(dir)
-            .args(args)
-            .arg(&config)
-            .output()
+            let tsc_bin = if cfg!(windows) { "tsc.cmd" } else { "tsc" };
+            run_sandboxed_witness_with_policy(
+                tsc_bin,
+                &["--noEmit", "--allowImportingTsExtensions", "-p", &config_str],
+                dir,
+                &compiler_policy,
+            )
             .or_else(|e| {
                 if std::env::var("KET_TSC_CMD").is_ok() || e.kind() != std::io::ErrorKind::NotFound
                 {
                     return Err(e);
                 }
-                Command::new(if cfg!(windows) { "npx.cmd" } else { "npx" })
-                    .current_dir(dir)
-                    .args(["--no-install", "tsc"])
-                    .args(args)
-                    .arg(&config)
-                    .output()
-            });
+                let npx_bin = if cfg!(windows) { "npx.cmd" } else { "npx" };
+                run_sandboxed_witness_with_policy(
+                    npx_bin,
+                    &[
+                        "--no-install",
+                        "tsc",
+                        "--noEmit",
+                        "--allowImportingTsExtensions",
+                        "-p",
+                        &config_str,
+                    ],
+                    dir,
+                    &compiler_policy,
+                )
+            })
+        };
         match result {
-            Ok(out) if out.status.success() => {}
-            Ok(out) => errors.push(format!(
-                "TypeScript compiler exited with status {}:\n{}{}",
-                out.status,
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            )),
+            Ok(out) => {
+                telemetry = merge_sandbox_telemetry(telemetry, Some(out.telemetry));
+                if !out.success {
+                    let combined = format!("{}{}", out.stdout, out.stderr);
+                    let detail = if out.timed_out || combined.trim().is_empty() {
+                        out.status_desc
+                    } else {
+                        format!(
+                            "TypeScript compiler exited with {}:\n{}",
+                            out.status_desc, combined
+                        )
+                    };
+                    errors.push(detail);
+                }
+            }
             Err(e) => errors.push(format!(
                 "TypeScript compiler unavailable (fail-closed): {e}"
             )),
         }
     }
-    Ok(errors)
+    Ok((errors, telemetry))
 }
 
 pub(crate) fn check_projected_ts_syntax(projected: &[ProjectedModule]) -> Vec<String> {
@@ -1301,8 +1434,16 @@ pub fn verify_ts_syntax_and_witnesses_with_sandbox(
     let type_errors = check_projected_ts_syntax(&projected);
     let type_ms = t_type.elapsed().as_secs_f64() * 1000.0;
     let t_wit = Instant::now();
+    let wit_policy = workspace.policy_with_deps(policy);
     let witness_results = if type_errors.is_empty() {
-        run_ts_witnesses(graph, &workspace.sources, &projected, witnesses, "ts", policy)?
+        run_ts_witnesses(
+            graph,
+            &workspace.sources,
+            &projected,
+            witnesses,
+            "ts",
+            &wit_policy,
+        )?
     } else {
         vec![]
     };
