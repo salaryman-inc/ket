@@ -7,7 +7,7 @@ use crate::types::{
 use crate::witness::{WitnessIndex, WitnessSelection};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use sha2::{Digest, Sha256, Sha384};
+use sha2::{Digest, Sha384, Sha512};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -16,12 +16,12 @@ use std::thread;
 const PARALLEL_GRAPH_BUILD_THRESHOLD: usize = 4_096;
 static NEXT_NODE_UID: AtomicU64 = AtomicU64::new(1);
 
-fn feed_str(h: &mut Sha256, s: &str) {
+fn feed_str(h: &mut Sha512, s: &str) {
     h.update((s.len() as u64).to_be_bytes());
     h.update(s.as_bytes());
 }
 
-fn feed_opt_str(h: &mut Sha256, opt: Option<&str>) {
+fn feed_opt_str(h: &mut Sha512, opt: Option<&str>) {
     match opt {
         Some(s) => {
             h.update([1u8]);
@@ -32,9 +32,9 @@ fn feed_opt_str(h: &mut Sha256, opt: Option<&str>) {
 }
 
 impl MerkleValue for SemanticNode {
-    fn merkle_digest(&self) -> [u8; 32] {
-        let mut h = Sha256::new();
-        h.update(b"ket-node-bin-v2:");
+    fn merkle_digest(&self) -> [u8; 64] {
+        let mut h = Sha512::new();
+        h.update(b"ket-node-bin-v3:");
         feed_str(&mut h, &self.id);
         feed_str(&mut h, &self.module);
         h.update([self.kind.rank()]);
@@ -92,7 +92,7 @@ const fn assumption_target_id(assumption: &Assumption) -> Option<&str> {
     }
 }
 
-fn feed_assumptions(h: &mut Sha256, assumptions: &[Assumption]) {
+fn feed_assumptions(h: &mut Sha512, assumptions: &[Assumption]) {
     h.update((assumptions.len() as u64).to_be_bytes());
     for a in assumptions {
         match a {
@@ -137,7 +137,7 @@ fn feed_assumptions(h: &mut Sha256, assumptions: &[Assumption]) {
     }
 }
 
-fn feed_spans(h: &mut Sha256, spans: &[SymbolSpanRef]) {
+fn feed_spans(h: &mut Sha512, spans: &[SymbolSpanRef]) {
     h.update((spans.len() as u64).to_be_bytes());
     for s in spans {
         h.update((s.start as u64).to_be_bytes());
@@ -823,7 +823,7 @@ impl SemanticGraph {
     }
 
     /// Bulk-construct a `SemanticGraph` with in-place index building and a single
-    /// bottom-up SHA-256 Merkle hash pass over `nodes`.
+    /// bottom-up SHA-512 Merkle hash pass over `nodes`.
     ///
     /// Above `PARALLEL_GRAPH_BUILD_THRESHOLD`, constructs the primary Merkle trie and
     /// all three derived secondary indexes concurrently via `std::thread::scope`.
@@ -919,7 +919,7 @@ impl SemanticGraph {
         }
     }
 
-    /// Return the `O(1)` SHA-256 Merkle root hash of the entire semantic graph.
+    /// Return the `O(1)` SHA-512 Merkle root hash of the entire semantic graph.
     pub fn merkle_root_hex(&self) -> String {
         self.nodes.merkle_root_hex()
     }
@@ -1481,12 +1481,12 @@ impl SemanticGraph {
         self.forward_closure(&affected)
     }
 
-    /// Compute a canonical SHA-256 content digest over `node_ids`, hashing every semantic
+    /// Compute a canonical SHA-512 content digest over `node_ids`, hashing every semantic
     /// field of present nodes via [`MerkleValue::merkle_digest`] and explicitly tagging
     /// missing IDs.
     pub fn subgraph_digest(&self, node_ids: &BTreeSet<NodeId>) -> String {
-        let mut h = Sha256::new();
-        h.update(b"ket-subgraph-v1:");
+        let mut h = Sha512::new();
+        h.update(b"ket-subgraph-v2:");
         h.update((node_ids.len() as u64).to_be_bytes());
         for id in node_ids {
             if let Some(node) = self.get_node(id) {
@@ -1668,7 +1668,7 @@ impl SemanticGraph {
     fn insert_node_with_mode(
         &mut self,
         node_id: &str,
-        kh: [u8; 32],
+        kh: [u8; 64],
         node: SemanticNode,
         defer_merkle_hash: bool,
     ) {
@@ -1682,7 +1682,7 @@ impl SemanticGraph {
     pub(crate) fn apply_body_or_proj_with_cached(
         &mut self,
         op: &GraphOp,
-        kh: [u8; 32],
+        kh: [u8; 64],
         old: &SemanticNode,
         defer_merkle_hash: bool,
     ) {

@@ -34,7 +34,10 @@ struct Sessions(Mutex<HashMap<String, (Instant, Arc<Session>)>>);
 impl Sessions {
     fn start(&self, dispatcher: &Dispatcher, version: &str) -> Result<String, StatusCode> {
         let id = random_token().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        let mut sessions = self.0.lock().unwrap();
+        let mut sessions = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         sessions.retain(|_, (last, session)| {
             Arc::strong_count(session) > 1 || last.elapsed() < Duration::from_mins(30)
         });
@@ -56,7 +59,10 @@ impl Sessions {
             .get(SESSION_ID)
             .and_then(|v| v.to_str().ok())
             .ok_or(StatusCode::BAD_REQUEST)?;
-        let mut sessions = self.0.lock().unwrap();
+        let mut sessions = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (last, session) = sessions.get_mut(id).ok_or(StatusCode::NOT_FOUND)?;
         if headers
             .get(VERSION)
@@ -122,7 +128,10 @@ async fn request(
             resources::rpc(
                 &state.snapshot(),
                 &req,
-                &mut session.subscriptions.lock().unwrap(),
+                &mut session
+                    .subscriptions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
             )
         } else {
             state
@@ -167,7 +176,12 @@ async fn events(
         |(mut rx, session, mut pending)| async move {
             loop {
                 if let Some(uri) = pending.pop() {
-                    if session.subscriptions.lock().unwrap().contains(&uri) {
+                    if session
+                        .subscriptions
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .contains(&uri)
+                    {
                         let message = Event::default().data(resources::updated(&uri).to_string());
                         return Some((Ok::<_, Infallible>(message), (rx, session, pending)));
                     }
@@ -185,7 +199,7 @@ async fn events(
                     session
                         .subscriptions
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .iter()
                         .filter(|uri| resources::affected(uri, event))
                         .cloned(),

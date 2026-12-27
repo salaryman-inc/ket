@@ -3726,3 +3726,171 @@ fn hosted_sync_push_and_pull_reproduce_polyglot_relinked_frontier_merkle_root() 
 
     server.stop();
 }
+
+#[test]
+fn hosted_signed_post_excision_sync_propagates_across_peers() {
+    let srv_dir = tempdir().unwrap();
+    let mut server = start_local_server(srv_dir.path(), "excise-admin-tok", vec![], None);
+
+    server
+        .manager
+        .create_or_update_org(
+            "acme-ex",
+            "Acme Excision Org",
+            OrgCapabilityPolicy::new("acme-ex", CapabilityPolicy::operator_full()),
+        )
+        .unwrap();
+    server
+        .manager
+        .create_repo("acme-ex", "svc", RepoCapabilityOverride::default())
+        .unwrap();
+
+    let src_a = tempfile::tempdir().unwrap();
+    let store_a = tempfile::tempdir().unwrap();
+    let home_a = tempfile::tempdir().unwrap();
+    fs::write(
+        src_a.path().join("m.py"),
+        "def good():\n    return 1\n\ndef bad():\n    return 2\n",
+    )
+    .unwrap();
+
+    let (_, _, op_key) =
+        init_ket_workspace_in(store_a.path(), "ex-op", Some(home_a.path())).unwrap();
+    let mallory = ActorKeyPair::generate("mallory-hosted").unwrap();
+
+    server
+        .manager
+        .enroll_repo_actor(
+            "acme-ex",
+            "svc",
+            "ex-op",
+            &op_key.public_key_b64,
+            Some(CapabilityPolicy::operator_full()),
+        )
+        .unwrap();
+    server
+        .manager
+        .enroll_repo_actor(
+            "acme-ex",
+            "svc",
+            "mallory-hosted",
+            &mallory.public_key_b64,
+            Some(CapabilityPolicy::default()),
+        )
+        .unwrap();
+    let tok = server
+        .manager
+        .issue_tenant_token("acme-ex", "svc", "ex-op", true)
+        .unwrap();
+    let repo_url = format!("{}/v1/repos/acme-ex/svc", server.addr);
+
+    let mut ws_a = KetWorkspaceServer::new_with_key_home(
+        src_a.path(),
+        Some(store_a.path().to_path_buf()),
+        McpProfile::Full,
+        Some(home_a.path().to_path_buf()),
+    )
+    .unwrap();
+    ws_a.register_public_key_agent(
+        "mallory-hosted",
+        &mallory.public_key_b64,
+        CapabilityPolicy::default(),
+    );
+    ws_a.persist_all().unwrap();
+
+    let mut land_good = json!({
+        "actorId": "ex-op",
+        "module": "m",
+        "symbol": "good",
+        "code": "def good():\n    return 11\n",
+        "prepareOnly": true
+    });
+    let prep_g = ws_a.call_tool("ket_land", &land_good).unwrap();
+    let mut patch_g: CausalPatch =
+        serde_json::from_value(prep_g["unsignedPatch"].clone()).unwrap();
+    land_good["prepareOnly"] = json!(false);
+    land_good["clientSignature"] = json!(ket_crypto::sign_patch(&mut patch_g, &op_key).unwrap());
+    assert_eq!(ws_a.call_tool("ket_land", &land_good).unwrap()["ok"], true);
+
+    let mut land_bad = json!({
+        "actorId": "mallory-hosted",
+        "module": "m",
+        "symbol": "bad",
+        "code": "def bad():\n    return 999\n",
+        "prepareOnly": true
+    });
+    let prep_b = ws_a.call_tool("ket_land", &land_bad).unwrap();
+    let mut patch_b: CausalPatch =
+        serde_json::from_value(prep_b["unsignedPatch"].clone()).unwrap();
+    land_bad["prepareOnly"] = json!(false);
+    land_bad["clientSignature"] = json!(ket_crypto::sign_patch(&mut patch_b, &mallory).unwrap());
+    assert_eq!(ws_a.call_tool("ket_land", &land_bad).unwrap()["ok"], true);
+
+    let p1 = remote::push_url(&ws_a, &repo_url, Some(&RemoteAuth::bearer(&tok))).unwrap();
+    assert_eq!(p1.frontier, "F2");
+
+    let src_b = tempfile::tempdir().unwrap();
+    let store_b = tempfile::tempdir().unwrap();
+    let mut ws_b = KetWorkspaceServer::new(
+        src_b.path(),
+        Some(store_b.path().to_path_buf()),
+        McpProfile::Full,
+    )
+    .unwrap();
+    ws_b.register_human_public_key(
+        "ex-op",
+        &op_key.public_key_b64,
+        CapabilityPolicy::operator_full(),
+    );
+    ws_b.register_public_key_agent(
+        "mallory-hosted",
+        &mallory.public_key_b64,
+        CapabilityPolicy::default(),
+    );
+    let pull1 = remote::pull_url(&mut ws_b, &repo_url, Some(&RemoteAuth::bearer(&tok))).unwrap();
+    assert_eq!(pull1.frontier, "F2");
+
+    let nonce = ket_daemon::generate_action_nonce().unwrap();
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let sig = ket_daemon::sign_rpc_action(
+        "ket_excise_actor",
+        &ws_a.workspace_id(),
+        &ws_a.repo.frontier_id(),
+        &op_key,
+        &json!({ "actorId": "mallory-hosted" }),
+        &nonce,
+        ts,
+    )
+    .unwrap();
+    let excised = ws_a
+        .call_tool(
+            "ket_excise_actor",
+            &json!({
+                "actorId": "mallory-hosted",
+                "requesterId": "ex-op",
+                "nonce": nonce,
+                "timestamp": ts,
+                "requesterSignature": sig,
+            }),
+        )
+        .unwrap();
+    assert_eq!(excised["ok"], true, "{excised}");
+    assert_eq!(ws_a.repo.frontier_id(), "F1");
+
+    let p2 = remote::push_url(&ws_a, &repo_url, Some(&RemoteAuth::bearer(&tok))).unwrap();
+    assert_eq!(p2.frontier, "F1");
+
+    let pull2 = remote::pull_url(&mut ws_b, &repo_url, Some(&RemoteAuth::bearer(&tok))).unwrap();
+    assert_eq!(pull2.frontier, "F1");
+    assert_eq!(
+        ws_b.repo.graph.merkle_root_hex(),
+        ws_a.repo.graph.merkle_root_hex()
+    );
+    assert_eq!(ws_b.excised_patch_ids, ws_a.excised_patch_ids);
+    assert_eq!(ws_b.excision_records, ws_a.excision_records);
+
+    server.stop();
+}

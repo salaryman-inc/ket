@@ -160,10 +160,7 @@ async fn ui_check(State(state): State<Shared>, Json(body): Json<Value>) -> Respo
     if non_empty_str(&body, "code").is_none() {
         return bad_request("code is required");
     }
-    match state
-        .query(move |ws| ws.call_tool_locked("ket_check", &body))
-        .await
-    {
+    match state.check(body).await {
         Ok(val) => (StatusCode::OK, Json(val)).into_response(),
         Err(err) => bad_request(err),
     }

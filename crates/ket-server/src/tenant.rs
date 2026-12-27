@@ -23,7 +23,9 @@ use ket_crypto::{
     SlsaProvenanceBundle,
 };
 use ket_daemon::object_store::FrontierCheckpoint;
-use ket_daemon::remote::{SyncPushRequest, SyncPushResponse, SyncRefsResponse};
+use ket_daemon::remote::{
+    verify_excision_sync_records, SyncPushRequest, SyncPushResponse, SyncRefsResponse,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha384, Sha512};
@@ -1071,9 +1073,22 @@ impl TenantManager {
         }
 
         let prev_audit_len = if let Some(ref prev_inv) = repo.inventory {
+            let authorized_excision_advance = req.inventory.excision_epoch
+                > prev_inv.excision_epoch
+                && req
+                    .inventory
+                    .excision_records
+                    .starts_with(&prev_inv.excision_records);
             if prev_inv.genesis != req.inventory.genesis
                 || !req.inventory.audit.starts_with(&prev_inv.audit)
-                || (req.inventory.audit == prev_inv.audit && prev_inv.latest != req.inventory.latest)
+                || req.inventory.excision_epoch < prev_inv.excision_epoch
+                || !req
+                    .inventory
+                    .excision_records
+                    .starts_with(&prev_inv.excision_records)
+                || (req.inventory.audit == prev_inv.audit
+                    && prev_inv.latest != req.inventory.latest
+                    && !authorized_excision_advance)
             {
                 return Err(TenantError::Conflict(
                     "push would rewrite existing repository history".into(),
@@ -1190,7 +1205,12 @@ impl TenantManager {
                         .get(&idx)
                         .copied()
                         .unwrap_or(repo.created_at);
-                    if crl_entry.excise_history {
+                    let covered_by_excision = req
+                        .inventory
+                        .excision_records
+                        .iter()
+                        .any(|r| r.excised_patch_ids.contains(&entry.patch.id));
+                    if crl_entry.excise_history && !covered_by_excision {
                         let msg = format!(
                             "Historical patch '{}' involving excised actor '{}' requires excision",
                             entry.patch.id, matched_id
@@ -1344,8 +1364,48 @@ impl TenantManager {
         let genesis_graph = self.hydrate_checkpoint_graph(&ns, &genesis_cp)?;
         let latest_graph = self.hydrate_checkpoint_graph(&ns, &latest_cp)?;
 
+        let verified_excised = verify_excision_sync_records(
+            &genesis_graph,
+            &all_entries,
+            req.inventory.excision_epoch,
+            &req.inventory.excision_records,
+            &trusted_keys,
+            |signer_id| {
+                let revoked = crl
+                    .entries
+                    .iter()
+                    .any(|e| e.actor_id.as_deref() == Some(signer_id));
+                if revoked {
+                    return false;
+                }
+                if self.ca.has_issued_cert_for_actor(signer_id)
+                    && !verified_certs.contains_key(signer_id)
+                {
+                    return false;
+                }
+                effective_sync_actor_policy(
+                    &repo_policy,
+                    repo.enrolled_policies.get(signer_id),
+                    verified_certs.get(signer_id),
+                )
+                .can_excise_actors
+            },
+        )
+        .map_err(|msg| {
+            self.record_security_denial(
+                "capability_escalation",
+                &req.head.signer,
+                &msg,
+                Some(ns.clone()),
+            );
+            TenantError::Forbidden(msg)
+        })?;
+
         let mut replay_repo = KetRepo::new(genesis_graph.clone(), vec![]);
-        let mut iter = all_entries.iter().enumerate();
+        let mut iter = all_entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| !verified_excised.contains(&e.patch.id));
         for index in 1..=latest_cp.frontier_index {
             let fid = format!("F{index}");
             let tips = req
@@ -1400,9 +1460,14 @@ impl TenantManager {
         env_mgr.restore_persisted_state(repo.env_state.clone());
         for entry in all_entries.iter().skip(prev_audit_len) {
             env_mgr.record_patch(entry.patch.clone());
-            env_mgr
-                .land_in_env("dev", entry.patch.clone())
-                .map_err(TenantError::BadRequest)?;
+            if !verified_excised.contains(&entry.patch.id) {
+                env_mgr
+                    .land_in_env("dev", entry.patch.clone())
+                    .map_err(TenantError::BadRequest)?;
+            }
+        }
+        if !verified_excised.is_empty() {
+            env_mgr.excise_patches(&verified_excised);
         }
         repo.env_state = env_mgr.export_persisted_state();
 
