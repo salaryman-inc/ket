@@ -16,9 +16,9 @@ pub use binding::{
     BindingContext, BindingContextCacheHint, BindingSymbolStub, BINDING_CONTEXT_VERSION,
 };
 pub use environments::{
-    validate_preview_url, ComposedPreviewResult, EnvironmentManager, EnvironmentState,
-    PersistedEnvState, PreviewDeployEvent, PreviewDeployEventKind, PreviewDeployHook,
-    PreviewDeployStatus, PreviewEnvironment,
+    preview_patch_ids_digest, validate_preview_url, ComposedPreviewResult, EnvironmentManager,
+    EnvironmentState, PersistedEnvState, PreviewApprovalRecord, PreviewDeployEvent,
+    PreviewDeployEventKind, PreviewDeployHook, PreviewDeployStatus, PreviewEnvironment,
 };
 pub use finality::{
     FinalityController, FinalityRecord, FinalityState, MetricEvent, MetricsSummary, MetricsTracker,
@@ -2786,5 +2786,112 @@ mod tests {
 
         fc.excise_compromised("p_settled", "compromised actor");
         assert_eq!(fc.records["p_settled"].state, FinalityState::Excised);
+    }
+
+    #[test]
+    fn preview_rejects_slug_overwrite_derives_authors_and_invalidates_approvals_on_rebase_and_excision() {
+        let base = SemanticGraph::new(vec![
+            make_fn("fn_a", "m", "a", "1"),
+            make_fn("fn_b", "m", "b", "2"),
+        ]);
+        let mut mgr = EnvironmentManager::new(base);
+        let p_feat = make_patch(
+            "p_feat",
+            "agent-a",
+            vec![GraphOp::MutateBody {
+                node_id: "fn_a".to_string(),
+                new_body: "export function a() { return 10; }".to_string(),
+                new_edges: vec![],
+                new_symbol_spans: None,
+            }],
+        );
+        let p_other = make_patch(
+            "p_other",
+            "agent-b",
+            vec![GraphOp::MutateBody {
+                node_id: "fn_b".to_string(),
+                new_body: "export function b() { return 20; }".to_string(),
+                new_edges: vec![],
+                new_symbol_spans: None,
+            }],
+        );
+        mgr.record_patch(p_feat);
+        mgr.record_patch(p_other.clone());
+
+        let pv = mgr
+            .create_preview("feat-1", "spoofed-author", "prod", vec!["p_feat".to_string()])
+            .unwrap();
+        assert_eq!(pv.author, "agent-a");
+        assert_eq!(pv.authors, vec!["agent-a".to_string()]);
+        assert!(mgr.approve_preview("feat-1", "agent-a").is_err());
+
+        let overwrite_err = mgr
+            .create_preview("feat-1", "agent-b", "prod", vec!["p_other".to_string()])
+            .unwrap_err();
+        assert!(overwrite_err.contains("already exists"), "{overwrite_err}");
+
+        let rec = PreviewApprovalRecord {
+            workspace_id: "ws-1".to_string(),
+            slug: "feat-1".to_string(),
+            target_env: "staging".to_string(),
+            base_frontier: pv.base_frontier.clone(),
+            patch_ids_digest: pv.patch_ids_digest(),
+            approver_id: "reviewer".to_string(),
+            cert_id: None,
+            nonce: "n-1".to_string(),
+            timestamp: 100,
+            signature: "sig".to_string(),
+        };
+        let approved = mgr.record_preview_approval("feat-1", rec).unwrap();
+        assert!(approved.has_approval_for("staging"));
+        assert!(!approved.has_approval_for("prod"));
+        assert!(mgr.promote_preview("feat-1", "prod", "reviewer").is_err());
+
+        let prod_rec = PreviewApprovalRecord {
+            workspace_id: "ws-1".to_string(),
+            slug: "feat-1".to_string(),
+            target_env: "prod".to_string(),
+            base_frontier: pv.base_frontier.clone(),
+            patch_ids_digest: pv.patch_ids_digest(),
+            approver_id: "reviewer".to_string(),
+            cert_id: None,
+            nonce: "n-2".to_string(),
+            timestamp: 101,
+            signature: "sig2".to_string(),
+        };
+        let approved_prod = mgr.record_preview_approval("feat-1", prod_rec).unwrap();
+        assert!(approved_prod.has_approval_for("prod"));
+
+        let mut p_prod = p_other;
+        p_prod.co_signed = true;
+        mgr.land_in_env("prod", p_prod).unwrap();
+        let after_rebase = mgr.previews["feat-1"].clone();
+        assert_eq!(after_rebase.rebase_count, 1);
+        assert!(after_rebase.approved_by.is_empty());
+        assert!(after_rebase.approvals.is_empty());
+        assert!(mgr.promote_preview("feat-1", "prod", "reviewer").is_err());
+
+        let prod_rec_after = PreviewApprovalRecord {
+            workspace_id: "ws-1".to_string(),
+            slug: "feat-1".to_string(),
+            target_env: "prod".to_string(),
+            base_frontier: after_rebase.base_frontier.clone(),
+            patch_ids_digest: after_rebase.patch_ids_digest(),
+            approver_id: "reviewer".to_string(),
+            cert_id: None,
+            nonce: "n-3".to_string(),
+            timestamp: 102,
+            signature: "sig3".to_string(),
+        };
+        mgr.record_preview_approval("feat-1", prod_rec_after).unwrap();
+        assert_eq!(mgr.previews["feat-1"].approvals.len(), 1);
+
+        let mut excised = std::collections::BTreeSet::new();
+        excised.insert("p_feat".to_string());
+        mgr.excise_patches(&excised);
+        let after_excise = &mgr.previews["feat-1"];
+        assert!(after_excise.patch_ids.is_empty());
+        assert!(after_excise.approved_by.is_empty());
+        assert!(after_excise.approvals.is_empty());
     }
 }

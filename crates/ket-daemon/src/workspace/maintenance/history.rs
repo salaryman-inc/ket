@@ -3,7 +3,7 @@ use crate::FrontierCheckpoint;
 use ket_core::{
     apply_patch_set, CausalPatch, EnvironmentManager, GraphOp, SemanticGraph,
 };
-use ket_crypto::verify_patch_signature;
+use ket_crypto::{canonical_preview_approval_payload, verify_patch_signature};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn check(
@@ -60,7 +60,7 @@ pub(super) fn check(
         {
             return Err("state.json log tip or entry count mismatch".into());
         }
-        check_state(s, log, keys, &committed, &genesis)?;
+        check_state(s, log, keys, &committed, &genesis, &expected_workspace_id)?;
         let mut graph = genesis;
         let mut batch = Vec::new();
         let mut index = 0;
@@ -144,6 +144,7 @@ fn check_state(
     keys: &KeyRegistry,
     committed: &BTreeSet<String>,
     genesis: &SemanticGraph,
+    expected_workspace_id: &str,
 ) -> Result<()> {
     let env = &s.env;
     let excised = &env.excised_patch_ids;
@@ -210,10 +211,40 @@ fn check_state(
         manager.materialize_graph(&environment.patch_ids)?;
     }
     for (name, preview) in &env.previews {
+        let mut authors = preview.all_authors();
+        for pid in &preview.patch_ids {
+            if let Some(patch) = env.patch_catalog.get(pid) {
+                authors.insert(patch.author.clone());
+            }
+        }
+        let digest = preview.patch_ids_digest();
+        let approvals_valid = preview.approvals.iter().all(|rec| {
+            rec.workspace_id == expected_workspace_id
+                && rec.slug == preview.slug
+                && env.environments.contains_key(&rec.target_env)
+                && rec.base_frontier == preview.base_frontier
+                && rec.patch_ids_digest == digest
+                && !authors.contains(&rec.approver_id)
+                && keys.get(&rec.approver_id).is_some_and(|kp| {
+                    let payload = canonical_preview_approval_payload(
+                        &rec.workspace_id,
+                        &rec.slug,
+                        &rec.target_env,
+                        &rec.base_frontier,
+                        &rec.patch_ids_digest,
+                        &rec.approver_id,
+                        rec.cert_id.as_deref(),
+                        &rec.nonce,
+                        rec.timestamp,
+                    );
+                    kp.verify_bytes(&payload, &rec.signature)
+                })
+        });
         if name != &preview.slug
             || !env.environments.contains_key(&preview.base_env)
             || !valid_ids(&preview.patch_ids)
-            || preview.approved_by.contains(&preview.author)
+            || preview.approved_by.iter().any(|a| authors.contains(a))
+            || !approvals_valid
             || preview.clean != (preview.conflict_count == 0)
         {
             return Err(format!("Inconsistent preview {name}"));

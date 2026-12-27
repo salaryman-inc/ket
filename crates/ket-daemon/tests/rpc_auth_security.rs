@@ -4,12 +4,12 @@ use ket_core::{
     CausalPatch, CounterexampleTrace, SemanticGraph, VerificationResult, VerificationTimings,
     Witness,
 };
-use ket_crypto::{sign_patch, ActorKeyPair, CapabilityPolicy};
+use ket_crypto::{sign_patch, ActorKeyPair, CapabilityPolicy, CertScope};
 use ket_daemon::workspace::ActorRole;
 use ket_daemon::{
-    canonical_read_payload, canonical_rpc_action_payload, generate_action_nonce,
-    init_ket_workspace_in, sign_read_args, sign_rpc_action, KetHttpDaemon,
-    KetWorkspaceServer, McpProfile,
+    canonical_preview_approval_payload, canonical_read_payload, canonical_rpc_action_payload,
+    generate_action_nonce, init_ket_workspace_in, land_human_lens, open_human_lens, remote,
+    sign_read_args, sign_rpc_action, KetHttpDaemon, KetWorkspaceServer, McpProfile,
 };
 use serde_json::{json, Value};
 use std::fs;
@@ -921,4 +921,507 @@ fn read_tracking_requires_signed_authentication_and_enforces_bounded_lru_evictio
         now_unix(),
     );
     assert!(!r3_check.is_empty());
+}
+
+#[test]
+fn preview_approvals_bind_workspace_env_frontier_digest_derive_authors_reject_overwrite_and_invalidate() {
+    let dir = tempfile::tempdir().unwrap();
+    let key_home = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("m.ts"),
+        "export function a(): number { return 1; }\nexport function b(): number { return 2; }\nexport function c(): number { return 3; }\n",
+    )
+    .unwrap();
+    let (_, _, operator) =
+        init_ket_workspace_in(dir.path(), "operator", Some(key_home.path())).unwrap();
+    let mut ws = KetWorkspaceServer::new(dir.path(), None, McpProfile::Full)
+        .unwrap()
+        .with_key_home(key_home.path());
+    attach_fast_verifier(&mut ws);
+
+    let bot_a = ActorKeyPair::generate("bot-a").unwrap();
+    let bot_b = ActorKeyPair::generate("bot-b").unwrap();
+    let reviewer = ActorKeyPair::generate("reviewer").unwrap();
+    let staging_rev = ActorKeyPair::generate("staging-rev").unwrap();
+    ws.register_public_key_agent("bot-a", &bot_a.public_key_b64, CapabilityPolicy::default());
+    ws.register_public_key_agent("bot-b", &bot_b.public_key_b64, CapabilityPolicy::default());
+    ws.register_public_key_agent(
+        "reviewer",
+        &reviewer.public_key_b64,
+        CapabilityPolicy {
+            can_approve_previews: true,
+            can_approve_envs: vec!["prod".to_string(), "staging".to_string()],
+            ..CapabilityPolicy::default()
+        },
+    );
+    ws.register_public_key_agent(
+        "staging-rev",
+        &staging_rev.public_key_b64,
+        CapabilityPolicy {
+            can_approve_previews: true,
+            can_approve_envs: vec!["staging".to_string()],
+            ..CapabilityPolicy::default()
+        },
+    );
+
+    let land_a = signed_call(
+        &mut ws,
+        "ket_land",
+        json!({
+            "actorId": "bot-a",
+            "module": "m",
+            "symbol": "a",
+            "code": "export function a(): number { return 11; }"
+        }),
+        &bot_a,
+    );
+    assert_eq!(land_a["ok"], true, "{land_a}");
+    let pid_a = land_a["patchId"].as_str().unwrap().to_string();
+
+    let land_b = signed_call(
+        &mut ws,
+        "ket_land",
+        json!({
+            "actorId": "bot-b",
+            "module": "m",
+            "symbol": "b",
+            "code": "export function b(): number { return 22; }"
+        }),
+        &bot_b,
+    );
+    assert_eq!(land_b["ok"], true, "{land_b}");
+    let pid_b = land_b["patchId"].as_str().unwrap().to_string();
+
+    let land_c = signed_call(
+        &mut ws,
+        "ket_land",
+        json!({
+            "actorId": "operator",
+            "module": "m",
+            "symbol": "c",
+            "code": "export function c(): number { return 33; }"
+        }),
+        &operator,
+    );
+    assert_eq!(land_c["ok"], true, "{land_c}");
+    let pid_c = land_c["patchId"].as_str().unwrap().to_string();
+
+    let created = signed_call(
+        &mut ws,
+        "ket_preview_create",
+        json!({
+            "slug": "feat-ab",
+            "actorId": "operator",
+            "baseEnv": "prod",
+            "patchIds": [pid_a, pid_b],
+        }),
+        &operator,
+    );
+    assert_eq!(created["ok"], true, "{created}");
+    assert_eq!(ws.envs.previews["feat-ab"].authors, vec!["bot-a", "bot-b"]);
+
+    let overwrite = ws.call_tool(
+        "ket_preview_create",
+        &json!({
+            "slug": "feat-ab",
+            "actorId": "operator",
+            "baseEnv": "prod",
+            "patchIds": [pid_c],
+            "prepareOnly": true,
+        }),
+    );
+    assert!(overwrite.is_err(), "duplicate slug must be rejected");
+
+    let first_author_self = signed_call(
+        &mut ws,
+        "ket_preview_approve",
+        json!({ "slug": "feat-ab", "approverId": "bot-a", "targetEnv": "prod" }),
+        &bot_a,
+    );
+    assert_eq!(first_author_self["status"], "security_rejected", "{first_author_self}");
+    let second_author_self = signed_call(
+        &mut ws,
+        "ket_preview_approve",
+        json!({ "slug": "feat-ab", "approverId": "bot-b", "targetEnv": "prod" }),
+        &bot_b,
+    );
+    assert_eq!(second_author_self["status"], "security_rejected", "{second_author_self}");
+
+    let staging_only_prod = signed_call(
+        &mut ws,
+        "ket_preview_approve",
+        json!({ "slug": "feat-ab", "approverId": "staging-rev", "targetEnv": "prod" }),
+        &staging_rev,
+    );
+    assert_eq!(
+        staging_only_prod["status"], "security_rejected",
+        "{staging_only_prod}"
+    );
+
+    let staging_ok = signed_call(
+        &mut ws,
+        "ket_preview_approve",
+        json!({ "slug": "feat-ab", "approverId": "staging-rev", "targetEnv": "staging" }),
+        &staging_rev,
+    );
+    assert_eq!(staging_ok["ok"], true, "{staging_ok}");
+
+    let cross_env_promote = signed_call(
+        &mut ws,
+        "ket_promote",
+        json!({
+            "previewSlug": "feat-ab",
+            "toEnv": "prod",
+            "promotedBy": "operator",
+        }),
+        &operator,
+    );
+    assert_eq!(
+        cross_env_promote["status"], "security_rejected",
+        "staging approval must not authorize prod promotion: {cross_env_promote}"
+    );
+
+    let pv_snap = ws.envs.previews["feat-ab"].clone();
+    let ws_id = ws.workspace_id();
+    let ts = now_unix();
+    let cases = [
+        ("wrong-ws", "other-ws", "feat-ab", "prod", pv_snap.base_frontier.as_str(), pv_snap.patch_ids_digest()),
+        ("wrong-slug", ws_id.as_str(), "other-slug", "prod", pv_snap.base_frontier.as_str(), pv_snap.patch_ids_digest()),
+        ("wrong-env", ws_id.as_str(), "feat-ab", "staging", pv_snap.base_frontier.as_str(), pv_snap.patch_ids_digest()),
+        ("wrong-frontier", ws_id.as_str(), "feat-ab", "prod", "prod@F99", pv_snap.patch_ids_digest()),
+        ("wrong-digest", ws_id.as_str(), "feat-ab", "prod", pv_snap.base_frontier.as_str(), "00".repeat(64)),
+    ];
+    for (label, w, s, e, f, d) in cases {
+        let nonce = generate_action_nonce().unwrap();
+        let payload = canonical_preview_approval_payload(w, s, e, f, &d, "reviewer", None, &nonce, ts);
+        let sig = reviewer.sign_bytes(&payload).unwrap();
+        let res = ws
+            .call_tool(
+                "ket_preview_approve",
+                &json!({
+                    "slug": "feat-ab",
+                    "approverId": "reviewer",
+                    "targetEnv": "prod",
+                    "nonce": nonce,
+                    "timestamp": ts,
+                    "approverSignature": sig,
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            res["status"], "security_rejected",
+            "mismatched payload ({label}) must be rejected: {res}"
+        );
+    }
+
+    let prod_ok = signed_call(
+        &mut ws,
+        "ket_preview_approve",
+        json!({ "slug": "feat-ab", "approverId": "reviewer", "targetEnv": "prod" }),
+        &reviewer,
+    );
+    assert_eq!(prod_ok["ok"], true, "{prod_ok}");
+    assert_eq!(ws.envs.previews["feat-ab"].approvals.len(), 2);
+
+    let other_pv = signed_call(
+        &mut ws,
+        "ket_preview_create",
+        json!({
+            "slug": "other-prod-change",
+            "actorId": "operator",
+            "baseEnv": "prod",
+            "patchIds": [pid_c],
+        }),
+        &operator,
+    );
+    assert_eq!(other_pv["ok"], true, "{other_pv}");
+    let approve_other = signed_call(
+        &mut ws,
+        "ket_preview_approve",
+        json!({ "slug": "other-prod-change", "approverId": "reviewer", "targetEnv": "prod" }),
+        &reviewer,
+    );
+    assert_eq!(approve_other["ok"], true, "{approve_other}");
+    let promote_other = signed_call(
+        &mut ws,
+        "ket_promote",
+        json!({ "previewSlug": "other-prod-change", "toEnv": "prod", "promotedBy": "operator" }),
+        &operator,
+    );
+    assert_eq!(promote_other["ok"], true, "{promote_other}");
+
+    assert_eq!(ws.envs.previews["feat-ab"].rebase_count, 1);
+    assert!(ws.envs.previews["feat-ab"].approvals.is_empty());
+    assert!(ws.envs.previews["feat-ab"].approved_by.is_empty());
+
+    ws.envs
+        .previews
+        .get_mut("feat-ab")
+        .unwrap()
+        .approved_by
+        .push("reviewer".to_string());
+    let tampered_promote = signed_call(
+        &mut ws,
+        "ket_promote",
+        json!({ "previewSlug": "feat-ab", "toEnv": "prod", "promotedBy": "operator" }),
+        &operator,
+    );
+    assert_eq!(
+        tampered_promote["status"], "security_rejected",
+        "unsigned approved_by string without cryptographic record must be rejected: {tampered_promote}"
+    );
+    ws.envs.previews.get_mut("feat-ab").unwrap().approved_by.clear();
+
+    let reapproved = signed_call(
+        &mut ws,
+        "ket_preview_approve",
+        json!({ "slug": "feat-ab", "approverId": "reviewer", "targetEnv": "prod" }),
+        &reviewer,
+    );
+    assert_eq!(reapproved["ok"], true, "{reapproved}");
+    assert_eq!(ws.envs.previews["feat-ab"].approvals.len(), 1);
+
+    let excise_b = signed_call(
+        &mut ws,
+        "ket_excise_actor",
+        json!({ "actorId": "bot-b", "requesterId": "operator" }),
+        &operator,
+    );
+    assert_eq!(excise_b["ok"], true, "{excise_b}");
+    assert!(ws.envs.previews["feat-ab"].approvals.is_empty());
+    assert!(ws.envs.previews["feat-ab"].approved_by.is_empty());
+    assert_eq!(ws.envs.previews["feat-ab"].authors, vec!["bot-a"]);
+
+    let promote_after_excise = signed_call(
+        &mut ws,
+        "ket_promote",
+        json!({ "previewSlug": "feat-ab", "toEnv": "prod", "promotedBy": "operator" }),
+        &operator,
+    );
+    assert_eq!(
+        promote_after_excise["status"], "security_rejected",
+        "excised preview must require fresh approval: {promote_after_excise}"
+    );
+}
+
+#[test]
+fn cert_issuance_never_grants_operator_full_and_rechecks_cert_scope_expiry_and_crl_everywhere() {
+    let dir = tempfile::tempdir().unwrap();
+    let key_home = tempfile::tempdir().unwrap();
+    let lens_dir = tempfile::tempdir().unwrap();
+    let remote_dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("m.ts"),
+        "export function f(): number { return 1; }\n",
+    )
+    .unwrap();
+    let (_, _, operator) =
+        init_ket_workspace_in(dir.path(), "operator", Some(key_home.path())).unwrap();
+    let mut ws = KetWorkspaceServer::new(dir.path(), None, McpProfile::Full)
+        .unwrap()
+        .with_key_home(key_home.path());
+    attach_fast_verifier(&mut ws);
+
+    let scoped_key = ActorKeyPair::generate("scoped-bot").unwrap();
+    let narrow_scope = CertScope {
+        allowed_modules: vec!["m".to_string()],
+        allowed_envs: vec!["dev".to_string()],
+        can_approve_previews: false,
+        can_approve_envs: vec![],
+        can_sync_remote: false,
+        can_land_lens: false,
+        ..CertScope::default()
+    };
+    let scoped_cert = ws
+        .issue_cert_by(
+            &operator,
+            None,
+            &scoped_key.public_only(),
+            3600,
+            vec!["*".to_string()],
+            narrow_scope,
+        )
+        .unwrap();
+
+    assert!(
+        !ws.policies.contains_key("scoped-bot"),
+        "issue_cert_by must NEVER insert operator_full() or any policy entry into ws.policies for cert subjects"
+    );
+
+    open_human_lens(&ws.registry, &ws.repo.graph, lens_dir.path(), "F0").unwrap();
+    fs::write(
+        lens_dir.path().join("m.ts"),
+        "export function f(): number { return 99; }\n",
+    )
+    .unwrap();
+    let lens_denied = land_human_lens(lens_dir.path(), &mut ws, "scoped-bot", "sneaky lens edit");
+    assert!(
+        lens_denied.is_err(),
+        "narrow cert subject must not elevate to land_human_lens / land_signed_lens"
+    );
+
+    let scoped_key_path = key_home.path().join("scoped-bot.json");
+    fs::write(
+        &scoped_key_path,
+        ket_crypto::schema::encode(&scoped_key).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        ws.signer_at(&scoped_key_path).is_err(),
+        "cert-only key must not be accepted as an enrolled local signer"
+    );
+
+    let push_auth_denied = remote::push_url(
+        &ws,
+        "http://127.0.0.1:9/v1/repos/acme/app",
+        Some(&remote::RemoteAuth::with_cert(
+            scoped_cert.clone(),
+            scoped_key.clone(),
+        )),
+    );
+    assert!(
+        push_auth_denied
+            .unwrap_err()
+            .contains("canSyncRemote"),
+        "narrow cert without canSyncRemote must be rejected by build_push_bundle"
+    );
+
+    let coder = ActorKeyPair::generate("coder").unwrap();
+    ws.register_public_key_agent("coder", &coder.public_key_b64, CapabilityPolicy::default());
+    let land = signed_call(
+        &mut ws,
+        "ket_land",
+        json!({
+            "actorId": "coder",
+            "module": "m",
+            "symbol": "f",
+            "code": "export function f(): number { return 7; }"
+        }),
+        &coder,
+    );
+    assert_eq!(land["ok"], true, "{land}");
+    let pid = land["patchId"].as_str().unwrap().to_string();
+
+    let pv = signed_call(
+        &mut ws,
+        "ket_preview_create",
+        json!({
+            "slug": "cert-test-pv",
+            "actorId": "coder",
+            "baseEnv": "prod",
+            "patchIds": [pid],
+        }),
+        &coder,
+    );
+    assert_eq!(pv["ok"], true, "{pv}");
+
+    let scoped_approve = signed_call(
+        &mut ws,
+        "ket_preview_approve",
+        json!({
+            "slug": "cert-test-pv",
+            "approverId": "scoped-bot",
+            "targetEnv": "prod",
+            "approverCert": scoped_cert,
+        }),
+        &scoped_key,
+    );
+    assert_eq!(
+        scoped_approve["status"], "security_rejected",
+        "narrow cert must not approve previews: {scoped_approve}"
+    );
+
+    let prod_approver = ActorKeyPair::generate("cert-approver").unwrap();
+    let approver_cert = ws
+        .issue_cert_by(
+            &operator,
+            None,
+            &prod_approver.public_only(),
+            3600,
+            vec!["*".to_string()],
+            CertScope {
+                allowed_modules: vec!["*".to_string()],
+                allowed_envs: vec!["prod".to_string()],
+                can_approve_previews: true,
+                can_approve_envs: vec!["prod".to_string()],
+                ..CertScope::default()
+            },
+        )
+        .unwrap();
+    assert!(!ws.policies.contains_key("cert-approver"));
+
+    let cert_apr_ok = signed_call(
+        &mut ws,
+        "ket_preview_approve",
+        json!({
+            "slug": "cert-test-pv",
+            "approverId": "cert-approver",
+            "targetEnv": "prod",
+            "approverCert": approver_cert,
+        }),
+        &prod_approver,
+    );
+    assert_eq!(cert_apr_ok["ok"], true, "{cert_apr_ok}");
+
+    ws.revoke_cert(approver_cert.cert_id);
+    let promote_after_cert_revoke = signed_call(
+        &mut ws,
+        "ket_promote",
+        json!({
+            "previewSlug": "cert-test-pv",
+            "toEnv": "prod",
+            "promotedBy": "operator",
+        }),
+        &operator,
+    );
+    assert_eq!(
+        promote_after_cert_revoke["status"], "security_rejected",
+        "ket_promote must re-verify approver cert revocation: {promote_after_cert_revoke}"
+    );
+
+    let _ = remote_dir;
+    let short_approver = ActorKeyPair::generate("expiring-approver").unwrap();
+    let short_cert = ws
+        .issue_cert_by(
+            &operator,
+            None,
+            &short_approver.public_only(),
+            1,
+            vec!["*".to_string()],
+            CertScope {
+                allowed_modules: vec!["*".to_string()],
+                allowed_envs: vec!["prod".to_string()],
+                can_approve_previews: true,
+                can_approve_envs: vec!["prod".to_string()],
+                ..CertScope::default()
+            },
+        )
+        .unwrap();
+    let short_apr_ok = signed_call(
+        &mut ws,
+        "ket_preview_approve",
+        json!({
+            "slug": "cert-test-pv",
+            "approverId": "expiring-approver",
+            "targetEnv": "prod",
+            "approverCert": short_cert,
+        }),
+        &short_approver,
+    );
+    assert_eq!(short_apr_ok["ok"], true, "{short_apr_ok}");
+    std::thread::sleep(Duration::from_secs(2));
+    let promote_after_expiry = signed_call(
+        &mut ws,
+        "ket_promote",
+        json!({
+            "previewSlug": "cert-test-pv",
+            "toEnv": "prod",
+            "promotedBy": "operator",
+        }),
+        &operator,
+    );
+    assert_eq!(
+        promote_after_expiry["status"], "security_rejected",
+        "ket_promote must re-verify approver cert expiry: {promote_after_expiry}"
+    );
 }

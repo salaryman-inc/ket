@@ -513,18 +513,38 @@ fn ready(ws: &KetWorkspaceServer) -> Result<()> {
 
 fn build_push_bundle(
     ws: &KetWorkspaceServer,
+    auth: Option<&RemoteAuth>,
 ) -> Result<(
     FrontierCheckpoint,
     FrontierCheckpoint,
     SyncInventory,
     SyncHead,
 )> {
-    let signer = ws.local_signer()?;
-    if !ws
-        .policies
-        .get(&signer.actor_id)
-        .is_some_and(|p| p.can_sync_remote)
-    {
+    let (signer, cert_val) = if let Some(cert) = auth.and_then(|a| a.cert.as_ref()) {
+        let key = if let Some(cert_key) = auth.and_then(|a| a.cert_key.as_ref()) {
+            cert_key.clone()
+        } else {
+            ws.local_signer()?
+        };
+        (key, serde_json::to_value(cert).map_err(err)?)
+    } else {
+        (ws.local_signer()?, serde_json::Value::Null)
+    };
+    let (kp, eff) = ws
+        .resolve_actor_authority(&signer.actor_id, &cert_val)
+        .map_err(|(reason, _)| {
+            format!(
+                "Actor '{}' is not authorized for remote sync ({reason})",
+                signer.actor_id
+            )
+        })?;
+    if kp.public_key_b64 != signer.public_key_b64 {
+        return Err(format!(
+            "Signing key mismatch for remote sync actor '{}'",
+            signer.actor_id
+        ));
+    }
+    if !eff.policy.can_sync_remote {
         return Err(format!(
             "Actor '{}' lacks remote sync capability (canSyncRemote)",
             signer.actor_id
@@ -580,7 +600,7 @@ fn build_push_bundle(
 pub fn push(ws: &KetWorkspaceServer, remote: &Path) -> Result<Transfer> {
     let _lock = ws.lock_snapshot()?;
     ready(ws)?;
-    let (initial, checkpoint, inventory, head) = build_push_bundle(ws)?;
+    let (initial, checkpoint, inventory, head) = build_push_bundle(ws, None)?;
     fs::create_dir_all(remote).map_err(err)?;
     let _writer = tempfile::Builder::new()
         .prefix("LOCK")
@@ -648,8 +668,8 @@ pub fn push_url(
     }
     let _lock = ws.lock_snapshot()?;
     ready(ws)?;
-    let (initial, checkpoint, inventory, head) = build_push_bundle(ws)?;
     let resolved_auth = resolve_auth_with_workspace(ws, auth);
+    let (initial, checkpoint, inventory, head) = build_push_bundle(ws, resolved_auth.as_ref())?;
     let store = HttpStore::new(remote_url, resolved_auth.as_ref());
     let mut stats = Transfer {
         frontier: ws.repo.frontier_id(),

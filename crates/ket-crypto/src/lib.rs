@@ -187,6 +187,40 @@ pub fn canonical_rpc_action_payload(
     out
 }
 
+/// Canonical ML-DSA-87 signing payload for preview approvals.
+///
+/// Cryptographically binds workspace/tenant, preview slug, target environment, base frontier,
+/// ordered patch set digest, approver identity, optional certificate ID, replay-protection nonce,
+/// and Unix timestamp.
+#[allow(clippy::too_many_arguments)]
+pub fn canonical_preview_approval_payload(
+    workspace_id: &str,
+    slug: &str,
+    target_env: &str,
+    base_frontier: &str,
+    patch_ids_digest: &str,
+    approver_id: &str,
+    cert_id: Option<&str>,
+    nonce: &str,
+    timestamp: u64,
+) -> Vec<u8> {
+    let mut out = b"ket-preview-approve-v2:".to_vec();
+    let body = serde_json::json!({
+        "version": 2,
+        "workspaceId": workspace_id,
+        "slug": slug,
+        "targetEnv": target_env,
+        "baseFrontier": base_frontier,
+        "patchIdsDigest": patch_ids_digest,
+        "approverId": approver_id,
+        "certId": cert_id,
+        "nonce": nonce,
+        "timestamp": timestamp,
+    });
+    out.extend_from_slice(&serde_json::to_vec(&body).unwrap_or_default());
+    out
+}
+
 /// Canonical ML-DSA-87 signing payload for authenticated `ket_read` tracking.
 pub fn canonical_read_payload(actor_id: &str, target: &str, timestamp: u64) -> Vec<u8> {
     let mut out = b"ket-read-v1:".to_vec();

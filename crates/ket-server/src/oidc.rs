@@ -979,6 +979,7 @@ pub struct SubDelegateRequest {
 #[derive(Debug, Clone)]
 struct IssuedCertMeta {
     org: Option<String>,
+    actor_id: String,
     not_after: u64,
 }
 
@@ -1075,6 +1076,7 @@ impl CaService {
                 cert.cert_id.clone(),
                 IssuedCertMeta {
                     org,
+                    actor_id: cert.actor_id.clone(),
                     not_after: cert.not_after,
                 },
             );
@@ -1097,6 +1099,15 @@ impl CaService {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(cert_id)
             .and_then(|m| m.org.clone())
+    }
+
+    /// Return `true` when this CA has issued or registered any certificate for `actor_id`.
+    pub fn has_issued_cert_for_actor(&self, actor_id: &str) -> bool {
+        self.issued_cert_meta
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .any(|m| m.actor_id == actor_id)
     }
 
     /// Register an additional OIDC/SSO identity provider at runtime.
@@ -1318,6 +1329,7 @@ impl CaService {
                 signed.cert_id.clone(),
                 IssuedCertMeta {
                     org: Some(req.org.clone()),
+                    actor_id: signed.actor_id.clone(),
                     not_after: signed.not_after,
                 },
             );
@@ -1383,6 +1395,7 @@ impl CaService {
                     cert.cert_id.clone(),
                     IssuedCertMeta {
                         org: infer_org_from_cert(cert),
+                        actor_id: cert.actor_id.clone(),
                         not_after: cert.not_after,
                     },
                 );

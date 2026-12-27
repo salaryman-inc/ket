@@ -39,7 +39,12 @@ impl ReadAuthoritySnapshot {
         actor: &str,
         cert_val: &Value,
     ) -> Result<ActorKeyPair, (String, Option<CertDecision>)> {
-        if self.access.revoked_actors.contains_key(actor) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        if self.access.revoked_actors.contains_key(actor)
+            || is_actor_revoked_by_crl(&self.signed_crls, actor, now)
+        {
             return Err(("actor_revoked".into(), None));
         }
         if cert_val.is_null() {
@@ -57,9 +62,6 @@ impl ReadAuthoritySnapshot {
         if cert.actor_id != actor {
             return Err(("cert_actor_mismatch".into(), None));
         }
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
         if let Err(decision) = verify_cert_chain_with(
             &self.trusted_cas,
             &self.revoked_cert_ids,
@@ -80,6 +82,14 @@ impl ReadAuthoritySnapshot {
             private_key_b64: None,
         })
     }
+}
+
+fn is_actor_revoked_by_crl(signed_crls: &[SignedCrl], actor: &str, now: u64) -> bool {
+    signed_crls.iter().any(|crl| {
+        crl.entries.iter().any(|entry| {
+            entry.actor_id.as_deref() == Some(actor) && now >= entry.revoked_at
+        })
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -160,6 +170,11 @@ fn verify_cert_chain_with(
         if parent.actor_id != cert.issuer_id {
             return Err(CertDecision::DeniedInvalidSignature);
         }
+        if !parent.scope.as_ref().is_some_and(|s| s.can_issue_certs) {
+            return Err(CertDecision::DeniedUntrustedIssuer {
+                issuer_id: cert.issuer_id.clone(),
+            });
+        }
         if let Err(parent_err) = verify_cert_chain_with(
             trusted_cas,
             revoked_cert_ids,
@@ -181,6 +196,10 @@ fn verify_cert_chain_with(
                 }),
             };
         }
+    } else if access.active_certs.contains_key(&cert.issuer_id) {
+        return Err(CertDecision::DeniedUntrustedIssuer {
+            issuer_id: cert.issuer_id.clone(),
+        });
     }
     Ok(())
 }
@@ -233,6 +252,29 @@ fn intersect_patterns(a: &[String], b: &[String]) -> Vec<String> {
         .filter(|p| b.iter().any(|q| q == *p))
         .cloned()
         .collect()
+}
+
+fn intersect_policies(a: &CapabilityPolicy, b: &CapabilityPolicy) -> CapabilityPolicy {
+    let mut protected: BTreeSet<String> = a.protected_witnesses.iter().cloned().collect();
+    protected.extend(b.protected_witnesses.iter().cloned());
+    CapabilityPolicy {
+        allowed_nodes: intersect_patterns(&a.allowed_nodes, &b.allowed_nodes),
+        allow_new_network_effect: a.allow_new_network_effect && b.allow_new_network_effect,
+        allow_new_db_effect: a.allow_new_db_effect && b.allow_new_db_effect,
+        protected_witnesses: protected.into_iter().collect(),
+        allow_protected_witness_edits: a.allow_protected_witness_edits
+            && b.allow_protected_witness_edits,
+        can_approve_effects: a.can_approve_effects && b.can_approve_effects,
+        can_approve_protected_witnesses: a.can_approve_protected_witnesses
+            && b.can_approve_protected_witnesses,
+        can_approve_previews: a.can_approve_previews && b.can_approve_previews,
+        can_approve_envs: intersect_patterns(&a.can_approve_envs, &b.can_approve_envs),
+        can_issue_certs: a.can_issue_certs && b.can_issue_certs,
+        can_land_lens: a.can_land_lens && b.can_land_lens,
+        can_sync_remote: a.can_sync_remote && b.can_sync_remote,
+        can_excise_actors: a.can_excise_actors && b.can_excise_actors,
+        can_manage_policy: a.can_manage_policy && b.can_manage_policy,
+    }
 }
 
 fn deny(reason: &str) -> AuthDecision {
@@ -434,7 +476,7 @@ impl KetWorkspaceServer {
             }
 
             for preview in ws.envs.previews.values_mut() {
-                preview.approved_by.retain(|actor| actor != id);
+                preview.remove_approvals_for(id);
             }
             let pending: Vec<_> = ws
                 .repo
@@ -456,12 +498,23 @@ impl KetWorkspaceServer {
         update: impl FnOnce(&mut CapabilityPolicy, &mut bool),
     ) -> Result<(), String> {
         self.mutate(false, |ws| {
-            let policy = ws
-                .policies
-                .get_mut(id)
-                .ok_or("No active policy for actor")?;
             let mut approval = ws.access.require_approval.contains(id);
-            update(policy, &mut approval);
+            if let Some(policy) = ws.policies.get_mut(id) {
+                update(policy, &mut approval);
+            } else if ws.access.active_certs.contains_key(id)
+                && !ws.access.revoked_actors.contains_key(id)
+            {
+                let mut probe = CapabilityPolicy::default();
+                update(&mut probe, &mut approval);
+                if probe != CapabilityPolicy::default() {
+                    return Err(
+                        "Actor is certificate-scoped; enroll the actor or issue a new certificate to modify capabilities"
+                            .into(),
+                    );
+                }
+            } else {
+                return Err("No active policy for actor".into());
+            }
             if approval {
                 ws.access.require_approval.insert(id.to_owned());
             } else {
@@ -568,9 +621,6 @@ impl KetWorkspaceServer {
             let cert = sign_cert(issuer, unsigned)?;
             ws.add_trusted_ca(issuer);
             ws.remember_signer(key);
-            ws.policies
-                .entry(id.clone())
-                .or_insert_with(CapabilityPolicy::operator_full);
             ws.access
                 .cert_issuers
                 .insert(cert.cert_id.clone(), issuer_id.clone());
@@ -622,7 +672,12 @@ impl KetWorkspaceServer {
         actor: &str,
         cert_val: &Value,
     ) -> Result<(ActorKeyPair, EffectivePolicy), (String, Option<CertDecision>)> {
-        if self.access.revoked_actors.contains_key(actor) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        if self.access.revoked_actors.contains_key(actor)
+            || is_actor_revoked_by_crl(&self.signed_crls, actor, now)
+        {
             return Err(("actor_revoked".into(), None));
         }
         if cert_val.is_null() {
@@ -656,6 +711,25 @@ impl KetWorkspaceServer {
             private_key_b64: None,
         };
         Ok((key, self.cert_policy(cert)))
+    }
+
+    /// Resolve an actor's current effective policy for inspection/UI, intersecting active
+    /// certificate scope with issuer policy and re-verifying certificate validity.
+    pub fn effective_actor_policy(&self, actor: &str) -> Option<CapabilityPolicy> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        if self.access.revoked_actors.contains_key(actor)
+            || is_actor_revoked_by_crl(&self.signed_crls, actor, now)
+        {
+            return None;
+        }
+        if let Some(cert_id) = self.access.active_certs.get(actor) {
+            let cert = self.access.issued_certs.get(cert_id)?;
+            self.verify_agent_cert(cert).ok()?;
+            return Some(self.cert_policy(cert.clone()).policy);
+        }
+        self.policies.get(actor).cloned()
     }
 
     pub(super) fn actor_credentials(
@@ -695,27 +769,36 @@ impl KetWorkspaceServer {
         Ok(())
     }
 
-    pub(super) fn cert_policy(&self, cert: ShortLivedCert) -> EffectivePolicy {
-        let mut policy = self
-            .policies
-            .get(&cert.actor_id)
-            .cloned()
-            .unwrap_or_else(|| {
-                if cert.scope.is_some() {
-                    CapabilityPolicy::operator_full()
-                } else {
-                    CapabilityPolicy::default()
-                }
-            });
-        if !allows(&cert.allowed_nodes, "*") {
-            if allows(&policy.allowed_nodes, "*") {
-                policy.allowed_nodes.clone_from(&cert.allowed_nodes);
-            } else {
-                policy
-                    .allowed_nodes
-                    .retain(|n| cert.allowed_nodes.contains(n));
-            }
+    fn resolve_cert_policy_recursive(
+        &self,
+        cert: &ShortLivedCert,
+        visited: &mut BTreeSet<String>,
+    ) -> CapabilityPolicy {
+        if !visited.insert(cert.cert_id.clone()) {
+            return CapabilityPolicy::default();
         }
+        let mut policy = if let Some(parent_id) = &cert.issuer_cert_id {
+            self.access.issued_certs.get(parent_id).map_or_else(
+                CapabilityPolicy::default,
+                |parent| self.resolve_cert_policy_recursive(parent, visited),
+            )
+        } else if let Some(issuer_policy) = self.policies.get(&cert.issuer_id) {
+            issuer_policy.clone()
+        } else if self.trusted_cas.contains_key(&cert.issuer_id) {
+            if cert.scope.is_some() {
+                CapabilityPolicy::operator_full()
+            } else {
+                CapabilityPolicy::default()
+            }
+        } else {
+            CapabilityPolicy::default()
+        };
+
+        if let Some(enrolled) = self.policies.get(&cert.actor_id) {
+            policy = intersect_policies(&policy, enrolled);
+        }
+
+        policy.allowed_nodes = intersect_patterns(&policy.allowed_nodes, &cert.allowed_nodes);
         if let Some(scope) = &cert.scope {
             policy.allow_new_network_effect &= scope.allow_network_effects;
             policy.allow_new_db_effect &= scope.allow_db_effects;
@@ -729,8 +812,15 @@ impl KetWorkspaceServer {
             policy.can_land_lens &= scope.can_land_lens;
             policy.can_sync_remote &= scope.can_sync_remote;
             policy.can_excise_actors &= scope.can_excise_actors;
-            policy.can_manage_policy = false;
+        } else {
+            policy = intersect_policies(&policy, &CapabilityPolicy::default());
         }
+        policy.can_manage_policy = false;
+        policy
+    }
+
+    pub(super) fn cert_policy(&self, cert: ShortLivedCert) -> EffectivePolicy {
+        let policy = self.resolve_cert_policy_recursive(&cert, &mut BTreeSet::new());
         EffectivePolicy {
             policy,
             cert: Some(cert),

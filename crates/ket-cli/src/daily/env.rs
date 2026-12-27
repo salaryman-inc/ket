@@ -51,6 +51,9 @@ pub(crate) enum Preview {
     /// Sign approval with an authorized principal's signing key
     Approve {
         slug: String,
+        /// Target environment being approved (defaults to preview baseEnv)
+        #[arg(long)]
+        target_env: Option<String>,
         /// Use the key of a different authorized principal
         #[arg(long)]
         key_file: Option<std::path::PathBuf>,
@@ -85,10 +88,15 @@ fn list(ws: &KetWorkspaceServer) {
         );
     }
     for p in ws.envs.previews.values() {
+        let authors = if p.authors.is_empty() {
+            p.author.clone()
+        } else {
+            p.authors.join(", ")
+        };
         println!(
             "preview:{} by {} on {}  {:?} {}  conflicts={}  approved=[{}]  patches=[{}]",
             p.slug,
-            p.author,
+            authors,
             p.base_frontier,
             p.deploy_status,
             p.preview_url.as_deref().unwrap_or_default(),
@@ -121,7 +129,7 @@ fn preview(ws: &mut KetWorkspaceServer, action: Preview) -> Result<Value, String
                 ws,
                 "ket_preview_create",
                 json!({
-                    "slug": slug, "author": key.actor_id, "baseEnv": base, "patchIds": patches,
+                    "slug": slug, "actorId": key.actor_id, "baseEnv": base, "patchIds": patches,
                 }),
                 &key,
                 None,
@@ -138,7 +146,7 @@ fn preview(ws: &mut KetWorkspaceServer, action: Preview) -> Result<Value, String
                 "ket_preview_combine",
                 json!({
                     "slug": slug,
-                    "author": key.actor_id,
+                    "actorId": key.actor_id,
                     "baseEnv": base,
                     "sourceSlugs": sources,
                 }),
@@ -148,6 +156,7 @@ fn preview(ws: &mut KetWorkspaceServer, action: Preview) -> Result<Value, String
         }
         Preview::Approve {
             slug,
+            target_env,
             key_file,
             cert_file,
         } => {
@@ -168,13 +177,17 @@ fn preview(ws: &mut KetWorkspaceServer, action: Preview) -> Result<Value, String
                 }
                 (None, None) => (signer(ws)?, None),
             };
+            let mut args = json!({
+                "slug": slug,
+                "approverId": key.actor_id,
+            });
+            if let Some(env) = target_env {
+                args["targetEnv"] = json!(env);
+            }
             call_signed_tool(
                 ws,
                 "ket_preview_approve",
-                json!({
-                    "slug": slug,
-                    "approverId": key.actor_id,
-                }),
+                args,
                 &key,
                 cert.as_ref(),
             )

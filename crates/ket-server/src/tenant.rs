@@ -9,12 +9,12 @@ use crate::storage::{
     RepoRecord, StorageError, SyncCommit, TenantTokenRecord,
 };
 use ket_core::{
-    validate_preview_url, EnvironmentManager, KetRepo, PreviewDeployStatus, PreviewEnvironment,
-    SemanticGraph, SemanticNode, TelemetryCollector,
+    validate_preview_url, EnvironmentManager, KetRepo, PreviewApprovalRecord, PreviewDeployStatus,
+    PreviewEnvironment, SemanticGraph, SemanticNode, TelemetryCollector,
 };
 use ket_crypto::{
-    build_slsa_provenance_bundle, verify_cert_pop_request,
-    verify_lms_release_against_pinned_roots, verify_patch_signature,
+    allows_pattern, build_slsa_provenance_bundle, canonical_preview_approval_payload,
+    verify_cert_pop_request, verify_lms_release_against_pinned_roots, verify_patch_signature,
     verify_release_rotation_attestation, ActorKeyPair, KeyRegistry, LmsReleaseAttestation,
     LogEntry, OrgCapabilityPolicy, PatchLogStore, ProvenanceBuildInput, ReleaseTrustRoot,
     ReleaseTrustRootStatus, RepoCapabilityOverride, ShortLivedCert, SignedCrl,
@@ -22,7 +22,6 @@ use ket_crypto::{
 };
 use ket_daemon::object_store::FrontierCheckpoint;
 use ket_daemon::remote::{SyncPushRequest, SyncPushResponse, SyncRefsResponse};
-use ket_daemon::workspace::canonical_preview_approval_payload;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha384, Sha512};
@@ -102,11 +101,17 @@ pub struct IssuedTenantToken {
     pub expires_at: u64,
 }
 
+/// Canonical workspace identifier bound into hosted preview approval payloads for `<org>/<repo>`.
+pub fn hosted_workspace_id(org: &str, repo: &str) -> String {
+    format!("ket-tenant-v1:{org}/{repo}")
+}
+
 /// Request to create a shared preview environment inside a hosted repository.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreatePreviewRequest {
     pub slug: String,
+    #[serde(default)]
     pub author: String,
     #[serde(default = "default_preview_base_env")]
     pub base_env: String,
@@ -124,6 +129,10 @@ fn default_preview_base_env() -> String {
 pub struct ApprovePreviewRequest {
     pub approver_id: String,
     pub approver_signature: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_env: Option<String>,
+    pub nonce: String,
+    pub timestamp: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approver_cert: Option<ShortLivedCert>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1148,13 +1157,28 @@ impl TenantManager {
         Ok(repo.env_state.previews.into_values().collect())
     }
 
-    /// Create a shared preview environment inside `<org>/<repo>`.
+    /// Create a shared preview environment inside `<org>/<repo>`, deriving authors from
+    /// verified patch signatures and rejecting silent slug overwrites.
     pub fn create_preview(
         &self,
         caller: &TenantCaller,
         req: CreatePreviewRequest,
     ) -> Result<PreviewEnvironment, TenantError> {
         let ns = format!("{}/{}", caller.org, caller.repo);
+        if !caller.can_write {
+            return Err(TenantError::Forbidden(format!(
+                "Caller '{}' lacks write permission on '{ns}'",
+                caller.actor_id
+            )));
+        }
+        if let Some(scope) = caller.cert.as_ref().and_then(|c| c.scope.as_ref()) {
+            if !allows_pattern(&scope.allowed_envs, &req.base_env) {
+                return Err(TenantError::Forbidden(format!(
+                    "Caller '{}' certificate scope does not cover baseEnv '{}'",
+                    caller.actor_id, req.base_env
+                )));
+            }
+        }
         let lock = self.repo_lock(&ns);
         let _guard = lock
             .lock()
@@ -1164,11 +1188,64 @@ impl TenantManager {
             .get_repo(&caller.org, &caller.repo)?
             .ok_or_else(|| TenantError::NotFound(format!("repo '{ns}' not found")))?;
         let expected_version = repo.version;
+        if repo.env_state.previews.contains_key(&req.slug) {
+            return Err(TenantError::Conflict(format!(
+                "Preview '{}' already exists in '{ns}'",
+                req.slug
+            )));
+        }
         let base_graph = self.load_repo_genesis_graph(&ns, &repo)?;
         let mut mgr = EnvironmentManager::new(base_graph);
         mgr.restore_persisted_state(repo.env_state.clone());
+
+        let mut key_registry = KeyRegistry::default();
+        if let Some(ref inv) = repo.inventory {
+            for (actor, pk) in &inv.public_keys {
+                key_registry.register_public_key(actor, pk);
+            }
+        }
+        let mut derived_authors = BTreeSet::new();
+        for pid in &req.patch_ids {
+            if repo.env_state.excised_patch_ids.contains(pid) {
+                return Err(TenantError::BadRequest(format!(
+                    "Patch '{pid}' has been excised in '{ns}'"
+                )));
+            }
+            let patch = mgr.patch_catalog.get(pid).ok_or_else(|| {
+                TenantError::BadRequest(format!("Unknown patch '{pid}' in '{ns}'"))
+            })?;
+            let signer_id = patch
+                .principal
+                .as_ref()
+                .map_or(&patch.author, |p| &p.actor_id);
+            if signer_id != &patch.author {
+                return Err(TenantError::Unauthorized(format!(
+                    "Signer and author disagree for patch '{pid}'"
+                )));
+            }
+            let key = key_registry.get(signer_id).ok_or_else(|| {
+                TenantError::Unauthorized(format!(
+                    "Missing public key for patch signer '{signer_id}' of '{pid}'"
+                ))
+            })?;
+            if !verify_patch_signature(patch, key) {
+                return Err(TenantError::Unauthorized(format!(
+                    "Invalid ML-DSA-87 signature on patch '{pid}'"
+                )));
+            }
+            derived_authors.insert(patch.author.clone());
+        }
+        if derived_authors.is_empty() {
+            derived_authors.insert(caller.actor_id.clone());
+        }
+
         let pv = mgr
-            .create_preview(&req.slug, &req.author, &req.base_env, req.patch_ids)
+            .create_preview_with_authors(
+                &req.slug,
+                derived_authors.into_iter().collect(),
+                &req.base_env,
+                req.patch_ids,
+            )
             .map_err(TenantError::BadRequest)?;
         repo.env_state = mgr.export_persisted_state();
         self.metadata
@@ -1182,8 +1259,9 @@ impl TenantManager {
         Ok(pv)
     }
 
-    /// Approve a shared preview environment using separation of duties (`approver != author`)
-    /// and ML-DSA-87 signature verification.
+    /// Approve a shared preview environment using separation of duties against all verified
+    /// patch authors, org/repo/cert capability and CRL checks, replay protection, and
+    /// cryptographically bound ML-DSA-87 signature verification.
     pub fn approve_preview(
         &self,
         caller: &TenantCaller,
@@ -1191,40 +1269,202 @@ impl TenantManager {
         req: &ApprovePreviewRequest,
     ) -> Result<PreviewEnvironment, TenantError> {
         let ns = format!("{}/{}", caller.org, caller.repo);
+        if !caller.can_write {
+            return Err(TenantError::Forbidden(format!(
+                "Caller '{}' lacks write permission on '{ns}'",
+                caller.actor_id
+            )));
+        }
         let lock = self.repo_lock(&ns);
         let _guard = lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let org = self
+            .metadata
+            .get_org(&caller.org)?
+            .ok_or_else(|| TenantError::NotFound(format!("org '{}' not found", caller.org)))?;
         let mut repo = self
             .metadata
             .get_repo(&caller.org, &caller.repo)?
             .ok_or_else(|| TenantError::NotFound(format!("repo '{ns}' not found")))?;
+        let expected_version = repo.version;
 
-        let approver_key = if let Some(ref cert) = req.approver_cert {
-            let now = unix_now();
-            self.ca
-                .verify_cert_with_chain(cert, &req.approver_cert_chain, now, Some(&ns))?;
+        let (repo_policy, _) = org
+            .policy
+            .merge_repo_override(&caller.repo, &repo.repo_override)
+            .map_err(TenantError::Forbidden)?;
+        let (allowed_envs, _) = org
+            .policy
+            .effective_scope_bounds(&caller.repo, &repo.repo_override)
+            .map_err(TenantError::Forbidden)?;
+
+        let preview = repo
+            .env_state
+            .previews
+            .get(slug)
+            .cloned()
+            .ok_or_else(|| TenantError::NotFound(format!("Unknown preview: {slug}")))?;
+        let target_env = req
+            .target_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&preview.base_env)
+            .to_string();
+        if !repo.env_state.environments.contains_key(&target_env) {
+            return Err(TenantError::BadRequest(format!(
+                "Unknown target environment: {target_env}"
+            )));
+        }
+
+        let mut all_authors = preview.all_authors();
+        for pid in &preview.patch_ids {
+            if let Some(patch) = repo.env_state.patch_catalog.get(pid) {
+                all_authors.insert(patch.author.clone());
+                if let Some(ref principal) = patch.principal {
+                    all_authors.insert(principal.actor_id.clone());
+                }
+            }
+        }
+        if all_authors.contains(&req.approver_id) {
+            let msg = format!(
+                "Preview author '{}' cannot self-approve preview:{slug}",
+                req.approver_id
+            );
+            self.record_security_denial("capability_escalation", &req.approver_id, &msg, Some(ns));
+            return Err(TenantError::Forbidden(msg));
+        }
+
+        let now = unix_now();
+        let crl = self.ca.current_crl();
+        if crl.entries.iter().any(|e| {
+            e.actor_id.as_deref() == Some(req.approver_id.as_str()) && now >= e.revoked_at
+        }) {
+            let msg = format!("Approver '{}' is revoked in CA CRL", req.approver_id);
+            self.record_security_denial("revoked_crl", &req.approver_id, &msg, Some(ns));
+            return Err(TenantError::Unauthorized(msg));
+        }
+
+        if !repo_policy.can_approve_previews {
+            let msg = format!(
+                "Repository '{ns}' policy forbids preview approvals (canApprovePreviews)"
+            );
+            self.record_security_denial("capability_escalation", &req.approver_id, &msg, Some(ns));
+            return Err(TenantError::Forbidden(msg));
+        }
+        if !allows_pattern(&repo_policy.can_approve_envs, &target_env)
+            || !allows_pattern(&allowed_envs, &target_env)
+        {
+            let msg = format!(
+                "Repository '{ns}' policy forbids preview approval targeting environment '{target_env}'"
+            );
+            self.record_security_denial("capability_escalation", &req.approver_id, &msg, Some(ns));
+            return Err(TenantError::Forbidden(msg));
+        }
+
+        if let (Some(req_cert), Some(caller_cert)) =
+            (req.approver_cert.as_ref(), caller.cert.as_ref())
+        {
+            let same_actor = caller_cert.actor_id == req.approver_id;
+            if same_actor && req_cert.cert_id != caller_cert.cert_id {
+                let msg = "approverCert does not match authenticated X-Ket-Cert";
+                self.record_security_denial("invalid_signature", &req.approver_id, msg, Some(ns));
+                return Err(TenantError::Forbidden(msg.into()));
+            }
+        }
+        let effective_cert = req.approver_cert.as_ref().or_else(|| {
+            caller
+                .cert
+                .as_ref()
+                .filter(|c| c.actor_id == req.approver_id)
+        });
+
+        let (approver_key, cert_id) = if let Some(cert) = effective_cert {
+            let mut chain = caller.cert_chain.clone();
+            chain.extend(req.approver_cert_chain.iter().cloned());
+            if let Err(err) = self.ca.verify_cert_with_chain(cert, &chain, now, Some(&ns)) {
+                let category = match &err {
+                    CaError::InvalidCert(msg)
+                        if msg.contains("revoked") || msg.contains("stale_crl") =>
+                    {
+                        "revoked_crl"
+                    }
+                    CaError::Forbidden(_) => "unauthorized_tenant",
+                    _ => "invalid_signature",
+                };
+                self.record_security_denial(
+                    category,
+                    &cert.actor_id,
+                    &err.to_string(),
+                    Some(ns),
+                );
+                return Err(match err {
+                    CaError::Forbidden(msg) => TenantError::Forbidden(msg),
+                    _ => TenantError::Unauthorized(err.to_string()),
+                });
+            }
             if cert.actor_id != req.approver_id {
                 return Err(TenantError::Forbidden(
                     "approver cert actorId mismatch".into(),
                 ));
             }
-            if !cert
-                .scope
-                .as_ref()
-                .is_some_and(|s| s.can_approve_previews)
+            let Some(scope) = cert.scope.as_ref() else {
+                let msg = "approver certificate missing scope";
+                self.record_security_denial(
+                    "capability_escalation",
+                    &req.approver_id,
+                    msg,
+                    Some(ns),
+                );
+                return Err(TenantError::Forbidden(msg.into()));
+            };
+            if !scope.can_approve_previews {
+                let msg = "approver certificate lacks canApprovePreviews capability";
+                self.record_security_denial(
+                    "capability_escalation",
+                    &req.approver_id,
+                    msg,
+                    Some(ns),
+                );
+                return Err(TenantError::Forbidden(msg.into()));
+            }
+            if !allows_pattern(&scope.can_approve_envs, &target_env)
+                || !allows_pattern(&scope.allowed_envs, &target_env)
             {
-                return Err(TenantError::Forbidden(
-                    "approver certificate lacks canApprovePreviews capability".into(),
-                ));
+                let msg = format!(
+                    "approver certificate scope does not authorize environment '{target_env}'"
+                );
+                self.record_security_denial(
+                    "capability_escalation",
+                    &req.approver_id,
+                    &msg,
+                    Some(ns),
+                );
+                return Err(TenantError::Forbidden(msg));
             }
-            ActorKeyPair {
-                actor_id: cert.actor_id.clone(),
-                algorithm: "ML-DSA-87".to_string(),
-                public_key_b64: cert.subject_public_key_b64.clone(),
-                private_key_b64: None,
-            }
+            (
+                ActorKeyPair {
+                    actor_id: cert.actor_id.clone(),
+                    algorithm: "ML-DSA-87".to_string(),
+                    public_key_b64: cert.subject_public_key_b64.clone(),
+                    private_key_b64: None,
+                },
+                Some(cert.cert_id.clone()),
+            )
         } else {
+            if self.ca.has_issued_cert_for_actor(&req.approver_id) {
+                let msg = format!(
+                    "Approver '{}' is certificate-scoped and must present approverCert",
+                    req.approver_id
+                );
+                self.record_security_denial(
+                    "capability_escalation",
+                    &req.approver_id,
+                    &msg,
+                    Some(ns),
+                );
+                return Err(TenantError::Forbidden(msg));
+            }
             let pk = repo
                 .inventory
                 .as_ref()
@@ -1235,15 +1475,69 @@ impl TenantManager {
                         req.approver_id
                     ))
                 })?;
-            ActorKeyPair {
-                actor_id: req.approver_id.clone(),
-                algorithm: "ML-DSA-87".to_string(),
-                public_key_b64: pk.clone(),
-                private_key_b64: None,
-            }
+            (
+                ActorKeyPair {
+                    actor_id: req.approver_id.clone(),
+                    algorithm: "ML-DSA-87".to_string(),
+                    public_key_b64: pk.clone(),
+                    private_key_b64: None,
+                },
+                None,
+            )
         };
 
-        let payload = canonical_preview_approval_payload(slug, &req.approver_id);
+        if req.nonce.is_empty()
+            || req.nonce.len() > 128
+            || !req
+                .nonce
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && !b.is_ascii_whitespace())
+        {
+            return Err(TenantError::BadRequest(
+                "invalid preview approval replay-protection nonce".into(),
+            ));
+        }
+        if now.abs_diff(req.timestamp) > CERT_POP_MAX_SKEW_SECS {
+            let msg = format!(
+                "preview approval timestamp {} outside replay window ({}s)",
+                req.timestamp, CERT_POP_MAX_SKEW_SECS
+            );
+            self.record_security_denial("replay_attack", &req.approver_id, &msg, Some(ns));
+            return Err(TenantError::Unauthorized(msg));
+        }
+        let nonce_key = (
+            format!("preview-approve:{ns}:{}", req.approver_id),
+            req.nonce.clone(),
+        );
+        {
+            let mut cache = self
+                .pop_nonces
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache.retain(|_, exp| *exp >= now);
+            if cache.contains_key(&nonce_key) {
+                let msg = format!(
+                    "Replayed preview approval nonce '{}' for '{}'",
+                    req.nonce, req.approver_id
+                );
+                self.record_security_denial("replay_attack", &req.approver_id, &msg, Some(ns));
+                return Err(TenantError::Unauthorized(msg));
+            }
+        }
+
+        let workspace_id = hosted_workspace_id(&caller.org, &caller.repo);
+        let patch_ids_digest = preview.patch_ids_digest();
+        let payload = canonical_preview_approval_payload(
+            &workspace_id,
+            slug,
+            &target_env,
+            &preview.base_frontier,
+            &patch_ids_digest,
+            &req.approver_id,
+            cert_id.as_deref(),
+            &req.nonce,
+            req.timestamp,
+        );
         if !approver_key.verify_bytes(&payload, &req.approver_signature) {
             self.record_security_denial(
                 "invalid_signature",
@@ -1256,19 +1550,60 @@ impl TenantManager {
             ));
         }
 
+        {
+            let mut cache = self
+                .pop_nonces
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if cache.len() >= MAX_POP_NONCE_CACHE {
+                if let Some(oldest_key) = cache
+                    .iter()
+                    .min_by_key(|(_, exp)| **exp)
+                    .map(|(k, _)| k.clone())
+                {
+                    cache.remove(&oldest_key);
+                }
+            }
+            cache.insert(
+                nonce_key,
+                req.timestamp.saturating_add(CERT_POP_MAX_SKEW_SECS),
+            );
+        }
+
+        let record = PreviewApprovalRecord {
+            workspace_id,
+            slug: slug.to_string(),
+            target_env: target_env.clone(),
+            base_frontier: preview.base_frontier,
+            patch_ids_digest,
+            approver_id: req.approver_id.clone(),
+            cert_id,
+            nonce: req.nonce.clone(),
+            timestamp: req.timestamp,
+            signature: req.approver_signature.clone(),
+        };
+
         let base_graph = self.load_repo_genesis_graph(&ns, &repo)?;
         let mut mgr = EnvironmentManager::new(base_graph);
         mgr.restore_persisted_state(repo.env_state.clone());
         let pv = mgr
-            .approve_preview(slug, &req.approver_id)
+            .record_preview_approval(slug, record)
             .map_err(TenantError::Forbidden)?;
         repo.env_state = mgr.export_persisted_state();
-        self.metadata.upsert_repo(repo)?;
+        self.metadata
+            .compare_and_swap_repo(expected_version, repo)
+            .map_err(map_storage_error)?;
         self.broadcast_repo_event(
             &ns,
             "preview",
-            json!({"tenant": ns, "kind": "approved", "slug": pv.slug, "approver": req.approver_id})
-                .to_string(),
+            json!({
+                "tenant": ns,
+                "kind": "approved",
+                "slug": pv.slug,
+                "targetEnv": target_env,
+                "approver": req.approver_id
+            })
+            .to_string(),
         );
         Ok(pv)
     }
