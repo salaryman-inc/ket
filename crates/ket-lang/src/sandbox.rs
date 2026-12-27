@@ -618,12 +618,78 @@ fn apply_scrubbed_env(cmd: &mut Command, program: &str, cwd: &Path) {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn macos_subtree_pids_and_rss_bytes(root_pid: u32) -> (Vec<u32>, u64) {
+    let Ok(out) = Command::new("/bin/ps")
+        .args(["-eo", "pid=,ppid=,rss="])
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return (vec![root_pid], 0);
+    };
+    if !out.status.success() {
+        return (vec![root_pid], 0);
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut rows: Vec<(u32, u32, u64)> = Vec::new();
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(p), Some(pp), Some(rss)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        if let (Ok(pid), Ok(ppid), Ok(rss_kb)) =
+            (p.parse::<u32>(), pp.parse::<u32>(), rss.parse::<u64>())
+        {
+            rows.push((pid, ppid, rss_kb));
+        }
+    }
+    let mut tree = vec![root_pid];
+    let mut idx = 0;
+    while idx < tree.len() {
+        let cur = tree[idx];
+        idx += 1;
+        for &(pid, ppid, _) in &rows {
+            if ppid == cur && !tree.contains(&pid) {
+                tree.push(pid);
+            }
+        }
+    }
+    let mut total_kb = 0u64;
+    for &(pid, _, rss_kb) in &rows {
+        if tree.contains(&pid) {
+            total_kb = total_kb.saturating_add(rss_kb);
+        }
+    }
+    (tree, total_kb.saturating_mul(1024))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_kill_subtree(root_pid: u32) {
+    let (pids, _) = macos_subtree_pids_and_rss_bytes(root_pid);
+    if pids.is_empty() {
+        return;
+    }
+    let mut cmd = Command::new("/bin/kill");
+    cmd.arg("-9");
+    for pid in pids.into_iter().rev() {
+        cmd.arg(pid.to_string());
+    }
+    let _ = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
 #[cfg(not(windows))]
-fn run_command_with_timeout(
+fn run_command_with_limits(
     cmd: &mut Command,
     stdin_bytes: Option<&[u8]>,
     timeout: Duration,
-    telemetry: SandboxTelemetry,
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+    max_memory_bytes: Option<u64>,
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    mut telemetry: SandboxTelemetry,
 ) -> std::io::Result<WitnessExecOutput> {
     if stdin_bytes.is_some() {
         cmd.stdin(Stdio::piped());
@@ -662,12 +728,27 @@ fn run_command_with_timeout(
 
     let start = Instant::now();
     let mut timed_out = false;
+    #[cfg(target_os = "macos")]
+    let mut oom_killed: Option<u64> = None;
     let status = loop {
         if let Some(st) = child.try_wait()? {
             break Some(st);
         }
+        #[cfg(target_os = "macos")]
+        if let Some(limit) = max_memory_bytes.filter(|&b| b > 0) {
+            let (_, rss_bytes) = macos_subtree_pids_and_rss_bytes(child.id());
+            if rss_bytes > limit {
+                oom_killed = Some(limit);
+                macos_kill_subtree(child.id());
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
         if start.elapsed() >= timeout {
             timed_out = true;
+            #[cfg(target_os = "macos")]
+            macos_kill_subtree(child.id());
             let _ = child.kill();
             let _ = child.wait();
             break None;
@@ -680,6 +761,24 @@ fn run_command_with_timeout(
     }
     let stdout = out_handle.join().unwrap_or_default();
     let stderr = err_handle.join().unwrap_or_default();
+
+    #[cfg(target_os = "macos")]
+    if let Some(limit) = oom_killed {
+        push_violation(&mut telemetry, SandboxViolationKind::MemoryLimitExceeded);
+        telemetry.detail = Some(format!(
+            "Runtime sandbox violation(s): {:?}",
+            telemetry.violations
+        ));
+        return Ok(WitnessExecOutput {
+            success: false,
+            exit_code: Some(137),
+            timed_out: false,
+            status_desc: format!("Witness exceeded memory limit ({limit} bytes)"),
+            stdout,
+            stderr,
+            telemetry,
+        });
+    }
 
     if timed_out {
         return Ok(WitnessExecOutput {
@@ -737,7 +836,7 @@ fn execute_unsandboxed_command(
             None
         },
     };
-    run_command_with_timeout(&mut cmd, stdin_bytes, policy.timeout, telemetry)
+    run_command_with_limits(&mut cmd, stdin_bytes, policy.timeout, None, telemetry)
 }
 
 #[cfg(unix)]
@@ -1180,7 +1279,13 @@ fn execute_linux(
                 violations: Vec::new(),
                 detail: None,
             };
-            run_command_with_timeout(&mut cmd, stdin_bytes, policy.timeout, telemetry)
+            run_command_with_limits(
+                &mut cmd,
+                stdin_bytes,
+                policy.timeout,
+                Some(policy.max_memory_bytes),
+                telemetry,
+            )
         }
         SandboxBackend::LinuxUnshare => {
             let mut cmd = if policy.allow_network {
@@ -1210,7 +1315,13 @@ fn execute_linux(
                     None
                 },
             };
-            run_command_with_timeout(&mut cmd, stdin_bytes, policy.timeout, telemetry)
+            run_command_with_limits(
+                &mut cmd,
+                stdin_bytes,
+                policy.timeout,
+                Some(policy.max_memory_bytes),
+                telemetry,
+            )
         }
         SandboxBackend::LinuxPrlimitOnly => {
             let mut cmd = Command::new(&inner_cmd[0]);
@@ -1227,7 +1338,13 @@ fn execute_linux(
                 violations: Vec::new(),
                 detail: Some("Running with prlimit only under --unsafe-unsandboxed-witnesses".to_string()),
             };
-            run_command_with_timeout(&mut cmd, stdin_bytes, policy.timeout, telemetry)
+            run_command_with_limits(
+                &mut cmd,
+                stdin_bytes,
+                policy.timeout,
+                Some(policy.max_memory_bytes),
+                telemetry,
+            )
         }
         _ => {
             let mut cmd = Command::new(program);
@@ -1244,7 +1361,13 @@ fn execute_linux(
                 violations: Vec::new(),
                 detail: Some("Running unsandboxed under --unsafe-unsandboxed-witnesses".to_string()),
             };
-            run_command_with_timeout(&mut cmd, stdin_bytes, policy.timeout, telemetry)
+            run_command_with_limits(
+                &mut cmd,
+                stdin_bytes,
+                policy.timeout,
+                Some(policy.max_memory_bytes),
+                telemetry,
+            )
         }
     }
 }
@@ -1258,8 +1381,15 @@ fn probe_macos() -> SandboxCapabilities {
         .output()
         .is_ok_and(|o| o.status.success());
 
+    let probe_profile = "(version 1)\n\
+         (allow default)\n\
+         (deny network*)\n\
+         (deny file-write*)\n\
+         (allow file-write* (literal \"/dev/null\"))\n\
+         (deny file-read* (subpath \"/Users\") (subpath \"/private/var/folders\"))\n\
+         (allow file-read-metadata)\n";
     match Command::new("/usr/bin/sandbox-exec")
-        .args(["-p", "(version 1)(allow default)(deny network*)", "/usr/bin/true"])
+        .args(["-p", probe_profile, "/usr/bin/true"])
         .stdin(Stdio::null())
         .output()
     {
@@ -1280,7 +1410,7 @@ fn probe_macos() -> SandboxCapabilities {
         }
         Ok(out) => {
             let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            details.push(format!("sandbox-exec probe failed: {err}"));
+            details.push(format!("sandbox-exec probe failed ({}): {err}", out.status));
             SandboxCapabilities {
                 os: "macos".to_string(),
                 backend: SandboxBackend::UnsandboxedFallback,
@@ -1320,27 +1450,39 @@ fn build_seatbelt_profile(
     allow_network: bool,
 ) -> String {
     use std::fmt::Write as _;
-    let mut profile = String::from(
-        "(version 1)\n\
-         (deny default)\n\
-         (allow process-exec* process-fork sysctl-read mach-lookup signal (target self))\n\
-         (allow file-read-metadata)\n\
-         (allow file-read*\n\
-           (subpath \"/usr\")\n\
-           (subpath \"/bin\")\n\
-           (subpath \"/sbin\")\n\
-           (subpath \"/System\")\n\
-           (subpath \"/Library\")\n\
-           (subpath \"/opt\")\n\
-           (subpath \"/private/etc\")\n\
-           (subpath \"/dev\")\n\
-           (literal \"/\"))\n\
-         (allow file-write* (literal \"/dev/null\"))\n",
+    let mut profile = String::from("(version 1)\n(allow default)\n");
+    if allow_network {
+        profile.push_str("(allow network*)\n");
+    } else {
+        profile.push_str("(deny network*)\n");
+    }
+    profile.push_str(
+        "(deny file-write*)\n\
+         (allow file-write*\n\
+           (literal \"/dev/null\")\n\
+           (literal \"/dev/zero\")\n\
+           (literal \"/dev/dtracehelper\"))\n\
+         (deny file-read*\n\
+           (subpath \"/Users\")\n\
+           (subpath \"/Volumes\")\n\
+           (subpath \"/tmp\")\n\
+           (subpath \"/private/tmp\")\n\
+           (subpath \"/var/folders\")\n\
+           (subpath \"/private/var/folders\")\n\
+           (literal \"/etc/master.passwd\")\n\
+           (literal \"/private/etc/master.passwd\"))\n\
+         (allow file-read-metadata)\n",
     );
     for p in extra_ro {
         if p.exists() {
             let esc = seatbelt_escape(p);
             let _ = writeln!(profile, "(allow file-read* (subpath \"{esc}\"))");
+            if let Ok(canon) = p.canonicalize() {
+                if canon != *p {
+                    let esc_canon = seatbelt_escape(&canon);
+                    let _ = writeln!(profile, "(allow file-read* (subpath \"{esc_canon}\"))");
+                }
+            }
         }
     }
     let cwd_canon = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
@@ -1349,19 +1491,22 @@ fn build_seatbelt_profile(
         let _ = writeln!(profile, "(allow file-read* file-write* (subpath \"{esc}\"))");
     }
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        for secret in [home.join(".ket"), home.join(".ssh")] {
-            let esc = seatbelt_escape(&secret);
-            let _ = writeln!(
-                profile,
-                "(deny file-read* file-write* (subpath \"{esc}\"))"
-            );
+        let mut homes = Vec::with_capacity(2);
+        if let Ok(canon_home) = home.canonicalize() {
+            if canon_home != home {
+                homes.push(canon_home);
+            }
         }
-    }
-    profile.push_str("(deny file-read* (literal \"/etc/master.passwd\") (literal \"/private/etc/master.passwd\"))\n");
-    if allow_network {
-        profile.push_str("(allow network*)\n");
-    } else {
-        profile.push_str("(deny network*)\n");
+        homes.push(home);
+        for h in &homes {
+            for rel in [".ket", ".ssh", ".aws", ".gnupg"] {
+                let esc = seatbelt_escape(&h.join(rel));
+                let _ = writeln!(
+                    profile,
+                    "(deny file-read* file-write* (subpath \"{esc}\"))"
+                );
+            }
+        }
     }
     profile
 }
@@ -1407,7 +1552,13 @@ fn execute_macos(
             violations: Vec::new(),
             detail: None,
         };
-        run_command_with_timeout(&mut cmd, stdin_bytes, policy.timeout, telemetry)
+        run_command_with_limits(
+            &mut cmd,
+            stdin_bytes,
+            policy.timeout,
+            Some(policy.max_memory_bytes),
+            telemetry,
+        )
     } else {
         let mut cmd = Command::new(program);
         cmd.args(args).current_dir(cwd);
@@ -1423,7 +1574,7 @@ fn execute_macos(
             violations: Vec::new(),
             detail: Some("Running unsandboxed under --unsafe-unsandboxed-witnesses".to_string()),
         };
-        run_command_with_timeout(&mut cmd, stdin_bytes, policy.timeout, telemetry)
+        run_command_with_limits(&mut cmd, stdin_bytes, policy.timeout, None, telemetry)
     }
 }
 
@@ -1762,6 +1913,16 @@ mod win_impl {
         root.is_dir().then(|| root.to_path_buf())
     }
 
+    fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+        let s = path.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            if !rest.starts_with("UNC\\") {
+                return PathBuf::from(rest);
+            }
+        }
+        path.to_path_buf()
+    }
+
     fn grant_app_container_paths(
         profile: &AppContainerProfile,
         exe: &Path,
@@ -1770,6 +1931,13 @@ mod win_impl {
         extra_read_paths: &[PathBuf],
     ) {
         let _ = profile.ensure_path_access(cwd, AppContainerAccess::ReadWriteExecute);
+        if let Ok(canon) = cwd.canonicalize() {
+            let clean = strip_verbatim_prefix(&canon);
+            if clean != cwd {
+                let _ = profile.ensure_path_access(&clean, AppContainerAccess::ReadWriteExecute);
+            }
+        }
+        let _ = profile.ensure_path_access(Path::new(r"\\.\NUL"), AppContainerAccess::ReadWrite);
 
         let mut ro_roots = BTreeSet::new();
         if let Some(root) = safe_windows_toolchain_root(exe) {
@@ -2061,9 +2229,16 @@ mod win_impl {
             None
         };
 
+        let effective_cwd = cwd
+            .canonicalize()
+            .map_or_else(|_| cwd.to_path_buf(), |p| strip_verbatim_prefix(&p));
+
         let profile = if use_app_container {
             let p = initial_profile.expect("profile initialized");
-            grant_app_container_paths(p, &exe, program, cwd, &policy.extra_read_paths);
+            grant_app_container_paths(p, &exe, program, &effective_cwd, &policy.extra_read_paths);
+            if effective_cwd != cwd {
+                let _ = p.ensure_path_access(cwd, AppContainerAccess::ReadWriteExecute);
+            }
             Some(p)
         } else {
             None
@@ -2079,7 +2254,7 @@ mod win_impl {
         };
 
         let mut launch = Launch::new(&exe);
-        launch.args(&prefix_args).args(args).current_dir(cwd);
+        launch.args(&prefix_args).args(args).current_dir(&effective_cwd);
         launch.env_clear();
         for key in SAFE_BOOTSTRAP_ENV_KEYS {
             if let Ok(val) = std::env::var(key) {
@@ -2087,16 +2262,16 @@ mod win_impl {
             }
         }
         launch
-            .env("TMP", cwd)
-            .env("TEMP", cwd)
-            .env("TMPDIR", cwd)
+            .env("TMP", &effective_cwd)
+            .env("TEMP", &effective_cwd)
+            .env("TMPDIR", &effective_cwd)
             .env("PYTHONDONTWRITEBYTECODE", "1");
         if use_app_container {
             if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
                 launch.env("LOCALAPPDATA", local_app_data);
             }
         } else {
-            launch.env("LOCALAPPDATA", cwd);
+            launch.env("LOCALAPPDATA", &effective_cwd);
         }
         let prog_stem = Path::new(program)
             .file_stem()
@@ -2123,7 +2298,7 @@ mod win_impl {
             {
                 launch.env("CARGO_HOME", cargo);
             }
-            launch.env("CARGO_TARGET_DIR", cwd.join("target"));
+            launch.env("CARGO_TARGET_DIR", effective_cwd.join("target"));
             if use_app_container {
                 if let Some((linker, lib_env)) = windows_msvc_env() {
                     if std::env::var_os("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER").is_none() {

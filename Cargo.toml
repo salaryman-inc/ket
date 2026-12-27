@@ -12,8 +12,10 @@ members = [
 [workspace.package]
 version = "0.2.0"
 edition = "2021"
+rust-version = "1.101"
 authors = ["salaryman-inc"]
 description = "ket — Semantic Version Control & Agentic Frontier Engine"
+repository = "https://github.com/salaryman-inc/ket"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

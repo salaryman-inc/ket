@@ -6,9 +6,19 @@ Traditional version control (like Git) treats a codebase as plain text files edi
 
 Ket replaces text diffs and branches with a **live semantic graph**, **typed patch operations that commute mathematically**, **side-by-side superpositions for real collisions**, **automatic contract and test verification**, and **cryptographic capability-based delegation**.
 
-## How to Read These Docs
+## Onboarding & Practical Guides
 
-Every document in this folder describes **how Ket actually works today** (honestly calling out current limitations and open issues), followed by the long-term **North Star Vision**:
+Start here if you want to install Ket, adopt it on a real repository, or configure agents and policies:
+
+| Guide | What It Covers |
+| --- | --- |
+| [Quickstart on an Existing Git Repo](quickstart-existing-repo.md) | Install `ket` (`install.sh`, `install.ps1`, `cargo-binstall`, or source), initialize an existing repository, land semantic edits, and sync with GitHub in under 5 minutes. |
+| [Connecting Coding Agents](connecting-coding-agents.md) | Configure Claude Code, Cursor, and Codex via `ket agent-proxy` and `ket serve-http`, issue scoped short-lived certificates, and set up attenuated multi-agent sub-delegation. |
+| [Security & Capability Policy Playbook](security-capability-policy-guide.md) | Configure `.ket/config.json`, capability delegation and separation of duties (`approver != author`), OS-level witness sandboxing, surgical excision, and signed release verification. |
+
+## Architecture & Design Docs
+
+Every design document below describes **how Ket actually works today** (honestly calling out current limitations and open issues), followed by the long-term **North Star Vision**:
 
 | Document | What It Explains |
 | --- | --- |

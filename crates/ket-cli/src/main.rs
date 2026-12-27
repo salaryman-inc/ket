@@ -25,7 +25,7 @@ mod watch;
 #[derive(Parser)]
 #[command(
     name = "ket",
-    version = "0.2.0",
+    version = env!("CARGO_PKG_VERSION"),
     about = "ket — Semantic Version Control & Agentic Frontier Engine"
 )]
 struct Cli {

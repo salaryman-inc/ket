@@ -8,7 +8,7 @@ When two edits disagree, ket keeps both versions side by side for review. Unrela
 
 **Why "ket"?** In quantum physics, a *ket* (`|ψ⟩`) describes a state that can hold multiple possibilities at once until you measure it. In the same way, ket lets competing edits coexist safely until tests and review collapse them into one verified version.
 
-> **Active prototype.** We’re using ket on its own codebase. Start with the included examples.
+> **Active prototype.** We’re using ket on its own codebase with multi-OS CI (Linux, macOS, Windows), lossless span-indexed AST projection (#39), content-addressed verification caching (#98), OS-level witness sandboxing (#40), capability-based delegation with separation of duties (#102), and automated cross-platform release packaging (#57). Start with the [5-minute Quickstart](docs/quickstart-existing-repo.md) or the included examples.
 
 ## Five agents, one payments module
 
@@ -33,14 +33,45 @@ In [ket-core](crates/ket-core/src/algebra.rs), ket combines all five edits in on
 | **Stale branches and preview deploys** — Open PRs and preview URLs drift out of date every time `main` moves, and testing two PRs together requires a throwaway branch. | **Live auto-rebasing previews.** Previews re-evaluate automatically whenever production changes, can be combined to test features together, and promote straight to `prod`. |
 | **Coarse agent permissions and messy reverts** — Git guards whole repos/branches and spoofs author names easily; reverting one compromised agent causes conflict cascades. | **Scoped agent keys + surgical removal.** Every change is signed client-side, checked against module/effect permissions, and a bad actor's changes (and anything tainted by them) can be excised cleanly without disturbing unrelated work. |
 
-## Quick start
+## Install & Quick Start
 
-Use **stable Rust** (`cargo`). Build the single static `ket` binary and run the full test suite (including the 500-trace Lean 4 differential oracle):
+### Prebuilt binaries (SHA-512 verified)
+
+**Linux & macOS:**
 
 ```sh
-cargo test --workspace
-cargo build --release -p ket-cli
+curl --proto '=https' --tlsv1.2 -fsSL \
+  https://raw.githubusercontent.com/salaryman-inc/ket/main/packaging/install.sh | sh
 ```
+
+**Windows (PowerShell 5.1+):**
+
+```powershell
+irm https://raw.githubusercontent.com/salaryman-inc/ket/main/packaging/install.ps1 | iex
+```
+
+**`cargo-binstall`:**
+
+```sh
+cargo binstall --git https://github.com/salaryman-inc/ket ket-cli
+```
+
+**Homebrew:** Use the formula template at [packaging/homebrew/ket.rb](packaging/homebrew/ket.rb) (supports macOS `arm64`/`x86_64` and Linux `arm64`/`x86_64`).
+
+### Build from source (Rust 1.101+)
+
+Requires **Rust 1.101+** (`rust-version = "1.101"`). Build the single static `ket` binary and run the full workspace test suite (including the Lean 4 differential oracle when `spec/` is built):
+
+```sh
+cargo test --workspace --locked
+cargo build --release --locked -p ket-cli
+```
+
+### Onboarding guides
+
+- [Quickstart on an Existing Git Repo](docs/quickstart-existing-repo.md) — adopt `ket` on an existing repo in under 5 minutes
+- [Connecting Coding Agents](docs/connecting-coding-agents.md) — configure Claude Code, Cursor, and Codex via MCP (`ket serve-http` + `ket agent-proxy`) and attenuated capability delegation
+- [Security & Capability Policy Playbook](docs/security-capability-policy-guide.md) — `.ket/config.json`, separation of duties (`approver != author`), OS witness sandboxing, excision, and release verification
 
 ### Explore a repository (TypeScript, Rust, Svelte, or Python)
 
@@ -186,7 +217,7 @@ Ket syncs sibling temporary files before replacing state and syncs parent direct
 - **Polyglot & Tauri-aware.** ket unifies TypeScript/TSX (Next.js App Router directives, `tsconfig.json` paths, opaque assets), Rust (`#[tauri::command]` + `rustc` witness runner), Svelte SFC (lossless markup & `<style>` CST), and Python into one semantic graph — catching cross-language Rust ↔ Svelte IPC breaks before `cargo tauri build`.
 - **Review changes together.** Auto-rebasing Preview Lenses (`preview:<slug>`) refresh automatically when `prod` advances, emit vendor-neutral deploy webhooks (`--webhook-url`), accept live preview URL callbacks (`POST /api/preview/deployment`), and promote cleanly from `dev` → `staging` → `prod`.
 - **Manage access.** [Keys and certificates](ACCESS.md) covers user-scoped private keys, actor enrollment, short-lived agent certificates, revocation and policy gates.
-- **Sign & verify releases offline.** `ket release sign` and `ket release verify` attest frozen Frontier snapshots using a persistent stateful hash-based **LMS** Merkle signing keypair. Keep the key and its reservation journal together outside the workspace.
+- **Sign & verify releases offline.** `ket release keygen --pin`, `ket release status`, `ket release sign`, `ket release verify`, `ket release rotate`, and `ket release revoke` attest frozen Frontier snapshots using standards-compliant **RFC 8554 / NIST SP 800-208 LMS/HSS** keypairs with pinned `.ket/config.json` trust roots and atomic WAL-journaled leaf reservation. Keep the key and its reservation journal together outside the workspace.
 - **Work with Git.** `ket git-export <src-dir> <git-dir>` exports any verified Frontier into a standard Git commit.
 - **Reconcile Git or replicate Ket.** [Sync guide](SYNC.md) covers `git-import`, `git-sync`, and native `push` and `pull` with a filesystem object store.
 
@@ -206,7 +237,7 @@ Legacy signatures over just the actor, module and code are rejected. Withdraw an
 | --- | --- |
 | [docs/](docs/README.md) | Plain-English architecture & design docs for the current system plus the [North Star Vision](docs/VISION.md) |
 | [crates/ket-core/](crates/ket-core/) | Semantic graph, Patch Algebra, Superpositions, Frontier Solver, Promotions/Previews & 600-trace Lean 4 oracle verifier |
-| [crates/ket-crypto/](crates/ket-crypto/) | `ML-DSA-87` (FIPS 204), `SHA-512` hash-chained log with tip attestations, capability gate, taint excision, short-lived cert TTL/CRL & persistent stateful `LMS` (custom H=4 demo profile) release signing |
+| [crates/ket-crypto/](crates/ket-crypto/) | `ML-DSA-87` (FIPS 204), `SHA-512` hash-chained log with tip attestations, capability gate, taint excision, short-lived cert TTL/CRL & persistent stateful **RFC 8554 / SP 800-208 LMS/HSS** release signing |
 | [crates/ket-lang/](crates/ket-lang/) | Pluggable lazy `LanguageRegistry`, `oxc_parser` TS/TSX + Next.js, Rust (`rustc`), Svelte SFC, Python & Tauri IPC bridge |
 | [crates/ket-daemon/](crates/ket-daemon/) | Shared HTTP/SSE/MCP daemon, 5-verb agent profile, preview deploy webhooks, durable `.ket/` store, IDE workspace loop & Git bridge |
 | [crates/ket-cli/](crates/ket-cli/) | Single static `ket` CLI binary |
@@ -218,7 +249,7 @@ Legacy signatures over just the actor, module and code are rejected. Withdraw an
 ## Under the hood
 
 - **Zero-dependency native parsing:** TypeScript & TSX use `oxc_parser`; Rust, Svelte SFC, and Python adapters run in-process and only load when their file extensions are detected. Tier-2 external language plugins are verified by `SHA-512` digest before execution.
-- **Post-quantum cryptography:** Changes and certificates are signed with NIST FIPS 204 `ML-DSA-87`, audit logs are chained with `SHA-512` in `.ket/log.jsonl` (requiring registered signatures on every entry plus signed tip attestations), contracts are hashed with `SHA-384` (internal Merkle trie uses `SHA-256`), and releases are attested with a persistent stateful hash-based `LMS` (height-4 custom RFC 8554-style demo profile) keypair.
+- **Post-quantum cryptography:** Changes and certificates are signed with NIST FIPS 204 `ML-DSA-87`, audit logs are chained with `SHA-512` in `.ket/log.jsonl` (requiring registered signatures on every entry plus signed tip attestations), contracts are hashed with `SHA-384` (internal Merkle trie uses `SHA-256`), and releases are attested with standards-compliant persistent stateful **RFC 8554 / NIST SP 800-208 LMS/HSS** keypairs (default `L=2`, `H=10/H=10`, 1,048,576 leaves, pinned trust roots, and official KAT vectors).
 - **Formal verification:** [spec/KetSpec/](spec/KetSpec/) includes Lean 4 proofs covering stale probe results, preservation of settled patches, Patch Algebra commutation (including `ResolveSuperposition`), causal DAG ancestry, namespace-uniqueness preservation, capability isolation, transitive taint-closure completeness, short-lived cert rejection, and subgraph dependency security. `cargo test --workspace` differentially tests the Rust implementation directly against the compiled Lean 4 oracle across 600+ traces.
 
 ### Development checks
