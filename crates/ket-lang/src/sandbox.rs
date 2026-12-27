@@ -2115,52 +2115,118 @@ mod win_impl {
         LOCK.get_or_init(|| Mutex::new(()))
     }
 
+    fn with_appcontainer_lock<T>(f: impl FnOnce() -> T) -> T {
+        let _guard = profile_init_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _file_lock = std::env::var_os("LOCALAPPDATA").and_then(|dir| {
+            let lock_dir = PathBuf::from(dir).join("ket");
+            let _ = std::fs::create_dir_all(&lock_dir);
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(lock_dir.join("appcontainer.lock"))
+                .ok()?;
+            let _ = file.lock();
+            Some(file)
+        });
+        f()
+    }
+
+    const fn access_tag(access: AppContainerAccess) -> u8 {
+        match access {
+            AppContainerAccess::Read => 1,
+            AppContainerAccess::ReadWrite => 2,
+            AppContainerAccess::ReadExecute => 3,
+            AppContainerAccess::ReadWriteExecute => 4,
+            _ => 0,
+        }
+    }
+
+    fn granted_path_cache() -> &'static Mutex<BTreeSet<(bool, PathBuf, u8)>> {
+        static CACHE: OnceLock<Mutex<BTreeSet<(bool, PathBuf, u8)>>> = OnceLock::new();
+        CACHE.get_or_init(|| Mutex::new(BTreeSet::new()))
+    }
+
+    fn ensure_shared_path_access(
+        profile: &AppContainerProfile,
+        allow_network: bool,
+        path: &Path,
+        access: AppContainerAccess,
+    ) -> io::Result<()> {
+        let key = (allow_network, path.to_path_buf(), access_tag(access));
+        if granted_path_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&key)
+        {
+            return Ok(());
+        }
+        with_appcontainer_lock(|| {
+            if granted_path_cache()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(&key)
+            {
+                return Ok(());
+            }
+            let mut last_err = None;
+            for attempt in 0..4u64 {
+                match profile.ensure_path_access(path, access) {
+                    Ok(_) => {
+                        let mut cache = granted_path_cache()
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if cache.len() >= 256 {
+                            cache.clear();
+                        }
+                        cache.insert(key);
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                        thread::sleep(Duration::from_millis(50 * (attempt + 1)));
+                    }
+                }
+            }
+            Err(last_err.unwrap_or_else(|| io::Error::other("ensure_path_access failed")))
+        })
+    }
+
     fn app_container_profile(allow_network: bool) -> Result<&'static AppContainerProfile, String> {
         static NONET: OnceLock<Result<AppContainerProfile, String>> = OnceLock::new();
         static NET: OnceLock<Result<AppContainerProfile, String>> = OnceLock::new();
         let slot = if allow_network { &NET } else { &NONET };
         let res = slot.get_or_init(|| {
-            let _guard = profile_init_lock()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let _file_lock = std::env::var_os("LOCALAPPDATA").and_then(|dir| {
-                let lock_dir = PathBuf::from(dir).join("ket");
-                let _ = std::fs::create_dir_all(&lock_dir);
-                let file = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create(true)
-                    .truncate(false)
-                    .open(lock_dir.join("appcontainer.lock"))
-                    .ok()?;
-                let _ = file.lock();
-                Some(file)
-            });
-            let mut last_err = String::new();
-            for attempt in 0..8u64 {
-                let res = if allow_network {
-                    AppContainerProfile::create_or_open_with_capabilities(
-                        PROFILE_NET,
-                        "Ket Witness Sandbox (Network Authorized)",
-                        "Isolated witness sandbox with authorized outbound network access",
-                        &["internetClient", "privateNetworkClientServer"],
-                    )
-                } else {
-                    AppContainerProfile::create_or_open(
-                        PROFILE_NONET,
-                        "Ket Witness Sandbox (Network Denied)",
-                        "Isolated witness sandbox with outbound network denied",
-                    )
-                };
-                match res {
-                    Ok(profile) => return Ok(profile),
-                    Err(e) => {
-                        last_err = format!("AppContainer profile error: {e}");
-                        thread::sleep(Duration::from_millis(25 * (attempt + 1)));
+            with_appcontainer_lock(|| {
+                let mut last_err = String::new();
+                for attempt in 0..8u64 {
+                    let res = if allow_network {
+                        AppContainerProfile::create_or_open_with_capabilities(
+                            PROFILE_NET,
+                            "Ket Witness Sandbox (Network Authorized)",
+                            "Isolated witness sandbox with authorized outbound network access",
+                            &["internetClient", "privateNetworkClientServer"],
+                        )
+                    } else {
+                        AppContainerProfile::create_or_open(
+                            PROFILE_NONET,
+                            "Ket Witness Sandbox (Network Denied)",
+                            "Isolated witness sandbox with outbound network denied",
+                        )
+                    };
+                    match res {
+                        Ok(profile) => return Ok(profile),
+                        Err(e) => {
+                            last_err = format!("AppContainer profile error: {e}");
+                            thread::sleep(Duration::from_millis(25 * (attempt + 1)));
+                        }
                     }
                 }
-            }
-            Err(last_err)
+                Err(last_err)
+            })
         });
         res.as_ref().map_err(Clone::clone)
     }
@@ -2176,6 +2242,7 @@ mod win_impl {
         program: &str,
         cwd: &Path,
         app_container: Option<&AppContainerProfile>,
+        allow_network: bool,
     ) -> io::Result<(PathBuf, Vec<String>, Option<String>)> {
         let candidates = find_windows_executables(program, cwd);
         if candidates.is_empty() {
@@ -2189,7 +2256,12 @@ mod win_impl {
         let chosen = if let Some(profile) = app_container {
             let mut accessible = None;
             for cand in &candidates {
-                match ensure_executable_accessible_in_app_container(profile, cand, cwd) {
+                match ensure_executable_accessible_in_app_container(
+                    profile,
+                    allow_network,
+                    cand,
+                    cwd,
+                ) {
                     Ok(runnable) => {
                         accessible = Some(runnable);
                         break;
@@ -2299,6 +2371,7 @@ mod win_impl {
 
     fn stage_standalone_exe_for_app_container(
         profile: &AppContainerProfile,
+        allow_network: bool,
         exe: &Path,
     ) -> Result<PathBuf, String> {
         let local_app_data = std::env::var_os("LOCALAPPDATA")
@@ -2306,9 +2379,13 @@ mod win_impl {
             .ok_or_else(|| "LOCALAPPDATA unset".to_string())?;
         let cache_dir = local_app_data.join("ket").join("sandbox-runtime");
         std::fs::create_dir_all(&cache_dir).map_err(|e| e.to_string())?;
-        profile
-            .ensure_path_access(&cache_dir, AppContainerAccess::ReadExecute)
-            .map_err(|e| e.to_string())?;
+        ensure_shared_path_access(
+            profile,
+            allow_network,
+            &cache_dir,
+            AppContainerAccess::ReadExecute,
+        )
+        .map_err(|e| e.to_string())?;
         let meta = std::fs::metadata(exe).map_err(|e| e.to_string())?;
         let stem = exe
             .file_stem()
@@ -2335,60 +2412,77 @@ mod win_impl {
                 let _ = std::fs::remove_file(&tmp);
             }
         }
-        profile
-            .ensure_path_access(&staged, AppContainerAccess::ReadExecute)
-            .map_err(|e| e.to_string())?;
+        ensure_shared_path_access(
+            profile,
+            allow_network,
+            &staged,
+            AppContainerAccess::ReadExecute,
+        )
+        .map_err(|e| e.to_string())?;
         Ok(staged)
     }
 
     fn ensure_executable_accessible_in_app_container(
         profile: &AppContainerProfile,
+        allow_network: bool,
         exe: &Path,
         cwd: &Path,
     ) -> Result<PathBuf, String> {
         if let Some(py_home) = super::pyvenv_home_dir(exe) {
-            if !is_windows_system_dir(&py_home)
-                && profile
-                    .ensure_path_access(&py_home, AppContainerAccess::ReadExecute)
-                    .is_err()
-            {
-                return Err(format!(
-                    "Windows AppContainer cannot execute venv '{}' because its base Python directory '{}' does not grant ALL APPLICATION PACKAGES (S-1-15-2-1) read/execute access. \
-                     Grant access (e.g. `icacls \"{}\" /grant \"*S-1-15-2-1:(OI)(CI)(RX)\"`), use a user-installed Python, or pass --unsafe-unsandboxed-witnesses.",
-                    exe.display(),
-                    py_home.display(),
-                    py_home.display()
-                ));
+            if !is_windows_system_dir(&py_home) {
+                if let Err(err) = ensure_shared_path_access(
+                    profile,
+                    allow_network,
+                    &py_home,
+                    AppContainerAccess::ReadExecute,
+                ) {
+                    return Err(format!(
+                        "Windows AppContainer cannot execute venv '{}' because its base Python directory '{}' does not grant ALL APPLICATION PACKAGES (S-1-15-2-1) read/execute access ({err}). \
+                         Grant access (e.g. `icacls \"{}\" /grant \"*S-1-15-2-1:(OI)(CI)(RX)\"`), use a user-installed Python, or pass --unsafe-unsandboxed-witnesses.",
+                        exe.display(),
+                        py_home.display(),
+                        py_home.display()
+                    ));
+                }
             }
         }
         if exe.starts_with(cwd) || is_windows_system_dir(exe) {
             return Ok(exe.to_path_buf());
         }
         if let Some(target_dir) = safe_windows_toolchain_root(exe) {
-            match profile.ensure_path_access(&target_dir, AppContainerAccess::ReadExecute) {
-                Ok(_) => {
-                    if profile
-                        .ensure_path_access(exe, AppContainerAccess::ReadExecute)
-                        .is_ok()
-                    {
-                        return Ok(exe.to_path_buf());
-                    }
-                }
-                Err(_) => {
+            let acl_err = match ensure_shared_path_access(
+                profile,
+                allow_network,
+                &target_dir,
+                AppContainerAccess::ReadExecute,
+            ) {
+                Ok(()) => match ensure_shared_path_access(
+                    profile,
+                    allow_network,
+                    exe,
+                    AppContainerAccess::ReadExecute,
+                ) {
+                    Ok(()) => return Ok(exe.to_path_buf()),
+                    Err(err) => err.to_string(),
+                },
+                Err(err) => {
                     if !has_sibling_dlls(exe)
                         && exe
                             .extension()
                             .and_then(OsStr::to_str)
                             .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
                     {
-                        if let Ok(staged) = stage_standalone_exe_for_app_container(profile, exe) {
+                        if let Ok(staged) =
+                            stage_standalone_exe_for_app_container(profile, allow_network, exe)
+                        {
                             return Ok(staged);
                         }
                     }
+                    err.to_string()
                 }
-            }
+            };
             return Err(format!(
-                "Windows AppContainer cannot execute '{}' because '{}' does not grant ALL APPLICATION PACKAGES (S-1-15-2-1) read/execute access. \
+                "Windows AppContainer cannot execute '{}' because '{}' does not grant ALL APPLICATION PACKAGES (S-1-15-2-1) read/execute access ({acl_err}). \
                  Grant access (e.g. `icacls \"{}\" /grant \"*S-1-15-2-1:(OI)(CI)(RX)\"`), use a user-installed runtime, or pass --unsafe-unsandboxed-witnesses.",
                 exe.display(),
                 target_dir.display(),
@@ -2396,8 +2490,7 @@ mod win_impl {
             ));
         }
 
-        if profile
-            .ensure_path_access(exe, AppContainerAccess::ReadExecute)
+        if ensure_shared_path_access(profile, allow_network, exe, AppContainerAccess::ReadExecute)
             .is_ok()
         {
             return Ok(exe.to_path_buf());
@@ -2408,7 +2501,9 @@ mod win_impl {
                 .and_then(OsStr::to_str)
                 .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
         {
-            if let Ok(staged) = stage_standalone_exe_for_app_container(profile, exe) {
+            if let Ok(staged) =
+                stage_standalone_exe_for_app_container(profile, allow_network, exe)
+            {
                 return Ok(staged);
             }
         }
@@ -2478,6 +2573,7 @@ mod win_impl {
 
     fn grant_app_container_paths(
         profile: &AppContainerProfile,
+        allow_network: bool,
         exe: &Path,
         program: &str,
         cwd: &Path,
@@ -2490,7 +2586,12 @@ mod win_impl {
                 let _ = profile.ensure_path_access(&clean, AppContainerAccess::ReadWriteExecute);
             }
         }
-        let _ = profile.ensure_path_access(Path::new(r"\\.\NUL"), AppContainerAccess::ReadWrite);
+        let _ = ensure_shared_path_access(
+            profile,
+            allow_network,
+            Path::new(r"\\.\NUL"),
+            AppContainerAccess::ReadWrite,
+        );
 
         let mut ro_roots = BTreeSet::new();
         if let Some(root) = safe_windows_toolchain_root(exe) {
@@ -2543,7 +2644,12 @@ mod win_impl {
         }
         for path in ro_roots {
             if !path.starts_with(cwd) && !is_windows_system_dir(&path) {
-                let _ = profile.ensure_path_access(&path, AppContainerAccess::ReadExecute);
+                let _ = ensure_shared_path_access(
+                    profile,
+                    allow_network,
+                    &path,
+                    AppContainerAccess::ReadExecute,
+                );
             }
         }
     }
@@ -2840,7 +2946,7 @@ mod win_impl {
         };
 
         let (exe, prefix_args, acl_error) =
-            resolve_windows_executable(program, cwd, initial_profile)
+            resolve_windows_executable(program, cwd, initial_profile, policy.allow_network)
                 .map_err(SandboxSpawnError::Io)?;
         let effective_unsafe = if let Some(reason) = acl_error {
             let needs_ac = (policy.require_network_isolation && !policy.allow_network)
@@ -2887,7 +2993,14 @@ mod win_impl {
 
         let profile = if use_app_container {
             let p = initial_profile.expect("profile initialized");
-            grant_app_container_paths(p, &exe, program, &effective_cwd, &policy.extra_read_paths);
+            grant_app_container_paths(
+                p,
+                policy.allow_network,
+                &exe,
+                program,
+                &effective_cwd,
+                &policy.extra_read_paths,
+            );
             if effective_cwd != cwd {
                 let _ = p.ensure_path_access(cwd, AppContainerAccess::ReadWriteExecute);
             }
@@ -2981,7 +3094,7 @@ mod win_impl {
         };
 
         let (exe, prefix_args, acl_error) =
-            resolve_windows_executable(program, cwd, initial_profile)?;
+            resolve_windows_executable(program, cwd, initial_profile, policy.allow_network)?;
         let effective_unsafe = if let Some(reason) = acl_error {
             let needs_ac = (policy.require_network_isolation && !policy.allow_network)
                 || policy.require_filesystem_isolation;
@@ -3032,7 +3145,14 @@ mod win_impl {
 
         let profile = if use_app_container {
             let p = initial_profile.expect("profile initialized");
-            grant_app_container_paths(p, &exe, program, &effective_cwd, &policy.extra_read_paths);
+            grant_app_container_paths(
+                p,
+                policy.allow_network,
+                &exe,
+                program,
+                &effective_cwd,
+                &policy.extra_read_paths,
+            );
             if effective_cwd != cwd {
                 let _ = p.ensure_path_access(cwd, AppContainerAccess::ReadWriteExecute);
             }
