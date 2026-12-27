@@ -1382,17 +1382,12 @@ fn probe_macos() -> SandboxCapabilities {
         .is_ok_and(|o| o.status.success());
 
     let probe_profile = "(version 1)\n\
-         (deny default)\n\
-         (allow process-exec*)\n\
-         (allow process-fork)\n\
-         (allow sysctl-read)\n\
-         (allow mach-lookup)\n\
-         (allow process-info* (target self))\n\
-         (allow signal (target self))\n\
-         (allow file-read-metadata)\n\
-         (allow file-map-executable)\n\
-         (allow file-read* (subpath \"/usr\") (subpath \"/bin\") (subpath \"/System\") (subpath \"/Library\") (subpath \"/dev\"))\n\
-         (deny network*)\n";
+         (allow default)\n\
+         (deny network*)\n\
+         (deny file-write*)\n\
+         (allow file-write* (literal \"/dev/null\"))\n\
+         (deny file-read* (subpath \"/Users\") (subpath \"/private/var/folders\"))\n\
+         (allow file-read-metadata)\n";
     match Command::new("/usr/bin/sandbox-exec")
         .args(["-p", probe_profile, "/usr/bin/true"])
         .stdin(Stdio::null())
@@ -1455,40 +1450,39 @@ fn build_seatbelt_profile(
     allow_network: bool,
 ) -> String {
     use std::fmt::Write as _;
-    let mut profile = String::from(
-        "(version 1)\n\
-         (deny default)\n\
-         (allow process-exec*)\n\
-         (allow process-fork)\n\
-         (allow sysctl-read)\n\
-         (allow mach-lookup)\n\
-         (allow process-info* (target self))\n\
-         (allow signal (target self))\n\
-         (allow file-read-metadata)\n\
-         (allow file-map-executable)\n\
-         (allow file-ioctl)\n\
-         (allow file-read*\n\
-           (subpath \"/usr\")\n\
-           (subpath \"/bin\")\n\
-           (subpath \"/sbin\")\n\
-           (subpath \"/System\")\n\
-           (subpath \"/Library\")\n\
-           (subpath \"/Applications\")\n\
-           (subpath \"/opt\")\n\
-           (subpath \"/private/etc\")\n\
-           (subpath \"/private/var/db/timezone\")\n\
-           (subpath \"/private/var/select\")\n\
-           (subpath \"/dev\")\n\
-           (literal \"/\"))\n\
+    let mut profile = String::from("(version 1)\n(allow default)\n");
+    if allow_network {
+        profile.push_str("(allow network*)\n");
+    } else {
+        profile.push_str("(deny network*)\n");
+    }
+    profile.push_str(
+        "(deny file-write*)\n\
          (allow file-write*\n\
            (literal \"/dev/null\")\n\
            (literal \"/dev/zero\")\n\
-           (literal \"/dev/dtracehelper\"))\n",
+           (literal \"/dev/dtracehelper\"))\n\
+         (deny file-read*\n\
+           (subpath \"/Users\")\n\
+           (subpath \"/Volumes\")\n\
+           (subpath \"/tmp\")\n\
+           (subpath \"/private/tmp\")\n\
+           (subpath \"/var/folders\")\n\
+           (subpath \"/private/var/folders\")\n\
+           (literal \"/etc/master.passwd\")\n\
+           (literal \"/private/etc/master.passwd\"))\n\
+         (allow file-read-metadata)\n",
     );
     for p in extra_ro {
         if p.exists() {
             let esc = seatbelt_escape(p);
             let _ = writeln!(profile, "(allow file-read* (subpath \"{esc}\"))");
+            if let Ok(canon) = p.canonicalize() {
+                if canon != *p {
+                    let esc_canon = seatbelt_escape(&canon);
+                    let _ = writeln!(profile, "(allow file-read* (subpath \"{esc_canon}\"))");
+                }
+            }
         }
     }
     let cwd_canon = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
@@ -1497,19 +1491,22 @@ fn build_seatbelt_profile(
         let _ = writeln!(profile, "(allow file-read* file-write* (subpath \"{esc}\"))");
     }
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        for secret in [home.join(".ket"), home.join(".ssh")] {
-            let esc = seatbelt_escape(&secret);
-            let _ = writeln!(
-                profile,
-                "(deny file-read* file-write* (subpath \"{esc}\"))"
-            );
+        let mut homes = Vec::with_capacity(2);
+        if let Ok(canon_home) = home.canonicalize() {
+            if canon_home != home {
+                homes.push(canon_home);
+            }
         }
-    }
-    profile.push_str("(deny file-read* (literal \"/etc/master.passwd\") (literal \"/private/etc/master.passwd\"))\n");
-    if allow_network {
-        profile.push_str("(allow network*)\n");
-    } else {
-        profile.push_str("(deny network*)\n");
+        homes.push(home);
+        for h in &homes {
+            for rel in [".ket", ".ssh", ".aws", ".gnupg"] {
+                let esc = seatbelt_escape(&h.join(rel));
+                let _ = writeln!(
+                    profile,
+                    "(deny file-read* file-write* (subpath \"{esc}\"))"
+                );
+            }
+        }
     }
     profile
 }
