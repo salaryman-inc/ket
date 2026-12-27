@@ -623,14 +623,11 @@ impl LanguageRegistry {
             }
             let adapter = self.get_adapter(&lang)?;
             for m in adapter.project_modules(next, &dirty_mods)? {
-                let dest = crate::files::output_path(
+                let dest = crate::files::write_output_file(
                     out_dir,
                     m.file_path.as_deref().unwrap_or(&m.file_name),
+                    &m.code,
                 )?;
-                if let Some(parent) = dest.parent() {
-                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                }
-                fs::write(&dest, m.code).map_err(|e| e.to_string())?;
                 written.push(dest.to_string_lossy().to_string());
             }
         }
@@ -875,7 +872,7 @@ fn unrepresented_files<'a>(
             .replace('\\', "/");
         if !represented.contains(rel.as_str()) {
             let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            assets.push(crate::asset_node(&rel, &bytes));
+            assets.push(crate::try_asset_node(&rel, &bytes)?);
         }
     }
     Ok(assets)

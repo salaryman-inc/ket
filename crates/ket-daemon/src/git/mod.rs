@@ -19,17 +19,8 @@ fn io(e: impl std::fmt::Display) -> String {
 }
 
 fn check_path(path: &str) -> Result<()> {
-    if path.contains(['\\', ':'])
-        || path.split('/').any(|part| {
-            matches!(part, "" | "." | "..")
-                || [".git", ".ket", ".ket-lens"]
-                    .iter()
-                    .any(|s| part.trim_end_matches([' ', '.']).eq_ignore_ascii_case(s))
-        })
-    {
-        return Err(format!("unsafe or reserved Git path {path}"));
-    }
-    Ok(())
+    ket_core::validate_relative_path(path)
+        .map_err(|e| format!("unsafe or reserved Git path {path}: {e}"))
 }
 
 #[derive(Debug, Serialize, Deserialize)]

@@ -1,4 +1,4 @@
-use crate::files::output_path;
+use crate::files::write_output_file;
 use crate::sandbox::SandboxPolicy;
 use ket_core::{NodeKind, ProjectedModule, SemanticGraph};
 use sha2::{Digest, Sha256};
@@ -92,14 +92,11 @@ impl Workspace {
     pub(crate) fn write(&self, modules: &[ProjectedModule]) -> Result<Vec<PathBuf>, String> {
         let mut files = vec![];
         for module in modules {
-            let path = output_path(
+            let path = write_output_file(
                 &self.sources,
                 module.file_path.as_deref().unwrap_or(&module.file_name),
+                &module.code,
             )?;
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            fs::write(&path, &module.code).map_err(|e| e.to_string())?;
             files.push(path);
         }
         Ok(files)

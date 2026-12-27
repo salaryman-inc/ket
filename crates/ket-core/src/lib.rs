@@ -5,6 +5,7 @@ pub mod finality;
 pub mod graph;
 pub mod merkle;
 pub mod migration;
+pub mod path_safety;
 pub mod solver;
 pub mod telemetry;
 pub mod types;
@@ -34,6 +35,10 @@ pub use merkle::{MerkleNodeMap, MerkleValue, PersistentMap};
 pub use migration::{
     BilingualMigrationTracker, BilingualNode, DataWitness, MigrationNodeReport, MigrationStatus,
     MigrationSummary,
+};
+pub use path_safety::{
+    is_protected_dir_name, is_protected_short_name, is_windows_reserved_device_name,
+    validate_graph_op_paths, validate_node_paths, validate_path_component, validate_relative_path,
 };
 pub use solver::{CausalDag, KetRepo};
 pub use telemetry::{

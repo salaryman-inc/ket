@@ -51,18 +51,24 @@ fn language(rel: &str) -> Option<&'static str> {
     }
 }
 
-fn read_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
-    match fs::read(path) {
+fn read_file(work_dir: &Path, rel: &str) -> Result<Option<Vec<u8>>, String> {
+    let path = ket_lang::resolve_output_file(work_dir, rel)?;
+    match fs::read(&path) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("{}: {e}", path.display())),
     }
 }
 
-fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let parent = path.parent().ok_or("Missing lens directory")?;
-    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
+fn write_file(work_dir: &Path, rel: &str, bytes: &[u8]) -> Result<(), String> {
+    ket_lang::write_output_file(work_dir, rel, bytes)?;
+    Ok(())
+}
+
+fn remove_file(work_dir: &Path, rel: &str) -> Result<(), String> {
+    let path = ket_lang::resolve_output_file(work_dir, rel)?;
+    ket_lang::verify_canonical_parent_within_root(work_dir, &path)?;
+    fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 impl LocalLensManifest {
@@ -103,10 +109,12 @@ impl LocalLensManifest {
         let mut changes = BTreeMap::new();
         let mut ignores = ProjectIgnores::new(root);
         for rel in paths {
+            ket_core::validate_relative_path(&rel)
+                .map_err(|e| format!("Unsafe lens path {rel}: {e}"))?;
             if ignores.ignored(Path::new(&rel), false)? {
                 continue;
             }
-            let bytes = read_file(&root.join(&rel))?;
+            let bytes = read_file(root, &rel)?;
             if bytes.as_ref().map(digest).as_ref() != self.file_hashes.get(&rel) {
                 changes.insert(rel, bytes);
             }
@@ -146,6 +154,8 @@ fn project(
     for node in graph.nodes.values() {
         if node.kind == NodeKind::Asset {
             let rel = node.file_path.as_ref().unwrap_or(&node.name);
+            ket_core::validate_relative_path(rel)
+                .map_err(|e| format!("Unsafe lens path {rel}: {e}"))?;
             if ignores.ignored(Path::new(rel), false)? {
                 continue;
             }
@@ -162,6 +172,8 @@ fn project(
     for lang in languages {
         for module in registry.get_adapter(lang)?.project(graph)? {
             let rel = module.file_path.unwrap_or(module.file_name);
+            ket_core::validate_relative_path(&rel)
+                .map_err(|e| format!("Unsafe lens path {rel}: {e}"))?;
             if ignores.ignored(Path::new(&rel), false)? {
                 continue;
             }
@@ -201,7 +213,7 @@ pub fn open_human_lens(
     }
     let (manifest, files) = project(registry, graph, work_dir, frontier)?;
     for (rel, bytes) in files {
-        write_file(&work_dir.join(rel), &bytes)?;
+        write_file(work_dir, &rel, &bytes)?;
     }
     manifest.save(work_dir)?;
     Ok(manifest)
@@ -231,11 +243,12 @@ fn reconcile(
     let paths: BTreeSet<_> = old.file_hashes.keys().chain(files.keys()).collect();
     let mut ignores = ProjectIgnores::new(work_dir);
     for rel in paths {
+        ket_core::validate_relative_path(rel)
+            .map_err(|e| format!("Unsafe lens path {rel}: {e}"))?;
         if ignores.ignored(Path::new(rel), false)? {
             continue;
         }
-        let path = work_dir.join(rel);
-        let local = read_file(&path)?;
+        let local = read_file(work_dir, rel)?;
         let remote = files.get(rel);
         if local.as_ref() == remote {
             continue;
@@ -257,9 +270,9 @@ fn reconcile(
         }
         if local_hash.as_ref() == base {
             if let Some(bytes) = remote {
-                write_file(&path, bytes)?;
+                write_file(work_dir, rel, bytes)?;
             } else {
-                fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                remove_file(work_dir, rel)?;
             }
             updated.push(rel.clone());
             continue;
@@ -275,7 +288,7 @@ fn reconcile(
         };
         if let Some(merged) = merge::three_way(registry, lang, decls, &local, remote) {
             if merged != local {
-                write_file(&path, &merged)?;
+                write_file(work_dir, rel, &merged)?;
                 updated.push(rel.clone());
             }
         }

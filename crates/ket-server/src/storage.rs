@@ -42,14 +42,110 @@ pub enum StorageError {
     Remote(String),
 }
 
-/// Validate a single tenant/key identifier segment against path traversal.
+/// Escape character used in SQL `LIKE ... ESCAPE '\'` prefix queries.
+pub const SQL_LIKE_ESCAPE_CHAR: char = '\\';
+
+/// Escape SQL `LIKE` wildcard metacharacters (`\`, `%`, `_`) using `\` so they match literally
+/// with `ESCAPE '\'`.
+pub fn escape_sql_like_literal(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            escaped.push(SQL_LIKE_ESCAPE_CHAR);
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
+
+/// Build an escaped SQL `LIKE` prefix pattern (`<escaped>%`) for use with `ESCAPE '\'`.
+pub fn sql_like_prefix_pattern(prefix: &str) -> String {
+    format!("{}%", escape_sql_like_literal(prefix))
+}
+
+/// Build a SQL `LIKE` predicate clause with explicit `ESCAPE '\'`.
+pub fn sql_like_prefix_clause(column: &str) -> String {
+    format!("{column} LIKE ? ESCAPE '\\'")
+}
+
+/// Evaluate a SQL `LIKE` pattern with an explicit `ESCAPE` character.
+pub fn matches_sql_like(value: &str, pattern: &str, escape: char) -> bool {
+    #[derive(Clone, Copy)]
+    enum Token {
+        AnySeq,
+        AnyOne,
+        Lit(char),
+    }
+    let mut tokens = Vec::new();
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        if c == escape {
+            if let Some(escaped) = chars.next() {
+                tokens.push(Token::Lit(escaped));
+            } else {
+                tokens.push(Token::Lit(c));
+            }
+        } else if c == '%' {
+            if !matches!(tokens.last(), Some(Token::AnySeq)) {
+                tokens.push(Token::AnySeq);
+            }
+        } else if c == '_' {
+            tokens.push(Token::AnyOne);
+        } else {
+            tokens.push(Token::Lit(c));
+        }
+    }
+    let chars_v: Vec<char> = value.chars().collect();
+    let mut dp = vec![false; chars_v.len() + 1];
+    dp[0] = true;
+    for token in tokens {
+        let mut next = vec![false; chars_v.len() + 1];
+        match token {
+            Token::AnySeq => {
+                let mut seen = false;
+                for i in 0..=chars_v.len() {
+                    seen |= dp[i];
+                    next[i] = seen;
+                }
+            }
+            Token::AnyOne => {
+                for i in 0..chars_v.len() {
+                    if dp[i] {
+                        next[i + 1] = true;
+                    }
+                }
+            }
+            Token::Lit(ch) => {
+                for i in 0..chars_v.len() {
+                    if dp[i] && chars_v[i] == ch {
+                        next[i + 1] = true;
+                    }
+                }
+            }
+        }
+        dp = next;
+    }
+    dp[chars_v.len()]
+}
+
+fn object_shard(key: &str) -> String {
+    key[..2.min(key.len())].replace('.', "_")
+}
+
+/// Validate a single tenant/key identifier segment against path traversal,
+/// cross-platform case/trailing-dot collisions, and Windows reserved device names.
 pub fn validate_identifier(value: &str, label: &str) -> Result<(), StorageError> {
     if value.is_empty()
         || value.len() > 128
+        || matches!(value, "." | "..")
         || value.contains("..")
+        || value.starts_with('.')
+        || value.ends_with('.')
+        || value.ends_with(' ')
         || !value
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.'))
+        || ket_core::is_windows_reserved_device_name(value)
     {
         return Err(StorageError::InvalidIdentifier(format!(
             "invalid {label} '{value}'"
@@ -105,7 +201,7 @@ impl LocalFsObjectStore {
     fn object_path(&self, namespace: &str, key: &str) -> Result<PathBuf, StorageError> {
         let (org, repo) = validate_namespace(namespace)?;
         validate_identifier(key, "object key")?;
-        let shard = &key[..2.min(key.len())];
+        let shard = object_shard(key);
         Ok(self
             .root
             .join("namespaces")
@@ -756,6 +852,7 @@ impl MetadataStore for LocalJsonMetadataStore {
     }
 
     fn get_org(&self, org_id: &str) -> Result<Option<OrgRecord>, StorageError> {
+        validate_identifier(org_id, "org")?;
         let _in_proc = self
             .guard
             .lock()
@@ -782,6 +879,8 @@ impl MetadataStore for LocalJsonMetadataStore {
     }
 
     fn get_repo(&self, org: &str, repo: &str) -> Result<Option<RepoRecord>, StorageError> {
+        validate_identifier(org, "org")?;
+        validate_identifier(repo, "repo")?;
         let _in_proc = self
             .guard
             .lock()
@@ -790,6 +889,7 @@ impl MetadataStore for LocalJsonMetadataStore {
     }
 
     fn list_repos(&self, org: &str) -> Result<Vec<RepoRecord>, StorageError> {
+        validate_identifier(org, "org")?;
         let _in_proc = self
             .guard
             .lock()
@@ -821,6 +921,10 @@ impl MetadataStore for LocalJsonMetadataStore {
         if entries.is_empty() {
             return Ok(());
         }
+        for entry in &entries {
+            validate_identifier(&entry.org, "org")?;
+            validate_identifier(&entry.repo, "repo")?;
+        }
         self.mutate_doc(|doc| {
             for entry in entries {
                 let key = format!("{}/{}", entry.org, entry.repo);
@@ -834,6 +938,8 @@ impl MetadataStore for LocalJsonMetadataStore {
     }
 
     fn list_audit_entries(&self, org: &str, repo: &str) -> Result<Vec<AuditIndexEntry>, StorageError> {
+        validate_identifier(org, "org")?;
+        validate_identifier(repo, "repo")?;
         let _in_proc = self
             .guard
             .lock()
@@ -933,6 +1039,10 @@ pub trait SqlTableBackend: Send + Sync + fmt::Debug {
     fn select_row(&self, table: &str, pk: &str) -> Result<Option<String>, StorageError>;
 
     /// List all JSON-serialized rows in `table` whose primary key starts with `pk_prefix`.
+    ///
+    /// SQL implementations MUST escape `\`, `%`, and `_` via [`sql_like_prefix_pattern`]
+    /// and query with `WHERE pk LIKE ? ESCAPE '\'` (see [`sql_like_prefix_clause`]) so
+    /// underscores or percent signs in tenant identifiers never act as wildcards.
     fn select_rows_by_prefix(
         &self,
         table: &str,
@@ -972,13 +1082,14 @@ impl SqlTableBackend for InMemorySqlBackend {
         table: &str,
         pk_prefix: &str,
     ) -> Result<Vec<(String, String)>, StorageError> {
+        let pattern = sql_like_prefix_pattern(pk_prefix);
         let guard = self
             .tables
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         Ok(guard.get(table).map_or_default(|t| {
             t.iter()
-                .filter(|(k, _)| k.starts_with(pk_prefix))
+                .filter(|(k, _)| matches_sql_like(k, &pattern, SQL_LIKE_ESCAPE_CHAR))
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect()
         }))
@@ -1007,6 +1118,7 @@ impl<B: SqlTableBackend> MetadataStore for StructuredSqlMetadataStore<B> {
     }
 
     fn get_org(&self, org_id: &str) -> Result<Option<OrgRecord>, StorageError> {
+        validate_identifier(org_id, "org")?;
         self.backend
             .select_row("orgs", org_id)?
             .map(|raw| serde_json::from_str(&raw).map_err(|e| StorageError::Codec(e.to_string())))
@@ -1032,6 +1144,8 @@ impl<B: SqlTableBackend> MetadataStore for StructuredSqlMetadataStore<B> {
     }
 
     fn get_repo(&self, org: &str, repo: &str) -> Result<Option<RepoRecord>, StorageError> {
+        validate_identifier(org, "org")?;
+        validate_identifier(repo, "repo")?;
         self.backend
             .select_row("repos", &format!("{org}/{repo}"))?
             .map(|raw| serde_json::from_str(&raw).map_err(|e| StorageError::Codec(e.to_string())))
@@ -1039,14 +1153,20 @@ impl<B: SqlTableBackend> MetadataStore for StructuredSqlMetadataStore<B> {
     }
 
     fn list_repos(&self, org: &str) -> Result<Vec<RepoRecord>, StorageError> {
+        validate_identifier(org, "org")?;
         let prefix = format!("{org}/");
-        self.backend
-            .select_rows_by_prefix("repos", &prefix)?
-            .into_iter()
-            .map(|(_, raw)| {
-                serde_json::from_str(&raw).map_err(|e| StorageError::Codec(e.to_string()))
-            })
-            .collect()
+        let mut out = Vec::new();
+        for (pk, raw) in self.backend.select_rows_by_prefix("repos", &prefix)? {
+            if !pk.starts_with(&prefix) {
+                continue;
+            }
+            let record: RepoRecord =
+                serde_json::from_str(&raw).map_err(|e| StorageError::Codec(e.to_string()))?;
+            if record.org == org {
+                out.push(record);
+            }
+        }
+        Ok(out)
     }
 
     fn save_crl(&self, crl: SignedCrl) -> Result<(), StorageError> {
@@ -1063,6 +1183,8 @@ impl<B: SqlTableBackend> MetadataStore for StructuredSqlMetadataStore<B> {
 
     fn append_audit_entries(&self, entries: Vec<AuditIndexEntry>) -> Result<(), StorageError> {
         for entry in entries {
+            validate_identifier(&entry.org, "org")?;
+            validate_identifier(&entry.repo, "repo")?;
             let pk = format!("{}/{}/{:012}", entry.org, entry.repo, entry.index);
             let json =
                 serde_json::to_string(&entry).map_err(|e| StorageError::Codec(e.to_string()))?;
@@ -1072,15 +1194,20 @@ impl<B: SqlTableBackend> MetadataStore for StructuredSqlMetadataStore<B> {
     }
 
     fn list_audit_entries(&self, org: &str, repo: &str) -> Result<Vec<AuditIndexEntry>, StorageError> {
+        validate_identifier(org, "org")?;
+        validate_identifier(repo, "repo")?;
         let prefix = format!("{org}/{repo}/");
-        let mut out: Vec<AuditIndexEntry> = self
-            .backend
-            .select_rows_by_prefix("audit_index", &prefix)?
-            .into_iter()
-            .map(|(_, raw)| {
-                serde_json::from_str(&raw).map_err(|e| StorageError::Codec(e.to_string()))
-            })
-            .collect::<Result<_, _>>()?;
+        let mut out = Vec::new();
+        for (pk, raw) in self.backend.select_rows_by_prefix("audit_index", &prefix)? {
+            if !pk.starts_with(&prefix) {
+                continue;
+            }
+            let entry: AuditIndexEntry =
+                serde_json::from_str(&raw).map_err(|e| StorageError::Codec(e.to_string()))?;
+            if entry.org == org && entry.repo == repo {
+                out.push(entry);
+            }
+        }
         out.sort_by_key(|e| e.index);
         Ok(out)
     }
@@ -1166,4 +1293,226 @@ impl<B: SqlTableBackend> MetadataStore for StructuredSqlMetadataStore<B> {
 /// Compute `SHA-256` hex digest of a raw bearer token for safe storage and lookup.
 pub fn hash_bearer_token(token: &str) -> String {
     hex::encode(Sha256::digest(token.as_bytes()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ket_crypto::CapabilityPolicy;
+
+    #[derive(Debug, Default)]
+    struct UnescapedLikeSqlBackend {
+        tables: Mutex<BTreeMap<String, BTreeMap<String, String>>>,
+    }
+
+    impl SqlTableBackend for UnescapedLikeSqlBackend {
+        fn upsert_row(&self, table: &str, pk: &str, payload_json: &str) -> Result<(), StorageError> {
+            let mut guard = self
+                .tables
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard
+                .entry(table.to_string())
+                .or_default()
+                .insert(pk.to_string(), payload_json.to_string());
+            Ok(())
+        }
+
+        fn select_row(&self, table: &str, pk: &str) -> Result<Option<String>, StorageError> {
+            let guard = self
+                .tables
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Ok(guard.get(table).and_then(|t| t.get(pk)).cloned())
+        }
+
+        fn select_rows_by_prefix(
+            &self,
+            table: &str,
+            pk_prefix: &str,
+        ) -> Result<Vec<(String, String)>, StorageError> {
+            let unescaped_pattern = format!("{pk_prefix}%");
+            let guard = self
+                .tables
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Ok(guard.get(table).map_or_default(|t| {
+                t.iter()
+                    .filter(|(k, _)| matches_sql_like(k, &unescaped_pattern, '\0'))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            }))
+        }
+    }
+
+    fn sample_repo(org: &str, repo: &str) -> RepoRecord {
+        RepoRecord {
+            org: org.to_string(),
+            repo: repo.to_string(),
+            repo_override: RepoCapabilityOverride::default(),
+            head: None,
+            inventory: None,
+            latest_frontier: None,
+            latest_merkle_root: None,
+            audit_tip_hash: None,
+            audit_entry_count: 0,
+            release_trust_roots: vec![],
+            release_attestations: vec![],
+            env_state: PersistedEnvState::default(),
+            github_repository_id: None,
+            created_at: 1,
+        }
+    }
+
+    #[test]
+    fn validate_identifier_blocks_dots_case_trailing_dots_and_windows_devices() {
+        for bad in [
+            "",
+            ".",
+            "..",
+            ".ket",
+            ".git",
+            "acme.",
+            "acme ",
+            "Acme",
+            "ACME",
+            "payMents",
+            "a..b",
+            "con",
+            "prn",
+            "aux",
+            "nul",
+            "nul.txt",
+            "com1",
+            "com9.json",
+            "lpt1",
+            "lpt9.bin",
+            "a/b",
+            "a\\b",
+            "foo::$data",
+            "org%1",
+        ] {
+            assert!(
+                validate_identifier(bad, "id").is_err(),
+                "expected identifier '{bad}' to be rejected"
+            );
+        }
+
+        for good in [
+            "acme",
+            "a_b",
+            "org-1",
+            "blob1.json",
+            "a.json",
+            "console.json",
+            "null.bin",
+        ] {
+            assert!(
+                validate_identifier(good, "id").is_ok(),
+                "expected identifier '{good}' to be accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn local_fs_object_store_handles_short_dotted_key_without_trailing_dot_shard() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalFsObjectStore::open(dir.path()).unwrap();
+        assert!(store.put_object("acme/app", "a.json", b"payload").unwrap());
+        assert_eq!(
+            store.get_object("acme/app", "a.json").unwrap(),
+            Some(b"payload".to_vec())
+        );
+        assert_eq!(
+            store.list_objects("acme/app", "a.").unwrap(),
+            vec!["a.json".to_string()]
+        );
+        assert!(store.put_object("acme/app", ".", b"bad").is_err());
+        assert!(store.put_object("Acme/app", "ok.json", b"bad").is_err());
+        assert!(store.put_object("acme./app", "ok.json", b"bad").is_err());
+        assert!(store.put_object("acme/con", "ok.json", b"bad").is_err());
+    }
+
+    #[test]
+    fn sql_like_escaping_and_prefix_queries_isolate_underscore_and_percent_tenants() {
+        assert_eq!(escape_sql_like_literal(r"a_b%c\d"), r"a\_b\%c\\d");
+        assert_eq!(sql_like_prefix_pattern("a_b/"), r"a\_b/%");
+        assert_eq!(sql_like_prefix_pattern("a%b/"), r"a\%b/%");
+        assert_eq!(sql_like_prefix_clause("pk"), r"pk LIKE ? ESCAPE '\'");
+
+        let underscore_pat = sql_like_prefix_pattern("a_b/");
+        assert!(matches_sql_like("a_b/repo", &underscore_pat, SQL_LIKE_ESCAPE_CHAR));
+        assert!(!matches_sql_like("axb/repo", &underscore_pat, SQL_LIKE_ESCAPE_CHAR));
+
+        let percent_pat = sql_like_prefix_pattern("a%b/");
+        assert!(matches_sql_like("a%b/repo", &percent_pat, SQL_LIKE_ESCAPE_CHAR));
+        assert!(!matches_sql_like("axyzb/repo", &percent_pat, SQL_LIKE_ESCAPE_CHAR));
+
+        let backslash_pat = sql_like_prefix_pattern(r"a\b/");
+        assert!(matches_sql_like(r"a\b/repo", &backslash_pat, SQL_LIKE_ESCAPE_CHAR));
+        assert!(!matches_sql_like("ab/repo", &backslash_pat, SQL_LIKE_ESCAPE_CHAR));
+
+        let in_mem_store = StructuredSqlMetadataStore::new(InMemorySqlBackend::default());
+        let buggy_store = StructuredSqlMetadataStore::new(UnescapedLikeSqlBackend::default());
+
+        for store in [&in_mem_store as &dyn MetadataStore, &buggy_store] {
+            for org in ["a_b", "axb"] {
+                store
+                    .upsert_org(OrgRecord {
+                        org_id: org.to_string(),
+                        display_name: org.to_string(),
+                        policy: OrgCapabilityPolicy::new(org, CapabilityPolicy::operator_full()),
+                        created_at: 1,
+                    })
+                    .unwrap();
+            }
+            store.upsert_repo(sample_repo("a_b", "app_1")).unwrap();
+            store.upsert_repo(sample_repo("a_b", "appx1")).unwrap();
+            store.upsert_repo(sample_repo("axb", "app_1")).unwrap();
+
+            let a_b_repos: Vec<String> = store
+                .list_repos("a_b")
+                .unwrap()
+                .into_iter()
+                .map(|r| r.namespace())
+                .collect();
+            assert_eq!(a_b_repos, vec!["a_b/app_1", "a_b/appx1"]);
+
+            store
+                .append_audit_entries(vec![
+                    AuditIndexEntry {
+                        org: "a_b".into(),
+                        repo: "app_1".into(),
+                        index: 0,
+                        patch_id: "p1".into(),
+                        author: "dev".into(),
+                        entry_hash: "h1".into(),
+                        recorded_at: 1,
+                    },
+                    AuditIndexEntry {
+                        org: "a_b".into(),
+                        repo: "appx1".into(),
+                        index: 0,
+                        patch_id: "p2".into(),
+                        author: "dev".into(),
+                        entry_hash: "h2".into(),
+                        recorded_at: 1,
+                    },
+                    AuditIndexEntry {
+                        org: "axb".into(),
+                        repo: "app_1".into(),
+                        index: 0,
+                        patch_id: "p3".into(),
+                        author: "dev".into(),
+                        entry_hash: "h3".into(),
+                        recorded_at: 1,
+                    },
+                ])
+                .unwrap();
+
+            let entries = store.list_audit_entries("a_b", "app_1").unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].patch_id, "p1");
+        }
+    }
 }

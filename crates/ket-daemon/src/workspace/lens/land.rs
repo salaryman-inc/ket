@@ -3,7 +3,7 @@ use super::{
     LocalLensManifest, NodeKind, SemanticGraph,
 };
 use ket_core::{Assumption, GraphOp, SemanticNode};
-use ket_lang::{asset_node, LanguageBindRequest, LanguageRegistry};
+use ket_lang::{try_asset_node, LanguageBindRequest, LanguageRegistry};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -41,11 +41,11 @@ fn asset_edit(
     rel: &str,
     bytes: &[u8],
     existing: Option<&SemanticNode>,
-) -> Edit {
-    let mut node = asset_node(rel, bytes);
+) -> Result<Edit, String> {
+    let mut node = try_asset_node(rel, bytes)?;
     let op = if let Some(old) = existing {
         if node.body == old.body {
-            return Edit::default();
+            return Ok(Edit::default());
         }
         GraphOp::MutateBody {
             node_id: old.id.clone(),
@@ -59,10 +59,10 @@ fn asset_edit(
         }
         GraphOp::AddNode { node }
     };
-    Edit {
+    Ok(Edit {
         ops: vec![op],
         assumes: vec![],
-    }
+    })
 }
 
 fn plan_file(
@@ -72,6 +72,8 @@ fn plan_file(
     rel: &str,
     bytes: Option<&[u8]>,
 ) -> Result<Edit, String> {
+    ket_core::validate_relative_path(rel)
+        .map_err(|e| format!("Unsafe lens path {rel}: {e}"))?;
     let empty = Hashes::new();
     let nodes = manifest.base_file_nodes.get(rel).unwrap_or(&empty);
     let first = nodes.keys().find_map(|id| graph.get_node(id)).or_else(|| {
@@ -101,7 +103,7 @@ fn plan_file(
             |n| n.kind != NodeKind::Asset,
         )
     }) else {
-        return Ok(asset_edit(graph, rel, bytes, first));
+        return asset_edit(graph, rel, bytes, first);
     };
     let source = std::str::from_utf8(bytes).map_err(|e| format!("{rel}: {e}"))?;
     let script = merge::script(lang, source).ok_or_else(|| format!("Missing script in {rel}"))?;
