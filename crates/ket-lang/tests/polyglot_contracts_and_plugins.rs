@@ -562,7 +562,7 @@ export async function fetchOrderGql(client: any) {
     ]
     .into_iter()
     .collect();
-    let relink = reg.relink_incremental(&mut graph, &touched);
+    let relink = reg.relink_incremental(&mut graph, &touched).unwrap();
     assert!(
         relink.updated_resource_ids.len() >= 4,
         "expected OpenAPI, Prisma, SQL, and GraphQL resources updated: {relink:?}"
@@ -596,7 +596,7 @@ export async function fetchOrderGql(client: any) {
     ]
     .into_iter()
     .collect();
-    reg.relink_incremental(&mut graph, &consumer_ids);
+    reg.relink_incremental(&mut graph, &consumer_ids).unwrap();
     assert!(
         graph.collect_stale_assumption_conflicts(&[]).is_empty(),
         "updating consumers must clear all stale schema assumption conflicts"
@@ -748,4 +748,389 @@ fn openapi_extractors_and_linker_handle_multibyte_utf8_across_window_boundaries(
         "expected Python handler Implements edge: {:?}",
         py_handler.edges
     );
+}
+
+#[derive(Debug)]
+struct RawSilentFailAdapter;
+
+impl LanguageAdapter for RawSilentFailAdapter {
+    #[allow(clippy::unnecessary_literal_bound)]
+    fn id(&self) -> &str {
+        "rawfail"
+    }
+    fn extensions(&self) -> Vec<&str> {
+        vec![".rf"]
+    }
+    fn ingest(&self, _source_dir: &Path) -> Result<ket_lang::LanguageIngestOutput, String> {
+        unreachable!()
+    }
+    fn bind_edit(
+        &self,
+        _graph: &ket_core::SemanticGraph,
+        _input: &LanguageBindRequest,
+    ) -> Result<ket_lang::LanguageBindResult, String> {
+        unreachable!()
+    }
+    fn project(
+        &self,
+        _graph: &ket_core::SemanticGraph,
+    ) -> Result<Vec<ket_core::ProjectedModule>, String> {
+        Ok(vec![])
+    }
+    fn export_to_dir(
+        &self,
+        _graph: &ket_core::SemanticGraph,
+        _out_dir: &Path,
+    ) -> Result<Vec<String>, String> {
+        Ok(vec![])
+    }
+    fn verify(
+        &self,
+        _graph: &ket_core::SemanticGraph,
+        _witnesses: &[Witness],
+    ) -> Result<ket_core::VerificationResult, String> {
+        Ok(ket_core::VerificationResult {
+            ok: false,
+            type_errors: vec![],
+            witness_results: vec![],
+            timings: ket_core::VerificationTimings::default(),
+            sandbox: None,
+        })
+    }
+}
+
+#[test]
+fn plugin_ok_false_without_diagnostics_missing_adapters_and_extract_resources_fail_closed() {
+    use ket_core::{Contract, SemanticGraph, SemanticNode};
+    use ket_lang::{
+        cache::{
+            verifier_fingerprint_for_adapter, CachedVerificationPayload, DeterminismTier,
+            VerificationCache, VerificationCacheConfig,
+        },
+        LanguageRegistry, PolyglotResourceLinkResult, WarmVerificationPool,
+    };
+    use std::sync::Arc;
+
+    let plugin_dir = tempfile::tempdir().unwrap();
+    let silent_fail_plugin = SAMPLE_TOY_PLUGIN_PY.replace(
+        "\"ok\": len(type_errors) == 0 and all(r[\"passed\"] for r in w_results),",
+        "\"ok\": False,",
+    );
+    let silent_path = plugin_dir.path().join("silent_fail.py");
+    fs::write(&silent_path, &silent_fail_plugin).unwrap();
+    let silent_pin = ExternalLanguagePluginPin {
+        id: "toy".to_string(),
+        extensions: vec![".toy".to_string()],
+        entry_path: silent_path.to_string_lossy().into_owned(),
+        expected_sha512: sha512_file(&silent_path),
+    };
+
+    let mut reg = create_default_language_registry();
+    reg.register_external_plugin(silent_pin, SandboxPolicy::default())
+        .unwrap();
+
+    let repo_dir = tempfile::tempdir().unwrap();
+    fs::write(
+        repo_dir.path().join("app.toy"),
+        "fn ping(x: int) -> int { @route(\"/ping\") return x; }\n",
+    )
+    .unwrap();
+    let ingested = reg.ingest_polyglot_repo(repo_dir.path()).unwrap();
+    assert!(
+        ingested.graph.get_node("http_route_toy_ping").is_some(),
+        "expected toy plugin resource extracted during ingest"
+    );
+
+    let cold = reg.verify_polyglot_graph(&ingested.graph, &[]).unwrap();
+    assert!(!cold.ok, "cold verify must preserve explicit plugin ok: false");
+    assert!(
+        !cold.type_errors.is_empty(),
+        "cold verify must synthesize diagnostic when plugin returns ok: false without errors"
+    );
+
+    let pool = WarmVerificationPool::new();
+    let warm = reg
+        .verify_polyglot_graph_warm(&pool, "toy-silent", &ingested.graph, &[])
+        .unwrap();
+    assert!(!warm.ok, "warm verify must preserve explicit plugin ok: false");
+    assert!(!warm.type_errors.is_empty());
+
+    let cache = VerificationCache::in_memory(VerificationCacheConfig::default());
+    let cached_miss = reg
+        .verify_polyglot_graph_cached(
+            &pool,
+            "toy-cached",
+            None,
+            false,
+            &ingested.graph,
+            &[],
+            &cache,
+        )
+        .unwrap();
+    assert!(!cached_miss.ok, "cached miss must preserve ok: false");
+    assert_eq!(cached_miss.timings.cache_misses, 1);
+
+    let cached_hit = reg
+        .verify_polyglot_graph_cached(
+            &pool,
+            "toy-cached",
+            None,
+            false,
+            &ingested.graph,
+            &[],
+            &cache,
+        )
+        .unwrap();
+    assert!(
+        !cached_hit.ok,
+        "cached HIT must preserve ok: false and never turn failure into pass"
+    );
+    assert_eq!(cached_hit.timings.cache_hits, 1);
+    assert!(!cached_hit.type_errors.is_empty());
+
+    let raw_node = SemanticNode {
+        id: "rf_fn".into(),
+        module: "m".into(),
+        kind: NodeKind::Function,
+        name: "f".into(),
+        language: "rawfail".into(),
+        file_path: Some("m.rf".into()),
+        directive: None,
+        order_rank: None,
+        leading_trivia: None,
+        previous_names: vec![],
+        exported: true,
+        is_default_export: false,
+        contract: Contract {
+            signature: "fn f()".into(),
+            behavior_tags: vec![],
+            signature_spans: vec![],
+        },
+        body: "fn f() {}".into(),
+        edges: vec![],
+        external_imports: vec![],
+        symbol_spans: vec![],
+        span_indexed: false,
+        assumptions: vec![],
+    };
+    let raw_graph = SemanticGraph::new([raw_node]);
+    let mut raw_reg = LanguageRegistry::new();
+    raw_reg.register_lazy("rawfail", &[".rf"], || Arc::new(RawSilentFailAdapter));
+    let raw_cold = raw_reg.verify_polyglot_graph(&raw_graph, &[]).unwrap();
+    assert!(!raw_cold.ok && !raw_cold.type_errors.is_empty());
+    let raw_warm = raw_reg
+        .verify_polyglot_graph_warm(&pool, "raw", &raw_graph, &[])
+        .unwrap();
+    assert!(!raw_warm.ok && !raw_warm.type_errors.is_empty());
+    let raw_cache = VerificationCache::in_memory(VerificationCacheConfig::default());
+    let raw_c1 = raw_reg
+        .verify_polyglot_graph_cached(&pool, "raw-c", None, false, &raw_graph, &[], &raw_cache)
+        .unwrap();
+    let raw_c2 = raw_reg
+        .verify_polyglot_graph_cached(&pool, "raw-c", None, false, &raw_graph, &[], &raw_cache)
+        .unwrap();
+    assert!(!raw_c1.ok && !raw_c2.ok && raw_c2.timings.cache_hits == 1);
+
+    let raw_cache_pre = VerificationCache::in_memory(VerificationCacheConfig::default());
+    let raw_adapter = raw_reg.get_adapter("rawfail").unwrap();
+    let (sub_digest, _) =
+        ket_lang::cache::full_language_subgraph_digest(&raw_graph, "rawfail", &["rawfail"]);
+    let pre_key = ket_lang::VerificationCacheKey {
+        verifier_fingerprint: verifier_fingerprint_for_adapter(
+            "adapter",
+            raw_adapter.as_ref(),
+            &raw_graph,
+            DeterminismTier::DeterministicUnit,
+            None,
+        ),
+        witness_or_suite_hash: ket_lang::cache::hash_witness_batch("rawfail", &[]),
+        transitive_subgraph_digest: sub_digest,
+        config_and_asset_digest: ket_lang::cache::config_and_asset_digest(&raw_graph, &[], None),
+    };
+    raw_cache_pre.put(
+        &pre_key,
+        DeterminismTier::DeterministicUnit,
+        CachedVerificationPayload::FullVerification {
+            ok: false,
+            type_errors: vec![],
+            witness_results: vec![],
+            sandbox: None,
+        },
+    );
+    let raw_pre_hit = raw_reg
+        .verify_polyglot_graph_cached(&pool, "raw-pre", None, false, &raw_graph, &[], &raw_cache_pre)
+        .unwrap();
+    assert!(
+        !raw_pre_hit.ok && !raw_pre_hit.type_errors.is_empty(),
+        "cached FullVerification {{ ok: false, type_errors: [] }} must fail closed: {raw_pre_hit:?}"
+    );
+
+    let mut zig_node = raw_graph.get_node("rf_fn").unwrap().clone();
+    zig_node.id = "zig_fn".into();
+    zig_node.language = "zig".into();
+    zig_node.file_path = Some("main.zig".into());
+    let missing_graph = SemanticGraph::new([zig_node]);
+
+    let default_reg = create_default_language_registry();
+    let m_cold = default_reg
+        .verify_polyglot_graph(&missing_graph, &[])
+        .unwrap();
+    assert!(
+        !m_cold.ok && m_cold.type_errors.iter().any(|e| e.contains("zig")),
+        "cold verify must fail closed on missing adapter: {m_cold:?}"
+    );
+    let m_warm = default_reg
+        .verify_polyglot_graph_warm(&pool, "missing", &missing_graph, &[])
+        .unwrap();
+    assert!(
+        !m_warm.ok && m_warm.type_errors.iter().any(|e| e.contains("zig")),
+        "warm verify must fail closed on missing adapter: {m_warm:?}"
+    );
+    let m_cache = VerificationCache::in_memory(VerificationCacheConfig::default());
+    let m_cached = default_reg
+        .verify_polyglot_graph_cached(
+            &pool,
+            "missing-c",
+            None,
+            false,
+            &missing_graph,
+            &[],
+            &m_cache,
+        )
+        .unwrap();
+    assert!(
+        !m_cached.ok && m_cached.type_errors.iter().any(|e| e.contains("zig")),
+        "cached verify must fail closed on missing adapter: {m_cached:?}"
+    );
+
+    let mut graph_with_res = ingested.graph.clone();
+    assert!(graph_with_res.get_node("http_route_toy_ping").is_some());
+    fs::write(&silent_path, format!("{silent_fail_plugin}\n# corrupted\n")).unwrap();
+    let touched: BTreeSet<String> = graph_with_res
+        .nodes
+        .values()
+        .take(1)
+        .map(|n| n.id.clone())
+        .collect();
+    let relink_err = reg
+        .relink_incremental(&mut graph_with_res, &touched)
+        .expect_err("extract_resources failure must abort relink_incremental with Err");
+    assert!(
+        relink_err.contains("SHA-512 mismatch"),
+        "unexpected error: {relink_err}"
+    );
+    assert!(
+        graph_with_res.get_node("http_route_toy_ping").is_some(),
+        "failed extract_resources must NEVER delete existing polyglot resources!"
+    );
+
+    let rpc_err_plugin = SAMPLE_TOY_PLUGIN_PY.replace(
+        "if method == \"plugin/extract_resources\":",
+        "if method == \"plugin/extract_resources\":\n        raise RuntimeError(\"db schema offline\")\n    if False:",
+    );
+    let rpc_err_path = plugin_dir.path().join("rpc_err_plugin.py");
+    fs::write(&rpc_err_path, &rpc_err_plugin).unwrap();
+    let rpc_err_pin = ExternalLanguagePluginPin {
+        id: "toy".to_string(),
+        extensions: vec![".toy".to_string()],
+        entry_path: rpc_err_path.to_string_lossy().into_owned(),
+        expected_sha512: sha512_file(&rpc_err_path),
+    };
+    let mut rpc_err_reg = create_default_language_registry();
+    rpc_err_reg
+        .register_external_plugin(rpc_err_pin, SandboxPolicy::default())
+        .unwrap();
+    let mut graph_res_copy = ingested.graph.clone();
+    let err2 = rpc_err_reg
+        .relink_incremental(&mut graph_res_copy, &touched)
+        .expect_err("RPC error in plugin/extract_resources must abort relink_incremental");
+    assert!(err2.contains("db schema offline"), "{err2}");
+    assert!(
+        graph_res_copy.get_node("http_route_toy_ping").is_some(),
+        "RPC error must preserve existing resources"
+    );
+
+    let p1_path = plugin_dir.path().join("v1.py");
+    let p2_path = plugin_dir.path().join("v2.py");
+    fs::write(&p1_path, SAMPLE_TOY_PLUGIN_PY).unwrap();
+    fs::write(&p2_path, format!("{SAMPLE_TOY_PLUGIN_PY}\n# v2\n")).unwrap();
+    let pin_v1 = ExternalLanguagePluginPin {
+        id: "toy".into(),
+        extensions: vec![".toy".into()],
+        entry_path: p1_path.to_string_lossy().into_owned(),
+        expected_sha512: sha512_file(&p1_path),
+    };
+    let pin_v2 = ExternalLanguagePluginPin {
+        id: "toy".into(),
+        extensions: vec![".toy".into()],
+        entry_path: p2_path.to_string_lossy().into_owned(),
+        expected_sha512: sha512_file(&p2_path),
+    };
+    let a_v1 = ExternalPluginAdapter::new(pin_v1.clone(), SandboxPolicy::default()).unwrap();
+    let a_v2 = ExternalPluginAdapter::new(pin_v2.clone(), SandboxPolicy::default()).unwrap();
+    let a_rt_a = ExternalPluginAdapter::new(pin_v1.clone(), SandboxPolicy::default())
+        .unwrap()
+        .with_runtime("python3", vec!["-I".into()]);
+    let a_rt_b = ExternalPluginAdapter::new(pin_v1.clone(), SandboxPolicy::default())
+        .unwrap()
+        .with_runtime("python3", vec!["-I".into(), "-O".into()]);
+    let a_rt_c = ExternalPluginAdapter::new(pin_v1, SandboxPolicy::default())
+        .unwrap()
+        .with_runtime("node", vec![]);
+
+    let tier = DeterminismTier::DeterministicUnit;
+    let fp_v1 = verifier_fingerprint_for_adapter("adapter", &a_v1, &ingested.graph, tier, None);
+    let fp_v2 = verifier_fingerprint_for_adapter("adapter", &a_v2, &ingested.graph, tier, None);
+    let fp_rt_a = verifier_fingerprint_for_adapter("adapter", &a_rt_a, &ingested.graph, tier, None);
+    let fp_rt_b = verifier_fingerprint_for_adapter("adapter", &a_rt_b, &ingested.graph, tier, None);
+    let fp_rt_c = verifier_fingerprint_for_adapter("adapter", &a_rt_c, &ingested.graph, tier, None);
+    assert_ne!(fp_v1, fp_v2, "different plugin SHA-512 must produce distinct fingerprint");
+    assert_ne!(fp_rt_a, fp_rt_b, "different runtime args must produce distinct fingerprint");
+    assert_ne!(fp_rt_a, fp_rt_c, "different runtime executable must produce distinct fingerprint");
+
+    let mut reg_v1 = create_default_language_registry();
+    reg_v1
+        .register_external_plugin(
+            ExternalLanguagePluginPin {
+                id: "toy".into(),
+                extensions: vec![".toy".into()],
+                entry_path: p1_path.to_string_lossy().into_owned(),
+                expected_sha512: sha512_file(&p1_path),
+            },
+            SandboxPolicy::default(),
+        )
+        .unwrap();
+    let mut reg_v2 = create_default_language_registry();
+    reg_v2
+        .register_external_plugin(pin_v2, SandboxPolicy::default())
+        .unwrap();
+    let shared_cache = VerificationCache::in_memory(VerificationCacheConfig::default());
+    let r_v1 = reg_v1
+        .verify_polyglot_graph_cached(
+            &pool,
+            "plug-upgrade",
+            None,
+            false,
+            &ingested.graph,
+            &[],
+            &shared_cache,
+        )
+        .unwrap();
+    assert!(r_v1.ok && r_v1.timings.cache_misses == 1);
+    let r_v2 = reg_v2
+        .verify_polyglot_graph_cached(
+            &pool,
+            "plug-upgrade",
+            None,
+            false,
+            &ingested.graph,
+            &[],
+            &shared_cache,
+        )
+        .unwrap();
+    assert!(
+        r_v2.ok && r_v2.timings.cache_misses == 1 && r_v2.timings.cache_hits == 0,
+        "upgrading plugin digest must miss cache: {r_v2:?}"
+    );
+    let _ = PolyglotResourceLinkResult::default();
 }

@@ -1055,8 +1055,7 @@ fn probe_cache_key_if_eligible(
     let cache = cache?;
     if is_loop2_background
         || !probe.allow_cache
-        || policy.unsafe_allow_unsandboxed
-        || policy.allow_network
+        || !crate::cache::sandbox_policy_is_cacheable(policy)
     {
         cache.record_bypass();
         return None;

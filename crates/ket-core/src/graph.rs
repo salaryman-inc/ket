@@ -1340,12 +1340,27 @@ impl SemanticGraph {
     /// Compute the verification cone for `seeds` relative to an optional `base` graph:
     /// reverse dependents in both `self` and `base`, remaining siblings of deleted nodes,
     /// and the full forward transitive dependency closure in `self`.
+    ///
+    /// When any seed is a `NodeKind::Asset` (e.g., compiler config, manifest, lockfile, or
+    /// ambient declaration file), includes all non-asset nodes in `self` so downstream callers
+    /// cannot collapse an asset-only edit to an empty source cone.
     pub fn verification_cone(
         &self,
         base: Option<&Self>,
         seeds: &BTreeSet<NodeId>,
     ) -> BTreeSet<NodeId> {
         let mut affected = self.dirty_cone(seeds);
+        let mut touches_asset = false;
+        for id in seeds {
+            if self.get_node(id).is_some_and(|n| n.kind == NodeKind::Asset)
+                || base
+                    .and_then(|prev| prev.get_node(id))
+                    .is_some_and(|n| n.kind == NodeKind::Asset)
+            {
+                touches_asset = true;
+                break;
+            }
+        }
         if let Some(prev) = base {
             for id in prev.dirty_cone(seeds) {
                 affected.insert(id.clone());
@@ -1357,6 +1372,13 @@ impl SemanticGraph {
                             }
                         }
                     }
+                }
+            }
+        }
+        if touches_asset {
+            for node in self.nodes.values() {
+                if node.kind != NodeKind::Asset {
+                    affected.insert(node.id.clone());
                 }
             }
         }
@@ -1926,5 +1948,104 @@ impl SemanticGraph {
         }
 
         result
+    }
+}
+
+#[cfg(test)]
+mod verification_cone_tests {
+    use super::*;
+    use crate::{Contract, SemanticNode};
+
+    fn code_node(id: &str, module: &str, name: &str) -> SemanticNode {
+        SemanticNode {
+            id: id.into(),
+            module: module.into(),
+            kind: NodeKind::Function,
+            name: name.into(),
+            language: "ts".into(),
+            file_path: Some(format!("{module}.ts")),
+            directive: None,
+            order_rank: None,
+            leading_trivia: None,
+            previous_names: vec![],
+            exported: true,
+            is_default_export: false,
+            contract: Contract {
+                signature: format!("export function {name}()"),
+                behavior_tags: vec![],
+                signature_spans: vec![],
+            },
+            body: format!("export function {name}() {{ return 1; }}"),
+            edges: vec![],
+            external_imports: vec![],
+            symbol_spans: vec![],
+            span_indexed: true,
+            assumptions: vec![],
+        }
+    }
+
+    fn asset_node(id: &str, path: &str, body: &str) -> SemanticNode {
+        SemanticNode {
+            id: id.into(),
+            module: "__assets__".into(),
+            kind: NodeKind::Asset,
+            name: path.into(),
+            language: "asset".into(),
+            file_path: Some(path.into()),
+            directive: None,
+            order_rank: None,
+            leading_trivia: None,
+            previous_names: vec![],
+            exported: false,
+            is_default_export: false,
+            contract: Contract {
+                signature: path.into(),
+                behavior_tags: vec![],
+                signature_spans: vec![],
+            },
+            body: body.into(),
+            edges: vec![],
+            external_imports: vec![],
+            symbol_spans: vec![],
+            span_indexed: false,
+            assumptions: vec![],
+        }
+    }
+
+    #[test]
+    fn verification_cone_expands_to_all_code_nodes_when_asset_seed_changes() {
+        let a = code_node("fn_a", "a", "a");
+        let b = code_node("fn_b", "b", "b");
+        let cfg1 = asset_node("asset_tsconfig", "tsconfig.json", r#"{"compilerOptions":{}}"#);
+        let cfg2 = asset_node(
+            "asset_tsconfig",
+            "tsconfig.json",
+            r#"{"compilerOptions":{"strict":true}}"#,
+        );
+
+        let base = SemanticGraph::new([a.clone(), b.clone(), cfg1]);
+        let next = SemanticGraph::new([a.clone(), b.clone(), cfg2]);
+
+        let code_only_seeds: BTreeSet<NodeId> = std::iter::once("fn_a".to_string()).collect();
+        let narrow = next.verification_cone(Some(&base), &code_only_seeds);
+        assert!(narrow.contains("fn_a"));
+        assert!(
+            !narrow.contains("fn_b"),
+            "unrelated code node should remain outside a pure code-node cone"
+        );
+
+        let asset_seeds: BTreeSet<NodeId> = std::iter::once("asset_tsconfig".to_string()).collect();
+        let widened = next.verification_cone(Some(&base), &asset_seeds);
+        assert!(
+            widened.contains("fn_a") && widened.contains("fn_b"),
+            "asset edit must include all non-asset nodes in verification_cone: {widened:?}"
+        );
+
+        let deleted_asset_graph = SemanticGraph::new([a, b]);
+        let deleted_cone = deleted_asset_graph.verification_cone(Some(&base), &asset_seeds);
+        assert!(
+            deleted_cone.contains("fn_a") && deleted_cone.contains("fn_b"),
+            "deleted asset must include all non-asset nodes: {deleted_cone:?}"
+        );
     }
 }

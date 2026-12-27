@@ -949,3 +949,148 @@ fn cache_eviction_corruption_deletion_fsck_and_native_sync_isolation() {
         "native sync must never push .ket/cache"
     );
 }
+
+#[test]
+fn config_only_asset_change_never_collides_across_different_clean_graphs() {
+    let dir_a = tempfile::tempdir().unwrap();
+    fs::write(
+        dir_a.path().join("mod_a.py"),
+        "def ok_fn(x: int) -> int:\n    return x + 1\n",
+    )
+    .unwrap();
+    fs::write(
+        dir_a.path().join("pyproject.toml"),
+        "[project]\nname = \"shared\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+
+    let dir_b = tempfile::tempdir().unwrap();
+    fs::write(
+        dir_b.path().join("mod_b.py"),
+        "def bad_fn(x: int) -> int:\n    return x + \n",
+    )
+    .unwrap();
+    fs::write(
+        dir_b.path().join("pyproject.toml"),
+        "[project]\nname = \"shared\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+
+    let reg = ket_lang::create_default_language_registry();
+    let base_a = reg.ingest_polyglot_repo(dir_a.path()).unwrap().graph;
+    let base_b = reg.ingest_polyglot_repo(dir_b.path()).unwrap().graph;
+
+    let edit_cfg = |base: &SemanticGraph| {
+        let mut g = base.clone();
+        let mut cfg = g
+            .find_by_module_and_name("__assets__", "pyproject.toml")
+            .unwrap()
+            .clone();
+        cfg.body = "[project]\nname = \"shared\"\nversion = \"0.2.0\"\n".into();
+        g.upsert_node(cfg);
+        g
+    };
+    let cand_a = edit_cfg(&base_a);
+    let cand_b = edit_cfg(&base_b);
+
+    let pool = ket_lang::WarmVerificationPool::new();
+    let shared_cache = ket_lang::VerificationCache::in_memory(VerificationCacheConfig::default());
+
+    let res_a = reg
+        .verify_polyglot_graph_cached(
+            &pool,
+            "cfg-a",
+            Some(&base_a),
+            true,
+            &cand_a,
+            &[],
+            &shared_cache,
+        )
+        .unwrap();
+    assert!(res_a.ok, "graph A should pass: {res_a:?}");
+
+    let res_b = reg
+        .verify_polyglot_graph_cached(
+            &pool,
+            "cfg-b",
+            Some(&base_b),
+            true,
+            &cand_b,
+            &[],
+            &shared_cache,
+        )
+        .unwrap();
+    assert!(
+        !res_b.ok && res_b.timings.cache_hits == 0,
+        "graph B with identical config-only edit must NEVER hit graph A's cached pass: {res_b:?}"
+    );
+}
+
+#[test]
+fn network_cache_exclusion_relies_on_sandbox_policy_and_not_substring_heuristics() {
+    let dir = make_py_repo();
+    let ws = KetWorkspaceServer::new(dir.path(), None, McpProfile::Full).unwrap();
+    let tax_id = ws
+        .repo
+        .graph
+        .find_by_module_and_name("pricing", "compute_tax")
+        .unwrap()
+        .id
+        .clone();
+
+    let literal_wit = Witness {
+        id: "w_literal_fetch".into(),
+        description: "contains string fetch( without network effect".into(),
+        target_nodes: vec![tax_id.clone()],
+        code: "assert 'fetch(' in 'call fetch()' and compute_tax(100) == 10".into(),
+    };
+    let r1 = ws.verify_graph(&ws.repo.graph, std::slice::from_ref(&literal_wit));
+    assert!(r1.ok, "{r1:?}");
+    let r2 = ws.verify_graph(&ws.repo.graph, std::slice::from_ref(&literal_wit));
+    assert!(
+        r2.ok && r2.timings.cache_hits >= 2 && r2.timings.cache_misses == 0,
+        "sandboxed witness with literal 'fetch(' must cache: {r2:?}"
+    );
+
+    let plain_wit = Witness {
+        id: "w_plain_allow_net".into(),
+        description: "plain witness".into(),
+        target_nodes: vec![tax_id],
+        code: "assert compute_tax(100) == 10".into(),
+    };
+    let allow_net_policy = SandboxPolicy::default().with_allow_network(true);
+    let pool = ket_lang::WarmVerificationPool::new();
+    let bypasses_before = ws.verification_cache.stats().bypassed_non_deterministic;
+    let rn1 = ws
+        .registry
+        .verify_polyglot_graph_cached_with_sandbox(
+            &pool,
+            "net-pol",
+            None,
+            false,
+            &ws.repo.graph,
+            std::slice::from_ref(&plain_wit),
+            &ws.verification_cache,
+            &allow_net_policy,
+        )
+        .unwrap();
+    assert!(rn1.ok, "{rn1:?}");
+    let rn2 = ws
+        .registry
+        .verify_polyglot_graph_cached_with_sandbox(
+            &pool,
+            "net-pol",
+            None,
+            false,
+            &ws.repo.graph,
+            std::slice::from_ref(&plain_wit),
+            &ws.verification_cache,
+            &allow_net_policy,
+        )
+        .unwrap();
+    assert!(rn2.ok, "{rn2:?}");
+    assert!(
+        ws.verification_cache.stats().bypassed_non_deterministic >= bypasses_before + 2,
+        "allow_network=true policy must bypass witness cache on every run"
+    );
+}

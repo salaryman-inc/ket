@@ -1009,6 +1009,7 @@ version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "hex",
+ "hmac",
  "ignore",
  "junction",
  "ket-core",
@@ -1018,6 +1019,7 @@ dependencies = [
  "oxc_span",
  "proc-macro2",
  "quote",
+ "rand_core",
  "serde",
  "serde_json",
  "sha2",
