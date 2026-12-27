@@ -169,14 +169,27 @@ try {
         throw "Checksum entry for $archiveName not found or malformed in SHA512SUMS."
     }
 
-    $actualSha = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA512).Hash.ToLowerInvariant()
+    $sha512 = [System.Security.Cryptography.SHA512]::Create()
+    try {
+        $stream = [System.IO.File]::OpenRead($archivePath)
+        try {
+            $hashBytes = $sha512.ComputeHash($stream)
+        } finally {
+            $stream.Dispose()
+        }
+    } finally {
+        $sha512.Dispose()
+    }
+    $actualSha = ([System.BitConverter]::ToString($hashBytes)).Replace("-", "").ToLowerInvariant()
     if ($actualSha -ne $expectedSha) {
         throw "SHA-512 verification FAILED for $archiveName (expected $expectedSha, got $actualSha)."
     }
     Write-Host "Verified SHA-512 checksum for $archiveName"
 
     $extractDir = Join-Path $tmpDir "extract"
-    Expand-Archive -LiteralPath $archivePath -DestinationPath $extractDir -Force
+    New-Item -ItemType Directory -Force -Path $extractDir | Out-Null
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [System.IO.Compression.ZipFile]::ExtractToDirectory($archivePath, $extractDir)
 
     $extractedBin = Join-Path $extractDir "ket.exe"
     if (-not (Test-Path -LiteralPath $extractedBin -PathType Leaf)) {

@@ -178,8 +178,8 @@ fn cargo_binstall_and_homebrew_templates_match_release_layout() {
         "$InstallDir",
         "LOCALAPPDATA",
         "SHA512SUMS",
-        "Get-FileHash",
-        "-Algorithm SHA512",
+        "System.Security.Cryptography.SHA512",
+        "ZipFile",
     ] {
         assert!(
             install_ps1.contains(expected),
@@ -232,8 +232,8 @@ fn windows_installer_verifies_sha512_and_rejects_tampering() {
         .arg("-NoProfile")
         .arg("-Command")
         .arg(format!(
-            "Compress-Archive -Path '{}' -DestinationPath '{}' -Force",
-            stage.join("ket.exe").display(),
+            "Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::CreateFromDirectory('{}', '{}')",
+            stage.display(),
             archive_path.display()
         ))
         .output()

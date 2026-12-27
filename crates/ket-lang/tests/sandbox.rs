@@ -260,7 +260,7 @@ fn sandbox_terminates_memory_bomb_cleanly() {
     let script = work.path().join("mem_bomb.py");
     fs::write(
         &script,
-        "chunks = []\nfor _ in range(32):\n    chunks.append(bytearray(16 * 1024 * 1024))\nprint(len(chunks))\n",
+        "import time\nchunks = []\nfor _ in range(32):\n    chunks.append(bytearray(b'x') * (16 * 1024 * 1024))\n    time.sleep(0.01)\nprint(len(chunks))\n",
     )
     .unwrap();
     let script_str = script.to_string_lossy().to_string();
