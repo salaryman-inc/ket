@@ -678,7 +678,6 @@ mod tests {
         assert_eq!(backend.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
         let store = StructuredSqlMetadataStore::new(backend);
 
-        // Tenant LIKE escaping: `acme_prod` must not match `acmeXprod`!
         let org_a = OrgRecord {
             org_id: "acme_prod".to_string(),
             display_name: "Acme Underscore".to_string(),
@@ -699,7 +698,6 @@ mod tests {
         assert_eq!(store.list_repos("acme_prod").unwrap().len(), 1);
         assert_eq!(store.list_repos("acmexprod").unwrap().len(), 1);
 
-        // Atomic CAS commit + conflict detection.
         let mut r1 = store.get_repo("acme_prod", "app").unwrap().unwrap();
         r1.latest_frontier = Some("F1".to_string());
         let committed = store
@@ -720,7 +718,6 @@ mod tests {
             .unwrap();
         assert_eq!(committed.version, 1);
 
-        // Stale CAS version must fail closed with Conflict and leave audit entries untouched.
         let err = store
             .commit_sync_atomic(SyncCommit {
                 expected_version: 0,
@@ -740,7 +737,6 @@ mod tests {
         assert!(matches!(err, StorageError::Conflict(_)));
         assert_eq!(store.list_audit_entries("acme_prod", "app").unwrap().len(), 1);
 
-        // Reopen from disk to confirm WAL persistence across restarts.
         drop(store);
         let reopened = open_metadata_store_from_url(&format!("sqlite://{}", db_path.display())).unwrap();
         let loaded = reopened.get_repo("acme_prod", "app").unwrap().unwrap();

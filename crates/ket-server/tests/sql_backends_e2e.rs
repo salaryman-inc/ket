@@ -123,7 +123,6 @@ fn run_two_replica_conformance(
     ws_a.persist_all().unwrap();
     ws_b.persist_all().unwrap();
 
-    // Create org & repo via Replica A.
     let baseline = CapabilityPolicy {
         can_sync_remote: true,
         ..CapabilityPolicy::default()
@@ -146,7 +145,6 @@ fn run_two_replica_conformance(
         .unwrap();
     assert_eq!(r.status().as_u16(), 201);
 
-    // Replica B immediately sees the repo via GET /v1/orgs/acme/repos!
     let mut list_resp = agent
         .get(&format!("{}/v1/orgs/acme/repos", srv_b.addr))
         .header("Authorization", &format!("Bearer {admin}"))
@@ -157,7 +155,6 @@ fn run_two_replica_conformance(
     assert_eq!(list_json["repos"].as_array().unwrap().len(), 1);
     assert_eq!(list_json["repos"][0]["repo"], "core");
 
-    // Enroll Alice on Replica A and Bob on Replica B.
     for (srv_addr, kp) in [(&srv_a.addr, &key_a), (&srv_b.addr, &key_b)] {
         let r = agent
             .post(&format!("{srv_addr}/v1/repos/acme/core/actors"))
@@ -171,7 +168,6 @@ fn run_two_replica_conformance(
         assert_eq!(r.status().as_u16(), 200);
     }
 
-    // Issue token for Alice on Replica A and for Bob on Replica B.
     let mut tok_a_resp = agent
         .post(&format!("{}/v1/repos/acme/core/tokens", srv_a.addr))
         .header("Authorization", &format!("Bearer {admin}"))
@@ -196,7 +192,6 @@ fn run_two_replica_conformance(
         .unwrap()
         .to_string();
 
-    // Alice pushes F1 to Replica A; Bob pulls F1 from Replica B!
     land_fn_edit(&mut ws_a, &key_a, "price", 42);
     let url_a = format!("{}/v1/repos/acme/core", srv_a.addr);
     let url_b = format!("{}/v1/repos/acme/core", srv_b.addr);
@@ -207,7 +202,6 @@ fn run_two_replica_conformance(
     assert_eq!(pull1.frontier, "F1");
     assert_eq!(ws_a.repo.graph.merkle_root_hex(), ws_b.repo.graph.merkle_root_hex());
 
-    // Bob lands tax=88 and pushes to Replica B; Alice syncs against Replica A and converges!
     land_fn_edit(&mut ws_b, &key_b, "tax", 88);
     let push2 = remote::push_url(&ws_b, &url_b, Some(&RemoteAuth::bearer(&tok_b))).unwrap();
     assert_eq!(push2.frontier, "F2");
@@ -215,7 +209,6 @@ fn run_two_replica_conformance(
     assert_eq!(pull2.frontier, "F2");
     assert!(ws_a.repo.graph.get_node("fn_lib_tax").unwrap().body.contains("88"));
 
-    // Revoke Alice's token on Replica B -> Replica A MUST immediately reject Alice's token!
     let rev = agent
         .delete(&format!("{}/v1/repos/acme/core/tokens/{tok_a_id}", srv_b.addr))
         .header("Authorization", &format!("Bearer {admin}"))
@@ -230,7 +223,6 @@ fn run_two_replica_conformance(
         "expected auth rejection after cross-replica token revoke, got: {err}"
     );
 
-    // Revoke enrolled actor `alice` via DELETE /v1/repos/acme/core/actors/alice on Replica A.
     let rev_actor = agent
         .delete(&format!("{}/v1/repos/acme/core/actors/alice", srv_a.addr))
         .header("Authorization", &format!("Bearer {admin}"))

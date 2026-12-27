@@ -68,11 +68,9 @@ fn ket_server_admin_cli_provisions_orgs_repos_actors_policies_tokens_and_release
         ("KET_SERVER_ADMIN_TOKEN", admin_token),
     ];
 
-    // 1. Health check (unauthenticated)
     let health = run_ket(&["server", "health"], &[("KET_SERVER_URL", server.addr.as_str())]);
     assert_eq!(health["ok"].as_bool(), Some(true));
 
-    // 2. Create & show org
     let org = run_ket(
         &[
             "server",
@@ -89,7 +87,6 @@ fn ket_server_admin_cli_provisions_orgs_repos_actors_policies_tokens_and_release
     let shown = run_ket(&["server", "org", "show", "acme"], &env);
     assert_eq!(shown["displayName"], "Acme Inc");
 
-    // 3. Update org policy from file
     let updated_baseline = CapabilityPolicy {
         can_sync_remote: true,
         ..CapabilityPolicy::default()
@@ -113,7 +110,6 @@ fn ket_server_admin_cli_provisions_orgs_repos_actors_policies_tokens_and_release
     );
     assert_eq!(updated_org["orgId"], "acme");
 
-    // 4. Create, list, and update repo policy
     let created_repo = run_ket(&["server", "repo", "create", "acme", "payments"], &env);
     assert_eq!(created_repo["repo"], "payments");
 
@@ -141,7 +137,6 @@ fn ket_server_admin_cli_provisions_orgs_repos_actors_policies_tokens_and_release
     );
     assert_eq!(updated_repo["repo"], "payments");
 
-    // 5. Enroll actor from key file (public key only transmitted), then revoke actor
     let alice = ActorKeyPair::generate("alice").unwrap();
     let alice_key_path = dir.path().join("alice.json");
     fs::write(&alice_key_path, serde_json::to_vec_pretty(&alice).unwrap()).unwrap();
@@ -161,7 +156,6 @@ fn ket_server_admin_cli_provisions_orgs_repos_actors_policies_tokens_and_release
     );
     assert!(enrolled["enrolledKeys"]["alice"].as_str().is_some());
 
-    // 6. Issue and revoke repo token
     let issued = run_ket(
         &[
             "server",
@@ -194,7 +188,6 @@ fn ket_server_admin_cli_provisions_orgs_repos_actors_policies_tokens_and_release
     );
     assert_eq!(revoked_tok["revoked"].as_bool(), Some(true));
 
-    // 7. Pin and revoke release trust root
     let lms = LmsReleaseKeyPair::generate("rel-root-2026").unwrap();
     let trust_root =
         ReleaseTrustRoot::active_from_public(&lms.public, 1_700_000_000, None).unwrap();
@@ -227,7 +220,6 @@ fn ket_server_admin_cli_provisions_orgs_repos_actors_policies_tokens_and_release
     );
     assert_eq!(rev_root["status"], "revoked");
 
-    // 8. Revoke enrolled actor
     let rev_actor = run_ket(
         &["server", "actor", "revoke", "acme", "payments", "alice"],
         &env,
