@@ -17,26 +17,81 @@ pub(crate) struct DaemonEndpoint {
     pub(crate) token: String,
 }
 
+/// Validate and canonicalize a daemon origin URL strictly to loopback (`127.0.0.1`, `[::1]`, or `localhost`).
+pub(crate) fn normalize_loopback_origin(raw: &str) -> Option<String> {
+    if raw.bytes().any(|b| b.is_ascii_control()) {
+        return None;
+    }
+    let trimmed = raw.trim().trim_end_matches('/');
+    let (scheme_raw, rest) = trimmed.split_once("://")?;
+    let scheme = match scheme_raw.to_ascii_lowercase().as_str() {
+        "http" => "http",
+        "https" => "https",
+        _ => return None,
+    };
+    if rest.is_empty()
+        || rest.contains(['/', '?', '#', '@', '\\'])
+        || rest.bytes().any(|b| b.is_ascii_whitespace())
+    {
+        return None;
+    }
+    let (host, port_str) = if let Some(after_bracket) = rest.strip_prefix('[') {
+        let (ipv6, tail) = after_bracket.split_once(']')?;
+        if ipv6 != "::1" {
+            return None;
+        }
+        let port = match tail {
+            "" => None,
+            s => Some(s.strip_prefix(':')?),
+        };
+        ("[::1]", port)
+    } else {
+        let (host_raw, port) = match rest.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (rest, None),
+        };
+        match host_raw.to_ascii_lowercase().as_str() {
+            "127.0.0.1" => ("127.0.0.1", port),
+            "localhost" => ("localhost", port),
+            _ => return None,
+        }
+    };
+    if let Some(p) = port_str {
+        if p.is_empty() || p.starts_with('0') || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let port_num: u16 = p.parse().ok()?;
+        if port_num == 0 {
+            return None;
+        }
+        return Some(format!("{scheme}://{host}:{port_num}"));
+    }
+    Some(format!("{scheme}://{host}"))
+}
+
 /// Discover a running `ket serve-http` daemon via env override or `.ket/daemon.json`.
 pub(crate) fn discover_endpoint(workspace_root: &Path) -> Option<DaemonEndpoint> {
     if let (Ok(addr), Ok(token)) = (
         std::env::var("KET_DAEMON_ADDR"),
         std::env::var("KET_DAEMON_TOKEN"),
     ) {
-        let addr = addr.trim().trim_end_matches('/').to_string();
         let token = token.trim().to_string();
-        if !addr.is_empty() && !token.is_empty() {
-            return Some(DaemonEndpoint { addr, token });
+        if let Some(addr) = normalize_loopback_origin(&addr) {
+            if !token.is_empty() {
+                return Some(DaemonEndpoint { addr, token });
+            }
         }
     }
     for dir in workspace_root.ancestors() {
         if let Ok(Some(client)) = DaemonClient::discover(dir) {
-            let addr = client.addr().to_string();
-            if let Some(token) = client.token_for(&addr) {
-                return Some(DaemonEndpoint {
-                    addr,
-                    token: token.to_string(),
-                });
+            let raw_addr = client.addr();
+            if let Some(addr) = normalize_loopback_origin(raw_addr) {
+                if let Some(token) = client.token_for(raw_addr) {
+                    return Some(DaemonEndpoint {
+                        addr,
+                        token: token.to_string(),
+                    });
+                }
             }
         }
     }
@@ -186,4 +241,78 @@ pub(crate) fn spawn_sse_watcher(
             }
         })
         .expect("spawn ket-lsp SSE watcher thread")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_loopback_origin;
+
+    #[test]
+    fn normalize_loopback_origin_accepts_loopback_hosts() {
+        assert_eq!(
+            normalize_loopback_origin("http://127.0.0.1:4173").as_deref(),
+            Some("http://127.0.0.1:4173")
+        );
+        assert_eq!(
+            normalize_loopback_origin("http://127.0.0.1:4173/").as_deref(),
+            Some("http://127.0.0.1:4173")
+        );
+        assert_eq!(
+            normalize_loopback_origin("http://[::1]:4173").as_deref(),
+            Some("http://[::1]:4173")
+        );
+        assert_eq!(
+            normalize_loopback_origin("http://localhost:4173").as_deref(),
+            Some("http://localhost:4173")
+        );
+        assert_eq!(
+            normalize_loopback_origin("HTTP://LOCALHOST:4173").as_deref(),
+            Some("http://localhost:4173")
+        );
+        assert_eq!(
+            normalize_loopback_origin("https://127.0.0.1:8443").as_deref(),
+            Some("https://127.0.0.1:8443")
+        );
+        assert_eq!(
+            normalize_loopback_origin("http://localhost").as_deref(),
+            Some("http://localhost")
+        );
+    }
+
+    #[test]
+    fn normalize_loopback_origin_rejects_non_loopback_and_spoofed_hosts() {
+        for bad in [
+            "",
+            "http://127.0.0.1.evil.com:4173",
+            "http://localhost.evil.com:4173",
+            "http://evil.localhost:4173",
+            "http://0.0.0.0:4173",
+            "http://[::]:4173",
+            "http://[::ffff:127.0.0.1]:4173",
+            "http://127.0.0.2:4173",
+            "http://0177.0.0.1:4173",
+            "http://2130706433:4173",
+            "http://169.254.169.254:4173",
+            "https://attacker.example:4173",
+            "http://127.0.0.1@evil.com:4173",
+            "http://user:pass@127.0.0.1:4173",
+            "http://127.0.0.1\\@evil.com:4173",
+            "http://127.0.0.1:4173/extra",
+            "http://127.0.0.1:4173?foo=bar",
+            "http://127.0.0.1:4173#frag",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:04173",
+            "http://127.0.0.1:99999",
+            "http://127.0.0.1:4173\r\n",
+            "ftp://127.0.0.1:21",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+        ] {
+            assert_eq!(
+                normalize_loopback_origin(bad),
+                None,
+                "expected rejection for {bad:?}"
+            );
+        }
+    }
 }

@@ -1,7 +1,23 @@
 import * as cp from "child_process";
-import * as fs from "fs";
-import * as path from "path";
 import * as vscode from "vscode";
+import {
+  buildResolveCommandArgs,
+  composeReviewUiUrl,
+  discoverDaemonDescriptor,
+  getMachineSetting,
+  resolveKetCliPath,
+} from "./security";
+
+export {
+  buildResolveCommandArgs,
+  composeReviewUiUrl,
+  discoverDaemonDescriptor,
+  getMachineSetting,
+  isValidNodeId,
+  normalizeLoopbackOrigin,
+  parseDaemonDescriptor,
+  resolveKetCliPath,
+} from "./security";
 
 interface LspPosition {
   line: number;
@@ -55,12 +71,6 @@ interface KetStatusParams {
   daemonUrl?: string | null;
 }
 
-interface DaemonDescriptor {
-  schemaVersion?: number;
-  addr?: string;
-  token?: string;
-}
-
 interface RpcMessage {
   jsonrpc: string;
   id?: number;
@@ -92,9 +102,15 @@ class KetLspClient {
 
   public async start(workspaceFolder?: vscode.WorkspaceFolder): Promise<void> {
     await this.stop();
+    if (vscode.workspace.isTrusted === false) {
+      this.statusBar.text = "Ket: untrusted workspace";
+      this.statusBar.tooltip = "Trust this workspace to start ket-lsp.";
+      this.statusBar.show();
+      return;
+    }
     const cfg = vscode.workspace.getConfiguration("ket");
-    const serverPath = cfg.get<string>("serverPath", "ket");
-    const serverArgs = cfg.get<string[]>("serverArgs", ["lsp"]);
+    const serverPath = getMachineSetting<string>(cfg, "serverPath", "ket");
+    const serverArgs = getMachineSetting<string[]>(cfg, "serverArgs", ["lsp"]);
     const cwd = workspaceFolder?.uri.fsPath;
 
     this.output.appendLine(`Starting Ket LSP: ${serverPath} ${serverArgs.join(" ")}`);
@@ -102,6 +118,7 @@ class KetLspClient {
       cwd,
       env: process.env,
       stdio: "pipe",
+      shell: false,
     });
     this.proc = child;
     this.buffer = Buffer.from("");
@@ -371,46 +388,23 @@ function toVscodeSeverity(sev?: number): vscode.DiagnosticSeverity {
   }
 }
 
-function discoverDaemonDescriptor(startDir?: string): DaemonDescriptor | null {
-  if (!startDir) return null;
-  let dir = startDir;
-  for (let depth = 0; depth < 10; depth++) {
-    const candidate = path.join(dir, ".ket", "daemon.json");
-    if (fs.existsSync(candidate)) {
-      try {
-        return JSON.parse(fs.readFileSync(candidate, "utf8")) as DaemonDescriptor;
-      } catch {
-        return null;
-      }
-    }
-    const parent = path.dirname(dir);
-    if (parent === dir) break;
-    dir = parent;
-  }
-  return null;
-}
-
 function buildReviewUiUrl(
   client: KetLspClient,
   nodeId?: string,
   daemonUrlArg?: string
 ): string | null {
-  const cfgUrl = vscode.workspace.getConfiguration("ket").get<string>("webUiUrl", "").trim();
+  if (vscode.workspace.isTrusted === false) return null;
+  const cfg = vscode.workspace.getConfiguration("ket");
+  const cfgUrl = getMachineSetting<string>(cfg, "webUiUrl", "").trim();
   const folderPath = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
   const descriptor = discoverDaemonDescriptor(folderPath);
-  const baseUrl = (cfgUrl || daemonUrlArg || client.status?.daemonUrl || descriptor?.addr || "")
-    .trim()
-    .replace(/\/+$/, "");
-  if (!baseUrl) return null;
-
-  const hashParts: string[] = [];
-  if (descriptor?.token && descriptor.addr && baseUrl === descriptor.addr.replace(/\/+$/, "")) {
-    hashParts.push(`token=${encodeURIComponent(descriptor.token)}`);
-  }
-  if (nodeId) {
-    hashParts.push(`superposition=${encodeURIComponent(nodeId)}`);
-  }
-  return hashParts.length > 0 ? `${baseUrl}/#${hashParts.join("&")}` : `${baseUrl}/`;
+  return composeReviewUiUrl({
+    cfgUrl,
+    daemonUrlArg,
+    statusDaemonUrl: client.status?.daemonUrl,
+    descriptor,
+    nodeId,
+  });
 }
 
 let activeClient: KetLspClient | null = null;
@@ -454,6 +448,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       provideCodeActions: async (doc, range) => client.codeActions(doc, range).catch(() => []),
     }),
     vscode.commands.registerCommand("ket.openReviewUi", async () => {
+      if (vscode.workspace.isTrusted === false) {
+        await vscode.window.showWarningMessage(
+          "Ket cannot open a workspace daemon Web Review UI in an untrusted workspace."
+        );
+        return;
+      }
       const url = buildReviewUiUrl(client);
       if (!url) {
         await vscode.window.showWarningMessage(
@@ -466,6 +466,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     vscode.commands.registerCommand(
       "ket.openSuperpositionDiff",
       async (nodeId?: unknown, _symbol?: unknown, daemonUrl?: unknown) => {
+        if (vscode.workspace.isTrusted === false) {
+          await vscode.window.showWarningMessage(
+            "Ket cannot open a workspace daemon Web Review UI in an untrusted workspace."
+          );
+          return;
+        }
         const url = buildReviewUiUrl(
           client,
           typeof nodeId === "string" ? nodeId : undefined,
@@ -481,21 +487,67 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       }
     ),
     vscode.commands.registerCommand("ket.resolveSuperposition", async (nodeId?: unknown) => {
-      if (typeof nodeId !== "string" || !nodeId) {
-        await vscode.window.showInformationMessage(
-          "Invoke this command from a Ket superposition CodeLens or quick fix."
+      if (vscode.workspace.isTrusted === false) {
+        await vscode.window.showWarningMessage(
+          "Ket cannot run `ket resolve` in an untrusted workspace. Trust this workspace first."
         );
         return;
       }
-      const term = vscode.window.createTerminal("Ket Resolve");
-      term.show();
-      term.sendText(`ket resolve ${nodeId}`);
+      const args = buildResolveCommandArgs(nodeId);
+      if (!args) {
+        if (typeof nodeId === "string" && nodeId.length > 0) {
+          await vscode.window.showErrorMessage(
+            "Refusing to run `ket resolve`: invalid superposition nodeId."
+          );
+        } else {
+          await vscode.window.showInformationMessage(
+            "Invoke this command from a Ket superposition CodeLens or quick fix."
+          );
+        }
+        return;
+      }
+      const cfg = vscode.workspace.getConfiguration("ket");
+      const serverPath = getMachineSetting<string>(cfg, "serverPath", "ket");
+      const cliPath = resolveKetCliPath(serverPath);
+      const folder = vscode.workspace.workspaceFolders?.[0];
+      const execution = new vscode.ProcessExecution(
+        cliPath,
+        args,
+        folder ? { cwd: folder.uri.fsPath } : undefined
+      );
+      const task = new vscode.Task(
+        { type: "ket", command: "resolve" },
+        folder ?? vscode.TaskScope.Global,
+        `ket resolve ${args[2]}`,
+        "ket",
+        execution
+      );
+      task.presentationOptions = {
+        reveal: vscode.TaskRevealKind.Always,
+        focus: true,
+        panel: vscode.TaskPanelKind.Dedicated,
+      };
+      await vscode.tasks.executeTask(task);
     }),
     vscode.commands.registerCommand("ket.restartServer", async () => {
+      if (vscode.workspace.isTrusted === false) {
+        await vscode.window.showWarningMessage(
+          "Ket cannot start ket-lsp in an untrusted workspace. Trust this workspace first."
+        );
+        return;
+      }
       await client.start(vscode.workspace.workspaceFolders?.[0]);
       await vscode.window.showInformationMessage("Restarted ket-lsp language server.");
     })
   );
+
+  if (typeof vscode.workspace.onDidGrantWorkspaceTrust === "function") {
+    context.subscriptions.push(
+      vscode.workspace.onDidGrantWorkspaceTrust(() => {
+        void client.start(vscode.workspace.workspaceFolders?.[0]);
+      })
+    );
+  }
 
   await client.start(vscode.workspace.workspaceFolders?.[0]);
 }

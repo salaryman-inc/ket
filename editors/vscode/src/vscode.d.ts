@@ -9,6 +9,20 @@ declare const process: {
   pid: number;
 };
 
+declare class URL {
+  constructor(input: string, base?: string);
+  readonly protocol: string;
+  readonly hostname: string;
+  readonly port: string;
+  readonly origin: string;
+  readonly pathname: string;
+  readonly search: string;
+  readonly hash: string;
+  readonly username: string;
+  readonly password: string;
+  toString(): string;
+}
+
 declare class Buffer extends Uint8Array {
   static from(input: string | Uint8Array, encoding?: string): Buffer;
   static concat(list: ReadonlyArray<Uint8Array>): Buffer;
@@ -40,6 +54,7 @@ declare module "child_process" {
     cwd?: string;
     env?: NodeJS.ProcessEnv;
     stdio?: "pipe";
+    shell?: boolean;
   }
   export function spawn(
     command: string,
@@ -56,6 +71,7 @@ declare module "fs" {
 declare module "path" {
   export function join(...paths: string[]): string;
   export function dirname(p: string): string;
+  export function basename(p: string): string;
 }
 
 declare module "vscode" {
@@ -158,8 +174,17 @@ declare module "vscode" {
     readonly index: number;
   }
 
+  export interface ConfigurationInspect<T> {
+    key: string;
+    defaultValue?: T;
+    globalValue?: T;
+    workspaceValue?: T;
+    workspaceFolderValue?: T;
+  }
+
   export interface WorkspaceConfiguration {
     get<T>(section: string, defaultValue: T): T;
+    inspect?<T>(section: string): ConfigurationInspect<T> | undefined;
   }
 
   export enum StatusBarAlignment {
@@ -204,10 +229,74 @@ declare module "vscode" {
 
   export type DocumentSelector = ReadonlyArray<{ scheme: string }>;
 
+  export enum TaskScope {
+    Global = 1,
+    Workspace = 2
+  }
+
+  export enum TaskRevealKind {
+    Always = 1,
+    Silent = 2,
+    Never = 3
+  }
+
+  export enum TaskPanelKind {
+    Shared = 1,
+    Dedicated = 2,
+    New = 3
+  }
+
+  export interface TaskDefinition {
+    readonly type: string;
+    [name: string]: unknown;
+  }
+
+  export interface TaskPresentationOptions {
+    reveal?: TaskRevealKind;
+    focus?: boolean;
+    panel?: TaskPanelKind;
+    showReuseMessage?: boolean;
+    clear?: boolean;
+  }
+
+  export interface ProcessExecutionOptions {
+    cwd?: string;
+    env?: { [key: string]: string };
+  }
+
+  export class ProcessExecution {
+    readonly process: string;
+    readonly args: string[];
+    readonly options?: ProcessExecutionOptions;
+    constructor(process: string, args: string[], options?: ProcessExecutionOptions);
+  }
+
+  export class Task {
+    presentationOptions: TaskPresentationOptions;
+    constructor(
+      taskDefinition: TaskDefinition,
+      scope: WorkspaceFolder | TaskScope,
+      name: string,
+      source: string,
+      execution?: ProcessExecution
+    );
+  }
+
+  export interface TaskExecution {
+    readonly task: Task;
+    terminate(): void;
+  }
+
+  export namespace tasks {
+    export function executeTask(task: Task): Promise<TaskExecution>;
+  }
+
   export namespace workspace {
+    export const isTrusted: boolean;
     export const workspaceFolders: ReadonlyArray<WorkspaceFolder> | undefined;
     export const textDocuments: ReadonlyArray<TextDocument>;
     export function getConfiguration(section?: string): WorkspaceConfiguration;
+    export function onDidGrantWorkspaceTrust(listener: () => void): Disposable;
     export function onDidOpenTextDocument(listener: (doc: TextDocument) => void): Disposable;
     export function onDidChangeTextDocument(
       listener: (ev: TextDocumentChangeEvent) => void
