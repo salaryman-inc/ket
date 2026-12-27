@@ -143,8 +143,10 @@ fn lsp_pushes_zero_polling_diagnostics_hover_codelens_and_status_over_sse() {
     ws.set_custom_verifier(Some(Arc::new(|graph, witnesses| {
         ket_lang::verify_ts_syntax_and_witnesses(graph, witnesses).unwrap()
     })));
-    ws.ensure_agent("agent-a").unwrap();
-    ws.ensure_agent("agent-b").unwrap();
+    let agent_a = ActorKeyPair::generate("agent-a").unwrap();
+    let agent_b = ActorKeyPair::generate("agent-b").unwrap();
+    ws.register_public_key_agent("agent-a", &agent_a.public_key_b64, CapabilityPolicy::default());
+    ws.register_public_key_agent("agent-b", &agent_b.public_key_b64, CapabilityPolicy::default());
     let reviewer_key = ActorKeyPair::generate("reviewer").unwrap();
     ws.register_public_key_agent(
         "reviewer",
@@ -200,19 +202,29 @@ fn lsp_pushes_zero_polling_diagnostics_hover_codelens_and_status_over_sse() {
         }
     }));
 
-    let _ = rpc_call(&daemon, "ket_read", &json!({"actorId": "agent-a", "symbol": "f"}));
-    let _ = rpc_call(&daemon, "ket_read", &json!({"actorId": "agent-b", "symbol": "f"}));
-    let land_a = rpc_call(
+    let _ = rpc_call(
         &daemon,
-        "ket_land",
-        &json!({
-            "actorId": "agent-a",
-            "symbol": "f",
-            "module": "m",
-            "intent": "Return 1",
-            "code": "export function f(): number { return 1; }",
-        }),
+        "ket_read",
+        &ket_daemon::sign_read_args(&agent_a, json!({"symbol": "f"}), None).unwrap(),
     );
+    let _ = rpc_call(
+        &daemon,
+        "ket_read",
+        &ket_daemon::sign_read_args(&agent_b, json!({"symbol": "f"}), None).unwrap(),
+    );
+    let mut a_req = json!({
+        "actorId": "agent-a",
+        "symbol": "f",
+        "module": "m",
+        "intent": "Return 1",
+        "code": "export function f(): number { return 1; }",
+        "prepareOnly": true,
+    });
+    let a_prep = rpc_call(&daemon, "ket_land", &a_req);
+    let mut a_patch: CausalPatch = serde_json::from_value(a_prep["unsignedPatch"].clone()).unwrap();
+    a_req["prepareOnly"] = json!(false);
+    a_req["clientSignature"] = json!(sign_patch(&mut a_patch, &agent_a).unwrap());
+    let land_a = rpc_call(&daemon, "ket_land", &a_req);
     assert_eq!(land_a["status"], "collapsed");
 
     let f1_status = lsp.recv_until(Duration::from_secs(10), |m| {
@@ -220,17 +232,19 @@ fn lsp_pushes_zero_polling_diagnostics_hover_codelens_and_status_over_sse() {
     });
     assert_eq!(f1_status["params"]["conflictCount"], 0);
 
-    let land_b = rpc_call(
-        &daemon,
-        "ket_land",
-        &json!({
-            "actorId": "agent-b",
-            "symbol": "f",
-            "module": "m",
-            "intent": "Return 2",
-            "code": "export function f(): number { return 2; }",
-        }),
-    );
+    let mut b_req = json!({
+        "actorId": "agent-b",
+        "symbol": "f",
+        "module": "m",
+        "intent": "Return 2",
+        "code": "export function f(): number { return 2; }",
+        "prepareOnly": true,
+    });
+    let b_prep = rpc_call(&daemon, "ket_land", &b_req);
+    let mut b_patch: CausalPatch = serde_json::from_value(b_prep["unsignedPatch"].clone()).unwrap();
+    b_req["prepareOnly"] = json!(false);
+    b_req["clientSignature"] = json!(sign_patch(&mut b_patch, &agent_b).unwrap());
+    let land_b = rpc_call(&daemon, "ket_land", &b_req);
     assert_eq!(land_b["status"], "superposition");
 
     let diag_msg = lsp.recv_until(Duration::from_secs(10), |m| {

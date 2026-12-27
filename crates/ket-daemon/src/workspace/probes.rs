@@ -238,9 +238,25 @@ pub fn run_probe_worker(source: &Path, store: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ket_core::{CounterexampleTrace, FinalityState};
-    use serde_json::json;
+    use ket_core::{CausalPatch, CounterexampleTrace, FinalityState};
+    use ket_crypto::{sign_patch, ActorKeyPair, CapabilityPolicy};
+    use serde_json::{json, Value};
     use std::fs;
+
+    fn signed_land(
+        ws: &mut KetWorkspaceServer,
+        mut args: Value,
+        key: &ActorKeyPair,
+    ) -> Value {
+        args["prepareOnly"] = json!(true);
+        let prep = ws.call_tool("ket_land", &args).unwrap();
+        assert_eq!(prep["ok"], true, "{prep}");
+        let mut patch: CausalPatch =
+            serde_json::from_value(prep["unsignedPatch"].clone()).unwrap();
+        args["prepareOnly"] = json!(false);
+        args["clientSignature"] = json!(sign_patch(&mut patch, key).unwrap());
+        ws.call_tool("ket_land", &args).unwrap()
+    }
 
     #[test]
     fn rollback_probe_cascades_dependent_tentative_while_preserving_settled_and_independent() {
@@ -258,50 +274,52 @@ mod tests {
             McpProfile::Full,
         )
         .unwrap();
-        ws.ensure_agent("alice").unwrap();
+        let alice = ActorKeyPair::generate("alice").unwrap();
+        ws.register_public_key_agent(
+            "alice",
+            &alice.public_key_b64,
+            CapabilityPolicy::default(),
+        );
 
-        let r0 = ws
-            .call_tool(
-                "ket_land",
-                &json!({
-                    "actorId": "alice",
-                    "module": "m",
-                    "symbol": "settled_fn",
-                    "code": "def settled_fn():\n    return 2\n"
-                }),
-            )
-            .unwrap();
+        let r0 = signed_land(
+            &mut ws,
+            json!({
+                "actorId": "alice",
+                "module": "m",
+                "symbol": "settled_fn",
+                "code": "def settled_fn():\n    return 2\n"
+            }),
+            &alice,
+        );
         assert_eq!(r0["ok"], true, "{r0}");
         let p0 = ws.log.entries[0].patch.id.clone();
         assert_eq!(ws.finality.records[&p0].state, FinalityState::Settled);
 
-        let r1 = ws
-            .call_tool(
-                "ket_land",
-                &json!({
-                    "actorId": "alice",
-                    "module": "m",
-                    "language": "py",
-                    "symbol": "ephemeral_fn",
-                    "code": "def ephemeral_fn():\n    return 100\n"
-                }),
-            )
-            .unwrap();
+        let r1 = signed_land(
+            &mut ws,
+            json!({
+                "actorId": "alice",
+                "module": "m",
+                "language": "py",
+                "symbol": "ephemeral_fn",
+                "code": "def ephemeral_fn():\n    return 100\n"
+            }),
+            &alice,
+        );
         assert_eq!(r1["ok"], true, "{r1}");
         let p1 = ws.log.entries[1].patch.id.clone();
 
-        let r2 = ws
-            .call_tool(
-                "ket_land",
-                &json!({
-                    "actorId": "alice",
-                    "module": "m",
-                    "language": "py",
-                    "symbol": "ephemeral_fn",
-                    "code": "def ephemeral_fn():\n    return 200\n"
-                }),
-            )
-            .unwrap();
+        let r2 = signed_land(
+            &mut ws,
+            json!({
+                "actorId": "alice",
+                "module": "m",
+                "language": "py",
+                "symbol": "ephemeral_fn",
+                "code": "def ephemeral_fn():\n    return 200\n"
+            }),
+            &alice,
+        );
         assert_eq!(r2["ok"], true, "{r2}");
         let p2 = ws.log.entries[2].patch.id.clone();
         assert!(matches!(
@@ -313,17 +331,16 @@ mod tests {
             [ket_core::GraphOp::MutateBody { .. }]
         ));
 
-        let r3 = ws
-            .call_tool(
-                "ket_land",
-                &json!({
-                    "actorId": "alice",
-                    "module": "m",
-                    "symbol": "unrelated_fn",
-                    "code": "def unrelated_fn():\n    return 20\n"
-                }),
-            )
-            .unwrap();
+        let r3 = signed_land(
+            &mut ws,
+            json!({
+                "actorId": "alice",
+                "module": "m",
+                "symbol": "unrelated_fn",
+                "code": "def unrelated_fn():\n    return 20\n"
+            }),
+            &alice,
+        );
         assert_eq!(r3["ok"], true, "{r3}");
         let p3 = ws.log.entries[3].patch.id.clone();
 

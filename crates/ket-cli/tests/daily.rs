@@ -260,7 +260,12 @@ fn environments_approval_and_excision_persist() {
     )
     .contains("approved=[reviewer]"));
     assert!(ket(root, &["promote", "preview:test", "prod"]).contains("prod@F1"));
-    assert!(ket(root, &["excise", "alice"]).contains("Excised alice"));
+    assert!(fails(root, &["excise", "alice"]).contains("cannot excise self"));
+    assert!(ket(
+        root,
+        &["excise", "alice", "--key-file", ".ket/reviewer.json"]
+    )
+    .contains("Excised alice"));
     assert!(!ket(root, &["env"]).contains("p_1_alice"));
     assert!(ket(root, &["log"]).contains("excised"));
     assert!(server(root).repo.graph.find_by_name("tax")[0]
@@ -330,19 +335,50 @@ fn checkout_replays_an_intermediate_frontier_without_a_checkpoint() {
     assert_eq!(server(root).repo.frontier_id(), "F2");
 }
 
+fn signed_tool(
+    ws: &mut KetWorkspaceServer,
+    tool: &str,
+    mut args: serde_json::Value,
+    key: &ket_crypto::ActorKeyPair,
+) -> Result<serde_json::Value, String> {
+    use base64::engine::general_purpose::STANDARD as B64;
+    use base64::Engine;
+    args["prepareOnly"] = json!(true);
+    let prep = ws.call_tool(tool, &args)?;
+    if prep["ok"] != true {
+        return Ok(prep);
+    }
+    args["prepareOnly"] = json!(false);
+    if prep["unsignedPatch"].is_null() {
+        let payload = B64
+            .decode(prep["canonicalPayloadB64"].as_str().unwrap())
+            .unwrap();
+        args["nonce"] = prep["nonce"].clone();
+        args["timestamp"] = prep["timestamp"].clone();
+        args["signature"] = json!(key.sign_bytes(&payload)?);
+    } else {
+        let mut patch: ket_core::CausalPatch =
+            serde_json::from_value(prep["unsignedPatch"].clone()).unwrap();
+        args["clientSignature"] = json!(ket_crypto::sign_patch(&mut patch, key)?);
+    }
+    ws.call_tool(tool, &args)
+}
+
 fn conflict(root: &Path) {
     let mut ws = server(root);
     for (actor, value, expected) in [("a", 5, "collapsed"), ("b", 8, "superposition")] {
-        ws.ensure_agent(actor).unwrap();
-        let result = ws
-            .call_tool(
-                "ket_land",
-                &json!({
-                    "actorId": actor, "symbol": "tax", "baseFrontier": "F0",
-                    "code": format!("def tax():\n    return {value}\n")
-                }),
-            )
-            .unwrap();
+        let kp = ket_crypto::ActorKeyPair::generate(actor).unwrap();
+        ws.register_public_key_agent(actor, &kp.public_key_b64, ket_crypto::CapabilityPolicy::default());
+        let result = signed_tool(
+            &mut ws,
+            "ket_land",
+            json!({
+                "actorId": actor, "symbol": "tax", "baseFrontier": "F0",
+                "code": format!("def tax():\n    return {value}\n")
+            }),
+            &kp,
+        )
+        .unwrap();
         assert_eq!(result["status"], expected, "{result}");
     }
     ws.persist_all().unwrap();
@@ -549,79 +585,97 @@ fn preview_combine_auto_rebase_and_verified_promotion_gate() {
     assert_eq!(ws_after_staging.envs.previews["feat-a"].rebase_count, 1);
 
     let mut ws = ws_after_staging;
-    ws.ensure_agent("bot-a").unwrap();
-    ws.ensure_agent("bot-b").unwrap();
+    let alice = ws.local_signer().unwrap();
+    let bot_a = ket_crypto::ActorKeyPair::generate("bot-a").unwrap();
+    let bot_b = ket_crypto::ActorKeyPair::generate("bot-b").unwrap();
+    ws.register_public_key_agent("bot-a", &bot_a.public_key_b64, ket_crypto::CapabilityPolicy::default());
+    ws.register_public_key_agent("bot-b", &bot_b.public_key_b64, ket_crypto::CapabilityPolicy::default());
 
     let tax_id = ws.repo.graph.find_by_name("tax")[0].id.clone();
-    let witnessed = ws
-        .call_tool(
-            "ket_land",
-            &json!({
-                "actorId": "bot-a",
-                "symbol": "tax",
-                "code": "def tax():\n    return 20\n",
-                "witnesses": [{
-                    "id": "w-promote-gate",
-                    "description": "tax must equal 20",
-                    "targetNodes": [tax_id],
-                    "code": "assert tax() == 20"
-                }]
-            }),
-        )
-        .unwrap();
+    let witnessed = signed_tool(
+        &mut ws,
+        "ket_land",
+        json!({
+            "actorId": "bot-a",
+            "symbol": "tax",
+            "code": "def tax():\n    return 20\n",
+            "witnesses": [{
+                "id": "w-promote-gate",
+                "description": "tax must equal 20",
+                "targetNodes": [tax_id],
+                "code": "assert tax() == 20"
+            }]
+        }),
+        &bot_a,
+    )
+    .unwrap();
     assert_eq!(witnessed["ok"], true, "{witnessed}");
-    let promote_witness = ws
-        .call_tool(
-            "ket_promote",
-            &json!({"fromEnv": "dev", "toEnv": "staging", "promotedBy": "alice"}),
-        )
-        .unwrap();
+    let promote_witness = signed_tool(
+        &mut ws,
+        "ket_promote",
+        json!({"fromEnv": "dev", "toEnv": "staging", "promotedBy": "alice"}),
+        &alice,
+    )
+    .unwrap();
     assert_eq!(promote_witness["ok"], true, "{promote_witness}");
     assert_eq!(promote_witness["verification"]["ok"], true, "{promote_witness}");
     assert_eq!(ws.envs.environments["staging"].frontier_index, 2);
 
-    let c1 = ws
-        .call_tool(
-            "ket_land",
-            &json!({
-                "actorId": "bot-a",
-                "symbol": "tax",
-                "baseFrontier": "F0",
-                "solve": false,
-                "code": "def tax():\n    return 101\n"
-            }),
-        )
-        .unwrap();
-    let c2 = ws
-        .call_tool(
-            "ket_land",
-            &json!({
-                "actorId": "bot-b",
-                "symbol": "tax",
-                "baseFrontier": "F0",
-                "solve": false,
-                "code": "def tax():\n    return 202\n"
-            }),
-        )
-        .unwrap();
+    let c1 = signed_tool(
+        &mut ws,
+        "ket_land",
+        json!({
+            "actorId": "bot-a",
+            "symbol": "tax",
+            "baseFrontier": "F0",
+            "solve": false,
+            "code": "def tax():\n    return 101\n"
+        }),
+        &bot_a,
+    )
+    .unwrap();
+    let c2 = signed_tool(
+        &mut ws,
+        "ket_land",
+        json!({
+            "actorId": "bot-b",
+            "symbol": "tax",
+            "baseFrontier": "F0",
+            "solve": false,
+            "code": "def tax():\n    return 202\n"
+        }),
+        &bot_b,
+    )
+    .unwrap();
     let p1 = c1["patchId"].as_str().unwrap();
     let p2 = c2["patchId"].as_str().unwrap();
-    ws.call_tool(
-        "ket_preview_create",
-        &json!({"slug": "conf-a", "author": "bot-a", "baseEnv": "prod", "patchIds": [p1]}),
-    )
-    .unwrap();
-    ws.call_tool(
-        "ket_preview_create",
-        &json!({"slug": "conf-b", "author": "bot-b", "baseEnv": "prod", "patchIds": [p2]}),
-    )
-    .unwrap();
-    let conflict_combine = ws
-        .call_tool(
-            "ket_preview_combine",
-            &json!({"slug": "conf-merged", "author": "alice", "sourceSlugs": ["conf-a", "conf-b"]}),
+    assert_eq!(
+        signed_tool(
+            &mut ws,
+            "ket_preview_create",
+            json!({"slug": "conf-a", "author": "bot-a", "baseEnv": "prod", "patchIds": [p1]}),
+            &bot_a,
         )
-        .unwrap();
+        .unwrap()["ok"],
+        true
+    );
+    assert_eq!(
+        signed_tool(
+            &mut ws,
+            "ket_preview_create",
+            json!({"slug": "conf-b", "author": "bot-b", "baseEnv": "prod", "patchIds": [p2]}),
+            &bot_b,
+        )
+        .unwrap()["ok"],
+        true
+    );
+    let conflict_combine = signed_tool(
+        &mut ws,
+        "ket_preview_combine",
+        json!({"slug": "conf-merged", "author": "alice", "sourceSlugs": ["conf-a", "conf-b"]}),
+        &alice,
+    )
+    .unwrap();
     assert_eq!(conflict_combine["preview"]["clean"], false, "{conflict_combine}");
     assert!(
         !conflict_combine["superpositions"]
@@ -630,18 +684,21 @@ fn preview_combine_auto_rebase_and_verified_promotion_gate() {
             .is_empty(),
         "{conflict_combine}"
     );
-    let promote_conflict = ws.call_tool(
+    let promote_conflict = signed_tool(
+        &mut ws,
         "ket_promote",
-        &json!({"previewSlug": "conf-merged", "toEnv": "staging", "promotedBy": "alice"}),
+        json!({"previewSlug": "conf-merged", "toEnv": "staging", "promotedBy": "alice"}),
+        &alice,
     );
     assert!(promote_conflict.is_err());
 
-    let blocked = ws
-        .call_tool(
-            "ket_promote",
-            &json!({"previewSlug": "conf-a", "toEnv": "staging", "promotedBy": "alice"}),
-        )
-        .unwrap();
+    let blocked = signed_tool(
+        &mut ws,
+        "ket_promote",
+        json!({"previewSlug": "conf-a", "toEnv": "staging", "promotedBy": "alice"}),
+        &alice,
+    )
+    .unwrap();
     assert_eq!(blocked["ok"], false, "{blocked}");
     assert_eq!(blocked["status"], "verification_failed", "{blocked}");
     assert_eq!(ws.envs.environments["staging"].frontier_index, 2);

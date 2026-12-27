@@ -1,6 +1,6 @@
-use super::signer;
+use super::{call_signed_tool, signer};
 use clap::{Args, Subcommand};
-use ket_daemon::{canonical_preview_approval_payload, KetWorkspaceServer};
+use ket_daemon::KetWorkspaceServer;
 use serde_json::{json, Value};
 
 #[derive(Subcommand)]
@@ -116,23 +116,36 @@ fn preview(ws: &mut KetWorkspaceServer, action: Preview) -> Result<Value, String
                     return Err(format!("Unknown or excised patch {id}"));
                 }
             }
-            ws.call_tool("ket_preview_create", &json!({
-                "slug": slug, "author": signer(ws)?.actor_id, "baseEnv": base, "patchIds": patches,
-            }))
+            let key = signer(ws)?;
+            call_signed_tool(
+                ws,
+                "ket_preview_create",
+                json!({
+                    "slug": slug, "author": key.actor_id, "baseEnv": base, "patchIds": patches,
+                }),
+                &key,
+                None,
+            )
         }
         Preview::Combine {
             slug,
             base,
             sources,
-        } => ws.call_tool(
-            "ket_preview_combine",
-            &json!({
-                "slug": slug,
-                "author": signer(ws)?.actor_id,
-                "baseEnv": base,
-                "sourceSlugs": sources,
-            }),
-        ),
+        } => {
+            let key = signer(ws)?;
+            call_signed_tool(
+                ws,
+                "ket_preview_combine",
+                json!({
+                    "slug": slug,
+                    "author": key.actor_id,
+                    "baseEnv": base,
+                    "sourceSlugs": sources,
+                }),
+                &key,
+                None,
+            )
+        }
         Preview::Approve {
             slug,
             key_file,
@@ -155,26 +168,38 @@ fn preview(ws: &mut KetWorkspaceServer, action: Preview) -> Result<Value, String
                 }
                 (None, None) => (signer(ws)?, None),
             };
-            let sig = key.sign_bytes(&canonical_preview_approval_payload(&slug, &key.actor_id))?;
-            let mut payload = json!({
-                "slug": slug, "approverId": key.actor_id, "approverSignature": sig,
-            });
-            if let Some(c) = cert {
-                payload["approverCert"] = c;
-            }
-            ws.call_tool("ket_preview_approve", &payload)
+            call_signed_tool(
+                ws,
+                "ket_preview_approve",
+                json!({
+                    "slug": slug,
+                    "approverId": key.actor_id,
+                }),
+                &key,
+                cert.as_ref(),
+            )
         }
         Preview::Deploy {
             slug,
             status,
             url,
             message,
-        } => ws.call_tool(
-            "ket_preview_set_deployment",
-            &json!({
-                "slug": slug, "status": status, "previewUrl": url, "message": message,
-            }),
-        ),
+        } => {
+            let key = signer(ws)?;
+            call_signed_tool(
+                ws,
+                "ket_preview_set_deployment",
+                json!({
+                    "slug": slug,
+                    "actorId": key.actor_id,
+                    "status": status,
+                    "previewUrl": url,
+                    "message": message,
+                }),
+                &key,
+                None,
+            )
+        }
     }
 }
 
@@ -193,13 +218,21 @@ pub(super) fn run(ws: &mut KetWorkspaceServer, action: Action) -> Result<(), Str
             return Ok(());
         }
         Action::Preview { action } => preview(ws, action)?,
-        Action::Promote(Promote { from, to }) => ws.call_tool(
-            "ket_promote",
-            &json!({
-                "fromEnv": from, "toEnv": to, "previewSlug": from.strip_prefix("preview:"),
-                "promotedBy": signer(ws)?.actor_id,
-            }),
-        )?,
+        Action::Promote(Promote { from, to }) => {
+            let key = signer(ws)?;
+            call_signed_tool(
+                ws,
+                "ket_promote",
+                json!({
+                    "fromEnv": from,
+                    "toEnv": to,
+                    "previewSlug": from.strip_prefix("preview:"),
+                    "promotedBy": key.actor_id,
+                }),
+                &key,
+                None,
+            )?
+        }
     };
     if result["ok"] != true {
         return Err(result["reason"]
@@ -211,13 +244,50 @@ pub(super) fn run(ws: &mut KetWorkspaceServer, action: Action) -> Result<(), Str
     Ok(())
 }
 
-pub(super) fn excise(ws: &mut KetWorkspaceServer, actor: &str) -> Result<(), String> {
+pub(super) fn excise(
+    ws: &mut KetWorkspaceServer,
+    actor: &str,
+    key_file: Option<std::path::PathBuf>,
+    cert_file: Option<std::path::PathBuf>,
+) -> Result<(), String> {
     if !ws.log.entries.iter().any(|e| e.patch.author == actor)
         && !ws.repo.pending_patches.iter().any(|p| p.author == actor)
     {
         return Err(format!("No patches by {actor}"));
     }
-    let result = ws.call_tool("ket_excise_actor", &json!({"actorId": actor}))?;
+    let (key, cert) = match (key_file, cert_file) {
+        (Some(path), Some(cpath)) => {
+            let raw_k =
+                std::fs::read(&path).map_err(|e| format!("Read {}: {e}", path.display()))?;
+            let key: ket_crypto::ActorKeyPair = ket_crypto::schema::decode(&raw_k)?;
+            let raw_c =
+                std::fs::read(&cpath).map_err(|e| format!("Read {}: {e}", cpath.display()))?;
+            let cert: Value = serde_json::from_slice(&raw_c)
+                .map_err(|e| format!("Invalid {}: {e}", cpath.display()))?;
+            (key, Some(cert))
+        }
+        (Some(path), None) => (ws.signer_at(&path)?, None),
+        (None, Some(_)) => {
+            return Err("Supply --key-file alongside --cert-file".into());
+        }
+        (None, None) => (signer(ws)?, None),
+    };
+    let result = call_signed_tool(
+        ws,
+        "ket_excise_actor",
+        json!({
+            "actorId": actor,
+            "requesterId": key.actor_id,
+        }),
+        &key,
+        cert.as_ref(),
+    )?;
+    if result["ok"] != true {
+        return Err(result["reason"]
+            .as_str()
+            .unwrap_or("Actor excision rejected")
+            .into());
+    }
     println!(
         "Excised {actor} -> {} ({} total excised patches). Run 'ket sync' to update files.",
         ws.repo.frontier_id(),

@@ -472,7 +472,7 @@ impl LanguageAdapter for SvelteLanguageAdapter {
                     NodeKind::Class => "sv_cls",
                     _ => "sv_fn",
                 };
-                graph.allocate_unique_id(prefix, &input.module, &d.name)
+                graph.allocate_deterministic_id(prefix, &input.module, &d.name)
             };
 
             let (symbol_spans, mut edges, bound) =

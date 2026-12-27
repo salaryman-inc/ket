@@ -218,7 +218,7 @@ fn two_certified_proxies_and_stdio_observe_land_conflict_and_resolution() {
     let edit = |n| json!({"symbol":"price","code":format!("def price():\n    return {n}\n")});
     let (left, right) = thread::scope(|scope| {
         let left = scope.spawn(|| a.tool("ket_land", &edit(1)));
-        let right = b.tool("ket_edit", &edit(2));
+        let right = b.tool("ket_land", &edit(2));
         (left.join().unwrap(), right)
     });
     for expected in ["collapsed", "superposition"] {
@@ -318,7 +318,8 @@ fn rejects_substituted_operations_before_signing_and_never_forwards_the_key() {
 #[test]
 fn fresh_preparation_after_racing_writer_but_no_replay_after_transport_loss() {
     let (_root, mut ws, signer, secret, mut request) = signer_fixture();
-    ws.ensure_agent("bob").unwrap();
+    let bob = ActorKeyPair::generate("bob").unwrap();
+    ws.register_public_key_agent("bob", &bob.public_key_b64, ket_crypto::CapabilityPolicy::default());
     request["params"]["arguments"]["solve"] = json!(false);
     let mut prepared = Vec::new();
     let mut signatures = Vec::new();
@@ -328,9 +329,15 @@ fn fresh_preparation_after_racing_writer_but_no_replay_after_transport_loss() {
         let args = &req["params"]["arguments"];
         if args["prepareOnly"] == false {
             if signatures.is_empty() {
-                let racing = ws.call_tool("ket_edit", &json!({
-                    "actorId":"bob","symbol":"price","solve":false,"code":"def price():\n    return 2\n"
-                }))?;
+                let mut bob_req = json!({
+                    "actorId":"bob","symbol":"price","solve":false,"code":"def price():\n    return 2\n","prepareOnly":true
+                });
+                let bob_prep = ws.call_tool("ket_edit", &bob_req)?;
+                let mut bob_patch: ket_core::CausalPatch =
+                    serde_json::from_value(bob_prep["unsignedPatch"].clone()).unwrap();
+                bob_req["prepareOnly"] = json!(false);
+                bob_req["clientSignature"] = json!(ket_crypto::sign_patch(&mut bob_patch, &bob)?);
+                let racing = ws.call_tool("ket_edit", &bob_req)?;
                 assert_eq!(racing["status"],"queued","{racing}");
             }
             signatures.push(args["clientSignature"].clone());
@@ -649,9 +656,69 @@ fn frontier_cache_hits_on_same_frontier_and_invalidates_on_advance_and_root_chan
         "{bytes1} {bytes2} {bytes3}"
     );
 
-    ws.call_tool("ket_withdraw", &json!({"patchId": "p_3_alice"}))
+    let op = ActorKeyPair::generate("op-admin").unwrap();
+    ws.register_public_key_agent(
+        "op-admin",
+        &op.public_key_b64,
+        ket_crypto::CapabilityPolicy::operator_full(),
+    );
+    let w_prep = ws
+        .call_tool(
+            "ket_withdraw",
+            &json!({"patchId": "p_3_alice", "actorId": "op-admin", "prepareOnly": true}),
+        )
         .unwrap();
-    ws.call_tool("ket_solve", &json!({})).unwrap();
+    let w_sig = op
+        .sign_bytes(
+            &base64::Engine::decode(
+                &base64::engine::general_purpose::STANDARD,
+                w_prep["canonicalPayloadB64"].as_str().unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        ws.call_tool(
+            "ket_withdraw",
+            &json!({
+                "patchId": "p_3_alice",
+                "actorId": "op-admin",
+                "nonce": w_prep["nonce"],
+                "timestamp": w_prep["timestamp"],
+                "signature": w_sig,
+            }),
+        )
+        .unwrap()["ok"],
+        true
+    );
+    let s_prep = ws
+        .call_tool(
+            "ket_solve",
+            &json!({"actorId": "op-admin", "prepareOnly": true}),
+        )
+        .unwrap();
+    let s_sig = op
+        .sign_bytes(
+            &base64::Engine::decode(
+                &base64::engine::general_purpose::STANDARD,
+                s_prep["canonicalPayloadB64"].as_str().unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        ws.call_tool(
+            "ket_solve",
+            &json!({
+                "actorId": "op-admin",
+                "nonce": s_prep["nonce"],
+                "timestamp": s_prep["timestamp"],
+                "signature": s_sig,
+            }),
+        )
+        .unwrap()["ok"],
+        true
+    );
     assert_eq!(ws.repo.frontier_id(), "F1");
 
     let (hint4, _bytes4, ctx4) = run_edit(
@@ -948,7 +1015,40 @@ fn restricted_module_client_resolves_superposition_with_minimal_context_and_chec
             })
             .unwrap();
     }
-    ws.call_tool("ket_solve", &json!({})).unwrap();
+    let op = ActorKeyPair::generate("op-solver").unwrap();
+    ws.register_public_key_agent(
+        "op-solver",
+        &op.public_key_b64,
+        ket_crypto::CapabilityPolicy::operator_full(),
+    );
+    let s_prep = ws
+        .call_tool(
+            "ket_solve",
+            &json!({"actorId": "op-solver", "prepareOnly": true}),
+        )
+        .unwrap();
+    let s_sig = op
+        .sign_bytes(
+            &base64::Engine::decode(
+                &base64::engine::general_purpose::STANDARD,
+                s_prep["canonicalPayloadB64"].as_str().unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        ws.call_tool(
+            "ket_solve",
+            &json!({
+                "actorId": "op-solver",
+                "nonce": s_prep["nonce"],
+                "timestamp": s_prep["timestamp"],
+                "signature": s_sig,
+            }),
+        )
+        .unwrap()["ok"],
+        true
+    );
     assert_eq!(ws.repo.active_superpositions.len(), 1);
 
     let resolve_req = json!({
@@ -1116,8 +1216,41 @@ fn excision_invalidates_frontier_cache_via_merkle_root_and_tauri_handler_binds_m
     assert_eq!(ctx_alice_f1.frontier, "F1");
     assert_eq!(ws.repo.frontier_id(), "F1");
 
-    ws.call_tool("ket_excise_actor", &json!({"actorId": "mallory"}))
+    let op = ActorKeyPair::generate("op-exciser").unwrap();
+    ws.register_public_key_agent(
+        "op-exciser",
+        &op.public_key_b64,
+        ket_crypto::CapabilityPolicy::operator_full(),
+    );
+    let e_prep = ws
+        .call_tool(
+            "ket_excise_actor",
+            &json!({"actorId": "mallory", "requesterId": "op-exciser", "prepareOnly": true}),
+        )
         .unwrap();
+    let e_sig = op
+        .sign_bytes(
+            &base64::Engine::decode(
+                &base64::engine::general_purpose::STANDARD,
+                e_prep["canonicalPayloadB64"].as_str().unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        ws.call_tool(
+            "ket_excise_actor",
+            &json!({
+                "actorId": "mallory",
+                "requesterId": "op-exciser",
+                "nonce": e_prep["nonce"],
+                "timestamp": e_prep["timestamp"],
+                "requesterSignature": e_sig,
+            }),
+        )
+        .unwrap()["ok"],
+        true
+    );
     assert_eq!(ws.repo.frontier_id(), "F0");
 
     let _ = submit_edit(

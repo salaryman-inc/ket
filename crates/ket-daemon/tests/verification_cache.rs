@@ -3,15 +3,43 @@
 //! determinism tier / `EffectNet` exclusions, LRU bounds, corruption/deletion resilience,
 //! and `ket fsck` / native sync isolation.
 
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
 use ket_core::{
-    SemanticGraph, VerificationResult, VerificationTimings, Witness, WitnessResult,
+    CausalPatch, SemanticGraph, VerificationResult, VerificationTimings, Witness, WitnessResult,
 };
-use ket_crypto::sign_patch;
+use ket_crypto::{sign_patch, ActorKeyPair, CapabilityPolicy};
 use ket_daemon::workspace::maintenance;
 use ket_daemon::{init_ket_workspace_in, remote, KetWorkspaceServer, McpProfile};
 use ket_lang::suites::Runner;
 use ket_lang::{SandboxPolicy, VerificationCacheConfig};
-use serde_json::json;
+use serde_json::{json, Value};
+
+fn signed_call(
+    ws: &mut KetWorkspaceServer,
+    tool: &str,
+    mut args: Value,
+    key: &ActorKeyPair,
+) -> Value {
+    args["prepareOnly"] = json!(true);
+    let prep = ws.call_tool(tool, &args).unwrap();
+    if prep["ok"] != true {
+        return prep;
+    }
+    args["prepareOnly"] = json!(false);
+    if prep["unsignedPatch"].is_null() {
+        let payload = B64
+            .decode(prep["canonicalPayloadB64"].as_str().unwrap())
+            .unwrap();
+        args["nonce"] = prep["nonce"].clone();
+        args["timestamp"] = prep["timestamp"].clone();
+        args["signature"] = json!(key.sign_bytes(&payload).unwrap());
+    } else {
+        let mut patch: CausalPatch = serde_json::from_value(prep["unsignedPatch"].clone()).unwrap();
+        args["clientSignature"] = json!(sign_patch(&mut patch, key).unwrap());
+    }
+    ws.call_tool(tool, &args).unwrap()
+}
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -119,8 +147,16 @@ fn attach_counting_verifier(ws: &mut KetWorkspaceServer) -> Arc<AtomicUsize> {
 fn repeated_check_land_preview_rebase_and_promote_hit_cache_for_pass_and_fail() {
     let dir = make_py_repo();
     let mut ws = KetWorkspaceServer::new(dir.path(), None, McpProfile::Full).unwrap();
-    ws.ensure_agent("agent-a").unwrap();
-    ws.ensure_agent("agent-b").unwrap();
+    let key_a = ActorKeyPair::generate("agent-a").unwrap();
+    let key_b = ActorKeyPair::generate("agent-b").unwrap();
+    let key_op = ActorKeyPair::generate("operator").unwrap();
+    ws.register_public_key_agent("agent-a", &key_a.public_key_b64, CapabilityPolicy::default());
+    ws.register_public_key_agent("agent-b", &key_b.public_key_b64, CapabilityPolicy::default());
+    ws.register_public_key_agent(
+        "operator",
+        &key_op.public_key_b64,
+        CapabilityPolicy::operator_full(),
+    );
     let calls = attach_counting_verifier(&mut ws);
 
     let baseline_ver = ws.verify_graph(&ws.repo.graph, &[]);
@@ -177,17 +213,17 @@ fn repeated_check_land_preview_rebase_and_promote_hit_cache_for_pass_and_fail() 
     assert_eq!(chk2["verification"]["timings"]["cacheHits"], 1);
     assert_eq!(chk2["verification"]["timings"]["cacheMisses"], 0);
 
-    let land_tax = ws
-        .call_tool(
-            "ket_land",
-            &json!({
-                "actorId": "agent-a",
-                "symbol": "pricing::compute_tax",
-                "code": valid_code,
-                "witnesses": pass_witness,
-            }),
-        )
-        .unwrap();
+    let land_tax = signed_call(
+        &mut ws,
+        "ket_land",
+        json!({
+            "actorId": "agent-a",
+            "symbol": "pricing::compute_tax",
+            "code": valid_code,
+            "witnesses": pass_witness,
+        }),
+        &key_a,
+    );
     assert_eq!(land_tax["ok"], true, "{land_tax}");
     assert_eq!(
         calls.load(Ordering::SeqCst),
@@ -196,50 +232,54 @@ fn repeated_check_land_preview_rebase_and_promote_hit_cache_for_pass_and_fail() 
     );
     let tax_patch_id = land_tax["patchId"].as_str().unwrap().to_owned();
 
-    ws.call_tool(
+    let pv_tax = signed_call(
+        &mut ws,
         "ket_preview_create",
-        &json!({
+        json!({
             "slug": "pv-tax",
             "author": "agent-a",
             "baseEnv": "staging",
             "patchIds": [tax_patch_id],
         }),
-    )
-    .unwrap();
+        &key_a,
+    );
+    assert_eq!(pv_tax["ok"], true, "{pv_tax}");
 
-    let ship_land = ws
-        .call_tool(
-            "ket_land",
-            &json!({
-                "actorId": "agent-b",
-                "symbol": "shipping::estimate_shipping",
-                "code": "def estimate_shipping(weight: int) -> int:\n    return weight * 7\n",
-            }),
-        )
-        .unwrap();
+    let ship_land = signed_call(
+        &mut ws,
+        "ket_land",
+        json!({
+            "actorId": "agent-b",
+            "symbol": "shipping::estimate_shipping",
+            "code": "def estimate_shipping(weight: int) -> int:\n    return weight * 7\n",
+        }),
+        &key_b,
+    );
     assert_eq!(ship_land["ok"], true, "{ship_land}");
     let ship_patch_id = ship_land["patchId"].as_str().unwrap().to_owned();
 
-    ws.call_tool(
+    let pv_ship = signed_call(
+        &mut ws,
         "ket_preview_create",
-        &json!({
+        json!({
             "slug": "pv-ship",
             "author": "agent-b",
             "baseEnv": "staging",
             "patchIds": [ship_patch_id],
         }),
-    )
-    .unwrap();
-    let ship_promote = ws
-        .call_tool(
-            "ket_promote",
-            &json!({
-                "previewSlug": "pv-ship",
-                "toEnv": "staging",
-                "promotedBy": "operator",
-            }),
-        )
-        .unwrap();
+        &key_b,
+    );
+    assert_eq!(pv_ship["ok"], true, "{pv_ship}");
+    let ship_promote = signed_call(
+        &mut ws,
+        "ket_promote",
+        json!({
+            "previewSlug": "pv-ship",
+            "toEnv": "staging",
+            "promotedBy": "operator",
+        }),
+        &key_op,
+    );
     assert_eq!(ship_promote["ok"], true, "{ship_promote}");
     assert_eq!(
         ws.envs.previews["pv-tax"].rebase_count, 1,
@@ -256,16 +296,16 @@ fn repeated_check_land_preview_rebase_and_promote_hit_cache_for_pass_and_fail() 
     );
     assert_eq!(rebased_ver.timings.cache_hits, 1);
 
-    let promote_tax = ws
-        .call_tool(
-            "ket_promote",
-            &json!({
-                "previewSlug": "pv-tax",
-                "toEnv": "staging",
-                "promotedBy": "operator",
-            }),
-        )
-        .unwrap();
+    let promote_tax = signed_call(
+        &mut ws,
+        "ket_promote",
+        json!({
+            "previewSlug": "pv-tax",
+            "toEnv": "staging",
+            "promotedBy": "operator",
+        }),
+        &key_op,
+    );
     assert_eq!(promote_tax["ok"], true, "{promote_tax}");
     assert_eq!(
         calls.load(Ordering::SeqCst),
@@ -311,16 +351,16 @@ fn repeated_check_land_preview_rebase_and_promote_hit_cache_for_pass_and_fail() 
     );
     assert_eq!(bad_chk2["verification"]["timings"]["cacheHits"], 1);
 
-    let bad_land = ws
-        .call_tool(
-            "ket_land",
-            &json!({
-                "actorId": "agent-a",
-                "symbol": "pricing::compute_tax",
-                "code": bad_code,
-            }),
-        )
-        .unwrap();
+    let bad_land = signed_call(
+        &mut ws,
+        "ket_land",
+        json!({
+            "actorId": "agent-a",
+            "symbol": "pricing::compute_tax",
+            "code": bad_code,
+        }),
+        &key_a,
+    );
     assert_eq!(bad_land["ok"], false, "{bad_land}");
     assert_eq!(
         calls.load(Ordering::SeqCst),
@@ -330,49 +370,53 @@ fn repeated_check_land_preview_rebase_and_promote_hit_cache_for_pass_and_fail() 
     assert_eq!(bad_land["verification"]["timings"]["cacheHits"], 1);
     let bad_patch_id = bad_land["patchId"].as_str().unwrap().to_owned();
 
-    ws.call_tool(
+    let pv_bad = signed_call(
+        &mut ws,
         "ket_preview_create",
-        &json!({
+        json!({
             "slug": "pv-bad",
             "author": "agent-a",
             "baseEnv": "staging",
             "patchIds": [bad_patch_id],
         }),
-    )
-    .unwrap();
+        &key_a,
+    );
+    assert_eq!(pv_bad["ok"], true, "{pv_bad}");
 
-    let extra_ship_land = ws
-        .call_tool(
-            "ket_land",
-            &json!({
-                "actorId": "agent-b",
-                "symbol": "shipping::estimate_shipping",
-                "code": "def estimate_shipping(weight: int) -> int:\n    return weight * 9\n",
-            }),
-        )
-        .unwrap();
+    let extra_ship_land = signed_call(
+        &mut ws,
+        "ket_land",
+        json!({
+            "actorId": "agent-b",
+            "symbol": "shipping::estimate_shipping",
+            "code": "def estimate_shipping(weight: int) -> int:\n    return weight * 9\n",
+        }),
+        &key_b,
+    );
     assert_eq!(extra_ship_land["ok"], true, "{extra_ship_land}");
     let extra_ship_id = extra_ship_land["patchId"].as_str().unwrap().to_owned();
-    ws.call_tool(
+    let pv_ship2 = signed_call(
+        &mut ws,
         "ket_preview_create",
-        &json!({
+        json!({
             "slug": "pv-ship2",
             "author": "agent-b",
             "baseEnv": "staging",
             "patchIds": [extra_ship_id],
         }),
-    )
-    .unwrap();
-    let extra_ship_promote = ws
-        .call_tool(
-            "ket_promote",
-            &json!({
-                "previewSlug": "pv-ship2",
-                "toEnv": "staging",
-                "promotedBy": "operator",
-            }),
-        )
-        .unwrap();
+        &key_b,
+    );
+    assert_eq!(pv_ship2["ok"], true, "{pv_ship2}");
+    let extra_ship_promote = signed_call(
+        &mut ws,
+        "ket_promote",
+        json!({
+            "previewSlug": "pv-ship2",
+            "toEnv": "staging",
+            "promotedBy": "operator",
+        }),
+        &key_op,
+    );
     assert_eq!(extra_ship_promote["ok"], true, "{extra_ship_promote}");
     assert_eq!(ws.envs.previews["pv-bad"].rebase_count, 1);
 
@@ -386,16 +430,16 @@ fn repeated_check_land_preview_rebase_and_promote_hit_cache_for_pass_and_fail() 
     );
     assert_eq!(bad_preview_ver.timings.cache_hits, 1);
 
-    let bad_promote = ws
-        .call_tool(
-            "ket_promote",
-            &json!({
-                "previewSlug": "pv-bad",
-                "toEnv": "staging",
-                "promotedBy": "operator",
-            }),
-        )
-        .unwrap();
+    let bad_promote = signed_call(
+        &mut ws,
+        "ket_promote",
+        json!({
+            "previewSlug": "pv-bad",
+            "toEnv": "staging",
+            "promotedBy": "operator",
+        }),
+        &key_op,
+    );
     assert_eq!(bad_promote["ok"], false, "{bad_promote}");
     assert_eq!(bad_promote["status"], "verification_failed");
     assert_eq!(

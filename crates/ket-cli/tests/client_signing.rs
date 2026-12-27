@@ -79,15 +79,64 @@ fn legacy_pending_edit_cannot_be_solved_after_restart_but_can_be_withdrawn() {
     drop(ws);
 
     let mut ws = KetWorkspaceServer::new(root.path(), None, McpProfile::Full).unwrap();
-    let error = ws.call_tool("ket_solve", &json!({})).unwrap_err();
+    let solve_prep = ws
+        .call_tool("ket_solve", &json!({"actorId": "agent", "prepareOnly": true}))
+        .unwrap();
+    let solve_sig = key
+        .sign_bytes(
+            &base64::Engine::decode(
+                &base64::engine::general_purpose::STANDARD,
+                solve_prep["canonicalPayloadB64"].as_str().unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let error = ws
+        .call_tool(
+            "ket_solve",
+            &json!({
+                "actorId": "agent",
+                "nonce": solve_prep["nonce"],
+                "timestamp": solve_prep["timestamp"],
+                "signature": solve_sig,
+            }),
+        )
+        .unwrap_err();
     assert!(
         error.contains(&id) && error.contains("ket_withdraw"),
         "{error}"
     );
     assert!(ws.log.entries.is_empty());
     assert_eq!(ws.repo.frontier_id(), "F0");
-    ws.call_tool("ket_withdraw", &json!({"patchId": id}))
+    let w_prep = ws
+        .call_tool(
+            "ket_withdraw",
+            &json!({"patchId": id, "actorId": "agent", "prepareOnly": true}),
+        )
         .unwrap();
+    let w_sig = key
+        .sign_bytes(
+            &base64::Engine::decode(
+                &base64::engine::general_purpose::STANDARD,
+                w_prep["canonicalPayloadB64"].as_str().unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        ws.call_tool(
+            "ket_withdraw",
+            &json!({
+                "patchId": id,
+                "actorId": "agent",
+                "nonce": w_prep["nonce"],
+                "timestamp": w_prep["timestamp"],
+                "signature": w_sig,
+            }),
+        )
+        .unwrap()["ok"],
+        true
+    );
     assert!(ws.repo.pending_patches.is_empty());
 }
 
@@ -122,7 +171,31 @@ fn full_patch_signatures_survive_restart_log_and_git_export() {
             assert_eq!(result["status"], "queued");
             drop(ws);
             ws = KetWorkspaceServer::new(root.path(), None, McpProfile::Full).unwrap();
-            ws.call_tool("ket_solve", &json!({})).unwrap();
+            let s_prep = ws
+                .call_tool("ket_solve", &json!({"actorId": "agent", "prepareOnly": true}))
+                .unwrap();
+            let s_sig = key
+                .sign_bytes(
+                    &base64::Engine::decode(
+                        &base64::engine::general_purpose::STANDARD,
+                        s_prep["canonicalPayloadB64"].as_str().unwrap(),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            assert_eq!(
+                ws.call_tool(
+                    "ket_solve",
+                    &json!({
+                        "actorId": "agent",
+                        "nonce": s_prep["nonce"],
+                        "timestamp": s_prep["timestamp"],
+                        "signature": s_sig,
+                    }),
+                )
+                .unwrap()["ok"],
+                true
+            );
         }
         drop(ws);
         let reopened = KetWorkspaceServer::new(root.path(), None, McpProfile::Full).unwrap();

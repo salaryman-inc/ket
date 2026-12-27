@@ -4,12 +4,186 @@ use ket_core::{CausalPatch, GraphOp, NodeKind};
 use ket_crypto::{
     allows_pattern, authorize_patch_with_context, sign_cert, verify_cert_attenuation,
     verify_signed_cert_with_crl, ActorKeyPair, AuthDecision, CapabilityPolicy, CertDecision,
-    CertScope, ShortLivedCert,
+    CertScope, KeyRegistry, ShortLivedCert, SignedCrl,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Lightweight snapshot of actor keys, policies, and CA revocation state for lock-free authenticated reads.
+#[derive(Debug, Clone)]
+pub(crate) struct ReadAuthoritySnapshot {
+    keys: KeyRegistry,
+    policies: BTreeMap<String, CapabilityPolicy>,
+    access: AccessControl,
+    trusted_cas: BTreeMap<String, ActorKeyPair>,
+    revoked_cert_ids: Vec<String>,
+    signed_crls: Vec<SignedCrl>,
+}
+
+impl ReadAuthoritySnapshot {
+    pub(crate) fn from_workspace(ws: &KetWorkspaceServer) -> Self {
+        Self {
+            keys: ws.keys.clone(),
+            policies: ws.policies.clone(),
+            access: ws.access.clone(),
+            trusted_cas: ws.trusted_cas.clone(),
+            revoked_cert_ids: ws.revoked_cert_ids.clone(),
+            signed_crls: ws.signed_crls.clone(),
+        }
+    }
+
+    pub(crate) fn verify_actor(
+        &self,
+        actor: &str,
+        cert_val: &Value,
+    ) -> Result<ActorKeyPair, (String, Option<CertDecision>)> {
+        if self.access.revoked_actors.contains_key(actor) {
+            return Err(("actor_revoked".into(), None));
+        }
+        if cert_val.is_null() {
+            if self.access.active_certs.contains_key(actor) {
+                return Err(("certificate_required".into(), None));
+            }
+            return match (self.keys.get(actor), self.policies.get(actor)) {
+                (Some(key), Some(_)) => Ok(key.clone()),
+                _ => Err(("unknown_actor_not_registered".into(), None)),
+            };
+        }
+        let Ok(cert) = serde_json::from_value::<ShortLivedCert>(cert_val.clone()) else {
+            return Err(("invalid_certificate".into(), None));
+        };
+        if cert.actor_id != actor {
+            return Err(("cert_actor_mismatch".into(), None));
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        if let Err(decision) = verify_cert_chain_with(
+            &self.trusted_cas,
+            &self.revoked_cert_ids,
+            &self.signed_crls,
+            &self.access,
+            &self.policies,
+            &self.keys,
+            &cert,
+            now,
+            &mut BTreeSet::new(),
+        ) {
+            return Err(("invalid_certificate".into(), Some(decision)));
+        }
+        Ok(ActorKeyPair {
+            actor_id: cert.actor_id,
+            algorithm: "ML-DSA-87".to_string(),
+            public_key_b64: cert.subject_public_key_b64,
+            private_key_b64: None,
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_cert_chain_with(
+    trusted_cas: &BTreeMap<String, ActorKeyPair>,
+    revoked_cert_ids: &[String],
+    signed_crls: &[SignedCrl],
+    access: &AccessControl,
+    policies: &BTreeMap<String, CapabilityPolicy>,
+    keys: &KeyRegistry,
+    cert: &ShortLivedCert,
+    now: u64,
+    visited: &mut BTreeSet<String>,
+) -> Result<(), CertDecision> {
+    if !visited.insert(cert.cert_id.clone()) {
+        return Err(CertDecision::DeniedRevoked {
+            cert_id: cert.cert_id.clone(),
+        });
+    }
+    let decision = verify_signed_cert_with_crl(
+        trusted_cas,
+        revoked_cert_ids,
+        signed_crls,
+        now,
+        cert,
+    );
+    if decision != CertDecision::Valid {
+        if matches!(decision, CertDecision::DeniedRevoked { .. }) {
+            tracing::warn!(
+                target: "ket.telemetry",
+                event = "security_denial",
+                category = "revoked_crl",
+                actor = %cert.actor_id,
+                reason = %decision.as_oracle_str(),
+            );
+        } else {
+            tracing::warn!(
+                target: "ket.telemetry",
+                event = "security_denial",
+                category = "invalid_signature",
+                actor = %cert.actor_id,
+                reason = %decision.as_oracle_str(),
+            );
+        }
+        return Err(decision);
+    }
+    if access.revoked_actors.contains_key(&cert.actor_id)
+        || access.revoked_actors.contains_key(&cert.issuer_id)
+        || access
+            .active_certs
+            .get(&cert.actor_id)
+            .is_some_and(|id| id != &cert.cert_id)
+    {
+        return Err(CertDecision::DeniedRevoked {
+            cert_id: cert.cert_id.clone(),
+        });
+    }
+    if policies
+        .get(&cert.issuer_id)
+        .is_some_and(|p| !p.can_issue_certs)
+    {
+        return Err(CertDecision::DeniedUntrustedIssuer {
+            issuer_id: cert.issuer_id.clone(),
+        });
+    }
+    if keys
+        .get(&cert.actor_id)
+        .is_some_and(|key| key.public_key_b64 != cert.subject_public_key_b64)
+    {
+        return Err(CertDecision::DeniedInvalidSignature);
+    }
+    if let Some(parent_id) = &cert.issuer_cert_id {
+        let Some(parent) = access.issued_certs.get(parent_id) else {
+            return Err(CertDecision::DeniedRevoked {
+                cert_id: cert.cert_id.clone(),
+            });
+        };
+        if parent.actor_id != cert.issuer_id {
+            return Err(CertDecision::DeniedInvalidSignature);
+        }
+        if let Err(parent_err) = verify_cert_chain_with(
+            trusted_cas,
+            revoked_cert_ids,
+            signed_crls,
+            access,
+            policies,
+            keys,
+            parent,
+            now,
+            visited,
+        ) {
+            return match parent_err {
+                CertDecision::DeniedExpired { .. } => Err(CertDecision::DeniedExpired {
+                    now,
+                    not_after: parent.not_after,
+                }),
+                _ => Err(CertDecision::DeniedRevoked {
+                    cert_id: cert.cert_id.clone(),
+                }),
+            };
+        }
+    }
+    Ok(())
+}
 
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -270,7 +444,7 @@ impl KetWorkspaceServer {
                 .map(|patch| patch.id.clone())
                 .collect();
             for pid in pending {
-                ws.call_tool_locked("ket_withdraw", &json!({"patchId": pid}))?;
+                ws.withdraw_patch_locked(&pid);
             }
             Ok(())
         })
@@ -430,88 +604,17 @@ impl KetWorkspaceServer {
         now: u64,
         visited: &mut BTreeSet<String>,
     ) -> Result<(), CertDecision> {
-        if !visited.insert(cert.cert_id.clone()) {
-            return Err(CertDecision::DeniedRevoked {
-                cert_id: cert.cert_id.clone(),
-            });
-        }
-        let decision = verify_signed_cert_with_crl(
+        verify_cert_chain_with(
             &self.trusted_cas,
             &self.revoked_cert_ids,
             &self.signed_crls,
-            now,
+            &self.access,
+            &self.policies,
+            &self.keys,
             cert,
-        );
-        if decision != CertDecision::Valid {
-            if matches!(decision, CertDecision::DeniedRevoked { .. }) {
-                tracing::warn!(
-                    target: "ket.telemetry",
-                    event = "security_denial",
-                    category = "revoked_crl",
-                    actor = %cert.actor_id,
-                    reason = %decision.as_oracle_str(),
-                );
-            } else {
-                tracing::warn!(
-                    target: "ket.telemetry",
-                    event = "security_denial",
-                    category = "invalid_signature",
-                    actor = %cert.actor_id,
-                    reason = %decision.as_oracle_str(),
-                );
-            }
-            return Err(decision);
-        }
-        if self.access.revoked_actors.contains_key(&cert.actor_id)
-            || self.access.revoked_actors.contains_key(&cert.issuer_id)
-            || self
-                .access
-                .active_certs
-                .get(&cert.actor_id)
-                .is_some_and(|id| id != &cert.cert_id)
-        {
-            return Err(CertDecision::DeniedRevoked {
-                cert_id: cert.cert_id.clone(),
-            });
-        }
-        if self
-            .policies
-            .get(&cert.issuer_id)
-            .is_some_and(|p| !p.can_issue_certs)
-        {
-            return Err(CertDecision::DeniedUntrustedIssuer {
-                issuer_id: cert.issuer_id.clone(),
-            });
-        }
-        if self
-            .keys
-            .get(&cert.actor_id)
-            .is_some_and(|key| key.public_key_b64 != cert.subject_public_key_b64)
-        {
-            return Err(CertDecision::DeniedInvalidSignature);
-        }
-        if let Some(parent_id) = &cert.issuer_cert_id {
-            let Some(parent) = self.access.issued_certs.get(parent_id) else {
-                return Err(CertDecision::DeniedRevoked {
-                    cert_id: cert.cert_id.clone(),
-                });
-            };
-            if parent.actor_id != cert.issuer_id {
-                return Err(CertDecision::DeniedInvalidSignature);
-            }
-            if let Err(parent_err) = self.verify_cert_chain(parent, now, visited) {
-                return match parent_err {
-                    CertDecision::DeniedExpired { .. } => Err(CertDecision::DeniedExpired {
-                        now,
-                        not_after: parent.not_after,
-                    }),
-                    _ => Err(CertDecision::DeniedRevoked {
-                        cert_id: cert.cert_id.clone(),
-                    }),
-                };
-            }
-        }
-        Ok(())
+            now,
+            visited,
+        )
     }
 
     pub(crate) fn resolve_actor_authority(

@@ -9,11 +9,12 @@ use ket_core::{
     LandingAuthorization, NodeId, Principal, SemanticGraph, SemanticNode, SuperpositionNode,
     SymbolSpanRef, BINDING_CONTEXT_VERSION,
 };
-use ket_crypto::{patch_digest_sha512, sign_patch, ActorKeyPair, ShortLivedCert};
+use ket_crypto::{canonical_read_payload, patch_digest_sha512, sign_patch, ActorKeyPair, ShortLivedCert};
 use ket_lang::{create_default_language_registry, LanguageBindRequest};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_CACHED_FULL_NODES: usize = 256;
 const MAX_CACHED_STUBS: usize = 512;
@@ -281,10 +282,8 @@ impl AgentSigner {
             return Err("Expected tool arguments for the certificate subject".into());
         }
         args["actorId"] = json!(self.cert.actor_id);
-        if read {
-            return send(&request);
-        }
         if !args["clientSignature"].is_null()
+            || !args["readSignature"].is_null()
             || !args["cert"].is_null()
             || args["prepareOnly"] == true
             || !args["includeBindingContext"].is_null()
@@ -296,6 +295,21 @@ impl AgentSigner {
             );
         }
         args["cert"] = json!(self.cert);
+        if read {
+            let target = args["nodeId"]
+                .as_str()
+                .or_else(|| args["symbol"].as_str())
+                .unwrap_or_default();
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let sig = self
+                .key
+                .sign_bytes(&canonical_read_payload(&self.cert.actor_id, target, now))?;
+            args["timestamp"] = json!(now);
+            args["readSignature"] = json!(sig);
+            return send(&request);
+        }
         if !edit && !resolve {
             return send(&request);
         }

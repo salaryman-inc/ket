@@ -6,6 +6,8 @@
   let selectedNodeId = null;
   let sseController = null;
   let editorDirty = false;
+  let lastPreparedExcise = null;
+  let lastPreparedApr = null;
 
   const $ = (id) => document.getElementById(id);
 
@@ -653,6 +655,10 @@
           return;
         }
         showBox("taint-output", true, res.body.partition || res.body);
+        lastPreparedExcise = {
+          nonce: res.body.nonce,
+          timestamp: res.body.timestamp,
+        };
         $("excise-sign-box").classList.remove("hidden");
         $("excise-sign-cmd").textContent = res.body.signingCommand || "";
       } catch (err) {
@@ -670,10 +676,15 @@
             badActorId: $("excise-target").value.trim(),
             requesterId: $("excise-requester").value.trim(),
             signature: $("excise-sig").value.trim(),
+            nonce: lastPreparedExcise && lastPreparedExcise.nonce,
+            timestamp: lastPreparedExcise && lastPreparedExcise.timestamp,
           }),
         });
         showBox("excise-result", res.ok && res.body.ok === true, res.body);
-        if (res.ok) await refreshState();
+        if (res.ok) {
+          lastPreparedExcise = null;
+          await refreshState();
+        }
       } catch (err) {
         showBox("excise-result", false, err.message);
       }
@@ -708,6 +719,11 @@
           showBox("apr-result", false, res.body);
           return;
         }
+        lastPreparedApr = {
+          kind,
+          nonce: res.body.nonce,
+          timestamp: res.body.timestamp,
+        };
         $("apr-sign-box").classList.remove("hidden");
         $("apr-sign-cmd").textContent = res.body.signingCommand || "";
         $("apr-result").classList.add("hidden");
@@ -720,6 +736,8 @@
     $("btn-submit-apr").addEventListener("click", async () => {
       try {
         const kind = $("apr-kind").value;
+        const nonce = lastPreparedApr && lastPreparedApr.kind === kind ? lastPreparedApr.nonce : undefined;
+        const timestamp = lastPreparedApr && lastPreparedApr.kind === kind ? lastPreparedApr.timestamp : undefined;
         const payload =
           kind === "preview_approve"
             ? {
@@ -729,6 +747,8 @@
                 approverSignature: $("apr-sig").value.trim(),
                 targetEnv: $("apr-env").value,
                 approverCert: parseOptionalJson($("apr-cert").value),
+                nonce,
+                timestamp,
               }
             : {
                 kind,
@@ -737,6 +757,8 @@
                 toEnv: $("apr-env").value,
                 signature: $("apr-sig").value.trim(),
                 cert: parseOptionalJson($("apr-cert").value),
+                nonce,
+                timestamp,
               };
         const res = await apiFetch("/api/ui/submit-signed", {
           method: "POST",
@@ -745,6 +767,7 @@
         });
         showBox("apr-result", res.ok && res.body.ok === true, res.body);
         if (res.ok && res.body.ok === true) {
+          lastPreparedApr = null;
           $("apr-sig").value = "";
           await refreshState();
         }

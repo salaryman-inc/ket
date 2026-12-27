@@ -643,7 +643,7 @@ impl LanguageAdapter for RustLanguageAdapter {
                     NodeKind::Statement => "rs_impl",
                     _ => "rs_fn",
                 };
-                graph.allocate_unique_id(prefix, &input.module, &item.name)
+                graph.allocate_deterministic_id(prefix, &input.module, &item.name)
             };
 
             let (symbol_spans, edges, bound) = bind_rust_body_scoped(

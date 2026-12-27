@@ -3,8 +3,8 @@ use base64::Engine;
 use ket_core::{CausalPatch, LandingAuthorization};
 use ket_crypto::{sign_landing_approval, sign_patch, ActorKeyPair, CapabilityPolicy};
 use ket_daemon::{
-    canonical_excise_payload, canonical_preview_approval_payload, canonical_promote_payload,
-    KetHttpDaemon, KetWorkspaceServer, McpProfile,
+    canonical_rpc_action_payload, generate_action_nonce, sign_read_args, KetHttpDaemon,
+    KetWorkspaceServer, McpProfile,
 };
 use serde_json::{json, Value};
 use std::fs;
@@ -93,10 +93,32 @@ fn next_sse_matching(reader: &mut impl BufRead, mut pred: impl FnMut(&str) -> bo
     panic!("Did not receive matching SSE event within 16 events");
 }
 
+fn signed_rpc_call(daemon: &KetHttpDaemon, name: &str, mut args: Value, key: &ActorKeyPair) -> Value {
+    args["prepareOnly"] = json!(true);
+    let prep = rpc_call(daemon, name, &args);
+    if prep["ok"] != true {
+        return prep;
+    }
+    args["prepareOnly"] = json!(false);
+    if prep["unsignedPatch"].is_null() {
+        let payload = B64
+            .decode(prep["canonicalPayloadB64"].as_str().unwrap())
+            .unwrap();
+        args["nonce"] = prep["nonce"].clone();
+        args["timestamp"] = prep["timestamp"].clone();
+        args["signature"] = json!(key.sign_bytes(&payload).unwrap());
+    } else {
+        let mut patch: CausalPatch = serde_json::from_value(prep["unsignedPatch"].clone()).unwrap();
+        args["clientSignature"] = json!(sign_patch(&mut patch, key).unwrap());
+    }
+    rpc_call(daemon, name, &args)
+}
+
 #[test]
 fn web_ui_serves_offline_html_and_live_state_with_sse_updates() {
     let (_dir, mut ws) = oxc_workspace();
-    ws.ensure_agent("agent-a").unwrap();
+    let agent_a = ActorKeyPair::generate("agent-a").unwrap();
+    ws.register_public_key_agent("agent-a", &agent_a.public_key_b64, CapabilityPolicy::default());
     let daemon = KetHttpDaemon::start(Arc::new(Mutex::new(ws)), 0).unwrap();
 
     let assert_strict_ui_headers = |resp: &ureq::http::Response<ureq::Body>, path: &str| {
@@ -282,10 +304,10 @@ fn web_ui_serves_offline_html_and_live_state_with_sse_updates() {
     let mut sse = open_sse(&daemon);
     assert!(next_sse(&mut sse).contains("event: connected"));
 
-    let land = rpc_call(
+    let land = signed_rpc_call(
         &daemon,
         "ket_land",
-        &json!({
+        json!({
             "actorId": "agent-a",
             "symbol": "f",
             "module": "m",
@@ -293,6 +315,7 @@ fn web_ui_serves_offline_html_and_live_state_with_sse_updates() {
             "intent": "Return 42 from f",
             "code": "export function f(): number { return 42; }"
         }),
+        &agent_a,
     );
     assert_eq!(land["status"], "collapsed");
     let ev = next_sse(&mut sse);
@@ -329,8 +352,10 @@ fn web_ui_serves_offline_html_and_live_state_with_sse_updates() {
 #[test]
 fn end_to_end_signed_superposition_collapse_fails_closed_and_lands_with_ml_dsa_87() {
     let (_dir, mut ws) = oxc_workspace();
-    ws.ensure_agent("agent-a").unwrap();
-    ws.ensure_agent("agent-b").unwrap();
+    let agent_a = ActorKeyPair::generate("agent-a").unwrap();
+    let agent_b = ActorKeyPair::generate("agent-b").unwrap();
+    ws.register_public_key_agent("agent-a", &agent_a.public_key_b64, CapabilityPolicy::default());
+    ws.register_public_key_agent("agent-b", &agent_b.public_key_b64, CapabilityPolicy::default());
 
     let synth_key = ActorKeyPair::generate("synth-reviewer").unwrap();
     ws.register_public_key_agent(
@@ -350,19 +375,28 @@ fn end_to_end_signed_superposition_collapse_fails_closed_and_lands_with_ml_dsa_8
     let mut sse = open_sse(&daemon);
     assert!(next_sse(&mut sse).contains("event: connected"));
 
-    let _ = rpc_call(&daemon, "ket_read", &json!({"actorId": "agent-a", "symbol": "f"}));
-    let _ = rpc_call(&daemon, "ket_read", &json!({"actorId": "agent-b", "symbol": "f"}));
+    let _ = rpc_call(
+        &daemon,
+        "ket_read",
+        &sign_read_args(&agent_a, json!({"symbol": "f"}), None).unwrap(),
+    );
+    let _ = rpc_call(
+        &daemon,
+        "ket_read",
+        &sign_read_args(&agent_b, json!({"symbol": "f"}), None).unwrap(),
+    );
     assert_eq!(
-        rpc_call(
+        signed_rpc_call(
             &daemon,
             "ket_land",
-            &json!({
+            json!({
                 "actorId": "agent-a",
                 "symbol": "f",
                 "module": "m",
                 "intent": "Variant A",
                 "code": "export function f(): number { return 1; }"
-            })
+            }),
+            &agent_a,
         )["status"],
         "collapsed"
     );
@@ -370,16 +404,17 @@ fn end_to_end_signed_superposition_collapse_fails_closed_and_lands_with_ml_dsa_8
     assert!(next_sse(&mut sse).contains("event: finality"));
 
     assert_eq!(
-        rpc_call(
+        signed_rpc_call(
             &daemon,
             "ket_land",
-            &json!({
+            json!({
                 "actorId": "agent-b",
                 "symbol": "f",
                 "module": "m",
                 "intent": "Variant B",
                 "code": "export function f(): number { return 2; }"
-            })
+            }),
+            &agent_b,
         )["status"],
         "superposition"
     );
@@ -567,15 +602,16 @@ fn end_to_end_signed_prod_preview_approval_effect_cosign_and_excision_by_authori
     assert_eq!(landed["ok"], true, "{landed}");
     let patch_id = landed["patchId"].as_str().unwrap().to_string();
 
-    let pv = rpc_call(
+    let pv = signed_rpc_call(
         &daemon,
         "ket_preview_create",
-        &json!({
+        json!({
             "slug": "checkout-v2",
             "author": "coding-agent",
             "baseEnv": "prod",
             "patchIds": [patch_id],
         }),
+        &coder_key,
     );
     assert_eq!(pv["ok"], true, "{pv}");
 
@@ -617,7 +653,15 @@ fn end_to_end_signed_prod_preview_approval_effect_cosign_and_excision_by_authori
         .unwrap();
     assert_eq!(
         apr_payload,
-        canonical_preview_approval_payload("checkout-v2", "release-agent")
+        canonical_rpc_action_payload(
+            "ket_preview_approve",
+            prep_apr["workspaceId"].as_str().unwrap(),
+            prep_apr["frontier"].as_str().unwrap(),
+            "release-agent",
+            &json!({ "slug": "checkout-v2", "targetEnv": "prod" }),
+            prep_apr["nonce"].as_str().unwrap(),
+            prep_apr["timestamp"].as_u64().unwrap(),
+        )
     );
 
     let (missing_apr_sig, _) = ui_post(
@@ -627,6 +671,8 @@ fn end_to_end_signed_prod_preview_approval_effect_cosign_and_excision_by_authori
             "kind": "preview_approve",
             "slug": "checkout-v2",
             "approverId": "release-agent",
+            "nonce": prep_apr["nonce"],
+            "timestamp": prep_apr["timestamp"],
         }),
     );
     assert_eq!(missing_apr_sig, 403);
@@ -640,11 +686,26 @@ fn end_to_end_signed_prod_preview_approval_effect_cosign_and_excision_by_authori
             "slug": "checkout-v2",
             "approverId": "release-agent",
             "approverSignature": wrong_sig,
+            "nonce": prep_apr["nonce"],
+            "timestamp": prep_apr["timestamp"],
         }),
     );
     assert_eq!(forged_apr, 403);
 
-    let prom_payload = canonical_promote_payload("checkout-v2", "prod", "release-agent");
+    let (prep_prom_code, prep_prom) = ui_post(
+        &daemon,
+        "/api/ui/prepare-approve",
+        &json!({
+            "kind": "promote_preview",
+            "slug": "checkout-v2",
+            "toEnv": "prod",
+            "actorId": "release-agent",
+        }),
+    );
+    assert_eq!(prep_prom_code, 200, "{prep_prom}");
+    let prom_payload = B64
+        .decode(prep_prom["canonicalPayloadB64"].as_str().unwrap())
+        .unwrap();
     let prom_sig = release_agent_key.sign_bytes(&prom_payload).unwrap();
     let (pre_apr_prom, _) = ui_post(
         &daemon,
@@ -655,6 +716,8 @@ fn end_to_end_signed_prod_preview_approval_effect_cosign_and_excision_by_authori
             "toEnv": "prod",
             "actorId": "release-agent",
             "signature": prom_sig,
+            "nonce": prep_prom["nonce"],
+            "timestamp": prep_prom["timestamp"],
         }),
     );
     assert_eq!(pre_apr_prom, 403);
@@ -669,11 +732,27 @@ fn end_to_end_signed_prod_preview_approval_effect_cosign_and_excision_by_authori
             "approverId": "release-agent",
             "approverSignature": valid_apr_sig,
             "targetEnv": "prod",
+            "nonce": prep_apr["nonce"],
+            "timestamp": prep_apr["timestamp"],
         }),
     );
     assert_eq!(apr_ok, 200, "{apr_body}");
     assert_eq!(apr_body["ok"], true);
 
+    let (prep_second_prom_code, prep_second_prom) = ui_post(
+        &daemon,
+        "/api/ui/prepare-approve",
+        &json!({
+            "kind": "promote_preview",
+            "slug": "checkout-v2",
+            "toEnv": "prod",
+            "actorId": "release-agent",
+        }),
+    );
+    assert_eq!(prep_second_prom_code, 200, "{prep_second_prom}");
+    let second_prom_sig = release_agent_key
+        .sign_bytes(&B64.decode(prep_second_prom["canonicalPayloadB64"].as_str().unwrap()).unwrap())
+        .unwrap();
     let (prom_ok, prom_body) = ui_post(
         &daemon,
         "/api/ui/submit-signed",
@@ -682,7 +761,9 @@ fn end_to_end_signed_prod_preview_approval_effect_cosign_and_excision_by_authori
             "slug": "checkout-v2",
             "toEnv": "prod",
             "actorId": "release-agent",
-            "signature": prom_sig,
+            "signature": second_prom_sig,
+            "nonce": prep_second_prom["nonce"],
+            "timestamp": prep_second_prom["timestamp"],
         }),
     );
     assert_eq!(prom_ok, 200, "{prom_body}");
@@ -753,8 +834,21 @@ fn end_to_end_signed_prod_preview_approval_effect_cosign_and_excision_by_authori
     assert_eq!(taint_ok, 200, "{taint_body}");
     assert_eq!(taint_body["partition"]["malicious"].as_array().unwrap().len(), 2);
 
-    let excise_payload = canonical_excise_payload("coding-agent", "security-agent");
-    let excise_sig = sec_agent_key.sign_bytes(&excise_payload).unwrap();
+    let (prep_ex_code, prep_ex) = ui_post(
+        &daemon,
+        "/api/ui/prepare-approve",
+        &json!({
+            "kind": "excise_actor",
+            "badActorId": "coding-agent",
+            "requesterId": "security-agent",
+        }),
+    );
+    assert_eq!(prep_ex_code, 200, "{prep_ex}");
+    let excise_sig = sec_agent_key
+        .sign_bytes(&B64.decode(prep_ex["canonicalPayloadB64"].as_str().unwrap()).unwrap())
+        .unwrap();
+    let unauth_nonce = generate_action_nonce().unwrap();
+    let unauth_ts = prep_ex["timestamp"].as_u64().unwrap();
     let (excise_unauth, _) = ui_post(
         &daemon,
         "/api/ui/submit-signed",
@@ -762,7 +856,17 @@ fn end_to_end_signed_prod_preview_approval_effect_cosign_and_excision_by_authori
             "kind": "excise_actor",
             "badActorId": "coding-agent",
             "requesterId": "release-agent",
-            "signature": release_agent_key.sign_bytes(&canonical_excise_payload("coding-agent", "release-agent")).unwrap(),
+            "nonce": unauth_nonce,
+            "timestamp": unauth_ts,
+            "signature": release_agent_key.sign_bytes(&canonical_rpc_action_payload(
+                "ket_excise_actor",
+                prep_ex["workspaceId"].as_str().unwrap(),
+                prep_ex["frontier"].as_str().unwrap(),
+                "release-agent",
+                &json!({"actorId": "coding-agent"}),
+                &unauth_nonce,
+                unauth_ts,
+            )).unwrap(),
         }),
     );
     assert_eq!(excise_unauth, 403);
@@ -775,6 +879,8 @@ fn end_to_end_signed_prod_preview_approval_effect_cosign_and_excision_by_authori
             "badActorId": "coding-agent",
             "requesterId": "security-agent",
             "signature": excise_sig,
+            "nonce": prep_ex["nonce"],
+            "timestamp": prep_ex["timestamp"],
         }),
     );
     assert_eq!(excise_ok, 200, "{excise_body}");
@@ -789,7 +895,12 @@ fn preview_url_rejects_xss_schemes_across_rpc_and_webhook_and_accepts_http_https
     use std::time::{SystemTime, UNIX_EPOCH};
 
     let (_dir, mut ws) = oxc_workspace();
-    ws.ensure_agent("agent-a").unwrap();
+    let agent_a = ActorKeyPair::generate("agent-a").unwrap();
+    ws.register_public_key_agent(
+        "agent-a",
+        &agent_a.public_key_b64,
+        CapabilityPolicy::operator_full(),
+    );
     let webhook_secret = "preview-url-xss-secret";
     let daemon = KetHttpDaemon::start_with_auth(
         Arc::new(Mutex::new(ws)),
@@ -799,28 +910,30 @@ fn preview_url_rejects_xss_schemes_across_rpc_and_webhook_and_accepts_http_https
     )
     .unwrap();
 
-    let land = rpc_call(
+    let land = signed_rpc_call(
         &daemon,
         "ket_land",
-        &json!({
+        json!({
             "actorId": "agent-a",
             "symbol": "f",
             "module": "m",
             "code": "export function f(): number { return 99; }"
         }),
+        &agent_a,
     );
     assert_eq!(land["ok"], true, "{land}");
     let patch_id = land["patchId"].as_str().unwrap().to_string();
 
-    let pv = rpc_call(
+    let pv = signed_rpc_call(
         &daemon,
         "ket_preview_create",
-        &json!({
+        json!({
             "slug": "xss-check",
             "author": "agent-a",
             "baseEnv": "prod",
             "patchIds": [patch_id],
         }),
+        &agent_a,
     );
     assert_eq!(pv["ok"], true, "{pv}");
 
@@ -900,14 +1013,16 @@ fn preview_url_rejects_xss_schemes_across_rpc_and_webhook_and_accepts_http_https
         );
     }
 
-    let ok_http = rpc_call(
+    let ok_http = signed_rpc_call(
         &daemon,
         "ket_preview_set_deployment",
-        &json!({
+        json!({
+            "actorId": "agent-a",
             "slug": "xss-check",
             "previewUrl": "http://127.0.0.1:4173/preview?tab=1",
             "status": "ready"
         }),
+        &agent_a,
     );
     assert_eq!(ok_http["ok"], true, "{ok_http}");
     assert_eq!(

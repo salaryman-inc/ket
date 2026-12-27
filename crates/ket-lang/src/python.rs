@@ -309,7 +309,7 @@ impl LanguageAdapter for PythonLanguageAdapter {
                     NodeKind::Statement => "py_stmt",
                     _ => "py_fn",
                 };
-                graph.allocate_unique_id(prefix, &input.module, &item.name)
+                graph.allocate_deterministic_id(prefix, &input.module, &item.name)
             };
 
             let (symbol_spans, edges, bound) = bind_py_body_scoped(

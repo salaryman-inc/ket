@@ -110,13 +110,18 @@ pub(super) fn run(command: Commands) -> Result<(), String> {
                         unsafe_unsandboxed_witnesses || unsafe_unsandboxed_env_enabled();
                     let mut ws = KetWorkspaceServer::new(root, None, McpProfile::Full)?
                         .with_unsafe_unsandboxed_witnesses(allow_unsandboxed);
-                    let actor_id = match actor {
-                        Some(a) => a,
-                        None => super::daily::signer(&ws)?.actor_id,
-                    };
+                    let key = super::daily::signer(&ws)?;
+                    if let Some(requested_actor) = actor {
+                        if requested_actor != key.actor_id {
+                            return Err(format!(
+                                "Local signing key belongs to '{}', not '--actor {requested_actor}'. Set KET_SIGNING_KEY to sign as {requested_actor}.",
+                                key.actor_id
+                            ));
+                        }
+                    }
                     let mut payload = json!({
                         "source": source,
-                        "actorId": actor_id,
+                        "actorId": key.actor_id,
                         "allowFailing": allow_failing,
                     });
                     if !target_nodes.is_empty() {
@@ -131,7 +136,13 @@ pub(super) fn run(command: Commands) -> Result<(), String> {
                     if let Some(custom) = code {
                         payload["code"] = json!(custom);
                     }
-                    let res = ws.call_tool("ket_pin_counterexample", &payload)?;
+                    let res = super::daily::call_signed_tool(
+                        &mut ws,
+                        "ket_pin_counterexample",
+                        payload,
+                        &key,
+                        None,
+                    )?;
                     if res["ok"] != true {
                         return Err(res["reason"]
                             .as_str()
