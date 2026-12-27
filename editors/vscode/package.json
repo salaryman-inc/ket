@@ -25,6 +25,17 @@
     "onLanguage:svelte"
   ],
   "main": "./out/extension.js",
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "restrictedConfigurations": [
+        "ket.serverPath",
+        "ket.serverArgs",
+        "ket.webUiUrl"
+      ],
+      "description": "In untrusted workspaces, Ket ignores workspace-level server and Web UI configuration overrides and will not spawn local ket processes."
+    }
+  },
   "contributes": {
     "commands": [
       {
@@ -50,6 +61,7 @@
         "ket.serverPath": {
           "type": "string",
           "default": "ket",
+          "scope": "machine",
           "description": "Path to the ket or ket-lsp executable."
         },
         "ket.serverArgs": {
@@ -60,6 +72,7 @@
           "default": [
             "lsp"
           ],
+          "scope": "machine",
           "description": "Arguments passed when launching the Ket language server (set to [] when pointing ket.serverPath directly at ket-lsp)."
         },
         "ket.webUiUrl": {
@@ -72,7 +85,8 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "compile": "tsc -p ./"
+    "compile": "tsc -p ./",
+    "test": "npm run compile && node --test test/extension.test.mjs"
   },
   "devDependencies": {
     "typescript": "^5.7.0"
