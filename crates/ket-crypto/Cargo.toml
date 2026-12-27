@@ -16,5 +16,9 @@ rand_core.workspace = true
 thiserror.workspace = true
 tempfile.workspace = true
 
+[dev-dependencies]
+proptest.workspace = true
+stateright.workspace = true
+
 [lints]
 workspace = true

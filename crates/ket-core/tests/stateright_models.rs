@@ -1,0 +1,840 @@
+//! Exhaustive finite-state model checks using `stateright` for core `ket-core` state machines:
+//! - `FinalityController` (Theorem 11: Loop-2 finality safety)
+//! - `EnvironmentManager` (preview separation-of-duties, auto-rebase approval invalidation, excision)
+//! - `KetRepo` (concurrent submission, superposition formation, partial advancement, and resolution)
+
+use ket_core::{
+    CausalPatch, Contract, EnvironmentManager, FinalityController, FinalityState, GraphOp,
+    KetRepo, NodeKind, PersistedEnvState, SemanticGraph, SemanticNode,
+};
+use stateright::{Checker, Model, Property};
+use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{Hash, Hasher};
+
+fn make_fn(id: &str, module: &str, name: &str, body: &str) -> SemanticNode {
+    SemanticNode {
+        id: id.to_string(),
+        module: module.to_string(),
+        kind: NodeKind::Function,
+        name: name.to_string(),
+        language: "ts".to_string(),
+        file_path: None,
+        directive: None,
+        order_rank: None,
+        leading_trivia: None,
+        previous_names: vec![],
+        exported: true,
+        is_default_export: false,
+        contract: Contract {
+            signature: format!("export function {name}()"),
+            behavior_tags: vec![],
+            signature_spans: vec![],
+        },
+        body: body.to_string(),
+        edges: vec![],
+        external_imports: vec![],
+        symbol_spans: vec![],
+        span_indexed: false,
+        assumptions: vec![],
+    }
+}
+
+fn make_patch(
+    id: &str,
+    author: &str,
+    base_frontier: &str,
+    co_signed: bool,
+    mutates: Vec<GraphOp>,
+) -> CausalPatch {
+    CausalPatch {
+        id: id.to_string(),
+        author: author.to_string(),
+        intent: id.to_string(),
+        goal_id: None,
+        base_frontier: base_frontier.to_string(),
+        parents: vec![],
+        assumes: vec![],
+        mutates,
+        witnesses: vec![],
+        principal: None,
+        signature: None,
+        read_deps: vec![],
+        removed_witnesses: vec![],
+        co_signed,
+        authorization: None,
+    }
+}
+
+/// Finite-state model checking `FinalityController` against Theorem 11.
+#[derive(Debug, Clone)]
+struct FinalityModel;
+
+#[derive(Debug, Clone)]
+struct FinalityModelState {
+    controller: FinalityController,
+    settled_once: BTreeSet<String>,
+    loop2_mutated_settled: bool,
+    depth: u8,
+}
+
+impl PartialEq for FinalityModelState {
+    fn eq(&self, other: &Self) -> bool {
+        self.controller.records == other.controller.records
+            && self.settled_once == other.settled_once
+            && self.loop2_mutated_settled == other.loop2_mutated_settled
+            && self.depth == other.depth
+    }
+}
+
+impl Eq for FinalityModelState {}
+
+impl Hash for FinalityModelState {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.depth.hash(state);
+        self.loop2_mutated_settled.hash(state);
+        self.settled_once.hash(state);
+        for (k, v) in &self.controller.records {
+            k.hash(state);
+            std::mem::discriminant(&v.state).hash(state);
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum FinalityAction {
+    MarkTentative(&'static str),
+    Settle(&'static str),
+    Loop2ExciseTentative(&'static str),
+    Loop2RollBackTentative(&'static str),
+    SecurityExciseCompromised(&'static str),
+}
+
+impl Model for FinalityModel {
+    type State = FinalityModelState;
+    type Action = FinalityAction;
+
+    fn init_states(&self) -> Vec<Self::State> {
+        vec![FinalityModelState {
+            controller: FinalityController::default(),
+            settled_once: BTreeSet::new(),
+            loop2_mutated_settled: false,
+            depth: 0,
+        }]
+    }
+
+    fn actions(&self, state: &Self::State, actions: &mut Vec<Self::Action>) {
+        if state.depth >= 5 {
+            return;
+        }
+        for pid in ["p1", "p2"] {
+            actions.push(FinalityAction::MarkTentative(pid));
+            actions.push(FinalityAction::Settle(pid));
+            actions.push(FinalityAction::Loop2ExciseTentative(pid));
+            actions.push(FinalityAction::Loop2RollBackTentative(pid));
+            actions.push(FinalityAction::SecurityExciseCompromised(pid));
+        }
+    }
+
+    fn next_state(&self, last_state: &Self::State, action: Self::Action) -> Option<Self::State> {
+        let mut next = last_state.clone();
+        next.depth += 1;
+        match action {
+            FinalityAction::MarkTentative(pid) => {
+                if next.controller.records.contains_key(pid) {
+                    return None;
+                }
+                next.controller.mark_tentative(pid);
+            }
+            FinalityAction::Settle(pid) => {
+                if matches!(
+                    next.controller.records.get(pid).map(|r| &r.state),
+                    Some(FinalityState::Tentative)
+                ) {
+                    next.controller.settle(pid);
+                    next.settled_once.insert(pid.to_string());
+                } else {
+                    return None;
+                }
+            }
+            FinalityAction::Loop2ExciseTentative(pid) => {
+                let was_settled = next
+                    .controller
+                    .records
+                    .get(pid)
+                    .is_some_and(|r| r.state == FinalityState::Settled);
+                let res = next.controller.excise_tentative(pid, "probe failed");
+                if was_settled
+                    && (res.is_ok()
+                        || next
+                            .controller
+                            .records
+                            .get(pid)
+                            .is_none_or(|r| r.state != FinalityState::Settled))
+                {
+                    next.loop2_mutated_settled = true;
+                }
+            }
+            FinalityAction::Loop2RollBackTentative(pid) => {
+                let was_settled = next
+                    .controller
+                    .records
+                    .get(pid)
+                    .is_some_and(|r| r.state == FinalityState::Settled);
+                let res = next
+                    .controller
+                    .roll_back_tentative(pid, "probe failed", None);
+                if was_settled
+                    && (res.is_ok()
+                        || next
+                            .controller
+                            .records
+                            .get(pid)
+                            .is_none_or(|r| r.state != FinalityState::Settled))
+                {
+                    next.loop2_mutated_settled = true;
+                }
+            }
+            FinalityAction::SecurityExciseCompromised(pid) => {
+                if next.controller.records.contains_key(pid) {
+                    next.controller
+                        .excise_compromised(pid, "compromised actor");
+                } else {
+                    return None;
+                }
+            }
+        }
+        Some(next)
+    }
+
+    fn properties(&self) -> Vec<Property<Self>> {
+        vec![
+            Property::<Self>::always("theorem 11: loop-2 probes never mutate settled patches", |_, s| {
+                !s.loop2_mutated_settled
+            }),
+            Property::<Self>::sometimes("can settle and later security-excise a patch", |_, s| {
+                s.settled_once.contains("p1")
+                    && s.controller
+                        .records
+                        .get("p1")
+                        .is_some_and(|r| r.state == FinalityState::Excised)
+            }),
+        ]
+    }
+}
+
+#[test]
+fn stateright_finality_controller_theorem_11() {
+    FinalityModel
+        .checker()
+        .spawn_bfs()
+        .join()
+        .assert_properties();
+}
+
+/// Finite-state model checking `EnvironmentManager` multi-actor preview, promotion,
+/// auto-rebase approval invalidation, and excision workflows.
+#[derive(Debug, Clone)]
+struct EnvironmentWorkflowModel {
+    base_graph: SemanticGraph,
+    patches: BTreeMap<String, CausalPatch>,
+}
+
+#[derive(Debug, Clone)]
+struct EnvModelState {
+    persisted: PersistedEnvState,
+    excised: BTreeSet<String>,
+    stale_approval_detected: bool,
+    unapproved_prod_bypass: bool,
+    dirty_preview_promoted: bool,
+    depth: u8,
+}
+
+impl EnvModelState {
+    fn canonical_key(&self) -> Vec<u8> {
+        serde_json::to_vec(&(
+            &self.persisted.environments,
+            &self.persisted.previews,
+            &self.excised,
+            self.stale_approval_detected,
+            self.unapproved_prod_bypass,
+            self.dirty_preview_promoted,
+            self.depth,
+        ))
+        .unwrap_or_default()
+    }
+}
+
+impl PartialEq for EnvModelState {
+    fn eq(&self, other: &Self) -> bool {
+        self.canonical_key() == other.canonical_key()
+    }
+}
+
+impl Eq for EnvModelState {}
+
+impl Hash for EnvModelState {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.canonical_key().hash(state);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum EnvAction {
+    LandInDev(&'static str),
+    LandInProdUncosigned(&'static str),
+    LandInProdCosigned(&'static str),
+    CreatePreview {
+        slug: &'static str,
+        patch_id: &'static str,
+        base_env: &'static str,
+    },
+    ApprovePreview {
+        slug: &'static str,
+        approver: &'static str,
+    },
+    PromotePreviewToProd(&'static str),
+    PromoteDevToProd,
+    ExcisePatch(&'static str),
+}
+
+impl EnvironmentWorkflowModel {
+    fn new() -> Self {
+        let base_graph = SemanticGraph::new([
+            make_fn("n1", "m", "f1", "export function @{self}() { return 1; }"),
+            make_fn("n2", "m", "f2", "export function @{self}() { return 2; }"),
+        ]);
+        let mut patches = BTreeMap::new();
+        patches.insert(
+            "p_alice".to_string(),
+            make_patch(
+                "p_alice",
+                "alice",
+                "prod@F0",
+                false,
+                vec![GraphOp::MutateBody {
+                    node_id: "n1".to_string(),
+                    new_body: "export function @{self}() { return 10; }".to_string(),
+                    new_edges: vec![],
+                    new_symbol_spans: None,
+                }],
+            ),
+        );
+        patches.insert(
+            "p_bob_n2".to_string(),
+            make_patch(
+                "p_bob_n2",
+                "bob",
+                "prod@F0",
+                true,
+                vec![GraphOp::MutateBody {
+                    node_id: "n2".to_string(),
+                    new_body: "export function @{self}() { return 20; }".to_string(),
+                    new_edges: vec![],
+                    new_symbol_spans: None,
+                }],
+            ),
+        );
+        patches.insert(
+            "p_bob_conflict_n1".to_string(),
+            make_patch(
+                "p_bob_conflict_n1",
+                "bob",
+                "prod@F0",
+                true,
+                vec![GraphOp::MutateBody {
+                    node_id: "n1".to_string(),
+                    new_body: "export function @{self}() { return 99; }".to_string(),
+                    new_edges: vec![],
+                    new_symbol_spans: None,
+                }],
+            ),
+        );
+        Self {
+            base_graph,
+            patches,
+        }
+    }
+
+    fn hydrate(&self, state: &EnvModelState) -> EnvironmentManager {
+        let mut mgr = EnvironmentManager::new(self.base_graph.clone());
+        mgr.restore_persisted_state(state.persisted.clone());
+        mgr
+    }
+}
+
+impl Model for EnvironmentWorkflowModel {
+    type State = EnvModelState;
+    type Action = EnvAction;
+
+    fn init_states(&self) -> Vec<Self::State> {
+        let mut mgr = EnvironmentManager::new(self.base_graph.clone());
+        for p in self.patches.values() {
+            mgr.record_patch(p.clone());
+        }
+        vec![EnvModelState {
+            persisted: mgr.export_persisted_state(),
+            excised: BTreeSet::new(),
+            stale_approval_detected: false,
+            unapproved_prod_bypass: false,
+            dirty_preview_promoted: false,
+            depth: 0,
+        }]
+    }
+
+    fn actions(&self, state: &Self::State, actions: &mut Vec<Self::Action>) {
+        if state.depth >= 4 {
+            return;
+        }
+        actions.push(EnvAction::LandInDev("p_alice"));
+        actions.push(EnvAction::LandInProdUncosigned("p_alice"));
+        actions.push(EnvAction::LandInProdCosigned("p_bob_n2"));
+        actions.push(EnvAction::LandInProdCosigned("p_bob_conflict_n1"));
+        actions.push(EnvAction::CreatePreview {
+            slug: "pv1",
+            patch_id: "p_alice",
+            base_env: "prod",
+        });
+        actions.push(EnvAction::ApprovePreview {
+            slug: "pv1",
+            approver: "alice",
+        });
+        actions.push(EnvAction::ApprovePreview {
+            slug: "pv1",
+            approver: "carol",
+        });
+        actions.push(EnvAction::PromotePreviewToProd("pv1"));
+        actions.push(EnvAction::PromoteDevToProd);
+        actions.push(EnvAction::ExcisePatch("p_alice"));
+    }
+
+    fn next_state(&self, last_state: &Self::State, action: Self::Action) -> Option<Self::State> {
+        let mut mgr = self.hydrate(last_state);
+        let mut next = last_state.clone();
+        next.depth += 1;
+
+        let prev_frontiers: BTreeMap<String, String> = mgr
+            .previews
+            .iter()
+            .map(|(k, v)| (k.clone(), v.base_frontier.clone()))
+            .collect();
+
+        match action {
+            EnvAction::LandInDev(pid) => {
+                if next.excised.contains(pid) {
+                    return None;
+                }
+                let p = self.patches.get(pid)?.clone();
+                if mgr.land_in_env("dev", p).is_err() {
+                    return None;
+                }
+            }
+            EnvAction::LandInProdUncosigned(pid) => {
+                if next.excised.contains(pid) {
+                    return None;
+                }
+                let mut p = self.patches.get(pid)?.clone();
+                p.co_signed = false;
+                if mgr.land_in_env("prod", p).is_ok() {
+                    next.unapproved_prod_bypass = true;
+                } else {
+                    return None;
+                }
+            }
+            EnvAction::LandInProdCosigned(pid) => {
+                if next.excised.contains(pid) {
+                    return None;
+                }
+                let p = self.patches.get(pid)?.clone();
+                if mgr.land_in_env("prod", p).is_err() {
+                    return None;
+                }
+            }
+            EnvAction::CreatePreview {
+                slug,
+                patch_id,
+                base_env,
+            } => {
+                if next.excised.contains(patch_id) {
+                    return None;
+                }
+                if mgr
+                    .create_preview(slug, "alice", base_env, vec![patch_id.to_string()])
+                    .is_err()
+                {
+                    return None;
+                }
+            }
+            EnvAction::ApprovePreview { slug, approver } => {
+                if mgr.approve_preview(slug, approver).is_err() {
+                    return None;
+                }
+            }
+            EnvAction::PromotePreviewToProd(slug) => {
+                let was_dirty = mgr
+                    .previews
+                    .get(slug)
+                    .is_some_and(|pv| !pv.clean || pv.conflict_count > 0);
+                let had_approval = mgr
+                    .previews
+                    .get(slug)
+                    .is_some_and(|pv| pv.has_approval_for("prod"));
+                if mgr.promote_preview(slug, "prod", "carol").is_ok() {
+                    if was_dirty {
+                        next.dirty_preview_promoted = true;
+                    }
+                    if !had_approval {
+                        next.unapproved_prod_bypass = true;
+                    }
+                } else {
+                    return None;
+                }
+            }
+            EnvAction::PromoteDevToProd => {
+                if mgr.promote_env("dev", "prod").is_ok() {
+                    next.unapproved_prod_bypass = true;
+                } else {
+                    return None;
+                }
+            }
+            EnvAction::ExcisePatch(pid) => {
+                let mut set = BTreeSet::new();
+                set.insert(pid.to_string());
+                mgr.excise_patches(&set);
+                next.excised.insert(pid.to_string());
+            }
+        }
+
+        for (slug, pv) in &mgr.previews {
+            if let Some(old_frontier) = prev_frontiers.get(slug) {
+                if old_frontier != &pv.base_frontier
+                    && (!pv.approved_by.is_empty() || !pv.approvals.is_empty())
+                {
+                    next.stale_approval_detected = true;
+                }
+            }
+        }
+
+        next.persisted = mgr.export_persisted_state();
+        Some(next)
+    }
+
+    fn properties(&self) -> Vec<Property<Self>> {
+        vec![
+            Property::<Self>::always("no unapproved prod bypass", |_, s| {
+                !s.unapproved_prod_bypass
+            }),
+            Property::<Self>::always("dirty previews are never promoted", |_, s| {
+                !s.dirty_preview_promoted
+            }),
+            Property::<Self>::always("rebasing a preview always clears stale approvals", |_, s| {
+                !s.stale_approval_detected
+            }),
+            Property::<Self>::always("separation of duties on all preview approvals", |_, s| {
+                s.persisted.previews.values().all(|pv| {
+                    let authors = pv.all_authors();
+                    pv.approved_by.iter().all(|a| !authors.contains(a))
+                        && pv.approvals.iter().all(|r| !authors.contains(&r.approver_id))
+                })
+            }),
+            Property::<Self>::always("preview clean flag matches zero conflict count", |_, s| {
+                s.persisted
+                    .previews
+                    .values()
+                    .all(|pv| pv.clean == (pv.conflict_count == 0))
+            }),
+            Property::<Self>::always("excised patches never remain in envs or previews", |_, s| {
+                let env_clean = s.persisted.environments.values().all(|env| {
+                    env.patch_ids.iter().all(|pid| !s.excised.contains(pid))
+                });
+                let pv_clean = s.persisted.previews.values().all(|pv| {
+                    pv.patch_ids.iter().all(|pid| !s.excised.contains(pid))
+                });
+                env_clean && pv_clean
+            }),
+            Property::<Self>::always("all environments remain cleanly materializable", |m, s| {
+                let mgr = m.hydrate(s);
+                mgr.environments
+                    .values()
+                    .all(|env| mgr.materialize_graph(&env.patch_ids).is_ok())
+            }),
+            Property::<Self>::sometimes("can create, approve, and promote preview to prod", |_, s| {
+                s.persisted
+                    .environments
+                    .get("prod")
+                    .is_some_and(|env| env.patch_ids.contains(&"p_alice".to_string()))
+            }),
+            Property::<Self>::sometimes("auto-rebase invalidates approval when prod moves", |_, s| {
+                s.persisted
+                    .previews
+                    .get("pv1")
+                    .is_some_and(|pv| pv.rebase_count > 0 && pv.approved_by.is_empty())
+            }),
+        ]
+    }
+}
+
+#[test]
+fn stateright_environment_manager_invariants() {
+    EnvironmentWorkflowModel::new()
+        .checker()
+        .spawn_bfs()
+        .join()
+        .assert_properties();
+}
+
+/// Finite-state model checking `KetRepo` concurrent patch submission, partial clean advancement,
+/// superposition creation, and `ResolveSuperposition` collapse.
+#[derive(Debug, Clone)]
+struct FrontierSolverModel {
+    base_graph: SemanticGraph,
+    patches: BTreeMap<String, CausalPatch>,
+}
+
+#[derive(Debug, Clone)]
+struct RepoModelState {
+    repo: KetRepo,
+    submitted: BTreeSet<String>,
+    merkle_mismatch: bool,
+    frontier_regressed: bool,
+    landed_lost: bool,
+    depth: u8,
+}
+
+impl RepoModelState {
+    fn fingerprint(&self) -> (usize, String, Vec<String>, Vec<String>, Vec<String>, u8) {
+        (
+            self.repo.frontier_index,
+            self.repo.graph.merkle_root_hex(),
+            self.repo.pending_patches.iter().map(|p| p.id.clone()).collect(),
+            self.repo.landed_patches.iter().map(|p| p.id.clone()).collect(),
+            self.repo
+                .active_superpositions
+                .iter()
+                .map(|s| s.node_id.clone())
+                .collect(),
+            self.depth,
+        )
+    }
+}
+
+impl PartialEq for RepoModelState {
+    fn eq(&self, other: &Self) -> bool {
+        self.fingerprint() == other.fingerprint()
+            && self.submitted == other.submitted
+            && self.merkle_mismatch == other.merkle_mismatch
+            && self.frontier_regressed == other.frontier_regressed
+            && self.landed_lost == other.landed_lost
+    }
+}
+
+impl Eq for RepoModelState {}
+
+impl Hash for RepoModelState {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.fingerprint().hash(state);
+        self.submitted.hash(state);
+        self.merkle_mismatch.hash(state);
+        self.frontier_regressed.hash(state);
+        self.landed_lost.hash(state);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum RepoAction {
+    Submit(&'static str),
+    Solve,
+}
+
+impl FrontierSolverModel {
+    fn new() -> Self {
+        let base_graph = SemanticGraph::new([
+            make_fn("n1", "pricing", "tax", "export function @{self}() { return 1; }"),
+            make_fn("n2", "pricing", "fee", "export function @{self}() { return 2; }"),
+        ]);
+        let mut patches = BTreeMap::new();
+        patches.insert(
+            "p_n1_a".to_string(),
+            make_patch(
+                "p_n1_a",
+                "alice",
+                "F0",
+                false,
+                vec![GraphOp::MutateBody {
+                    node_id: "n1".to_string(),
+                    new_body: "export function @{self}() { return 10; }".to_string(),
+                    new_edges: vec![],
+                    new_symbol_spans: None,
+                }],
+            ),
+        );
+        patches.insert(
+            "p_n1_b".to_string(),
+            make_patch(
+                "p_n1_b",
+                "bob",
+                "F0",
+                false,
+                vec![GraphOp::MutateBody {
+                    node_id: "n1".to_string(),
+                    new_body: "export function @{self}() { return 20; }".to_string(),
+                    new_edges: vec![],
+                    new_symbol_spans: None,
+                }],
+            ),
+        );
+        patches.insert(
+            "p_n2_rename".to_string(),
+            make_patch(
+                "p_n2_rename",
+                "carol",
+                "F0",
+                false,
+                vec![GraphOp::RenameSymbol {
+                    node_id: "n2".to_string(),
+                    new_name: "serviceFee".to_string(),
+                }],
+            ),
+        );
+        patches.insert(
+            "p_resolve_n1".to_string(),
+            make_patch(
+                "p_resolve_n1",
+                "synth",
+                "F0",
+                false,
+                vec![GraphOp::ResolveSuperposition {
+                    node_id: "n1".to_string(),
+                    supersedes: vec!["p_n1_a".to_string(), "p_n1_b".to_string()],
+                    unified_contract: Contract {
+                        signature: "export function tax()".to_string(),
+                        behavior_tags: vec![],
+                        signature_spans: vec![],
+                    },
+                    unified_body: "export function @{self}() { return 30; }".to_string(),
+                    unified_edges: vec![],
+                    unified_symbol_spans: None,
+                }],
+            ),
+        );
+        Self {
+            base_graph,
+            patches,
+        }
+    }
+}
+
+impl Model for FrontierSolverModel {
+    type State = RepoModelState;
+    type Action = RepoAction;
+
+    fn init_states(&self) -> Vec<Self::State> {
+        vec![RepoModelState {
+            repo: KetRepo::new(self.base_graph.clone(), vec![]),
+            submitted: BTreeSet::new(),
+            merkle_mismatch: false,
+            frontier_regressed: false,
+            landed_lost: false,
+            depth: 0,
+        }]
+    }
+
+    fn actions(&self, state: &Self::State, actions: &mut Vec<Self::Action>) {
+        if state.depth >= 5 {
+            return;
+        }
+        for pid in ["p_n1_a", "p_n1_b", "p_n2_rename"] {
+            if !state.submitted.contains(pid) {
+                actions.push(RepoAction::Submit(pid));
+            }
+        }
+        if !state.repo.active_superpositions.is_empty() && !state.submitted.contains("p_resolve_n1")
+        {
+            actions.push(RepoAction::Submit("p_resolve_n1"));
+        }
+        if !state.repo.pending_patches.is_empty() {
+            actions.push(RepoAction::Solve);
+        }
+    }
+
+    fn next_state(&self, last_state: &Self::State, action: Self::Action) -> Option<Self::State> {
+        let mut next = last_state.clone();
+        next.depth += 1;
+
+        let prev_frontier = next.repo.frontier_index;
+        let prev_landed: BTreeSet<String> = next
+            .repo
+            .landed_patches
+            .iter()
+            .map(|p| p.id.clone())
+            .collect();
+
+        match action {
+            RepoAction::Submit(pid) => {
+                let mut patch = self.patches.get(pid)?.clone();
+                if pid == "p_resolve_n1" {
+                    patch.base_frontier = next.repo.frontier_id();
+                }
+                next.repo.submit_patch(patch);
+                next.submitted.insert(pid.to_string());
+            }
+            RepoAction::Solve => {
+                let _ = next.repo.solve(None);
+            }
+        }
+
+        if next.repo.frontier_index < prev_frontier {
+            next.frontier_regressed = true;
+        }
+        let now_landed: BTreeSet<String> = next
+            .repo
+            .landed_patches
+            .iter()
+            .map(|p| p.id.clone())
+            .collect();
+        if !prev_landed.is_subset(&now_landed) {
+            next.landed_lost = true;
+        }
+        let rebuilt = SemanticGraph::new(next.repo.graph.nodes.values().cloned());
+        if rebuilt.merkle_root_hex() != next.repo.graph.merkle_root_hex() {
+            next.merkle_mismatch = true;
+        }
+
+        Some(next)
+    }
+
+    fn properties(&self) -> Vec<Property<Self>> {
+        vec![
+            Property::<Self>::always("graph merkle root matches freshly rebuilt graph", |_, s| {
+                !s.merkle_mismatch
+            }),
+            Property::<Self>::always("frontier index never regresses", |_, s| {
+                !s.frontier_regressed
+            }),
+            Property::<Self>::always("landed patches are never lost", |_, s| !s.landed_lost),
+            Property::<Self>::sometimes("forms superposition while clean n2 advances", |_, s| {
+                s.repo.active_superpositions.len() == 1
+                    && s.repo
+                        .graph
+                        .get_node("n2")
+                        .is_some_and(|n| n.name == "serviceFee")
+            }),
+            Property::<Self>::sometimes("resolves superposition cleanly via ResolveSuperposition", |_, s| {
+                s.submitted.contains("p_resolve_n1")
+                    && s.repo.active_superpositions.is_empty()
+                    && s.repo
+                        .graph
+                        .get_node("n1")
+                        .is_some_and(|n| n.body.contains("30"))
+            }),
+        ]
+    }
+}
+
+#[test]
+fn stateright_frontier_solver_superposition_and_merkle_invariants() {
+    FrontierSolverModel::new()
+        .checker()
+        .spawn_bfs()
+        .join()
+        .assert_properties();
+}
