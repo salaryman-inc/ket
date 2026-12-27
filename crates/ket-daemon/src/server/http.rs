@@ -4,7 +4,7 @@ use crate::workspace::InboundCallbackError;
 use crate::KetWorkspaceServer;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Request, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{
     sse::{Event, KeepAlive},
@@ -26,23 +26,60 @@ use subtle::ConstantTimeEq;
 use tokio::sync::{broadcast, oneshot};
 
 struct Access {
-    origin: String,
+    host: String,
+    port: u16,
     bearer: String,
     webhook: Option<String>,
+}
+
+impl Access {
+    fn is_allowed_host(&self, raw: &str) -> bool {
+        if raw.eq_ignore_ascii_case(&self.host) {
+            return true;
+        }
+        let localhost = format!("localhost:{}", self.port);
+        if raw.eq_ignore_ascii_case(&localhost) {
+            return true;
+        }
+        self.port == 80
+            && (raw.eq_ignore_ascii_case("127.0.0.1") || raw.eq_ignore_ascii_case("localhost"))
+    }
+
+    fn is_allowed_origin(&self, raw: &str, host: &str) -> bool {
+        raw.strip_prefix("http://")
+            .is_some_and(|authority| {
+                self.is_allowed_host(authority) && authority.eq_ignore_ascii_case(host)
+            })
+    }
+}
+
+fn is_public_ui_asset(method: &Method, path: &str) -> bool {
+    matches!(*method, Method::GET | Method::HEAD)
+        && matches!(path, "/" | "/ui/app.js" | "/ui/style.css")
 }
 
 type Shared = Arc<Dispatcher>;
 
 async fn authorize(State(access): State<Arc<Access>>, req: Request, next: Next) -> Response {
     let headers = req.headers();
+    let mut hosts = headers.get_all(header::HOST).iter();
+    let Some(host_val) = hosts.next().and_then(|v| v.to_str().ok()) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    if hosts.next().is_some() || !access.is_allowed_host(host_val) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     if headers
         .get_all(header::ORIGIN)
         .iter()
-        .any(|v| v.as_bytes() != access.origin.as_bytes())
+        .any(|v| v.to_str().is_err_and(|_| true) || v.to_str().is_ok_and(|o| !access.is_allowed_origin(o, host_val)))
     {
         return StatusCode::FORBIDDEN.into_response();
     }
-    if req.uri().path() != "/api/preview/deployment" {
+    let path = req.uri().path();
+    let is_webhook = req.method() == Method::POST && path == "/api/preview/deployment";
+    let is_ui_asset = is_public_ui_asset(req.method(), path);
+    if !is_webhook && !is_ui_asset {
         let mut values = headers.get_all(header::AUTHORIZATION).iter();
         if !values
             .next()
@@ -56,7 +93,15 @@ async fn authorize(State(access): State<Arc<Access>>, req: Request, next: Next) 
                 .into_response();
         }
     }
-    next.run(req).await
+    let mut response = next.run(req).await;
+    let res_headers = response.headers_mut();
+    res_headers
+        .entry(header::X_CONTENT_TYPE_OPTIONS)
+        .or_insert_with(|| HeaderValue::from_static("nosniff"));
+    res_headers
+        .entry(header::REFERRER_POLICY)
+        .or_insert_with(|| HeaderValue::from_static("no-referrer"));
+    response
 }
 
 async fn webhook(
@@ -236,10 +281,9 @@ impl KetHttpDaemon {
         let listener =
             TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("HTTP bind failed: {e}"))?;
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
-        let addr = format!(
-            "http://{}",
-            listener.local_addr().map_err(|e| e.to_string())?
-        );
+        let local_addr = listener.local_addr().map_err(|e| e.to_string())?;
+        let host = local_addr.to_string();
+        let addr = format!("http://{host}");
         let root = workspace
             .lock()
             .map_err(|e| e.to_string())?
@@ -249,7 +293,8 @@ impl KetHttpDaemon {
         let app = router(
             state.clone(),
             Arc::new(Access {
-                origin: addr.clone(),
+                host,
+                port: local_addr.port(),
                 bearer: format!("Bearer {token}"),
                 webhook,
             }),

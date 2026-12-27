@@ -2673,7 +2673,17 @@ impl KetWorkspaceServer {
             .map_err(|_| InboundCallbackError::BadRequest("Invalid rebaseCount".into()))?),
             None => None,
         };
-        let preview_url = payload["previewUrl"].as_str().map(String::from);
+        let preview_url = match payload.get("previewUrl") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(raw)) => Some(
+                ket_core::validate_preview_url(raw).map_err(InboundCallbackError::BadRequest)?,
+            ),
+            Some(_) => {
+                return Err(InboundCallbackError::BadRequest(
+                    "Invalid previewUrl: must be a string".into(),
+                ));
+            }
+        };
         let message = payload["message"].as_str().map(String::from);
 
         let max_age = self.webhook_max_age_secs;
@@ -3788,7 +3798,11 @@ impl KetWorkspaceServer {
             }
             "ket_preview_set_deployment" => {
                 let slug = args["slug"].as_str().ok_or("slug required")?;
-                let url = args["previewUrl"].as_str().map(String::from);
+                let url = match args.get("previewUrl") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(raw)) => Some(ket_core::validate_preview_url(raw)?),
+                    Some(_) => return Err("Invalid previewUrl: must be a string".into()),
+                };
                 let status = match args["status"].as_str().unwrap_or("ready") {
                     "pending" => PreviewDeployStatus::Pending,
                     "building" => PreviewDeployStatus::Building,

@@ -9,8 +9,8 @@ use crate::storage::{
     RepoRecord, StorageError, TenantTokenRecord,
 };
 use ket_core::{
-    EnvironmentManager, KetRepo, PreviewDeployStatus, PreviewEnvironment, SemanticGraph,
-    SemanticNode, TelemetryCollector,
+    validate_preview_url, EnvironmentManager, KetRepo, PreviewDeployStatus, PreviewEnvironment,
+    SemanticGraph, SemanticNode, TelemetryCollector,
 };
 use ket_crypto::{
     build_slsa_provenance_bundle, verify_lms_release_against_pinned_roots,
@@ -933,6 +933,12 @@ impl TenantManager {
         slug: &str,
         req: UpdatePreviewDeploymentRequest,
     ) -> Result<PreviewEnvironment, TenantError> {
+        let validated_url = req
+            .preview_url
+            .as_deref()
+            .map(validate_preview_url)
+            .transpose()
+            .map_err(TenantError::BadRequest)?;
         let ns = format!("{}/{}", caller.org, caller.repo);
         let lock = self.repo_lock(&ns);
         let _guard = lock
@@ -946,7 +952,7 @@ impl TenantManager {
         let mut mgr = EnvironmentManager::new(base_graph);
         mgr.restore_persisted_state(repo.env_state.clone());
         let pv = mgr
-            .set_preview_deployment(slug, req.preview_url, req.status, req.message)
+            .set_preview_deployment(slug, validated_url, req.status, req.message)
             .map_err(TenantError::NotFound)?;
         repo.env_state = mgr.export_persisted_state();
         self.metadata.upsert_repo(repo)?;

@@ -130,6 +130,102 @@ impl std::fmt::Debug for EnvironmentManager {
     }
 }
 
+const MAX_PREVIEW_URL_LEN: usize = 2048;
+
+/// Validate that a preview deployment URL uses `http://` or `https://` with a valid host
+/// and contains no control characters, whitespace, or HTML-breaking characters.
+pub fn validate_preview_url(raw: &str) -> Result<String, String> {
+    if raw.is_empty() || raw.len() > MAX_PREVIEW_URL_LEN {
+        return Err(
+            "Invalid previewUrl: must be a non-empty http:// or https:// URL (max 2048 bytes)"
+                .into(),
+        );
+    }
+    if raw.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(c, '<' | '>' | '"' | '\'' | '`' | '\\' | '{' | '}' | '|')
+    }) {
+        return Err(
+            "Invalid previewUrl: contains disallowed whitespace, control, or HTML characters"
+                .into(),
+        );
+    }
+
+    let (scheme, rest) = if let Some((_, rest)) = raw
+        .split_at_checked(7)
+        .filter(|(prefix, _)| prefix.eq_ignore_ascii_case("http://"))
+    {
+        ("http", rest)
+    } else if let Some((_, rest)) = raw
+        .split_at_checked(8)
+        .filter(|(prefix, _)| prefix.eq_ignore_ascii_case("https://"))
+    {
+        ("https", rest)
+    } else {
+        return Err("Invalid previewUrl: only http:// and https:// URLs are allowed".into());
+    };
+
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err("Invalid previewUrl: missing host or disallowed userinfo".into());
+    }
+
+    let port_opt = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6, trailing)) = after_open.split_once(']') else {
+            return Err("Invalid previewUrl: malformed IPv6 host".into());
+        };
+        if ipv6.is_empty()
+            || !ipv6
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.'))
+        {
+            return Err("Invalid previewUrl: invalid IPv6 host".into());
+        }
+        if trailing.is_empty() {
+            None
+        } else if let Some(p) = trailing.strip_prefix(':') {
+            Some(p)
+        } else {
+            return Err("Invalid previewUrl: invalid authority after IPv6 host".into());
+        }
+    } else {
+        let mut parts = authority.split(':');
+        let host = parts.next().unwrap_or("");
+        let port_opt = parts.next();
+        if parts.next().is_some() {
+            return Err("Invalid previewUrl: invalid host:port authority".into());
+        }
+        if host.is_empty()
+            || host.starts_with('.')
+            || host.ends_with('.')
+            || host.starts_with('-')
+            || host.ends_with('-')
+            || host.contains("..")
+            || !host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+        {
+            return Err("Invalid previewUrl: invalid host".into());
+        }
+        port_opt
+    };
+
+    if let Some(port_str) = port_opt {
+        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("Invalid previewUrl: invalid port".into());
+        }
+        let port: u16 = port_str
+            .parse()
+            .map_err(|_| "Invalid previewUrl: port out of range".to_string())?;
+        if port == 0 {
+            return Err("Invalid previewUrl: port must be non-zero".into());
+        }
+    }
+
+    Ok(format!("{scheme}://{rest}"))
+}
+
 impl EnvironmentManager {
     pub fn new(base_graph: SemanticGraph) -> Self {
         let mut environments = BTreeMap::new();
@@ -492,11 +588,14 @@ impl EnvironmentManager {
         status: PreviewDeployStatus,
         message: Option<String>,
     ) -> Result<PreviewEnvironment, String> {
+        let validated_url = preview_url
+            .map(|u| validate_preview_url(&u))
+            .transpose()?;
         let pv = self
             .previews
             .get_mut(slug)
             .ok_or_else(|| format!("Unknown preview: {slug}"))?;
-        pv.preview_url = preview_url;
+        pv.preview_url = validated_url;
         pv.deploy_status = status;
         pv.deploy_message = message;
         Ok(pv.clone())
@@ -690,7 +789,13 @@ impl EnvironmentManager {
         }
     }
 
-    pub fn restore_persisted_state(&mut self, state: PersistedEnvState) {
+    pub fn restore_persisted_state(&mut self, mut state: PersistedEnvState) {
+        for pv in state.previews.values_mut() {
+            pv.preview_url = pv
+                .preview_url
+                .take()
+                .and_then(|u| validate_preview_url(&u).ok());
+        }
         self.environments = state.environments;
         self.previews = state.previews;
         self.patch_catalog = state.patch_catalog;

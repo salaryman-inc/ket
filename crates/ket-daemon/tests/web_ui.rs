@@ -99,27 +99,54 @@ fn web_ui_serves_offline_html_and_live_state_with_sse_updates() {
     ws.ensure_agent("agent-a").unwrap();
     let daemon = KetHttpDaemon::start(Arc::new(Mutex::new(ws)), 0).unwrap();
 
-    let unauth = agent().get(format!("{}/", daemon.addr)).call().unwrap();
-    assert_eq!(unauth.status().as_u16(), 401);
+    let assert_strict_ui_headers = |resp: &ureq::http::Response<ureq::Body>, path: &str| {
+        let csp = resp
+            .headers()
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_else(|| panic!("missing Content-Security-Policy on {path}"));
+        assert!(csp.contains("default-src 'self'"), "{path}: {csp}");
+        assert!(csp.contains("script-src 'self'"), "{path}: {csp}");
+        assert!(csp.contains("style-src 'self'"), "{path}: {csp}");
+        assert!(csp.contains("object-src 'none'"), "{path}: {csp}");
+        assert!(csp.contains("frame-ancestors 'none'"), "{path}: {csp}");
+        assert!(
+            !csp.contains("unsafe-inline"),
+            "{path}: CSP must not allow unsafe-inline: {csp}"
+        );
+        assert_eq!(
+            resp.headers()
+                .get("x-content-type-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff"),
+            "{path}"
+        );
+        assert_eq!(
+            resp.headers()
+                .get("referrer-policy")
+                .and_then(|v| v.to_str().ok()),
+            Some("no-referrer"),
+            "{path}"
+        );
+    };
 
-    let mut html_resp = agent()
-        .get(format!("{}/", daemon.addr))
-        .header("Authorization", format!("Bearer {}", daemon.token()))
-        .call()
-        .unwrap();
+    let mut html_resp = agent().get(format!("{}/", daemon.addr)).call().unwrap();
     assert_eq!(html_resp.status().as_u16(), 200);
+    assert_strict_ui_headers(&html_resp, "/");
     let content_type = html_resp.headers()["content-type"].to_str().unwrap();
     assert!(content_type.contains("text/html"), "{content_type}");
     let html = html_resp.body_mut().read_to_string().unwrap();
-    assert!(html.contains("/events"), "missing SSE stream wiring");
-    assert!(html.contains("/api/ui/state"), "missing UI state wiring");
     assert!(
-        html.contains("/api/ui/prepare-resolve"),
-        "missing superposition collapse prepare endpoint"
+        html.contains(r#"<link rel="stylesheet" href="/ui/style.css">"#),
+        "missing stylesheet link"
     );
     assert!(
-        html.contains("/api/ui/submit-signed"),
-        "missing zero-trust signed submit endpoint"
+        html.contains(r#"<script src="/ui/app.js" defer></script>"#),
+        "missing external script link"
+    );
+    assert!(
+        !html.contains("<style>") && !html.contains("<script>"),
+        "HTML must not rely on inline styles or scripts under strict CSP"
     );
     assert!(html.contains("Causal DAG"), "missing DAG/audit explorer");
     assert!(
@@ -129,6 +156,127 @@ fn web_ui_serves_offline_html_and_live_state_with_sse_updates() {
     assert!(
         !html.contains("<script src=\"http") && !html.contains("<link href=\"http"),
         "UI must be 100% offline with zero external CDN links"
+    );
+
+    let mut css_resp = agent()
+        .get(format!("{}/ui/style.css", daemon.addr))
+        .call()
+        .unwrap();
+    assert_eq!(css_resp.status().as_u16(), 200);
+    assert_strict_ui_headers(&css_resp, "/ui/style.css");
+    assert!(
+        css_resp.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .contains("text/css")
+    );
+    let css = css_resp.body_mut().read_to_string().unwrap();
+    assert!(css.contains(".topbar"), "missing stylesheet rules");
+
+    let mut js_resp = agent()
+        .get(format!("{}/ui/app.js", daemon.addr))
+        .call()
+        .unwrap();
+    assert_eq!(js_resp.status().as_u16(), 200);
+    assert_strict_ui_headers(&js_resp, "/ui/app.js");
+    assert!(
+        js_resp.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .contains("javascript")
+    );
+    let js = js_resp.body_mut().read_to_string().unwrap();
+    assert!(js.contains("/events"), "missing SSE stream wiring");
+    assert!(js.contains("/api/ui/state"), "missing UI state wiring");
+    assert!(
+        js.contains("/api/ui/prepare-resolve"),
+        "missing superposition collapse prepare endpoint"
+    );
+    assert!(
+        js.contains("/api/ui/submit-signed"),
+        "missing zero-trust signed submit endpoint"
+    );
+    assert!(
+        js.contains("sanitizeHttpUrl"),
+        "missing client-side previewUrl scheme validation"
+    );
+    assert!(
+        !js.contains("style=\""),
+        "app.js must not emit inline style attributes under strict style-src 'self'"
+    );
+
+    for path in ["/", "/ui/app.js", "/ui/style.css"] {
+        let head_resp = agent().head(format!("{}{path}", daemon.addr)).call().unwrap();
+        assert_eq!(head_resp.status().as_u16(), 200, "HEAD {path}");
+        assert_strict_ui_headers(&head_resp, path);
+
+        let post_resp = agent()
+            .post(format!("{}{path}", daemon.addr))
+            .send_empty()
+            .unwrap();
+        assert_eq!(post_resp.status().as_u16(), 401, "POST {path}");
+    }
+
+    for path in [
+        "/api/ui/state",
+        "/api/ui/superpositions",
+        "/api/ui/story/goal-ui-1",
+        "/api/snapshot",
+        "/events",
+        "/mcp",
+    ] {
+        let unauth = agent()
+            .get(format!("{}{path}", daemon.addr))
+            .call()
+            .unwrap();
+        assert_eq!(unauth.status().as_u16(), 401, "GET {path}");
+    }
+    for path in [
+        "/rpc",
+        "/mcp",
+        "/api/ui/check",
+        "/api/ui/taint-preview",
+        "/api/ui/prepare-resolve",
+        "/api/ui/prepare-approve",
+        "/api/ui/submit-signed",
+    ] {
+        let unauth = agent()
+            .post(format!("{}{path}", daemon.addr))
+            .send_json(json!({}))
+            .unwrap();
+        assert_eq!(unauth.status().as_u16(), 401, "POST {path}");
+    }
+
+    assert_eq!(
+        agent()
+            .get(format!("{}/", daemon.addr))
+            .header("Host", "rebind.attacker.example:8080")
+            .call()
+            .unwrap()
+            .status()
+            .as_u16(),
+        403
+    );
+    assert_eq!(
+        agent()
+            .get(format!("{}/ui/app.js", daemon.addr))
+            .header("Origin", "https://evil.example")
+            .call()
+            .unwrap()
+            .status()
+            .as_u16(),
+        403
+    );
+    assert_eq!(
+        agent()
+            .get(format!("{}/api/ui/state", daemon.addr))
+            .header("Authorization", format!("Bearer {}", daemon.token()))
+            .header("Host", "rebind.attacker.example:8080")
+            .call()
+            .unwrap()
+            .status()
+            .as_u16(),
+        403
     );
 
     let mut sse = open_sse(&daemon);
@@ -632,4 +780,152 @@ fn end_to_end_signed_prod_preview_approval_effect_cosign_and_excision_by_authori
     assert_eq!(excise_ok, 200, "{excise_body}");
     assert_eq!(excise_body["ok"], true);
     assert_eq!(excise_body["excisedCount"], 2);
+}
+
+#[test]
+fn preview_url_rejects_xss_schemes_across_rpc_and_webhook_and_accepts_http_https() {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let (_dir, mut ws) = oxc_workspace();
+    ws.ensure_agent("agent-a").unwrap();
+    let webhook_secret = "preview-url-xss-secret";
+    let daemon = KetHttpDaemon::start_with_auth(
+        Arc::new(Mutex::new(ws)),
+        0,
+        None,
+        Some(webhook_secret.to_string()),
+    )
+    .unwrap();
+
+    let land = rpc_call(
+        &daemon,
+        "ket_land",
+        &json!({
+            "actorId": "agent-a",
+            "symbol": "f",
+            "module": "m",
+            "code": "export function f(): number { return 99; }"
+        }),
+    );
+    assert_eq!(land["ok"], true, "{land}");
+    let patch_id = land["patchId"].as_str().unwrap().to_string();
+
+    let pv = rpc_call(
+        &daemon,
+        "ket_preview_create",
+        &json!({
+            "slug": "xss-check",
+            "author": "agent-a",
+            "baseEnv": "prod",
+            "patchIds": [patch_id],
+        }),
+    );
+    assert_eq!(pv["ok"], true, "{pv}");
+
+    let bad_urls = [
+        "javascript:alert(1)",
+        "JAVASCRIPT:alert(document.domain)",
+        "data:text/html,<script>alert(1)</script>",
+        "vbscript:msgbox(1)",
+        "file:///etc/passwd",
+        "//evil.example/preview",
+        "https://evil.example/a\nb",
+        "https://evil.example/\" onclick=\"alert(1)",
+        "https://",
+        "",
+    ];
+
+    for bad in bad_urls {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "ket_preview_set_deployment",
+                "arguments": {
+                    "slug": "xss-check",
+                    "previewUrl": bad,
+                    "status": "ready"
+                }
+            }
+        });
+        let resp: Value = agent()
+            .post(format!("{}/rpc", daemon.addr))
+            .header("Authorization", format!("Bearer {}", daemon.token()))
+            .send_json(req)
+            .unwrap()
+            .body_mut()
+            .read_json()
+            .unwrap();
+        assert!(
+            resp.get("error").is_some() || resp["result"]["isError"] == true,
+            "ket_preview_set_deployment must reject '{bad}': {resp}"
+        );
+    }
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let send_webhook = |payload: &Value| -> (u16, Value) {
+        let bytes = serde_json::to_vec(payload).unwrap();
+        let mut mac = Hmac::<Sha256>::new_from_slice(webhook_secret.as_bytes()).unwrap();
+        mac.update(&bytes);
+        let sig = format!("sha256={}", hex::encode(mac.finalize().into_bytes()));
+        let mut resp = agent()
+            .post(format!("{}/api/preview/deployment", daemon.addr))
+            .header("Content-Type", "application/json")
+            .header("X-Hub-Signature-256", &sig)
+            .send(&bytes[..])
+            .unwrap();
+        let status = resp.status().as_u16();
+        let body: Value = resp.body_mut().read_json().unwrap();
+        (status, body)
+    };
+
+    for (idx, bad) in bad_urls.iter().enumerate() {
+        let (status, body) = send_webhook(&json!({
+            "slug": "xss-check",
+            "deliveryId": format!("bad-url-{idx}"),
+            "timestamp": now,
+            "deploymentId": format!("dep-bad-{idx}"),
+            "status": "ready",
+            "previewUrl": bad
+        }));
+        assert_eq!(
+            status, 400,
+            "webhook must reject '{bad}' with 400 Bad Request: {body}"
+        );
+    }
+
+    let ok_http = rpc_call(
+        &daemon,
+        "ket_preview_set_deployment",
+        &json!({
+            "slug": "xss-check",
+            "previewUrl": "http://127.0.0.1:4173/preview?tab=1",
+            "status": "ready"
+        }),
+    );
+    assert_eq!(ok_http["ok"], true, "{ok_http}");
+    assert_eq!(
+        ok_http["preview"]["previewUrl"],
+        "http://127.0.0.1:4173/preview?tab=1"
+    );
+
+    let (ok_wh_status, ok_wh_body) = send_webhook(&json!({
+        "slug": "xss-check",
+        "deliveryId": "good-url-1",
+        "timestamp": now,
+        "deploymentId": "dep-good-1",
+        "status": "ready",
+        "previewUrl": "https://xss-check.preview.example.test/app"
+    }));
+    assert_eq!(ok_wh_status, 200, "{ok_wh_body}");
+    assert_eq!(
+        ok_wh_body["preview"]["previewUrl"],
+        "https://xss-check.preview.example.test/app"
+    );
 }

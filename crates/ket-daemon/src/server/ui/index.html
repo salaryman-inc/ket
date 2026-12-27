@@ -4,9 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>ket — Local Semantic Review UI</title>
-  <style>/*__KET_STYLE__*/</style>
+  <link rel="stylesheet" href="/ui/style.css">
 </head>
-<body data-initial-frontier="__KET_FRONTIER__" data-initial-nodes="__KET_NODES__" data-initial-previews="__KET_PREVIEWS__">
+<body>
   <header class="topbar">
     <div class="brand">
       <span class="brand-glyph" aria-hidden="true">|&psi;&rang;</span>
@@ -17,7 +17,7 @@
     </div>
     <div class="topbar-meta">
       <span id="sse-pill" class="pill pill-muted">SSE: Connecting</span>
-      <span id="frontier-pill" class="pill pill-accent">Frontier: __KET_FRONTIER__</span>
+      <span id="frontier-pill" class="pill pill-accent">Frontier: &mdash;</span>
       <span id="merkle-pill" class="pill pill-mono" title="Merkle Root">Merkle: &mdash;</span>
       <span id="conflict-pill" class="pill pill-ok">0 Conflicts</span>
       <button id="auth-btn" class="btn btn-ghost" type="button">Auth Token</button>
@@ -38,12 +38,12 @@
       <div class="metrics-grid">
         <div class="card metric">
           <span class="metric-label">Active Frontier</span>
-          <strong id="m-frontier" class="metric-value">__KET_FRONTIER__</strong>
+          <strong id="m-frontier" class="metric-value">&mdash;</strong>
           <span id="m-tips" class="metric-sub">Tips: &mdash;</span>
         </div>
         <div class="card metric">
           <span class="metric-label">Semantic Nodes</span>
-          <strong id="m-nodes" class="metric-value">__KET_NODES__</strong>
+          <strong id="m-nodes" class="metric-value">0</strong>
           <span id="m-merkle" class="metric-sub mono">Merkle: &mdash;</span>
         </div>
         <div class="card metric">
@@ -388,6 +388,6 @@
     </form>
   </dialog>
 
-  <script>/*__KET_SCRIPT__*/</script>
+  <script src="/ui/app.js" defer></script>
 </body>
 </html>

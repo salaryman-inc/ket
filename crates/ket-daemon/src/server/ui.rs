@@ -6,8 +6,8 @@ use crate::workspace::{
     KetWorkspaceServer,
 };
 use axum::extract::{Path as AxumPath, State};
-use axum::http::StatusCode;
-use axum::response::{Html, IntoResponse, Response};
+use axum::http::{header, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::engine::general_purpose::STANDARD as B64;
@@ -23,12 +23,15 @@ use std::sync::Arc;
 const INDEX_HTML: &str = include_str!("ui/index.html");
 const STYLE_CSS: &str = include_str!("ui/style.css");
 const APP_JS: &str = include_str!("ui/app.js");
+const UI_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
 type Shared = Arc<Dispatcher>;
 
 pub(super) fn routes() -> Router<Shared> {
     Router::new()
         .route("/", get(dashboard))
+        .route("/ui/style.css", get(style_css))
+        .route("/ui/app.js", get(app_js))
         .route("/api/ui/state", get(ui_state))
         .route("/api/ui/superpositions", get(ui_superpositions))
         .route("/api/ui/story/{goal_id}", get(ui_story))
@@ -83,23 +86,32 @@ fn non_empty_str<'a>(body: &'a Value, key: &str) -> Option<&'a str> {
     body[key].as_str().map(str::trim).filter(|s| !s.is_empty())
 }
 
-async fn dashboard(State(state): State<Shared>) -> Html<String> {
-    let view = state.snapshot();
-    let frontier = &view.frontier;
-    let nodes = view.status["nodeCount"]
-        .as_u64()
-        .map_or_else(|| "0".to_string(), |n| n.to_string());
-    let previews = view.envs["previews"]
-        .as_array()
-        .map_or(0, Vec::len)
-        .to_string();
-    let html = INDEX_HTML
-        .replace("/*__KET_STYLE__*/", STYLE_CSS)
-        .replace("/*__KET_SCRIPT__*/", APP_JS)
-        .replace("__KET_FRONTIER__", frontier)
-        .replace("__KET_NODES__", &nodes)
-        .replace("__KET_PREVIEWS__", &previews);
-    Html(html)
+fn ui_asset_response(content_type: &'static str, body: &'static str) -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::CONTENT_SECURITY_POLICY, UI_CSP),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::REFERRER_POLICY, "no-referrer"),
+            (header::X_FRAME_OPTIONS, "DENY"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+async fn dashboard() -> Response {
+    ui_asset_response("text/html; charset=utf-8", INDEX_HTML)
+}
+
+async fn style_css() -> Response {
+    ui_asset_response("text/css; charset=utf-8", STYLE_CSS)
+}
+
+async fn app_js() -> Response {
+    ui_asset_response("text/javascript; charset=utf-8", APP_JS)
 }
 
 async fn ui_state(State(state): State<Shared>) -> Json<Value> {
