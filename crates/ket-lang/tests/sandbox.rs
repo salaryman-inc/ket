@@ -898,7 +898,8 @@ fn sandbox_timeout_kills_grandchild_holding_pipes_and_does_not_hang() {
                 "sys.stdout.write('parent-started\\n')\n",
                 "sys.stdout.flush()\n",
                 "subprocess.Popen([sys.executable, '-c', ",
-                "'import pathlib, time; time.sleep(0.7); pathlib.Path(r\"{}\").write_text(\"leaked\"); time.sleep(10)'])\n",
+                "'import pathlib, sys, time; time.sleep(0.7); pathlib.Path(sys.argv[1]).write_text(\"leaked\"); time.sleep(10)', ",
+                "r'{}'])\n",
                 "time.sleep(10)\n",
             ),
             heartbeat.display()
