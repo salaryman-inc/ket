@@ -2400,7 +2400,6 @@ fn pull_from_store_locked(
         }
     }
 
-    // Remote is strictly behind local with no new remote entries and no new excision epoch.
     if common_prefix_len == remote_len && local_len > remote_len && !has_new_excision {
         return Err("invalid or older remote checkpoint".into());
     }
@@ -2418,7 +2417,6 @@ fn pull_from_store_locked(
         Vec::new()
     };
 
-    // Pre-verify local reconciliation signing capability before mutating workspace state.
     if is_diverged {
         for orig in &local_diverged {
             resolve_reconciliation_signer(ws, orig)?;
@@ -2701,8 +2699,6 @@ fn pull_from_store_locked(
                     blocked_local_ids.insert(orig.id);
                 }
             } else {
-                // Keep common-ancestor base_frontier & parents so the solver materializes
-                // a first-class A ⊕ B superposition or holds dependent patches without loss.
                 let collision_parents = if remapped_parents
                     .iter()
                     .all(|p| ws.repo.dag.parents_by_patch.contains_key(p))

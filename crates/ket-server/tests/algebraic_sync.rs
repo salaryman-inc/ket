@@ -166,16 +166,13 @@ fn disjoint_offline_divergence_commutes_and_converges_against_ket_server() {
     let auth_a = RemoteAuth::bearer(&tokens[0]);
     let auth_b = RemoteAuth::bearer(&tokens[1]);
 
-    // Both workspaces start from identical F0 and land disjoint edits offline.
     land_fn_edit(&mut ws_a, &key_a, "price", 99);
     land_fn_edit(&mut ws_b, &key_b, "tax", 15);
 
-    // Bob pushes first (F1 = [bob's tax edit]).
     let push_b = remote::push_url(&ws_b, &repo_url, Some(&auth_b)).unwrap();
     assert_eq!(push_b.frontier, "F1");
     assert_eq!(push_b.new_entries, 1);
 
-    // Alice runs one-command sync: pulls Bob's F1, commutes Alice's price edit onto F2, and pushes!
     let sync_a = remote::sync_url(&mut ws_a, &repo_url, Some(&auth_a)).unwrap();
     assert_eq!(sync_a.new_entries, 1);
     assert_eq!(sync_a.rebased_patches, 1);
@@ -183,13 +180,11 @@ fn disjoint_offline_divergence_commutes_and_converges_against_ket_server() {
     assert_eq!(sync_a.pushed_entries, 1);
     assert_eq!(sync_a.frontier, "F2");
 
-    // Bob's original signed LogEntry hash and signature are preserved intact at index 0.
     assert_eq!(ws_a.log.entries.len(), 2);
     assert_eq!(ws_a.log.entries[0].entry_hash, ws_b.log.entries[0].entry_hash);
     assert_eq!(ws_a.log.entries[0].patch.signature, ws_b.log.entries[0].patch.signature);
     assert!(ws_a.log.verify_integrity(Some(&ws_a.keys)).ok);
 
-    // Bob syncs and converges to the exact same Merkle root with both edits present.
     let sync_b = remote::sync_url(&mut ws_b, &repo_url, Some(&auth_b)).unwrap();
     assert_eq!(sync_b.frontier, "F2");
     assert_eq!(ws_a.repo.graph.merkle_root_hex(), ws_b.repo.graph.merkle_root_hex());
@@ -215,14 +210,11 @@ fn colliding_offline_edits_materialize_superposition_and_push_after_resolve() {
     let auth_a = RemoteAuth::bearer(&tokens[0]);
     let auth_b = RemoteAuth::bearer(&tokens[1]);
 
-    // Both Alice and Bob edit the SAME symbol `tax` offline from F0.
     land_fn_edit(&mut ws_a, &key_a, "tax", 15);
     land_fn_edit(&mut ws_b, &key_b, "tax", 20);
 
-    // Bob pushes F1.
     remote::push_url(&ws_b, &repo_url, Some(&auth_b)).unwrap();
 
-    // Alice runs pull/sync: detects same-symbol collision and creates an isolated A ⊕ B superposition.
     let sync_a = remote::sync_url(&mut ws_a, &repo_url, Some(&auth_a)).unwrap();
     assert_eq!(sync_a.new_entries, 1);
     assert_eq!(sync_a.superpositions, 1);
@@ -232,7 +224,6 @@ fn colliding_offline_edits_materialize_superposition_and_push_after_resolve() {
     assert_eq!(sup.node_id, "fn_lib_tax");
     assert_eq!(sup.variants.len(), 2);
 
-    // Resolve the A ⊕ B superposition via prepare-sign-submit.
     let prep = ws_a
         .call_tool(
             "ket_resolve_superposition",
@@ -262,12 +253,10 @@ fn colliding_offline_edits_materialize_superposition_and_push_after_resolve() {
     assert_eq!(res["ok"].as_bool(), Some(true), "resolve failed: {res}");
     assert!(ws_a.repo.active_superpositions.is_empty());
 
-    // Push resolved Frontier F2 cleanly to ket-server (includes Alice's superseded variant + synthesis patch).
     let pushed = remote::push_url(&ws_a, &repo_url, Some(&auth_a)).unwrap();
     assert_eq!(pushed.frontier, "F2");
     assert_eq!(pushed.new_entries, 2);
 
-    // Bob pulls F2 and sees the collapsed value (18) with verified history.
     let pull_b = remote::pull_url(&mut ws_b, &repo_url, Some(&auth_b)).unwrap();
     assert_eq!(pull_b.frontier, "F2");
     assert!(ws_b.repo.graph.get_node("fn_lib_tax").unwrap().body.contains("18"));
@@ -298,30 +287,23 @@ fn unauthorized_remote_history_rewrite_fails_closed_after_anchor() {
     ws_a.persist_all().unwrap();
     ws_b.persist_all().unwrap();
 
-    // Snapshot Bob's workspace at F0 so we can simulate an alternate F1 signed by Bob's real key.
     let dir_evil = tempdir().unwrap();
     copy_dir_recursive(dir_b.path(), dir_evil.path());
 
     let remote_dir = tempdir().unwrap();
 
-    // Bob lands tax=20 and pushes to filesystem remote; Alice pulls and anchors F1.
     land_fn_edit(&mut ws_b, &key_b, "tax", 20);
     remote::push(&ws_b, remote_dir.path()).unwrap();
     remote::pull(&mut ws_a, remote_dir.path()).unwrap();
     assert_eq!(ws_a.repo.frontier_id(), "F1");
 
-    // Now simulate an unauthorized remote rewrite: a fresh remote built from F0 with a different F1
-    // signed by Bob's real enrolled key replaces HEAD/objects at the same remote path without any
-    // signed ExcisionSyncRecord.
     let mut ws_evil = open_ws(dir_evil.path());
     land_fn_edit(&mut ws_evil, &key_b, "tax", 77);
     let rewritten_remote = tempdir().unwrap();
     remote::push(&ws_evil, rewritten_remote.path()).unwrap();
-    // Overwrite HEAD and copy rewritten objects into remote_dir.
     fs::copy(rewritten_remote.path().join("HEAD"), remote_dir.path().join("HEAD")).unwrap();
     copy_dir_recursive(&rewritten_remote.path().join("objects"), &remote_dir.path().join("objects"));
 
-    // Alice pulls again: MUST fail closed because remote rewrote previously synced history!
     let err = remote::pull(&mut ws_a, remote_dir.path()).unwrap_err();
     assert!(
         err.contains("rewrote previously synced history"),
@@ -350,12 +332,10 @@ fn concurrent_ket_sync_races_converge_via_cas_retries_without_lost_patches() {
     let (_srv_dir, mut server, repo_url, tokens) =
         setup_server_and_repo("adm-172-race", "acme", "race", &[&key_a, &key_b, &key_c]);
 
-    // Three agents each edit a distinct symbol offline from F0.
     land_fn_edit(&mut ws_a, &key_a, "price", 101);
     land_fn_edit(&mut ws_b, &key_b, "tax", 202);
     land_fn_edit(&mut ws_c, &key_c, "shipping", 303);
 
-    // Release all three syncs simultaneously to race ket-server's atomic CAS.
     let barrier = Arc::new(Barrier::new(3));
     let mut handles = Vec::new();
     for (mut ws, tok) in [(ws_a, tokens[0].clone()), (ws_b, tokens[1].clone()), (ws_c, tokens[2].clone())] {
@@ -383,7 +363,6 @@ fn concurrent_ket_sync_races_converge_via_cas_retries_without_lost_patches() {
         workspaces.push(ws);
     }
 
-    // Final catch-up sync so every workspace sees the converged F3 tip.
     for (ws, tok) in workspaces.iter_mut().zip(tokens.iter()) {
         let auth = RemoteAuth::bearer(tok);
         remote::sync_url(ws, &repo_url, Some(&auth)).unwrap();
