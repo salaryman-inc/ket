@@ -9,58 +9,57 @@ use std::collections::{BTreeMap, BTreeSet};
 pub fn extract_tauri_invoke_calls(code: &str) -> Vec<String> {
     let mut names = BTreeSet::new();
     let bytes = code.as_bytes();
-    let mut i = 0;
-    while i + 6 < bytes.len() {
-        if code[i..].starts_with("invoke") {
-            let prev_ok = i == 0
-                || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
-            if prev_ok {
-                let mut p = i + 6;
-                while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+    for (i, ch) in code.char_indices() {
+        if ch != 'i' || !bytes[i..].starts_with(b"invoke") {
+            continue;
+        }
+        let prev_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if !prev_ok {
+            continue;
+        }
+        let mut p = i + 6;
+        while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        if p < bytes.len() && bytes[p] == b'<' {
+            let mut depth = 1usize;
+            p += 1;
+            while p < bytes.len() && depth > 0 {
+                if bytes[p] == b'<' {
+                    depth += 1;
+                } else if bytes[p] == b'>' {
+                    depth -= 1;
+                }
+                p += 1;
+            }
+            while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+                p += 1;
+            }
+        }
+        if p < bytes.len() && bytes[p] == b'(' {
+            p += 1;
+            while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+                p += 1;
+            }
+            if p < bytes.len() && matches!(bytes[p], b'"' | b'\'' | b'`') {
+                let quote = bytes[p];
+                p += 1;
+                let start = p;
+                while p < bytes.len() && bytes[p] != quote {
                     p += 1;
                 }
-                if p < bytes.len() && bytes[p] == b'<' {
-                    let mut depth = 1usize;
-                    p += 1;
-                    while p < bytes.len() && depth > 0 {
-                        if bytes[p] == b'<' {
-                            depth += 1;
-                        } else if bytes[p] == b'>' {
-                            depth -= 1;
-                        }
-                        p += 1;
-                    }
-                    while p < bytes.len() && bytes[p].is_ascii_whitespace() {
-                        p += 1;
-                    }
-                }
-                if p < bytes.len() && bytes[p] == b'(' {
-                    p += 1;
-                    while p < bytes.len() && bytes[p].is_ascii_whitespace() {
-                        p += 1;
-                    }
-                    if p < bytes.len() && matches!(bytes[p], b'"' | b'\'' | b'`') {
-                        let quote = bytes[p];
-                        p += 1;
-                        let start = p;
-                        while p < bytes.len() && bytes[p] != quote {
-                            p += 1;
-                        }
-                        if p < bytes.len() {
-                            let cmd = &code[start..p];
-                            if !cmd.is_empty()
-                                && cmd
-                                    .bytes()
-                                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                            {
-                                names.insert(cmd.to_string());
-                            }
-                        }
+                if p < bytes.len() {
+                    let cmd = &code[start..p];
+                    if !cmd.is_empty()
+                        && cmd
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    {
+                        names.insert(cmd.to_string());
                     }
                 }
             }
         }
-        i += 1;
     }
     names.into_iter().collect()
 }

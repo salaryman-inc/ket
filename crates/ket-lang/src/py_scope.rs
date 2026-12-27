@@ -111,7 +111,7 @@ pub(crate) fn resolve_py_import_module(
 }
 
 /// Parse Python imports (`from ... import ...` and `import ...`), handling multiline parentheses
-/// and relative specifiers.
+/// and relative specifiers while ignoring triple-quoted string literals.
 pub(crate) fn parse_py_imports_detailed(
     source: &str,
 ) -> (Vec<ParsedPyImport>, Vec<ExternalImport>) {
@@ -119,8 +119,14 @@ pub(crate) fn parse_py_imports_detailed(
     let mut raw_imports = Vec::new();
     let lines: Vec<&str> = source.lines().collect();
     let mut i = 0;
+    let mut triple_quote = None;
 
     while i < lines.len() {
+        if triple_quote.is_some() {
+            let _ = scan_py_line_state(lines[i], &mut triple_quote);
+            i += 1;
+            continue;
+        }
         let trimmed = lines[i].trim_end();
         if let Some(rest) = trimmed.strip_prefix("from ") {
             let mut stmt = rest.to_string();
@@ -196,6 +202,8 @@ pub(crate) fn parse_py_imports_detailed(
                 clause: String::new(),
                 is_type_only: false,
             });
+        } else {
+            let _ = scan_py_line_state(lines[i], &mut triple_quote);
         }
         i += 1;
     }
@@ -226,16 +234,79 @@ const fn count_brackets_outside_strings(line: &str) -> i32 {
     delta
 }
 
-fn line_has_top_level_colon(line: &str, depth: &mut i32) -> bool {
+const fn scan_py_line_state(line: &str, triple_quote: &mut Option<u8>) -> i32 {
     let bytes = line.as_bytes();
-    let mut i = 0;
-    let mut closed = false;
+    let mut i = 0usize;
+    let mut delta = 0i32;
     while i < bytes.len() {
+        if let Some(q) = *triple_quote {
+            if bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if i + 2 < bytes.len() && bytes[i] == q && bytes[i + 1] == q && bytes[i + 2] == q {
+                *triple_quote = None;
+                i += 3;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
         let b = bytes[i];
         if b == b'#' {
             break;
         }
         if b == b'\'' || b == b'"' {
+            if i + 2 < bytes.len() && bytes[i + 1] == b && bytes[i + 2] == b {
+                *triple_quote = Some(b);
+                i += 3;
+                continue;
+            }
+            i = skip_py_string(bytes, i);
+            continue;
+        }
+        match b {
+            b'(' | b'[' | b'{' => delta += 1,
+            b')' | b']' | b'}' => delta -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    delta
+}
+
+fn line_has_top_level_colon_state(
+    line: &str,
+    depth: &mut i32,
+    triple_quote: &mut Option<u8>,
+) -> bool {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut closed = false;
+    while i < bytes.len() {
+        if let Some(q) = *triple_quote {
+            if bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if i + 2 < bytes.len() && bytes[i] == q && bytes[i + 1] == q && bytes[i + 2] == q {
+                *triple_quote = None;
+                i += 3;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        let b = bytes[i];
+        if b == b'#' {
+            break;
+        }
+        if b == b'\'' || b == b'"' {
+            if i + 2 < bytes.len() && bytes[i + 1] == b && bytes[i + 2] == b {
+                *triple_quote = Some(b);
+                i += 3;
+                continue;
+            }
             i = skip_py_string(bytes, i);
             continue;
         }
@@ -248,6 +319,123 @@ fn line_has_top_level_colon(line: &str, depth: &mut i32) -> bool {
         i += 1;
     }
     closed
+}
+
+fn line_ends_with_backslash(line: &str, triple_quote: Option<u8>) -> bool {
+    if triple_quote.is_some() {
+        return false;
+    }
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut code_end = bytes.len();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'#' {
+            code_end = i;
+            break;
+        }
+        if b == b'\'' || b == b'"' {
+            i = skip_py_string(bytes, i);
+            continue;
+        }
+        i += 1;
+    }
+    line[..code_end].trim_end().ends_with('\\')
+}
+
+fn is_match_statement(lines: &[&str], start: usize) -> bool {
+    let mut depth = 0i32;
+    let mut triple_quote = None;
+    let mut idx = start;
+    while idx < lines.len() {
+        if line_has_top_level_colon_state(lines[idx], &mut depth, &mut triple_quote) {
+            return true;
+        }
+        if depth <= 0 && triple_quote.is_none() && !line_ends_with_backslash(lines[idx], None) {
+            return false;
+        }
+        idx += 1;
+    }
+    false
+}
+
+fn leading_compound_keyword(lines: &[&str], idx: usize) -> Option<&'static str> {
+    let line = lines[idx];
+    if line.starts_with(' ') || line.starts_with('\t') {
+        return None;
+    }
+    if let Some(rest) = line.strip_prefix("async ") {
+        let rest_trimmed = rest.trim_start();
+        for kw in ["for", "with"] {
+            if let Some(after) = rest_trimmed.strip_prefix(kw) {
+                if after.starts_with(|c: char| c.is_ascii_whitespace() || c == '(') {
+                    return Some(if kw == "for" { "for" } else { "with" });
+                }
+            }
+        }
+        return None;
+    }
+    let bytes = line.as_bytes();
+    let mut end = 0usize;
+    while end < bytes.len() && is_ident_cont(bytes[end]) {
+        end += 1;
+    }
+    let word = &line[..end];
+    let after = &line[end..];
+    match word {
+        "if" | "for" | "while" | "with" => {
+            if after.starts_with(|c: char| c.is_ascii_whitespace() || c == '(') {
+                Some(match word {
+                    "if" => "if",
+                    "for" => "for",
+                    "while" => "while",
+                    _ => "with",
+                })
+            } else {
+                None
+            }
+        }
+        "match" => {
+            if after.starts_with(|c: char| c.is_ascii_whitespace() || c == '(')
+                && !after.trim_start().starts_with('=')
+                && is_match_statement(lines, idx)
+            {
+                Some("match")
+            } else {
+                None
+            }
+        }
+        "try" => after.trim_start().starts_with(':').then_some("try"),
+        _ => None,
+    }
+}
+
+fn is_continuation_clause(starter: &str, line: &str) -> bool {
+    if line.starts_with(' ') || line.starts_with('\t') {
+        return false;
+    }
+    let bytes = line.as_bytes();
+    let mut end = 0usize;
+    while end < bytes.len() && is_ident_cont(bytes[end]) {
+        end += 1;
+    }
+    let word = &line[..end];
+    let after = &line[end..];
+    match starter {
+        "if" => {
+            (word == "elif" && after.starts_with(|c: char| c.is_ascii_whitespace() || c == '('))
+                || (word == "else" && after.trim_start().starts_with(':'))
+        }
+        "try" => {
+            (word == "except"
+                && (after.trim_start().starts_with(':')
+                    || after.starts_with('*')
+                    || after.starts_with(|c: char| c.is_ascii_whitespace() || c == '(')))
+                || ((word == "else" || word == "finally") && after.trim_start().starts_with(':'))
+        }
+        "for" | "while" => word == "else" && after.trim_start().starts_with(':'),
+        _ => false,
+    }
 }
 
 fn parse_top_level_assignment_name(line: &str) -> Option<&str> {
@@ -274,11 +462,14 @@ fn parse_top_level_assignment_name(line: &str) -> Option<&str> {
 }
 
 /// Losslessly parse top-level Python definitions (`def`, `async def`, `class`, decorated blocks,
-/// and module-level constant assignments), preserving decorators inside `body` so decorator
-/// references participate in span-indexed renaming.
+/// module-level constant assignments) AND unmodeled top-level executable statements (calls,
+/// `if __name__ == "__main__":`, `try`/`except`, init blocks, docstrings, etc.) as ordered
+/// `NodeKind::Statement` nodes while preserving decorators inside `body` so decorator references
+/// participate in span-indexed renaming.
 pub(crate) fn parse_py_items(source: &str) -> Vec<ParsedPyItem> {
     let lines: Vec<&str> = source.lines().collect();
     let mut items = Vec::new();
+    let mut seen_decl_names = BTreeSet::new();
     let mut i = 0usize;
     let mut seq = 0i64;
     let mut pending_comments: Vec<&str> = Vec::new();
@@ -306,10 +497,11 @@ pub(crate) fn parse_py_items(source: &str) -> Vec<ParsedPyItem> {
 
         if line.starts_with('@') {
             pending_decorators.push(i);
-            let mut depth = count_brackets_outside_strings(line);
+            let mut triple_quote = None;
+            let mut depth = scan_py_line_state(line, &mut triple_quote);
             i += 1;
-            while depth > 0 && i < lines.len() {
-                depth += count_brackets_outside_strings(lines[i]);
+            while (depth > 0 || triple_quote.is_some()) && i < lines.len() {
+                depth += scan_py_line_state(lines[i], &mut triple_quote);
                 i += 1;
             }
             continue;
@@ -348,18 +540,26 @@ pub(crate) fn parse_py_items(source: &str) -> Vec<ParsedPyItem> {
             let start = pending_decorators.first().copied().unwrap_or(i);
             pending_decorators.clear();
             let mut depth = 0i32;
-            let mut header_closed = line_has_top_level_colon(line, &mut depth);
+            let mut triple_quote = None;
+            let mut header_closed =
+                line_has_top_level_colon_state(line, &mut depth, &mut triple_quote);
             i += 1;
             while i < lines.len() {
                 let l = lines[i];
                 if !header_closed {
-                    if line_has_top_level_colon(l, &mut depth) {
+                    if line_has_top_level_colon_state(l, &mut depth, &mut triple_quote) {
                         header_closed = true;
                     }
                     i += 1;
                     continue;
                 }
+                if triple_quote.is_some() {
+                    let _ = scan_py_line_state(l, &mut triple_quote);
+                    i += 1;
+                    continue;
+                }
                 if l.trim().is_empty() || l.starts_with(' ') || l.starts_with('\t') {
+                    let _ = scan_py_line_state(l, &mut triple_quote);
                     i += 1;
                 } else {
                     break;
@@ -370,6 +570,7 @@ pub(crate) fn parse_py_items(source: &str) -> Vec<ParsedPyItem> {
             pending_comments.clear();
             if !name.is_empty() {
                 seq += 1;
+                seen_decl_names.insert(name.clone());
                 items.push(ParsedPyItem {
                     kind,
                     name,
@@ -384,10 +585,13 @@ pub(crate) fn parse_py_items(source: &str) -> Vec<ParsedPyItem> {
 
         if let Some(const_name) = parse_top_level_assignment_name(line) {
             let start = i;
-            let mut depth = count_brackets_outside_strings(line);
+            let mut triple_quote = None;
+            let mut depth = scan_py_line_state(line, &mut triple_quote);
+            let mut cont_backslash = line_ends_with_backslash(line, triple_quote);
             i += 1;
-            while depth > 0 && i < lines.len() {
-                depth += count_brackets_outside_strings(lines[i]);
+            while (depth > 0 || triple_quote.is_some() || cont_backslash) && i < lines.len() {
+                depth += scan_py_line_state(lines[i], &mut triple_quote);
+                cont_backslash = line_ends_with_backslash(lines[i], triple_quote);
                 i += 1;
             }
             let body = lines[start..i].join("\n").trim_end().to_string();
@@ -396,24 +600,116 @@ pub(crate) fn parse_py_items(source: &str) -> Vec<ParsedPyItem> {
             pending_decorators.clear();
             seq += 1;
             let is_dunder_all = const_name == "__all__";
-            items.push(ParsedPyItem {
-                kind: if is_dunder_all {
-                    NodeKind::Statement
+            if !is_dunder_all && seen_decl_names.insert(const_name.to_string()) {
+                items.push(ParsedPyItem {
+                    kind: NodeKind::Const,
+                    name: const_name.to_string(),
+                    body,
+                    leading_trivia,
+                    order_rank: seq * 100,
+                    allow_self_bind: true,
+                });
+            } else {
+                let name = if is_dunder_all && seen_decl_names.insert(const_name.to_string()) {
+                    const_name.to_string()
                 } else {
-                    NodeKind::Const
-                },
-                name: const_name.to_string(),
+                    format!("__stmt_{seq}__")
+                };
+                items.push(ParsedPyItem {
+                    kind: NodeKind::Statement,
+                    name,
+                    body,
+                    leading_trivia,
+                    order_rank: seq * 100,
+                    allow_self_bind: false,
+                });
+            }
+            continue;
+        }
+
+        if let Some(starter) = leading_compound_keyword(&lines, i) {
+            let start = i;
+            let mut triple_quote = None;
+            loop {
+                let mut depth = 0i32;
+                let mut header_closed =
+                    line_has_top_level_colon_state(lines[i], &mut depth, &mut triple_quote);
+                i += 1;
+                while i < lines.len() {
+                    let l = lines[i];
+                    if !header_closed {
+                        if line_has_top_level_colon_state(l, &mut depth, &mut triple_quote) {
+                            header_closed = true;
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    if triple_quote.is_some() {
+                        let _ = scan_py_line_state(l, &mut triple_quote);
+                        i += 1;
+                        continue;
+                    }
+                    if l.trim().is_empty() || l.starts_with(' ') || l.starts_with('\t') {
+                        let _ = scan_py_line_state(l, &mut triple_quote);
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let mut peek = i;
+                while peek < lines.len() {
+                    let t = lines[peek].trim();
+                    if t.is_empty() || t.starts_with('#') {
+                        peek += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if peek < lines.len() && is_continuation_clause(starter, lines[peek]) {
+                    i = peek;
+                    continue;
+                }
+                break;
+            }
+            let body = lines[start..i].join("\n").trim_end().to_string();
+            let leading_trivia = (!pending_comments.is_empty()).then(|| pending_comments.join("\n"));
+            pending_comments.clear();
+            pending_decorators.clear();
+            seq += 1;
+            items.push(ParsedPyItem {
+                kind: NodeKind::Statement,
+                name: format!("__stmt_{seq}__"),
                 body,
                 leading_trivia,
                 order_rank: seq * 100,
-                allow_self_bind: !is_dunder_all,
+                allow_self_bind: false,
             });
             continue;
         }
 
+        let start = i;
+        let mut triple_quote = None;
+        let mut depth = scan_py_line_state(line, &mut triple_quote);
+        let mut cont_backslash = line_ends_with_backslash(line, triple_quote);
+        i += 1;
+        while (depth > 0 || triple_quote.is_some() || cont_backslash) && i < lines.len() {
+            depth += scan_py_line_state(lines[i], &mut triple_quote);
+            cont_backslash = line_ends_with_backslash(lines[i], triple_quote);
+            i += 1;
+        }
+        let body = lines[start..i].join("\n").trim_end().to_string();
+        let leading_trivia = (!pending_comments.is_empty()).then(|| pending_comments.join("\n"));
         pending_comments.clear();
         pending_decorators.clear();
-        i += 1;
+        seq += 1;
+        items.push(ParsedPyItem {
+            kind: NodeKind::Statement,
+            name: format!("__stmt_{seq}__"),
+            body,
+            leading_trivia,
+            order_rank: seq * 100,
+            allow_self_bind: false,
+        });
     }
 
     items
