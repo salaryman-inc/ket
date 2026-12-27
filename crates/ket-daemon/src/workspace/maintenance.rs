@@ -201,8 +201,8 @@ fn inspect(root: &Path, mut plan: Plan, tip: Option<&Path>) -> Result<String> {
     let config: PersistedKetConfig = plan.record(&dir.join("config.json"))?;
     config.validate_version()?;
     let mut keys = KeyRegistry::default();
-    for (actor, key) in config.public_keys {
-        keys.register_public_key(&actor, &key);
+    for (actor, key) in &config.public_keys {
+        keys.register_public_key(actor, key);
     }
     let log_path = dir.join("log.jsonl");
     let log = PatchLogStore::from_entries(log_path.clone(), plan.lines(&log_path)?);
@@ -230,6 +230,7 @@ fn inspect(root: &Path, mut plan: Plan, tip: Option<&Path>) -> Result<String> {
     } else {
         None
     };
+    super::identity::verify_trust_anchors(root, None, &config, state.as_ref())?;
     plan.lines::<MetricEvent>(&dir.join("metrics.jsonl"))?;
     for path in children(&dir)? {
         let name = path.file_name().unwrap_or_default().to_string_lossy();

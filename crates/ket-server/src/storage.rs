@@ -11,8 +11,8 @@ use hmac::{Hmac, Mac};
 use ket_core::PersistedEnvState;
 use ket_crypto::persistence::{ensure_directory, write_atomic, WorkspaceLock};
 use ket_crypto::{
-    LmsReleaseAttestation, OrgCapabilityPolicy, ReleaseTrustRoot, RepoCapabilityOverride,
-    ShortLivedCert, SignedCrl,
+    CapabilityPolicy, LmsReleaseAttestation, OrgCapabilityPolicy, ReleaseTrustRoot,
+    RepoCapabilityOverride, ShortLivedCert, SignedCrl,
 };
 use ket_daemon::remote::{SyncHead, SyncInventory};
 use serde::{Deserialize, Serialize};
@@ -1128,6 +1128,10 @@ pub struct RepoRecord {
     pub env_state: PersistedEnvState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github_repository_id: Option<String>,
+    #[serde(default)]
+    pub enrolled_keys: BTreeMap<String, String>,
+    #[serde(default)]
+    pub enrolled_policies: BTreeMap<String, CapabilityPolicy>,
     pub created_at: u64,
 }
 
@@ -2453,6 +2457,8 @@ mod tests {
             release_attestations: vec![],
             env_state: PersistedEnvState::default(),
             github_repository_id: None,
+            enrolled_keys: BTreeMap::new(),
+            enrolled_policies: BTreeMap::new(),
             created_at: 1,
         }
     }

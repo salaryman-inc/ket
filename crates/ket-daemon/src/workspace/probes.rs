@@ -182,7 +182,13 @@ pub fn run_probe_worker(source: &Path, store: &Path) -> Result<(), String> {
     }
     Transaction::recover(&dir)?;
     let mut ws =
-        KetWorkspaceServer::load_locked(source.into(), store.into(), McpProfile::Full, &lock)?;
+        KetWorkspaceServer::load_locked(
+            source.into(),
+            store.into(),
+            McpProfile::Full,
+            None,
+            &lock,
+        )?;
     drop(lock);
     loop {
         let lock = ws.lock_current()?;

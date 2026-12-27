@@ -795,9 +795,11 @@ fn delegated_agent_lens_sync_subdelegation_and_legacy_store_compat() {
         bucket_dir.join("human-key.json"),
     )
     .unwrap();
+    let _ = fs::remove_file(bucket_dir.join("trust-anchor.key"));
     let cfg_path = root.join(".ket/config.json");
     let mut legacy_cfg = read(&cfg_path);
     legacy_cfg.as_object_mut().unwrap().remove("policyModelVersion");
+    legacy_cfg.as_object_mut().unwrap().remove("trustAnchorMac");
     legacy_cfg["policies"]["alice"] = json!({
         "allowedNodes": ["*"],
         "allowNewNetworkEffect": true,

@@ -30,7 +30,8 @@ use futures_util::stream;
 use ket_core::TelemetryCollector;
 use ket_crypto::persistence::{ensure_directory, write_private};
 use ket_crypto::{
-    ActorKeyPair, OrgCapabilityPolicy, ReleaseTrustRoot, RepoCapabilityOverride, ShortLivedCert,
+    ActorKeyPair, CapabilityPolicy, OrgCapabilityPolicy, ReleaseTrustRoot, RepoCapabilityOverride,
+    ShortLivedCert,
 };
 use ket_daemon::remote::SyncPushRequest;
 use serde::Deserialize;
@@ -962,6 +963,44 @@ async fn create_repo(
     }
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EnrollRepoActorBody {
+    actor_id: String,
+    public_key_b64: String,
+    #[serde(default)]
+    policy: Option<CapabilityPolicy>,
+}
+
+async fn enroll_repo_actor(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org, repo)): Path<(String, String)>,
+    Json(body): Json<EnrollRepoActorBody>,
+) -> Response {
+    if let Err(err) = require_admin(&state, &headers) {
+        return error_response(&err);
+    }
+    let state_clone = state.clone();
+    match run_blocking(&state, move || {
+        match state_clone.manager.enroll_repo_actor(
+            &org,
+            &repo,
+            &body.actor_id,
+            &body.public_key_b64,
+            body.policy,
+        ) {
+            Ok(record) => (StatusCode::OK, Json(record)).into_response(),
+            Err(err) => error_response(&err),
+        }
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(err) => error_response(&err),
+    }
+}
+
 async fn update_repo_policy(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1705,6 +1744,7 @@ fn build_router(state: AppState) -> Router {
         .route("/v1/orgs/{org}", get(get_org))
         .route("/v1/orgs/{org}/policy", put(update_org_policy))
         .route("/v1/orgs/{org}/repos", post(create_repo))
+        .route("/v1/repos/{org}/{repo}/actors", post(enroll_repo_actor))
         .route("/v1/repos/{org}/{repo}/policy", put(update_repo_policy))
         .route("/v1/repos/{org}/{repo}/tokens", post(issue_repo_token))
         .route(

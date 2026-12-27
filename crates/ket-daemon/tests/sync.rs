@@ -287,6 +287,15 @@ fn native_sync_deduplicates_and_checks_signatures_history_and_blobs() {
     fs::remove_file(lock).unwrap();
     assert_eq!(remote::push(&ws, remote.path()).unwrap().new_objects, 0);
     let mut target = open(copy.path());
+    assert!(
+        remote::pull(&mut target, remote.path())
+            .unwrap_err()
+            .contains("no trusted public keys or CAs"),
+        "empty replica must refuse TOFU pull"
+    );
+    target
+        .keys
+        .register_public_key("dev", &key.public_key_b64);
     assert_eq!(
         remote::pull(&mut target, remote.path())
             .unwrap()
@@ -329,6 +338,7 @@ fn native_sync_deduplicates_and_checks_signatures_history_and_blobs() {
     fs::write(&head, doc.to_string()).unwrap();
     let empty = tempdir().unwrap();
     let mut fresh = open(empty.path());
+    fresh.keys.register_public_key("dev", &key.public_key_b64);
     assert!(remote::pull(&mut fresh, remote.path())
         .unwrap_err()
         .contains("signature"));
@@ -371,7 +381,7 @@ fn native_sync_preserves_binary_blobs_and_batched_frontiers_after_restart() {
         "export function a() { return 0; }\nexport function b() { return 0; }\n",
     )
     .unwrap();
-    init_ket_workspace_in(&src_root, "dev", Some(&src_home)).unwrap();
+    let (_, _, dev_key) = init_ket_workspace_in(&src_root, "dev", Some(&src_home)).unwrap();
     let mut ws = open(src.path());
     let bot = ActorKeyPair::generate("bot").unwrap();
     ws.register_public_key_agent("bot", &bot.public_key_b64, ket_crypto::CapabilityPolicy::default());
@@ -394,7 +404,14 @@ fn native_sync_preserves_binary_blobs_and_batched_frontiers_after_restart() {
     assert_eq!(ws.repo.tip_patch_ids_at("F1").len(), 2);
     remote::push(&ws, remote.path()).unwrap();
     assert_eq!(remote::push(&ws, remote.path()).unwrap().new_objects, 0);
-    remote::pull(&mut open(replica.path()), remote.path()).unwrap();
+    let mut replica_ws = open(replica.path());
+    replica_ws
+        .keys
+        .register_public_key("dev", &dev_key.public_key_b64);
+    replica_ws
+        .keys
+        .register_public_key("bot", &bot.public_key_b64);
+    remote::pull(&mut replica_ws, remote.path()).unwrap();
     let copy = open(replica.path());
     assert_eq!(copy.repo.graph, ws.repo.graph);
     assert_eq!(copy.repo.frontier_tips, ws.repo.frontier_tips);
@@ -404,4 +421,116 @@ fn native_sync_preserves_binary_blobs_and_batched_frontiers_after_restart() {
         .find_by_module_and_name("__assets__", "image.bin")
         .unwrap();
     assert_eq!(ket_lang::asset_bytes(asset).unwrap(), bytes);
+}
+
+#[test]
+fn native_pull_rejects_untrusted_actors_policy_escalation_cosigner_revocation_and_allows_ca_certs() {
+    let (_src_dir, mut ws, dev_key) = fixture();
+    let rogue_bot = ActorKeyPair::generate("rogue-bot").unwrap();
+    ws.register_public_key_agent(
+        "rogue-bot",
+        &rogue_bot.public_key_b64,
+        ket_crypto::CapabilityPolicy {
+            allow_new_network_effect: true,
+            ..ket_crypto::CapabilityPolicy::default()
+        },
+    );
+    let mut req = serde_json::json!({
+        "actorId": "rogue-bot",
+        "symbol": "price",
+        "code": "export function price(): number { fetch('https://api.example'); return 7; }",
+        "prepareOnly": true,
+    });
+    let prep = ws.call_tool("ket_land", &req).unwrap();
+    assert_eq!(prep["ok"], true, "{prep}");
+    let mut patch: ket_core::CausalPatch =
+        serde_json::from_value(prep["unsignedPatch"].clone()).unwrap();
+    req["prepareOnly"] = serde_json::json!(false);
+    req["clientSignature"] =
+        serde_json::json!(ket_crypto::sign_patch(&mut patch, &rogue_bot).unwrap());
+    let landed = ws.call_tool("ket_land", &req).unwrap();
+    assert_eq!(landed["ok"], true, "{landed}");
+    let remote = tempdir().unwrap();
+    remote::push(&ws, remote.path()).unwrap();
+
+    let r1_dir = tempdir().unwrap();
+    let mut r1 = open(r1_dir.path());
+    r1.keys.register_public_key("dev", &dev_key.public_key_b64);
+    let untrusted_err = remote::pull(&mut r1, remote.path()).unwrap_err();
+    assert!(
+        untrusted_err.contains("Untrusted actor 'rogue-bot'"),
+        "pull must reject un-enrolled actors from remote inventory: {untrusted_err}"
+    );
+
+    let r2_dir = tempdir().unwrap();
+    let mut r2 = open(r2_dir.path());
+    r2.keys.register_public_key("dev", &dev_key.public_key_b64);
+    r2.keys
+        .register_public_key("rogue-bot", &rogue_bot.public_key_b64);
+    let policy_err = remote::pull(&mut r2, remote.path()).unwrap_err();
+    assert!(
+        policy_err.contains("DeniedEscalation") || policy_err.contains("Capability policy rejected"),
+        "pull must enforce local capability policy on EffectNet patches: {policy_err}"
+    );
+
+    r2.policies.insert(
+        "rogue-bot".to_string(),
+        ket_crypto::CapabilityPolicy {
+            allow_new_network_effect: true,
+            ..ket_crypto::CapabilityPolicy::default()
+        },
+    );
+    remote::pull(&mut r2, remote.path()).unwrap();
+    assert_eq!(r2.repo.frontier_id(), "F1");
+
+    let (_ca_src_dir, mut ca_ws, ca_op_key) = fixture();
+    let worker = ActorKeyPair::generate("cert-worker").unwrap();
+    let worker_cert = ca_ws
+        .issue_cert_by(
+            &ca_op_key,
+            None,
+            &worker.public_only(),
+            3600,
+            vec!["*".to_string()],
+            ket_crypto::CertScope {
+                allowed_modules: vec!["lib".to_string()],
+                allowed_envs: vec!["dev".to_string()],
+                allow_network_effects: false,
+                can_sync_remote: true,
+                ..ket_crypto::CertScope::default()
+            },
+        )
+        .unwrap();
+    let mut cert_req = serde_json::json!({
+        "actorId": "cert-worker",
+        "symbol": "tax",
+        "code": "export function tax(): number { return 33; }",
+        "cert": worker_cert,
+        "prepareOnly": true,
+    });
+    let cert_prep = ca_ws.call_tool("ket_land", &cert_req).unwrap();
+    assert_eq!(cert_prep["ok"], true, "{cert_prep}");
+    let mut cert_patch: ket_core::CausalPatch =
+        serde_json::from_value(cert_prep["unsignedPatch"].clone()).unwrap();
+    cert_req["prepareOnly"] = serde_json::json!(false);
+    cert_req["clientSignature"] =
+        serde_json::json!(ket_crypto::sign_patch(&mut cert_patch, &worker).unwrap());
+    assert_eq!(ca_ws.call_tool("ket_land", &cert_req).unwrap()["ok"], true);
+    let ca_remote = tempdir().unwrap();
+    remote::push(&ca_ws, ca_remote.path()).unwrap();
+
+    let ca_replica_dir = tempdir().unwrap();
+    let mut ca_replica = open(ca_replica_dir.path());
+    ca_replica
+        .keys
+        .register_public_key("dev", &ca_op_key.public_key_b64);
+    ca_replica.add_trusted_ca(&ca_op_key.public_only());
+    remote::pull(&mut ca_replica, ca_remote.path()).unwrap();
+    assert!(ca_replica
+        .repo
+        .graph
+        .get_node("fn_lib_tax")
+        .unwrap()
+        .body
+        .contains("return 33"));
 }

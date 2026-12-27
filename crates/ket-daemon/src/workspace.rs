@@ -215,6 +215,8 @@ pub struct PersistedKetConfig {
     pub policy_model_version: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub external_plugins: Vec<ExternalLanguagePluginPin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_anchor_mac: Option<String>,
 }
 
 impl PersistedKetConfig {
@@ -226,20 +228,21 @@ impl PersistedKetConfig {
     }
 }
 
-struct WorkspaceState {
-    env: PersistedEnvState,
-    patch_counter: usize,
-    log_entry_count: usize,
-    log_tip: Option<String>,
-    frontier_tips: BTreeMap<FrontierId, Vec<String>>,
-    finality: FinalityController,
-    pending: Vec<CausalPatch>,
-    pending_certs: BTreeMap<String, (ShortLivedCert, String)>,
-    pending_cosigner_certs: BTreeMap<String, ShortLivedCert>,
-    superpositions: Vec<ket_core::SuperpositionNode>,
-    conflicts: Vec<ket_core::CausalConflict>,
-    inbound_deliveries: Vec<InboundDeliveryRecord>,
-    consumed_action_nonces: Vec<ConsumedActionNonce>,
+pub(crate) struct WorkspaceState {
+    pub(crate) env: PersistedEnvState,
+    pub(crate) patch_counter: usize,
+    pub(crate) log_entry_count: usize,
+    pub(crate) log_tip: Option<String>,
+    pub(crate) frontier_tips: BTreeMap<FrontierId, Vec<String>>,
+    pub(crate) finality: FinalityController,
+    pub(crate) pending: Vec<CausalPatch>,
+    pub(crate) pending_certs: BTreeMap<String, (ShortLivedCert, String)>,
+    pub(crate) pending_cosigner_certs: BTreeMap<String, ShortLivedCert>,
+    pub(crate) superpositions: Vec<ket_core::SuperpositionNode>,
+    pub(crate) conflicts: Vec<ket_core::CausalConflict>,
+    pub(crate) inbound_deliveries: Vec<InboundDeliveryRecord>,
+    pub(crate) consumed_action_nonces: Vec<ConsumedActionNonce>,
+    pub(crate) trust_anchor_mac: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -280,6 +283,8 @@ struct WorkspaceStateWire {
     inbound_deliveries: Vec<InboundDeliveryRecord>,
     #[serde(default)]
     consumed_action_nonces: Vec<ConsumedActionNonce>,
+    #[serde(default)]
+    trust_anchor_mac: Option<String>,
 }
 
 const DEFAULT_WEBHOOK_MAX_AGE_SECS: u64 = 300;
@@ -334,6 +339,8 @@ struct WorkspaceStateRef<'a> {
     inbound_deliveries: &'a Vec<InboundDeliveryRecord>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     consumed_action_nonces: &'a Vec<ConsumedActionNonce>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trust_anchor_mac: &'a Option<String>,
 }
 
 impl Serialize for WorkspaceState {
@@ -355,6 +362,7 @@ impl Serialize for WorkspaceState {
             conflicts: &self.conflicts,
             inbound_deliveries: &self.inbound_deliveries,
             consumed_action_nonces: &self.consumed_action_nonces,
+            trust_anchor_mac: &self.trust_anchor_mac,
         }
         .serialize(serializer)
     }
@@ -382,6 +390,7 @@ impl<'de> Deserialize<'de> for WorkspaceState {
             conflicts: wire.conflicts,
             inbound_deliveries: wire.inbound_deliveries,
             consumed_action_nonces: wire.consumed_action_nonces,
+            trust_anchor_mac: wire.trust_anchor_mac,
         })
     }
 }
@@ -715,13 +724,26 @@ fn patch_introduces_or_touches_network_effect(
     false
 }
 
+fn patch_has_cosign_envelope(patch: &CausalPatch) -> bool {
+    patch.co_signed
+        && patch.authorization.as_ref().is_some_and(|auth| {
+            auth.cosigner_id
+                .as_deref()
+                .is_some_and(|cid| !cid.trim().is_empty() && cid != patch.author)
+                && auth
+                    .cosignature
+                    .as_deref()
+                    .is_some_and(|sig| !sig.trim().is_empty())
+        })
+}
+
 fn effective_allow_network_for_patch(
     policies: &BTreeMap<String, CapabilityPolicy>,
     pending_certs: &BTreeMap<String, (ShortLivedCert, String)>,
     override_allow_network: Option<bool>,
     patch: &CausalPatch,
 ) -> bool {
-    if patch.co_signed {
+    if patch_has_cosign_envelope(patch) {
         return true;
     }
     if let Some(allow) = override_allow_network {
@@ -1016,12 +1038,23 @@ impl KetWorkspaceServer {
         store_root: Option<PathBuf>,
         profile: McpProfile,
     ) -> Result<Self, String> {
+        Self::new_with_key_home(source_dir, store_root, profile, None)
+    }
+
+    pub fn new_with_key_home(
+        source_dir: impl AsRef<Path>,
+        store_root: Option<PathBuf>,
+        profile: McpProfile,
+        key_home: Option<PathBuf>,
+    ) -> Result<Self, String> {
         let source_dir = source_dir.as_ref().to_path_buf();
         let store_root = store_root.unwrap_or_else(|| source_dir.clone());
         let ket_dir = store_root.join(".ket");
         let lock = WorkspaceLock::acquire(&ket_dir)?;
-        Transaction::recover(&ket_dir)?;
-        let server = Self::load_locked(source_dir, store_root, profile, &lock)?;
+        Transaction::recover_with_key_home(&store_root, key_home.as_deref())?;
+        let mut server =
+            Self::load_locked(source_dir, store_root, profile, key_home.as_deref(), &lock)?;
+        server.key_home_override = key_home;
         server.schedule_probes();
         Ok(server)
     }
@@ -1030,6 +1063,7 @@ impl KetWorkspaceServer {
         source_dir: PathBuf,
         store_root: PathBuf,
         profile: McpProfile,
+        key_home: Option<&Path>,
         lock: &WorkspaceLock,
     ) -> Result<Self, String> {
         let total_start = Instant::now();
@@ -1080,6 +1114,13 @@ impl KetWorkspaceServer {
         let metrics = MetricsTracker {
             events: metric_events,
         };
+        let mut load_keys = KeyRegistry::default();
+        if let Some(ref cfg) = parsed_config {
+            identity::verify_trust_anchors(&store_root, key_home, cfg, parsed_state.as_ref())?;
+            for (aid, pk) in &cfg.public_keys {
+                load_keys.register_public_key(aid, pk);
+            }
+        }
         timings.state_load_us = elapsed_us(state_start);
 
         let rev_start = Instant::now();
@@ -1145,6 +1186,7 @@ impl KetWorkspaceServer {
                             &cache.log_prefix_sha512,
                             cache.log_entry_count,
                             &cache.log_tip_hash,
+                            Some(&load_keys),
                             lock,
                         )?;
                         timings.log_open_and_verify_us = elapsed_us(log_start);
@@ -1189,9 +1231,12 @@ impl KetWorkspaceServer {
         } else {
             let log_start = Instant::now();
             let log = PatchLogStore::open_locked(log_path.clone(), lock)?;
-            let integrity = log.verify_integrity(None);
+            let integrity = log.verify_integrity(Some(&load_keys));
             if !integrity.ok {
-                return Err(format!("Corrupt log.jsonl: {}", integrity.errors.join(", ")));
+                return Err(format!(
+                    "Audit verification failed (corrupt log.jsonl): {}",
+                    integrity.errors.join(", ")
+                ));
             }
             timings.log_open_and_verify_us = elapsed_us(log_start);
             let rev_log_start = Instant::now();
@@ -1921,8 +1966,187 @@ impl KetWorkspaceServer {
         patch
     }
 
+    fn verify_lens_effect_edges(&self, patch: &CausalPatch) -> Result<(), String> {
+        let mut eval_graph = self
+            .repo
+            .graph_at_frontier(&patch.base_frontier)
+            .cloned()
+            .unwrap_or_else(|| self.repo.graph.clone());
+
+        let effect_edge_set = |edges: &[ket_core::Edge]| -> BTreeSet<(String, String)> {
+            edges
+                .iter()
+                .filter(|e| matches!(e.kind, EdgeKind::EffectNet | EdgeKind::EffectDb))
+                .map(|e| (format!("{:?}", e.kind), e.to.clone()))
+                .collect()
+        };
+
+        for op in &patch.mutates {
+            match op {
+                GraphOp::MoveNode {
+                    node_id,
+                    target_module,
+                    target_file_path,
+                } => {
+                    if let Some(mut node) = eval_graph.get_node(node_id).cloned() {
+                        node.module.clone_from(target_module);
+                        if let Some(fp) = target_file_path {
+                            node.file_path = Some(fp.clone());
+                        }
+                        eval_graph.nodes.insert(node_id.clone(), node);
+                    }
+                }
+                GraphOp::MutateBody {
+                    node_id,
+                    new_body,
+                    new_edges,
+                    new_symbol_spans,
+                }
+                | GraphOp::ChangeContract {
+                    node_id,
+                    new_body,
+                    new_edges,
+                    new_symbol_spans,
+                    ..
+                }
+                | GraphOp::ResolveSuperposition {
+                    node_id,
+                    unified_body: new_body,
+                    unified_edges: new_edges,
+                    unified_symbol_spans: new_symbol_spans,
+                    ..
+                } => {
+                    let existing = eval_graph
+                        .get_node(node_id)
+                        .or_else(|| self.repo.graph.get_node(node_id))
+                        .cloned()
+                        .ok_or_else(|| {
+                            format!("Cannot verify effect edges for unknown node {node_id}")
+                        })?;
+                    let submitted = effect_edge_set(new_edges);
+                    if existing.kind == NodeKind::Asset || existing.kind.is_polyglot_resource() {
+                        if !submitted.is_empty() {
+                            return Err(format!(
+                                "Unexpected effect edges on non-code node {node_id}"
+                            ));
+                        }
+                        continue;
+                    }
+                    if matches!(
+                        existing.name.as_str(),
+                        "__svelte_imports__" | "__svelte_markup__" | "__svelte_style__"
+                    ) {
+                        if !submitted.is_empty() {
+                            return Err(format!(
+                                "Unexpected effect edges on svelte structural node {node_id}"
+                            ));
+                        }
+                        continue;
+                    }
+                    let rendered = if let Some(spans) = new_symbol_spans.as_deref() {
+                        ket_core::render_span_indexed(
+                            new_body,
+                            spans,
+                            &eval_graph,
+                            Some(&existing.name),
+                        )?
+                    } else {
+                        let mut temp = existing.clone();
+                        temp.body.clone_from(new_body);
+                        temp.span_indexed = false;
+                        temp.symbol_spans.clear();
+                        ket_core::render_node_body(&temp, &eval_graph)?
+                    };
+                    let adapter = self.registry.get_adapter(&existing.language)?;
+                    let bound = adapter.bind_edit(
+                        &eval_graph,
+                        &LanguageBindRequest {
+                            module: existing.module.clone(),
+                            code: rendered.clone(),
+                            target_node_id: Some(node_id.clone()),
+                            behavior_tags: existing.contract.behavior_tags.clone(),
+                        },
+                    )?;
+                    if bound.ops.is_empty() && !rendered.trim().is_empty() {
+                        return Err(format!(
+                            "Unable to re-derive semantic effect edges for node {node_id}"
+                        ));
+                    }
+                    let mut derived = BTreeSet::new();
+                    for bop in &bound.ops {
+                        derived.extend(effect_edge_set(bop.edges()));
+                    }
+                    if submitted != derived {
+                        return Err(format!(
+                            "Semantic effect edge mismatch for node {node_id}: client declared {submitted:?}, server derived {derived:?}"
+                        ));
+                    }
+                }
+                GraphOp::AddNode { node } => {
+                    let submitted = effect_edge_set(&node.edges);
+                    if node.kind == NodeKind::Asset || node.kind.is_polyglot_resource() {
+                        if !submitted.is_empty() {
+                            return Err(format!(
+                                "Unexpected effect edges on added non-code node {}",
+                                node.id
+                            ));
+                        }
+                        eval_graph.nodes.insert(node.id.clone(), node.clone());
+                        continue;
+                    }
+                    if matches!(
+                        node.name.as_str(),
+                        "__svelte_imports__" | "__svelte_markup__" | "__svelte_style__"
+                    ) {
+                        if !submitted.is_empty() {
+                            return Err(format!(
+                                "Unexpected effect edges on added svelte structural node {}",
+                                node.id
+                            ));
+                        }
+                        eval_graph.nodes.insert(node.id.clone(), node.clone());
+                        continue;
+                    }
+                    let rendered = ket_core::render_node_body(node, &eval_graph)?;
+                    let adapter = self.registry.get_adapter(&node.language)?;
+                    let bound = adapter.bind_edit(
+                        &eval_graph,
+                        &LanguageBindRequest {
+                            module: node.module.clone(),
+                            code: rendered.clone(),
+                            target_node_id: None,
+                            behavior_tags: node.contract.behavior_tags.clone(),
+                        },
+                    )?;
+                    if bound.ops.is_empty() && !rendered.trim().is_empty() {
+                        return Err(format!(
+                            "Unable to re-derive semantic effect edges for added node {}",
+                            node.id
+                        ));
+                    }
+                    let mut derived = BTreeSet::new();
+                    for bop in &bound.ops {
+                        derived.extend(effect_edge_set(bop.edges()));
+                    }
+                    if submitted != derived {
+                        return Err(format!(
+                            "Semantic effect edge mismatch for added node {}: client declared {submitted:?}, server derived {derived:?}",
+                            node.id
+                        ));
+                    }
+                    eval_graph.nodes.insert(node.id.clone(), node.clone());
+                }
+                GraphOp::RemoveNode { .. }
+                | GraphOp::RenameSymbol { .. }
+                | GraphOp::SetProjection { .. } => {}
+            }
+        }
+        Ok(())
+    }
+
     /// Rebuild all server-controlled fields, including the next patch ID and
-    /// parents, before verifying a locally signed lens edit. Reject stale IDs.
+    /// parents, before verifying a locally signed lens edit. Reject stale IDs
+    /// and re-derive semantic effect edges server-side before authorization.
     pub(crate) fn land_signed_lens(&mut self, patch: CausalPatch) -> Result<Option<String>, String> {
         self.mutate(true, |ws| {
             if patch.mutates.is_empty() {
@@ -1973,6 +2197,8 @@ impl KetWorkspaceServer {
         let patch_id = patch.id.clone();
         self.validate_patch_paths(&patch)?;
         self.validate_causal_parents(&patch)?;
+        self.verify_lens_effect_edges(&patch)?;
+        self.check_pending_authorization(&patch)?;
         let decision = eff.authorize(self, &patch, "dev");
         if decision != AuthDecision::Allowed {
             self.metrics.record("security_rejected", None, &patch_id);
@@ -2269,6 +2495,12 @@ impl KetWorkspaceServer {
 
     fn check_pending_authorization(&self, patch: &CausalPatch) -> Result<(), String> {
         let Some(ref auth) = patch.authorization else {
+            if patch.co_signed {
+                return Err(format!(
+                    "Pending patch {} sets co_signed without a LandingAuthorization envelope",
+                    patch.id
+                ));
+            }
             return Ok(());
         };
         if auth.version != 1 || auth.workspace_id != self.workspace_id() {
@@ -2495,10 +2727,14 @@ impl KetWorkspaceServer {
     pub(crate) fn lock_current(&mut self) -> Result<WorkspaceLock, String> {
         let dir = self.store_root.join(".ket");
         let lock = WorkspaceLock::acquire(&dir)?;
-        Transaction::recover(&dir)?;
+        Transaction::recover_with_key_home(&self.store_root, self.key_home_override.as_deref())?;
         if self.disk_revision.get() != Some(revision(&dir)?) {
             let mut fresh = Self::load_locked(
-                self.source_dir.clone(), self.store_root.clone(), self.profile, &lock,
+                self.source_dir.clone(),
+                self.store_root.clone(),
+                self.profile,
+                self.key_home_override.as_deref(),
+                &lock,
             )?;
             for (id, key) in &self.keys.keys {
                 if let Some(public) = fresh.keys.keys.get_mut(id) {
@@ -2580,7 +2816,7 @@ impl KetWorkspaceServer {
     pub(crate) fn lock_snapshot(&self) -> Result<WorkspaceLock, String> {
         let dir = self.store_root.join(".ket");
         let lock = WorkspaceLock::acquire(&dir)?;
-        Transaction::recover(&dir)?;
+        Transaction::recover_with_key_home(&self.store_root, self.key_home_override.as_deref())?;
         if self.disk_revision.get() != Some(revision(&dir)?) {
             return Err("Stale workspace: refusing to persist over newer changes. Reopen and retry.".into());
         }
@@ -2598,7 +2834,7 @@ impl KetWorkspaceServer {
         for (aid, kp) in &self.keys.keys {
             public_keys.insert(aid.clone(), kp.public_key_b64.clone());
         }
-        let cfg = PersistedKetConfig {
+        let mut cfg = PersistedKetConfig {
             version: 1,
             domain: "ket.local".to_string(),
             policies: self.policies.clone(),
@@ -2614,12 +2850,13 @@ impl KetWorkspaceServer {
             key_id: self.key_id.clone(),
             policy_model_version: 1,
             external_plugins: self.external_plugins.clone(),
+            trust_anchor_mac: None,
         };
         let mut env_state = self.envs.export_persisted_state();
         env_state
             .excised_patch_ids
             .clone_from(&self.excised_patch_ids);
-        let state = WorkspaceState {
+        let mut state = WorkspaceState {
             env: env_state,
             patch_counter: self.patch_counter,
             log_entry_count: self.log.entries.len(),
@@ -2633,7 +2870,19 @@ impl KetWorkspaceServer {
             conflicts: self.repo.active_causal_conflicts.clone(),
             inbound_deliveries: self.inbound_deliveries.clone(),
             consumed_action_nonces: self.consumed_action_nonces.clone(),
+            trust_anchor_mac: None,
         };
+        if let Some(trust_key) = identity::load_trust_anchor_key(
+            &self.store_root,
+            self.key_id.as_deref(),
+            self.key_home_override.as_deref(),
+        )? {
+            let cfg_mac = identity::compute_config_trust_anchor_mac(&trust_key, &cfg)?;
+            let state_mac =
+                identity::compute_state_trust_anchor_mac(&trust_key, &cfg_mac, &state)?;
+            cfg.trust_anchor_mac = Some(cfg_mac);
+            state.trust_anchor_mac = Some(state_mac);
+        }
         let mut metrics = String::new();
         for ev in &self.metrics.events {
             metrics.push_str(&schema::encode(ev)?);
@@ -6348,7 +6597,7 @@ pub fn load_pinned_release_trust_roots(repo_root: &Path) -> Result<Vec<ReleaseTr
 pub mod maintenance;
 mod access;
 pub use access::{AccessControl, ActorRole};
-mod identity;
+pub(crate) mod identity;
 pub use identity::InitKeyMode;
 mod lens;
 pub use lens::{
@@ -6379,7 +6628,7 @@ pub fn init_ket_workspace_with_mode(
 ) -> Result<(PathBuf, PathBuf, ActorKeyPair), String> {
     let ket_dir = store_root.join(".ket");
     let _lock = WorkspaceLock::acquire(&ket_dir)?;
-    Transaction::recover(&ket_dir)?;
+    Transaction::recover_with_key_home(store_root, key_home)?;
     let config_path = ket_dir.join("config.json");
     if config_path.try_exists().map_err(|e| e.to_string())? {
         return Err("Workspace already initialized. Refusing to replace existing keys.".into());
@@ -6395,7 +6644,7 @@ pub fn init_ket_workspace_with_mode(
     let mut human_actors = BTreeSet::new();
     human_actors.insert(enrolled_actor);
 
-    let cfg = PersistedKetConfig {
+    let mut cfg = PersistedKetConfig {
         version: 1,
         domain: "ket.local".to_string(),
         policies,
@@ -6411,7 +6660,10 @@ pub fn init_ket_workspace_with_mode(
         key_id,
         policy_model_version: 1,
         external_plugins: vec![],
+        trust_anchor_mac: None,
     };
+    let trust_key = identity::ensure_trust_anchor_key(store_root, cfg.key_id.as_deref(), key_home)?;
+    cfg.trust_anchor_mac = Some(identity::compute_config_trust_anchor_mac(&trust_key, &cfg)?);
     write_atomic(
         &config_path,
         schema::encode(&cfg)?.as_bytes(),

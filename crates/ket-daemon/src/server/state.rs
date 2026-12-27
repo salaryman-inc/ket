@@ -4,7 +4,7 @@ use crate::workspace::{
     ReadTracking,
 };
 use ket_core::{EdgeKind, GraphOp, SemanticGraph};
-use ket_crypto::verify_patch_signature;
+use ket_crypto::{verify_landing_approval, verify_patch_signature};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, RwLock};
@@ -57,10 +57,24 @@ fn build_ui_state(
     for entry in entries {
         let patch = &entry.patch;
         let has_signature = patch.signature.is_some();
-        let signature_verified = ws
+        let author_sig_ok = ws
             .keys
             .get(&patch.author)
             .is_some_and(|kp| verify_patch_signature(patch, kp));
+        let cosign_needed = patch.co_signed
+            || patch
+                .authorization
+                .as_ref()
+                .is_some_and(|a| a.cosigner_id.is_some() || a.cosignature.is_some());
+        let cosign_ok = !cosign_needed
+            || patch.authorization.as_ref().is_some_and(|auth| {
+                auth.cosigner_id
+                    .as_deref()
+                    .filter(|id| *id != patch.author.as_str())
+                    .and_then(|id| ws.keys.get(id))
+                    .is_some_and(|cosigner| verify_landing_approval(auth, cosigner))
+            });
+        let signature_verified = author_sig_ok && cosign_ok;
         let mutated_nodes: Vec<String> = patch
             .mutates
             .iter()

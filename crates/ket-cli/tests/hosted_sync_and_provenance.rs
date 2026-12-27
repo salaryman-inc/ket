@@ -66,6 +66,28 @@ fn cli_push_pull_and_provenance_export_against_hosted_ket_server() {
         &["init", proj_a.to_str().unwrap(), "--actor", "dev-cli"],
         &home_a,
     );
+    let cfg_a: serde_json::Value =
+        serde_json::from_slice(&fs::read(proj_a.join(".ket/config.json")).unwrap()).unwrap();
+    let dev_cli_pk = cfg_a["publicKeys"]["dev-cli"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    server
+        .manager
+        .enroll_repo_actor("acme", "cli-app", "dev-cli", &dev_cli_pk, None)
+        .unwrap();
+    let dev_cli_pub_path = client_a.path().join("dev-cli-pub.json");
+    fs::write(
+        &dev_cli_pub_path,
+        serde_json::to_vec_pretty(&ket_crypto::ActorKeyPair {
+            actor_id: "dev-cli".to_string(),
+            algorithm: "ML-DSA-87".to_string(),
+            public_key_b64: dev_cli_pk,
+            private_key_b64: None,
+        })
+        .unwrap(),
+    )
+    .unwrap();
     fs::write(
         proj_a.join("calc.py"),
         "def compute(x):\n    return x + 42\n",
@@ -100,6 +122,22 @@ fn cli_push_pull_and_provenance_export_against_hosted_ket_server() {
     let proj_b = client_b.path().join("app");
     let home_b = client_b.path().join("home");
     fs::create_dir_all(&proj_b).unwrap();
+    let tofu_pull = Command::new(ket_bin())
+        .args([
+            "pull",
+            proj_b.to_str().unwrap(),
+            &remote_url,
+            "--token",
+            &token,
+        ])
+        .env("KET_HOME", &home_b)
+        .output()
+        .expect("run untrusted ket pull");
+    assert!(
+        !tofu_pull.status.success(),
+        "expected TOFU pull without trusted key or CA to fail closed"
+    );
+
     let pull_out = run_ket(
         &[
             "pull",
@@ -107,6 +145,8 @@ fn cli_push_pull_and_provenance_export_against_hosted_ket_server() {
             &remote_url,
             "--token",
             &token,
+            "--trusted-key",
+            dev_cli_pub_path.to_str().unwrap(),
         ],
         &home_b,
     );

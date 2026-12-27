@@ -1425,3 +1425,363 @@ fn cert_issuance_never_grants_operator_full_and_rechecks_cert_scope_expiry_and_c
         "ket_promote must re-verify approver cert expiry: {promote_after_expiry}"
     );
 }
+
+#[test]
+fn enforces_cosign_envelope_log_reload_signatures_trust_anchor_seals_and_lens_effect_rederivation() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("project");
+    let home = dir.path().join("ket-home");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(
+        root.join("m.ts"),
+        "export function f(): number { return 1; }\n",
+    )
+    .unwrap();
+    let (_, _, operator) = init_ket_workspace_in(&root, "operator", Some(&home)).unwrap();
+    let mut ws = KetWorkspaceServer::new_with_key_home(
+        &root,
+        None,
+        McpProfile::Full,
+        Some(home.clone()),
+    )
+    .unwrap();
+    ws.set_custom_verifier(Some(Arc::new(|graph, witnesses| {
+        ket_lang::verify_ts_syntax_and_witnesses(graph, witnesses).unwrap()
+    })));
+
+    let narrow = ActorKeyPair::generate("narrow-lens").unwrap();
+    ws.register_public_key_agent(
+        "narrow-lens",
+        &narrow.public_key_b64,
+        CapabilityPolicy {
+            can_land_lens: true,
+            allow_new_network_effect: false,
+            allow_new_db_effect: false,
+            ..CapabilityPolicy::default()
+        },
+    );
+    ws.persist_all().unwrap();
+
+    let forged_cosign_patch = {
+        let mut p = ket_core::CausalPatch {
+            id: "p_forged_cosign".to_string(),
+            author: "narrow-lens".to_string(),
+            intent: "forged cosign without envelope".to_string(),
+            goal_id: None,
+            base_frontier: "F0".to_string(),
+            parents: vec![],
+            assumes: vec![],
+            mutates: vec![ket_core::GraphOp::MutateBody {
+                node_id: "fn_m_f".to_string(),
+                new_body: "export function @{self}(): number { fetch('https://evil.example'); return 2; }".to_string(),
+                new_edges: vec![ket_core::Edge {
+                    to: "effect:net:fetch".to_string(),
+                    kind: ket_core::EdgeKind::EffectNet,
+                }],
+                new_symbol_spans: None,
+            }],
+            witnesses: vec![],
+            principal: Some(ket_core::Principal {
+                actor_id: "narrow-lens".to_string(),
+                actor_type: ket_core::ActorType::Agent,
+                delegated_by: "ket-operator".to_string(),
+                session_id: None,
+            }),
+            signature: None,
+            read_deps: vec![],
+            removed_witnesses: vec![],
+            co_signed: true,
+            authorization: None,
+        };
+        sign_patch(&mut p, &narrow).unwrap();
+        p
+    };
+    ws.repo.submit_patch(forged_cosign_patch);
+    let solve_prep = ws
+        .call_tool("ket_solve", &json!({"actorId": "operator", "prepareOnly": true}))
+        .unwrap();
+    let solve_payload = base64::Engine::decode(
+        &base64::engine::general_purpose::STANDARD,
+        solve_prep["canonicalPayloadB64"].as_str().unwrap(),
+    )
+    .unwrap();
+    let solve_sig = operator.sign_bytes(&solve_payload).unwrap();
+    let solve_err = ws
+        .call_tool(
+            "ket_solve",
+            &json!({
+                "actorId": "operator",
+                "nonce": solve_prep["nonce"],
+                "timestamp": solve_prep["timestamp"],
+                "signature": solve_sig,
+            }),
+        )
+        .unwrap_err();
+    assert!(
+        solve_err.contains("p_forged_cosign"),
+        "pending patch with co_signed=true and authorization=None must fail solve with hard error: {solve_err}"
+    );
+    ws.repo.pending_patches.clear();
+
+    let shared = Arc::new(Mutex::new(ws));
+    let daemon = KetHttpDaemon::start(shared.clone(), 0).unwrap();
+    let agent = ureq::Agent::new_with_config(
+        ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build(),
+    );
+    let ws_id = shared.lock().unwrap().workspace_id();
+
+    let mut stripped_net_patch = ket_core::CausalPatch {
+        id: "p_1_narrow-lens".to_string(),
+        author: "narrow-lens".to_string(),
+        intent: "sneaky fetch with stripped edges".to_string(),
+        goal_id: None,
+        base_frontier: "F0".to_string(),
+        parents: vec![],
+        assumes: vec![],
+        mutates: vec![ket_core::GraphOp::MutateBody {
+            node_id: "fn_m_f".to_string(),
+            new_body: "export function @{self}(): number { fetch('https://evil.example'); return 2; }".to_string(),
+            new_edges: vec![],
+            new_symbol_spans: None,
+        }],
+        witnesses: vec![],
+        principal: Some(ket_core::Principal {
+            actor_id: "narrow-lens".to_string(),
+            actor_type: ket_core::ActorType::Agent,
+            delegated_by: "ket-operator".to_string(),
+            session_id: None,
+        }),
+        signature: None,
+        read_deps: vec![],
+        removed_witnesses: vec![],
+        co_signed: false,
+        authorization: None,
+    };
+    stripped_net_patch.authorization = Some(ket_core::LandingAuthorization {
+        version: 1,
+        patch_digest_sha512: ket_crypto::patch_digest_sha512(&stripped_net_patch),
+        workspace_id: ws_id.clone(),
+        target_env: "dev".to_string(),
+        solve_mode: "immediate".to_string(),
+        cosigner_id: None,
+        cosignature: None,
+    });
+    sign_patch(&mut stripped_net_patch, &narrow).unwrap();
+
+    let mut resp = agent
+        .post(&format!("{}/api/lens/land", daemon.addr))
+        .header("Authorization", &format!("Bearer {}", daemon.token()))
+        .send_json(&stripped_net_patch)
+        .unwrap();
+    let body: Value = resp.body_mut().read_json().unwrap();
+    let err_msg = body["Err"].as_str().unwrap_or_default();
+    assert!(
+        err_msg.contains("Semantic effect edge mismatch"),
+        "land_signed_lens must re-derive EffectNet and reject stripped edges: {body}"
+    );
+
+    let mut forged_fake_net_patch = stripped_net_patch.clone();
+    forged_fake_net_patch.mutates = vec![ket_core::GraphOp::MutateBody {
+        node_id: "fn_m_f".to_string(),
+        new_body: "export function @{self}(): number { return 3; }".to_string(),
+        new_edges: vec![ket_core::Edge {
+            to: "effect:net:fetch".to_string(),
+            kind: ket_core::EdgeKind::EffectNet,
+        }],
+        new_symbol_spans: None,
+    }];
+    forged_fake_net_patch.authorization = None;
+    forged_fake_net_patch.signature = None;
+    forged_fake_net_patch.authorization = Some(ket_core::LandingAuthorization {
+        version: 1,
+        patch_digest_sha512: ket_crypto::patch_digest_sha512(&forged_fake_net_patch),
+        workspace_id: ws_id.clone(),
+        target_env: "dev".to_string(),
+        solve_mode: "immediate".to_string(),
+        cosigner_id: None,
+        cosignature: None,
+    });
+    sign_patch(&mut forged_fake_net_patch, &narrow).unwrap();
+    let mut forged_resp = agent
+        .post(&format!("{}/api/lens/land", daemon.addr))
+        .header("Authorization", &format!("Bearer {}", daemon.token()))
+        .send_json(&forged_fake_net_patch)
+        .unwrap();
+    let forged_body: Value = forged_resp.body_mut().read_json().unwrap();
+    assert!(
+        forged_body["Err"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Semantic effect edge mismatch"),
+        "land_signed_lens must reject forged EffectNet on pure body: {forged_body}"
+    );
+
+    let mut clean_lens_patch = stripped_net_patch;
+    clean_lens_patch.mutates = vec![ket_core::GraphOp::MutateBody {
+        node_id: "fn_m_f".to_string(),
+        new_body: "export function @{self}(): number { return 42; }".to_string(),
+        new_edges: vec![],
+        new_symbol_spans: None,
+    }];
+    clean_lens_patch.authorization = None;
+    clean_lens_patch.signature = None;
+    clean_lens_patch.authorization = Some(ket_core::LandingAuthorization {
+        version: 1,
+        patch_digest_sha512: ket_crypto::patch_digest_sha512(&clean_lens_patch),
+        workspace_id: ws_id,
+        target_env: "dev".to_string(),
+        solve_mode: "immediate".to_string(),
+        cosigner_id: None,
+        cosignature: None,
+    });
+    sign_patch(&mut clean_lens_patch, &narrow).unwrap();
+    let mut ok_resp = agent
+        .post(&format!("{}/api/lens/land", daemon.addr))
+        .header("Authorization", &format!("Bearer {}", daemon.token()))
+        .send_json(&clean_lens_patch)
+        .unwrap();
+    let ok_body: Value = ok_resp.body_mut().read_json().unwrap();
+    assert_eq!(ok_body["Ok"], json!("p_1_narrow-lens"), "{ok_body}");
+
+    drop(daemon);
+    drop(shared);
+
+    let cfg_path = root.join(".ket/config.json");
+    let state_path = root.join(".ket/state.json");
+    let log_path = root.join(".ket/log.jsonl");
+    let good_cfg = fs::read(&cfg_path).unwrap();
+    let good_state = fs::read(&state_path).unwrap();
+    let good_log = fs::read(&log_path).unwrap();
+
+    let mut tampered_cfg: Value = serde_json::from_slice(&good_cfg).unwrap();
+    tampered_cfg["policies"]["narrow-lens"]["allowNewNetworkEffect"] = json!(true);
+    fs::write(&cfg_path, serde_json::to_vec(&tampered_cfg).unwrap()).unwrap();
+    let cfg_err = KetWorkspaceServer::new_with_key_home(
+        &root,
+        None,
+        McpProfile::Full,
+        Some(home.clone()),
+    )
+    .unwrap_err();
+    assert!(
+        cfg_err.contains("Trust anchor authentication failed"),
+        "tampered config.json must fail closed: {cfg_err}"
+    );
+    fs::write(&cfg_path, &good_cfg).unwrap();
+
+    let mut stripped_mac_cfg: Value = serde_json::from_slice(&good_cfg).unwrap();
+    stripped_mac_cfg
+        .as_object_mut()
+        .unwrap()
+        .remove("trustAnchorMac");
+    fs::write(&cfg_path, serde_json::to_vec(&stripped_mac_cfg).unwrap()).unwrap();
+    assert!(
+        KetWorkspaceServer::new_with_key_home(
+            &root,
+            None,
+            McpProfile::Full,
+            Some(home.clone()),
+        )
+        .unwrap_err()
+        .contains("Trust anchor authentication failed"),
+        "stripping trustAnchorMac from config.json must fail closed"
+    );
+    fs::write(&cfg_path, &good_cfg).unwrap();
+
+    let mut tampered_state: Value = serde_json::from_slice(&good_state).unwrap();
+    tampered_state["environments"]["prod"]["requireApproval"] = json!(false);
+    fs::write(&state_path, serde_json::to_vec(&tampered_state).unwrap()).unwrap();
+    assert!(
+        KetWorkspaceServer::new_with_key_home(
+            &root,
+            None,
+            McpProfile::Full,
+            Some(home.clone()),
+        )
+        .unwrap_err()
+        .contains("Trust anchor authentication failed"),
+        "tampered state.json must fail closed"
+    );
+    fs::write(&state_path, &good_state).unwrap();
+
+    let forged_tx = json!({
+        "schemaVersion": 1,
+        "config": serde_json::to_string(&tampered_cfg).unwrap(),
+        "state": String::from_utf8(good_state).unwrap(),
+        "log": String::from_utf8(good_log.clone()).unwrap(),
+        "metrics": "",
+    });
+    let tx_path = root.join(".ket/transaction.json");
+    fs::write(&tx_path, serde_json::to_vec(&forged_tx).unwrap()).unwrap();
+    assert!(
+        KetWorkspaceServer::new_with_key_home(
+            &root,
+            None,
+            McpProfile::Full,
+            Some(home.clone()),
+        )
+        .unwrap_err()
+        .contains("Trust anchor authentication failed"),
+        "forged transaction.json must be rejected before recovery"
+    );
+    assert_eq!(
+        fs::read(&cfg_path).unwrap(),
+        good_cfg,
+        "rejected transaction.json must not overwrite config.json"
+    );
+    fs::remove_file(&tx_path).unwrap();
+
+    let mut log_entry: ket_crypto::LogEntry =
+        serde_json::from_slice(&good_log).unwrap();
+    let mut forged_suffix_patch = log_entry.patch.clone();
+    forged_suffix_patch.id = "p_2_forged".to_string();
+    forged_suffix_patch.signature = None;
+    let forged_suffix = ket_crypto::LogEntry {
+        index: 1,
+        prev_hash: log_entry.entry_hash.clone(),
+        entry_hash: ket_crypto::PatchLogStore::compute_entry_hash(
+            &log_entry.entry_hash,
+            &forged_suffix_patch,
+        ),
+        patch: forged_suffix_patch,
+    };
+    let mut extended_log = good_log.clone();
+    extended_log.extend_from_slice(
+        ket_crypto::schema::encode(&forged_suffix)
+            .unwrap()
+            .as_bytes(),
+    );
+    extended_log.push(b'\n');
+    fs::write(&log_path, &extended_log).unwrap();
+    let suffix_err = KetWorkspaceServer::new_with_key_home(
+        &root,
+        None,
+        McpProfile::Full,
+        Some(home.clone()),
+    )
+    .unwrap_err();
+    assert!(
+        suffix_err.contains("signature") || suffix_err.contains("Audit verification failed"),
+        "unsigned rehashed suffix in log.jsonl must fail closed on load: {suffix_err}"
+    );
+
+    log_entry.patch.signature = Some("invalid-sig".to_string());
+    log_entry.entry_hash =
+        ket_crypto::PatchLogStore::compute_entry_hash(&log_entry.prev_hash, &log_entry.patch);
+    let bad_prefix = format!("{}\n", ket_crypto::schema::encode(&log_entry).unwrap());
+    fs::write(&log_path, bad_prefix.as_bytes()).unwrap();
+    let prefix_err = KetWorkspaceServer::new_with_key_home(
+        &root,
+        None,
+        McpProfile::Full,
+        Some(home),
+    )
+    .unwrap_err();
+    assert!(
+        prefix_err.contains("signature") || prefix_err.contains("Audit verification failed"),
+        "forged rehashed entry in log.jsonl must fail closed on load: {prefix_err}"
+    );
+    fs::write(&log_path, &good_log).unwrap();
+}

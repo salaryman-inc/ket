@@ -2,13 +2,15 @@
 //! redo record makes publishing them idempotent across process death. Checkpoints
 //! are derived caches and can safely lag the transaction.
 
+use crate::workspace::identity;
 use crate::write_atomic;
 use ket_crypto::persistence::sync_directory;
+use ket_crypto::{KeyRegistry, LogEntry, PatchLogStore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha512};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const JOURNAL: &str = "transaction.json";
 
@@ -32,6 +34,15 @@ impl Transaction {
     }
 
     pub(crate) fn recover(dir: &Path) -> Result<(), String> {
+        let store_root = dir.parent().unwrap_or(dir);
+        Self::recover_with_key_home(store_root, None)
+    }
+
+    pub(crate) fn recover_with_key_home(
+        store_root: &Path,
+        key_home: Option<&Path>,
+    ) -> Result<(), String> {
+        let dir = store_root.join(".ket");
         let bytes = match fs::read(dir.join(JOURNAL)) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
@@ -42,15 +53,20 @@ impl Transaction {
         let config: crate::PersistedKetConfig = ket_crypto::schema::decode(tx.config.as_bytes())?;
         config.validate_version()?;
         ket_crypto::schema::current(tx.state.as_bytes()).map_err(|e| e.to_string())?;
+        let tx_state: crate::workspace::WorkspaceState =
+            serde_json::from_slice(tx.state.as_bytes())
+                .map_err(|e| format!("Corrupt workspace transaction state: {e}"))?;
         if let Some(ref mig) = tx.migrations {
             ket_crypto::schema::current(mig.as_bytes()).map_err(|e| e.to_string())?;
         }
-        for line in tx
-            .log
-            .lines()
-            .chain(tx.metrics.lines())
-            .filter(|line| !line.trim().is_empty())
-        {
+        let mut tx_entries = Vec::new();
+        for line in tx.log.lines().filter(|line| !line.trim().is_empty()) {
+            ket_crypto::schema::current(line.as_bytes()).map_err(|e| e.to_string())?;
+            let entry: LogEntry = ket_crypto::schema::decode(line.as_bytes())
+                .map_err(|e| format!("Corrupt workspace transaction log entry: {e}"))?;
+            tx_entries.push(entry);
+        }
+        for line in tx.metrics.lines().filter(|line| !line.trim().is_empty()) {
             ket_crypto::schema::current(line.as_bytes()).map_err(|e| e.to_string())?;
         }
         for name in [
@@ -77,7 +93,26 @@ impl Transaction {
                 }
             }
         }
-        tx.publish(dir)
+        identity::verify_trust_anchors(store_root, key_home, &config, Some(&tx_state))?;
+        let mut keys = KeyRegistry::default();
+        for (actor, pk) in &config.public_keys {
+            keys.register_public_key(actor, pk);
+        }
+        let tx_log = PatchLogStore::from_entries(PathBuf::new(), tx_entries);
+        let integrity = tx_log.verify_integrity(Some(&keys));
+        if !integrity.ok {
+            return Err(format!(
+                "Corrupt workspace transaction log: {}",
+                integrity.errors.join(", ")
+            ));
+        }
+        if let Some(ref tip) = tx_state.log_tip {
+            let actual = tx_log.entry_hash_at(tx_state.log_entry_count)?;
+            if actual.as_deref() != Some(tip.as_str()) {
+                return Err("Corrupt workspace transaction: state log tip mismatch".into());
+            }
+        }
+        tx.publish(&dir)
     }
 
     fn publish(&self, dir: &Path) -> Result<(), String> {
