@@ -31,13 +31,6 @@ pub(crate) struct SignatureVerificationCache {
     entries: BTreeMap<SigCacheKey, bool>,
 }
 
-impl SignatureVerificationCache {
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.entries.len()
-    }
-}
-
 /// Cached read-only local `.ket/` workspace loader keyed by stat-only file metadata.
 #[derive(Debug, Default)]
 pub(crate) struct LocalWorkspaceCache {
@@ -78,8 +71,9 @@ impl LocalWorkspaceCache {
     }
 
     #[cfg(test)]
+    #[allow(clippy::missing_const_for_fn)]
     pub(crate) fn cached_signature_count(&self) -> usize {
-        self.sig_cache.len()
+        self.sig_cache.entries.len()
     }
 }
 
