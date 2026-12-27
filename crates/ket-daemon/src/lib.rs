@@ -173,9 +173,141 @@ mod tests {
             .unwrap()
             .contains("calculateSalesTax"));
 
-        let mut lms = LmsReleaseKeyPair::generate("ket-prod-key").unwrap();
-        let att = ws.sign_release_snapshot(&mut lms, "v0.2.0").unwrap();
+        let lms_path = store_tmp.path().join("lms-release-key.json");
+        let mut lms = LmsReleaseKeyPair::create_persisted(
+            &lms_path,
+            "ket-prod-key",
+            ket_crypto::HssParams::compact_l2(),
+            false,
+        )
+        .unwrap();
+        let att = ws
+            .sign_release_snapshot(&lms_path, &mut lms, "v0.2.0")
+            .unwrap();
         assert!(verify_lms_release_attestation(&lms.public, &att));
+
+        ws.pin_release_trust_root(&lms.public, 1_766_650_000)
+            .unwrap();
+        let next_kp = LmsReleaseKeyPair::generate_with_params(
+            "ket-prod-key-v2",
+            ket_crypto::HssParams::compact_l2(),
+        )
+        .unwrap();
+        let unsigned_err = ws
+            .rotate_release_trust_root(&next_kp.public, 1_766_650_010, None)
+            .unwrap_err();
+        assert!(
+            unsigned_err.contains("without a valid rotation attestation"),
+            "{unsigned_err}"
+        );
+
+        let attacker_path = store_tmp.path().join("attacker-lms.json");
+        let mut attacker_kp = LmsReleaseKeyPair::create_persisted(
+            &attacker_path,
+            "attacker-key",
+            ket_crypto::HssParams::compact_l2(),
+            false,
+        )
+        .unwrap();
+        let attacker_att = attacker_kp
+            .sign_rotation_persisted(
+                &attacker_path,
+                ket_crypto::ReleaseRotationPayload {
+                    previous_key_id: attacker_kp.public.key_id.clone(),
+                    previous_hss_public_key_hex: attacker_kp.public.hss_public_key_hex.clone(),
+                    new_key_id: next_kp.public.key_id.clone(),
+                    new_hss_public_key_hex: next_kp.public.hss_public_key_hex.clone(),
+                    rotated_at_unix: 1_766_650_020,
+                },
+            )
+            .unwrap();
+        let unpinned_err = ws
+            .rotate_release_trust_root(&next_kp.public, 1_766_650_020, Some(attacker_att))
+            .unwrap_err();
+        assert!(
+            unpinned_err.contains("does not match any currently pinned active release trust root"),
+            "{unpinned_err}"
+        );
+
+        let valid_rot_att = lms
+            .sign_rotation_persisted(
+                &lms_path,
+                ket_crypto::ReleaseRotationPayload {
+                    previous_key_id: lms.public.key_id.clone(),
+                    previous_hss_public_key_hex: lms.public.hss_public_key_hex.clone(),
+                    new_key_id: next_kp.public.key_id.clone(),
+                    new_hss_public_key_hex: next_kp.public.hss_public_key_hex.clone(),
+                    rotated_at_unix: 1_766_650_030,
+                },
+            )
+            .unwrap();
+        let rotated = ws
+            .rotate_release_trust_root(&next_kp.public, 1_766_650_030, Some(valid_rot_att))
+            .unwrap();
+        assert_eq!(rotated.key_id, "ket-prod-key-v2");
+
+        let author_kp = ActorKeyPair::generate("policy-admin").unwrap();
+        let approver_kp = ActorKeyPair::generate("prod-approver").unwrap();
+        ws.enroll_actor(&author_kp, crate::workspace::ActorRole::Agent)
+            .unwrap();
+        ws.enroll_actor(&approver_kp, crate::workspace::ActorRole::Agent)
+            .unwrap();
+        ws.update_policy("policy-admin", |p, _| {
+            p.can_manage_policy = true;
+        })
+        .unwrap();
+        ws.update_policy("prod-approver", |p, _| {
+            p.can_approve_envs = vec!["prod".to_string()];
+        })
+        .unwrap();
+        let recovery_kp = LmsReleaseKeyPair::generate_with_params(
+            "ket-prod-key-v3",
+            ket_crypto::HssParams::compact_l2(),
+        )
+        .unwrap();
+        let same_actor_payload = ket_crypto::ReleaseRootRecoveryPayload {
+            superseded_key_ids: vec!["ket-prod-key-v2".to_string()],
+            new_key_id: recovery_kp.public.key_id.clone(),
+            new_hss_public_key_hex: recovery_kp.public.hss_public_key_hex.clone(),
+            reason: "exhausted key".to_string(),
+            rotated_at_unix: 1_766_650_040,
+            author_id: "policy-admin".to_string(),
+            approver_id: "policy-admin".to_string(),
+        };
+        let same_bytes =
+            ket_crypto::canonical_release_root_recovery_bytes(&same_actor_payload).unwrap();
+        let same_sig = author_kp.sign_bytes(&same_bytes).unwrap();
+        let same_err = ws
+            .recover_release_trust_root(
+                &recovery_kp.public,
+                &ket_crypto::ReleaseRootRecoveryAuthorization {
+                    payload: same_actor_payload,
+                    author_signature_b64: same_sig.clone(),
+                    approver_signature_b64: same_sig,
+                },
+            )
+            .unwrap_err();
+        assert!(same_err.contains("approver != author"), "{same_err}");
+
+        let dual_payload = ket_crypto::ReleaseRootRecoveryPayload {
+            superseded_key_ids: vec!["ket-prod-key-v2".to_string()],
+            new_key_id: recovery_kp.public.key_id.clone(),
+            new_hss_public_key_hex: recovery_kp.public.hss_public_key_hex.clone(),
+            reason: "exhausted key".to_string(),
+            rotated_at_unix: 1_766_650_050,
+            author_id: "policy-admin".to_string(),
+            approver_id: "prod-approver".to_string(),
+        };
+        let dual_bytes = ket_crypto::canonical_release_root_recovery_bytes(&dual_payload).unwrap();
+        let dual_auth = ket_crypto::ReleaseRootRecoveryAuthorization {
+            payload: dual_payload,
+            author_signature_b64: author_kp.sign_bytes(&dual_bytes).unwrap(),
+            approver_signature_b64: approver_kp.sign_bytes(&dual_bytes).unwrap(),
+        };
+        let recovered = ws
+            .recover_release_trust_root(&recovery_kp.public, &dual_auth)
+            .unwrap();
+        assert_eq!(recovered.key_id, "ket-prod-key-v3");
 
         let (sha, written, log_ok) = export_frontier_to_git(&ws, git_tmp.path()).unwrap();
         assert!(sha.len() >= 40);

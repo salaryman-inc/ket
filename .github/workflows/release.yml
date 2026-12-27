@@ -7,22 +7,21 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Version tag for dry-run build & packaging (does not publish a GitHub Release)"
+        description: "Version tag for dry-run build & packaging (does not sign with production keys or publish a GitHub Release)"
         required: false
         default: "v0.0.0-dryrun"
         type: string
 
 permissions: {}
 
-concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
   build:
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
+    concurrency:
+      group: release-build-${{ github.ref }}
+      cancel-in-progress: false
     permissions:
       contents: read
     strategy:
@@ -157,8 +156,12 @@ jobs:
     needs: [build]
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    concurrency:
+      group: release-signing-lms-${{ vars.KET_RELEASE_SIGNING_KEY_ID || 'prod' }}
+      cancel-in-progress: false
     permissions:
       contents: write
+      id-token: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -192,22 +195,109 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Generate SHA-512 checksums and dogfooded release attestation
+      - name: Generate and verify SHA-512 checksums
         shell: bash
-        env:
-          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
-          COMMIT_SHA: ${{ github.sha }}
-          KET_RELEASE_SIGNING_KEY: ${{ secrets.KET_RELEASE_SIGNING_KEY }}
         run: |
           set -euo pipefail
-          TMP_DIR="$(mktemp -d)"
-          trap 'rm -rf "$TMP_DIR"' EXIT
-
           (
             cd release-assets
             LC_ALL=C sha512sum ket-*.tar.gz ket-*.zip > SHA512SUMS
             sha512sum -c SHA512SUMS
           )
+
+      - name: Dry-run ephemeral LMS/HSS attestation self-test (workflow_dispatch only)
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          COMMIT_SHA: ${{ github.sha }}
+          KET_FORBID_EPHEMERAL_STATE: "1"
+        run: |
+          set -euo pipefail
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+
+          LINUX_ARCHIVE="release-assets/ket-${RELEASE_TAG}-x86_64-unknown-linux-gnu.tar.gz"
+          tar -xzf "$LINUX_ARCHIVE" -C "$TMP_DIR" ket
+          KET_BIN="$TMP_DIR/ket"
+          chmod 0755 "$KET_BIN"
+          "$KET_BIN" --version
+
+          ATT_WS="$TMP_DIR/attestation-workspace"
+          mkdir -p "$ATT_WS"
+          cp release-assets/SHA512SUMS "$ATT_WS/SHA512SUMS"
+          SHA512SUMS_DIGEST="$(sha512sum release-assets/SHA512SUMS | awk '{print $1}')"
+          cat > "$ATT_WS/release-manifest.json" <<EOF
+          {
+            "releaseTag": "${RELEASE_TAG}",
+            "commitSha": "${COMMIT_SHA}",
+            "sha512SumsSha512": "${SHA512SUMS_DIGEST}"
+          }
+          EOF
+
+          export KET_HOME="$TMP_DIR/ket-home"
+          "$KET_BIN" init "$ATT_WS" --actor release-dryrun
+
+          DRY_ATT="$TMP_DIR/dryrun-attestation.json"
+          DRY_PUB="$TMP_DIR/dryrun-release.pub"
+          "$KET_BIN" release keygen "$ATT_WS" \
+            --levels 1 \
+            --heights 5 \
+            --lmots w8 \
+            --pin \
+            --out "$DRY_PUB"
+          "$KET_BIN" release sign "$ATT_WS" \
+            --tag "$RELEASE_TAG" \
+            --sha512sums release-assets/SHA512SUMS \
+            --allow-ephemeral-dryrun \
+            --out "$DRY_ATT" \
+            --pubkey-out "$DRY_PUB"
+          "$KET_BIN" release verify "$DRY_ATT" \
+            --pubkey "$DRY_PUB" \
+            --sha512sums release-assets/SHA512SUMS \
+            --expected-tag "$RELEASE_TAG"
+          "$KET_BIN" release verify "$DRY_ATT" \
+            --repo "$ATT_WS" \
+            --allow-repo-trust-roots \
+            --sha512sums release-assets/SHA512SUMS \
+            --expected-tag "$RELEASE_TAG"
+          echo "Completed ephemeral workflow_dispatch LMS/HSS dry-run self-test (no production keys touched, no attestation uploaded)."
+
+      - name: Sign and verify production release attestation via durable signing service
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          COMMIT_SHA: ${{ github.sha }}
+          KET_RELEASE_SIGNING_ENDPOINT: ${{ vars.KET_RELEASE_SIGNING_ENDPOINT || secrets.KET_RELEASE_SIGNING_ENDPOINT }}
+          KET_RELEASE_SIGNING_TOKEN: ${{ secrets.KET_RELEASE_SIGNING_TOKEN }}
+          KET_RELEASE_PINNED_PUBKEY: ${{ vars.KET_RELEASE_PINNED_PUBKEY }}
+          KET_LEGACY_STATIC_KEY_SET: ${{ secrets.KET_RELEASE_SIGNING_KEY != '' }}
+          KET_FORBID_EPHEMERAL_STATE: "1"
+        run: |
+          set -euo pipefail
+          if [ "${KET_LEGACY_STATIC_KEY_SET}" = "true" ] && [ -z "${KET_RELEASE_SIGNING_ENDPOINT}" ]; then
+            echo "::error::Static KET_RELEASE_SIGNING_KEY on ephemeral GitHub runners is forbidden: discarding stateful LMS/HSS leaf counters and .lock WAL journals causes catastrophic LM-OTS one-time leaf reuse. Configure a durable signing service via KET_RELEASE_SIGNING_ENDPOINT + KET_RELEASE_PINNED_PUBKEY (see docs/security-capability-policy-guide.md)."
+            exit 1
+          fi
+          if [ -z "${KET_RELEASE_SIGNING_ENDPOINT}" ]; then
+            echo "::error::Production tag release signing failed closed: KET_RELEASE_SIGNING_ENDPOINT is not configured. Configure a durable HSM/KMS/stateful LMS signing service endpoint and KET_RELEASE_PINNED_PUBKEY (see docs/security-capability-policy-guide.md)."
+            exit 1
+          fi
+          case "${KET_RELEASE_SIGNING_ENDPOINT}" in
+            https://*) ;;
+            *)
+              echo "::error::KET_RELEASE_SIGNING_ENDPOINT must use https:// (refusing insecure signing endpoint)."
+              exit 1
+              ;;
+          esac
+          if [ -z "${KET_RELEASE_PINNED_PUBKEY}" ]; then
+            echo "::error::Production tag release verification failed closed: vars.KET_RELEASE_PINNED_PUBKEY must contain the pinned out-of-band RFC 8554 LMS/HSS public key JSON."
+            exit 1
+          fi
+
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
 
           LINUX_ARCHIVE="release-assets/ket-${RELEASE_TAG}-x86_64-unknown-linux-gnu.tar.gz"
           tar -xzf "$LINUX_ARCHIVE" -C "$TMP_DIR" ket
@@ -230,40 +320,62 @@ jobs:
           export KET_HOME="$TMP_DIR/ket-home"
           "$KET_BIN" init "$ATT_WS" --actor release-ci
 
-          if [ -n "${KET_RELEASE_SIGNING_KEY}" ]; then
-            KEY_FILE="$TMP_DIR/lms-release-key.json"
-            umask 077
-            if printf '%s' "$KET_RELEASE_SIGNING_KEY" | grep -Eq '^\s*\{'; then
-              printf '%s' "$KET_RELEASE_SIGNING_KEY" > "$KEY_FILE"
-            else
-              printf '%s' "$KET_RELEASE_SIGNING_KEY" | base64 -d > "$KEY_FILE"
-            fi
-            ATT_OUT="release-assets/ket-${RELEASE_TAG}-attestation.json"
-            PUB_OUT="release-assets/ket-${RELEASE_TAG}-release.pub"
-            "$KET_BIN" release sign "$ATT_WS" \
-              --tag "$RELEASE_TAG" \
-              --out "$ATT_OUT" \
-              --pubkey-out "$PUB_OUT" \
-              --key-file "$KEY_FILE"
-            "$KET_BIN" release verify "$ATT_OUT" --pubkey "$PUB_OUT"
-            echo "Signed and verified release attestation for ${RELEASE_TAG}."
-          else
-            echo "::notice::KET_RELEASE_SIGNING_KEY secret is not configured; running ephemeral dry-run RFC 8554 LMS/HSS attestation verification only (not uploaded)."
-            DRY_ATT="$TMP_DIR/dryrun-attestation.json"
-            DRY_PUB="$TMP_DIR/dryrun-release.pub"
-            "$KET_BIN" release keygen "$ATT_WS" \
-              --levels 1 \
-              --heights 5 \
-              --lmots w8 \
-              --pin \
-              --out "$DRY_PUB"
-            "$KET_BIN" release sign "$ATT_WS" \
-              --tag "$RELEASE_TAG" \
-              --out "$DRY_ATT" \
-              --pubkey-out "$DRY_PUB"
-            "$KET_BIN" release verify "$DRY_ATT" --repo "$ATT_WS"
-            "$KET_BIN" release verify "$DRY_ATT" --pubkey "$DRY_PUB"
+          MANIFEST_FILE="$TMP_DIR/canonical-manifest.json"
+          "$KET_BIN" release manifest "$ATT_WS" \
+            --tag "$RELEASE_TAG" \
+            --sha512sums release-assets/SHA512SUMS \
+            --out "$MANIFEST_FILE"
+
+          PINNED_PUB="$TMP_DIR/pinned-release.pub"
+          printf '%s' "$KET_RELEASE_PINNED_PUBKEY" > "$PINNED_PUB"
+
+          OIDC_TOKEN=""
+          if [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] && [ -n "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
+            OIDC_RESP="$TMP_DIR/oidc.json"
+            curl --proto '=https' --tlsv1.2 -fsS \
+              -H "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+              "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=ket-release-signer" \
+              -o "$OIDC_RESP"
+            OIDC_TOKEN="$(sed -n 's/.*"value"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$OIDC_RESP" | head -n 1)"
           fi
+
+          AUTH_HEADER=""
+          if [ -n "${OIDC_TOKEN}" ]; then
+            AUTH_HEADER="Authorization: Bearer ${OIDC_TOKEN}"
+          elif [ -n "${KET_RELEASE_SIGNING_TOKEN}" ]; then
+            AUTH_HEADER="Authorization: Bearer ${KET_RELEASE_SIGNING_TOKEN}"
+          else
+            echo "::error::Neither GitHub OIDC token nor KET_RELEASE_SIGNING_TOKEN is available to authenticate with KET_RELEASE_SIGNING_ENDPOINT."
+            exit 1
+          fi
+
+          REQ_FILE="$TMP_DIR/sign-request.json"
+          printf '{"releaseTag":"%s","commitSha":"%s","idempotencyKey":"%s@%s","manifest":%s}\n' \
+            "$RELEASE_TAG" \
+            "$COMMIT_SHA" \
+            "$RELEASE_TAG" \
+            "$COMMIT_SHA" \
+            "$(tr -d '\r\n' < "$MANIFEST_FILE")" > "$REQ_FILE"
+
+          ATT_OUT="release-assets/ket-${RELEASE_TAG}-attestation.json"
+          PUB_OUT="release-assets/ket-${RELEASE_TAG}-release.pub"
+          ENDPOINT="${KET_RELEASE_SIGNING_ENDPOINT%/}"
+
+          curl --proto '=https' --tlsv1.2 -fsS \
+            -X POST \
+            -H "Content-Type: application/json" \
+            -H "${AUTH_HEADER}" \
+            -H "Idempotency-Key: ${RELEASE_TAG}@${COMMIT_SHA}" \
+            --data-binary "@${REQ_FILE}" \
+            "${ENDPOINT}/v1/release/sign" \
+            -o "$ATT_OUT"
+
+          cp "$PINNED_PUB" "$PUB_OUT"
+          "$KET_BIN" release verify "$ATT_OUT" \
+            --pubkey "$PINNED_PUB" \
+            --sha512sums release-assets/SHA512SUMS \
+            --expected-tag "$RELEASE_TAG"
+          echo "Signed via durable signing service and verified release attestation for ${RELEASE_TAG} against pinned root."
 
       - name: Upload combined release bundle artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

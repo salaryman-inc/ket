@@ -23,14 +23,16 @@ pub use crl::{
     verify_signed_cert_with_crl, CrlEntry, SignedCrl,
 };
 pub use lms::{
-    canonical_release_manifest_bytes, canonical_rotation_payload_bytes, generate_release_key_id,
-    verify_hss_signature, verify_lms_release_against_pinned_roots,
-    verify_lms_release_against_trust_root, verify_lms_release_attestation, verify_lms_signature,
-    verify_release_rotation_attestation, HssLevelParam, HssParams, LmotsAlgorithm, LmsAlgorithm,
-    LmsHashAlgorithm, LmsReleaseAttestation, LmsReleaseKeyPair, LmsReleasePublicKey, LmsTree,
-    ParsedHssPublicKey, ParsedLmsPublicKey, ReleaseManifest, ReleaseRotationAttestation,
-    ReleaseRotationPayload, ReleaseTrustRoot, ReleaseTrustRootStatus, DEFAULT_LOW_LEAF_PERCENT,
-    DEFAULT_LOW_LEAF_THRESHOLD, D_INTR, D_LEAF, D_MESG, D_PBLC,
+    canonical_release_manifest_bytes, canonical_release_root_recovery_bytes,
+    canonical_rotation_payload_bytes, generate_release_key_id, verify_hss_signature,
+    verify_lms_release_against_pinned_roots, verify_lms_release_against_trust_root,
+    verify_lms_release_attestation, verify_lms_signature, verify_release_rotation_attestation,
+    HssLevelParam, HssParams, LmotsAlgorithm, LmsAlgorithm, LmsHashAlgorithm,
+    LmsReleaseAttestation, LmsReleaseKeyPair, LmsReleasePublicKey, LmsTree, ParsedHssPublicKey,
+    ParsedLmsPublicKey, ReleaseManifest, ReleaseRootRecoveryAuthorization,
+    ReleaseRootRecoveryPayload, ReleaseRotationAttestation, ReleaseRotationPayload,
+    ReleaseTrustRoot, ReleaseTrustRootStatus, DEFAULT_LOW_LEAF_PERCENT, DEFAULT_LOW_LEAF_THRESHOLD,
+    D_INTR, D_LEAF, D_MESG, D_PBLC,
 };
 pub use policy::{OrgCapabilityPolicy, RepoCapabilityOverride};
 pub use provenance::{
@@ -1812,6 +1814,7 @@ mod tests {
             graph_sha512: "a".repeat(128),
             log_tip_sha512: "b".repeat(128),
             issued_at_unix: 1_766_650_000,
+            sha512_sums_sha512: None,
         };
         let att1 = lms.sign_release(manifest.clone()).unwrap();
         assert_eq!(att1.leaf_index, 0);
@@ -2060,6 +2063,7 @@ mod tests {
             graph_sha512: "a".repeat(128),
             log_tip_sha512: "b".repeat(128),
             issued_at_unix: 1_766_650_000,
+            sha512_sums_sha512: None,
         };
         let a0 = lms1
             .sign_release_persisted(&lms_state, manifest.clone())
@@ -2079,6 +2083,136 @@ mod tests {
         assert_eq!(a1.leaf_index, 1);
         assert!(verify_lms_release_attestation(&lms1.public, &a0));
         assert!(verify_lms_release_attestation(&lms1.public, &a1));
+    }
+
+    #[test]
+    fn lms_wal_reconciles_on_load_persist_checks_cache_and_secures_lock_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("wal-key.json");
+        let lock_path = dir.path().join("wal-key.json.lock");
+        let mut kp = LmsReleaseKeyPair::create_persisted(
+            &state_path,
+            "wal-test",
+            HssParams::compact_l2(),
+            false,
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&lock_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "expected 0600 on LMS lock journal, got {mode:o}");
+        }
+        #[cfg(windows)]
+        {
+            assert!(lock_path.exists());
+            let icacls = Command::new("icacls.exe")
+                .arg(&lock_path)
+                .output()
+                .unwrap();
+            assert!(icacls.status.success());
+            let acl_text = String::from_utf8_lossy(&icacls.stdout);
+            assert!(
+                !acl_text.contains("BUILTIN\\Users") && !acl_text.contains("Everyone"),
+                "expected restricted user-only ACL on .lock file, got: {acl_text}"
+            );
+        }
+
+        let manifest = ReleaseManifest {
+            release_tag: "v1.0.0".to_string(),
+            frontier_id: "prod@F1".to_string(),
+            graph_sha512: "a".repeat(128),
+            log_tip_sha512: "b".repeat(128),
+            issued_at_unix: 1_766_650_000,
+            sha512_sums_sha512: None,
+        };
+        let a0 = kp.sign_release_persisted(&state_path, manifest.clone()).unwrap();
+        assert_eq!(a0.leaf_index, 0);
+        let stale_copy = kp.clone();
+
+        let mut wal_file = fs::OpenOptions::new().append(true).open(&lock_path).unwrap();
+        writeln!(wal_file, "{} 5", kp.public.hss_public_key_hex).unwrap();
+        wal_file.sync_all().unwrap();
+        drop(wal_file);
+
+        let loaded = LmsReleaseKeyPair::load(&state_path).unwrap();
+        assert_eq!(loaded.used_leaves(), 5);
+        assert_eq!(loaded.next_leaf_index, 5);
+
+        let loaded_or_created = LmsReleaseKeyPair::load_or_create_with_params(
+            &state_path,
+            "wal-test",
+            HssParams::compact_l2(),
+        )
+        .unwrap();
+        assert_eq!(loaded_or_created.next_leaf_index, 5);
+
+        let rollback_err = stale_copy.persist_atomic(&state_path).unwrap_err();
+        assert!(rollback_err.contains("roll back"), "{rollback_err}");
+
+        let mut next_kp = loaded;
+        let a5 = next_kp
+            .sign_release_persisted(&state_path, manifest.clone())
+            .unwrap();
+        assert_eq!(a5.leaf_index, 5);
+        assert!(verify_lms_release_attestation(&next_kp.public, &a5));
+
+        let mut tampered_state: serde_json::Value =
+            serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+        let orig_b64 = tampered_state["cachedLevels"][0]["treeNodesB64"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let mut raw_nodes = B64.decode(&orig_b64).unwrap();
+        raw_nodes[0] ^= 0xff;
+        tampered_state["cachedLevels"][0]["treeNodesB64"] =
+            serde_json::Value::String(B64.encode(&raw_nodes));
+        let bad_cache_path = dir.path().join("bad-cache.json");
+        fs::write(
+            &bad_cache_path,
+            serde_json::to_vec(&tampered_state).unwrap(),
+        )
+        .unwrap();
+        let cache_err = LmsReleaseKeyPair::load(&bad_cache_path).unwrap_err();
+        assert!(
+            cache_err.contains("Merkle tree root does not match"),
+            "{cache_err}"
+        );
+
+        let fault_path = dir.path().join("fault-key.json");
+        LmsReleaseKeyPair::create_persisted(
+            &fault_path,
+            "fault-test",
+            HssParams::compact_l2(),
+            false,
+        )
+        .unwrap();
+        let mut fault_json: serde_json::Value =
+            serde_json::from_slice(&fs::read(&fault_path).unwrap()).unwrap();
+        let seed_hex = fault_json["masterSeedHex"].as_str().unwrap().to_string();
+        let flipped_seed = format!(
+            "{}{}",
+            if seed_hex.starts_with("00") { "ff" } else { "00" },
+            &seed_hex[2..]
+        );
+        fault_json["masterSeedHex"] = serde_json::Value::String(flipped_seed);
+        fault_json["cachedLevels"] = serde_json::Value::Array(Vec::new());
+        fs::write(&fault_path, serde_json::to_vec(&fault_json).unwrap()).unwrap();
+        let mut fault_kp = LmsReleaseKeyPair::load(&fault_path).unwrap();
+        let self_verify_err = fault_kp
+            .sign_release_persisted(&fault_path, manifest)
+            .unwrap_err();
+        assert!(
+            self_verify_err.contains("failed self-verification"),
+            "{self_verify_err}"
+        );
+        let reloaded_after_fault = LmsReleaseKeyPair::load(&fault_path).unwrap();
+        assert_eq!(
+            reloaded_after_fault.used_leaves(),
+            1,
+            "failed self-verification must keep the reserved leaf burned"
+        );
     }
 
     #[test]

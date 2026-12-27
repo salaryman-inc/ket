@@ -1497,6 +1497,8 @@ pub struct ReleaseManifest {
     pub graph_sha512: String,
     pub log_tip_sha512: String,
     pub issued_at_unix: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha512_sums_sha512: Option<String>,
 }
 
 /// Detached RFC 8554 HSS release attestation.
@@ -1530,6 +1532,32 @@ pub struct ReleaseRotationAttestation {
     pub leaf_index: u64,
     pub payload: ReleaseRotationPayload,
     pub hss_signature_hex: String,
+}
+
+/// Canonical payload for emergency release trust-root recovery.
+///
+/// Used when the currently pinned active LMS/HSS key is exhausted or compromised and cannot sign
+/// a rotation attestation. Requires dual independent ML-DSA-87 signatures (`approver_id != author_id`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReleaseRootRecoveryPayload {
+    pub superseded_key_ids: Vec<String>,
+    pub new_key_id: String,
+    pub new_hss_public_key_hex: String,
+    pub reason: String,
+    pub rotated_at_unix: u64,
+    pub author_id: String,
+    pub approver_id: String,
+}
+
+/// Dual-signed capability-authorized recovery proof for rotating an active release trust root
+/// without an LMS/HSS predecessor signature (`approver_id != author_id`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReleaseRootRecoveryAuthorization {
+    pub payload: ReleaseRootRecoveryPayload,
+    pub author_signature_b64: String,
+    pub approver_signature_b64: String,
 }
 
 /// Lifecycle state of a release trust root pinned in `.ket/config.json`.
@@ -1618,6 +1646,16 @@ pub fn canonical_release_manifest_bytes(manifest: &ReleaseManifest) -> Result<Ve
 /// Canonical domain-separated message bytes signed by RFC 8554 HSS for a key rotation attestation.
 pub fn canonical_rotation_payload_bytes(payload: &ReleaseRotationPayload) -> Result<Vec<u8>, String> {
     let mut out = b"ket-release-rotation-v1:".to_vec();
+    let body = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
+/// Canonical domain-separated message bytes dual-signed by policy principals for emergency root recovery.
+pub fn canonical_release_root_recovery_bytes(
+    payload: &ReleaseRootRecoveryPayload,
+) -> Result<Vec<u8>, String> {
+    let mut out = b"ket-release-root-recovery-v1:".to_vec();
     let body = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
     out.extend_from_slice(&body);
     Ok(out)
@@ -1784,10 +1822,11 @@ impl LmsReleaseKeyPair {
         &self.params
     }
 
-    /// Load an existing stateful HSS/LMS keypair from disk without creating a new one.
+    /// Load an existing stateful HSS/LMS keypair from disk without creating a new one,
+    /// reconciling its leaf counter against the sibling `.lock` WAL reservation journal.
     pub fn load(state_path: &Path) -> Result<Self, String> {
-        let _lock = WorkspaceLock::release_key(state_path)?;
-        Self::read_state(state_path)
+        let mut lock = WorkspaceLock::release_key(state_path)?;
+        Self::read_state_reconciled(state_path, &mut lock)
     }
 
     /// Load an existing stateful HSS/LMS keypair from disk or generate and persist a production default keypair.
@@ -1795,15 +1834,16 @@ impl LmsReleaseKeyPair {
         Self::load_or_create_with_params(state_path, key_id, HssParams::production_default())
     }
 
-    /// Load an existing stateful HSS/LMS keypair from disk or generate and persist one with custom parameters.
+    /// Load an existing stateful HSS/LMS keypair from disk or generate and persist one with custom parameters,
+    /// reconciling any existing state against the sibling `.lock` WAL reservation journal.
     pub fn load_or_create_with_params(
         state_path: &Path,
         key_id: impl Into<String>,
         params: HssParams,
     ) -> Result<Self, String> {
-        let _lock = WorkspaceLock::release_key(state_path)?;
+        let mut lock = WorkspaceLock::release_key(state_path)?;
         if state_path.try_exists().map_err(|e| e.to_string())? {
-            return Self::read_state(state_path);
+            return Self::read_state_reconciled(state_path, &mut lock);
         }
         let kp = Self::generate_with_params(key_id, params)?;
         kp.write_state(state_path, false)?;
@@ -1832,8 +1872,98 @@ impl LmsReleaseKeyPair {
 
     fn read_state(path: &Path) -> Result<Self, String> {
         let kp: Self = schema::read(path)?;
-        let _ = kp.public.decode_wire()?;
+        kp.validate_loaded_state()?;
         Ok(kp)
+    }
+
+    fn read_state_reconciled(path: &Path, lock: &mut WorkspaceLock) -> Result<Self, String> {
+        let mut kp = Self::read_state(path)?;
+        let reserved = lock.reserved_through(&kp.public.hss_public_key_hex)?;
+        kp.next_leaf_index = kp.next_leaf_index.max(reserved);
+        Ok(kp)
+    }
+
+    fn validate_loaded_state(&self) -> Result<(), String> {
+        let hss_wire = self.public.decode_wire()?;
+        let hss_pub = ParsedHssPublicKey::from_wire(&hss_wire)
+            .ok_or_else(|| "Invalid RFC 8554 HSS public key wire encoding".to_string())?;
+        if self.params.levels.len() != self.public.levels
+            || self.params.total_capacity() != self.public.total_capacity
+        {
+            return Err("LMS/HSS parameters disagree with public key metadata".to_string());
+        }
+        let (master_seed, top_tree_id) = self.master_secrets()?;
+        if hss_pub.top.tree_id != top_tree_id {
+            return Err("LMS/HSS top tree ID disagrees with public key".to_string());
+        }
+        if !self.cached_levels.is_empty() {
+            if self.cached_levels.len() != self.params.levels.len() {
+                return Err("Cached HSS level count disagrees with configured levels".to_string());
+            }
+            let mut prev_pub_wire: Option<Vec<u8>> = None;
+            for (lvl, cached) in self.cached_levels.iter().enumerate() {
+                let param = self.params.levels[lvl];
+                let pub_wire = hex::decode(&cached.public_key_hex)
+                    .map_err(|e| format!("Invalid cached level-{lvl} public key hex: {e}"))?;
+                let (parsed_pub, consumed) = ParsedLmsPublicKey::parse_prefix(&pub_wire)
+                    .ok_or_else(|| format!("Invalid cached level-{lvl} LMS public key"))?;
+                if consumed != pub_wire.len()
+                    || parsed_pub.lms != param.lms
+                    || parsed_pub.lmots != param.lmots
+                {
+                    return Err(format!(
+                        "Cached level-{lvl} LMS public key disagrees with configured parameters"
+                    ));
+                }
+                if lvl == 0 && pub_wire != hss_pub.top.to_wire() {
+                    return Err(
+                        "Cached level-0 LMS public key does not match pinned HSS public key"
+                            .to_string(),
+                    );
+                }
+                if let Some(ref nodes_b64) = cached.tree_nodes_b64 {
+                    let raw = B64
+                        .decode(nodes_b64)
+                        .map_err(|e| format!("Invalid cached level-{lvl} tree nodes: {e}"))?;
+                    let (seed, tree_id) = derive_level_seed_and_id(
+                        &master_seed,
+                        &top_tree_id,
+                        lvl,
+                        &cached.ancestors,
+                        param,
+                    );
+                    let restored =
+                        LmsTree::from_cached_nodes(param, seed.as_slice(), tree_id, &raw)?;
+                    if !ct_eq(restored.root(), &parsed_pub.root) {
+                        return Err(format!(
+                            "Cached level-{lvl} Merkle tree root does not match pinned public key"
+                        ));
+                    }
+                    if lvl == 0 && !ct_eq(restored.root(), &hss_pub.top.root) {
+                        return Err(
+                            "Cached level-0 Merkle tree root does not match pinned HSS root"
+                                .to_string(),
+                        );
+                    }
+                }
+                if lvl > 0 {
+                    if let (Some(ref prev_wire), Some(ref sig_hex)) =
+                        (&prev_pub_wire, &cached.parent_sig_hex)
+                    {
+                        let sig_bytes = hex::decode(sig_hex).map_err(|e| {
+                            format!("Invalid cached level-{lvl} parent signature hex: {e}")
+                        })?;
+                        if !verify_lms_signature(prev_wire, &pub_wire, &sig_bytes) {
+                            return Err(format!(
+                                "Cached level-{lvl} parent delegation signature failed verification"
+                            ));
+                        }
+                    }
+                }
+                prev_pub_wire = Some(pub_wire);
+            }
+        }
+        Ok(())
     }
 
     fn write_state(&self, path: &Path, replace: bool) -> Result<(), String> {
@@ -1850,16 +1980,24 @@ impl LmsReleaseKeyPair {
         Ok(())
     }
 
-    /// Refuse to overwrite a newer counter with a stale copy.
+    /// Refuse to overwrite a newer counter or WAL reservation with a stale copy.
     pub fn persist_atomic(&self, state_path: &Path) -> Result<(), String> {
-        let _lock = WorkspaceLock::release_key(state_path)?;
+        let mut lock = WorkspaceLock::release_key(state_path)?;
         let exists = state_path.try_exists().map_err(|e| e.to_string())?;
+        let journal_key = &self.public.hss_public_key_hex;
+        let reserved = lock.reserved_through(journal_key)?;
         if exists {
             let current = Self::read_state(state_path)?;
             self.check_identity(&current)?;
-            if self.next_leaf_index < current.next_leaf_index {
+            let floor = current.next_leaf_index.max(reserved);
+            if self.next_leaf_index < floor {
                 return Err("Cannot roll back LMS/HSS leaf counter".into());
             }
+        } else if self.next_leaf_index < reserved {
+            return Err("Cannot roll back LMS/HSS leaf counter".into());
+        }
+        if self.next_leaf_index > reserved {
+            lock.record_reservation(journal_key, self.next_leaf_index)?;
         }
         self.write_state(state_path, exists)
     }
@@ -1923,17 +2061,30 @@ impl LmsReleaseKeyPair {
             );
         }
         self.cached_levels = current.cached_levels;
-        let trees = self.prepare_trees_for_index(q)?;
+        let (trees, new_cache) = self.prepare_trees_for_index(q)?;
+        let hss_wire = self.public.decode_wire()?;
+        let expected_top_hex = ParsedHssPublicKey::from_wire(&hss_wire)
+            .map(|p| hex::encode(p.top.to_wire()))
+            .ok_or_else(|| "Invalid RFC 8554 HSS public key wire encoding".to_string())?;
+        if new_cache
+            .first()
+            .is_some_and(|c| c.public_key_hex == expected_top_hex)
+        {
+            self.cached_levels.clone_from(&new_cache);
+        } else {
+            self.cached_levels.clear();
+        }
         self.next_leaf_index = q + 1;
         lock.record_reservation(&journal_key, self.next_leaf_index)?;
         self.write_state(state_path, true)?;
         drop(lock);
-        let sig = self.assemble_hss_signature(q, message, &trees)?;
+        let sig = self.assemble_hss_signature(q, message, &trees, &new_cache)?;
         Ok((q, sig))
     }
 
-    /// Consume the next one-time leaf in memory and sign a frozen release manifest.
-    pub fn sign_release(
+    /// Consume the next one-time leaf in memory and sign a frozen release manifest (test-only).
+    #[cfg(test)]
+    pub(crate) fn sign_release(
         &mut self,
         manifest: ReleaseManifest,
     ) -> Result<LmsReleaseAttestation, String> {
@@ -1948,8 +2099,9 @@ impl LmsReleaseKeyPair {
         })
     }
 
-    /// Consume the next one-time leaf in memory and produce a standard RFC 8554 HSS signature.
-    pub fn sign_message(&mut self, message: &[u8]) -> Result<(u64, Vec<u8>), String> {
+    /// Consume the next one-time leaf in memory and produce a standard RFC 8554 HSS signature (test-only).
+    #[cfg(test)]
+    pub(crate) fn sign_message(&mut self, message: &[u8]) -> Result<(u64, Vec<u8>), String> {
         let q = self.next_leaf_index;
         if q >= self.public.total_capacity {
             return Err(
@@ -1957,9 +2109,10 @@ impl LmsReleaseKeyPair {
                     .to_string(),
             );
         }
-        let trees = self.prepare_trees_for_index(q)?;
+        let (trees, new_cache) = self.prepare_trees_for_index(q)?;
+        self.cached_levels.clone_from(&new_cache);
         self.next_leaf_index = q + 1;
-        let sig = self.assemble_hss_signature(q, message, &trees)?;
+        let sig = self.assemble_hss_signature(q, message, &trees, &new_cache)?;
         Ok((q, sig))
     }
 
@@ -1975,7 +2128,10 @@ impl LmsReleaseKeyPair {
         Ok((master_seed, top_tree_id))
     }
 
-    fn prepare_trees_for_index(&mut self, global_q: u64) -> Result<Vec<LmsTree>, String> {
+    fn prepare_trees_for_index(
+        &self,
+        global_q: u64,
+    ) -> Result<(Vec<LmsTree>, Vec<CachedHssLevel>), String> {
         let (master_seed, top_tree_id) = self.master_secrets()?;
         let indices = self.params.decompose_index(global_q)?;
         let mut trees: Vec<LmsTree> = Vec::with_capacity(self.params.levels.len());
@@ -2053,8 +2209,7 @@ impl LmsReleaseKeyPair {
             trees.push(tree);
         }
 
-        self.cached_levels = new_cache;
-        Ok(trees)
+        Ok((trees, new_cache))
     }
 
     fn assemble_hss_signature(
@@ -2062,6 +2217,7 @@ impl LmsReleaseKeyPair {
         global_q: u64,
         message: &[u8],
         trees: &[LmsTree],
+        delegation_cache: &[CachedHssLevel],
     ) -> Result<Vec<u8>, String> {
         let indices = self.params.decompose_index(global_q)?;
         let levels = self.params.levels.len();
@@ -2070,8 +2226,7 @@ impl LmsReleaseKeyPair {
         wire.extend_from_slice(&nspk.to_be_bytes());
 
         for lvl in 1..levels {
-            let cached = self
-                .cached_levels
+            let cached = delegation_cache
                 .get(lvl)
                 .ok_or_else(|| "Missing cached HSS delegation state".to_string())?;
             let sig_hex = cached
@@ -2092,6 +2247,13 @@ impl LmsReleaseKeyPair {
             .ok_or_else(|| "Missing bottom leaf index".to_string())?;
         let final_sig = bottom_tree.sign_random_c(bottom_q, message)?;
         wire.extend_from_slice(&final_sig);
+        let pub_wire = self.public.decode_wire()?;
+        if !verify_hss_signature(&pub_wire, message, &wire) {
+            return Err(
+                "Generated LMS/HSS signature failed self-verification against pinned public key (leaf remains burned)"
+                    .to_string(),
+            );
+        }
         Ok(wire)
     }
 }
