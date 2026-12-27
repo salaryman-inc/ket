@@ -34,9 +34,9 @@ use ket_crypto::{
     SignedCrl, SlsaProvenanceBundle,
 };
 use ket_lang::cache::{
-    config_and_asset_digest, hash_witness_batch, verifier_fingerprint_for_custom,
-    witness_code_has_network_effect, witness_subgraph_nodes, CachedVerificationPayload,
-    DeterminismTier, VerificationCacheKey,
+    config_and_asset_digest, expand_local_closure_with_completeness, hash_witness_batch,
+    sandbox_policy_is_cacheable, verifier_fingerprint_for_custom, witness_subgraph_nodes,
+    CachedVerificationPayload, DeterminismTier, VerificationCacheKey,
 };
 use ket_lang::suites::TestPolicy;
 use ket_lang::{
@@ -358,10 +358,7 @@ fn run_custom_verifier_cached(
     let full_has_net = graph
         .nodes
         .values()
-        .any(|n| n.edges.iter().any(|e| e.kind == EdgeKind::EffectNet))
-        || witnesses
-            .iter()
-            .any(|w| witness_code_has_network_effect(&w.code));
+        .any(|n| n.edges.iter().any(|e| e.kind == EdgeKind::EffectNet));
 
     let changed = base.map_or_default(|b| b.diff_node_ids(graph));
     let all_targets_bounded = witnesses.iter().all(|w| !w.target_nodes.is_empty());
@@ -378,18 +375,28 @@ fn run_custom_verifier_cached(
         if changed.is_empty() || !all_targets_bounded {
             return None;
         }
+        let touches_asset = changed.iter().any(|id| {
+            prev.get_node(id)
+                .into_iter()
+                .chain(graph.get_node(id))
+                .any(|n| n.kind == NodeKind::Asset)
+        });
+        if touches_asset {
+            return None;
+        }
         let mut cone = graph.verification_cone(Some(prev), &changed);
         for w in witnesses {
             cone.extend(witness_subgraph_nodes(graph, w, None));
         }
-        let cone_has_net = graph.has_effect_in_subgraph(&cone, &EdgeKind::EffectNet)
-            || witnesses
-                .iter()
-                .any(|w| witness_code_has_network_effect(&w.code));
+        let (expanded, widened) = expand_local_closure_with_completeness(graph, &cone);
+        if widened {
+            return None;
+        }
+        let cone_has_net = graph.has_effect_in_subgraph(&expanded, &EdgeKind::EffectNet);
         let cone_key = VerificationCacheKey {
             verifier_fingerprint: fp,
             witness_or_suite_hash: hash_witness_batch("custom:dirty_cone", witnesses),
-            transitive_subgraph_digest: graph.subgraph_digest(&cone),
+            transitive_subgraph_digest: graph.subgraph_digest(&expanded),
             config_and_asset_digest: cfg_digest,
         };
         Some((cone_key, cone_has_net))
@@ -402,7 +409,7 @@ fn run_custom_verifier_cached(
     } else {
         full_has_net
     };
-    if bypass_net || policy.unsafe_allow_unsandboxed || policy.allow_network {
+    if bypass_net || !sandbox_policy_is_cacheable(policy) {
         cache.record_bypass();
         let res = (hook.0)(graph, witnesses);
         if res.ok {
@@ -420,6 +427,7 @@ fn run_custom_verifier_cached(
         sandbox,
     }) = cache.get(&full_key, tier)
     {
+        let ok = ok && type_errors.is_empty() && witness_results.iter().all(|w| w.passed);
         if ok {
             verified_clean_roots
                 .borrow_mut()
@@ -448,6 +456,8 @@ fn run_custom_verifier_cached(
                 sandbox,
             }) = cache.get(cone_key, tier)
             {
+                let ok =
+                    ok && type_errors.is_empty() && witness_results.iter().all(|w| w.passed);
                 if ok {
                     verified_clean_roots
                         .borrow_mut()
@@ -470,6 +480,7 @@ fn run_custom_verifier_cached(
     }
 
     let mut res = (hook.0)(graph, witnesses);
+    res.ok = res.ok && res.type_errors.is_empty() && res.witness_results.iter().all(|w| w.passed);
     res.timings.cache_misses += 1;
     let payload = CachedVerificationPayload::FullVerification {
         ok: res.ok,
@@ -1529,7 +1540,7 @@ impl KetWorkspaceServer {
                 checks.verify(repo, graph, witnesses, patches)
             }));
         if !report.advanced_patch_ids.is_empty() {
-            let _ = self.relink_after_patch_ids(&report.advanced_patch_ids);
+            self.relink_after_patch_ids(&report.advanced_patch_ids)?;
             report
                 .active_causal_conflicts
                 .clone_from(&self.repo.active_causal_conflicts);
@@ -1537,7 +1548,10 @@ impl KetWorkspaceServer {
         Ok(report)
     }
 
-    fn relink_after_patch_ids(&mut self, patch_ids: &[PatchId]) -> IncrementalRelinkReport {
+    fn relink_after_patch_ids(
+        &mut self,
+        patch_ids: &[PatchId],
+    ) -> Result<IncrementalRelinkReport, String> {
         let mut touched_ids: BTreeSet<NodeId> = BTreeSet::new();
         for pid in patch_ids {
             if let Some(patch) = self.repo.landed_patches.iter().rfind(|lp| lp.id == *pid) {
@@ -1548,7 +1562,7 @@ impl KetWorkspaceServer {
         }
         let relink = self
             .registry
-            .relink_incremental(&mut self.repo.graph, &touched_ids);
+            .relink_incremental(&mut self.repo.graph, &touched_ids)?;
         for nid in &touched_ids {
             if let Some(node) = self.repo.graph.get_node(nid) {
                 self.migrations
@@ -1568,7 +1582,7 @@ impl KetWorkspaceServer {
             .active_causal_conflicts
             .retain(|c| !c.patch_id.starts_with("stale_consumer:"));
         self.repo.active_causal_conflicts.extend(stale_conflicts);
-        relink
+        Ok(relink)
     }
 
     fn bind_asset_edit(
@@ -2879,7 +2893,7 @@ impl KetWorkspaceServer {
                 self.repo.frontier_index = base;
                 self.repo.replay_committed_patch(patch.clone())?;
                 self.registry
-                    .relink_incremental(&mut self.repo.graph, &touched_ids);
+                    .relink_incremental(&mut self.repo.graph, &touched_ids)?;
             }
             let fid = self.repo.frontier_id();
             self.repo
@@ -3153,7 +3167,7 @@ impl KetWorkspaceServer {
                     .collect();
                 let resource_relink = self
                     .registry
-                    .relink_incremental(&mut dry_res.graph, &touched_ids);
+                    .relink_incremental(&mut dry_res.graph, &touched_ids)?;
                 let stale_conflicts = dry_res
                     .graph
                     .collect_stale_assumption_conflicts(std::slice::from_ref(&dry_patch.id));

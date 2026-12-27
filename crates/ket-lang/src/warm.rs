@@ -6,8 +6,9 @@
 
 use crate::cache::{
     changed_touches_langs_or_assets, config_and_asset_digest, dirty_cone_for_langs,
-    full_language_subgraph_digest, hash_inline_witness, hash_typecheck_spec, hash_witness_batch,
-    verifier_fingerprint_for_lang, witness_code_has_network_effect, witness_subgraph_nodes,
+    dirty_cone_requires_full_graph, full_language_subgraph_digest, hash_inline_witness,
+    hash_typecheck_spec, hash_witness_batch, sandbox_policy_is_cacheable,
+    verifier_fingerprint_for_adapter, verifier_fingerprint_for_lang, witness_subgraph_nodes,
     CachedVerificationPayload, DeterminismTier, VerificationCache, VerificationCacheKey,
 };
 use crate::files::output_path;
@@ -2038,11 +2039,20 @@ impl PyWarmState {
                         self.failing_modules.remove(m);
                     }
                     if !reply.ok {
+                        let had_errors = !reply.errors.is_empty();
                         for err in reply.errors {
                             if let Some(m) = file_to_mod.get(&err.file) {
                                 self.failing_modules.insert(m.clone());
                             }
                             type_errors.push(format!("{}: {}", err.file, err.error));
+                        }
+                        if !had_errors {
+                            for (m, _) in &items {
+                                self.failing_modules.insert(m.clone());
+                            }
+                            type_errors.push(
+                                "Python verifier returned ok: false without diagnostics".to_owned(),
+                            );
                         }
                     }
                 }
@@ -2332,6 +2342,7 @@ impl WarmVerifier {
     ) -> Result<VerificationResult, String> {
         let present_langs = self.update_present_languages(graph);
 
+        let mut all_ok = true;
         let mut type_errors = Vec::new();
         let mut witness_results = Vec::new();
         let mut compiler_telemetry: Option<SandboxTelemetry> = None;
@@ -2340,8 +2351,22 @@ impl WarmVerifier {
         let mut wit_ms = 0.0;
         let mut total_ms = 0.0;
 
-        let has_ts = present_langs.contains("ts");
-        let has_svelte = present_langs.contains("svelte");
+        let has_ts = present_langs.contains("ts") && registry.has_adapter("ts");
+        let has_svelte = present_langs.contains("svelte") && registry.has_adapter("svelte");
+        if present_langs.contains("ts") && !has_ts {
+            all_ok = false;
+            type_errors.push(
+                "Incomplete verification (fail-closed): no language adapter available for \"ts\""
+                    .to_owned(),
+            );
+        }
+        if present_langs.contains("svelte") && !has_svelte {
+            all_ok = false;
+            type_errors.push(
+                "Incomplete verification (fail-closed): no language adapter available for \"svelte\""
+                    .to_owned(),
+            );
+        }
         if has_ts || has_svelte {
             let fp = Workspace::project_fingerprint(graph, TsWarmState::MARKERS)?;
             let needs_rebuild = self
@@ -2356,6 +2381,16 @@ impl WarmVerifier {
                 .as_mut()
                 .unwrap()
                 .verify(graph, witnesses, has_ts, has_svelte, policy)?;
+            all_ok &= res.ok;
+            if !res.ok
+                && res.type_errors.is_empty()
+                && res.witness_results.iter().all(|w| w.passed)
+            {
+                type_errors.push(
+                    "Verifier for language \"ts+svelte\" returned ok: false without diagnostics"
+                        .to_owned(),
+                );
+            }
             type_errors.extend(res.type_errors);
             witness_results.extend(res.witness_results);
             compiler_telemetry = merge_sandbox_telemetry(compiler_telemetry, res.sandbox);
@@ -2368,47 +2403,85 @@ impl WarmVerifier {
         }
 
         if present_langs.contains("rs") {
-            let fp = Workspace::project_fingerprint(graph, RustWarmState::MARKERS)?;
-            let needs_rebuild = self
-                .rust
-                .as_ref()
-                .is_none_or(|state| state.project_fingerprint != fp);
-            if needs_rebuild {
-                self.rust = Some(RustWarmState::create(graph)?);
+            if registry.has_adapter("rs") {
+                let fp = Workspace::project_fingerprint(graph, RustWarmState::MARKERS)?;
+                let needs_rebuild = self
+                    .rust
+                    .as_ref()
+                    .is_none_or(|state| state.project_fingerprint != fp);
+                if needs_rebuild {
+                    self.rust = Some(RustWarmState::create(graph)?);
+                }
+                let res = self.rust.as_mut().unwrap().verify(graph, witnesses, policy)?;
+                all_ok &= res.ok;
+                if !res.ok
+                    && res.type_errors.is_empty()
+                    && res.witness_results.iter().all(|w| w.passed)
+                {
+                    type_errors.push(
+                        "Verifier for language \"rs\" returned ok: false without diagnostics"
+                            .to_owned(),
+                    );
+                }
+                type_errors.extend(res.type_errors);
+                witness_results.extend(res.witness_results);
+                compiler_telemetry = merge_sandbox_telemetry(compiler_telemetry, res.sandbox);
+                proj_ms += res.timings.projection_ms;
+                type_ms += res.timings.typecheck_ms;
+                wit_ms += res.timings.witnesses_ms;
+                total_ms += res.timings.total_ms;
+            } else {
+                self.rust = None;
+                all_ok = false;
+                type_errors.push(
+                    "Incomplete verification (fail-closed): no language adapter available for \"rs\""
+                        .to_owned(),
+                );
             }
-            let res = self.rust.as_mut().unwrap().verify(graph, witnesses, policy)?;
-            type_errors.extend(res.type_errors);
-            witness_results.extend(res.witness_results);
-            compiler_telemetry = merge_sandbox_telemetry(compiler_telemetry, res.sandbox);
-            proj_ms += res.timings.projection_ms;
-            type_ms += res.timings.typecheck_ms;
-            wit_ms += res.timings.witnesses_ms;
-            total_ms += res.timings.total_ms;
         } else {
             self.rust = None;
         }
 
         if present_langs.contains("py") {
-            let fp = Workspace::project_fingerprint(graph, PyWarmState::MARKERS)?;
-            let needs_rebuild = self
-                .python
-                .as_ref()
-                .is_none_or(|state| state.project_fingerprint != fp);
-            if needs_rebuild {
-                self.python = Some(PyWarmState::create(graph)?);
+            if registry.has_adapter("py") {
+                let fp = Workspace::project_fingerprint(graph, PyWarmState::MARKERS)?;
+                let needs_rebuild = self
+                    .python
+                    .as_ref()
+                    .is_none_or(|state| state.project_fingerprint != fp);
+                if needs_rebuild {
+                    self.python = Some(PyWarmState::create(graph)?);
+                }
+                let res = self
+                    .python
+                    .as_mut()
+                    .unwrap()
+                    .verify(graph, witnesses, policy)?;
+                all_ok &= res.ok;
+                if !res.ok
+                    && res.type_errors.is_empty()
+                    && res.witness_results.iter().all(|w| w.passed)
+                {
+                    type_errors.push(
+                        "Verifier for language \"py\" returned ok: false without diagnostics"
+                            .to_owned(),
+                    );
+                }
+                type_errors.extend(res.type_errors);
+                witness_results.extend(res.witness_results);
+                compiler_telemetry = merge_sandbox_telemetry(compiler_telemetry, res.sandbox);
+                proj_ms += res.timings.projection_ms;
+                type_ms += res.timings.typecheck_ms;
+                wit_ms += res.timings.witnesses_ms;
+                total_ms += res.timings.total_ms;
+            } else {
+                self.python = None;
+                all_ok = false;
+                type_errors.push(
+                    "Incomplete verification (fail-closed): no language adapter available for \"py\""
+                        .to_owned(),
+                );
             }
-            let res = self
-                .python
-                .as_mut()
-                .unwrap()
-                .verify(graph, witnesses, policy)?;
-            type_errors.extend(res.type_errors);
-            witness_results.extend(res.witness_results);
-            compiler_telemetry = merge_sandbox_telemetry(compiler_telemetry, res.sandbox);
-            proj_ms += res.timings.projection_ms;
-            type_ms += res.timings.typecheck_ms;
-            wit_ms += res.timings.witnesses_ms;
-            total_ms += res.timings.total_ms;
         } else {
             self.python = None;
         }
@@ -2417,21 +2490,38 @@ impl WarmVerifier {
             if matches!(lang.as_str(), "ts" | "svelte" | "rs" | "py") {
                 continue;
             }
-            if let Ok(adapter) = registry.get_adapter(&lang) {
-                let res = adapter.verify_with_sandbox(graph, witnesses, policy)?;
-                type_errors.extend(res.type_errors);
-                witness_results.extend(res.witness_results);
-                compiler_telemetry = merge_sandbox_telemetry(compiler_telemetry, res.sandbox);
-                proj_ms += res.timings.projection_ms;
-                type_ms += res.timings.typecheck_ms;
-                wit_ms += res.timings.witnesses_ms;
-                total_ms += res.timings.total_ms;
+            match registry.get_adapter(&lang) {
+                Ok(adapter) => {
+                    let res = adapter.verify_with_sandbox(graph, witnesses, policy)?;
+                    all_ok &= res.ok;
+                    if !res.ok
+                        && res.type_errors.is_empty()
+                        && res.witness_results.iter().all(|w| w.passed)
+                    {
+                        type_errors.push(format!(
+                            "Verifier for language \"{lang}\" returned ok: false without diagnostics"
+                        ));
+                    }
+                    type_errors.extend(res.type_errors);
+                    witness_results.extend(res.witness_results);
+                    compiler_telemetry = merge_sandbox_telemetry(compiler_telemetry, res.sandbox);
+                    proj_ms += res.timings.projection_ms;
+                    type_ms += res.timings.typecheck_ms;
+                    wit_ms += res.timings.witnesses_ms;
+                    total_ms += res.timings.total_ms;
+                }
+                Err(err) => {
+                    all_ok = false;
+                    type_errors.push(format!(
+                        "Incomplete verification (fail-closed): no language adapter available for \"{lang}\": {err}"
+                    ));
+                }
             }
         }
 
         let sandbox =
             merge_sandbox_telemetry(compiler_telemetry, aggregate_sandbox_telemetry(&witness_results));
-        let ok = type_errors.is_empty() && witness_results.iter().all(|w| w.passed);
+        let ok = all_ok && type_errors.is_empty() && witness_results.iter().all(|w| w.passed);
         Ok(VerificationResult {
             ok,
             type_errors,
@@ -2491,6 +2581,7 @@ impl WarmVerifier {
         let changed_ids = base.map_or_default(|b| b.diff_node_ids(graph));
         let salt = cache.fingerprint_salt();
 
+        let mut all_ok = true;
         let mut type_errors = Vec::new();
         let mut witness_results = Vec::new();
         let mut compiler_telemetry: Option<SandboxTelemetry> = None;
@@ -2500,8 +2591,22 @@ impl WarmVerifier {
         let mut cache_hits = 0u32;
         let mut cache_misses = 0u32;
 
-        let has_ts = present_langs.contains("ts");
-        let has_svelte = present_langs.contains("svelte");
+        let has_ts = present_langs.contains("ts") && registry.has_adapter("ts");
+        let has_svelte = present_langs.contains("svelte") && registry.has_adapter("svelte");
+        if present_langs.contains("ts") && !has_ts {
+            all_ok = false;
+            type_errors.push(
+                "Incomplete verification (fail-closed): no language adapter available for \"ts\""
+                    .to_owned(),
+            );
+        }
+        if present_langs.contains("svelte") && !has_svelte {
+            all_ok = false;
+            type_errors.push(
+                "Incomplete verification (fail-closed): no language adapter available for \"svelte\""
+                    .to_owned(),
+            );
+        }
         if has_ts || has_svelte {
             let langs: &[&str] = &["ts", "svelte"];
             let cfg_digest = config_and_asset_digest(graph, TsWarmState::MARKERS, None);
@@ -2523,8 +2628,15 @@ impl WarmVerifier {
                         .as_mut()
                         .unwrap()
                         .verify(graph, &[], has_ts, has_svelte, policy)?;
+                    let mut errs = res.type_errors;
+                    if !res.ok && errs.is_empty() {
+                        errs.push(
+                            "Verifier for language \"ts+svelte\" returned ok: false without diagnostics"
+                                .to_owned(),
+                        );
+                    }
                     Ok((
-                        res.type_errors,
+                        errs,
                         res.timings.projection_ms,
                         res.timings.typecheck_ms,
                         res.sandbox,
@@ -2600,125 +2712,159 @@ impl WarmVerifier {
         }
 
         if present_langs.contains("rs") {
-            let langs: &[&str] = &["rs"];
-            let cfg_digest = config_and_asset_digest(graph, RustWarmState::MARKERS, None);
-            let tc_outcome = cached_typecheck_for_lang(
-                cache,
-                "rs",
-                langs,
-                base,
-                base_known_clean,
-                &changed_ids,
-                graph,
-                &cfg_digest,
-                salt.as_deref(),
-                policy.force_unavailable_for_test,
-                || {
-                    self.ensure_rust_state(graph)?;
-                    let res = self.rust.as_mut().unwrap().verify(graph, &[], policy)?;
-                    Ok((
-                        res.type_errors,
-                        res.timings.projection_ms,
-                        res.timings.typecheck_ms,
-                        res.sandbox,
-                    ))
-                },
-            )?;
-            proj_ms += tc_outcome.proj_ms;
-            type_ms += tc_outcome.type_ms;
-            cache_hits += tc_outcome.hits;
-            cache_misses += tc_outcome.misses;
-            compiler_telemetry = merge_sandbox_telemetry(compiler_telemetry, tc_outcome.sandbox);
-            let rs_ok = tc_outcome.type_errors.is_empty();
-            type_errors.extend(tc_outcome.type_errors);
-
-            if rs_ok && !witnesses.is_empty() {
-                let wit = cached_witnesses_for_lang(
+            if registry.has_adapter("rs") {
+                let langs: &[&str] = &["rs"];
+                let cfg_digest = config_and_asset_digest(graph, RustWarmState::MARKERS, None);
+                let tc_outcome = cached_typecheck_for_lang(
                     cache,
                     "rs",
                     langs,
+                    base,
+                    base_known_clean,
+                    &changed_ids,
                     graph,
-                    witnesses,
                     &cfg_digest,
                     salt.as_deref(),
-                    policy,
-                    |missed| {
+                    policy.force_unavailable_for_test,
+                    || {
                         self.ensure_rust_state(graph)?;
-                        self.rust
-                            .as_mut()
-                            .unwrap()
-                            .verify_witnesses_only(graph, missed, policy)
+                        let res = self.rust.as_mut().unwrap().verify(graph, &[], policy)?;
+                        let mut errs = res.type_errors;
+                        if !res.ok && errs.is_empty() {
+                            errs.push(
+                                "Verifier for language \"rs\" returned ok: false without diagnostics"
+                                    .to_owned(),
+                            );
+                        }
+                        Ok((
+                            errs,
+                            res.timings.projection_ms,
+                            res.timings.typecheck_ms,
+                            res.sandbox,
+                        ))
                     },
                 )?;
-                proj_ms += wit.proj_ms;
-                wit_ms += wit.wit_ms;
-                cache_hits += wit.hits;
-                cache_misses += wit.misses;
-                type_errors.extend(wit.extra_errors);
-                witness_results.extend(wit.results);
+                proj_ms += tc_outcome.proj_ms;
+                type_ms += tc_outcome.type_ms;
+                cache_hits += tc_outcome.hits;
+                cache_misses += tc_outcome.misses;
+                compiler_telemetry =
+                    merge_sandbox_telemetry(compiler_telemetry, tc_outcome.sandbox);
+                let rs_ok = tc_outcome.type_errors.is_empty();
+                type_errors.extend(tc_outcome.type_errors);
+
+                if rs_ok && !witnesses.is_empty() {
+                    let wit = cached_witnesses_for_lang(
+                        cache,
+                        "rs",
+                        langs,
+                        graph,
+                        witnesses,
+                        &cfg_digest,
+                        salt.as_deref(),
+                        policy,
+                        |missed| {
+                            self.ensure_rust_state(graph)?;
+                            self.rust
+                                .as_mut()
+                                .unwrap()
+                                .verify_witnesses_only(graph, missed, policy)
+                        },
+                    )?;
+                    proj_ms += wit.proj_ms;
+                    wit_ms += wit.wit_ms;
+                    cache_hits += wit.hits;
+                    cache_misses += wit.misses;
+                    type_errors.extend(wit.extra_errors);
+                    witness_results.extend(wit.results);
+                }
+            } else {
+                self.rust = None;
+                all_ok = false;
+                type_errors.push(
+                    "Incomplete verification (fail-closed): no language adapter available for \"rs\""
+                        .to_owned(),
+                );
             }
         } else {
             self.rust = None;
         }
 
         if present_langs.contains("py") {
-            let langs: &[&str] = &["py"];
-            let cfg_digest = config_and_asset_digest(graph, PyWarmState::MARKERS, None);
-            let tc_outcome = cached_typecheck_for_lang(
-                cache,
-                "py",
-                langs,
-                base,
-                base_known_clean,
-                &changed_ids,
-                graph,
-                &cfg_digest,
-                salt.as_deref(),
-                policy.force_unavailable_for_test,
-                || {
-                    self.ensure_py_state(graph)?;
-                    let res = self.python.as_mut().unwrap().verify(graph, &[], policy)?;
-                    Ok((
-                        res.type_errors,
-                        res.timings.projection_ms,
-                        res.timings.typecheck_ms,
-                        res.sandbox,
-                    ))
-                },
-            )?;
-            proj_ms += tc_outcome.proj_ms;
-            type_ms += tc_outcome.type_ms;
-            cache_hits += tc_outcome.hits;
-            cache_misses += tc_outcome.misses;
-            compiler_telemetry = merge_sandbox_telemetry(compiler_telemetry, tc_outcome.sandbox);
-            let py_ok = tc_outcome.type_errors.is_empty();
-            type_errors.extend(tc_outcome.type_errors);
-
-            if py_ok && !witnesses.is_empty() {
-                let wit = cached_witnesses_for_lang(
+            if registry.has_adapter("py") {
+                let langs: &[&str] = &["py"];
+                let cfg_digest = config_and_asset_digest(graph, PyWarmState::MARKERS, None);
+                let tc_outcome = cached_typecheck_for_lang(
                     cache,
                     "py",
                     langs,
+                    base,
+                    base_known_clean,
+                    &changed_ids,
                     graph,
-                    witnesses,
                     &cfg_digest,
                     salt.as_deref(),
-                    policy,
-                    |missed| {
+                    policy.force_unavailable_for_test,
+                    || {
                         self.ensure_py_state(graph)?;
-                        let (res, p, w) = self
-                            .python
-                            .as_mut()
-                            .unwrap()
-                            .verify_witnesses_only(graph, missed, policy)?;
-                        Ok((Vec::new(), res, p, w))
+                        let res = self.python.as_mut().unwrap().verify(graph, &[], policy)?;
+                        let mut errs = res.type_errors;
+                        if !res.ok && errs.is_empty() {
+                            errs.push(
+                                "Verifier for language \"py\" returned ok: false without diagnostics"
+                                    .to_owned(),
+                            );
+                        }
+                        Ok((
+                            errs,
+                            res.timings.projection_ms,
+                            res.timings.typecheck_ms,
+                            res.sandbox,
+                        ))
                     },
                 )?;
-                proj_ms += wit.proj_ms;
-                wit_ms += wit.wit_ms;
-                cache_hits += wit.hits;
-                cache_misses += wit.misses;
-                witness_results.extend(wit.results);
+                proj_ms += tc_outcome.proj_ms;
+                type_ms += tc_outcome.type_ms;
+                cache_hits += tc_outcome.hits;
+                cache_misses += tc_outcome.misses;
+                compiler_telemetry =
+                    merge_sandbox_telemetry(compiler_telemetry, tc_outcome.sandbox);
+                let py_ok = tc_outcome.type_errors.is_empty();
+                type_errors.extend(tc_outcome.type_errors);
+
+                if py_ok && !witnesses.is_empty() {
+                    let wit = cached_witnesses_for_lang(
+                        cache,
+                        "py",
+                        langs,
+                        graph,
+                        witnesses,
+                        &cfg_digest,
+                        salt.as_deref(),
+                        policy,
+                        |missed| {
+                            self.ensure_py_state(graph)?;
+                            let (res, p, w) = self
+                                .python
+                                .as_mut()
+                                .unwrap()
+                                .verify_witnesses_only(graph, missed, policy)?;
+                            Ok((Vec::new(), res, p, w))
+                        },
+                    )?;
+                    proj_ms += wit.proj_ms;
+                    wit_ms += wit.wit_ms;
+                    cache_hits += wit.hits;
+                    cache_misses += wit.misses;
+                    witness_results.extend(wit.results);
+                }
+            } else {
+                self.python = None;
+                all_ok = false;
+                type_errors.push(
+                    "Incomplete verification (fail-closed): no language adapter available for \"py\""
+                        .to_owned(),
+                );
             }
         } else {
             self.python = None;
@@ -2728,74 +2874,110 @@ impl WarmVerifier {
             if matches!(lang.as_str(), "ts" | "svelte" | "rs" | "py") {
                 continue;
             }
-            if let Ok(adapter) = registry.get_adapter(&lang) {
-                let langs_arr = [lang.as_str()];
-                let (sub_digest, has_net) =
-                    full_language_subgraph_digest(graph, &lang, &langs_arr);
-                let any_wit_net = witnesses
-                    .iter()
-                    .any(|w| witness_code_has_network_effect(&w.code));
-                if has_net
-                    || any_wit_net
-                    || policy.unsafe_allow_unsandboxed
-                    || policy.allow_network
-                {
-                    cache.record_bypass();
-                    let res = adapter.verify_with_sandbox(graph, witnesses, policy)?;
-                    type_errors.extend(res.type_errors);
-                    witness_results.extend(res.witness_results);
-                    proj_ms += res.timings.projection_ms;
-                    type_ms += res.timings.typecheck_ms;
-                    wit_ms += res.timings.witnesses_ms;
-                } else {
-                    let tier = DeterminismTier::DeterministicUnit;
-                    let key = VerificationCacheKey {
-                        verifier_fingerprint: verifier_fingerprint_for_lang(
-                            "adapter",
-                            &lang,
-                            graph,
-                            tier,
-                            salt.as_deref(),
-                        ),
-                        witness_or_suite_hash: hash_witness_batch(&lang, witnesses),
-                        transitive_subgraph_digest: sub_digest,
-                        config_and_asset_digest: config_and_asset_digest(graph, &[], None),
-                    };
-                    if let Some(CachedVerificationPayload::FullVerification {
-                        type_errors: errs,
-                        witness_results: wrs,
-                        ..
-                    }) = cache.get(&key, tier)
-                    {
-                        cache_hits += 1;
-                        type_errors.extend(errs);
-                        witness_results.extend(wrs);
-                    } else {
-                        cache_misses += 1;
+            match registry.get_adapter(&lang) {
+                Ok(adapter) => {
+                    let langs_arr = [lang.as_str()];
+                    let (sub_digest, has_net) =
+                        full_language_subgraph_digest(graph, &lang, &langs_arr);
+                    if has_net || !sandbox_policy_is_cacheable(policy) {
+                        cache.record_bypass();
                         let res = adapter.verify_with_sandbox(graph, witnesses, policy)?;
-                        cache.put(
-                            &key,
-                            tier,
-                            CachedVerificationPayload::FullVerification {
-                                ok: res.ok,
-                                type_errors: res.type_errors.clone(),
-                                witness_results: res.witness_results.clone(),
-                                sandbox: res.sandbox.clone(),
-                            },
-                        );
+                        all_ok &= res.ok;
+                        if !res.ok
+                            && res.type_errors.is_empty()
+                            && res.witness_results.iter().all(|w| w.passed)
+                        {
+                            type_errors.push(format!(
+                                "Verifier for language \"{lang}\" returned ok: false without diagnostics"
+                            ));
+                        }
                         type_errors.extend(res.type_errors);
                         witness_results.extend(res.witness_results);
+                        compiler_telemetry =
+                            merge_sandbox_telemetry(compiler_telemetry, res.sandbox);
                         proj_ms += res.timings.projection_ms;
                         type_ms += res.timings.typecheck_ms;
                         wit_ms += res.timings.witnesses_ms;
+                    } else {
+                        let tier = DeterminismTier::DeterministicUnit;
+                        let key = VerificationCacheKey {
+                            verifier_fingerprint: verifier_fingerprint_for_adapter(
+                                "adapter",
+                                adapter.as_ref(),
+                                graph,
+                                tier,
+                                salt.as_deref(),
+                            ),
+                            witness_or_suite_hash: hash_witness_batch(&lang, witnesses),
+                            transitive_subgraph_digest: sub_digest,
+                            config_and_asset_digest: config_and_asset_digest(graph, &[], None),
+                        };
+                        if let Some(CachedVerificationPayload::FullVerification {
+                            ok: cached_ok,
+                            type_errors: errs,
+                            witness_results: wrs,
+                            sandbox: cached_sandbox,
+                        }) = cache.get(&key, tier)
+                        {
+                            cache_hits += 1;
+                            all_ok &= cached_ok;
+                            if !cached_ok
+                                && errs.is_empty()
+                                && wrs.iter().all(|w| w.passed)
+                            {
+                                type_errors.push(format!(
+                                    "Verifier for language \"{lang}\" returned ok: false without diagnostics"
+                                ));
+                            }
+                            type_errors.extend(errs);
+                            witness_results.extend(wrs);
+                            compiler_telemetry =
+                                merge_sandbox_telemetry(compiler_telemetry, cached_sandbox);
+                        } else {
+                            cache_misses += 1;
+                            let res = adapter.verify_with_sandbox(graph, witnesses, policy)?;
+                            let mut errs = res.type_errors;
+                            if !res.ok
+                                && errs.is_empty()
+                                && res.witness_results.iter().all(|w| w.passed)
+                            {
+                                errs.push(format!(
+                                    "Verifier for language \"{lang}\" returned ok: false without diagnostics"
+                                ));
+                            }
+                            all_ok &= res.ok;
+                            cache.put(
+                                &key,
+                                tier,
+                                CachedVerificationPayload::FullVerification {
+                                    ok: res.ok,
+                                    type_errors: errs.clone(),
+                                    witness_results: res.witness_results.clone(),
+                                    sandbox: res.sandbox.clone(),
+                                },
+                            );
+                            type_errors.extend(errs);
+                            witness_results.extend(res.witness_results);
+                            compiler_telemetry =
+                                merge_sandbox_telemetry(compiler_telemetry, res.sandbox);
+                            proj_ms += res.timings.projection_ms;
+                            type_ms += res.timings.typecheck_ms;
+                            wit_ms += res.timings.witnesses_ms;
+                        }
                     }
+                }
+                Err(err) => {
+                    all_ok = false;
+                    type_errors.push(format!(
+                        "Incomplete verification (fail-closed): no language adapter available for \"{lang}\": {err}"
+                    ));
                 }
             }
         }
 
         let sandbox =
             merge_sandbox_telemetry(compiler_telemetry, aggregate_sandbox_telemetry(&witness_results));
-        let ok = type_errors.is_empty() && witness_results.iter().all(|w| w.passed);
+        let ok = all_ok && type_errors.is_empty() && witness_results.iter().all(|w| w.passed);
         Ok(VerificationResult {
             ok,
             type_errors,
@@ -2914,11 +3096,16 @@ fn cached_typecheck_for_lang(
     };
 
     let dirty_info = base.and_then(|prev| {
-        if changed_ids.is_empty() || !changed_touches_langs_or_assets(prev, graph, changed_ids, langs)
+        if changed_ids.is_empty()
+            || !changed_touches_langs_or_assets(prev, graph, changed_ids, langs)
+            || dirty_cone_requires_full_graph(prev, graph, changed_ids, langs)
         {
             return None;
         }
         let cone = dirty_cone_for_langs(prev, graph, changed_ids, langs);
+        if cone.is_empty() {
+            return None;
+        }
         let cone_has_net = graph.has_effect_in_subgraph(&cone, &EdgeKind::EffectNet);
         let cone_key = VerificationCacheKey {
             verifier_fingerprint: fp,
@@ -3054,9 +3241,8 @@ fn cached_witnesses_for_lang(
 
     for w in relevant {
         let cone = witness_subgraph_nodes(graph, w, Some(closure_langs));
-        let has_net = graph.has_effect_in_subgraph(&cone, &EdgeKind::EffectNet)
-            || witness_code_has_network_effect(&w.code);
-        if has_net || policy.unsafe_allow_unsandboxed || policy.allow_network {
+        let has_net = graph.has_effect_in_subgraph(&cone, &EdgeKind::EffectNet);
+        if has_net || !sandbox_policy_is_cacheable(policy) {
             cache.record_bypass();
             let idx = pending_witnesses.len();
             pending_witnesses.push(w.clone());

@@ -12,8 +12,8 @@ pub use reports::{
 };
 
 use crate::cache::{
-    config_and_asset_digest, hash_suite_spec, suite_subgraph_nodes, verifier_fingerprint_for_suite,
-    witness_code_has_network_effect, CachedVerificationPayload, DeterminismTier, VerificationCache,
+    config_and_asset_digest, hash_suite_spec, sandbox_policy_is_cacheable, suite_subgraph_nodes,
+    verifier_fingerprint_for_suite, CachedVerificationPayload, DeterminismTier, VerificationCache,
     VerificationCacheKey,
 };
 use crate::probes::{
@@ -416,7 +416,7 @@ fn suite_cache_key_if_deterministic(
     policy: &SandboxPolicy,
 ) -> Option<VerificationCacheKey> {
     let cache = cache?;
-    if policy.unsafe_allow_unsandboxed || policy.allow_network {
+    if !sandbox_policy_is_cacheable(policy) {
         cache.record_bypass();
         return None;
     }
@@ -428,9 +428,7 @@ fn suite_cache_key_if_deterministic(
         code,
         &suite.witness.target_nodes,
     );
-    if graph.has_effect_in_subgraph(&subgraph, &EdgeKind::EffectNet)
-        || witness_code_has_network_effect(code)
-    {
+    if graph.has_effect_in_subgraph(&subgraph, &EdgeKind::EffectNet) {
         cache.record_bypass();
         return None;
     }

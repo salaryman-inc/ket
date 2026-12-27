@@ -139,6 +139,39 @@ impl ExternalPluginAdapter {
         &self.pin
     }
 
+    /// Return the explicitly configured runtime executable, if any.
+    pub fn runtime(&self) -> Option<&str> {
+        self.runtime.as_deref()
+    }
+
+    /// Return the explicitly configured leading runtime arguments.
+    pub fn runtime_args(&self) -> &[String] {
+        &self.runtime_args
+    }
+
+    /// Return the effective runtime executable and leading arguments used to launch this plugin
+    /// (excluding the temporary staged entry path).
+    pub fn effective_runtime(&self) -> (Option<String>, Vec<String>) {
+        if let Some(ref runtime) = self.runtime {
+            return (Some(runtime.clone()), self.runtime_args.clone());
+        }
+        let entry = Path::new(&self.pin.entry_path);
+        let ext = entry
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        match ext.as_str() {
+            "py" => {
+                let root = entry.parent().unwrap_or_else(|| Path::new("."));
+                let py = python_interpreter_in(root, None, entry);
+                (Some(py), vec!["-I".to_string()])
+            }
+            "js" | "mjs" | "cjs" => (Some("node".to_string()), Vec::new()),
+            _ => (None, self.runtime_args.clone()),
+        }
+    }
+
     /// Query and validate the plugin's `ket.plugin/v1` capabilities handshake.
     pub fn capabilities(&self) -> Result<ExternalPluginCapabilities, String> {
         if let Some(caps) = self.capabilities.get() {
@@ -609,12 +642,19 @@ impl LanguageAdapter for ExternalPluginAdapter {
                 wr
             })
             .collect();
+        let mut type_errors = parsed.type_errors;
         let ok = parsed.ok
-            && parsed.type_errors.is_empty()
+            && type_errors.is_empty()
             && witness_results.iter().all(|w| w.passed);
+        if !ok && type_errors.is_empty() && witness_results.iter().all(|w| w.passed) {
+            type_errors.push(format!(
+                "External plugin \"{}\" reported verification failure (ok: false) without diagnostics",
+                self.pin.id
+            ));
+        }
         Ok(VerificationResult {
             ok,
-            type_errors: parsed.type_errors,
+            type_errors,
             witness_results,
             timings: VerificationTimings {
                 projection_ms: proj_ms,
@@ -627,29 +667,28 @@ impl LanguageAdapter for ExternalPluginAdapter {
         })
     }
 
-    fn extract_resources(&self, graph: &SemanticGraph) -> PolyglotResourceLinkResult {
-        let Ok(caps) = self.capabilities() else {
-            return PolyglotResourceLinkResult::default();
-        };
+    fn extract_resources(&self, graph: &SemanticGraph) -> Result<PolyglotResourceLinkResult, String> {
+        let caps = self.capabilities()?;
         if !caps.supports_resources {
-            return PolyglotResourceLinkResult::default();
+            return Ok(PolyglotResourceLinkResult::default());
         }
         let nodes: Vec<&SemanticNode> = graph
             .nodes
             .values()
             .filter(|n| n.language == self.pin.id || n.kind.is_polyglot_resource())
             .collect();
-        let Ok((res_val, _)) = self.invoke_rpc(
+        let (res_val, _) = self.invoke_rpc(
             "plugin/extract_resources",
             &json!({ "nodes": nodes }),
             None,
-        ) else {
-            return PolyglotResourceLinkResult::default();
-        };
-        let Ok(parsed) = serde_json::from_value::<ExtractResourcesResponse>(res_val) else {
-            return PolyglotResourceLinkResult::default();
-        };
-        PolyglotResourceLinkResult {
+        )?;
+        let parsed: ExtractResourcesResponse = serde_json::from_value(res_val).map_err(|e| {
+            format!(
+                "Invalid plugin/extract_resources response from \"{}\": {e}",
+                self.pin.id
+            )
+        })?;
+        Ok(PolyglotResourceLinkResult {
             added_nodes: parsed.added_nodes,
             added_edges: parsed
                 .added_edges
@@ -661,6 +700,44 @@ impl LanguageAdapter for ExternalPluginAdapter {
                 .into_iter()
                 .map(|a| (a.node_id, a.assumption))
                 .collect(),
+        })
+    }
+
+    fn verifier_fingerprint_identity(&self) -> Option<String> {
+        let (effective_rt, effective_args) = self.effective_runtime();
+        let mut h = sha2::Sha256::new();
+        let feed = |hasher: &mut sha2::Sha256, s: &str| {
+            hasher.update((s.len() as u64).to_be_bytes());
+            hasher.update(s.as_bytes());
+        };
+        h.update(b"ket-ext-plugin-fp-v1:");
+        feed(&mut h, PLUGIN_PROTOCOL_VERSION);
+        feed(&mut h, &self.pin.id);
+        feed(&mut h, &self.pin.expected_sha512.to_ascii_lowercase());
+        let mut exts: Vec<String> = self
+            .pin
+            .extensions
+            .iter()
+            .map(|e| e.to_ascii_lowercase())
+            .collect();
+        exts.sort();
+        h.update((exts.len() as u64).to_be_bytes());
+        for ext in &exts {
+            feed(&mut h, ext);
         }
+        h.update([u8::from(self.runtime.is_some())]);
+        if let Some(ref rt) = effective_rt {
+            h.update([1u8]);
+            feed(&mut h, rt);
+            let tool_fp = crate::cache::probe_tool_fingerprint(rt, &["--version"], None);
+            feed(&mut h, &tool_fp);
+        } else {
+            h.update([0u8]);
+        }
+        h.update((effective_args.len() as u64).to_be_bytes());
+        for arg in &effective_args {
+            feed(&mut h, arg);
+        }
+        Some(hex::encode(h.finalize()))
     }
 }

@@ -109,8 +109,17 @@ pub trait LanguageAdapter: Send + Sync {
         self.verify(graph, witnesses)
     }
 
-    fn extract_resources(&self, _graph: &SemanticGraph) -> PolyglotResourceLinkResult {
-        PolyglotResourceLinkResult::default()
+    fn extract_resources(&self, _graph: &SemanticGraph) -> Result<PolyglotResourceLinkResult, String> {
+        Ok(PolyglotResourceLinkResult::default())
+    }
+
+    /// Optional canonical identity included in verification cache fingerprints.
+    ///
+    /// External plugins include their pinned `SHA-512` digest, ABI protocol version,
+    /// effective runtime, and runtime arguments so upgrading or reconfiguring a plugin
+    /// never collides with cached verdicts.
+    fn verifier_fingerprint_identity(&self) -> Option<String> {
+        None
     }
 }
 
@@ -272,6 +281,11 @@ impl LanguageRegistry {
         self.loaded.read().unwrap().contains_key(id)
     }
 
+    /// Returns `true` if a language adapter factory is registered for `id`.
+    pub fn has_adapter(&self, id: &str) -> bool {
+        self.factories.contains_key(id)
+    }
+
     pub fn get_adapter(&self, id: &str) -> Result<Arc<dyn LanguageAdapter>, String> {
         if let Some(a) = self.loaded.read().unwrap().get(id).cloned() {
             return Ok(a);
@@ -364,7 +378,7 @@ impl LanguageRegistry {
         let mut polyglot_resources_linked = 0;
 
         for adapter in &loaded_adapters {
-            let res = adapter.extract_resources(&graph);
+            let res = adapter.extract_resources(&graph)?;
             apply_link(
                 &mut graph,
                 res,
@@ -405,19 +419,35 @@ impl LanguageRegistry {
         &self,
         graph: &mut SemanticGraph,
         touched_ids: &BTreeSet<NodeId>,
-    ) -> IncrementalRelinkReport {
+    ) -> Result<IncrementalRelinkReport, String> {
         if touched_ids.is_empty() {
-            return IncrementalRelinkReport::default();
+            return Ok(IncrementalRelinkReport::default());
         }
         let mut desired_resources: BTreeMap<NodeId, SemanticNode> = BTreeMap::new();
         let mut desired_edges: BTreeMap<NodeId, Vec<Edge>> = BTreeMap::new();
         let mut desired_assumptions: BTreeMap<NodeId, Vec<Assumption>> = BTreeMap::new();
 
-        let loaded_adapters: Vec<Arc<dyn LanguageAdapter>> =
-            self.loaded.read().unwrap().values().cloned().collect();
+        let mut adapters_by_id: BTreeMap<String, Arc<dyn LanguageAdapter>> = {
+            let guard = self.loaded.read().unwrap();
+            guard
+                .iter()
+                .map(|(id, adapter)| (id.clone(), adapter.clone()))
+                .collect()
+        };
+        for node in graph.nodes.values() {
+            if node.kind == NodeKind::Asset {
+                continue;
+            }
+            if self.factories.contains_key(&node.language)
+                && !adapters_by_id.contains_key(&node.language)
+            {
+                let adapter = self.get_adapter(&node.language)?;
+                adapters_by_id.insert(node.language.clone(), adapter);
+            }
+        }
         let mut results = Vec::new();
-        for adapter in &loaded_adapters {
-            results.push(adapter.extract_resources(graph));
+        for adapter in adapters_by_id.values() {
+            results.push(adapter.extract_resources(graph)?);
         }
         for linker in &self.resource_linkers {
             results.push(linker(graph));
@@ -523,7 +553,7 @@ impl LanguageRegistry {
             }
         }
 
-        report
+        Ok(report)
     }
 
     pub fn export_polyglot_graph(
@@ -636,6 +666,7 @@ impl LanguageRegistry {
                 present_langs.insert(node.language.clone());
             }
         }
+        let mut all_ok = true;
         let mut type_errors = Vec::new();
         let mut witness_results = Vec::new();
         let mut adapter_sandbox = None;
@@ -646,10 +677,22 @@ impl LanguageRegistry {
 
         for lang in present_langs {
             if !self.factories.contains_key(&lang) {
+                all_ok = false;
+                type_errors.push(format!(
+                    "Incomplete verification (fail-closed): no language adapter available for \"{lang}\""
+                ));
                 continue;
             }
             let adapter = self.get_adapter(&lang)?;
             let res = adapter.verify_with_sandbox(graph, witnesses, policy)?;
+            all_ok &= res.ok;
+            let has_diag = !res.type_errors.is_empty()
+                || res.witness_results.iter().any(|w| !w.passed);
+            if !res.ok && !has_diag {
+                type_errors.push(format!(
+                    "Verifier for language \"{lang}\" returned ok: false without diagnostics"
+                ));
+            }
             type_errors.extend(res.type_errors);
             witness_results.extend(res.witness_results);
             adapter_sandbox = crate::merge_sandbox_telemetry(adapter_sandbox, res.sandbox);
@@ -663,7 +706,7 @@ impl LanguageRegistry {
             adapter_sandbox,
             crate::aggregate_sandbox_telemetry(&witness_results),
         );
-        let ok = type_errors.is_empty() && witness_results.iter().all(|w| w.passed);
+        let ok = all_ok && type_errors.is_empty() && witness_results.iter().all(|w| w.passed);
         emit_verification_telemetry(total_ms, type_ms, wit_ms, proj_ms, 0, 1, ok, sandbox.as_ref());
         Ok(VerificationResult {
             ok,
