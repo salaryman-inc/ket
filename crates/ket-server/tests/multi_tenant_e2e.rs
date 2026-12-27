@@ -1202,7 +1202,6 @@ fn slsa_v1_provenance_export_links_sha512_audit_chain_and_rfc8554_lms_hss_attest
     let mut verifier_keys = ws.keys.clone();
     verifier_keys.register_public_key(&ca_pub.actor_id, &ca_pub.public_key_b64);
 
-    // Full verification with trusted server CA + workspace actor keys + pinned LMS/HSS trust root.
     let report = verify_slsa_provenance_bundle(
         &bundle,
         Some(&verifier_keys),
@@ -1216,8 +1215,6 @@ fn slsa_v1_provenance_export_links_sha512_audit_chain_and_rfc8554_lms_hss_attest
     assert_eq!(report.checked_audit_entries, 2);
     assert_eq!(report.verified_release_attestations, 1);
 
-    // LMS/HSS-only offline verification (no ML-DSA-87 key registry) succeeds when pinned release
-    // trust roots verify the release attestation and full SHA-512 log entries recompute cleanly.
     let lms_only_report =
         verify_slsa_provenance_bundle(&bundle, None, std::slice::from_ref(&trust_root));
     assert!(
@@ -1227,11 +1224,9 @@ fn slsa_v1_provenance_export_links_sha512_audit_chain_and_rfc8554_lms_hss_attest
     );
     assert_eq!(lms_only_report.verified_release_attestations, 1);
 
-    // Verification without any trusted keys or release trust roots fails closed.
     let untrusted_report = verify_slsa_provenance_bundle(&bundle, None, &[]);
     assert!(!untrusted_report.ok);
 
-    // Tampering with Frontier Merkle root (subject[0].digest["sha256"]) breaks statement signature.
     let mut tampered_subject = bundle.clone();
     tampered_subject.subject[0]
         .digest
@@ -1244,7 +1239,6 @@ fn slsa_v1_provenance_export_links_sha512_audit_chain_and_rfc8554_lms_hss_attest
     assert!(!tampered_subject_report.ok);
     assert!(!tampered_subject_report.statement_signature_verified);
 
-    // Tampering with audit entry hash breaks both statement signature and audit chain.
     let mut tampered = bundle;
     tampered.ket_audit.entries[1].entry_hash = "f".repeat(128);
     let tampered_report =

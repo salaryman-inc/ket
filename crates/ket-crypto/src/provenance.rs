@@ -779,7 +779,6 @@ mod tests {
         let entries = log.entries.try_as_slice().unwrap();
         let merkle = "a".repeat(64);
 
-        // 1. Completely unsigned bundle fails closed even when a valid KeyRegistry is supplied.
         let unsigned = build_slsa_provenance_bundle(ProvenanceBuildInput {
             builder_id: "https://ket.dev/test-builder/v1",
             repo_uri: "ket://acme/app",
@@ -797,8 +796,6 @@ mod tests {
         assert!(!r_unsigned.ok);
         assert!(!r_unsigned.statement_signature_verified);
 
-        // 2. Tip-only bundle (statement_signature stripped) fails closed so subjects/predicates
-        //    cannot be modified via downgrade.
         let mut tip_only = signed_bundle.clone();
         tip_only.statement_signature = None;
         let r_tip_only = verify_slsa_provenance_bundle(&tip_only, Some(&reg), &[]);
@@ -806,12 +803,10 @@ mod tests {
         assert!(r_tip_only.tip_attestation_verified);
         assert!(!r_tip_only.statement_signature_verified);
 
-        // 3. key_registry == None and no release trust roots fails closed.
         let r_none = verify_slsa_provenance_bundle(&signed_bundle, None, &[]);
         assert!(!r_none.ok);
         assert!(!r_none.statement_signature_verified);
 
-        // 4. Empty KeyRegistry fails closed.
         let empty_reg = KeyRegistry::default();
         let r_empty = verify_slsa_provenance_bundle(&signed_bundle, Some(&empty_reg), &[]);
         assert!(!r_empty.ok);
@@ -822,7 +817,6 @@ mod tests {
     fn log_integrity_verified_false_fails_closed() {
         let (reg, kp, _log, mut bundle) = make_signed_fixture();
         bundle.ket_audit.log_integrity_verified = false;
-        // Re-sign statement even with log_integrity_verified == false; verifier must still reject.
         sign_slsa_provenance_bundle(&mut bundle, &kp).unwrap();
         let report = verify_slsa_provenance_bundle(&bundle, Some(&reg), &[]);
         assert!(!report.ok);
@@ -837,7 +831,6 @@ mod tests {
     fn tampering_subject_extra_subjects_predicate_or_audit_breaks_statement_signature() {
         let (reg, _kp, _log, bundle) = make_signed_fixture();
 
-        // Tamper with primary subject Frontier Merkle root (sha256).
         let mut tampered_merkle = bundle.clone();
         tampered_merkle.subject[0]
             .digest
@@ -846,7 +839,6 @@ mod tests {
         assert!(!r1.ok);
         assert!(!r1.statement_signature_verified);
 
-        // Append an unauthorized extra subject.
         let mut tampered_extra_subject = bundle.clone();
         let mut extra_digest = BTreeMap::new();
         extra_digest.insert("sha256".to_string(), "c".repeat(64));
@@ -858,7 +850,6 @@ mod tests {
         assert!(!r2.ok);
         assert!(!r2.statement_signature_verified);
 
-        // Tamper with predicate builder/parameters.
         let mut tampered_predicate = bundle.clone();
         tampered_predicate
             .predicate
@@ -869,7 +860,6 @@ mod tests {
         assert!(!r3.ok);
         assert!(!r3.statement_signature_verified);
 
-        // Tamper with ket_audit summary record metadata.
         let mut tampered_audit = bundle;
         tampered_audit.ket_audit.entries[0].intent = "forged-intent".to_string();
         let r4 = verify_slsa_provenance_bundle(&tampered_audit, Some(&reg), &[]);
@@ -882,8 +872,6 @@ mod tests {
     fn offline_log_entry_hash_chain_and_ml_dsa_verification_rejects_tampered_entries() {
         let (reg, kp, _log, bundle) = make_signed_fixture();
 
-        // 1. Mutating a patch body inside log_entries breaks SHA-512 recomputation even if
-        //    statement_signature is re-signed by the builder.
         let mut bad_hash = bundle.clone();
         bad_hash.ket_audit.log_entries[0].patch.intent = "tampered".to_string();
         bad_hash.ket_audit.entries[0].intent = "tampered".to_string();
@@ -892,13 +880,11 @@ mod tests {
         assert!(!r1.ok);
         assert!(!r1.audit_chain_valid);
 
-        // 2. Recomputing entry hashes with a forged patch (invalid ML-DSA-87 patch signature)
-        //    is rejected even if a builder re-signs the statement & tip attestation.
         let mut reg_with_builder = reg.clone();
         let builder_kp = reg_with_builder.generate_for("builder-ca").unwrap();
         let mut forged_log = PatchLogStore::from_entries(std::path::PathBuf::new(), Vec::new());
         let mut bad_patch = signed_patch("p1", &kp, "return 1;");
-        bad_patch.intent = "forged-after-signing".to_string(); // invalidates alice's ML-DSA-87 sig
+        bad_patch.intent = "forged-after-signing".to_string();
         forged_log.stage(bad_patch);
         let forged_entries = forged_log.entries.try_as_slice().unwrap();
         let tip_att = forged_log.sign_tip(&builder_kp).unwrap();
@@ -911,7 +897,7 @@ mod tests {
             node_count: 1,
             generated_at_unix: 1_700_000_001,
             entries: forged_entries,
-            registry: None, // pretend builder skipped signature checks
+            registry: None,
             tip_attestation: Some(tip_att),
             release_attestations: vec![],
         });
@@ -922,7 +908,6 @@ mod tests {
         assert!(!r2.audit_chain_valid);
         assert!(!r2.audit_signatures_verified);
 
-        // 3. Stripping log_entries from a non-empty bundle is rejected.
         let mut stripped = bundle;
         stripped.ket_audit.log_entries.clear();
         sign_slsa_provenance_bundle(&mut stripped, &kp).unwrap();
@@ -971,17 +956,14 @@ mod tests {
             release_attestations: vec![release_att],
         });
 
-        // Passes offline with ONLY pinned LMS/HSS release trust roots (key_registry == None).
         let report = verify_slsa_provenance_bundle(&bundle, None, std::slice::from_ref(&trust_root));
         assert!(report.ok, "unexpected errors: {:?}", report.errors);
         assert!(report.audit_chain_valid);
         assert_eq!(report.verified_release_attestations, 1);
 
-        // Fails closed without pinned release trust roots.
         let report_no_roots = verify_slsa_provenance_bundle(&bundle, None, &[]);
         assert!(!report_no_roots.ok);
 
-        // Tampering with release subject digest breaks LMS/HSS subject binding.
         let mut tampered_subj = bundle.clone();
         tampered_subj.subject[1]
             .digest
@@ -990,7 +972,6 @@ mod tests {
             verify_slsa_provenance_bundle(&tampered_subj, None, std::slice::from_ref(&trust_root));
         assert!(!report_bad_subj.ok);
 
-        // Adding an extra unauthenticated subject without a statement signature fails closed.
         let mut extra_subj = bundle;
         extra_subj.subject.push(SlsaSubject {
             name: "ket://evil/extra@F9".to_string(),

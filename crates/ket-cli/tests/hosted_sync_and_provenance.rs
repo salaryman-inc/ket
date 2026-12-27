@@ -130,7 +130,6 @@ fn cli_push_pull_and_provenance_export_against_hosted_ket_server() {
     );
     assert!(bundle_path.is_file());
 
-    // 1. Verifying outside an initialized .ket repo without --trusted-key / --trust-roots fails closed.
     let outside_dir = tempdir().unwrap();
     let fail_outside = Command::new(ket_bin())
         .args([
@@ -152,7 +151,6 @@ fn cli_push_pull_and_provenance_export_against_hosted_ket_server() {
         "provenance verify must not initialize .ket in an uninitialized directory"
     );
 
-    // 2. Verifying a hosted bundle without trusting the server CA key fails closed.
     let fail_untrusted_ca = Command::new(ket_bin())
         .args([
             "provenance",
@@ -169,7 +167,6 @@ fn cli_push_pull_and_provenance_export_against_hosted_ket_server() {
         "expected provenance verify without trusted server CA key to fail closed"
     );
 
-    // 3. Verifying the hosted bundle with --trusted-key <server CA pubkey> + --repo <proj_a> succeeds.
     let ca_key_path = client_a.path().join("server-ca-pub.json");
     fs::write(
         &ca_key_path,
@@ -196,7 +193,6 @@ fn cli_push_pull_and_provenance_export_against_hosted_ket_server() {
     assert_eq!(verify_json["tipAttestationVerified"], true);
     assert_eq!(verify_json["checkedAuditEntries"], 1);
 
-    // 4. Local workspace provenance export + offline verification succeeds against workspace keys.
     let local_bundle_path = client_a.path().join("local-slsa-bundle.json");
     run_ket(
         &[
@@ -226,7 +222,6 @@ fn cli_push_pull_and_provenance_export_against_hosted_ket_server() {
     assert_eq!(local_verify_json["statementSignatureVerified"], true);
     assert_eq!(local_verify_json["checkedAuditEntries"], 1);
 
-    // 5. Tampering with subject digest in the exported JSON causes CLI verify to fail closed.
     let mut tampered: serde_json::Value =
         serde_json::from_slice(&fs::read(&local_bundle_path).unwrap()).unwrap();
     tampered["subject"][0]["digest"]["sha256"] = serde_json::Value::String("0".repeat(64));
