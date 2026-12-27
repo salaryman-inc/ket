@@ -6,7 +6,7 @@
 use crate::{write_atomic, ContentObjectStore, FrontierCheckpoint, KetWorkspaceServer};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
-use ket_core::{CausalPatch, GraphOp, KetRepo, NodeKind, SemanticGraph, SemanticNode};
+use ket_core::{CausalPatch, FinalityState, GraphOp, KetRepo, NodeKind, SemanticGraph, SemanticNode};
 use ket_crypto::{
     allows_pattern, authorize_cosigner_with_context, authorize_patch_with_context,
     sign_cert_pop_request, verify_cert_chain_with_crl, verify_crl_offline, verify_landing_approval,
@@ -703,10 +703,28 @@ fn verify_head_and_inventory(
     Ok((inventory.clone(), registry, verified_certs))
 }
 
-fn ready(ws: &KetWorkspaceServer) -> Result<()> {
+fn ensure_settled_for_sync(ws: &KetWorkspaceServer) -> Result<()> {
     if !ws.repo.pending_patches.is_empty() || !ws.excised_patch_ids.is_empty() {
         return Err("native sync requires a settled, unexcised history".into());
     }
+    let tentative: Vec<&str> = ws
+        .finality
+        .records
+        .iter()
+        .filter(|(_, record)| record.state == FinalityState::Tentative)
+        .map(|(id, _)| id.as_str())
+        .collect();
+    if !tentative.is_empty() {
+        return Err(format!(
+            "native sync requires a settled history: unsettled tentative patch(es) awaiting Loop-2 probes: {}",
+            tentative.join(", ")
+        ));
+    }
+    Ok(())
+}
+
+fn ready(ws: &KetWorkspaceServer) -> Result<()> {
+    ensure_settled_for_sync(ws)?;
     let report = ws.log.verify_integrity(Some(&ws.keys));
     if !report.ok {
         return Err(report.errors.join("\n"));
@@ -723,6 +741,7 @@ fn build_push_bundle(
     SyncInventory,
     SyncHead,
 )> {
+    ensure_settled_for_sync(ws)?;
     let (signer, cert_val) = if let Some(cert) = auth.and_then(|a| a.cert.as_ref()) {
         let key = if let Some(cert_key) = auth.and_then(|a| a.cert_key.as_ref()) {
             cert_key.clone()
@@ -1363,6 +1382,7 @@ fn pull_from_store_locked(
         if index <= ws.repo.frontier_index && ws.repo.tip_patch_ids_at(&id) != *tips {
             return Err(format!("remote rewrites frontier {id}"));
         }
+        let mut batch = Vec::with_capacity(tips.len());
         for patch_id in tips {
             let (entry_idx, entry) = entries
                 .next()
@@ -1371,14 +1391,15 @@ fn pull_from_store_locked(
             if entry_idx >= existing_len {
                 authorize_pulled_patch(ws, &repo.graph, &entry.patch, keys, verified_certs)?;
             }
-            repo.frontier_index = index - 1;
-            repo.replay_committed_patch(entry.patch.clone())?;
+            batch.push(entry.patch.clone());
         }
-        repo.frontier_tips.insert(id, tips.clone());
+        ket_lang::replay_frontier_batch_on_repo(&ws.registry, &mut repo, &batch)?;
     }
     if entries.next().is_some() || graph != repo.graph {
         return Err("signed history does not reproduce checkpoint".into());
     }
+    let tip_ids = repo.tip_patch_ids_at(&repo.frontier_id());
+    repo.active_causal_conflicts = repo.graph.collect_stale_assumption_conflicts(&tip_ids);
     if ws.genesis_graph != initial {
         ws.object_store
             .write_checkpoint_locked(Some("genesis"), "F0", 0, 0, &initial, None, None)?;

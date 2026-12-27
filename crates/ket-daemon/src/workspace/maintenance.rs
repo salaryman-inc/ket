@@ -231,6 +231,12 @@ fn inspect(root: &Path, mut plan: Plan, tip: Option<&Path>) -> Result<String> {
         None
     };
     super::identity::verify_trust_anchors(root, None, &config, state.as_ref())?;
+    let mut registry = ket_lang::create_default_language_registry();
+    for pin in &config.external_plugins {
+        let policy = ket_lang::SandboxPolicy::default()
+            .with_unsafe_allow_unsandboxed(ket_lang::unsafe_unsandboxed_env_enabled());
+        registry.register_external_plugin(pin.clone(), policy)?;
+    }
     plan.lines::<MetricEvent>(&dir.join("metrics.jsonl"))?;
     for path in children(&dir)? {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -263,7 +269,8 @@ fn inspect(root: &Path, mut plan: Plan, tip: Option<&Path>) -> Result<String> {
             }
         }
     }
-    let (objects, checkpoints) = objects::inspect(root, &mut plan, &log, state.as_ref(), &keys)?;
+    let (objects, checkpoints) =
+        objects::inspect(root, &mut plan, &log, state.as_ref(), &keys, &registry)?;
     let result = plan.publish(root)?;
     let tip_status = if attested { "verified" } else { "not supplied" };
     let cache_note = if plan.migrate {

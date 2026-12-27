@@ -231,6 +231,7 @@ pub(crate) fn compute_state_trust_anchor_mac(
         "pending": &state.pending,
         "pendingCerts": &state.pending_certs,
         "pendingCosignerCerts": &state.pending_cosigner_certs,
+        "quarantinedPatches": &state.quarantined_patches,
         "consumedActionNonces": &state.consumed_action_nonces,
     });
     let payload = serde_json::to_vec(&canonical).map_err(|e| e.to_string())?;

@@ -376,6 +376,64 @@ impl EnvironmentManager {
         Ok(env.clone())
     }
 
+    /// Validate that a single patch can land cleanly into `env_name` without mutating state.
+    pub fn validate_land_in_env(
+        &self,
+        env_name: &str,
+        patch: &CausalPatch,
+    ) -> Result<(), String> {
+        self.validate_land_batch(&[(env_name, patch)])
+    }
+
+    /// Validate that a batch of `(env_name, patch)` landings can all be applied cleanly
+    /// without mutating environment state.
+    pub fn validate_land_batch(&self, lands: &[(&str, &CausalPatch)]) -> Result<(), String> {
+        let mut staged_ids: BTreeMap<&str, Vec<PatchId>> = BTreeMap::new();
+        let mut temp_catalog: BTreeMap<PatchId, &CausalPatch> = BTreeMap::new();
+        for &(env_name, patch) in lands {
+            let env_ref = self
+                .environments
+                .get(env_name)
+                .ok_or_else(|| format!("Unknown environment: {env_name}"))?;
+            if env_ref.require_approval && !patch.co_signed {
+                return Err(format!(
+                    "Direct landing into {env_name} requires independent approval; use preview promotion or a verified co-signature"
+                ));
+            }
+            temp_catalog.insert(patch.id.clone(), patch);
+            let ids = staged_ids
+                .entry(env_name)
+                .or_insert_with(|| env_ref.patch_ids.clone());
+            if !ids.contains(&patch.id) {
+                ids.push(patch.id.clone());
+                let mut graph = self.base_graph.clone();
+                for pid in ids.iter() {
+                    let Some(p) = temp_catalog
+                        .get(pid)
+                        .copied()
+                        .or_else(|| self.patch_catalog.get(pid))
+                    else {
+                        continue;
+                    };
+                    let res = apply_patch_set(&graph, std::slice::from_ref(p));
+                    if !res.structural_conflicts.is_empty()
+                        || !res.superpositions.is_empty()
+                        || !res.causal_conflicts.is_empty()
+                    {
+                        return Err(format!(
+                            "Cannot materialize graph cleanly at patch {pid}: {} structural, {} superpositions, {} causal conflicts",
+                            res.structural_conflicts.len(),
+                            res.superpositions.len(),
+                            res.causal_conflicts.len()
+                        ));
+                    }
+                    graph = res.graph;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn land_in_env(&mut self, env_name: &str, patch: CausalPatch) -> Result<String, String> {
         let env_ref = self
             .environments

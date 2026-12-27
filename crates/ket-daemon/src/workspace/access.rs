@@ -750,6 +750,9 @@ impl KetWorkspaceServer {
     }
 
     pub(super) fn check_pending_authority(&self, patch: &CausalPatch) -> Result<(), String> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
         let id = &patch.author;
         let allowed = if let Some((cert, env)) = self.pending_certs.get(&patch.id) {
             &cert.actor_id == id
@@ -763,7 +766,10 @@ impl KetWorkspaceServer {
                     .get(id)
                     .is_some_and(|p| self.authorize_local(p, patch) == AuthDecision::Allowed)
         };
-        if !allowed || self.access.revoked_actors.contains_key(id) {
+        if !allowed
+            || self.access.revoked_actors.contains_key(id)
+            || is_actor_revoked_by_crl(&self.signed_crls, id, now)
+        {
             return Err(format!("Pending patch {} no longer authorized. Withdraw it with ket_withdraw and sign a fresh proposal.", patch.id));
         }
         Ok(())

@@ -1506,7 +1506,7 @@ fn enforces_cosign_envelope_log_reload_signatures_trust_anchor_seals_and_lens_ef
     )
     .unwrap();
     let solve_sig = operator.sign_bytes(&solve_payload).unwrap();
-    let solve_err = ws
+    let solve_res = ws
         .call_tool(
             "ket_solve",
             &json!({
@@ -1516,12 +1516,26 @@ fn enforces_cosign_envelope_log_reload_signatures_trust_anchor_seals_and_lens_ef
                 "signature": solve_sig,
             }),
         )
-        .unwrap_err();
+        .unwrap();
+    assert_eq!(ws.repo.frontier_id(), "F0");
+    assert!(ws.repo.pending_patches.is_empty());
     assert!(
-        solve_err.contains("p_forged_cosign"),
-        "pending patch with co_signed=true and authorization=None must fail solve with hard error: {solve_err}"
+        solve_res["report"]["advancedPatchIds"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "forged cosign patch must never advance frontier: {solve_res}"
     );
-    ws.repo.pending_patches.clear();
+    let quarantined = solve_res["quarantinedPatches"].as_array().unwrap();
+    assert_eq!(quarantined.len(), 1, "expected forged patch to be quarantined: {solve_res}");
+    assert_eq!(quarantined[0]["patchId"], "p_forged_cosign");
+    assert!(
+        quarantined[0]["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("p_forged_cosign")
+                && (r.contains("signature") || r.contains("LandingAuthorization"))),
+        "quarantine reason must explain invalid forged cosign patch: {solve_res}"
+    );
 
     let shared = Arc::new(Mutex::new(ws));
     let daemon = KetHttpDaemon::start(shared.clone(), 0).unwrap();
@@ -1784,4 +1798,345 @@ fn enforces_cosign_envelope_log_reload_signatures_trust_anchor_seals_and_lens_ef
         "forged rehashed entry in log.jsonl must fail closed on load: {prefix_err}"
     );
     fs::write(&log_path, &good_log).unwrap();
+}
+
+#[test]
+fn solve_repo_quarantines_stale_and_revoked_pending_patches_without_blocking_valid_actors() {
+    let dir = tempfile::tempdir().unwrap();
+    let key_home = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("m.ts"),
+        "export function alpha(): number { return 1; }\nexport function beta(): number { return 2; }\n",
+    )
+    .unwrap();
+
+    let (_, _, op) = init_ket_workspace_in(root, "operator", Some(key_home.path())).unwrap();
+    let mut ws = KetWorkspaceServer::new_with_key_home(
+        root,
+        None,
+        McpProfile::Full,
+        Some(key_home.path().to_path_buf()),
+    )
+    .unwrap();
+    ws.set_custom_verifier(Some(Arc::new(|_: &ket_core::SemanticGraph, _: &[ket_core::Witness]| {
+        ket_core::VerificationResult {
+            ok: true,
+            type_errors: vec![],
+            witness_results: vec![],
+            timings: ket_core::VerificationTimings::default(),
+            sandbox: None,
+        }
+    })));
+
+    let alice = ActorKeyPair::generate("alice").unwrap();
+    let bob = ActorKeyPair::generate("bob").unwrap();
+    ws.register_public_key_agent("bob", &bob.public_key_b64, CapabilityPolicy::default());
+
+    let cert1 = ws
+        .issue_cert_by(
+            &op,
+            None,
+            &alice.public_only(),
+            3600,
+            vec!["*".to_string()],
+            ket_crypto::CertScope {
+                allowed_modules: vec!["m".to_string()],
+                allowed_envs: vec!["dev".to_string()],
+                ..ket_crypto::CertScope::default()
+            },
+        )
+        .unwrap();
+
+    let mut alice_req = json!({
+        "actorId": "alice",
+        "cert": cert1,
+        "module": "m",
+        "symbol": "alpha",
+        "code": "export function alpha(): number { return 11; }",
+        "solve": false,
+        "prepareOnly": true,
+    });
+    let alice_prep = ws.call_tool("ket_land", &alice_req).unwrap();
+    assert_eq!(alice_prep["ok"], true, "{alice_prep}");
+    let mut alice_patch: ket_core::CausalPatch =
+        serde_json::from_value(alice_prep["unsignedPatch"].clone()).unwrap();
+    let alice_pid = alice_patch.id.clone();
+    alice_req["prepareOnly"] = json!(false);
+    alice_req["clientSignature"] = json!(sign_patch(&mut alice_patch, &alice).unwrap());
+    let alice_queued = ws.call_tool("ket_land", &alice_req).unwrap();
+    assert_eq!(alice_queued["status"], "queued", "{alice_queued}");
+
+    let _cert2 = ws
+        .issue_cert_by(
+            &op,
+            None,
+            &alice.public_only(),
+            3600,
+            vec!["*".to_string()],
+            ket_crypto::CertScope {
+                allowed_modules: vec!["m".to_string()],
+                allowed_envs: vec!["dev".to_string()],
+                ..ket_crypto::CertScope::default()
+            },
+        )
+        .unwrap();
+
+    let mut bob_req = json!({
+        "actorId": "bob",
+        "module": "m",
+        "symbol": "beta",
+        "code": "export function beta(): number { return 22; }",
+        "prepareOnly": true,
+    });
+    let bob_prep = ws.call_tool("ket_land", &bob_req).unwrap();
+    assert_eq!(bob_prep["ok"], true, "{bob_prep}");
+    let mut bob_patch: ket_core::CausalPatch =
+        serde_json::from_value(bob_prep["unsignedPatch"].clone()).unwrap();
+    let bob_pid = bob_patch.id.clone();
+    bob_req["prepareOnly"] = json!(false);
+    bob_req["clientSignature"] = json!(sign_patch(&mut bob_patch, &bob).unwrap());
+
+    let bob_landed = ws.call_tool("ket_land", &bob_req).unwrap();
+    assert_eq!(
+        bob_landed["ok"], true,
+        "valid actor bob must land cleanly while stale alice patch is quarantined: {bob_landed}"
+    );
+    assert_eq!(bob_landed["frontier"], "F1");
+    assert!(ws.repo.pending_patches.is_empty());
+
+    let quarantined = bob_landed["quarantinedPatches"].as_array().unwrap();
+    assert_eq!(quarantined.len(), 1, "{bob_landed}");
+    assert_eq!(quarantined[0]["patchId"], alice_pid);
+    assert_eq!(quarantined[0]["author"], "alice");
+    assert!(quarantined[0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("no longer authorized"));
+
+    assert!(ws
+        .repo
+        .graph
+        .find_by_module_and_name("m", "alpha")
+        .unwrap()
+        .body
+        .contains("return 1"));
+    assert!(ws
+        .repo
+        .graph
+        .find_by_module_and_name("m", "beta")
+        .unwrap()
+        .body
+        .contains("return 22"));
+    assert_eq!(ws.log.entries.len(), 1);
+    assert_eq!(ws.log.entries[0].patch.id, bob_pid);
+
+    let status = ws.call_tool("ket_status", &json!({})).unwrap();
+    assert_eq!(status["quarantinedPatches"].as_array().unwrap().len(), 1);
+    assert!(ws
+        .metrics
+        .events
+        .iter()
+        .any(|e| e.kind == "pending_patch_quarantined" && e.detail == alice_pid));
+
+    ws.persist_all().unwrap();
+    drop(ws);
+    let reopened = KetWorkspaceServer::new_with_key_home(
+        root,
+        None,
+        McpProfile::Full,
+        Some(key_home.path().to_path_buf()),
+    )
+    .unwrap();
+    assert_eq!(reopened.quarantined_patches.len(), 1);
+    assert_eq!(reopened.quarantined_patches[0].patch_id, alice_pid);
+    let fsck_out = ket_daemon::workspace::maintenance::fsck(root, false, None).unwrap();
+    assert!(fsck_out.starts_with("OK."), "{fsck_out}");
+}
+
+#[test]
+fn fail_closed_on_land_in_env_errors_malformed_witnesses_and_missing_ket_check_module() {
+    let dir = tempfile::tempdir().unwrap();
+    let key_home = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("billing.ts"),
+        "export function fee(): number { return 5; }\n",
+    )
+    .unwrap();
+
+    let (_, _, op) = init_ket_workspace_in(root, "operator", Some(key_home.path())).unwrap();
+    let mut ws = KetWorkspaceServer::new_with_key_home(
+        root,
+        None,
+        McpProfile::Full,
+        Some(key_home.path().to_path_buf()),
+    )
+    .unwrap();
+    ws.set_custom_verifier(Some(Arc::new(|_: &ket_core::SemanticGraph, _: &[ket_core::Witness]| {
+        ket_core::VerificationResult {
+            ok: true,
+            type_errors: vec![],
+            witness_results: vec![],
+            timings: ket_core::VerificationTimings::default(),
+            sandbox: None,
+        }
+    })));
+    let cosigner = ActorKeyPair::generate("approver").unwrap();
+    ws.register_human_public_key(
+        "approver",
+        &cosigner.public_key_b64,
+        CapabilityPolicy::operator_full(),
+    );
+
+    let missing_module_err = ws
+        .call_tool(
+            "ket_check",
+            &json!({
+                "actorId": "operator",
+                "code": "export function brandNew(): number { return 1; }"
+            }),
+        )
+        .unwrap_err();
+    assert!(
+        missing_module_err.contains("requires module"),
+        "ket_check must reject missing module instead of defaulting to pricing: {missing_module_err}"
+    );
+
+    let resolved_from_symbol = ws
+        .call_tool(
+            "ket_check",
+            &json!({
+                "actorId": "operator",
+                "symbol": "fee",
+                "code": "export function fee(): number { return 6; }"
+            }),
+        )
+        .unwrap();
+    assert_eq!(resolved_from_symbol["ok"], true, "{resolved_from_symbol}");
+
+    let non_array_witness_err = ws
+        .call_tool(
+            "ket_check",
+            &json!({
+                "actorId": "operator",
+                "symbol": "fee",
+                "code": "export function fee(): number { return 6; }",
+                "witnesses": "not-an-array"
+            }),
+        )
+        .unwrap_err();
+    assert!(
+        non_array_witness_err.contains("Invalid witnesses"),
+        "{non_array_witness_err}"
+    );
+
+    let malformed_witness_err = ws
+        .call_tool(
+            "ket_check",
+            &json!({
+                "actorId": "operator",
+                "symbol": "fee",
+                "code": "export function fee(): number { return 6; }",
+                "witnesses": [{"id": "w_broken"}]
+            }),
+        )
+        .unwrap_err();
+    assert!(
+        malformed_witness_err.contains("Invalid witness"),
+        "{malformed_witness_err}"
+    );
+
+    let empty_code_witness_err = ws
+        .call_tool(
+            "ket_land",
+            &json!({
+                "actorId": "operator",
+                "symbol": "fee",
+                "code": "export function fee(): number { return 6; }",
+                "witnesses": [{"id": "w_empty", "description": "empty", "code": "   "}],
+                "prepareOnly": true
+            }),
+        )
+        .unwrap_err();
+    assert!(
+        empty_code_witness_err.contains("code must not be empty"),
+        "{empty_code_witness_err}"
+    );
+
+    let unknown_env_err = ws
+        .call_tool(
+            "ket_land",
+            &json!({
+                "actorId": "operator",
+                "symbol": "fee",
+                "code": "export function fee(): number { return 7; }",
+                "targetEnv": "nonexistent",
+                "prepareOnly": true
+            }),
+        )
+        .unwrap_err();
+    assert!(
+        unknown_env_err.contains("Unknown environment"),
+        "{unknown_env_err}"
+    );
+
+    let mut add_dev_req = json!({
+        "actorId": "operator",
+        "module": "billing",
+        "code": "export function devOnly(): number { return 100; }",
+        "targetEnv": "dev",
+        "prepareOnly": true,
+    });
+    let add_dev_prep = ws.call_tool("ket_land", &add_dev_req).unwrap();
+    assert_eq!(add_dev_prep["ok"], true, "{add_dev_prep}");
+    let mut add_dev_patch: ket_core::CausalPatch =
+        serde_json::from_value(add_dev_prep["unsignedPatch"].clone()).unwrap();
+    add_dev_req["prepareOnly"] = json!(false);
+    add_dev_req["clientSignature"] = json!(sign_patch(&mut add_dev_patch, &op).unwrap());
+    let add_dev_landed = ws.call_tool("ket_land", &add_dev_req).unwrap();
+    assert_eq!(add_dev_landed["ok"], true, "{add_dev_landed}");
+    assert_eq!(ws.repo.frontier_id(), "F1");
+    assert_eq!(ws.log.entries.len(), 1);
+
+    let mut mutate_prod_req = json!({
+        "actorId": "operator",
+        "cosignerId": "approver",
+        "symbol": "devOnly",
+        "code": "export function devOnly(): number { return 200; }",
+        "targetEnv": "prod",
+        "prepareOnly": true,
+    });
+    let mutate_prod_prep = ws.call_tool("ket_land", &mutate_prod_req).unwrap();
+    assert_eq!(mutate_prod_prep["ok"], true, "{mutate_prod_prep}");
+    let mut mutate_prod_patch: ket_core::CausalPatch =
+        serde_json::from_value(mutate_prod_prep["unsignedPatch"].clone()).unwrap();
+    let mut auth: ket_core::LandingAuthorization =
+        serde_json::from_value(mutate_prod_prep["authorization"].clone()).unwrap();
+    let cosig = ket_crypto::sign_landing_approval(&mut auth, &cosigner).unwrap();
+    mutate_prod_patch.authorization = Some(auth);
+    let sig = sign_patch(&mut mutate_prod_patch, &op).unwrap();
+    mutate_prod_req["prepareOnly"] = json!(false);
+    mutate_prod_req["cosignature"] = json!(cosig);
+    mutate_prod_req["clientSignature"] = json!(sig);
+
+    let land_env_err = ws.call_tool("ket_land", &mutate_prod_req).unwrap_err();
+    assert!(
+        land_env_err.contains("Cannot materialize graph cleanly"),
+        "land_in_env failure must propagate instead of silently dropping: {land_env_err}"
+    );
+    assert_eq!(
+        ws.repo.frontier_id(),
+        "F1",
+        "failed land_in_env must roll back in-memory frontier"
+    );
+    assert_eq!(
+        ws.log.entries.len(),
+        1,
+        "failed land_in_env must not stage patch into audit log"
+    );
+    assert!(
+        ws.envs.environments["prod"].patch_ids.is_empty(),
+        "prod environment must remain clean after failed land_in_env"
+    );
 }

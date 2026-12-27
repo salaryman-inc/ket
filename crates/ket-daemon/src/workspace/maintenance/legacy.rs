@@ -516,7 +516,7 @@ pub fn prepare_legacy_recovery(
             ws.finality
                 .excise(&entry.patch.id, "Preserved excised prefix entry");
         } else {
-            let _ = ws.envs.land_in_env("dev", entry.patch.clone());
+            ws.envs.land_in_env("dev", entry.patch.clone())?;
             ws.finality
                 .settle_with_reason(&entry.patch.id, "Verified prefix entry");
         }

@@ -167,6 +167,7 @@ pub struct TenantManager {
     pub metadata: Arc<dyn MetadataStore>,
     pub ca: Arc<CaService>,
     pub telemetry: Arc<TelemetryCollector>,
+    registry: ket_lang::LanguageRegistry,
     admin_token_sha256: String,
     repo_events: Mutex<BTreeMap<String, broadcast::Sender<(String, String)>>>,
     org_write_locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
@@ -196,6 +197,7 @@ impl TenantManager {
             metadata,
             ca,
             telemetry,
+            registry: ket_lang::create_default_language_registry(),
             admin_token_sha256: hash_bearer_token(admin_token),
             repo_events: Mutex::new(BTreeMap::new()),
             org_write_locks: Mutex::new(BTreeMap::new()),
@@ -1352,6 +1354,7 @@ impl TenantManager {
                 .get(&fid)
                 .filter(|t| !t.is_empty())
                 .ok_or_else(|| TenantError::BadRequest(format!("missing frontier tips for {fid}")))?;
+            let mut batch = Vec::with_capacity(tips.len());
             for pid in tips {
                 let (entry_idx, entry) = iter
                     .next()
@@ -1377,12 +1380,10 @@ impl TenantManager {
                         return Err(TenantError::Forbidden(err));
                     }
                 }
-                replay_repo.frontier_index = index - 1;
-                replay_repo
-                    .replay_committed_patch(entry.patch.clone())
-                    .map_err(TenantError::BadRequest)?;
+                batch.push(entry.patch.clone());
             }
-            replay_repo.frontier_tips.insert(fid, tips.clone());
+            ket_lang::replay_frontier_batch_on_repo(&self.registry, &mut replay_repo, &batch)
+                .map_err(TenantError::BadRequest)?;
         }
         if iter.next().is_some()
             || replay_repo.graph.merkle_root_hex() != latest_graph.merkle_root_hex()
@@ -1399,7 +1400,9 @@ impl TenantManager {
         env_mgr.restore_persisted_state(repo.env_state.clone());
         for entry in all_entries.iter().skip(prev_audit_len) {
             env_mgr.record_patch(entry.patch.clone());
-            let _ = env_mgr.land_in_env("dev", entry.patch.clone());
+            env_mgr
+                .land_in_env("dev", entry.patch.clone())
+                .map_err(TenantError::BadRequest)?;
         }
         repo.env_state = env_mgr.export_persisted_state();
 
@@ -2254,6 +2257,7 @@ impl TenantManager {
                     TenantError::Internal(format!("missing stored frontier tips for {fid}"))
                 })?;
             let mut last_tip_hash = None;
+            let mut batch = Vec::with_capacity(tips.len());
             for pid in tips {
                 let entry = iter
                     .next()
@@ -2261,12 +2265,11 @@ impl TenantManager {
                     .ok_or_else(|| {
                         TenantError::Internal(format!("inconsistent stored frontier {fid}"))
                     })?;
-                replay_repo.frontier_index = index - 1;
-                replay_repo
-                    .replay_committed_patch(entry.patch.clone())
-                    .map_err(TenantError::Internal)?;
+                batch.push(entry.patch.clone());
                 last_tip_hash = Some(entry.entry_hash.as_str());
             }
+            ket_lang::replay_frontier_batch_on_repo(&self.registry, &mut replay_repo, &batch)
+                .map_err(TenantError::Internal)?;
             if last_tip_hash == Some(manifest.log_tip_sha512.as_str()) {
                 let expected_graph_sha512 =
                     frontier_graph_sha512(&replay_repo.graph.merkle_root_hex());

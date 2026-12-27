@@ -18,6 +18,7 @@ pub(super) fn inspect(
     log: &PatchLogStore,
     state: Option<&WorkspaceState>,
     keys: &KeyRegistry,
+    registry: &ket_lang::LanguageRegistry,
 ) -> Result<(usize, usize)> {
     let dir = root.join(".ket");
     let blobs = dir.join("objects");
@@ -169,7 +170,7 @@ pub(super) fn inspect(
     let genesis = graphs
         .remove("genesis")
         .ok_or("Missing genesis checkpoint")?;
-    history::check(log, state, keys, genesis, &manifests)?;
+    history::check(log, state, keys, registry, genesis, &manifests)?;
     if let Some((_, latest)) = manifests.iter().find(|(label, _)| label == "latest") {
         check_prefix_cache(
             plan,

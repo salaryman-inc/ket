@@ -20,7 +20,7 @@ pub use workspace::{
     init_ket_workspace_with_mode, land_human_lens, load_pinned_release_trust_roots,
     open_human_lens, sign_read_args, sign_rpc_action, sync_human_lens, verify_webhook_signature,
     HttpPreviewWebhookHook, InitKeyMode, KetWorkspaceServer, LocalLensManifest, McpProfile,
-    PersistedKetConfig, StartupTimings, WebhookConfig,
+    PersistedKetConfig, QuarantinedPatch, StartupTimings, WebhookConfig,
 };
 
 #[cfg(test)]
