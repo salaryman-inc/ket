@@ -664,6 +664,7 @@ fn end_to_end_signed_prod_preview_approval_effect_cosign_and_excision_by_authori
             prep_apr["nonce"].as_str().unwrap(),
             prep_apr["timestamp"].as_u64().unwrap(),
         )
+        .unwrap()
     );
 
     let (missing_apr_sig, _) = ui_post(
@@ -868,7 +869,7 @@ fn end_to_end_signed_prod_preview_approval_effect_cosign_and_excision_by_authori
                 &json!({"actorId": "coding-agent"}),
                 &unauth_nonce,
                 unauth_ts,
-            )).unwrap(),
+            ).unwrap()).unwrap(),
         }),
     );
     assert_eq!(excise_unauth, 403);

@@ -136,19 +136,37 @@ impl ActorKeyPair {
     }
 }
 
-pub fn patch_digest_sha512(patch: &CausalPatch) -> String {
+/// Serialize `value` as canonical JSON prefixed with a non-empty domain-separation tag.
+///
+/// Fails closed with `Err` if the domain tag is empty or JSON serialization fails,
+/// never silently substituting empty bytes.
+pub fn canonical_domain_payload<T: Serialize>(
+    domain_tag: &[u8],
+    value: &T,
+) -> Result<Vec<u8>, String> {
+    if domain_tag.is_empty() {
+        return Err("Canonical serialization requires a non-empty domain-separation tag".into());
+    }
+    let body = serde_json::to_vec(value)
+        .map_err(|e| format!("Canonical serialization failed: {e}"))?;
+    let mut out = Vec::with_capacity(domain_tag.len() + body.len());
+    out.extend_from_slice(domain_tag);
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
+pub fn patch_digest_sha512(patch: &CausalPatch) -> Result<String, String> {
     let mut unsigned = patch.clone();
     unsigned.signature = None;
     unsigned.authorization = None;
-    let bytes = serde_json::to_vec(&unsigned).unwrap_or_default();
-    hex::encode(Sha512::digest(bytes))
+    let bytes = canonical_domain_payload(b"ket-patch-digest-v1:", &unsigned)?;
+    Ok(hex::encode(Sha512::digest(bytes)))
 }
 
 pub fn canonical_landing_approval_payload(
     auth: &LandingAuthorization,
     cosigner_id: &str,
-) -> Vec<u8> {
-    let mut out = b"ket-landing-approval-v1:".to_vec();
+) -> Result<Vec<u8>, String> {
     let body = serde_json::json!({
         "version": auth.version,
         "patchDigestSha512": auth.patch_digest_sha512,
@@ -157,8 +175,7 @@ pub fn canonical_landing_approval_payload(
         "solveMode": auth.solve_mode,
         "humanCosignerId": cosigner_id,
     });
-    out.extend_from_slice(&serde_json::to_vec(&body).unwrap_or_default());
-    out
+    canonical_domain_payload(b"ket-landing-approval-v1:", &body)
 }
 
 /// Canonical ML-DSA-87 signing payload for state-mutating daemon RPC actions,
@@ -171,8 +188,7 @@ pub fn canonical_rpc_action_payload(
     target: &serde_json::Value,
     nonce: &str,
     timestamp: u64,
-) -> Vec<u8> {
-    let mut out = b"ket-rpc-action-v1:".to_vec();
+) -> Result<Vec<u8>, String> {
     let body = serde_json::json!({
         "version": 1,
         "action": action,
@@ -183,8 +199,7 @@ pub fn canonical_rpc_action_payload(
         "nonce": nonce,
         "timestamp": timestamp,
     });
-    out.extend_from_slice(&serde_json::to_vec(&body).unwrap_or_default());
-    out
+    canonical_domain_payload(b"ket-rpc-action-v1:", &body)
 }
 
 /// Canonical ML-DSA-87 signing payload for preview approvals.
@@ -203,8 +218,7 @@ pub fn canonical_preview_approval_payload(
     cert_id: Option<&str>,
     nonce: &str,
     timestamp: u64,
-) -> Vec<u8> {
-    let mut out = b"ket-preview-approve-v2:".to_vec();
+) -> Result<Vec<u8>, String> {
     let body = serde_json::json!({
         "version": 2,
         "workspaceId": workspace_id,
@@ -217,28 +231,29 @@ pub fn canonical_preview_approval_payload(
         "nonce": nonce,
         "timestamp": timestamp,
     });
-    out.extend_from_slice(&serde_json::to_vec(&body).unwrap_or_default());
-    out
+    canonical_domain_payload(b"ket-preview-approve-v2:", &body)
 }
 
 /// Canonical ML-DSA-87 signing payload for authenticated `ket_read` tracking.
-pub fn canonical_read_payload(actor_id: &str, target: &str, timestamp: u64) -> Vec<u8> {
-    let mut out = b"ket-read-v1:".to_vec();
+pub fn canonical_read_payload(
+    actor_id: &str,
+    target: &str,
+    timestamp: u64,
+) -> Result<Vec<u8>, String> {
     let body = serde_json::json!({
         "version": 1,
         "actorId": actor_id,
         "target": target,
         "timestamp": timestamp,
     });
-    out.extend_from_slice(&serde_json::to_vec(&body).unwrap_or_default());
-    out
+    canonical_domain_payload(b"ket-read-v1:", &body)
 }
 
 pub fn sign_landing_approval(
     auth: &mut LandingAuthorization,
     cosigner_kp: &ActorKeyPair,
 ) -> Result<String, String> {
-    let payload = canonical_landing_approval_payload(auth, &cosigner_kp.actor_id);
+    let payload = canonical_landing_approval_payload(auth, &cosigner_kp.actor_id)?;
     let sig = cosigner_kp.sign_bytes(&payload)?;
     auth.cosigner_id = Some(cosigner_kp.actor_id.clone());
     auth.cosignature = Some(sig.clone());
@@ -259,22 +274,24 @@ pub fn verify_landing_approval(auth: &LandingAuthorization, cosigner_kp: &ActorK
     let Some(sig) = auth.cosignature.as_deref() else {
         return false;
     };
-    let payload = canonical_landing_approval_payload(auth, &cosigner_kp.actor_id);
+    let Ok(payload) = canonical_landing_approval_payload(auth, &cosigner_kp.actor_id) else {
+        return false;
+    };
     cosigner_kp.verify_bytes(&payload, sig)
 }
 
-pub fn canonical_patch_payload(patch: &CausalPatch) -> Vec<u8> {
+pub fn canonical_patch_payload(patch: &CausalPatch) -> Result<Vec<u8>, String> {
     let mut unsigned = patch.clone();
     unsigned.signature = None;
     if let Some(ref mut auth) = unsigned.authorization {
         auth.cosigner_id = None;
         auth.cosignature = None;
     }
-    serde_json::to_vec(&unsigned).unwrap_or_default()
+    canonical_domain_payload(b"ket-patch-v1:", &unsigned)
 }
 
 pub fn sign_patch(patch: &mut CausalPatch, kp: &ActorKeyPair) -> Result<String, String> {
-    let payload = canonical_patch_payload(patch);
+    let payload = canonical_patch_payload(patch)?;
     let sig = kp.sign_bytes(&payload)?;
     patch.signature = Some(sig.clone());
     Ok(sig)
@@ -311,16 +328,21 @@ pub fn verify_patch_signature(patch: &CausalPatch, kp: &ActorKeyPair) -> bool {
         }
     }
     if let Some(ref auth) = patch.authorization {
+        let Ok(expected_digest) = patch_digest_sha512(patch) else {
+            return false;
+        };
         if auth.version != 1
             || auth.workspace_id.is_empty()
             || auth.target_env.is_empty()
             || !matches!(auth.solve_mode.as_str(), "immediate" | "queue")
-            || auth.patch_digest_sha512 != patch_digest_sha512(patch)
+            || auth.patch_digest_sha512 != expected_digest
         {
             return false;
         }
     }
-    let payload = canonical_patch_payload(patch);
+    let Ok(payload) = canonical_patch_payload(patch) else {
+        return false;
+    };
     kp.verify_bytes(&payload, sig)
 }
 
@@ -1195,8 +1217,7 @@ pub fn canonical_cert_pop_payload(
     cert_id: &str,
     timestamp: u64,
     nonce: &str,
-) -> Vec<u8> {
-    let mut out = b"ket-http-pop-v1:".to_vec();
+) -> Result<Vec<u8>, String> {
     let obj = serde_json::json!({
         "method": method.to_ascii_uppercase(),
         "path": path_and_query,
@@ -1205,8 +1226,7 @@ pub fn canonical_cert_pop_payload(
         "timestamp": timestamp,
         "nonce": nonce,
     });
-    out.extend_from_slice(&serde_json::to_vec(&obj).unwrap_or_default());
-    out
+    canonical_domain_payload(b"ket-http-pop-v1:", &obj)
 }
 
 /// Produce an ML-DSA-87 proof-of-possession signature for an HTTP request authenticated with `cert`.
@@ -1232,7 +1252,7 @@ pub fn sign_cert_pop_request(
         &cert.cert_id,
         timestamp,
         nonce,
-    );
+    )?;
     subject_key.sign_bytes(&payload)
 }
 
@@ -1256,21 +1276,23 @@ pub fn verify_cert_pop_request(
         return false;
     }
     let body_sha384 = hex::encode(Sha384::digest(body));
-    let payload = canonical_cert_pop_payload(
+    let Ok(payload) = canonical_cert_pop_payload(
         method,
         path_and_query,
         &body_sha384,
         &cert.cert_id,
         timestamp,
         nonce,
-    );
+    ) else {
+        return false;
+    };
     subject_pub.verify_bytes(&payload, signature_b64)
 }
 
-fn canonical_cert_payload(cert: &ShortLivedCert) -> Vec<u8> {
+pub fn canonical_cert_payload(cert: &ShortLivedCert) -> Result<Vec<u8>, String> {
     let mut unsigned = cert.clone();
     unsigned.issuer_signature = None;
-    serde_json::to_vec(&unsigned).unwrap_or_default()
+    canonical_domain_payload(b"ket-cert-v1:", &unsigned)
 }
 
 pub fn issue_signed_cert(
@@ -1301,7 +1323,7 @@ pub fn sign_cert(ca_keys: &ActorKeyPair, mut cert: ShortLivedCert) -> Result<Sho
     if cert.issuer_id != ca_keys.actor_id {
         return Err("Certificate issuer mismatch".into());
     }
-    let payload = canonical_cert_payload(&cert);
+    let payload = canonical_cert_payload(&cert)?;
     let sig = ca_keys.sign_bytes(&payload)?;
     if !ca_keys.verify_bytes(&payload, &sig) {
         return Err("Certificate issuer private key does not match public key".into());
@@ -1361,7 +1383,10 @@ pub fn verify_signed_cert_offline(
     let Some(sig) = cert.issuer_signature.as_deref() else {
         return CertDecision::DeniedInvalidSignature;
     };
-    if !ca.verify_bytes(&canonical_cert_payload(cert), sig) {
+    let Ok(payload) = canonical_cert_payload(cert) else {
+        return CertDecision::DeniedInvalidSignature;
+    };
+    if !ca.verify_bytes(&payload, sig) {
         return CertDecision::DeniedInvalidSignature;
     }
     CertDecision::Valid
@@ -1567,12 +1592,15 @@ impl PatchLogStore {
         "0".repeat(128)
     }
 
-    pub fn compute_entry_hash(prev_hash: &str, patch: &CausalPatch) -> String {
+    pub fn compute_entry_hash(prev_hash: &str, patch: &CausalPatch) -> Result<String, String> {
+        let patch_bytes = serde_json::to_vec(patch)
+            .map_err(|e| format!("Canonical log entry serialization failed: {e}"))?;
         let mut h = Sha512::new();
+        h.update(b"ket-log-entry-v1:");
         h.update(prev_hash.as_bytes());
         h.update(b"|");
-        h.update(serde_json::to_vec(patch).unwrap_or_default());
-        hex::encode(h.finalize())
+        h.update(&patch_bytes);
+        Ok(hex::encode(h.finalize()))
     }
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self, String> {
@@ -1684,9 +1712,16 @@ impl PatchLogStore {
             if entry.prev_hash != expected_prev {
                 errors.push(format!("Entry {expected_index} prev_hash chain broken"));
             }
-            let recomputed = Self::compute_entry_hash(&entry.prev_hash, &entry.patch);
-            if entry.entry_hash != recomputed {
-                errors.push(format!("Entry {expected_index} SHA-512 entry_hash tampered"));
+            match Self::compute_entry_hash(&entry.prev_hash, &entry.patch) {
+                Ok(recomputed) if entry.entry_hash == recomputed => {}
+                Ok(_) => {
+                    errors.push(format!("Entry {expected_index} SHA-512 entry_hash tampered"));
+                }
+                Err(err) => {
+                    errors.push(format!(
+                        "Entry {expected_index} canonical serialization failed: {err}"
+                    ));
+                }
             }
             Self::verify_entry_invariants(expected_index, entry, registry, &mut errors);
             expected_prev.clone_from(&entry.entry_hash);
@@ -1778,16 +1813,16 @@ impl PatchLogStore {
         if !report.ok {
             return Err(report.errors.join(", "));
         }
-        let entry = current.stage(patch);
+        let entry = current.stage(patch)?;
         write_atomic(&self.path, current.encode()?.as_bytes())?;
         *self = current;
         Ok(entry)
     }
 
     /// Build a batch in memory for atomic publication with workspace metadata.
-    pub fn stage(&mut self, patch: CausalPatch) -> LogEntry {
+    pub fn stage(&mut self, patch: CausalPatch) -> Result<LogEntry, String> {
         let prev_hash = self.tip_hash();
-        let entry_hash = Self::compute_entry_hash(&prev_hash, &patch);
+        let entry_hash = Self::compute_entry_hash(&prev_hash, &patch)?;
         let entry = LogEntry {
             index: self.entries.len(),
             prev_hash,
@@ -1795,7 +1830,7 @@ impl PatchLogStore {
             patch,
         };
         self.entries.push(entry.clone());
-        entry
+        Ok(entry)
     }
 
     pub fn encode(&self) -> Result<String, String> {
@@ -1915,9 +1950,14 @@ impl PatchLogStore {
             if entry.prev_hash != expected_prev {
                 errors.push(format!("Entry {i} prev_hash chain broken"));
             }
-            let recomputed = Self::compute_entry_hash(&entry.prev_hash, &entry.patch);
-            if entry.entry_hash != recomputed {
-                errors.push(format!("Entry {i} SHA-512 entry_hash tampered"));
+            match Self::compute_entry_hash(&entry.prev_hash, &entry.patch) {
+                Ok(recomputed) if entry.entry_hash == recomputed => {}
+                Ok(_) => {
+                    errors.push(format!("Entry {i} SHA-512 entry_hash tampered"));
+                }
+                Err(err) => {
+                    errors.push(format!("Entry {i} canonical serialization failed: {err}"));
+                }
             }
             Self::verify_entry_invariants(i, entry, registry, &mut errors);
             expected_prev.clone_from(&entry.entry_hash);
@@ -2880,7 +2920,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let split_log_path = dir.path().join("split.jsonl");
         let mut split_log = PatchLogStore::open(&split_log_path).unwrap();
-        split_log.stage(split);
+        split_log.stage(split).unwrap();
         assert!(
             !split_log.verify_integrity(None).ok,
             "verify_integrity(None) must reject principal.actor_id != patch.author"
@@ -2901,7 +2941,7 @@ mod tests {
 
         let cosign_log_path = dir.path().join("cosign.jsonl");
         let mut cosign_log = PatchLogStore::open(&cosign_log_path).unwrap();
-        cosign_log.stage(forged_cosign);
+        cosign_log.stage(forged_cosign).unwrap();
         assert!(
             !cosign_log.verify_integrity(None).ok,
             "verify_integrity(None) must reject co_signed=true without LandingAuthorization"
@@ -2915,7 +2955,7 @@ mod tests {
         valid_cosigned.co_signed = true;
         let mut auth = LandingAuthorization {
             version: 1,
-            patch_digest_sha512: patch_digest_sha512(&valid_cosigned),
+            patch_digest_sha512: patch_digest_sha512(&valid_cosigned).unwrap(),
             workspace_id: "ket-ws-v1:test".to_string(),
             target_env: "prod".to_string(),
             solve_mode: "immediate".to_string(),
@@ -2940,7 +2980,8 @@ mod tests {
         let forged_entry = LogEntry {
             index: 1,
             prev_hash: e0.entry_hash.clone(),
-            entry_hash: PatchLogStore::compute_entry_hash(&e0.entry_hash, &unsigned_suffix),
+            entry_hash: PatchLogStore::compute_entry_hash(&e0.entry_hash, &unsigned_suffix)
+                .unwrap(),
             patch: unsigned_suffix,
         };
         let mut combined = prefix_bytes;
@@ -2963,5 +3004,109 @@ mod tests {
             err.contains("missing required ML-DSA-87 signature"),
             "verified-prefix fast path must verify suffix signatures: {err}"
         );
+    }
+
+    #[test]
+    fn canonical_serialization_fails_closed_and_enforces_distinct_domain_tags() {
+        struct FailingSerializer;
+        impl Serialize for FailingSerializer {
+            fn serialize<S: serde::Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("injected serialization failure"))
+            }
+        }
+
+        let err = canonical_domain_payload(b"ket-test-v1:", &FailingSerializer).unwrap_err();
+        assert!(err.contains("injected serialization failure"), "{err}");
+
+        let mut non_string_key_map = BTreeMap::new();
+        non_string_key_map.insert((1u32, 2u32), "bad");
+        let map_err = canonical_domain_payload(b"ket-test-v1:", &non_string_key_map).unwrap_err();
+        assert!(map_err.contains("Canonical serialization failed"), "{map_err}");
+
+        let empty_tag_err = canonical_domain_payload(b"", &serde_json::json!({"a": 1})).unwrap_err();
+        assert!(empty_tag_err.contains("domain-separation tag"), "{empty_tag_err}");
+
+        let kp = ActorKeyPair::generate("alice").unwrap();
+        let patch = sample_patch("p_dom", "alice", "fn_a");
+        let digest = patch_digest_sha512(&patch).unwrap();
+        assert_eq!(digest.len(), 128);
+
+        let auth = LandingAuthorization {
+            version: 1,
+            patch_digest_sha512: digest,
+            workspace_id: "ws-1".to_string(),
+            target_env: "prod".to_string(),
+            solve_mode: "immediate".to_string(),
+            cosigner_id: None,
+            cosignature: None,
+        };
+        let cert = ShortLivedCert {
+            cert_id: "c-1".to_string(),
+            actor_id: "alice".to_string(),
+            issuer_id: "ca".to_string(),
+            not_before: 10,
+            not_after: 20,
+            subject_public_key_b64: kp.public_key_b64,
+            allowed_nodes: vec!["*".to_string()],
+            scope: None,
+            issuer_cert_id: None,
+            issuer_signature: None,
+        };
+        let crl = SignedCrl {
+            version: 1,
+            issuer_id: "ca".to_string(),
+            sequence: 1,
+            issued_at: 10,
+            next_update: 20,
+            entries: vec![],
+            issuer_signature: None,
+        };
+
+        let tagged_payloads: Vec<(&[u8], Vec<u8>)> = vec![
+            (b"ket-patch-v1:", canonical_patch_payload(&patch).unwrap()),
+            (b"ket-cert-v1:", canonical_cert_payload(&cert).unwrap()),
+            (b"ket-crl-v1:", canonical_crl_payload(&crl).unwrap()),
+            (
+                b"ket-landing-approval-v1:",
+                canonical_landing_approval_payload(&auth, "bob").unwrap(),
+            ),
+            (
+                b"ket-rpc-action-v1:",
+                canonical_rpc_action_payload(
+                    "ket_solve",
+                    "ws-1",
+                    "F0",
+                    "alice",
+                    &serde_json::json!({}),
+                    "n1",
+                    100,
+                )
+                .unwrap(),
+            ),
+            (
+                b"ket-preview-approve-v2:",
+                canonical_preview_approval_payload(
+                    "ws-1", "slug", "prod", "F0", "digest", "bob", None, "n2", 100,
+                )
+                .unwrap(),
+            ),
+            (
+                b"ket-read-v1:",
+                canonical_read_payload("alice", "fn_a", 100).unwrap(),
+            ),
+            (
+                b"ket-http-pop-v1:",
+                canonical_cert_pop_payload("GET", "/v1", "sha", "c-1", 100, "n3").unwrap(),
+            ),
+        ];
+
+        let mut seen_tags: BTreeSet<&[u8]> = BTreeSet::new();
+        for (tag, payload) in tagged_payloads {
+            assert!(seen_tags.insert(tag), "duplicate domain tag {tag:?}");
+            assert!(
+                payload.starts_with(tag) && payload.len() > tag.len(),
+                "payload must start with domain tag and contain non-empty JSON body"
+            );
+        }
     }
 }

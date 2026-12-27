@@ -1,21 +1,165 @@
 use super::AgentSigner;
-use serde_json::Value;
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use ureq::Agent;
 
 const SESSION: &str = "Mcp-Session-Id";
 const PROTOCOL: &str = "MCP-Protocol-Version";
 
+/// JSON-RPC notification method emitted when the MCP SSE stream changes connection state.
+pub const CONNECTION_NOTIFICATION_METHOD: &str = "notifications/ket/connection";
+
+/// Lifecycle state of an [`AgentClient`]'s MCP event stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionState {
+    Disconnected,
+    Connected,
+    Reconnecting,
+}
+
+impl ConnectionState {
+    const fn to_u8(self) -> u8 {
+        match self {
+            Self::Disconnected => 0,
+            Self::Connected => 1,
+            Self::Reconnecting => 2,
+        }
+    }
+
+    const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Connected,
+            2 => Self::Reconnecting,
+            _ => Self::Disconnected,
+        }
+    }
+
+    /// Lowercase wire name emitted in `notifications/ket/connection`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Disconnected => "disconnected",
+            Self::Connected => "connected",
+            Self::Reconnecting => "reconnecting",
+        }
+    }
+}
+
+/// Bounded exponential backoff settings for MCP SSE stream reconnection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReconnectConfig {
+    pub initial_backoff: Duration,
+    pub max_backoff: Duration,
+    pub max_attempts: Option<usize>,
+}
+
+impl Default for ReconnectConfig {
+    fn default() -> Self {
+        Self {
+            initial_backoff: Duration::from_millis(100),
+            max_backoff: Duration::from_secs(15),
+            max_attempts: None,
+        }
+    }
+}
+
+fn backoff_with_jitter(config: ReconnectConfig, attempt: usize) -> Duration {
+    let shift = u32::try_from(attempt.saturating_sub(1))
+        .unwrap_or(16)
+        .min(16);
+    let initial = config.initial_backoff.max(Duration::from_millis(1));
+    let max_backoff = config.max_backoff.max(initial);
+    let base = initial
+        .saturating_mul(1u32.checked_shl(shift).unwrap_or(u32::MAX))
+        .min(max_backoff);
+    let base_ms = base.as_millis().max(1);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u128::from(d.subsec_nanos()));
+    let jitter_pct = 75 + (nanos % 51);
+    let jittered_ms = (base_ms * jitter_pct) / 100;
+    let capped_ms = jittered_ms.max(1).min(max_backoff.as_millis().max(1));
+    Duration::from_millis(u64::try_from(capped_ms).unwrap_or(u64::MAX))
+}
+
+fn sleep_interruptible(shutdown: &AtomicBool, total: Duration) -> bool {
+    let slice = Duration::from_millis(20);
+    let mut elapsed = Duration::ZERO;
+    while elapsed < total {
+        if shutdown.load(Ordering::SeqCst) {
+            return false;
+        }
+        let step = slice.min(total.saturating_sub(elapsed));
+        thread::sleep(step);
+        elapsed += step;
+    }
+    !shutdown.load(Ordering::SeqCst)
+}
+
+fn consume_sse_stream(
+    response: ureq::http::Response<ureq::Body>,
+    notify: &dyn Fn(Value),
+    shutdown: &AtomicBool,
+) -> Result<(), String> {
+    let mut reader = BufReader::new(response.into_body().into_reader());
+    let mut line = String::new();
+    let mut data_lines: Vec<String> = Vec::new();
+    let dispatch = |lines: &mut Vec<String>| {
+        if lines.is_empty() {
+            return;
+        }
+        let payload = lines.join("\n");
+        lines.clear();
+        if let Ok(event) = serde_json::from_str::<Value>(&payload) {
+            if event["method"] == "notifications/resources/updated" {
+                notify(event);
+            }
+        }
+    };
+
+    loop {
+        if shutdown.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => {
+                dispatch(&mut data_lines);
+                return Err("MCP event stream closed (EOF)".into());
+            }
+            Ok(_) => {
+                let trimmed = line.trim_end_matches(['\r', '\n']);
+                if trimmed.is_empty() {
+                    dispatch(&mut data_lines);
+                } else if let Some(rest) = trimmed.strip_prefix("data:") {
+                    data_lines.push(rest.trim_start().to_string());
+                }
+            }
+            Err(err) => {
+                return Err(format!("MCP event stream read error: {err}"));
+            }
+        }
+    }
+}
+
 /// One authenticated Streamable HTTP session. Drop the client to terminate its event stream.
 pub struct AgentClient {
     http: Agent,
+    sse_http: Agent,
     url: String,
     auth: String,
     signer: AgentSigner,
     session: Option<String>,
     version: String,
     listener: Option<Box<dyn Fn(Value) + Send>>,
+    connection_state: Arc<AtomicU8>,
+    shutdown: Arc<AtomicBool>,
+    subscriptions: Arc<Mutex<BTreeSet<String>>>,
+    reconnect: ReconnectConfig,
 }
 
 impl std::fmt::Debug for AgentClient {
@@ -23,6 +167,7 @@ impl std::fmt::Debug for AgentClient {
         f.debug_struct("AgentClient")
             .field("url", &self.url)
             .field("signer", &self.signer)
+            .field("connection_state", &self.connection_state())
             .finish_non_exhaustive()
     }
 }
@@ -51,20 +196,53 @@ impl AgentClient {
             .timeout_connect(Some(Duration::from_secs(5)))
             .timeout_recv_response(Some(Duration::from_mins(2)))
             .build();
+        let sse_config = Agent::config_builder()
+            .proxy(None)
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .timeout_connect(Some(Duration::from_secs(5)))
+            .timeout_recv_response(Some(Duration::from_secs(15)))
+            .build();
         Ok(Self {
             http: config.into(),
+            sse_http: sse_config.into(),
             url: format!("http://127.0.0.1:{port}/mcp"),
             auth: format!("Bearer {token}"),
             signer,
             session: None,
             version: String::new(),
             listener: Some(Box::new(notify)),
+            connection_state: Arc::new(AtomicU8::new(ConnectionState::Disconnected.to_u8())),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            subscriptions: Arc::new(Mutex::new(BTreeSet::new())),
+            reconnect: ReconnectConfig::default(),
         })
+    }
+
+    /// Override SSE reconnection backoff and retry limits before calling `initialize`.
+    #[must_use]
+    pub const fn with_reconnect_config(mut self, reconnect: ReconnectConfig) -> Self {
+        self.reconnect = reconnect;
+        self
+    }
+
+    /// Current connection state of the background MCP SSE event stream.
+    pub fn connection_state(&self) -> ConnectionState {
+        ConnectionState::from_u8(self.connection_state.load(Ordering::SeqCst))
     }
 
     /// Send JSON-RPC requests starting with initialize. Notifications return JSON null.
     pub fn request(&mut self, request: Value) -> Result<Value, String> {
-        let init = request["method"] == "initialize";
+        let method = request["method"].as_str().unwrap_or_default().to_owned();
+        let sub_uri = if matches!(
+            method.as_str(),
+            "resources/subscribe" | "resources/unsubscribe"
+        ) {
+            request["params"]["uri"].as_str().map(str::to_owned)
+        } else {
+            None
+        };
+        let init = method == "initialize";
         if init == self.session.is_some() {
             return Err("Expected one initialization per agent session".into());
         }
@@ -109,37 +287,209 @@ impl AgentClient {
             }
             Ok(rpc)
         })?;
+        if let Some(uri) = sub_uri {
+            if result["error"].is_null() {
+                let mut subs = self
+                    .subscriptions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if method == "resources/subscribe" {
+                    subs.insert(uri);
+                } else {
+                    subs.remove(&uri);
+                }
+            }
+        }
         if init {
-            if let Some(id) = &self.session {
-                let stream = self
-                    .http
+            if let Some(id) = self.session.clone() {
+                let initial_stream = self
+                    .sse_http
                     .get(&self.url)
                     .header("Authorization", &self.auth)
                     .header("Accept", "text/event-stream")
-                    .header(SESSION, id)
+                    .header(SESSION, &id)
                     .header(PROTOCOL, &self.version)
                     .call()
                     .map_err(|e| e.to_string())?;
-                if stream.status() != 200 {
+                if initial_stream.status() != 200 {
                     return Err("Unable to open MCP event stream".into());
                 }
+                self.connection_state
+                    .store(ConnectionState::Connected.to_u8(), Ordering::SeqCst);
                 let notify = self
                     .listener
                     .take()
                     .ok_or("Missing notification callback")?;
-                std::thread::spawn(move || {
-                    let lines = BufReader::new(stream.into_body().into_reader()).lines();
-                    for line in lines.map_while(Result::ok) {
-                        if let Some(event) = line
-                            .strip_prefix("data:")
-                            .and_then(|s| serde_json::from_str::<Value>(s).ok())
-                        {
-                            if event["method"] == "notifications/resources/updated" {
-                                notify(event);
+                let sse_http = self.sse_http.clone();
+                let url = self.url.clone();
+                let auth = self.auth.clone();
+                let version = self.version.clone();
+                let state = Arc::clone(&self.connection_state);
+                let shutdown = Arc::clone(&self.shutdown);
+                let subscriptions = Arc::clone(&self.subscriptions);
+                let reconnect = self.reconnect;
+
+                let _ = thread::Builder::new()
+                    .name("ket-agent-sse".into())
+                    .spawn(move || {
+                        let mut current_stream = Some(initial_stream);
+                        loop {
+                            let Some(stream) = current_stream.take() else {
+                                break;
+                            };
+                            let disconnect_reason = match consume_sse_stream(
+                                stream,
+                                notify.as_ref(),
+                                &shutdown,
+                            ) {
+                                Ok(()) => {
+                                    state.store(
+                                        ConnectionState::Disconnected.to_u8(),
+                                        Ordering::SeqCst,
+                                    );
+                                    return;
+                                }
+                                Err(reason) => reason,
+                            };
+                            if shutdown.load(Ordering::SeqCst) {
+                                state.store(
+                                    ConnectionState::Disconnected.to_u8(),
+                                    Ordering::SeqCst,
+                                );
+                                return;
+                            }
+
+                            let mut attempt: usize = 0;
+                            let mut last_reason = disconnect_reason;
+                            loop {
+                                if shutdown.load(Ordering::SeqCst) {
+                                    state.store(
+                                        ConnectionState::Disconnected.to_u8(),
+                                        Ordering::SeqCst,
+                                    );
+                                    return;
+                                }
+                                attempt += 1;
+                                if let Some(max) = reconnect.max_attempts {
+                                    if attempt > max {
+                                        state.store(
+                                            ConnectionState::Disconnected.to_u8(),
+                                            Ordering::SeqCst,
+                                        );
+                                        notify(json!({
+                                            "jsonrpc": "2.0",
+                                            "method": CONNECTION_NOTIFICATION_METHOD,
+                                            "params": {
+                                                "state": ConnectionState::Disconnected.as_str(),
+                                                "attempt": attempt.saturating_sub(1),
+                                                "reason": last_reason,
+                                            }
+                                        }));
+                                        return;
+                                    }
+                                }
+                                let delay = backoff_with_jitter(reconnect, attempt);
+                                state.store(
+                                    ConnectionState::Reconnecting.to_u8(),
+                                    Ordering::SeqCst,
+                                );
+                                notify(json!({
+                                    "jsonrpc": "2.0",
+                                    "method": CONNECTION_NOTIFICATION_METHOD,
+                                    "params": {
+                                        "state": ConnectionState::Reconnecting.as_str(),
+                                        "attempt": attempt,
+                                        "reason": last_reason,
+                                        "retryAfterMs": u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+                                    }
+                                }));
+                                if !sleep_interruptible(&shutdown, delay) {
+                                    state.store(
+                                        ConnectionState::Disconnected.to_u8(),
+                                        Ordering::SeqCst,
+                                    );
+                                    return;
+                                }
+                                match sse_http
+                                    .get(&url)
+                                    .header("Authorization", &auth)
+                                    .header("Accept", "text/event-stream")
+                                    .header(SESSION, &id)
+                                    .header(PROTOCOL, &version)
+                                    .call()
+                                {
+                                    Ok(resp) if resp.status() == 200 => {
+                                        state.store(
+                                            ConnectionState::Connected.to_u8(),
+                                            Ordering::SeqCst,
+                                        );
+                                        notify(json!({
+                                            "jsonrpc": "2.0",
+                                            "method": CONNECTION_NOTIFICATION_METHOD,
+                                            "params": {
+                                                "state": ConnectionState::Connected.as_str(),
+                                                "attempt": 0,
+                                                "reconnected": true,
+                                                "refreshRequired": true,
+                                            }
+                                        }));
+                                        let uris: Vec<String> = subscriptions
+                                            .lock()
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                            .iter()
+                                            .cloned()
+                                            .collect();
+                                        for uri in uris {
+                                            notify(json!({
+                                                "jsonrpc": "2.0",
+                                                "method": "notifications/resources/updated",
+                                                "params": {
+                                                    "uri": uri,
+                                                    "reason": "reconnected",
+                                                }
+                                            }));
+                                        }
+                                        current_stream = Some(resp);
+                                        break;
+                                    }
+                                    Ok(resp)
+                                        if matches!(
+                                            resp.status().as_u16(),
+                                            401 | 403 | 404
+                                        ) =>
+                                    {
+                                        state.store(
+                                            ConnectionState::Disconnected.to_u8(),
+                                            Ordering::SeqCst,
+                                        );
+                                        notify(json!({
+                                            "jsonrpc": "2.0",
+                                            "method": CONNECTION_NOTIFICATION_METHOD,
+                                            "params": {
+                                                "state": ConnectionState::Disconnected.as_str(),
+                                                "attempt": attempt,
+                                                "reason": format!(
+                                                    "MCP event stream rejected with HTTP {}",
+                                                    resp.status().as_u16()
+                                                ),
+                                            }
+                                        }));
+                                        return;
+                                    }
+                                    Ok(resp) => {
+                                        last_reason = format!(
+                                            "MCP event stream reconnect HTTP {}",
+                                            resp.status().as_u16()
+                                        );
+                                    }
+                                    Err(err) => {
+                                        last_reason =
+                                            format!("MCP event stream reconnect error: {err}");
+                                    }
+                                }
                             }
                         }
-                    }
-                });
+                    });
             }
         }
         Ok(result)
@@ -148,6 +498,9 @@ impl AgentClient {
 
 impl Drop for AgentClient {
     fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        self.connection_state
+            .store(ConnectionState::Disconnected.to_u8(), Ordering::SeqCst);
         if let Some(id) = &self.session {
             let _ = self
                 .http
@@ -160,5 +513,378 @@ impl Drop for AgentClient {
                 .build()
                 .call();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ket_crypto::{issue_signed_cert, ActorKeyPair};
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc;
+
+    fn test_signer() -> AgentSigner {
+        let ca = ActorKeyPair::generate("test-ca").unwrap();
+        let kp = ActorKeyPair::generate("test-agent").unwrap();
+        let cert = issue_signed_cert(
+            &ca,
+            "cert-sse-1",
+            "test-agent",
+            &kp.public_key_b64,
+            0,
+            u64::MAX,
+            vec!["*".into()],
+        )
+        .unwrap();
+        AgentSigner::new(kp, cert).unwrap()
+    }
+
+    fn read_http_request(stream: &std::net::TcpStream) -> (String, String) {
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut request_line = String::new();
+        reader.read_line(&mut request_line).unwrap();
+        let mut content_length = 0usize;
+        loop {
+            let mut header = String::new();
+            reader.read_line(&mut header).unwrap();
+            if header == "\r\n" || header == "\n" || header.is_empty() {
+                break;
+            }
+            if let Some(v) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                content_length = v.trim().parse().unwrap_or(0);
+            }
+        }
+        let mut body = vec![0u8; content_length];
+        if content_length > 0 {
+            std::io::Read::read_exact(&mut reader, &mut body).unwrap();
+        }
+        (request_line, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    #[test]
+    fn backoff_with_jitter_is_exponential_and_bounded() {
+        let cfg = ReconnectConfig {
+            initial_backoff: Duration::from_millis(20),
+            max_backoff: Duration::from_millis(100),
+            max_attempts: None,
+        };
+        for attempt in 1..=12 {
+            let d = backoff_with_jitter(cfg, attempt);
+            assert!(d >= Duration::from_millis(1));
+            assert!(
+                d <= cfg.max_backoff,
+                "attempt {attempt} exceeded max_backoff: {d:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn reconnects_after_clean_sse_eof_refreshes_subscriptions_and_delivers_live_events() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let sse_hits = Arc::new(AtomicUsize::new(0));
+        let sse_hits_srv = Arc::clone(&sse_hits);
+        let release_first_eof = Arc::new(AtomicBool::new(false));
+        let release_first_eof_srv = Arc::clone(&release_first_eof);
+        let server_stop = Arc::new(AtomicBool::new(false));
+        let server_stop_srv = Arc::clone(&server_stop);
+
+        let srv = thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let mut handlers = Vec::new();
+            while !server_stop_srv.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut sock, _)) => {
+                        let _ = sock.set_nonblocking(false);
+                        let sse_hits_c = Arc::clone(&sse_hits_srv);
+                        let release_c = Arc::clone(&release_first_eof_srv);
+                        let stop_c = Arc::clone(&server_stop_srv);
+                        handlers.push(thread::spawn(move || {
+                            let (req_line, body) = read_http_request(&sock);
+                            if req_line.starts_with("POST /mcp") {
+                                let req: Value = serde_json::from_str(&body).unwrap();
+                                let resp_body = if req["method"] == "initialize" {
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": req["id"],
+                                        "result": {
+                                            "protocolVersion": "2025-06-18",
+                                            "capabilities": { "resources": { "subscribe": true } },
+                                            "serverInfo": { "name": "mock", "version": "1" }
+                                        }
+                                    })
+                                    .to_string()
+                                } else {
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": req["id"],
+                                        "result": {}
+                                    })
+                                    .to_string()
+                                };
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: sess-1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    resp_body.len(),
+                                    resp_body
+                                );
+                                let _ = sock.write_all(resp.as_bytes());
+                            } else if req_line.starts_with("GET /mcp") {
+                                let hit = sse_hits_c.fetch_add(1, Ordering::SeqCst) + 1;
+                                if hit == 1 {
+                                    let _ = sock.write_all(
+                                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                                    );
+                                    let ev1 = json!({
+                                        "jsonrpc": "2.0",
+                                        "method": "notifications/resources/updated",
+                                        "params": { "uri": "ket://frontier" }
+                                    });
+                                    let _ = sock.write_all(format!("data: {ev1}\n\n").as_bytes());
+                                    let _ = sock.flush();
+                                    while !release_c.load(Ordering::SeqCst)
+                                        && !stop_c.load(Ordering::SeqCst)
+                                    {
+                                        thread::sleep(Duration::from_millis(10));
+                                    }
+                                } else if hit == 2 {
+                                    let _ = sock.write_all(
+                                        b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                    );
+                                } else {
+                                    let _ = sock.write_all(
+                                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                                    );
+                                    let ev2 = json!({
+                                        "jsonrpc": "2.0",
+                                        "method": "notifications/resources/updated",
+                                        "params": { "uri": "ket://status" }
+                                    });
+                                    let _ = sock.write_all(format!("data: {ev2}\n\n").as_bytes());
+                                    let _ = sock.flush();
+                                    while !stop_c.load(Ordering::SeqCst) {
+                                        thread::sleep(Duration::from_millis(20));
+                                    }
+                                }
+                            } else if req_line.starts_with("DELETE /mcp") {
+                                let _ = sock.write_all(
+                                    b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n",
+                                );
+                            }
+                        }));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for h in handlers {
+                let _ = h.join();
+            }
+        });
+
+        let (tx, rx) = mpsc::channel::<Value>();
+        let mut client = AgentClient::new(
+            &format!("http://127.0.0.1:{port}"),
+            "test-token-123",
+            test_signer(),
+            move |msg| {
+                let _ = tx.send(msg);
+            },
+        )
+        .unwrap()
+        .with_reconnect_config(ReconnectConfig {
+            initial_backoff: Duration::from_millis(15),
+            max_backoff: Duration::from_millis(60),
+            max_attempts: None,
+        });
+
+        let init = client
+            .request(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "2025-06-18" }
+            }))
+            .unwrap();
+        assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
+        assert_eq!(client.connection_state(), ConnectionState::Connected);
+
+        client
+            .request(json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "resources/subscribe",
+                "params": { "uri": "ket://frontier" }
+            }))
+            .unwrap();
+
+        let first = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(first["method"], "notifications/resources/updated");
+        assert_eq!(first["params"]["uri"], "ket://frontier");
+
+        release_first_eof.store(true, Ordering::SeqCst);
+
+        let mut saw_reconnecting = false;
+        let mut saw_reconnected = false;
+        let mut saw_refresh = false;
+        let mut saw_post_reconnect_live = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !(saw_reconnecting && saw_reconnected && saw_refresh && saw_post_reconnect_live) {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for SSE reconnect sequence"
+            );
+            let ev = rx.recv_timeout(remaining).unwrap();
+            if ev["method"] == CONNECTION_NOTIFICATION_METHOD {
+                match ev["params"]["state"].as_str() {
+                    Some("reconnecting") => saw_reconnecting = true,
+                    Some("connected") if ev["params"]["reconnected"] == true => {
+                        assert_eq!(ev["params"]["refreshRequired"], true);
+                        saw_reconnected = true;
+                    }
+                    _ => {}
+                }
+            } else if ev["method"] == "notifications/resources/updated" {
+                if ev["params"]["uri"] == "ket://frontier"
+                    && ev["params"]["reason"] == "reconnected"
+                {
+                    saw_refresh = true;
+                } else if ev["params"]["uri"] == "ket://status" {
+                    saw_post_reconnect_live = true;
+                }
+            }
+        }
+
+        assert_eq!(client.connection_state(), ConnectionState::Connected);
+        assert!(sse_hits.load(Ordering::SeqCst) >= 3);
+
+        server_stop.store(true, Ordering::SeqCst);
+        drop(client);
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn transitions_to_disconnected_on_non_recoverable_404_session_expiry() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let sse_hits = Arc::new(AtomicUsize::new(0));
+        let sse_hits_srv = Arc::clone(&sse_hits);
+        let server_stop = Arc::new(AtomicBool::new(false));
+        let server_stop_srv = Arc::clone(&server_stop);
+
+        let srv = thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let mut handlers = Vec::new();
+            while !server_stop_srv.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut sock, _)) => {
+                        let _ = sock.set_nonblocking(false);
+                        let sse_hits_c = Arc::clone(&sse_hits_srv);
+                        handlers.push(thread::spawn(move || {
+                            let (req_line, body) = read_http_request(&sock);
+                            if req_line.starts_with("POST /mcp") {
+                                let req: Value = serde_json::from_str(&body).unwrap();
+                                let resp_body = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req["id"],
+                                    "result": {
+                                        "protocolVersion": "2025-06-18",
+                                        "capabilities": {}
+                                    }
+                                })
+                                .to_string();
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: sess-404\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    resp_body.len(),
+                                    resp_body
+                                );
+                                let _ = sock.write_all(resp.as_bytes());
+                            } else if req_line.starts_with("GET /mcp") {
+                                let hit = sse_hits_c.fetch_add(1, Ordering::SeqCst) + 1;
+                                if hit == 1 {
+                                    let _ = sock.write_all(
+                                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                                    );
+                                } else {
+                                    let _ = sock.write_all(
+                                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                    );
+                                }
+                            } else if req_line.starts_with("DELETE /mcp") {
+                                let _ = sock.write_all(
+                                    b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n",
+                                );
+                            }
+                        }));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for h in handlers {
+                let _ = h.join();
+            }
+        });
+
+        let (tx, rx) = mpsc::channel::<Value>();
+        let mut client = AgentClient::new(
+            &format!("http://127.0.0.1:{port}"),
+            "test-token-404",
+            test_signer(),
+            move |msg| {
+                let _ = tx.send(msg);
+            },
+        )
+        .unwrap()
+        .with_reconnect_config(ReconnectConfig {
+            initial_backoff: Duration::from_millis(15),
+            max_backoff: Duration::from_millis(30),
+            max_attempts: None,
+        });
+
+        client
+            .request(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "2025-06-18" }
+            }))
+            .unwrap();
+
+        let mut saw_reconnecting = false;
+        let mut saw_disconnected = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !(saw_reconnecting && saw_disconnected) {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for disconnected state"
+            );
+            let ev = rx.recv_timeout(remaining).unwrap();
+            if ev["method"] == CONNECTION_NOTIFICATION_METHOD {
+                match ev["params"]["state"].as_str() {
+                    Some("reconnecting") => saw_reconnecting = true,
+                    Some("disconnected") => {
+                        assert!(ev["params"]["reason"]
+                            .as_str()
+                            .unwrap_or("")
+                            .contains("404"));
+                        saw_disconnected = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        assert_eq!(client.connection_state(), ConnectionState::Disconnected);
+        server_stop.store(true, Ordering::SeqCst);
+        drop(client);
+        let _ = srv.join();
     }
 }

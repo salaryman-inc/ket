@@ -2,9 +2,14 @@
   "use strict";
 
   const TOKEN_KEY = "ket_daemon_bearer_token";
+  const SSE_BASE_BACKOFF_MS = 500;
+  const SSE_MAX_BACKOFF_MS = 15000;
   let state = null;
   let selectedNodeId = null;
   let sseController = null;
+  let sseReconnectTimer = null;
+  let sseAttempt = 0;
+  let sseHasConnected = false;
   let editorDirty = false;
   let lastPreparedExcise = null;
   let lastPreparedApr = null;
@@ -117,16 +122,50 @@
     pill.className = "pill pill-" + kind;
   }
 
+  function nextSseBackoffMs(attempt) {
+    const exp = Math.min(
+      SSE_MAX_BACKOFF_MS,
+      SSE_BASE_BACKOFF_MS * Math.pow(2, Math.min(attempt, 10))
+    );
+    const jittered = Math.round(exp * (0.75 + Math.random() * 0.5));
+    return Math.min(SSE_MAX_BACKOFF_MS, Math.max(SSE_BASE_BACKOFF_MS, jittered));
+  }
+
+  function cancelSseReconnect() {
+    if (sseReconnectTimer !== null) {
+      clearTimeout(sseReconnectTimer);
+      sseReconnectTimer = null;
+    }
+  }
+
+  function scheduleSseReconnect(controller, reason) {
+    if (controller.signal.aborted || controller !== sseController) return;
+    const delayMs = nextSseBackoffMs(sseAttempt);
+    sseAttempt += 1;
+    setSseStatus("Reconnecting", "warn");
+    appendEvent("reconnect", (reason || "stream closed") + " (retry in " + delayMs + "ms)");
+    cancelSseReconnect();
+    sseReconnectTimer = setTimeout(() => {
+      sseReconnectTimer = null;
+      connectSse();
+    }, delayMs);
+  }
+
   async function connectSse() {
+    cancelSseReconnect();
     if (sseController) sseController.abort();
-    sseController = new AbortController();
-    setSseStatus("Connecting", "muted");
+    const controller = new AbortController();
+    sseController = controller;
+    setSseStatus(sseHasConnected ? "Reconnecting" : "Connecting", sseHasConnected ? "warn" : "muted");
+    let reader = null;
     try {
       const resp = await fetch("/events", {
         headers: authHeaders({ Accept: "text/event-stream" }),
-        signal: sseController.signal,
+        signal: controller.signal,
       });
+      if (controller.signal.aborted || controller !== sseController) return;
       if (resp.status === 401) {
+        sseAttempt = 0;
         setSseStatus("Auth Required", "warn");
         openAuthDialog();
         return;
@@ -134,41 +173,58 @@
       if (!resp.ok || !resp.body) {
         throw new Error("SSE HTTP " + resp.status);
       }
+      const isReconnect = sseHasConnected;
+      sseHasConnected = true;
+      sseAttempt = 0;
       setSseStatus("Live", "ok");
-      const reader = resp.body.getReader();
+      if (isReconnect) {
+        appendEvent("reconnected", "SSE stream restored; refreshing state");
+        refreshState();
+      }
+      reader = resp.body.getReader();
       const decoder = new TextDecoder();
       let buf = "";
       let evName = "message";
       let evData = [];
+      const flushLine = (line) => {
+        if (line === "") {
+          if (evData.length > 0) {
+            const payload = evData.join("\n");
+            appendEvent(evName, payload);
+            if (evName !== "connected") {
+              refreshState();
+            }
+          }
+          evName = "message";
+          evData = [];
+        } else if (line.startsWith("event:")) {
+          evName = line.slice(6).trim();
+        } else if (line.startsWith("data:")) {
+          evData.push(line.slice(5).trim());
+        }
+      };
       for (;;) {
         const { done, value } = await reader.read();
-        if (done) break;
+        if (done) {
+          buf += decoder.decode();
+          if (buf.length > 0) {
+            for (const line of buf.split(/\r?\n/)) flushLine(line);
+            flushLine("");
+          }
+          throw new Error("SSE stream closed (EOF)");
+        }
         buf += decoder.decode(value, { stream: true });
         const lines = buf.split(/\r?\n/);
         buf = lines.pop() || "";
-        for (const line of lines) {
-          if (line === "") {
-            if (evData.length > 0) {
-              const payload = evData.join("\n");
-              appendEvent(evName, payload);
-              if (evName !== "connected") {
-                refreshState();
-              }
-            }
-            evName = "message";
-            evData = [];
-          } else if (line.startsWith("event:")) {
-            evName = line.slice(6).trim();
-          } else if (line.startsWith("data:")) {
-            evData.push(line.slice(5).trim());
-          }
-        }
+        for (const line of lines) flushLine(line);
       }
     } catch (err) {
-      if (sseController && sseController.signal.aborted) return;
-      setSseStatus("Reconnecting", "warn");
-      appendEvent("reconnect", err.message || "stream closed");
-      setTimeout(connectSse, 1500);
+      if (reader) {
+        try {
+          reader.cancel();
+        } catch (_) {}
+      }
+      scheduleSseReconnect(controller, err && err.message ? err.message : "stream closed");
     }
   }
 
@@ -543,6 +599,7 @@
       if (val) sessionStorage.setItem(TOKEN_KEY, val);
       else sessionStorage.removeItem(TOKEN_KEY);
       $("auth-dialog").close();
+      sseAttempt = 0;
       refreshState();
       connectSse();
     });

@@ -3,10 +3,15 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { EventEmitter, on, once } from "node:events";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import http from "node:http";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import vm from "node:vm";
 import { connectAgent } from "./dist/index.js";
+
+const HERE = dirname(fileURLToPath(import.meta.url));
 
 test("failure to start a local signer rejects initialization", async () => {
   await assert.rejects(connectAgent({
@@ -90,5 +95,407 @@ test("signed SDK edits notify subscribers of settlement and rollback", {
   } finally {
     await statusUpdates.return();
     agent.close();
+  }
+});
+
+test("Web Review UI app.js reconnects with bounded backoff on clean SSE EOF and refreshes state", async () => {
+  const appJsPath = resolve(HERE, "../../crates/ket-daemon/src/server/ui/app.js");
+  const appJs = readFileSync(appJsPath, "utf8");
+
+  const makeEl = id => {
+    const classes = new Set();
+    return {
+      id,
+      textContent: "",
+      innerHTML: "",
+      value: "",
+      title: "",
+      open: false,
+      modalShown: 0,
+      children: [],
+      dataset: {},
+      className: "",
+      classList: {
+        add: (...c) => c.forEach(x => classes.add(x)),
+        remove: (...c) => c.forEach(x => classes.delete(x)),
+        toggle: (c, f) => (f ? classes.add(c) : classes.delete(c)),
+      },
+      prepend(child) {
+        this.children.unshift(child);
+      },
+      removeChild(child) {
+        const idx = this.children.indexOf(child);
+        if (idx >= 0) this.children.splice(idx, 1);
+      },
+      get lastChild() {
+        return this.children[this.children.length - 1];
+      },
+      addEventListener() {},
+      querySelectorAll() {
+        return [];
+      },
+      setAttribute() {},
+      getAttribute() {
+        return "";
+      },
+      showModal() {
+        this.open = true;
+        this.modalShown += 1;
+      },
+      close() {
+        this.open = false;
+      },
+    };
+  };
+
+  const elements = new Map();
+  const getEl = id => {
+    if (!elements.has(id)) elements.set(id, makeEl(id));
+    return elements.get(id);
+  };
+
+  let nextTimerId = 1;
+  const timers = new Map();
+  const scheduledDelays = [];
+  const fakeSetTimeout = (fn, ms) => {
+    const id = nextTimerId++;
+    scheduledDelays.push(ms);
+    timers.set(id, fn);
+    return id;
+  };
+  const fakeClearTimeout = id => {
+    timers.delete(id);
+  };
+  const flushNextTimer = async () => {
+    const first = timers.entries().next();
+    assert.ok(!first.done, "expected a scheduled SSE reconnect timer");
+    const [id, fn] = first.value;
+    timers.delete(id);
+    fn();
+    await delay(20);
+  };
+
+  let stateFetches = 0;
+  let sseFetches = 0;
+  let releaseSecondStreamEof;
+  const secondStreamEofGate = new Promise(resolveGate => {
+    releaseSecondStreamEof = resolveGate;
+  });
+  const encoder = new TextEncoder();
+
+  const fakeFetch = async path => {
+    if (path === "/api/ui/state") {
+      stateFetches += 1;
+      return {
+        status: 200,
+        ok: true,
+        text: async () =>
+          JSON.stringify({
+            frontier: `F${stateFetches}`,
+            merkleRoot: "a".repeat(64),
+            nodeCount: 1,
+            tips: [],
+            pendingPatches: [],
+            superpositions: [],
+            causalConflicts: [],
+            auditLog: { integrity: { ok: true, checkedEntries: 0 }, entries: [] },
+            envs: { environments: [], previews: [] },
+            narrative: { entries: [], goals: {} },
+            actors: [],
+          }),
+      };
+    }
+    if (path === "/events") {
+      sseFetches += 1;
+      if (sseFetches === 1) {
+        let step = 0;
+        return {
+          status: 200,
+          ok: true,
+          body: {
+            getReader() {
+              return {
+                async read() {
+                  step += 1;
+                  if (step === 1) {
+                    return {
+                      done: false,
+                      value: encoder.encode('event: connected\ndata: {"frontier":"F1"}\n\n'),
+                    };
+                  }
+                  return { done: true, value: undefined };
+                },
+                cancel() {},
+              };
+            },
+          },
+        };
+      }
+      if (sseFetches === 2) {
+        return { status: 503, ok: false, body: null };
+      }
+      if (sseFetches === 3) {
+        let step = 0;
+        return {
+          status: 200,
+          ok: true,
+          body: {
+            getReader() {
+              return {
+                async read() {
+                  step += 1;
+                  if (step === 1) {
+                    return {
+                      done: false,
+                      value: encoder.encode('event: connected\ndata: {"frontier":"F2"}\n\n'),
+                    };
+                  }
+                  await secondStreamEofGate;
+                  return { done: true, value: undefined };
+                },
+                cancel() {},
+              };
+            },
+          },
+        };
+      }
+      return { status: 401, ok: false, body: null };
+    }
+    throw new Error(`Unexpected fetch path: ${path}`);
+  };
+
+  const storage = new Map();
+  const context = {
+    window: { location: { hash: "", pathname: "/" } },
+    history: { replaceState() {} },
+    sessionStorage: {
+      getItem: k => storage.get(k) ?? null,
+      setItem: (k, v) => storage.set(k, String(v)),
+      removeItem: k => storage.delete(k),
+    },
+    document: {
+      getElementById: getEl,
+      querySelectorAll: () => [],
+      createElement: tag => makeEl(tag),
+    },
+    fetch: fakeFetch,
+    AbortController,
+    TextDecoder,
+    URL,
+    Date,
+    Math,
+    JSON,
+    Number,
+    String,
+    Object,
+    Array,
+    Error,
+    setTimeout: fakeSetTimeout,
+    clearTimeout: fakeClearTimeout,
+  };
+
+  vm.runInNewContext(appJs, context, { filename: "app.js" });
+  await delay(30);
+
+  const pill = getEl("sse-pill");
+  assert.equal(sseFetches, 1);
+  assert.equal(stateFetches, 1);
+  assert.equal(pill.textContent, "SSE: Reconnecting");
+  assert.equal(pill.className, "pill pill-warn");
+  assert.equal(timers.size, 1);
+  assert.ok(scheduledDelays[0] >= 500 && scheduledDelays[0] <= 15000, `${scheduledDelays}`);
+
+  await flushNextTimer();
+  assert.equal(sseFetches, 2);
+  assert.equal(pill.textContent, "SSE: Reconnecting");
+  assert.equal(timers.size, 1);
+  assert.ok(scheduledDelays[1] >= 500 && scheduledDelays[1] <= 15000, `${scheduledDelays}`);
+
+  await flushNextTimer();
+  assert.equal(sseFetches, 3);
+  assert.equal(pill.textContent, "SSE: Live");
+  assert.equal(pill.className, "pill pill-ok");
+  assert.equal(stateFetches, 2, "reconnect must trigger a full /api/ui/state refresh");
+  assert.equal(timers.size, 0);
+
+  releaseSecondStreamEof();
+  await delay(20);
+  assert.equal(pill.textContent, "SSE: Reconnecting");
+  assert.equal(timers.size, 1);
+
+  await flushNextTimer();
+  assert.equal(sseFetches, 4);
+  assert.equal(pill.textContent, "SSE: Auth Required");
+  assert.equal(getEl("auth-dialog").modalShown, 1);
+  assert.equal(timers.size, 0, "401 must halt reconnect attempts until user re-authenticates");
+});
+
+test("agent-proxy and TypeScript SDK surface connection state and reconnect after SSE EOF", {
+  skip: !process.env.KET_BIN, timeout: 30_000,
+}, async t => {
+  const ket = resolve(process.env.KET_BIN);
+  const dir = mkdtempSync(join(tmpdir(), "ket-sse-reconnect-"));
+  const cwd = join(dir, "repo");
+  const env = { ...process.env, KET_HOME: join(dir, "home") };
+  delete env.KET_SIGNING_KEY;
+  delete env.KET_DAEMON_TOKEN;
+  const run = (...args) => execFileSync(ket, args, { cwd, env });
+  mkdirSync(cwd);
+  writeFileSync(join(cwd, "m.py"), "def price():\n    return 0\n");
+  const key = join(dir, "agent.key");
+  const cert = join(dir, "agent.cert");
+  const pub = join(dir, "agent.pub");
+  run("init");
+  run("actor", "keygen", "agent", "--key", key, "--public-out", pub);
+  run("cert", "issue", "agent", "--public-key", pub, "--out", cert);
+
+  const token = "mock-sse-reconnect-token";
+  let sseHits = 0;
+  let releaseFirstSse;
+  const firstSseGate = new Promise(r => {
+    releaseFirstSse = r;
+  });
+  const openSseResponses = new Set();
+
+  const server = http.createServer((req, res) => {
+    if (req.headers.authorization !== `Bearer ${token}`) {
+      res.writeHead(401).end();
+      return;
+    }
+    if (req.method === "POST" && req.url === "/mcp") {
+      let body = "";
+      req.setEncoding("utf8");
+      req.on("data", chunk => {
+        body += chunk;
+      });
+      req.on("end", () => {
+        const rpc = JSON.parse(body);
+        if (rpc.id === undefined) {
+          res.writeHead(202).end();
+          return;
+        }
+        const payload =
+          rpc.method === "initialize"
+            ? {
+                jsonrpc: "2.0",
+                id: rpc.id,
+                result: {
+                  protocolVersion: "2025-06-18",
+                  capabilities: { resources: { subscribe: true } },
+                  serverInfo: { name: "mock-ket", version: "1.0.0" },
+                },
+              }
+            : { jsonrpc: "2.0", id: rpc.id, result: {} };
+        res.writeHead(200, {
+          "Content-Type": "application/json",
+          "Mcp-Session-Id": "mock-sess-1",
+        });
+        res.end(JSON.stringify(payload));
+      });
+      return;
+    }
+    if (req.method === "GET" && req.url === "/mcp") {
+      sseHits += 1;
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream",
+        "Cache-Control": "no-cache",
+        Connection: "keep-alive",
+      });
+      if (sseHits === 1) {
+        res.write(
+          `data: ${JSON.stringify({
+            jsonrpc: "2.0",
+            method: "notifications/resources/updated",
+            params: { uri: "ket://frontier" },
+          })}\n\n`,
+        );
+        firstSseGate.then(() => res.end());
+      } else {
+        openSseResponses.add(res);
+        res.on("close", () => openSseResponses.delete(res));
+        res.write(
+          `data: ${JSON.stringify({
+            jsonrpc: "2.0",
+            method: "notifications/resources/updated",
+            params: { uri: "ket://status" },
+          })}\n\n`,
+        );
+      }
+      return;
+    }
+    if (req.method === "DELETE" && req.url === "/mcp") {
+      for (const open of openSseResponses) open.end();
+      openSseResponses.clear();
+      res.writeHead(204).end();
+      return;
+    }
+    res.writeHead(404).end();
+  });
+
+  await new Promise(resolveListen => server.listen(0, "127.0.0.1", resolveListen));
+  const { port } = server.address();
+  t.after(async () => {
+    for (const open of openSseResponses) open.end();
+    await new Promise(resolveClose => server.close(resolveClose));
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+  });
+
+  const states = [];
+  const stateEmitter = new EventEmitter();
+  const updateEmitter = new EventEmitter();
+  const receivedUpdates = [];
+
+  const agent = await connectAgent({
+    ket,
+    daemon: `http://127.0.0.1:${port}`,
+    token,
+    key,
+    cert,
+    onUpdate: uri => {
+      receivedUpdates.push(uri);
+      updateEmitter.emit(uri);
+    },
+    onConnectionStateChange: ev => {
+      states.push(ev);
+      stateEmitter.emit(ev.state, ev);
+    },
+  });
+
+  try {
+    assert.equal(agent.connectionState, "connected");
+    assert.equal(states[0]?.state, "connected");
+    assert.equal(states[0]?.reconnected, false);
+
+    await agent.request("resources/subscribe", { uri: "ket://frontier" });
+    if (!receivedUpdates.includes("ket://frontier")) {
+      await once(updateEmitter, "ket://frontier");
+    }
+
+    const reconnectingP = once(stateEmitter, "reconnecting");
+    const reconnectedP = once(stateEmitter, "connected");
+    const postReconnectStatusP = once(updateEmitter, "ket://status");
+    const refreshFrontierP = once(updateEmitter, "ket://frontier");
+
+    releaseFirstSse();
+
+    const [reconnectingEv] = await reconnectingP;
+    assert.equal(reconnectingEv.state, "reconnecting");
+    assert.ok(reconnectingEv.attempt >= 1);
+
+    const [reconnectedEv] = await reconnectedP;
+    assert.equal(reconnectedEv.state, "connected");
+    assert.equal(reconnectedEv.reconnected, true);
+    assert.equal(reconnectedEv.refreshRequired, true);
+    assert.equal(agent.connectionState, "connected");
+
+    await refreshFrontierP;
+    await postReconnectStatusP;
+    assert.ok(sseHits >= 2);
+  } finally {
+    const disconnectedP = once(stateEmitter, "disconnected");
+    agent.close();
+    const [discEv] = await disconnectedP;
+    assert.equal(discEv.state, "disconnected");
+    assert.equal(agent.connectionState, "disconnected");
   }
 });
