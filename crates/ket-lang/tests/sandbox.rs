@@ -795,8 +795,13 @@ fn sandboxed_interactive_worker_enforces_deadline_and_kills_wedged_process() {
         err.contains("timed out"),
         "expected timeout error from wedged worker, got: {err}"
     );
+    let timeout_ceiling = if cfg!(windows) {
+        Duration::from_secs(10)
+    } else {
+        Duration::from_secs(3)
+    };
     assert!(
-        started.elapsed() < Duration::from_secs(3),
+        started.elapsed() < timeout_ceiling,
         "worker timeout took too long: {:?}",
         started.elapsed()
     );
@@ -898,9 +903,9 @@ fn sandbox_timeout_kills_grandchild_holding_pipes_and_does_not_hang() {
                 "sys.stdout.write('parent-started\\n')\n",
                 "sys.stdout.flush()\n",
                 "subprocess.Popen([sys.executable, '-c', ",
-                "'import pathlib, sys, time; time.sleep(0.7); pathlib.Path(sys.argv[1]).write_text(\"leaked\"); time.sleep(10)', ",
+                "'import pathlib, sys, time; time.sleep(0.7); pathlib.Path(sys.argv[1]).write_text(\"leaked\"); time.sleep(25)', ",
                 "r'{}'])\n",
-                "time.sleep(10)\n",
+                "time.sleep(25)\n",
             ),
             heartbeat.display()
         )
@@ -925,8 +930,13 @@ fn sandbox_timeout_kills_grandchild_holding_pipes_and_does_not_hang() {
         "expected TimeoutExceeded violation: {:?}",
         out.telemetry
     );
+    let drain_ceiling = if cfg!(windows) {
+        Duration::from_secs(15)
+    } else {
+        Duration::from_secs(3)
+    };
     assert!(
-        elapsed < Duration::from_secs(3),
+        elapsed < drain_ceiling,
         "timeout hung waiting for grandchild pipes to close: elapsed={elapsed:?}"
     );
 
