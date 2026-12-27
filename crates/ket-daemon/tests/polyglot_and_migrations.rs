@@ -873,3 +873,145 @@ fn pin_counterexample_rejects_vacuous_or_non_reproducing_witnesses_and_enforces_
     );
     assert_eq!(pin_reproducing["redToGreenVerified"], true);
 }
+
+#[test]
+fn polyglot_relink_frontier_merkle_root_matches_across_land_startup_fsck_and_native_pull() {
+    let src_dir = tempfile::tempdir().unwrap();
+    let store_dir = tempfile::tempdir().unwrap();
+    let key_home = tempfile::tempdir().unwrap();
+    let root = src_dir.path();
+
+    fs::create_dir_all(root.join("src-tauri/src")).unwrap();
+    fs::create_dir_all(root.join("src/routes")).unwrap();
+
+    fs::write(
+        root.join("src-tauri/src/commands.rs"),
+        "#[tauri::command]\npub fn quote_order(order_id: String, subtotal: i64) -> i64 {\n    let _ = order_id;\n    subtotal + subtotal * 8 / 100\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/routes/OrderPanel.svelte"),
+        "<script lang=\"ts\">\nimport { invoke } from \"@tauri-apps/api/core\";\n\nexport async function submitOrder(orderId: string, subtotal: number): Promise<number> {\n  return await invoke<number>(\"quote_order\", { order_id: orderId, subtotal });\n}\n</script>\n\n<div>Order Panel</div>\n",
+    )
+    .unwrap();
+
+    let (_, _, op_key) =
+        ket_daemon::init_ket_workspace_in(store_dir.path(), "operator", Some(key_home.path()))
+            .unwrap();
+    let mut ws = KetWorkspaceServer::new_with_key_home(
+        root,
+        Some(store_dir.path().to_path_buf()),
+        McpProfile::Full,
+        Some(key_home.path().to_path_buf()),
+    )
+    .unwrap();
+    attach_fast_ok_verifier(&mut ws);
+
+    let rs_cmd_id = ws
+        .repo
+        .graph
+        .nodes
+        .values()
+        .find(|n| n.language == "rs" && n.name == "quote_order")
+        .unwrap()
+        .id
+        .clone();
+    let new_rust_code = "#[tauri::command]\npub fn quote_order(order_id: String, subtotal: i64, currency: String) -> i64 {\n    let _ = (order_id, currency);\n    subtotal + subtotal * 8 / 100\n}";
+    let landed = signed_call(
+        &mut ws,
+        "ket_land",
+        json!({
+            "actorId": "operator",
+            "nodeId": rs_cmd_id,
+            "intent": "Add currency parameter to quote_order Tauri command",
+            "code": new_rust_code,
+        }),
+        &op_key,
+    );
+    assert_eq!(landed["ok"], true, "{landed}");
+    let expected_root = ws.repo.graph.merkle_root_hex();
+    assert!(ws
+        .repo
+        .graph
+        .get_node("tauri_cmd_quote_order")
+        .unwrap()
+        .contract
+        .signature
+        .contains("currency: String"));
+    ws.persist_all().unwrap();
+
+    let fsck_out = ket_daemon::workspace::maintenance::fsck(store_dir.path(), false, None).unwrap();
+    assert!(
+        fsck_out.starts_with("OK."),
+        "fsck must verify relinked polyglot checkpoint cleanly: {fsck_out}"
+    );
+
+    let remote_dir = tempfile::tempdir().unwrap();
+    let push_stats = ket_daemon::remote::push(&ws, remote_dir.path()).unwrap();
+    assert_eq!(push_stats.frontier, "F1");
+    drop(ws);
+
+    let ckpt_dir = store_dir.path().join(".ket/checkpoints");
+    for name in ["latest.json", "latest.pack", "latest.prefix"] {
+        let path = ckpt_dir.join(name);
+        if path.exists() {
+            fs::remove_file(path).unwrap();
+        }
+    }
+    let cold_reopened = KetWorkspaceServer::new_with_key_home(
+        root,
+        Some(store_dir.path().to_path_buf()),
+        McpProfile::Full,
+        Some(key_home.path().to_path_buf()),
+    )
+    .unwrap();
+    assert_eq!(
+        cold_reopened.repo.graph.merkle_root_hex(),
+        expected_root,
+        "cold startup replay from genesis must reproduce exact relinked Merkle root"
+    );
+    assert!(cold_reopened
+        .repo
+        .graph
+        .get_node("tauri_cmd_quote_order")
+        .unwrap()
+        .contract
+        .signature
+        .contains("currency: String"));
+
+    let replica_src = tempfile::tempdir().unwrap();
+    let replica_store = tempfile::tempdir().unwrap();
+    let mut replica = KetWorkspaceServer::new(
+        replica_src.path(),
+        Some(replica_store.path().to_path_buf()),
+        McpProfile::Full,
+    )
+    .unwrap();
+    replica.register_public_key_agent(
+        "operator",
+        &op_key.public_key_b64,
+        CapabilityPolicy::operator_full(),
+    );
+    let pull_stats = ket_daemon::remote::pull(&mut replica, remote_dir.path()).unwrap();
+    assert_eq!(pull_stats.frontier, "F1");
+    assert_eq!(
+        replica.repo.graph.merkle_root_hex(),
+        expected_root,
+        "native remote::pull must reproduce exact polyglot-relinked Merkle root"
+    );
+    assert!(replica
+        .repo
+        .graph
+        .get_node("tauri_cmd_quote_order")
+        .unwrap()
+        .contract
+        .signature
+        .contains("currency: String"));
+
+    let replica_fsck =
+        ket_daemon::workspace::maintenance::fsck(replica_store.path(), false, None).unwrap();
+    assert!(
+        replica_fsck.starts_with("OK."),
+        "fsck on pulled polyglot replica must pass: {replica_fsck}"
+    );
+}

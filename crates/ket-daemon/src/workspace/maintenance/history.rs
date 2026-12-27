@@ -1,17 +1,17 @@
 use super::{KetWorkspaceServer, KeyRegistry, PatchLogStore, Result, WorkspaceState};
 use crate::FrontierCheckpoint;
-use ket_core::{
-    apply_patch_set, CausalPatch, EnvironmentManager, GraphOp, SemanticGraph,
-};
+use ket_core::{CausalPatch, EnvironmentManager, GraphOp, SemanticGraph};
 use ket_crypto::{
     canonical_preview_approval_payload, verify_landing_approval, verify_patch_signature,
 };
+use ket_lang::{replay_frontier_batch_on_graph, LanguageRegistry};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn check(
     log: &PatchLogStore,
     state: Option<&WorkspaceState>,
     keys: &KeyRegistry,
+    registry: &LanguageRegistry,
     genesis: SemanticGraph,
     manifests: &[(String, FrontierCheckpoint)],
 ) -> Result<()> {
@@ -88,14 +88,10 @@ pub(super) fn check(
                         continue;
                     }
                 }
-                let result = apply_patch_set(&graph, &batch);
-                if !result.structural_conflicts.is_empty()
-                    || !result.superpositions.is_empty()
-                    || !result.causal_conflicts.is_empty()
-                {
-                    return Err(format!("Cannot replay signed frontier {next}"));
-                }
-                graph = result.graph;
+                let (replayed_graph, _) =
+                    replay_frontier_batch_on_graph(registry, &graph, &batch)
+                        .map_err(|err| format!("Cannot replay signed frontier {next}: {err}"))?;
+                graph = replayed_graph;
                 batch.clear();
                 index += 1;
             }

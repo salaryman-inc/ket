@@ -534,3 +534,51 @@ fn native_pull_rejects_untrusted_actors_policy_escalation_cosigner_revocation_an
         .body
         .contains("return 33"));
 }
+
+#[test]
+fn native_sync_blocks_publishing_unsettled_tentative_patches() {
+    let (dir, mut ws, key) = fixture();
+    let mut args = serde_json::json!({
+        "actorId": "dev",
+        "symbol": "tax",
+        "code": "export function tax(): number { return 15; }",
+        "prepareOnly": true,
+    });
+    let prep = ws.call_tool("ket_land", &args).unwrap();
+    assert_eq!(prep["ok"], true, "{prep}");
+    let mut patch: ket_core::CausalPatch =
+        serde_json::from_value(prep["unsignedPatch"].clone()).unwrap();
+    args["prepareOnly"] = serde_json::json!(false);
+    args["clientSignature"] =
+        serde_json::json!(ket_crypto::sign_patch(&mut patch, &key).unwrap());
+    let landed = ws.call_tool("ket_land", &args).unwrap();
+    assert_eq!(landed["ok"], true, "{landed}");
+    let pid = landed["patchId"].as_str().unwrap().to_string();
+
+    ws.finality.mark_tentative(&pid);
+    ws.persist_all().unwrap();
+
+    let remote_dir = tempdir().unwrap();
+    let push_err = remote::push(&ws, remote_dir.path()).unwrap_err();
+    assert!(
+        push_err.contains("tentative") && push_err.contains(&pid),
+        "push must refuse unsettled tentative patches: {push_err}"
+    );
+    assert!(
+        !remote_dir.path().join("HEAD").exists(),
+        "blocked tentative push must not write remote HEAD"
+    );
+
+    let pull_err = remote::pull(&mut ws, remote_dir.path()).unwrap_err();
+    assert!(
+        pull_err.contains("tentative") && pull_err.contains(&pid),
+        "pull must refuse workspace with unsettled tentative history: {pull_err}"
+    );
+
+    let mut reopened = open(dir.path());
+    reopened.finality.settle(&pid);
+    reopened.persist_all().unwrap();
+    let stats = remote::push(&reopened, remote_dir.path()).unwrap();
+    assert_eq!(stats.frontier, "F1");
+    assert_eq!(stats.new_entries, 1);
+}

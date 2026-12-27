@@ -13,6 +13,7 @@ pub mod probes;
 pub mod python;
 pub(crate) mod py_scope;
 pub mod registry;
+pub mod replay;
 pub mod rust_lang;
 pub(crate) mod rust_scope;
 pub mod sandbox;
@@ -46,6 +47,10 @@ pub use registry::{
     verify_external_plugin_digest, BoundSymbol, ExternalLanguagePluginPin, IncrementalRelinkReport,
     LanguageAdapter, LanguageBindRequest, LanguageBindResult, LanguageIngestOutput,
     LanguageRegistry, PolyglotIngestSummary, PolyglotResourceLinkResult,
+};
+pub use replay::{
+    collect_touched_node_ids, relink_advanced_frontier_on_repo, replay_frontier_batch_on_graph,
+    replay_frontier_batch_on_repo,
 };
 pub use rust_lang::RustLanguageAdapter;
 pub use sandbox::{

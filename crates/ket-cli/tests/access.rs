@@ -296,7 +296,7 @@ fn certificates_limit_actual_patches_and_survive_daemon_reload() {
     )
     .unwrap();
     let solve_sig = alice_key.sign_bytes(&solve_payload).unwrap();
-    let error = ws
+    let solve_res = ws
         .call_tool(
             "ket_solve",
             &json!({
@@ -306,8 +306,19 @@ fn certificates_limit_actual_patches_and_survive_daemon_reload() {
                 "signature": solve_sig,
             }),
         )
-        .unwrap_err();
-    assert!(error.contains(&next.id) && error.contains("no longer authorized"));
+        .unwrap();
+    assert!(solve_res["report"]["advancedPatchIds"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let quarantined = solve_res["quarantinedPatches"].as_array().unwrap();
+    assert_eq!(quarantined.len(), 1, "{solve_res}");
+    assert_eq!(quarantined[0]["patchId"], next.id);
+    assert!(quarantined[0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("no longer authorized"));
+    assert!(ws.repo.pending_patches.is_empty());
     assert!(run(&root, &["cert", "verify", "../bot.cert"], false).contains("revoked"));
     ket(&root, &["cert", "verify", "../next.cert"]);
     ket(&root, &["actor", "revoke", "bot"]);

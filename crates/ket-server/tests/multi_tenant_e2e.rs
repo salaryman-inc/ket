@@ -3561,3 +3561,144 @@ fn hosted_sync_push_enforces_key_enrollment_caller_binding_org_repo_policy_cosig
 
     server.stop();
 }
+
+#[test]
+fn hosted_sync_push_and_pull_reproduce_polyglot_relinked_frontier_merkle_root() {
+    let srv_dir = tempdir().unwrap();
+    let mut server = start_local_server(srv_dir.path(), "admin-poly", vec![], None);
+
+    server
+        .manager
+        .create_or_update_org(
+            "polyorg",
+            "Polyglot Org",
+            OrgCapabilityPolicy::new("polyorg", CapabilityPolicy::operator_full()),
+        )
+        .unwrap();
+    server
+        .manager
+        .create_repo("polyorg", "tauri-app", RepoCapabilityOverride::default())
+        .unwrap();
+
+    let src = tempfile::tempdir().unwrap();
+    let store = tempfile::tempdir().unwrap();
+    let key_home = tempfile::tempdir().unwrap();
+    fs::create_dir_all(src.path().join("src-tauri/src")).unwrap();
+    fs::create_dir_all(src.path().join("src/routes")).unwrap();
+    fs::write(
+        src.path().join("src-tauri/src/commands.rs"),
+        "#[tauri::command]\npub fn quote_order(order_id: String, subtotal: i64) -> i64 {\n    let _ = order_id;\n    subtotal + subtotal * 8 / 100\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        src.path().join("src/routes/OrderPanel.svelte"),
+        "<script lang=\"ts\">\nimport { invoke } from \"@tauri-apps/api/core\";\n\nexport async function submitOrder(orderId: string, subtotal: number): Promise<number> {\n  return await invoke<number>(\"quote_order\", { order_id: orderId, subtotal });\n}\n</script>\n\n<div>Order Panel</div>\n",
+    )
+    .unwrap();
+
+    let (_, _, op_key) =
+        init_ket_workspace_in(store.path(), "poly-op", Some(key_home.path())).unwrap();
+    server
+        .manager
+        .enroll_repo_actor(
+            "polyorg",
+            "tauri-app",
+            "poly-op",
+            &op_key.public_key_b64,
+            Some(CapabilityPolicy::operator_full()),
+        )
+        .unwrap();
+    let tok = server
+        .manager
+        .issue_tenant_token("polyorg", "tauri-app", "poly-op", true)
+        .unwrap();
+    let repo_url = format!("{}/v1/repos/polyorg/tauri-app", server.addr);
+
+    let mut ws = KetWorkspaceServer::new_with_key_home(
+        src.path(),
+        Some(store.path().to_path_buf()),
+        McpProfile::Full,
+        Some(key_home.path().to_path_buf()),
+    )
+    .unwrap();
+    ws.set_custom_verifier(Some(Arc::new(|_: &SemanticGraph, _: &[Witness]| {
+        ket_core::VerificationResult {
+            ok: true,
+            type_errors: vec![],
+            witness_results: vec![],
+            timings: ket_core::VerificationTimings::default(),
+            sandbox: None,
+        }
+    })));
+
+    let rs_cmd_id = ws
+        .repo
+        .graph
+        .nodes
+        .values()
+        .find(|n| n.language == "rs" && n.name == "quote_order")
+        .unwrap()
+        .id
+        .clone();
+    let mut land_args = json!({
+        "actorId": "poly-op",
+        "nodeId": rs_cmd_id,
+        "intent": "Add currency parameter to quote_order Tauri command",
+        "code": "#[tauri::command]\npub fn quote_order(order_id: String, subtotal: i64, currency: String) -> i64 {\n    let _ = (order_id, currency);\n    subtotal + subtotal * 8 / 100\n}",
+        "prepareOnly": true,
+    });
+    let prep = ws.call_tool("ket_land", &land_args).unwrap();
+    assert_eq!(prep["ok"], true, "{prep}");
+    let mut patch: CausalPatch =
+        serde_json::from_value(prep["unsignedPatch"].clone()).unwrap();
+    land_args["prepareOnly"] = json!(false);
+    land_args["clientSignature"] = json!(ket_crypto::sign_patch(&mut patch, &op_key).unwrap());
+    let landed = ws.call_tool("ket_land", &land_args).unwrap();
+    assert_eq!(landed["ok"], true, "{landed}");
+    let expected_root = ws.repo.graph.merkle_root_hex();
+    assert!(ws
+        .repo
+        .graph
+        .get_node("tauri_cmd_quote_order")
+        .unwrap()
+        .contract
+        .signature
+        .contains("currency: String"));
+
+    let pushed =
+        remote::push_url(&ws, &repo_url, Some(&RemoteAuth::bearer(&tok))).unwrap();
+    assert_eq!(pushed.frontier, "F1");
+    assert_eq!(pushed.new_entries, 1);
+
+    let replica_src = tempfile::tempdir().unwrap();
+    let replica_store = tempfile::tempdir().unwrap();
+    let mut replica = KetWorkspaceServer::new(
+        replica_src.path(),
+        Some(replica_store.path().to_path_buf()),
+        McpProfile::Full,
+    )
+    .unwrap();
+    replica.register_public_key_agent(
+        "poly-op",
+        &op_key.public_key_b64,
+        CapabilityPolicy::operator_full(),
+    );
+    let pulled =
+        remote::pull_url(&mut replica, &repo_url, Some(&RemoteAuth::bearer(&tok))).unwrap();
+    assert_eq!(pulled.frontier, "F1");
+    assert_eq!(
+        replica.repo.graph.merkle_root_hex(),
+        expected_root,
+        "hosted push/pull must preserve exact polyglot-relinked Merkle root"
+    );
+    assert!(replica
+        .repo
+        .graph
+        .get_node("tauri_cmd_quote_order")
+        .unwrap()
+        .contract
+        .signature
+        .contains("currency: String"));
+
+    server.stop();
+}

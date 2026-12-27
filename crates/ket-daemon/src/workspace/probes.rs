@@ -1,8 +1,8 @@
 //! Loop 2. The signed log and durable tentative records are the work queue.
 //! Workers never hold the daemon mutex or workspace lock during a probe.
 use super::{KetWorkspaceServer, McpProfile, Transaction, WorkspaceLock};
-use ket_core::{FinalityController, FinalityState, KetRepo};
-use ket_lang::ProbeFailure;
+use ket_core::{apply_patch_set, FinalityController, FinalityState, KetRepo};
+use ket_lang::{replay_frontier_batch_on_repo, ProbeFailure};
 use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -97,8 +97,8 @@ impl KetWorkspaceServer {
         let target = entries.get(id).ok_or("Missing probe target")?.index;
         for index in 1..=self.repo.frontier_index {
             let tips = self.repo.tip_patch_ids_at(&format!("F{index}"));
-            let base = rebuilt.frontier_index;
-            let mut kept = vec![];
+            let mut kept_patches = vec![];
+            let mut trial_graph = rebuilt.graph.clone();
             for pid in tips {
                 if pid == id || self.excised_patch_ids.contains(&pid) {
                     continue;
@@ -106,19 +106,28 @@ impl KetWorkspaceServer {
                 let entry = entries
                     .get(pid.as_str())
                     .ok_or_else(|| format!("Unknown patch {pid} in frontier history"))?;
-                rebuilt.frontier_index = base;
-                if let Err(e) = rebuilt.replay_committed_patch(entry.patch.clone()) {
+                let trial = apply_patch_set(&trial_graph, std::slice::from_ref(&entry.patch));
+                if !trial.structural_conflicts.is_empty()
+                    || !trial.superpositions.is_empty()
+                    || !trial.causal_conflicts.is_empty()
+                {
                     if !self.tentative(&pid) || entry.index < target {
-                        return Err(e);
+                        return Err(format!(
+                            "Failed to replay committed patch {}: {} structural, {} superpositions, {} causal conflicts",
+                            entry.patch.id,
+                            trial.structural_conflicts.len(),
+                            trial.superpositions.len(),
+                            trial.causal_conflicts.len()
+                        ));
                     }
                     removed.push(pid);
                 } else {
-                    kept.push(pid);
+                    trial_graph = trial.graph;
+                    kept_patches.push(entry.patch.clone());
                 }
             }
-            rebuilt.frontier_index = base + usize::from(!kept.is_empty());
-            if !kept.is_empty() {
-                rebuilt.frontier_tips.insert(rebuilt.frontier_id(), kept);
+            if !kept_patches.is_empty() {
+                replay_frontier_batch_on_repo(&self.registry, &mut rebuilt, &kept_patches)?;
             }
         }
         if rebuilt.landed_patches.len() + removed.len() + self.excised_patch_ids.len()
@@ -152,8 +161,15 @@ impl KetWorkspaceServer {
         }
         rebuilt.pending_patches = std::mem::take(&mut self.repo.pending_patches);
         rebuilt.active_superpositions = std::mem::take(&mut self.repo.active_superpositions);
-        rebuilt.active_causal_conflicts = std::mem::take(&mut self.repo.active_causal_conflicts);
+        let mut active_conflicts = std::mem::take(&mut self.repo.active_causal_conflicts);
+        active_conflicts.retain(|c| !c.patch_id.starts_with("stale_consumer:"));
+        let tip_ids = rebuilt.tip_patch_ids_at(&rebuilt.frontier_id());
+        active_conflicts.extend(rebuilt.graph.collect_stale_assumption_conflicts(&tip_ids));
+        rebuilt.active_causal_conflicts = active_conflicts;
         self.repo = rebuilt;
+        if !self.migrations.nodes.is_empty() {
+            self.migrations.sync_with_graph(&self.repo.graph);
+        }
         self.envs.excise_patches(&self.excised_patch_ids);
         Ok(())
     }
@@ -208,10 +224,35 @@ pub fn run_probe_worker(source: &Path, store: &Path) -> Result<(), String> {
             return Err(audit.errors.join(", "));
         }
         let mut prefix = KetRepo::new(ws.genesis_graph.clone(), vec![]);
-        for entry in &ws.log.entries[..=index] {
-            if !ws.excised_patch_ids.contains(&entry.patch.id) {
-                prefix.replay_committed_patch(entry.patch.clone())?;
+        let mut prefix_entries = ws.log.entries[..=index]
+            .iter()
+            .filter(|entry| !ws.excised_patch_ids.contains(&entry.patch.id))
+            .peekable();
+        while prefix_entries.peek().is_some() {
+            let next = format!("F{}", prefix.frontier_index + 1);
+            let tips = ws.repo.tip_patch_ids_at(&next);
+            let mut batch = Vec::new();
+            if tips.is_empty() {
+                if let Some(entry) = prefix_entries.next() {
+                    batch.push(entry.patch.clone());
+                }
+            } else {
+                for pid in &tips {
+                    let Some(entry) = prefix_entries.peek().copied() else {
+                        break;
+                    };
+                    if entry.patch.id != *pid {
+                        return Err(format!("Inconsistent frontier {next} during probe replay"));
+                    }
+                    batch.push(prefix_entries.next().unwrap().patch.clone());
+                }
+                if batch.is_empty() {
+                    if let Some(entry) = prefix_entries.next() {
+                        batch.push(entry.patch.clone());
+                    }
+                }
             }
+            replay_frontier_batch_on_repo(&ws.registry, &mut prefix, &batch)?;
         }
         let probe_policy = ket_lang::SandboxPolicy::default()
             .with_unsafe_allow_unsandboxed(ws.unsafe_unsandboxed_witnesses);
@@ -393,5 +434,125 @@ mod tests {
         assert!(ws.repo.graph.find_by_name("unrelated_fn")[0]
             .body
             .contains("return 20"));
+    }
+
+    #[test]
+    fn rollback_probe_relinks_polyglot_resources_and_passes_fsck() {
+        let src = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let key_home = tempfile::tempdir().unwrap();
+        fs::create_dir_all(src.path().join("src-tauri/src")).unwrap();
+        fs::create_dir_all(src.path().join("src/routes")).unwrap();
+        fs::write(
+            src.path().join("src-tauri/src/commands.rs"),
+            "#[tauri::command]\npub fn quote_order(order_id: String, subtotal: i64) -> i64 {\n    let _ = order_id;\n    subtotal + subtotal * 8 / 100\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            src.path().join("src/routes/OrderPanel.svelte"),
+            "<script lang=\"ts\">\nimport { invoke } from \"@tauri-apps/api/core\";\n\nexport async function submitOrder(orderId: string, subtotal: number): Promise<number> {\n  return await invoke<number>(\"quote_order\", { order_id: orderId, subtotal });\n}\n</script>\n\n<div>Order Panel</div>\n",
+        )
+        .unwrap();
+
+        let (_, _, op) =
+            super::super::init_ket_workspace_in(store.path(), "operator", Some(key_home.path()))
+                .unwrap();
+        let mut ws = KetWorkspaceServer::new_with_key_home(
+            src.path(),
+            Some(store.path().to_path_buf()),
+            McpProfile::Full,
+            Some(key_home.path().to_path_buf()),
+        )
+        .unwrap();
+        ws.set_custom_verifier(Some(std::sync::Arc::new(
+            |_: &ket_core::SemanticGraph, _: &[ket_core::Witness]| ket_core::VerificationResult {
+                ok: true,
+                type_errors: vec![],
+                witness_results: vec![],
+                timings: ket_core::VerificationTimings::default(),
+                sandbox: None,
+            },
+        )));
+
+        let rs_cmd_id = ws
+            .repo
+            .graph
+            .nodes
+            .values()
+            .find(|n| n.language == "rs" && n.name == "quote_order")
+            .unwrap()
+            .id
+            .clone();
+
+        let r0 = signed_land(
+            &mut ws,
+            json!({
+                "actorId": "operator",
+                "nodeId": rs_cmd_id,
+                "code": "#[tauri::command]\npub fn quote_order(order_id: String, subtotal: i64, currency: String) -> i64 {\n    let _ = (order_id, currency);\n    subtotal + subtotal * 8 / 100\n}"
+            }),
+            &op,
+        );
+        assert_eq!(r0["ok"], true, "{r0}");
+        let root_f1 = ws.repo.graph.merkle_root_hex();
+        assert!(ws
+            .repo
+            .graph
+            .get_node("tauri_cmd_quote_order")
+            .unwrap()
+            .contract
+            .signature
+            .contains("currency: String"));
+
+        let r1 = signed_land(
+            &mut ws,
+            json!({
+                "actorId": "operator",
+                "nodeId": rs_cmd_id,
+                "code": "#[tauri::command]\npub fn quote_order(order_id: String, subtotal: i64, currency: String, discount: i64) -> i64 {\n    let _ = (order_id, currency);\n    subtotal - discount\n}"
+            }),
+            &op,
+        );
+        assert_eq!(r1["ok"], true, "{r1}");
+        let p1 = ws.log.entries[1].patch.id.clone();
+        assert!(ws
+            .repo
+            .graph
+            .get_node("tauri_cmd_quote_order")
+            .unwrap()
+            .contract
+            .signature
+            .contains("discount: i64"));
+        ws.finality.mark_tentative(&p1);
+
+        let failure = ProbeFailure {
+            probe_id: "discount-invariant".to_string(),
+            reason: "negative total".to_string(),
+            is_structured_probe: true,
+            counterexample: None,
+        };
+        ws.rollback_probe(&p1, &failure).unwrap();
+        assert_eq!(
+            ws.repo.graph.merkle_root_hex(),
+            root_f1,
+            "probe rollback must reproduce exact polyglot-relinked F1 Merkle root"
+        );
+        let tauri_sig = &ws
+            .repo
+            .graph
+            .get_node("tauri_cmd_quote_order")
+            .unwrap()
+            .contract
+            .signature;
+        assert!(tauri_sig.contains("currency: String"));
+        assert!(!tauri_sig.contains("discount: i64"));
+        ws.publish_locked().unwrap();
+
+        let fsck_out =
+            super::super::maintenance::fsck(store.path(), false, None).unwrap();
+        assert!(
+            fsck_out.starts_with("OK."),
+            "fsck after polyglot probe rollback must pass: {fsck_out}"
+        );
     }
 }

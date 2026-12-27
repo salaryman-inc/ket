@@ -49,7 +49,8 @@ use ket_lang::cache::{
 };
 use ket_lang::suites::TestPolicy;
 use ket_lang::{
-    create_default_language_registry, is_graph_typecheck_cached_clean, try_asset_node,
+    create_default_language_registry, is_graph_typecheck_cached_clean,
+    relink_advanced_frontier_on_repo, replay_frontier_batch_on_repo, try_asset_node,
     unsafe_unsandboxed_env_enabled, ExternalLanguagePluginPin, IncrementalRelinkReport,
     LanguageBindRequest, LanguageBindResult, LanguageRegistry, SandboxPolicy, VerificationCache,
     VerificationCacheConfig, WarmVerificationPool,
@@ -238,6 +239,7 @@ pub(crate) struct WorkspaceState {
     pub(crate) pending: Vec<CausalPatch>,
     pub(crate) pending_certs: BTreeMap<String, (ShortLivedCert, String)>,
     pub(crate) pending_cosigner_certs: BTreeMap<String, ShortLivedCert>,
+    pub(crate) quarantined_patches: Vec<QuarantinedPatch>,
     pub(crate) superpositions: Vec<ket_core::SuperpositionNode>,
     pub(crate) conflicts: Vec<ket_core::CausalConflict>,
     pub(crate) inbound_deliveries: Vec<InboundDeliveryRecord>,
@@ -276,6 +278,8 @@ struct WorkspaceStateWire {
     #[serde(default)]
     pending_cosigner_certs: BTreeMap<String, ShortLivedCert>,
     #[serde(default)]
+    quarantined_patches: Vec<QuarantinedPatch>,
+    #[serde(default)]
     superpositions: Vec<ket_core::SuperpositionNode>,
     #[serde(default)]
     conflicts: Vec<ket_core::CausalConflict>,
@@ -289,8 +293,19 @@ struct WorkspaceStateWire {
 
 const DEFAULT_WEBHOOK_MAX_AGE_SECS: u64 = 300;
 const MAX_INBOUND_DELIVERIES: usize = 512;
+const MAX_QUARANTINED_PATCHES: usize = 512;
 const DEFAULT_ACTION_MAX_AGE_SECS: u64 = 300;
 const MAX_CONSUMED_ACTION_NONCES: usize = 4096;
+
+/// Structured rejection record for a stale or unauthorized pending patch quarantined by `solve_repo`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuarantinedPatch {
+    pub patch_id: PatchId,
+    pub author: String,
+    pub reason: String,
+    pub quarantined_at: u64,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -333,6 +348,8 @@ struct WorkspaceStateRef<'a> {
     pending_certs: &'a BTreeMap<String, (ShortLivedCert, String)>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pending_cosigner_certs: &'a BTreeMap<String, ShortLivedCert>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    quarantined_patches: &'a Vec<QuarantinedPatch>,
     superpositions: &'a Vec<ket_core::SuperpositionNode>,
     conflicts: &'a Vec<ket_core::CausalConflict>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -358,6 +375,7 @@ impl Serialize for WorkspaceState {
             pending: &self.pending,
             pending_certs: &self.pending_certs,
             pending_cosigner_certs: &self.pending_cosigner_certs,
+            quarantined_patches: &self.quarantined_patches,
             superpositions: &self.superpositions,
             conflicts: &self.conflicts,
             inbound_deliveries: &self.inbound_deliveries,
@@ -386,6 +404,7 @@ impl<'de> Deserialize<'de> for WorkspaceState {
             pending: wire.pending,
             pending_certs: wire.pending_certs,
             pending_cosigner_certs: wire.pending_cosigner_certs,
+            quarantined_patches: wire.quarantined_patches,
             superpositions: wire.superpositions,
             conflicts: wire.conflicts,
             inbound_deliveries: wire.inbound_deliveries,
@@ -970,14 +989,31 @@ fn parse_explicit_parents(args: &Value) -> Result<Option<Vec<String>>, String> {
     Ok(Some(parents))
 }
 
-fn parse_witnesses_arg(args: &Value) -> Vec<Witness> {
-    if let Some(arr) = args["witnesses"].as_array() {
-        arr.iter()
-            .filter_map(|v| serde_json::from_value::<Witness>(v.clone()).ok())
-            .collect()
-    } else {
-        Vec::new()
+fn parse_witnesses_arg(args: &Value) -> Result<Vec<Witness>, String> {
+    let Some(raw) = args.get("witnesses").filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let arr = raw
+        .as_array()
+        .ok_or_else(|| "Invalid witnesses argument: expected an array".to_string())?;
+    let mut witnesses = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let witness: Witness = serde_json::from_value(item.clone())
+            .map_err(|e| format!("Invalid witness at witnesses[{idx}]: {e}"))?;
+        if witness.id.trim().is_empty() {
+            return Err(format!(
+                "Invalid witness at witnesses[{idx}]: id must not be empty"
+            ));
+        }
+        if witness.code.trim().is_empty() {
+            return Err(format!(
+                "Invalid witness '{}' at witnesses[{idx}]: code must not be empty",
+                witness.id
+            ));
+        }
+        witnesses.push(witness);
     }
+    Ok(witnesses)
 }
 
 #[derive(Debug)]
@@ -1019,6 +1055,7 @@ pub struct KetWorkspaceServer {
     last_checkpoint: RefCell<Option<LastCheckpointState>>,
     pending_certs: BTreeMap<String, (ShortLivedCert, String)>,
     pending_cosigner_certs: BTreeMap<String, ShortLivedCert>,
+    pub quarantined_patches: Vec<QuarantinedPatch>,
     disk_revision: Cell<Option<[u8; 64]>>,
     patch_counter: usize,
     pub(crate) read_tracking: ReadTracking,
@@ -1313,6 +1350,7 @@ impl KetWorkspaceServer {
             })),
             pending_certs: BTreeMap::new(),
             pending_cosigner_certs: BTreeMap::new(),
+            quarantined_patches: Vec::new(),
             disk_revision: Cell::new(Some(disk_rev)),
             patch_counter: 0,
             read_tracking: ReadTracking::default(),
@@ -1673,24 +1711,73 @@ impl KetWorkspaceServer {
         Ok(result)
     }
 
-    fn solve_repo(&mut self) -> Result<SolveReport, String> {
-        for patch in &self.repo.pending_patches {
-            let actor = patch.principal.as_ref().map_or(&patch.author, |p| &p.actor_id);
-            if actor != &patch.author
-                || !self.keys.get(actor).is_some_and(|key| verify_patch_signature(patch, key))
-            {
-                return Err(format!(
-                    "Invalid pending patch signature for {}. Withdraw it with ket_withdraw and sign a fresh proposal.",
-                    patch.id
-                ));
+    fn validate_pending_patch_authority(&self, patch: &CausalPatch) -> Result<(), String> {
+        let actor = patch.principal.as_ref().map_or(&patch.author, |p| &p.actor_id);
+        if actor != &patch.author
+            || !self
+                .keys
+                .get(actor)
+                .is_some_and(|key| verify_patch_signature(patch, key))
+        {
+            return Err(format!(
+                "Invalid pending patch signature for {}. Withdraw it with ket_withdraw and sign a fresh proposal.",
+                patch.id
+            ));
+        }
+        self.check_pending_authority(patch)?;
+        self.check_pending_authorization(patch)?;
+        Ok(())
+    }
+
+    fn quarantine_stale_pending_patches(&mut self) -> Vec<QuarantinedPatch> {
+        let mut newly_quarantined = Vec::new();
+        loop {
+            let mut failed: Vec<(PatchId, String, String)> = Vec::new();
+            for patch in &self.repo.pending_patches {
+                if let Err(reason) = self.validate_pending_patch_authority(patch) {
+                    failed.push((patch.id.clone(), patch.author.clone(), reason));
+                }
             }
+            if failed.is_empty() {
+                break;
+            }
+            let now = unix_now_secs();
+            for (patch_id, author, reason) in failed {
+                self.withdraw_patch_locked(&patch_id);
+                self.metrics.record("security_rejected", None, &patch_id);
+                self.metrics
+                    .record("pending_patch_quarantined", None, &patch_id);
+                tracing::warn!(
+                    target: "ket.telemetry",
+                    event = "pending_patch_quarantined",
+                    patch_id = %patch_id,
+                    author = %author,
+                    reason = %reason,
+                );
+                let record = QuarantinedPatch {
+                    patch_id,
+                    author,
+                    reason,
+                    quarantined_at: now,
+                };
+                self.quarantined_patches.push(record.clone());
+                newly_quarantined.push(record);
+            }
+            if self.quarantined_patches.len() > MAX_QUARANTINED_PATCHES {
+                let drain = self.quarantined_patches.len() - MAX_QUARANTINED_PATCHES;
+                self.quarantined_patches.drain(0..drain);
+            }
+        }
+        newly_quarantined
+    }
+
+    fn solve_repo_after_quarantine(&mut self) -> Result<SolveReport, String> {
+        for patch in &self.repo.pending_patches {
             if self.has_committed_patch(&patch.id) {
                 return Err(format!("Duplicate committed patch ID {}", patch.id));
             }
-            self.check_pending_authority(patch)?;
             self.validate_patch_paths(patch)?;
             self.validate_causal_parents(patch)?;
-            self.check_pending_authorization(patch)?;
         }
         let checks = Checks {
             registry: &self.registry,
@@ -1720,28 +1807,52 @@ impl KetWorkspaceServer {
         Ok(report)
     }
 
+    fn solve_and_commit_repo(
+        &mut self,
+        default_env: &str,
+        trigger_patch_id: Option<&str>,
+        trigger_env: Option<&str>,
+    ) -> Result<(SolveReport, Vec<QuarantinedPatch>), String> {
+        let quarantined = self.quarantine_stale_pending_patches();
+        let repo_before = self.repo.clone();
+        let migrations_before = self.migrations.clone();
+        let report = match self.solve_repo_after_quarantine() {
+            Ok(report) => report,
+            Err(err) => {
+                self.repo = repo_before;
+                self.migrations = migrations_before;
+                return Err(err);
+            }
+        };
+        if let Err(err) =
+            self.commit_advanced_patches(&report, default_env, trigger_patch_id, trigger_env)
+        {
+            self.repo = repo_before;
+            self.migrations = migrations_before;
+            return Err(err);
+        }
+        Ok((report, quarantined))
+    }
+
     fn relink_after_patch_ids(
         &mut self,
         patch_ids: &[PatchId],
     ) -> Result<IncrementalRelinkReport, String> {
-        let mut touched_ids: BTreeSet<NodeId> = BTreeSet::new();
-        for pid in patch_ids {
-            if let Some(patch) = self.repo.landed_patches.iter().rfind(|lp| lp.id == *pid) {
-                for op in &patch.mutates {
-                    touched_ids.insert(op.target_node_id().to_string());
-                }
-            }
-        }
-        let relink = self
-            .registry
-            .relink_incremental(&mut self.repo.graph, &touched_ids)?;
+        let advanced_patches: Vec<CausalPatch> = patch_ids
+            .iter()
+            .filter_map(|pid| {
+                self.repo
+                    .landed_patches
+                    .iter()
+                    .rfind(|lp| lp.id == *pid)
+                    .cloned()
+            })
+            .collect();
+        let relink =
+            relink_advanced_frontier_on_repo(&self.registry, &mut self.repo, &advanced_patches)?;
         if !self.migrations.nodes.is_empty() {
             self.migrations.sync_with_graph(&self.repo.graph);
         }
-        let fid = self.repo.frontier_id();
-        self.repo
-            .frontier_snapshots
-            .insert(fid, self.repo.graph.clone());
 
         let stale_conflicts = self
             .repo
@@ -1796,7 +1907,8 @@ impl KetWorkspaceServer {
         default_env: &str,
         trigger_patch_id: Option<&str>,
         trigger_env: Option<&str>,
-    ) {
+    ) -> Result<(), String> {
+        let mut pending_commits: Vec<(String, CausalPatch)> = Vec::new();
         for pid in &report.advanced_patch_ids {
             if self.log.entries.suffix().iter().any(|e| e.patch.id == *pid) {
                 continue;
@@ -1810,6 +1922,30 @@ impl KetWorkspaceServer {
             else {
                 continue;
             };
+            let env_name = landed_patch
+                .authorization
+                .as_ref()
+                .map(|auth| auth.target_env.as_str())
+                .or_else(|| self.pending_certs.get(pid).map(|(_, env)| env.as_str()))
+                .or_else(|| {
+                    (trigger_patch_id == Some(pid.as_str()))
+                        .then_some(trigger_env)
+                        .flatten()
+                })
+                .unwrap_or(default_env)
+                .to_string();
+            pending_commits.push((env_name, landed_patch));
+        }
+
+        let validation_batch: Vec<(&str, &CausalPatch)> = pending_commits
+            .iter()
+            .map(|(env_name, patch)| (env_name.as_str(), patch))
+            .collect();
+        self.envs.validate_land_batch(&validation_batch)?;
+
+        for (env_name, landed_patch) in pending_commits {
+            let pid = landed_patch.id.clone();
+            self.envs.land_in_env(&env_name, landed_patch.clone())?;
             for op in &landed_patch.mutates {
                 self.read_tracking.record(
                     &landed_patch.author,
@@ -1818,9 +1954,9 @@ impl KetWorkspaceServer {
                 );
             }
             self.log.stage(landed_patch.clone());
-            self.finality.mark_tentative(pid);
+            self.finality.mark_tentative(&pid);
             let verified_ms = report.components.iter().find_map(|cr| {
-                if cr.advanced_patch_ids.contains(pid) {
+                if cr.advanced_patch_ids.contains(&pid) {
                     cr.verification
                         .as_ref()
                         .filter(|v| v.ok)
@@ -1834,24 +1970,12 @@ impl KetWorkspaceServer {
                     self.wake_probes.set(true);
                 } else {
                     self.finality
-                        .settle_with_reason(pid, "Loop-1 passed, no probes configured");
+                        .settle_with_reason(&pid, "Loop-1 passed, no probes configured");
                 }
-                self.metrics.record("verify", Some(ms), pid);
+                self.metrics.record("verify", Some(ms), &pid);
             }
-            let grant = self.pending_certs.remove(pid);
-            self.pending_cosigner_certs.remove(pid);
-            let env_name = landed_patch
-                .authorization
-                .as_ref()
-                .map(|auth| auth.target_env.as_str())
-                .or_else(|| grant.as_ref().map(|(_, env)| env.as_str()))
-                .or_else(|| {
-                    (trigger_patch_id == Some(pid.as_str()))
-                        .then_some(trigger_env)
-                        .flatten()
-                })
-                .unwrap_or(default_env);
-            let _ = self.envs.land_in_env(env_name, landed_patch.clone());
+            self.pending_certs.remove(&pid);
+            self.pending_cosigner_certs.remove(&pid);
             if let Some(ref gid) = landed_patch.goal_id {
                 self.narrative.append(NarrativeEntry {
                     goal_id: gid.clone(),
@@ -1862,8 +1986,9 @@ impl KetWorkspaceServer {
                     kind: "edit_collapsed".to_string(),
                 });
             }
-            self.metrics.record("edit_collapsed", None, pid);
+            self.metrics.record("edit_collapsed", None, &pid);
         }
+        Ok(())
     }
 
     /// Submit and solve pre-computed semantic graph operations (used by per-node IDE lens landing).
@@ -2208,9 +2333,8 @@ impl KetWorkspaceServer {
         self.patch_counter += 1;
         self.envs.record_patch(patch.clone());
         self.repo.submit_patch(patch);
-        let report = self.solve_repo()?;
+        let (report, _) = self.solve_and_commit_repo("dev", Some(patch_id.as_str()), Some("dev"))?;
         let landed = report.advanced_patch_ids.contains(&patch_id);
-        self.commit_advanced_patches(&report, "dev", Some(patch_id.as_str()), Some("dev"));
         if landed {
             return Ok(Some(patch_id));
         }
@@ -2866,6 +2990,7 @@ impl KetWorkspaceServer {
             pending: self.repo.pending_patches.clone(),
             pending_certs: self.pending_certs.clone(),
             pending_cosigner_certs: self.pending_cosigner_certs.clone(),
+            quarantined_patches: self.quarantined_patches.clone(),
             superpositions: self.repo.active_superpositions.clone(),
             conflicts: self.repo.active_causal_conflicts.clone(),
             inbound_deliveries: self.inbound_deliveries.clone(),
@@ -3037,6 +3162,7 @@ impl KetWorkspaceServer {
         self.repo.pending_patches = st.pending;
         self.pending_certs = st.pending_certs;
         self.pending_cosigner_certs = st.pending_cosigner_certs;
+        self.quarantined_patches = st.quarantined_patches;
         self.repo.active_superpositions = st.superpositions;
         self.repo.active_causal_conflicts = st.conflicts;
         self.inbound_deliveries = st.inbound_deliveries;
@@ -3260,24 +3386,15 @@ impl KetWorkspaceServer {
             if tips.is_empty() {
                 tips.push(first.id.clone());
             }
+            let mut batch = Vec::with_capacity(tips.len());
             for id in &tips {
-                let patch = patches.next().filter(|patch| &patch.id == id)
+                let patch = patches
+                    .next()
+                    .filter(|patch| &patch.id == id)
                     .ok_or_else(|| format!("Mismatched log batch at {next}"))?;
-                let touched_ids: BTreeSet<NodeId> = patch
-                    .mutates
-                    .iter()
-                    .map(|op| op.target_node_id().to_string())
-                    .collect();
-                self.repo.frontier_index = base;
-                self.repo.replay_committed_patch(patch.clone())?;
-                self.registry
-                    .relink_incremental(&mut self.repo.graph, &touched_ids)?;
+                batch.push(patch.clone());
             }
-            let fid = self.repo.frontier_id();
-            self.repo
-                .frontier_snapshots
-                .insert(fid, self.repo.graph.clone());
-            self.repo.frontier_tips.insert(next, tips);
+            replay_frontier_batch_on_repo(&self.registry, &mut self.repo, &batch)?;
         }
         Ok(())
     }
@@ -3677,6 +3794,7 @@ impl KetWorkspaceServer {
                     "nodeCount": self.repo.graph.nodes.len(),
                     "nodes": nodes,
                     "pendingPatches": self.repo.pending_patches.iter().map(|p| &p.id).collect::<Vec<_>>(),
+                    "quarantinedPatches": self.quarantined_patches,
                     "activeSuperpositions": self.repo.active_superpositions,
                     "activeCausalConflicts": self.repo.active_causal_conflicts,
                     "logIntegrity": integrity,
@@ -3738,6 +3856,8 @@ impl KetWorkspaceServer {
                     .and_then(|s| self.resolve_symbol_alias(s));
                 let module = args["module"]
                     .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                     .map(String::from)
                     .or_else(|| {
                         target_node_id
@@ -3745,11 +3865,14 @@ impl KetWorkspaceServer {
                             .and_then(|id| self.repo.graph.get_node(id))
                             .map(|n| n.module.clone())
                     })
-                    .unwrap_or_else(|| "pricing".to_string());
+                    .ok_or_else(|| {
+                        "ket_check requires module or existing symbol/nodeId".to_string()
+                    })?;
                 let code = args["code"]
                     .as_str()
                     .ok_or_else(|| "ket_check requires code".to_string())?
                     .to_string();
+                let env = args["targetEnv"].as_str().unwrap_or("dev");
                 let lang = target_node_id
                     .as_deref()
                     .and_then(|id| self.repo.graph.get_node(id))
@@ -3771,7 +3894,7 @@ impl KetWorkspaceServer {
                         },
                     )?
                 };
-                let extra_witnesses = parse_witnesses_arg(args);
+                let extra_witnesses = parse_witnesses_arg(args)?;
                 let removed_witnesses: Vec<String> =
                     if let Some(arr) = args["removedWitnesses"].as_array() {
                         arr.iter()
@@ -3780,7 +3903,6 @@ impl KetWorkspaceServer {
                     } else {
                         Vec::new()
                     };
-                let env = args["targetEnv"].as_str().unwrap_or("dev");
                 let mut dry_patch = CausalPatch {
                     id: "__ket_check_dry_run__".to_string(),
                     author: actor_id.clone(),
@@ -3841,6 +3963,9 @@ impl KetWorkspaceServer {
                             "authDecision": dec,
                         }));
                     }
+                }
+                if !self.envs.environments.contains_key(env) {
+                    return Err(format!("Unknown environment: {env}"));
                 }
 
                 let mut dry_res = apply_patch_set(&self.repo.graph, std::slice::from_ref(&dry_patch));
@@ -3917,6 +4042,8 @@ impl KetWorkspaceServer {
 
                 let module = args["module"]
                     .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                     .map(String::from)
                     .or_else(|| {
                         target_node_id
@@ -4011,7 +4138,7 @@ impl KetWorkspaceServer {
                     parents,
                     assumes: bound.assumes,
                     mutates: bound.ops,
-                    witnesses: parse_witnesses_arg(args),
+                    witnesses: parse_witnesses_arg(args)?,
                     principal: Some(Principal {
                         actor_id: actor_id.clone(),
                         actor_type: if self.human_actors.contains(&actor_id) {
@@ -4078,6 +4205,9 @@ impl KetWorkspaceServer {
                         "decision": decision,
                     }));
                 }
+                if !self.envs.environments.contains_key(target_env) {
+                    return Err(format!("Unknown environment: {target_env}"));
+                }
 
                 if prepare_only {
                     patch.signature = None;
@@ -4143,14 +4273,12 @@ impl KetWorkspaceServer {
                 }
 
                 self.repo.submit_patch(patch);
-                let report = self.solve_repo()?;
-                let landed = report.advanced_patch_ids.contains(&patch_id);
-                self.commit_advanced_patches(
-                    &report,
+                let (report, quarantined) = self.solve_and_commit_repo(
                     "dev",
                     Some(patch_id.as_str()),
                     Some(target_env),
-                );
+                )?;
+                let landed = report.advanced_patch_ids.contains(&patch_id);
                 if !landed && !report.active_superpositions.is_empty() {
                     self.metrics.record("superposition_created", None, &patch_id);
                 }
@@ -4170,6 +4298,7 @@ impl KetWorkspaceServer {
                     "verification": verification,
                     "activeSuperpositions": report.active_superpositions,
                     "activeCausalConflicts": report.active_causal_conflicts,
+                    "quarantinedPatches": quarantined,
                 }))
             }
             "ket_solve" => {
@@ -4203,11 +4332,11 @@ impl KetWorkspaceServer {
                 } {
                     return Ok(prep);
                 }
-                let report = self.solve_repo()?;
-                self.commit_advanced_patches(&report, "dev", None, None);
+                let (report, quarantined) = self.solve_and_commit_repo("dev", None, None)?;
                 Ok(json!({
                     "ok": true,
                     "report": report,
+                    "quarantinedPatches": quarantined,
                 }))
             }
             "ket_resolve_superposition" | "ket_resolve" => {
@@ -4395,9 +4524,9 @@ impl KetWorkspaceServer {
                 }
                 policy.record_cert(self, &synth_id, "dev");
                 self.repo.submit_patch(synth_patch);
-                let report = self.solve_repo()?;
+                let (report, quarantined) =
+                    self.solve_and_commit_repo("dev", Some(synth_id.as_str()), Some("dev"))?;
                 let ok = report.advanced_patch_ids.contains(&synth_id);
-                self.commit_advanced_patches(&report, "dev", Some(synth_id.as_str()), Some("dev"));
                 if ok {
                     self.metrics.record("superposition_resolved", None, &synth_id);
                 }
@@ -4407,6 +4536,7 @@ impl KetWorkspaceServer {
                     "resolvedNodeId": if ok { Some(node_id) } else { None },
                     "frontier": report.new_frontier,
                     "remainingSuperpositions": report.active_superpositions.len(),
+                    "quarantinedPatches": quarantined,
                 }))
             }
             "ket_withdraw" => {
@@ -5207,11 +5337,45 @@ impl KetWorkspaceServer {
                 }
 
                 let mut rebuilt = KetRepo::new(self.genesis_graph.clone(), vec![]);
-                for entry in &self.log.entries {
-                    if self.excised_patch_ids.contains(&entry.patch.id) {
-                        continue;
+                let mut entries = self
+                    .log
+                    .entries
+                    .iter()
+                    .filter(|entry| !self.excised_patch_ids.contains(&entry.patch.id))
+                    .peekable();
+                let mut frontier_cursor = 1usize;
+                while entries.peek().is_some() {
+                    let mut batch = Vec::new();
+                    while frontier_cursor <= self.repo.frontier_index {
+                        let tips = self.repo.tip_patch_ids_at(&format!("F{frontier_cursor}"));
+                        frontier_cursor += 1;
+                        let surviving: Vec<&str> = tips
+                            .iter()
+                            .map(String::as_str)
+                            .filter(|pid| !self.excised_patch_ids.contains(*pid))
+                            .collect();
+                        if surviving.is_empty() {
+                            continue;
+                        }
+                        for pid in surviving {
+                            let entry = entries
+                                .next()
+                                .filter(|e| e.patch.id == pid)
+                                .ok_or_else(|| {
+                                    format!(
+                                        "Inconsistent frontier history while excising {bad_actor}"
+                                    )
+                                })?;
+                            batch.push(entry.patch.clone());
+                        }
+                        break;
                     }
-                    rebuilt.replay_committed_patch(entry.patch.clone())?;
+                    if batch.is_empty() {
+                        if let Some(entry) = entries.next() {
+                            batch.push(entry.patch.clone());
+                        }
+                    }
+                    replay_frontier_batch_on_repo(&self.registry, &mut rebuilt, &batch)?;
                 }
                 let remaining_pending: Vec<CausalPatch> = self
                     .repo
@@ -5230,7 +5394,13 @@ impl KetWorkspaceServer {
                 self.pending_certs.retain(|id, _| remaining_pending.iter().any(|p| &p.id == id));
                 self.pending_cosigner_certs.retain(|id, _| remaining_pending.iter().any(|p| &p.id == id));
                 rebuilt.pending_patches = remaining_pending;
+                let tip_ids = rebuilt.tip_patch_ids_at(&rebuilt.frontier_id());
+                rebuilt.active_causal_conflicts =
+                    rebuilt.graph.collect_stale_assumption_conflicts(&tip_ids);
                 self.repo = rebuilt;
+                if !self.migrations.nodes.is_empty() {
+                    self.migrations.sync_with_graph(&self.repo.graph);
+                }
 
                 self.envs.excise_patches(&self.excised_patch_ids);
                 self.read_tracking.remove(bad_actor);
@@ -5316,7 +5486,12 @@ impl KetWorkspaceServer {
             for entry in &self.log.entries[..=target_idx] {
                 let is_target = entry.patch.id == patch_id;
                 if include_all_excised || is_target || !self.excised_patch_ids.contains(&entry.patch.id) {
-                    failing.replay_committed_patch(entry.patch.clone()).ok()?;
+                    replay_frontier_batch_on_repo(
+                        &self.registry,
+                        &mut failing,
+                        std::slice::from_ref(&entry.patch),
+                    )
+                    .ok()?;
                 }
             }
             Some(failing.graph)
@@ -5486,6 +5661,9 @@ impl KetWorkspaceServer {
             };
 
         let target_env = args["targetEnv"].as_str().unwrap_or("dev");
+        if !self.envs.environments.contains_key(target_env) {
+            return Err(format!("Unknown environment: {target_env}"));
+        }
         let prepare_only = args["prepareOnly"].as_bool() == Some(true);
         let patch_id = format!("p_{}_{}", self.patch_counter + 1, actor_id);
         let mut patch = CausalPatch {
@@ -5582,17 +5760,28 @@ impl KetWorkspaceServer {
             return Ok(rejection);
         }
 
+        self.envs.validate_land_in_env(target_env, &patch)?;
+        let repo_before = self.repo.clone();
+        if let Err(err) = replay_frontier_batch_on_repo(
+            &self.registry,
+            &mut self.repo,
+            std::slice::from_ref(&patch),
+        ) {
+            self.repo = repo_before;
+            return Err(err);
+        }
+        if let Err(err) = self.envs.land_in_env(target_env, patch.clone()) {
+            self.repo = repo_before;
+            return Err(err);
+        }
         self.patch_counter += 1;
         self.remember_signer(&key);
         if let Some((cosigner_kp, _)) = cosigner_grant {
             self.remember_signer(&cosigner_kp);
         }
-        self.repo.replay_committed_patch(patch.clone())?;
-        self.log.stage(patch.clone());
+        self.log.stage(patch);
         self.finality
             .settle_with_reason(&patch_id, "Pinned counterexample regression witness");
-        self.envs.record_patch(patch.clone());
-        let _ = self.envs.land_in_env(target_env, patch);
         self.metrics.record("edit_collapsed", None, &patch_id);
 
         Ok(json!({
@@ -5774,7 +5963,7 @@ impl KetWorkspaceServer {
             ));
         }
         let note = args["note"].as_str().map(String::from);
-        let witnesses = parse_witnesses_arg(args);
+        let witnesses = parse_witnesses_arg(args)?;
         let target = json!({
             "nodeId": resolved_source,
             "passed": passed_override,
