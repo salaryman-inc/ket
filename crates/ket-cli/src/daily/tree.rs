@@ -259,5 +259,62 @@ pub(super) fn inspect(
             resolve::display(ws, s, diff)?;
         }
     }
+    for rec in ws.finality.records.values() {
+        match rec.state {
+            ket_core::FinalityState::Tentative => {
+                println!(
+                    "Finality {} [tentative]{}",
+                    rec.patch_id,
+                    rec.reason
+                        .as_deref()
+                        .map_or_default(|r| format!(": {r}"))
+                );
+            }
+            ket_core::FinalityState::RolledBack => {
+                println!(
+                    "Finality {} [rolled_back]: {}",
+                    rec.patch_id,
+                    rec.reason.as_deref().unwrap_or("behavioral probe failed")
+                );
+                if let Some(ref ce) = rec.counterexample {
+                    println!(
+                        "  Counterexample ({}, shrunk={}):{}",
+                        ce.runner_kind,
+                        ce.shrunk,
+                        ce.property_name
+                            .as_deref()
+                            .map_or_default(|p| format!(" {p}"))
+                    );
+                    if let Some(ref inv) = ce.invariant_violated {
+                        println!("    invariant: {inv}");
+                    }
+                    if let Some(ref input) = ce.minimal_input {
+                        println!("    input: {input}");
+                    }
+                    for step in &ce.steps {
+                        match &step.action {
+                            Some(act) => {
+                                println!("    step {} [{}]: {}", step.step, act, step.state);
+                            }
+                            None => println!("    step {}: {}", step.step, step.state),
+                        }
+                    }
+                    if let Some(ref seed) = ce.seed {
+                        println!("    seed: {seed}");
+                    }
+                    println!(
+                        "  Pin as Layer-1 regression: ket witness pin-counterexample {}",
+                        rec.patch_id
+                    );
+                }
+            }
+            ket_core::FinalityState::Excised => {
+                if let Some(ref reason) = rec.reason {
+                    println!("Finality {} [excised]: {reason}", rec.patch_id);
+                }
+            }
+            ket_core::FinalityState::Settled => {}
+        }
+    }
     Ok(())
 }

@@ -144,6 +144,8 @@ pub(super) enum Policy {
         allow_db_effects: Option<bool>,
         #[arg(long, alias = "require-human-approval", action = clap::ArgAction::Set)]
         require_approval: Option<bool>,
+        #[arg(long, value_delimiter = ',')]
+        protected_witnesses: Option<Vec<String>>,
         #[arg(long, action = clap::ArgAction::Set)]
         allow_protected_witness_edits: Option<bool>,
         #[arg(long, action = clap::ArgAction::Set)]
@@ -252,6 +254,7 @@ fn policy(ws: &mut KetWorkspaceServer, action: Policy) -> Result<(), String> {
             allow_network_effects,
             allow_db_effects,
             require_approval,
+            protected_witnesses,
             allow_protected_witness_edits,
             can_approve_effects,
             can_approve_protected_witnesses,
@@ -275,6 +278,9 @@ fn policy(ws: &mut KetWorkspaceServer, action: Policy) -> Result<(), String> {
                 }
                 if let Some(required) = require_approval {
                     *approval = required;
+                }
+                if let Some(protected) = protected_witnesses {
+                    policy.protected_witnesses = protected;
                 }
                 if let Some(v) = allow_protected_witness_edits {
                     policy.allow_protected_witness_edits = v;

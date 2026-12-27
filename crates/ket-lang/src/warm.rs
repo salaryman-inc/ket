@@ -1364,6 +1364,7 @@ impl RustWarmState {
                     passed: all_ok,
                     error: if all_ok { None } else { Some(err_msg.clone()) },
                     sandbox: Some(run_out.telemetry.clone()),
+                    counterexample: None,
                 });
             }
         } else {
@@ -1377,6 +1378,7 @@ impl RustWarmState {
                     passed: false,
                     error: Some(format!("Rust witness compile failed: {err}")),
                     sandbox: None,
+                    counterexample: None,
                 });
             }
         }
@@ -2653,7 +2655,7 @@ struct CachedWitnessOutcome {
 }
 
 enum WitnessSlot {
-    Hit(WitnessResult),
+    Hit(Box<WitnessResult>),
     Miss(usize, Option<VerificationCacheKey>),
 }
 
@@ -2715,7 +2717,7 @@ fn cached_witnesses_for_lang(
         };
         if let Some(CachedVerificationPayload::InlineWitness { result }) = cache.get(&key, tier) {
             hit_count += 1;
-            slots.push(WitnessSlot::Hit(result));
+            slots.push(WitnessSlot::Hit(Box::new(result)));
         } else {
             miss_count += 1;
             let idx = pending_witnesses.len();
@@ -2728,7 +2730,7 @@ fn cached_witnesses_for_lang(
         let results = slots
             .into_iter()
             .filter_map(|s| match s {
-                WitnessSlot::Hit(r) => Some(r),
+                WitnessSlot::Hit(r) => Some(*r),
                 WitnessSlot::Miss(_, _) => None,
             })
             .collect();
@@ -2746,7 +2748,7 @@ fn cached_witnesses_for_lang(
     let mut results = Vec::with_capacity(slots.len());
     for slot in slots {
         match slot {
-            WitnessSlot::Hit(r) => results.push(r),
+            WitnessSlot::Hit(r) => results.push(*r),
             WitnessSlot::Miss(idx, key_opt) => {
                 if let Some(res) = fresh_results.get(idx).cloned() {
                     if extra_errors.is_empty() {

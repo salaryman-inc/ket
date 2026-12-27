@@ -2,7 +2,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use fips204::ml_dsa_87;
 use fips204::traits::{SerDes, Signer, Verifier};
-use ket_core::{ActorId, CausalPatch, EdgeKind, LandingAuthorization, NodeId, PatchId};
+use ket_core::{ActorId, CausalPatch, EdgeKind, GraphOp, LandingAuthorization, NodeId, PatchId};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha512};
 use std::collections::{BTreeMap, BTreeSet};
@@ -410,6 +410,115 @@ impl AuthDecision {
     }
 }
 
+fn normalize_pattern_str(raw: &str) -> String {
+    let slash = raw.replace('\\', "/");
+    slash.strip_prefix("./").unwrap_or(&slash).to_string()
+}
+
+fn glob_match_bytes(pat: &[u8], text: &[u8], star_crosses_slash: bool) -> bool {
+    let plen = pat.len();
+    let tlen = text.len();
+    let mut dp = vec![vec![false; tlen + 1]; plen + 1];
+    dp[plen][tlen] = true;
+
+    for pi in (0..plen).rev() {
+        let is_double_star = pi + 1 < plen && pat[pi] == b'*' && pat[pi + 1] == b'*';
+        if is_double_star {
+            let after = if pi + 2 < plen && pat[pi + 2] == b'/' {
+                pi + 3
+            } else {
+                pi + 2
+            };
+            dp[pi][tlen] = dp[after][tlen];
+            for ti in (0..tlen).rev() {
+                dp[pi][ti] = dp[after][ti] || dp[pi][ti + 1];
+            }
+        } else if pat[pi] == b'*' {
+            dp[pi][tlen] = dp[pi + 1][tlen];
+            for ti in (0..tlen).rev() {
+                dp[pi][ti] =
+                    dp[pi + 1][ti] || ((star_crosses_slash || text[ti] != b'/') && dp[pi][ti + 1]);
+            }
+        } else {
+            for ti in (0..tlen).rev() {
+                if (pat[pi] == b'?' && text[ti] != b'/') || pat[pi] == text[ti] {
+                    dp[pi][ti] = dp[pi + 1][ti + 1];
+                }
+            }
+        }
+    }
+    dp[0][0]
+}
+
+/// Returns `true` if `candidate` matches any protected witness ID, spec file path, or glob pattern.
+pub fn matches_protected_witness(patterns: &[String], candidate: &str) -> bool {
+    let cand_norm = normalize_pattern_str(candidate);
+    let cand_suite_stripped = cand_norm.strip_prefix("suite:").unwrap_or(&cand_norm);
+    let cand_base = cand_suite_stripped
+        .rsplit('/')
+        .next()
+        .unwrap_or(cand_suite_stripped);
+
+    for raw_pat in patterns {
+        let pat_norm = normalize_pattern_str(raw_pat);
+        if pat_norm.is_empty() {
+            continue;
+        }
+        if pat_norm == "*" || pat_norm == "**" {
+            return true;
+        }
+        let pat_has_slash = pat_norm.contains('/');
+        if glob_match_bytes(pat_norm.as_bytes(), cand_norm.as_bytes(), false)
+            || glob_match_bytes(pat_norm.as_bytes(), cand_suite_stripped.as_bytes(), false)
+        {
+            return true;
+        }
+        if !pat_has_slash && glob_match_bytes(pat_norm.as_bytes(), cand_base.as_bytes(), true) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Return the first protected witness ID or spec file touched by `patch`, if any.
+pub fn first_protected_witness_violation(
+    patterns: &[String],
+    patch: &CausalPatch,
+    touched_targets: &[String],
+) -> Option<String> {
+    if patterns.is_empty() {
+        return None;
+    }
+    for w in &patch.removed_witnesses {
+        if matches_protected_witness(patterns, w) {
+            return Some(w.clone());
+        }
+    }
+    for w in &patch.witnesses {
+        if matches_protected_witness(patterns, &w.id) {
+            return Some(w.id.clone());
+        }
+    }
+    for target in touched_targets {
+        if matches_protected_witness(patterns, target) {
+            return Some(target.clone());
+        }
+    }
+    for op in &patch.mutates {
+        if let GraphOp::AddNode { node } = op {
+            if let Some(ref fp) = node.file_path {
+                if matches_protected_witness(patterns, fp) {
+                    return Some(fp.clone());
+                }
+            }
+            if matches_protected_witness(patterns, &node.name) {
+                return Some(node.name.clone());
+            }
+        }
+    }
+    None
+}
+
 fn node_allowed(policy: &CapabilityPolicy, node_id: &str) -> bool {
     policy
         .allowed_nodes
@@ -418,6 +527,17 @@ fn node_allowed(policy: &CapabilityPolicy, node_id: &str) -> bool {
 }
 
 pub fn authorize_patch(policy: &CapabilityPolicy, patch: &CausalPatch) -> AuthDecision {
+    authorize_patch_with_context(policy, patch, &[], &[])
+}
+
+/// Authorize a patch against `policy`, additionally enforcing `extra_protected_patterns`
+/// (such as configured model-checking/property spec files) against `touched_targets`.
+pub fn authorize_patch_with_context(
+    policy: &CapabilityPolicy,
+    patch: &CausalPatch,
+    extra_protected_patterns: &[String],
+    touched_targets: &[String],
+) -> AuthDecision {
     for op in &patch.mutates {
         let target = op.target_node_id();
         if !node_allowed(policy, target) {
@@ -448,12 +568,12 @@ pub fn authorize_patch(policy: &CapabilityPolicy, patch: &CausalPatch) -> AuthDe
     }
 
     if !policy.allow_protected_witness_edits && !patch.co_signed {
-        for w in &patch.removed_witnesses {
-            if policy.protected_witnesses.contains(w) {
-                return AuthDecision::DeniedProtectedWitness {
-                    witness_id: w.clone(),
-                };
-            }
+        let mut combined_patterns = policy.protected_witnesses.clone();
+        combined_patterns.extend(extra_protected_patterns.iter().cloned());
+        if let Some(witness_id) =
+            first_protected_witness_violation(&combined_patterns, patch, touched_targets)
+        {
+            return AuthDecision::DeniedProtectedWitness { witness_id };
         }
     }
 
@@ -470,6 +590,33 @@ pub fn authorize_cosigner(
     patch: &CausalPatch,
     target_env: &str,
     env_requires_approval: bool,
+) -> Result<(), String> {
+    authorize_cosigner_with_context(
+        author_policy,
+        author_requires_approval,
+        cosigner_id,
+        cosigner_policy,
+        patch,
+        target_env,
+        env_requires_approval,
+        &[],
+        &[],
+    )
+}
+
+/// Context-aware co-signer authorization verifying separation of duties (`cosigner_id != author`)
+/// and matching capabilities across escalated effects, protected witnesses, and model/property specs.
+#[allow(clippy::too_many_arguments)]
+pub fn authorize_cosigner_with_context(
+    author_policy: &CapabilityPolicy,
+    author_requires_approval: bool,
+    cosigner_id: &str,
+    cosigner_policy: &CapabilityPolicy,
+    patch: &CausalPatch,
+    target_env: &str,
+    env_requires_approval: bool,
+    extra_protected_patterns: &[String],
+    touched_targets: &[String],
 ) -> Result<(), String> {
     if cosigner_id == patch.author {
         return Err("Actor cannot self-cosign its own patch".to_string());
@@ -499,12 +646,11 @@ pub fn authorize_cosigner(
         ));
     }
 
-    let drops_protected = !author_policy.allow_protected_witness_edits
-        && patch
-            .removed_witnesses
-            .iter()
-            .any(|w| author_policy.protected_witnesses.contains(w));
-    if drops_protected && !cosigner_policy.can_approve_protected_witnesses {
+    let mut combined_patterns = author_policy.protected_witnesses.clone();
+    combined_patterns.extend(extra_protected_patterns.iter().cloned());
+    let touches_protected = !author_policy.allow_protected_witness_edits
+        && first_protected_witness_violation(&combined_patterns, patch, touched_targets).is_some();
+    if touches_protected && !cosigner_policy.can_approve_protected_witnesses {
         return Err(format!(
             "Co-signer {cosigner_id} lacks protected witness approval capability (canApproveProtectedWitnesses)"
         ));
@@ -518,7 +664,7 @@ pub fn authorize_cosigner(
 
     if author_requires_approval
         && !needs_effect_approval
-        && !drops_protected
+        && !touches_protected
         && !env_requires_approval
         && !cosigner_policy.has_any_approval_capability(target_env)
     {
@@ -528,7 +674,7 @@ pub fn authorize_cosigner(
     }
 
     if !needs_effect_approval
-        && !drops_protected
+        && !touches_protected
         && !env_requires_approval
         && !author_requires_approval
         && !cosigner_policy.has_any_approval_capability(target_env)
@@ -1909,5 +2055,103 @@ mod tests {
         assert_eq!(a1.leaf_index, 1);
         assert!(verify_lms_release_attestation(&lms1.public, &a0));
         assert!(verify_lms_release_attestation(&lms1.public, &a1));
+    }
+
+    #[test]
+    fn protected_witness_patterns_match_globs_spec_files_and_witness_ids() {
+        let patterns = vec![
+            "specs/**/*.qnt".to_string(),
+            "*.tla".to_string(),
+            "pinned:*".to_string(),
+            "w_order_inv".to_string(),
+        ];
+        assert!(matches_protected_witness(&patterns, "specs/order.qnt"));
+        assert!(matches_protected_witness(&patterns, "specs/sub/ledger.qnt"));
+        assert!(matches_protected_witness(&patterns, "models/Order.tla"));
+        assert!(matches_protected_witness(&patterns, "Order.tla"));
+        assert!(matches_protected_witness(&patterns, "pinned:p_1_alice"));
+        assert!(matches_protected_witness(&patterns, "w_order_inv"));
+        assert!(matches_protected_witness(&patterns, "suite:specs/order.qnt"));
+        assert!(!matches_protected_witness(&patterns, "src/pricing.py"));
+        assert!(!matches_protected_witness(&patterns, "specs/readme.md"));
+
+        let coder_policy = CapabilityPolicy {
+            protected_witnesses: patterns,
+            ..CapabilityPolicy::default()
+        };
+        let mut edit_spec = CausalPatch {
+            id: "p_spec".to_string(),
+            author: "coder".to_string(),
+            intent: "weaken model".to_string(),
+            goal_id: None,
+            base_frontier: "F0".to_string(),
+            parents: vec![],
+            assumes: vec![],
+            mutates: vec![],
+            witnesses: vec![],
+            principal: None,
+            signature: None,
+            read_deps: vec![],
+            removed_witnesses: vec![],
+            co_signed: false,
+            authorization: None,
+        };
+        let touched = vec!["specs/order.qnt".to_string()];
+        assert!(matches!(
+            authorize_patch_with_context(&coder_policy, &edit_spec, &[], &touched),
+            AuthDecision::DeniedProtectedWitness { ref witness_id } if witness_id == "specs/order.qnt"
+        ));
+
+        let non_verifier = CapabilityPolicy {
+            can_approve_effects: true,
+            ..CapabilityPolicy::default()
+        };
+        assert!(authorize_cosigner_with_context(
+            &coder_policy,
+            false,
+            "sec-bot",
+            &non_verifier,
+            &edit_spec,
+            "dev",
+            false,
+            &[],
+            &touched
+        )
+        .is_err());
+
+        let verifier = CapabilityPolicy {
+            can_approve_protected_witnesses: true,
+            ..CapabilityPolicy::default()
+        };
+        assert!(authorize_cosigner_with_context(
+            &coder_policy,
+            false,
+            "coder",
+            &verifier,
+            &edit_spec,
+            "dev",
+            false,
+            &[],
+            &touched
+        )
+        .is_err());
+        assert!(authorize_cosigner_with_context(
+            &coder_policy,
+            false,
+            "verifier-bot",
+            &verifier,
+            &edit_spec,
+            "dev",
+            false,
+            &[],
+            &touched
+        )
+        .is_ok());
+
+        edit_spec.co_signed = true;
+        assert_eq!(
+            authorize_patch_with_context(&coder_policy, &edit_spec, &[], &touched),
+            AuthDecision::Allowed
+        );
     }
 }

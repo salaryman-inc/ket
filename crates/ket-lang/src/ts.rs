@@ -1421,6 +1421,7 @@ pub(crate) fn run_ts_witnesses_for_files(
                     passed,
                     error: err,
                     sandbox: Some(out.telemetry),
+                    counterexample: None,
                 });
             }
             Err(e) => {
@@ -1430,6 +1431,7 @@ pub(crate) fn run_ts_witnesses_for_files(
                     passed: false,
                     error: Some(format!("Node.js runtime unavailable (fail-closed): {e}")),
                     sandbox: None,
+                    counterexample: None,
                 });
             }
         }

@@ -96,6 +96,7 @@ fn attach_counting_verifier(ws: &mut KetWorkspaceServer) -> Arc<AtomicUsize> {
                             passed,
                             error: (!passed).then(|| format!("Witness {} failed", w.id)),
                             sandbox: None,
+                            counterexample: None,
                         }
                     })
                     .collect()

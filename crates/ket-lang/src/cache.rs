@@ -1831,6 +1831,7 @@ mod tests {
                     passed: false,
                     error: Some("Witness timed out after 10000ms".into()),
                     sandbox: None,
+                    counterexample: None,
                 },
             },
         );
@@ -1859,6 +1860,7 @@ mod tests {
                         violations: vec![],
                         detail: None,
                     }),
+                    counterexample: None,
                 },
             },
         );
@@ -1877,6 +1879,7 @@ mod tests {
                     passed: false,
                     error: Some("AssertionError: expected 42".into()),
                     sandbox: None,
+                    counterexample: None,
                 },
             },
         );

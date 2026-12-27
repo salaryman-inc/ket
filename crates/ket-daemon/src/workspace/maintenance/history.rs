@@ -1,7 +1,7 @@
 use super::{KetWorkspaceServer, KeyRegistry, PatchLogStore, Result, WorkspaceState};
 use crate::FrontierCheckpoint;
 use ket_core::{
-    apply_patch_set, CausalPatch, EnvironmentManager, FinalityState, GraphOp, SemanticGraph,
+    apply_patch_set, CausalPatch, EnvironmentManager, GraphOp, SemanticGraph,
 };
 use ket_crypto::verify_patch_signature;
 use std::collections::{BTreeMap, BTreeSet};
@@ -155,7 +155,7 @@ fn check_state(
         for (id, record) in &finality.records {
             if id != &record.patch_id
                 || !committed.contains(id)
-                || (record.state == FinalityState::Excised) != excised.contains(id)
+                || record.state.is_removed() != excised.contains(id)
             {
                 return Err(format!("Inconsistent finality for {id}"));
             }

@@ -5,6 +5,7 @@ mod files;
 pub use assets::{asset_bytes, asset_node, binary_asset_digest};
 pub use files::{project_files, ProjectIgnores};
 pub mod plugin;
+pub mod probes;
 pub mod python;
 pub(crate) mod py_scope;
 pub mod registry;
@@ -29,6 +30,11 @@ pub use contracts::{
 };
 pub use plugin::{
     ExternalPluginAdapter, ExternalPluginCapabilities, PLUGIN_PROTOCOL_VERSION,
+};
+pub use probes::{
+    build_pinned_regression_witness, execute_behavioral_probe, format_counterexample_summary,
+    parse_counterexample, resolve_probe_target_nodes, BehavioralProbeConfig, ProbeFailure,
+    ProbeRunnerKind,
 };
 pub use python::PythonLanguageAdapter;
 pub use registry::{

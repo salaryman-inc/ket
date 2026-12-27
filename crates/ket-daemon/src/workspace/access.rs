@@ -1,9 +1,10 @@
 //! Repository trust, authority and certificate constraints.
 use super::KetWorkspaceServer;
-use ket_core::{CausalPatch, GraphOp};
+use ket_core::{CausalPatch, GraphOp, NodeKind};
 use ket_crypto::{
-    allows_pattern, authorize_patch, sign_cert, verify_cert_attenuation, verify_signed_cert_offline,
-    ActorKeyPair, AuthDecision, CapabilityPolicy, CertDecision, CertScope, ShortLivedCert,
+    allows_pattern, authorize_patch_with_context, sign_cert, verify_cert_attenuation,
+    verify_signed_cert_offline, ActorKeyPair, AuthDecision, CapabilityPolicy, CertDecision,
+    CertScope, ShortLivedCert,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -131,6 +132,39 @@ impl EffectivePolicy {
 }
 
 impl KetWorkspaceServer {
+    pub(super) fn protected_spec_patterns(&self) -> Vec<String> {
+        self.tests.configured_spec_files()
+    }
+
+    pub(super) fn patch_touched_witness_targets(&self, patch: &CausalPatch) -> Vec<String> {
+        let mut out = BTreeSet::new();
+        for op in &patch.mutates {
+            let target_id = op.target_node_id();
+            out.insert(target_id.to_string());
+            if let GraphOp::AddNode { node } = op {
+                if let Some(ref fp) = node.file_path {
+                    out.insert(fp.clone());
+                    out.insert(format!("suite:{fp}"));
+                }
+                if node.kind == NodeKind::Asset {
+                    out.insert(node.name.clone());
+                    out.insert(format!("suite:{}", node.name));
+                }
+            }
+            if let Some(node) = self.repo.graph.get_node(target_id) {
+                if let Some(ref fp) = node.file_path {
+                    out.insert(fp.clone());
+                    out.insert(format!("suite:{fp}"));
+                }
+                if node.kind == NodeKind::Asset {
+                    out.insert(node.name.clone());
+                    out.insert(format!("suite:{}", node.name));
+                }
+            }
+        }
+        out.into_iter().collect()
+    }
+
     pub(super) fn authorize_local(
         &self,
         policy: &CapabilityPolicy,
@@ -139,7 +173,9 @@ impl KetWorkspaceServer {
         if self.access.require_approval.contains(&patch.author) && !patch.co_signed {
             return deny("approval_required");
         }
-        authorize_patch(policy, patch)
+        let extra_protected = self.protected_spec_patterns();
+        let touched = self.patch_touched_witness_targets(patch);
+        authorize_patch_with_context(policy, patch, &extra_protected, &touched)
     }
 
     pub fn actor_role(&self, id: &str) -> ActorRole {

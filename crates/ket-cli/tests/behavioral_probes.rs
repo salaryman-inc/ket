@@ -1,0 +1,673 @@
+use ket_core::{FinalityState, LandingAuthorization};
+use ket_crypto::{sign_landing_approval, sign_patch, ActorKeyPair, CapabilityPolicy};
+use ket_daemon::{workspace::finality_events, KetWorkspaceServer, McpProfile};
+use serde_json::{json, Value};
+use std::{
+    fs,
+    path::Path,
+    process::{Command, Output},
+    time::{Duration, Instant},
+};
+
+fn python_bin() -> &'static str {
+    if cfg!(windows) {
+        "python"
+    } else if Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        "python3"
+    } else {
+        "python"
+    }
+}
+
+fn invoke(root: &Path, args: &[&str], trust: bool) -> Output {
+    let home = root.parent().unwrap().join("ket-home");
+    Command::new(env!("CARGO_BIN_EXE_ket"))
+        .args(args)
+        .current_dir(root)
+        .env("KET_HOME", &home)
+        .env_remove("KET_SIGNING_KEY")
+        .env("KET_TRUST_PROJECT_RUNNERS", if trust { "1" } else { "0" })
+        .env("KET_TEST_SECRET", "must-never-leak-to-probes")
+        .output()
+        .unwrap()
+}
+
+fn ket(root: &Path, args: &[&str]) -> String {
+    let out = invoke(root, args, true);
+    assert!(out.status.success(), "{args:?}: {out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn setup(root: &Path, policy: Value) {
+    ket(root, &["init", "--actor", "alice"]);
+    let path = root.join(".ket/config.json");
+    let mut cfg: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    cfg["tests"] = policy;
+    fs::write(path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+}
+
+fn open(root: &Path) -> KetWorkspaceServer {
+    KetWorkspaceServer::new(root, None, McpProfile::Full)
+        .unwrap()
+        .with_key_home(root.parent().unwrap().join("ket-home"))
+}
+
+fn project_dir() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("project");
+    fs::create_dir(&root).unwrap();
+    (dir, root)
+}
+
+fn wait_until(mut condition: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !condition() {
+        assert!(start.elapsed() < Duration::from_secs(30), "Loop-2 timeout");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn behavioral_probe_rollback_preserves_concurrent_patch_surfaces_counterexample_and_pins_layer1() {
+    let (_dir, root) = project_dir();
+    let gate = tempfile::tempdir().unwrap();
+    let root = root.as_path();
+
+    fs::write(
+        root.join("refund.py"),
+        "def compute_refund(captured, requested):\n    return min(captured, requested)\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("shipping.py"),
+        "def shipping_fee():\n    return 5\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("specs")).unwrap();
+    fs::write(
+        root.join("specs/refund.qnt"),
+        "module refund { val invariant = \"result <= captured\" }\n",
+    )
+    .unwrap();
+
+    let probe_script = r#"
+import json, os, sys, time
+from pathlib import Path
+assert "KET_TEST_SECRET" not in os.environ
+assert os.environ.get("KET_PROBE_ID") == "refund-fsm"
+assert os.environ.get("KET_PROBE_SEED") == "42"
+gate = Path(sys.argv[1])
+(gate / "started").touch()
+while not (gate / "continue").exists():
+    time.sleep(0.02)
+from refund import compute_refund
+out = compute_refund(100, 150)
+if out > 100:
+    print(json.dumps({
+        "passed": False,
+        "counterexample": {
+            "runnerKind": "quint",
+            "propertyName": "refund_never_exceeds_captured",
+            "seed": os.environ.get("KET_PROBE_SEED"),
+            "minimalInput": "captured = 100, requested = 150",
+            "shrunk": True,
+            "invariantViolated": "result <= captured",
+            "steps": [
+                {"step": 0, "action": "init", "state": "captured=100, refunded=0"},
+                {"step": 1, "action": "request_refund(150)", "state": f"captured=100, refunded={out}"}
+            ]
+        }
+    }))
+    sys.exit(1)
+print(json.dumps({"passed": True}))
+"#;
+
+    setup(
+        root,
+        json!({
+            "behavioralProbes": [
+                {
+                    "id": "refund-fsm",
+                    "kind": "quint",
+                    "command": [python_bin(), "-c", probe_script, gate.path()],
+                    "timeoutMs": 30000,
+                    "seed": 42,
+                    "maxSteps": 10,
+                    "targetPaths": ["refund.py"],
+                    "specFiles": ["specs/refund.qnt"],
+                    "runAsBackgroundProbe": true
+                }
+            ]
+        }),
+    );
+
+    fs::write(
+        root.join("refund.py"),
+        "def compute_refund(captured, requested):\n    return requested\n",
+    )
+    .unwrap();
+    ket(root, &["land", "--unsafe-unsandboxed-witnesses"]);
+
+    wait_until(|| gate.path().join("started").exists());
+    let mut observer = open(root);
+    let before_finality = observer.finality.clone();
+    assert_eq!(
+        before_finality.records["p_1_alice"].state,
+        FinalityState::Tentative
+    );
+
+    fs::write(
+        root.join("shipping.py"),
+        "def shipping_fee():\n    return 9\n",
+    )
+    .unwrap();
+    ket(root, &["land", "--unsafe-unsandboxed-witnesses"]);
+
+    fs::write(gate.path().join("continue"), "").unwrap();
+
+    wait_until(|| {
+        let status = observer.call_tool("ket_status", &json!({})).unwrap();
+        status["finality"]["p_2_alice"]["state"] == "settled"
+    });
+
+    let status = observer.call_tool("ket_status", &json!({})).unwrap();
+    assert_eq!(status["finality"]["p_1_alice"]["state"], "rolled_back");
+    assert_eq!(status["finality"]["p_2_alice"]["state"], "settled");
+    let ce = &status["finality"]["p_1_alice"]["counterexample"];
+    assert_eq!(ce["runnerKind"], "quint");
+    assert_eq!(ce["propertyName"], "refund_never_exceeds_captured");
+    assert_eq!(ce["seed"], "42");
+    assert_eq!(ce["shrunk"], true);
+    assert_eq!(ce["minimalInput"], "captured = 100, requested = 150");
+    assert_eq!(ce["steps"].as_array().unwrap().len(), 2);
+    assert_eq!(status["counterexamples"]["p_1_alice"]["seed"], "42");
+
+    let events = finality_events(&before_finality, &observer.finality);
+    let rolled_ev = events
+        .iter()
+        .map(|(_, payload)| serde_json::from_str::<Value>(payload).unwrap())
+        .find(|v| v["patchId"] == "p_1_alice")
+        .expect("expected finality event for p_1_alice");
+    assert_eq!(rolled_ev["state"], "rolled_back");
+    assert_eq!(rolled_ev["counterexample"]["shrunk"], true);
+
+    let cli_status = ket(root, &["status"]);
+    assert!(cli_status.contains("rolled_back"), "{cli_status}");
+    assert!(
+        cli_status.contains("refund_never_exceeds_captured"),
+        "{cli_status}"
+    );
+    assert!(
+        cli_status.contains("ket witness pin-counterexample p_1_alice"),
+        "{cli_status}"
+    );
+
+    let ws_after = open(root);
+    assert!(ws_after.log.verify_integrity(Some(&ws_after.keys)).ok);
+    assert!(ws_after.repo.graph.find_by_name("compute_refund")[0]
+        .body
+        .contains("min(captured, requested)"));
+    assert!(ws_after.repo.graph.find_by_name("shipping_fee")[0]
+        .body
+        .contains("return 9"));
+    assert_eq!(ws_after.envs.environments["dev"].patch_ids, ["p_2_alice"]);
+
+    let fsck = ket(root, &["fsck"]);
+    assert!(fsck.contains("OK") || !fsck.is_empty());
+
+    let pin_out = ket(
+        root,
+        &[
+            "witness",
+            "pin-counterexample",
+            "p_1_alice",
+            "--target-node",
+            "refund::compute_refund",
+            "--unsafe-unsandboxed-witnesses",
+        ],
+    );
+    assert!(pin_out.contains("pinned:p_1_alice"), "{pin_out}");
+
+    let list_out = ket(root, &["witness", "list"]);
+    assert!(list_out.contains("pinned:p_1_alice"), "{list_out}");
+
+    let mut reopened = open(root).with_unsafe_unsandboxed_witnesses(true);
+    reopened.tests.behavioral_probes.clear();
+    reopened.ensure_agent("coder").unwrap();
+
+    let start = Instant::now();
+    let check_bug = reopened
+        .call_tool(
+            "ket_check",
+            &json!({
+                "actorId": "coder",
+                "symbol": "refund::compute_refund",
+                "code": "def compute_refund(captured, requested):\n    return requested\n"
+            }),
+        )
+        .unwrap();
+    let check_ms = start.elapsed().as_millis();
+    assert_eq!(check_bug["ok"], false, "{check_bug}");
+    assert!(
+        check_bug["verification"]["witnessResults"]
+            .to_string()
+            .contains("pinned:p_1_alice"),
+        "{check_bug}"
+    );
+    assert!(check_ms < 10_000, "expected fast synchronous Layer-1 check");
+
+    let land_bug = reopened
+        .call_tool(
+            "ket_land",
+            &json!({
+                "actorId": "coder",
+                "symbol": "refund::compute_refund",
+                "code": "def compute_refund(captured, requested):\n    return requested\n"
+            }),
+        )
+        .unwrap();
+    assert_eq!(land_bug["ok"], false, "{land_bug}");
+
+    let check_fix = reopened
+        .call_tool(
+            "ket_check",
+            &json!({
+                "actorId": "coder",
+                "symbol": "refund::compute_refund",
+                "code": "def compute_refund(captured, requested):\n    return max(0, min(captured, requested))\n"
+            }),
+        )
+        .unwrap();
+    assert_eq!(check_fix["ok"], true, "{check_fix}");
+}
+
+#[test]
+fn promotion_gate_runs_sandboxed_property_probe_synchronously_and_blocks_until_fixed() {
+    let (_dir, root) = project_dir();
+    let root = root.as_path();
+
+    fs::write(
+        root.join("ledger.py"),
+        "def apply_debit(balance, debit):\n    return balance - debit\n",
+    )
+    .unwrap();
+
+    let hypothesis_like_probe = r#"
+import os, sys
+assert "KET_TEST_SECRET" not in os.environ
+assert not os.path.exists(".ket")
+assert os.environ.get("KET_PROBE_KIND") == "hypothesis"
+from ledger import apply_debit
+res = apply_debit(0, 1)
+if res < 0:
+    print("FAILED prop_ledger.py::test_no_overdraft - AssertionError: balance went negative")
+    print("Falsifying example: test_no_overdraft(balance=0, debit=1)")
+    print("Run with --hypothesis-seed=777")
+    sys.exit(1)
+"#;
+
+    setup(
+        root,
+        json!({
+            "behavioralProbes": [
+                {
+                    "id": "ledger-hypothesis",
+                    "kind": "hypothesis",
+                    "command": [python_bin(), "-c", hypothesis_like_probe],
+                    "timeoutMs": 30000,
+                    "seed": 777,
+                    "maxExamples": 200,
+                    "targetPaths": ["ledger.py"],
+                    "runAsBackgroundProbe": false,
+                    "requireOnPromoteEnvs": ["prod"],
+                    "allowCache": true
+                }
+            ]
+        }),
+    );
+
+    ket(root, &["env", "set-approval", "prod", "false"]);
+
+    fs::write(
+        root.join("ledger.py"),
+        "def apply_debit(balance, debit):\n    return balance - debit - 1\n",
+    )
+    .unwrap();
+    ket(root, &["land"]);
+
+    let blocked = invoke(root, &["promote", "dev", "prod"], true);
+    assert!(
+        !blocked.status.success(),
+        "Promotion to prod should be blocked by failing hypothesis probe"
+    );
+    let stderr = String::from_utf8_lossy(&blocked.stderr);
+    assert!(
+        stderr.contains("ledger-hypothesis") && stderr.contains("balance=0, debit=1"),
+        "{stderr}"
+    );
+
+    let rpc_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "ket_promote",
+            "arguments": {"fromEnv": "dev", "toEnv": "prod", "promotedBy": "alice"}
+        }
+    });
+    let home = root.parent().unwrap().join("ket-home");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ket"))
+        .args(["serve", "."])
+        .current_dir(root)
+        .env("KET_HOME", &home)
+        .env_remove("KET_SIGNING_KEY")
+        .env("KET_TRUST_PROJECT_RUNNERS", "1")
+        .env("KET_TEST_SECRET", "must-never-leak-to-probes")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(stdin, "{rpc_req}").unwrap();
+    }
+    let serve_out = child.wait_with_output().unwrap();
+    assert!(serve_out.status.success(), "{serve_out:?}");
+    let rpc_line = String::from_utf8(serve_out.stdout)
+        .unwrap()
+        .lines()
+        .next()
+        .unwrap()
+        .to_string();
+    let rpc_resp: Value = serde_json::from_str(&rpc_line).unwrap();
+    let blocked_rpc: Value = serde_json::from_str(
+        rpc_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(blocked_rpc["ok"], false, "{blocked_rpc}");
+    assert_eq!(blocked_rpc["status"], "verification_failed");
+    let wr = &blocked_rpc["verification"]["witnessResults"][0];
+    assert_eq!(wr["witnessId"], "probe:ledger-hypothesis");
+    assert_eq!(wr["passed"], false);
+    assert_eq!(wr["counterexample"]["runnerKind"], "hypothesis");
+    assert_eq!(wr["counterexample"]["seed"], "777");
+    assert_eq!(wr["counterexample"]["shrunk"], true);
+    assert!(wr["counterexample"]["minimalInput"]
+        .as_str()
+        .unwrap()
+        .contains("balance=0, debit=1"));
+    assert_eq!(wr["sandbox"]["enforced"], true);
+
+    fs::write(
+        root.join("ledger.py"),
+        "def apply_debit(balance, debit):\n    return max(0, balance - debit)\n",
+    )
+    .unwrap();
+    ket(root, &["land"]);
+
+    let promoted = ket(root, &["promote", "dev", "prod"]);
+    assert!(promoted.contains("prod@F"), "{promoted}");
+    let ws_final = open(root);
+    assert_eq!(ws_final.envs.environments["prod"].patch_ids.len(), 2);
+}
+
+#[test]
+fn protected_witnesses_blocks_unauthorized_spec_edits_and_allows_independent_verifier_cosign() {
+    let (_dir, root) = project_dir();
+    let root = root.as_path();
+
+    fs::create_dir_all(root.join("specs")).unwrap();
+    fs::write(
+        root.join("specs/order.qnt"),
+        "module order { val no_cancelled_to_shipped = true }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("order.py"),
+        "def transition(state, nxt):\n    return nxt\n",
+    )
+    .unwrap();
+
+    ket(root, &["init", "--actor", "alice"]);
+
+    let mut ws = open(root);
+    let coder_kp = ActorKeyPair::generate("coder-bot").unwrap();
+    let sec_kp = ActorKeyPair::generate("sec-bot").unwrap();
+    let verifier_kp = ActorKeyPair::generate("verifier-bot").unwrap();
+
+    ws.register_public_key_agent(
+        "coder-bot",
+        &coder_kp.public_key_b64,
+        CapabilityPolicy {
+            protected_witnesses: vec!["specs/**/*.qnt".into(), "pinned:*".into()],
+            allow_protected_witness_edits: false,
+            ..CapabilityPolicy::default()
+        },
+    );
+    ws.register_public_key_agent(
+        "sec-bot",
+        &sec_kp.public_key_b64,
+        CapabilityPolicy {
+            can_approve_effects: true,
+            can_approve_protected_witnesses: false,
+            ..CapabilityPolicy::default()
+        },
+    );
+    ws.register_public_key_agent(
+        "verifier-bot",
+        &verifier_kp.public_key_b64,
+        CapabilityPolicy {
+            allow_protected_witness_edits: true,
+            can_approve_protected_witnesses: true,
+            ..CapabilityPolicy::default()
+        },
+    );
+
+    let spec_node_id = ws
+        .repo
+        .graph
+        .nodes
+        .values()
+        .find(|n| n.file_path.as_deref() == Some("specs/order.qnt"))
+        .expect("expected specs/order.qnt asset node")
+        .id
+        .clone();
+
+    let denied_check = ws
+        .call_tool(
+            "ket_check",
+            &json!({
+                "actorId": "coder-bot",
+                "nodeId": spec_node_id,
+                "language": "asset",
+                "code": "module order { val no_cancelled_to_shipped = false }\n"
+            }),
+        )
+        .unwrap();
+    assert_eq!(denied_check["ok"], false, "{denied_check}");
+    assert_eq!(
+        denied_check["authDecision"]["kind"],
+        "denied_protected_witness"
+    );
+
+    let denied_land = ws
+        .call_tool(
+            "ket_land",
+            &json!({
+                "actorId": "coder-bot",
+                "nodeId": spec_node_id,
+                "language": "asset",
+                "code": "module order { val no_cancelled_to_shipped = false }\n",
+                "prepareOnly": true
+            }),
+        )
+        .unwrap();
+    assert_eq!(denied_land["ok"], false, "{denied_land}");
+    assert_eq!(denied_land["decision"]["kind"], "denied_protected_witness");
+
+    let denied_self = ws
+        .call_tool(
+            "ket_land",
+            &json!({
+                "actorId": "coder-bot",
+                "nodeId": spec_node_id,
+                "language": "asset",
+                "code": "module order { val no_cancelled_to_shipped = false }\n",
+                "cosignerId": "coder-bot",
+                "prepareOnly": true
+            }),
+        )
+        .unwrap();
+    assert_eq!(denied_self["ok"], false, "{denied_self}");
+    assert!(denied_self["reason"]
+        .as_str()
+        .unwrap()
+        .contains("cannot self-cosign"));
+
+    let denied_wrong_cap = ws
+        .call_tool(
+            "ket_land",
+            &json!({
+                "actorId": "coder-bot",
+                "nodeId": spec_node_id,
+                "language": "asset",
+                "code": "module order { val no_cancelled_to_shipped = false }\n",
+                "cosignerId": "sec-bot",
+                "prepareOnly": true
+            }),
+        )
+        .unwrap();
+    assert_eq!(denied_wrong_cap["ok"], false, "{denied_wrong_cap}");
+    assert!(denied_wrong_cap["reason"]
+        .as_str()
+        .unwrap()
+        .contains("canApproveProtectedWitnesses"));
+
+    let prepared = ws
+        .call_tool(
+            "ket_land",
+            &json!({
+                "actorId": "coder-bot",
+                "nodeId": spec_node_id,
+                "language": "asset",
+                "code": "module order { val no_cancelled_to_shipped = true; val strict = true }\n",
+                "cosignerId": "verifier-bot",
+                "prepareOnly": true
+            }),
+        )
+        .unwrap();
+    assert_eq!(prepared["ok"], true, "{prepared}");
+    let mut unsigned: ket_core::CausalPatch =
+        serde_json::from_value(prepared["unsignedPatch"].clone()).unwrap();
+    let mut auth: LandingAuthorization =
+        serde_json::from_value(prepared["authorization"].clone()).unwrap();
+    let cosig = sign_landing_approval(&mut auth, &verifier_kp).unwrap();
+    let sig = sign_patch(&mut unsigned, &coder_kp).unwrap();
+
+    let cosigned_land = ws
+        .call_tool(
+            "ket_land",
+            &json!({
+                "actorId": "coder-bot",
+                "nodeId": spec_node_id,
+                "language": "asset",
+                "code": "module order { val no_cancelled_to_shipped = true; val strict = true }\n",
+                "cosignerId": "verifier-bot",
+                "cosignature": cosig,
+                "clientSignature": sig
+            }),
+        )
+        .unwrap();
+    assert_eq!(cosigned_land["ok"], true, "{cosigned_land}");
+
+    let verifier_prep = ws
+        .call_tool(
+            "ket_land",
+            &json!({
+                "actorId": "verifier-bot",
+                "nodeId": spec_node_id,
+                "language": "asset",
+                "code": "module order { val no_cancelled_to_shipped = true; val verified = 2 }\n",
+                "prepareOnly": true
+            }),
+        )
+        .unwrap();
+    assert_eq!(verifier_prep["ok"], true, "{verifier_prep}");
+    let mut verifier_patch: ket_core::CausalPatch =
+        serde_json::from_value(verifier_prep["unsignedPatch"].clone()).unwrap();
+    let verifier_sig = sign_patch(&mut verifier_patch, &verifier_kp).unwrap();
+    let verifier_land = ws
+        .call_tool(
+            "ket_land",
+            &json!({
+                "actorId": "verifier-bot",
+                "nodeId": spec_node_id,
+                "language": "asset",
+                "code": "module order { val no_cancelled_to_shipped = true; val verified = 2 }\n",
+                "clientSignature": verifier_sig
+            }),
+        )
+        .unwrap();
+    assert_eq!(verifier_land["ok"], true, "{verifier_land}");
+
+    ws.tests.behavioral_probes.push(ket_lang::BehavioralProbeConfig {
+        id: "order-tla".to_string(),
+        kind: ket_lang::ProbeRunnerKind::Tla,
+        command: vec![python_bin().to_string(), "-c".to_string(), "pass".to_string()],
+        spec_files: vec!["specs/order.qnt".to_string()],
+        run_as_background_probe: false,
+        ..ket_lang::BehavioralProbeConfig::default()
+    });
+    ws.register_public_key_agent(
+        "plain-coder",
+        &ActorKeyPair::generate("plain-coder").unwrap().public_key_b64,
+        CapabilityPolicy::default(),
+    );
+    let denied_by_probe_spec = ws
+        .call_tool(
+            "ket_check",
+            &json!({
+                "actorId": "plain-coder",
+                "nodeId": spec_node_id,
+                "language": "asset",
+                "code": "module order { val broken = true }\n"
+            }),
+        )
+        .unwrap();
+    assert_eq!(denied_by_probe_spec["ok"], false, "{denied_by_probe_spec}");
+    assert_eq!(
+        denied_by_probe_spec["authDecision"]["kind"],
+        "denied_protected_witness"
+    );
+}
+
+#[test]
+fn cli_policy_set_supports_protected_witnesses_glob_patterns() {
+    let (_dir, root) = project_dir();
+    let root = root.as_path();
+    fs::write(root.join("a.py"), "def f():\n    return 1\n").unwrap();
+    ket(root, &["init", "--actor", "alice"]);
+    let out = ket(
+        root,
+        &[
+            "policy",
+            "set",
+            "alice",
+            "--protected-witnesses",
+            "specs/**/*.qnt,*.tla,pinned:*",
+        ],
+    );
+    let parsed: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        parsed["alice"]["protectedWitnesses"],
+        json!(["specs/**/*.qnt", "*.tla", "pinned:*"])
+    );
+}

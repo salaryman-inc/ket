@@ -6,6 +6,7 @@ mod maintenance;
 mod migration;
 mod daily;
 mod release;
+mod witness;
 
 use clap::{Parser, Subcommand};
 use ket_daemon::server::DaemonClient;
@@ -43,6 +44,8 @@ enum Commands {
     Maintenance(maintenance::Commands),
     #[command(flatten)]
     Migration(migration::Commands),
+    #[command(flatten)]
+    Witness(witness::Commands),
     /// Report saved lens edits and incoming Frontiers until interrupted
     Watch(watch::Watch),
     /// Initialize durable .ket/ workspace config & local ML-DSA-87 signing keypair
@@ -192,6 +195,7 @@ fn run(cli: Cli) -> Result<(), String> {
         Commands::Bridge(command) => bridge::run(command)?,
         Commands::Maintenance(command) => return maintenance::run(command),
         Commands::Migration(command) => return migration::run(command),
+        Commands::Witness(command) => return witness::run(command),
         Commands::Watch(options) => return options.run(),
         Commands::AgentProxy(options) => return options.run(),
         Commands::Lsp { workspace } => return ket_lsp::run_stdio(workspace),

@@ -709,6 +709,7 @@ impl LanguageAdapter for PythonLanguageAdapter {
                             passed,
                             error: err,
                             sandbox: Some(out.telemetry),
+                            counterexample: None,
                         });
                     }
                     Err(e) => {
@@ -720,6 +721,7 @@ impl LanguageAdapter for PythonLanguageAdapter {
                                 "Python interpreter unavailable (fail-closed): {e}"
                             )),
                             sandbox: None,
+                            counterexample: None,
                         });
                     }
                 }
@@ -871,6 +873,7 @@ pub(crate) fn run_python_witnesses(
                     passed,
                     error: err,
                     sandbox: Some(out.telemetry),
+                    counterexample: None,
                 });
             }
             Err(e) => {
@@ -880,6 +883,7 @@ pub(crate) fn run_python_witnesses(
                     passed: false,
                     error: Some(format!("Python interpreter unavailable (fail-closed): {e}")),
                     sandbox: None,
+                    counterexample: None,
                 });
             }
         }

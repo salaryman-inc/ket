@@ -2,6 +2,7 @@
 //! Workers never hold the daemon mutex or workspace lock during a probe.
 use super::{KetWorkspaceServer, McpProfile, Transaction, WorkspaceLock};
 use ket_core::{FinalityController, FinalityState, KetRepo};
+use ket_lang::ProbeFailure;
 use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -39,7 +40,7 @@ impl KetWorkspaceServer {
     /// Run only after transaction publication. Disable Windows handle
     /// inheritance so captured CLI pipes reach EOF as soon as land returns.
     pub(super) fn schedule_probes(&self) {
-        if self.tests.probes.is_empty()
+        if !self.tests.has_background_probes()
             || self.tests.require_trust().is_err()
             || !self.finality.records.keys().any(|id| self.tentative(id))
         {
@@ -81,7 +82,7 @@ impl KetWorkspaceServer {
 
     /// Rebuild the current view from the latest log, never from a saved copy
     /// of the pre-probe frontier. Ordinary parent links include unrelated work.
-    fn rollback_probe(&mut self, id: &str, reason: &str) -> Result<(), String> {
+    fn rollback_probe(&mut self, id: &str, failure: &ProbeFailure) -> Result<(), String> {
         let mut rebuilt = KetRepo::new(self.genesis_graph.clone(), vec![]);
         let mut removed = vec![id.to_owned()];
         let entries: std::collections::BTreeMap<_, _> = self
@@ -124,12 +125,20 @@ impl KetWorkspaceServer {
         }
         for pid in removed {
             self.excised_patch_ids.insert(pid.clone());
-            let message = if pid == id {
-                reason.to_string()
+            let is_primary = pid == id;
+            let message = if is_primary {
+                failure.reason.clone()
+            } else if failure.is_structured_probe {
+                format!("Cannot replay after rollback of {id}")
             } else {
                 format!("Cannot replay after excision of {id}")
             };
-            self.finality.excise(&pid, &message);
+            if failure.is_structured_probe {
+                let ce = is_primary.then(|| failure.counterexample.clone()).flatten();
+                self.finality.roll_back(&pid, &message, ce);
+            } else {
+                self.finality.excise(&pid, &message);
+            }
         }
         rebuilt.pending_patches = std::mem::take(&mut self.repo.pending_patches);
         rebuilt.active_superpositions = std::mem::take(&mut self.repo.active_superpositions);
@@ -168,7 +177,7 @@ pub fn run_probe_worker(source: &Path, store: &Path) -> Result<(), String> {
     loop {
         let lock = ws.lock_current()?;
         let job = ws.log.entries.iter().find(|e| ws.tentative(&e.patch.id));
-        let Some(entry) = job.filter(|_| !ws.tests.probes.is_empty()) else {
+        let Some(entry) = job.filter(|_| ws.tests.has_background_probes()) else {
             drop(worker);
             return Ok(());
         };
@@ -190,7 +199,8 @@ pub fn run_probe_worker(source: &Path, store: &Path) -> Result<(), String> {
         }
         let probe_policy = ket_lang::SandboxPolicy::default()
             .with_unsafe_allow_unsandboxed(ws.unsafe_unsandboxed_witnesses);
-        let outcome = tests.probe_with_sandbox(&ws.registry, &prefix.graph, &probe_policy);
+        let outcome =
+            tests.probe_with_sandbox_detailed(&ws.registry, &prefix.graph, &probe_policy);
         let _lock = ws.lock_current()?;
         if !ws.tentative(&id)
             || ws.tests != tests
@@ -202,7 +212,7 @@ pub fn run_probe_worker(source: &Path, store: &Path) -> Result<(), String> {
         ws.disk_revision.set(None);
         match outcome {
             Ok(None) => ws.finality.settle(&id),
-            Ok(Some(reason)) => ws.rollback_probe(&id, &reason)?,
+            Ok(Some(failure)) => ws.rollback_probe(&id, &failure)?,
             Err(error) => {
                 if let Some(record) = ws.finality.records.get_mut(&id) {
                     record.reason = Some(error.clone());
