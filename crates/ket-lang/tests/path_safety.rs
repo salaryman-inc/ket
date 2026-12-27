@@ -47,6 +47,10 @@ fn output_path_and_asset_validation_block_all_ntfs_and_control_bypasses() {
             "output_path should reject '{bad}'"
         );
         assert!(
+            resolve_output_file(dir.path(), bad).is_err(),
+            "resolve_output_file should reject '{bad}'"
+        );
+        assert!(
             write_output_file(dir.path(), bad, b"payload").is_err(),
             "write_output_file should reject '{bad}'"
         );
