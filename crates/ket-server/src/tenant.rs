@@ -429,6 +429,50 @@ impl TenantManager {
             .map_err(map_storage_error)
     }
 
+    /// List all repositories belonging to `org_id`.
+    pub fn list_repos(&self, org_id: &str) -> Result<Vec<RepoRecord>, TenantError> {
+        validate_identifier(org_id, "org")?;
+        if self.metadata.get_org(org_id)?.is_none() {
+            return Err(TenantError::NotFound(format!("org '{org_id}' not found")));
+        }
+        self.metadata.list_repos(org_id).map_err(map_storage_error)
+    }
+
+    /// Remove an enrolled actor's public key and per-actor policy from `<org>/<repo>`
+    /// (preventing future sync pushes/co-signs by that enrolled key).
+    pub fn revoke_repo_actor(
+        &self,
+        org_id: &str,
+        repo_name: &str,
+        actor_id: &str,
+    ) -> Result<RepoRecord, TenantError> {
+        validate_identifier(org_id, "org")?;
+        validate_identifier(repo_name, "repo")?;
+        if actor_id.trim().is_empty() {
+            return Err(TenantError::BadRequest("actorId must not be empty".into()));
+        }
+        let ns = format!("{org_id}/{repo_name}");
+        let repo_lock = self.repo_lock(&ns);
+        let _repo_guard = repo_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut repo = self
+            .metadata
+            .get_repo(org_id, repo_name)?
+            .ok_or_else(|| TenantError::NotFound(format!("repo '{ns}' not found")))?;
+        let expected_version = repo.version;
+        let removed_key = repo.enrolled_keys.remove(actor_id).is_some();
+        let removed_policy = repo.enrolled_policies.remove(actor_id).is_some();
+        if !removed_key && !removed_policy {
+            return Err(TenantError::NotFound(format!(
+                "actor '{actor_id}' is not enrolled in '{ns}'"
+            )));
+        }
+        self.metadata
+            .compare_and_swap_repo(expected_version, repo)
+            .map_err(map_storage_error)
+    }
+
     /// Issue a repo-scoped bearer token strictly bound to `(org, repo)` with the default 24h TTL.
     pub fn issue_tenant_token(
         &self,

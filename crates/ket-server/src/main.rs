@@ -4,7 +4,8 @@
 use clap::Parser;
 use ket_core::KetTelemetryLayer;
 use ket_server::{
-    is_loopback_bind_addr, load_oidc_providers_from_path, resolve_admin_token, KetServerConfig,
+    is_loopback_bind_addr, load_oidc_providers_from_path, migrate_json_dir_to_metadata_store,
+    open_metadata_store_from_url, redact_database_url, resolve_admin_token, KetServerConfig,
     KetServerHandle, ResolvedAdminToken, S3Config, S3ObjectStore, TlsConfig,
 };
 use std::path::PathBuf;
@@ -59,8 +60,15 @@ struct Cli {
     s3_region: String,
     #[arg(long)]
     s3_bucket: Option<String>,
+    /// Optional S3-compatible prefix
     #[arg(long, default_value = "")]
     s3_prefix: String,
+    /// Optional SQL metadata database URL (`sqlite:///path/to/ket.db` or `postgres://...`, or `KET_SERVER_DATABASE_URL`)
+    #[arg(long)]
+    database_url: Option<String>,
+    /// Migrate existing `LocalJsonMetadataStore` records from `<data-dir>/meta` into `--database-url` at startup
+    #[arg(long)]
+    migrate_from_json: bool,
 }
 
 fn env_truthy(val: Option<String>) -> bool {
@@ -117,6 +125,37 @@ fn build_server_config(
     )?;
 
     let mut cfg = KetServerConfig::local(&cli.data_dir, &cli.listen, &resolved_token.token)?;
+    let database_url = cli
+        .database_url
+        .clone()
+        .or_else(|| env_get("KET_SERVER_DATABASE_URL"))
+        .filter(|u| !u.trim().is_empty());
+    if let Some(ref db_url) = database_url {
+        let sql_meta = open_metadata_store_from_url(db_url).map_err(|e| {
+            format!(
+                "Failed to open SQL metadata store '{}': {e}",
+                redact_database_url(db_url)
+            )
+        })?;
+        if cli.migrate_from_json {
+            let json_meta_dir = cli.data_dir.join("meta");
+            if json_meta_dir.exists() {
+                let report = migrate_json_dir_to_metadata_store(&json_meta_dir, sql_meta.as_ref())
+                    .map_err(|e| format!("Metadata migration failed: {e}"))?;
+                eprintln!(
+                    "Migrated JSON metadata to SQL ({}): orgs={}, repos={}, audit_entries={}, tokens={}, certs={}, crl={}",
+                    redact_database_url(db_url),
+                    report.orgs,
+                    report.repos,
+                    report.audit_entries,
+                    report.tenant_tokens,
+                    report.delegated_certs,
+                    report.crl_migrated
+                );
+            }
+        }
+        cfg.metadata_store = sql_meta;
+    }
     cfg.tls = tls;
     cfg.worker_threads = cli.worker_threads;
     cfg.max_blocking_tasks = cli.max_blocking_tasks;
@@ -231,6 +270,8 @@ mod tests {
             s3_region: "us-east-1".to_string(),
             s3_bucket: None,
             s3_prefix: String::new(),
+            database_url: None,
+            migrate_from_json: false,
         }
     }
 
@@ -324,5 +365,31 @@ mod tests {
         assert!(tls_cfg.tls.is_some());
         let start_err = KetServerHandle::start(tls_cfg).unwrap_err();
         assert!(start_err.contains("TLS certificate and key validated"));
+    }
+
+    #[test]
+    fn bootstrap_database_url_sqlite_and_json_migration_wire_cleanly() {
+        use ket_server::MetadataStore;
+        let dir = tempdir().unwrap();
+        let meta_dir = dir.path().join("meta");
+        let json_store = ket_server::LocalJsonMetadataStore::open(&meta_dir).unwrap();
+        json_store
+            .upsert_org(ket_server::OrgRecord {
+                org_id: "acme".to_string(),
+                display_name: "Acme".to_string(),
+                policy: ket_crypto::OrgCapabilityPolicy::new(
+                    "acme",
+                    ket_crypto::CapabilityPolicy::default(),
+                ),
+                created_at: 100,
+            })
+            .unwrap();
+
+        let db_path = dir.path().join("ket.sqlite");
+        let mut cli = sample_cli(dir.path().to_path_buf(), "127.0.0.1:0");
+        cli.database_url = Some(format!("sqlite://{}", db_path.display()));
+        cli.migrate_from_json = true;
+        let (cfg, _) = build_server_config(&cli, |_| None).unwrap();
+        assert!(cfg.metadata_store.get_org("acme").unwrap().is_some());
     }
 }

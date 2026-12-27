@@ -7,6 +7,7 @@ mod migration;
 mod daily;
 mod provenance;
 mod release;
+mod server;
 mod witness;
 
 use clap::{Parser, Subcommand};
@@ -122,6 +123,8 @@ enum Commands {
         #[command(subcommand)]
         action: Box<provenance::ProvenanceAction>,
     },
+    /// Manage hosted `ket-server` orgs, repos, actors, policies, tokens, and release trust roots
+    Server(Box<server::ServerCommand>),
     /// Run JSON-RPC 2.0 MCP server over stdio
     Serve {
         src_dir: PathBuf,
@@ -211,6 +214,7 @@ fn run(cli: Cli) -> Result<(), String> {
         Commands::Bridge(command) => bridge::run(*command)?,
         Commands::Maintenance(command) => return maintenance::run(*command),
         Commands::Migration(command) => return migration::run(*command),
+        Commands::Server(command) => return server::run(*command),
         Commands::Witness(command) => return witness::run(*command),
         Commands::Watch(options) => return options.run(),
         Commands::AgentProxy(options) => return options.run(),

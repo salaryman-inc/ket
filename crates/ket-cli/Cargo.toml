@@ -35,6 +35,7 @@ hex.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 similar = "2.7"
+ureq = { version = "3", default-features = false, features = ["json", "rustls"] }
 
 [dev-dependencies]
 ket-server.workspace = true

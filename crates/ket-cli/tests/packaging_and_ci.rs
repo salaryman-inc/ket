@@ -835,3 +835,85 @@ fn unix_installer_verifies_sha512_and_lms_attestation_and_rejects_tampering() {
         "missing SHA512SUMS entry must fail closed"
     );
 }
+
+#[test]
+fn ket_server_deployment_packaging_and_release_artifacts_are_hardened() {
+    let root = repo_root();
+
+    let dockerfile = fs::read_to_string(root.join("packaging/server/Dockerfile")).unwrap();
+    for expected in [
+        "FROM rust:",
+        "cargo build --release --locked -p ket-server",
+        "gcr.io/distroless/cc-debian12:nonroot",
+        "USER nonroot:nonroot",
+        "ENTRYPOINT [\"/usr/local/bin/ket-server\"]",
+    ] {
+        assert!(
+            dockerfile.contains(expected),
+            "packaging/server/Dockerfile missing `{expected}`"
+        );
+    }
+
+    let unit = fs::read_to_string(root.join("packaging/server/ket-server.service")).unwrap();
+    for expected in [
+        "User=ket",
+        "NoNewPrivileges=yes",
+        "ProtectSystem=strict",
+        "PrivateTmp=yes",
+        "--database-url sqlite://",
+    ] {
+        assert!(
+            unit.contains(expected),
+            "packaging/server/ket-server.service missing `{expected}`"
+        );
+    }
+
+    let compose = fs::read_to_string(root.join("packaging/server/docker-compose.yml")).unwrap();
+    for expected in [
+        "postgres:",
+        "minio:",
+        "ket-server:",
+        "caddy:",
+        "KET_SERVER_DATABASE_URL:",
+        "no-new-privileges:true",
+        "read_only: true",
+    ] {
+        assert!(
+            compose.contains(expected),
+            "packaging/server/docker-compose.yml missing `{expected}`"
+        );
+    }
+
+    let caddyfile = fs::read_to_string(root.join("packaging/server/Caddyfile")).unwrap();
+    assert!(caddyfile.contains("reverse_proxy ket-server:4180"));
+    assert!(caddyfile.contains("flush_interval -1"));
+
+    let guide = fs::read_to_string(root.join("docs/self-hosting-ket-server.md")).unwrap();
+    for expected in [
+        "ket server org create",
+        "ket server repo create",
+        "ket server actor enroll",
+        "ket server token issue",
+        "--database-url",
+        "--migrate-from-json",
+    ] {
+        assert!(
+            guide.contains(expected),
+            "docs/self-hosting-ket-server.md missing `{expected}`"
+        );
+    }
+
+    let release = fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap();
+    assert!(
+        release.contains("-p ket-cli -p ket-server"),
+        "release.yml must build ket-server alongside ket-cli"
+    );
+    assert!(
+        release.contains("ket-server-${RELEASE_TAG}-${TARGET}.tar.gz"),
+        "release.yml must package Unix ket-server archives"
+    );
+    assert!(
+        release.contains("ket-server-$env:RELEASE_TAG-$env:TARGET.zip"),
+        "release.yml must package Windows ket-server archives"
+    );
+}

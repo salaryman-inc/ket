@@ -8,6 +8,7 @@
 pub mod http;
 pub mod oidc;
 pub mod otlp;
+pub mod sql_backends;
 pub mod storage;
 pub mod tenant;
 
@@ -35,4 +36,9 @@ pub use tenant::{
     hosted_workspace_id, ApprovePreviewRequest, AttachReleaseRequest, CertPopAuth,
     CreatePreviewRequest, IssuedTenantToken, TenantCaller, TenantError, TenantManager,
     UpdatePreviewDeploymentRequest, DEFAULT_TENANT_TOKEN_TTL_SECS, MAX_TENANT_TOKEN_TTL_SECS,
+};
+
+pub use sql_backends::{
+    migrate_json_dir_to_metadata_store, migrate_metadata_store, open_metadata_store_from_url,
+    redact_database_url, MetadataMigrationReport, PostgresSqlBackend, SqliteSqlBackend,
 };

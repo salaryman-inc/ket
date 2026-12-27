@@ -1,0 +1,51 @@
+# Hardened systemd service unit for self-hosting `ket-server` on Linux.
+#
+# Install:
+#   sudo useradd --system --home-dir /var/lib/ket-server --create-home --shell /usr/sbin/nologin ket
+#   sudo install -m 0755 ket-server /usr/local/bin/ket-server
+#   sudo install -m 0644 packaging/server/ket-server.service /etc/systemd/system/ket-server.service
+#   sudo install -d -o ket -g ket -m 0700 /var/lib/ket-server /etc/ket-server
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now ket-server
+
+[Unit]
+Description=Ket Hosted Multi-Tenant Semantic VCS Server
+Documentation=https://github.com/salaryman-inc/ket
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ket
+Group=ket
+WorkingDirectory=/var/lib/ket-server
+EnvironmentFile=-/etc/ket-server/ket-server.env
+ExecStart=/usr/local/bin/ket-server \
+  --data-dir /var/lib/ket-server \
+  --listen 127.0.0.1:4180 \
+  --database-url sqlite:///var/lib/ket-server/metadata.sqlite
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=30s
+
+# Sandboxing & privilege hardening
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+ReadWritePaths=/var/lib/ket-server
+UMask=0077
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target

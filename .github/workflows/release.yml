@@ -95,15 +95,15 @@ jobs:
           restore-keys: |
             release-cargo-${{ matrix.target }}-
 
-      - name: Build release binary
+      - name: Build release binaries
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          cargo build --release --locked --target "$TARGET" -p ket-cli
+          cargo build --release --locked --target "$TARGET" -p ket-cli -p ket-server
 
-      - name: Package Unix archive (.tar.gz)
+      - name: Package Unix archives (.tar.gz)
         if: matrix.archive == 'tar.gz'
         shell: bash
         env:
@@ -112,21 +112,26 @@ jobs:
         run: |
           set -euo pipefail
           BIN="target/${TARGET}/release/ket"
-          chmod 0755 "$BIN"
+          SERVER_BIN="target/${TARGET}/release/ket-server"
+          chmod 0755 "$BIN" "$SERVER_BIN"
           HOST_ARCH="$(uname -m)"
           if [ "$TARGET" = "x86_64-unknown-linux-gnu" ] || \
              [ "$TARGET" = "aarch64-unknown-linux-gnu" ] || \
              { [ "$TARGET" = "aarch64-apple-darwin" ] && [ "$HOST_ARCH" = "arm64" ]; }; then
             "$BIN" --version
+            "$SERVER_BIN" --version
           fi
           STAGE="$(mktemp -d)"
           trap 'rm -rf "$STAGE"' EXIT
-          cp "$BIN" "$STAGE/ket"
-          cp README.md "$STAGE/README.md"
-          mkdir -p dist
-          tar -czf "dist/ket-${RELEASE_TAG}-${TARGET}.tar.gz" -C "$STAGE" ket README.md
+          mkdir -p "$STAGE/cli" "$STAGE/server" dist
+          cp "$BIN" "$STAGE/cli/ket"
+          cp README.md "$STAGE/cli/README.md"
+          tar -czf "dist/ket-${RELEASE_TAG}-${TARGET}.tar.gz" -C "$STAGE/cli" ket README.md
+          cp "$SERVER_BIN" "$STAGE/server/ket-server"
+          cp README.md "$STAGE/server/README.md"
+          tar -czf "dist/ket-server-${RELEASE_TAG}-${TARGET}.tar.gz" -C "$STAGE/server" ket-server README.md
 
-      - name: Package Windows archive (.zip)
+      - name: Package Windows archives (.zip)
         if: matrix.archive == 'zip'
         shell: pwsh
         env:
@@ -135,14 +140,21 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $bin = "target\$env:TARGET\release\ket.exe"
+          $serverBin = "target\$env:TARGET\release\ket-server.exe"
           & $bin --version
+          & $serverBin --version
           $stage = Join-Path $env:RUNNER_TEMP "ket-stage-$env:TARGET"
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          $serverStage = Join-Path $env:RUNNER_TEMP "ket-server-stage-$env:TARGET"
+          New-Item -ItemType Directory -Force -Path $stage, $serverStage | Out-Null
           Copy-Item $bin (Join-Path $stage "ket.exe")
           Copy-Item "README.md" (Join-Path $stage "README.md")
+          Copy-Item $serverBin (Join-Path $serverStage "ket-server.exe")
+          Copy-Item "README.md" (Join-Path $serverStage "README.md")
           New-Item -ItemType Directory -Force -Path "dist" | Out-Null
           $archive = "dist\ket-$env:RELEASE_TAG-$env:TARGET.zip"
+          $serverArchive = "dist\ket-server-$env:RELEASE_TAG-$env:TARGET.zip"
           Compress-Archive -Path (Join-Path $stage "ket.exe"), (Join-Path $stage "README.md") -DestinationPath $archive -Force
+          Compress-Archive -Path (Join-Path $serverStage "ket-server.exe"), (Join-Path $serverStage "README.md") -DestinationPath $serverArchive -Force
 
       - name: Upload release archive artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -1,0 +1,6 @@
+{$KET_DOMAIN:ket.localhost} {
+	encode zstd gzip
+	reverse_proxy ket-server:4180 {
+		flush_interval -1
+	}
+}
