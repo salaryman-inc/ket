@@ -34,11 +34,12 @@ use ket_crypto::persistence::{read_json_lines_with_bytes, WorkspaceLock};
 use ket_crypto::schema;
 use ket_crypto::{
     allows_pattern, authorize_cosigner_with_context, build_signed_slsa_provenance_bundle,
-    build_slsa_provenance_bundle, canonical_release_root_recovery_bytes, partition_for_excision,
-    patch_digest_sha512, sign_patch, verify_crl_offline, verify_landing_approval,
-    verify_patch_signature, verify_release_rotation_attestation, ActorKeyPair, AuthDecision,
-    CapabilityPolicy, KeyRegistry, LmsReleaseAttestation, LmsReleaseKeyPair, LmsReleasePublicKey,
-    PatchLogStore, ProvenanceBuildInput, ReleaseManifest, ReleaseRootRecoveryAuthorization,
+    build_slsa_provenance_bundle, canonical_release_root_recovery_bytes,
+    partition_entries_for_excision, patch_digest_sha512, sign_patch, verify_crl_offline,
+    verify_landing_approval, verify_patch_signature, verify_release_rotation_attestation,
+    ActorKeyPair, AuthDecision, CapabilityPolicy, ExcisionPartition, KeyRegistry,
+    LmsReleaseAttestation, LmsReleaseKeyPair, LmsReleasePublicKey, PatchLogStore,
+    ProvenanceBuildInput, ReleaseManifest, ReleaseRootRecoveryAuthorization,
     ReleaseRotationAttestation, ReleaseTrustRoot, ReleaseTrustRootStatus, ShortLivedCert,
     SignedCrl, SlsaProvenanceBundle,
 };
@@ -5347,9 +5348,7 @@ impl KetWorkspaceServer {
                 } {
                     return Ok(prep);
                 }
-                let all_patches: Vec<CausalPatch> =
-                    self.log.entries.iter().map(|e| e.patch.clone()).collect();
-                let part = partition_for_excision(&all_patches, bad_actor);
+                let part = self.partition_for_excision(bad_actor)?;
                 for pid in part.malicious.iter().chain(part.tainted.iter()) {
                     self.excised_patch_ids.insert(pid.clone());
                     self.finality
@@ -5360,6 +5359,7 @@ impl KetWorkspaceServer {
                 let mut entries = self
                     .log
                     .entries
+                    .try_as_slice()?
                     .iter()
                     .filter(|entry| !self.excised_patch_ids.contains(&entry.patch.id))
                     .peekable();
@@ -5402,7 +5402,12 @@ impl KetWorkspaceServer {
                     .pending_patches
                     .iter()
                     .filter(|p| {
+                        let effective_actor = p
+                            .principal
+                            .as_ref()
+                            .map_or(p.author.as_str(), |pr| pr.actor_id.as_str());
                         p.author != bad_actor
+                            && effective_actor != bad_actor
                             && !self.excised_patch_ids.contains(&p.id)
                             && !p
                                 .parents
@@ -5411,8 +5416,12 @@ impl KetWorkspaceServer {
                     })
                     .cloned()
                     .collect();
-                self.pending_certs.retain(|id, _| remaining_pending.iter().any(|p| &p.id == id));
-                self.pending_cosigner_certs.retain(|id, _| remaining_pending.iter().any(|p| &p.id == id));
+                let remaining_pending_ids: std::collections::HashSet<&str> =
+                    remaining_pending.iter().map(|p| p.id.as_str()).collect();
+                self.pending_certs
+                    .retain(|id, _| remaining_pending_ids.contains(id.as_str()));
+                self.pending_cosigner_certs
+                    .retain(|id, _| remaining_pending_ids.contains(id.as_str()));
                 rebuilt.pending_patches = remaining_pending;
                 let tip_ids = rebuilt.tip_patch_ids_at(&rebuilt.frontier_id());
                 rebuilt.active_causal_conflicts =
@@ -5445,6 +5454,20 @@ impl KetWorkspaceServer {
             "ket_pin_counterexample" => self.tool_pin_counterexample(args),
             other => Err(format!("Unknown ket tool: {other}")),
         }
+    }
+
+    /// Partition committed log entries for excising `bad_actor`, using `self.genesis_graph`
+    /// to resolve modules and prior edges of genesis nodes.
+    pub(crate) fn partition_for_excision(
+        &self,
+        bad_actor: &str,
+    ) -> Result<ExcisionPartition, String> {
+        let entries = self.log.entries.try_as_slice()?;
+        Ok(partition_entries_for_excision(
+            Some(&self.genesis_graph),
+            entries,
+            bad_actor,
+        ))
     }
 
     fn resolve_counterexample_for_pin(

@@ -2,7 +2,11 @@
 //! pattern attenuation soundness, fail-closed org policy merging, co-signer
 //! separation of duties, causal taint excision closure, and CRL pruning safety.
 
-use ket_core::{ActorType, Assumption, CausalPatch, Edge, EdgeKind, GraphOp, Principal};
+use ket_core::{
+    visit_graph_op_refs, ActorType, Assumption, CausalPatch, Contract, Edge, EdgeKind, GraphOp,
+    NodeKind, Principal, QueryKind, SemanticNode, SpanBindingMode, SymbolRefTarget, SymbolSpanKind,
+    SymbolSpanRef,
+};
 use ket_crypto::{
     allows_pattern, authorize_cosigner, authorize_patch, partition_for_excision,
     patterns_attenuate, prune_expired_crl_entries, verify_cert_attenuation, AuthDecision,
@@ -298,6 +302,410 @@ fn arb_crl_entry() -> impl Strategy<Value = CrlEntry> {
         })
 }
 
+#[derive(Debug, Clone)]
+struct RichPatchSpec {
+    actor_idx: u8,
+    op_kind: u8,
+    target_node: u8,
+    target_mod: u8,
+    ref_mode: u8,
+    ref_node: u8,
+    query_kind: Option<u8>,
+    query_target: u8,
+    query_expected_node: Option<u8>,
+    parent_idx: Option<u8>,
+}
+
+fn arb_rich_patch_spec() -> impl Strategy<Value = RichPatchSpec> {
+    (
+        0u8..3,
+        0u8..5,
+        0u8..5,
+        0u8..3,
+        0u8..5,
+        0u8..5,
+        prop::option::of(0u8..3),
+        0u8..5,
+        prop::option::of(0u8..5),
+        prop::option::of(0u8..12),
+    )
+        .prop_map(
+            |(
+                actor_idx,
+                op_kind,
+                target_node,
+                target_mod,
+                ref_mode,
+                ref_node,
+                query_kind,
+                query_target,
+                query_expected_node,
+                parent_idx,
+            )| RichPatchSpec {
+                actor_idx,
+                op_kind,
+                target_node,
+                target_mod,
+                ref_mode,
+                ref_node,
+                query_kind,
+                query_target,
+                query_expected_node,
+                parent_idx,
+            },
+        )
+}
+
+fn build_rich_patch_log(specs: &[RichPatchSpec]) -> Vec<CausalPatch> {
+    let actors = ["alice", "bob", "mallory"];
+    let mut log = Vec::with_capacity(specs.len());
+    for (idx, s) in specs.iter().enumerate() {
+        let id = format!("rp{idx}");
+        let actor = actors[usize::from(s.actor_idx)].to_string();
+        let node_id = format!("n{}", s.target_node);
+        let module = format!("m{}", s.target_mod);
+        let ref_id = format!("n{}", s.ref_node);
+
+        let parents = s
+            .parent_idx
+            .filter(|&pi| usize::from(pi) < specs.len() && usize::from(pi) != idx)
+            .map_or_default(|pi| vec![format!("rp{pi}")]);
+
+        let mut assumes = Vec::new();
+        if let Some(qk) = s.query_kind {
+            let expected = s
+                .query_expected_node
+                .map_or_default(|n| vec![format!("n{n}")]);
+            match qk {
+                0 => assumes.push(Assumption::Query {
+                    query: QueryKind::ModuleNodes,
+                    target: format!("m{}", s.query_target % 3),
+                    expected_node_ids: expected,
+                }),
+                1 => assumes.push(Assumption::Query {
+                    query: QueryKind::Implementors,
+                    target: format!("n{}", s.query_target),
+                    expected_node_ids: expected,
+                }),
+                _ => assumes.push(Assumption::Query {
+                    query: QueryKind::Callers,
+                    target: format!("n{}", s.query_target),
+                    expected_node_ids: expected,
+                }),
+            }
+        }
+
+        let span = SymbolSpanRef {
+            start: 0,
+            end: 1,
+            target: SymbolRefTarget::Node {
+                node_id: ref_id.clone(),
+            },
+            kind: SymbolSpanKind::TypeReference,
+            binding_mode: SpanBindingMode::Direct,
+        };
+
+        let (edges, body, spans, contract) = match s.ref_mode {
+            0 => (
+                vec![Edge {
+                    to: ref_id,
+                    kind: EdgeKind::Calls,
+                }],
+                "fn body() {}".to_string(),
+                None,
+                Contract::default(),
+            ),
+            1 => (
+                vec![Edge {
+                    to: ref_id,
+                    kind: EdgeKind::Implements,
+                }],
+                "fn body() {}".to_string(),
+                None,
+                Contract::default(),
+            ),
+            2 => (
+                vec![],
+                "fn body(x: T) {}".to_string(),
+                Some(vec![span]),
+                Contract::default(),
+            ),
+            3 => (
+                vec![],
+                "fn body() {}".to_string(),
+                Some(vec![]),
+                Contract {
+                    signature: "fn body(x: T)".to_string(),
+                    behavior_tags: vec![],
+                    signature_spans: vec![span],
+                },
+            ),
+            _ => (
+                vec![],
+                format!("return @{{{ref_id}}}();"),
+                None,
+                Contract::default(),
+            ),
+        };
+
+        let op = match s.op_kind {
+            0 => GraphOp::AddNode {
+                node: SemanticNode {
+                    id: node_id,
+                    module,
+                    kind: NodeKind::Function,
+                    name: format!("f{idx}"),
+                    language: "ts".to_string(),
+                    file_path: None,
+                    directive: None,
+                    order_rank: None,
+                    leading_trivia: None,
+                    previous_names: vec![],
+                    exported: true,
+                    is_default_export: false,
+                    contract,
+                    body,
+                    edges,
+                    external_imports: vec![],
+                    span_indexed: spans.is_some(),
+                    symbol_spans: spans.unwrap_or_default(),
+                    assumptions: vec![],
+                },
+            },
+            1 => GraphOp::MoveNode {
+                node_id,
+                target_module: module,
+                target_file_path: None,
+            },
+            2 => GraphOp::RemoveNode { node_id },
+            3 => GraphOp::ChangeContract {
+                node_id,
+                new_contract: contract,
+                new_body: body,
+                new_edges: edges,
+                new_symbol_spans: spans,
+            },
+            _ => GraphOp::MutateBody {
+                node_id,
+                new_body: body,
+                new_edges: edges,
+                new_symbol_spans: spans,
+            },
+        };
+
+        log.push(CausalPatch {
+            id,
+            author: actor,
+            intent: format!("rich {idx}"),
+            goal_id: None,
+            base_frontier: "F0".to_string(),
+            parents,
+            assumes,
+            mutates: vec![op],
+            witnesses: vec![],
+            principal: None,
+            signature: None,
+            read_deps: vec![],
+            removed_witnesses: vec![],
+            co_signed: false,
+            authorization: None,
+        });
+    }
+    log
+}
+
+fn reference_partition_for_excision<'a>(
+    log: &'a [CausalPatch],
+    bad_actor: &str,
+) -> (BTreeSet<String>, BTreeSet<String>, BTreeSet<String>) {
+    let mut node_mod: std::collections::HashMap<&'a str, Option<&'a str>> =
+        std::collections::HashMap::new();
+    let mut node_edges: std::collections::HashMap<&'a str, Option<&'a [Edge]>> =
+        std::collections::HashMap::new();
+    let mut touched_mods: Vec<BTreeSet<&'a str>> = Vec::with_capacity(log.len());
+    let mut touched_impls: Vec<BTreeSet<&'a str>> = Vec::with_capacity(log.len());
+    let mut touched_callers: Vec<BTreeSet<&'a str>> = Vec::with_capacity(log.len());
+
+    for p in log {
+        let mut mods: BTreeSet<&'a str> = BTreeSet::new();
+        let mut impls: BTreeSet<&'a str> = BTreeSet::new();
+        let mut callers: BTreeSet<&'a str> = BTreeSet::new();
+        for op in &p.mutates {
+            let tid = op.target_node_id();
+            let prev_m = node_mod.get(tid).copied().flatten();
+            let prev_e = node_edges.get(tid).copied().flatten();
+            let mut add_edges = |es: &'a [Edge]| {
+                for e in es {
+                    match e.kind {
+                        EdgeKind::Implements => {
+                            impls.insert(e.to.as_str());
+                        }
+                        EdgeKind::Calls => {
+                            callers.insert(e.to.as_str());
+                        }
+                        _ => {}
+                    }
+                }
+            };
+            match op {
+                GraphOp::AddNode { node } => {
+                    mods.insert(node.module.as_str());
+                    add_edges(&node.edges);
+                    node_mod.insert(node.id.as_str(), Some(node.module.as_str()));
+                    node_edges.insert(node.id.as_str(), Some(node.edges.as_slice()));
+                }
+                GraphOp::MoveNode {
+                    node_id,
+                    target_module,
+                    ..
+                } => {
+                    if let Some(m) = prev_m {
+                        mods.insert(m);
+                    }
+                    mods.insert(target_module.as_str());
+                    node_mod.insert(node_id.as_str(), Some(target_module.as_str()));
+                }
+                GraphOp::RemoveNode { node_id } => {
+                    if let Some(m) = prev_m {
+                        mods.insert(m);
+                    }
+                    if let Some(es) = prev_e {
+                        add_edges(es);
+                    }
+                    node_mod.insert(node_id.as_str(), None);
+                    node_edges.insert(node_id.as_str(), None);
+                }
+                GraphOp::MutateBody {
+                    node_id, new_edges, ..
+                }
+                | GraphOp::ChangeContract {
+                    node_id, new_edges, ..
+                }
+                | GraphOp::ResolveSuperposition {
+                    node_id,
+                    unified_edges: new_edges,
+                    ..
+                } => {
+                    if let Some(m) = prev_m {
+                        mods.insert(m);
+                    }
+                    if let Some(es) = prev_e {
+                        add_edges(es);
+                    }
+                    add_edges(new_edges);
+                    node_edges.insert(node_id.as_str(), Some(new_edges.as_slice()));
+                }
+                GraphOp::RenameSymbol { .. } | GraphOp::SetProjection { .. } => {
+                    if let Some(m) = prev_m {
+                        mods.insert(m);
+                    }
+                }
+            }
+        }
+        touched_mods.push(mods);
+        touched_impls.push(impls);
+        touched_callers.push(callers);
+    }
+
+    let mut tainted_positions: BTreeSet<usize> = log
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.author == bad_actor)
+        .map(|(i, _)| i)
+        .collect();
+    let mut tainted_ids: BTreeSet<&str> = tainted_positions
+        .iter()
+        .map(|&i| log[i].id.as_str())
+        .collect();
+
+    loop {
+        let mut added = Vec::new();
+        for (j, p) in log.iter().enumerate() {
+            if tainted_positions.contains(&j) {
+                continue;
+            }
+            let dep_parent = p
+                .parents
+                .iter()
+                .any(|pid| tainted_ids.contains(pid.as_str()));
+            let mut prior_nodes = BTreeSet::new();
+            let mut prior_mods = BTreeSet::new();
+            let mut prior_impls = BTreeSet::new();
+            let mut prior_callers = BTreeSet::new();
+            for &i in &tainted_positions {
+                if i < j {
+                    for op in &log[i].mutates {
+                        prior_nodes.insert(op.target_node_id());
+                    }
+                    prior_mods.extend(touched_mods[i].iter().copied());
+                    prior_impls.extend(touched_impls[i].iter().copied());
+                    prior_callers.extend(touched_callers[i].iter().copied());
+                }
+            }
+            let dep_assumes = p.assumes.iter().any(|a| match a {
+                Assumption::Contract { node_id, .. } | Assumption::BehaviorTag { node_id, .. } => {
+                    prior_nodes.contains(node_id.as_str())
+                }
+                Assumption::Query {
+                    query,
+                    target,
+                    expected_node_ids,
+                } => {
+                    expected_node_ids
+                        .iter()
+                        .any(|nid| prior_nodes.contains(nid.as_str()))
+                        || match query {
+                            QueryKind::ModuleNodes => prior_mods.contains(target.as_str()),
+                            QueryKind::Implementors => {
+                                prior_nodes.contains(target.as_str())
+                                    || prior_impls.contains(target.as_str())
+                            }
+                            QueryKind::Callers => {
+                                prior_nodes.contains(target.as_str())
+                                    || prior_callers.contains(target.as_str())
+                            }
+                        }
+                }
+            });
+            let mut dep_op = false;
+            for op in &p.mutates {
+                if prior_nodes.contains(op.target_node_id()) {
+                    dep_op = true;
+                }
+                visit_graph_op_refs(op, |r| {
+                    if prior_nodes.contains(r) {
+                        dep_op = true;
+                    }
+                });
+            }
+            if dep_parent || dep_assumes || dep_op {
+                added.push((j, p.id.as_str()));
+            }
+        }
+        if added.is_empty() {
+            break;
+        }
+        for (j, pid) in added {
+            tainted_positions.insert(j);
+            tainted_ids.insert(pid);
+        }
+    }
+
+    let mut mal = BTreeSet::new();
+    let mut taint = BTreeSet::new();
+    let mut clean = BTreeSet::new();
+    for (i, p) in log.iter().enumerate() {
+        if p.author == bad_actor {
+            mal.insert(p.id.clone());
+        } else if tainted_positions.contains(&i) {
+            taint.insert(p.id.clone());
+        } else {
+            clean.insert(p.id.clone());
+        }
+    }
+    (mal, taint, clean)
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
 
@@ -505,6 +913,23 @@ proptest! {
                 }
             }
         }
+    }
+
+    #[test]
+    fn excision_linear_algorithm_matches_naive_fixed_point_across_spans_templates_and_queries(
+        specs in prop::collection::vec(arb_rich_patch_spec(), 1..=12),
+    ) {
+        let log = build_rich_patch_log(&specs);
+        let fast = partition_for_excision(&log, "mallory");
+        let (ref_mal, ref_taint, ref_clean) = reference_partition_for_excision(&log, "mallory");
+
+        let fast_mal: BTreeSet<String> = fast.malicious.into_iter().collect();
+        let fast_taint: BTreeSet<String> = fast.tainted.into_iter().collect();
+        let fast_clean: BTreeSet<String> = fast.clean.into_iter().collect();
+
+        prop_assert_eq!(fast_mal, ref_mal);
+        prop_assert_eq!(fast_taint, ref_taint);
+        prop_assert_eq!(fast_clean, ref_clean);
     }
 
     #[test]
