@@ -6,13 +6,14 @@ use ket_crypto::{
     generate_release_key_id, persistence::write_private, schema,
     verify_lms_release_against_pinned_roots, verify_lms_release_attestation, HssParams,
     LmsHashAlgorithm, LmsReleaseAttestation, LmsReleaseKeyPair, LmsReleasePublicKey,
-    ReleaseManifest, ReleaseRotationPayload, ReleaseTrustRootStatus, DEFAULT_LOW_LEAF_PERCENT,
-    DEFAULT_LOW_LEAF_THRESHOLD,
+    ReleaseRootRecoveryAuthorization, ReleaseRotationPayload, ReleaseTrustRoot,
+    ReleaseTrustRootStatus, DEFAULT_LOW_LEAF_PERCENT, DEFAULT_LOW_LEAF_THRESHOLD,
 };
 use ket_daemon::{
     load_pinned_release_trust_roots, write_atomic, KetWorkspaceServer, McpProfile,
 };
 use serde_json::json;
+use sha2::{Digest, Sha512};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -63,6 +64,18 @@ pub(crate) enum ReleaseAction {
         #[arg(long)]
         json: bool,
     },
+    /// Build a canonical unsigned release manifest JSON for external durable HSM/KMS signing
+    Manifest {
+        src_dir: PathBuf,
+        #[arg(long)]
+        tag: String,
+        /// Optional SHA512SUMS file whose SHA-512 digest will be bound into the manifest
+        #[arg(long)]
+        sha512sums: Option<PathBuf>,
+        /// Optional output JSON file (writes to stdout if omitted)
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
     /// Sign a frozen Frontier snapshot using atomic leaf reservation on a stateful LMS/HSS keypair
     Sign {
         src_dir: PathBuf,
@@ -74,6 +87,15 @@ pub(crate) enum ReleaseAction {
         pubkey_out: Option<PathBuf>,
         #[arg(long)]
         key_file: Option<PathBuf>,
+        /// Optional SHA512SUMS file whose SHA-512 digest will be cryptographically bound into the attestation
+        #[arg(long)]
+        sha512sums: Option<PathBuf>,
+        /// Explicitly initialize a new stateful keypair if the key file does not yet exist
+        #[arg(long)]
+        init: bool,
+        /// Explicitly permit signing inside an ephemeral CI temp directory for throwaway dry-runs only
+        #[arg(long)]
+        allow_ephemeral_dryrun: bool,
         #[arg(long)]
         warn_threshold: Option<u64>,
         #[arg(long)]
@@ -82,14 +104,26 @@ pub(crate) enum ReleaseAction {
     /// Verify a signed RFC 8554 LMS/HSS release attestation completely offline
     Verify {
         attestation: PathBuf,
-        /// Explicit offline public key JSON file (overrides pinned .ket/config.json trust roots)
+        /// Explicit out-of-band public key JSON file
         #[arg(long)]
         pubkey: Option<PathBuf>,
-        /// Workspace root containing pinned release trust roots in .ket/config.json
+        /// Explicit out-of-band pinned trust-roots JSON file (array of `ReleaseTrustRoot` or config object)
+        #[arg(long)]
+        trust_roots: Option<PathBuf>,
+        /// Workspace root containing .ket/config.json (requires --allow-repo-trust-roots)
         #[arg(long, default_value = ".")]
         repo: PathBuf,
+        /// Explicitly opt in to loading trust roots from <repo>/.ket/config.json (self-referential)
+        #[arg(long)]
+        allow_repo_trust_roots: bool,
+        /// Optional SHA512SUMS file to verify against manifest.sha512SumsSha512
+        #[arg(long)]
+        sha512sums: Option<PathBuf>,
+        /// Optional expected release tag to verify against manifest.releaseTag
+        #[arg(long)]
+        expected_tag: Option<String>,
     },
-    /// Rotate to a fresh HSS release keypair, optionally attesting with the old key and archiving the old root
+    /// Rotate to a fresh HSS release keypair chained from the pinned active root (or dual-signed recovery)
     Rotate {
         #[arg(default_value = ".")]
         src_dir: PathBuf,
@@ -115,9 +149,9 @@ pub(crate) enum ReleaseAction {
         /// Optional path to write the signed rotation attestation JSON file
         #[arg(long)]
         attestation_out: Option<PathBuf>,
-        /// Skip signing a rotation attestation with the previous key (e.g., if exhausted or compromised)
+        /// Dual-signed capability-authorized recovery JSON (approver != author) for exhausted/compromised roots
         #[arg(long)]
-        no_attest: bool,
+        recovery_auth: Option<PathBuf>,
     },
     /// Revoke a pinned release trust root in .ket/config.json so verification fails closed
     Revoke {
@@ -131,6 +165,101 @@ fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+fn file_sha512_hex(path: &Path) -> Result<String, String> {
+    let bytes =
+        fs::read(path).map_err(|e| format!("Read SHA512SUMS {}: {e}", path.display()))?;
+    let mut hasher = Sha512::new();
+    hasher.update(&bytes);
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn ct_str_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn path_is_within(candidate: &Path, dir: &Path) -> bool {
+    let resolved_candidate = fs::canonicalize(candidate).unwrap_or_else(|_| {
+        candidate
+            .parent()
+            .and_then(|p| fs::canonicalize(p).ok())
+            .map_or_else(
+                || candidate.to_path_buf(),
+                |p| {
+                    candidate
+                        .file_name()
+                        .map_or_else(|| p.clone(), |name| p.join(name))
+                },
+            )
+    });
+    let resolved_dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    resolved_candidate.starts_with(&resolved_dir)
+}
+
+fn guard_ephemeral_ci_state_path(
+    state_path: &Path,
+    allow_ephemeral_dryrun: bool,
+) -> Result<(), String> {
+    if allow_ephemeral_dryrun {
+        return Ok(());
+    }
+    let in_gha = std::env::var_os("GITHUB_ACTIONS").is_some_and(|v| !v.is_empty());
+    let forbid_ephemeral =
+        std::env::var_os("KET_FORBID_EPHEMERAL_STATE").is_some_and(|v| v == "1");
+    if !in_gha && !forbid_ephemeral {
+        return Ok(());
+    }
+    let mut ephemeral_roots = vec![std::env::temp_dir()];
+    for var in ["RUNNER_TEMP", "TMPDIR", "TEMP", "TMP"] {
+        if let Some(val) = std::env::var_os(var) {
+            if !val.is_empty() {
+                ephemeral_roots.push(PathBuf::from(val));
+            }
+        }
+    }
+    if ephemeral_roots
+        .iter()
+        .any(|root| path_is_within(state_path, root))
+    {
+        return Err(format!(
+            "Refusing to sign with stateful LMS/HSS key inside ephemeral CI temp path '{}'. Discarding updated LMS/HSS state + .lock WAL journal causes catastrophic LM-OTS leaf reuse. Use a durable signing service (KET_RELEASE_SIGNING_ENDPOINT) or persistent signing host; pass --allow-ephemeral-dryrun only for throwaway dry-run smoke tests.",
+            state_path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn load_external_trust_roots(path: &Path) -> Result<Vec<ReleaseTrustRoot>, String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("Read trust roots {}: {e}", path.display()))?;
+    let val: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("Invalid trust roots JSON {}: {e}", path.display()))?;
+    if val.is_array() {
+        serde_json::from_value(val)
+            .map_err(|e| format!("Invalid ReleaseTrustRoot array in {}: {e}", path.display()))
+    } else if let Some(roots_val) = val.get("releaseTrustRoots") {
+        serde_json::from_value(roots_val.clone()).map_err(|e| {
+            format!(
+                "Invalid releaseTrustRoots field in {}: {e}",
+                path.display()
+            )
+        })
+    } else {
+        Err(format!(
+            "Trust roots file {} must be a JSON array of ReleaseTrustRoot or an object with a releaseTrustRoots array",
+            path.display()
+        ))
+    }
 }
 
 fn parse_winternitz(spec: &str) -> Result<u8, String> {
@@ -332,7 +461,10 @@ pub(crate) fn run(action: ReleaseAction) -> Result<(), String> {
                 return Ok(());
             }
 
-            println!("Pinned release trust roots ({}):", ws.release_trust_roots.len());
+            println!(
+                "Pinned release trust roots ({}):",
+                ws.release_trust_roots.len()
+            );
             if ws.release_trust_roots.is_empty() {
                 println!("  (none pinned in .ket/config.json; run `ket release keygen --pin`)");
             } else {
@@ -366,29 +498,60 @@ pub(crate) fn run(action: ReleaseAction) -> Result<(), String> {
             }
             Ok(())
         }
+        ReleaseAction::Manifest {
+            src_dir,
+            tag,
+            sha512sums,
+            out,
+        } => {
+            let mut ws = KetWorkspaceServer::new(&src_dir, None, McpProfile::Full)?;
+            let sums_digest = match sha512sums {
+                Some(ref path) => Some(file_sha512_hex(path)?),
+                None => None,
+            };
+            let manifest = ws.with_snapshot(|ws| Ok(ws.release_manifest(&tag, sums_digest)))?;
+            let encoded = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
+            if let Some(out_path) = out {
+                write_atomic(&out_path, encoded.as_bytes())?;
+            } else {
+                println!("{encoded}");
+            }
+            Ok(())
+        }
         ReleaseAction::Sign {
             src_dir,
             tag,
             out,
             pubkey_out,
             key_file,
+            sha512sums,
+            init,
+            allow_ephemeral_dryrun,
             warn_threshold,
             warn_percent,
         } => {
             let mut ws = KetWorkspaceServer::new(&src_dir, None, McpProfile::Full)?;
+            let sums_digest = match sha512sums {
+                Some(ref path) => Some(file_sha512_hex(path)?),
+                None => None,
+            };
             let (att, state_path, remaining, total, warning) = ws.with_snapshot(|ws| {
                 let state_path = match key_file {
                     Some(path) => path,
                     None => ws.release_key_path()?,
                 };
-                let mut lms = LmsReleaseKeyPair::load_or_create(&state_path, "ket-release-key")?;
-                let manifest = ReleaseManifest {
-                    release_tag: tag.clone(),
-                    frontier_id: ws.repo.frontier_id(),
-                    graph_sha512: ws.graph_sha512(),
-                    log_tip_sha512: ws.log.tip_hash(),
-                    issued_at_unix: unix_now(),
+                guard_ephemeral_ci_state_path(&state_path, allow_ephemeral_dryrun)?;
+                let mut lms = if state_path.try_exists().map_err(|e| e.to_string())? {
+                    LmsReleaseKeyPair::load(&state_path)?
+                } else if init {
+                    LmsReleaseKeyPair::load_or_create(&state_path, "ket-release-key")?
+                } else {
+                    return Err(format!(
+                        "Release signing key does not exist at {}. Run `ket release keygen --pin` first (or pass --init to create a keypair explicitly).",
+                        state_path.display()
+                    ));
                 };
+                let manifest = ws.release_manifest(&tag, sums_digest);
                 let att = lms.sign_release_persisted(&state_path, manifest)?;
                 write_atomic(
                     &out,
@@ -427,12 +590,38 @@ pub(crate) fn run(action: ReleaseAction) -> Result<(), String> {
         ReleaseAction::Verify {
             attestation,
             pubkey,
+            trust_roots,
             repo,
+            allow_repo_trust_roots,
+            sha512sums,
+            expected_tag,
         } => {
             let att: LmsReleaseAttestation = serde_json::from_str(
                 &fs::read_to_string(&attestation).map_err(|e| e.to_string())?,
             )
             .map_err(|e| e.to_string())?;
+            if let Some(ref expected) = expected_tag {
+                if att.manifest.release_tag != *expected {
+                    return Err(format!(
+                        "Release attestation tag mismatch: expected '{expected}', got '{}'",
+                        att.manifest.release_tag
+                    ));
+                }
+            }
+            if let Some(ref sums_path) = sha512sums {
+                let actual_sums = file_sha512_hex(sums_path)?;
+                let Some(ref attested_sums) = att.manifest.sha512_sums_sha512 else {
+                    return Err(
+                        "Release attestation does not bind sha512SumsSha512; refusing unauthenticated SHA512SUMS"
+                            .to_string(),
+                    );
+                };
+                if !ct_str_eq(&attested_sums.to_ascii_lowercase(), &actual_sums) {
+                    return Err(format!(
+                        "SHA512SUMS digest mismatch against attestation (expected {attested_sums}, got {actual_sums})"
+                    ));
+                }
+            }
             if let Some(pubkey_path) = pubkey {
                 let pk: LmsReleasePublicKey = serde_json::from_str(
                     &fs::read_to_string(&pubkey_path).map_err(|e| e.to_string())?,
@@ -453,6 +642,39 @@ pub(crate) fn run(action: ReleaseAction) -> Result<(), String> {
                 return Err("LMS/HSS release attestation verification FAILED".to_string());
             }
 
+            if let Some(trust_roots_path) = trust_roots {
+                let pinned = load_external_trust_roots(&trust_roots_path)?;
+                if pinned.is_empty() {
+                    return Err(format!(
+                        "No release trust roots found in {}",
+                        trust_roots_path.display()
+                    ));
+                }
+                let matched = verify_lms_release_against_pinned_roots(&pinned, &att)?;
+                let short_root = &matched.root_hex[..16.min(matched.root_hex.len())];
+                println!(
+                    "VERIFIED OK: release {} @ {} (external trust root {} [{}], LMS root={}..., leaf #{})",
+                    att.manifest.release_tag,
+                    att.manifest.frontier_id,
+                    matched.key_id,
+                    status_label(matched.status),
+                    short_root,
+                    att.leaf_index
+                );
+                return Ok(());
+            }
+
+            if !allow_repo_trust_roots {
+                return Err(format!(
+                    "Refusing self-referential trust-root lookup from {}/.ket/config.json. Pass an out-of-band --pubkey <file> or --trust-roots <file>, or pass --allow-repo-trust-roots to explicitly trust the repository's own .ket/config.json.",
+                    repo.display()
+                ));
+            }
+
+            eprintln!(
+                "WARNING: verifying against repository-local {}/.ket/config.json trust roots (--allow-repo-trust-roots); prefer out-of-band --pubkey or --trust-roots.",
+                repo.display()
+            );
             let pinned = load_pinned_release_trust_roots(&repo)?;
             if pinned.is_empty() {
                 return Err(format!(
@@ -484,7 +706,7 @@ pub(crate) fn run(action: ReleaseAction) -> Result<(), String> {
             old_key_file,
             out,
             attestation_out,
-            no_attest,
+            recovery_auth,
         } => {
             let params = parse_hss_params(&hash, &lmots, levels, heights.as_deref())?;
             let id = match key_id {
@@ -499,33 +721,10 @@ pub(crate) fn run(action: ReleaseAction) -> Result<(), String> {
             let old_key_path = old_key_file.unwrap_or_else(|| new_key_path.clone());
             let now = unix_now();
 
-            let new_kp = LmsReleaseKeyPair::generate_with_params(id, params)?;
-
-            let mut archived_backup_path: Option<PathBuf> = None;
-            let rotation_att = if old_key_path.try_exists().map_err(|e| e.to_string())? {
-                let mut old_kp = LmsReleaseKeyPair::load(&old_key_path)?;
-                let att = if !no_attest && !old_kp.is_exhausted() {
-                    let payload = ReleaseRotationPayload {
-                        previous_key_id: old_kp.public.key_id.clone(),
-                        previous_hss_public_key_hex: old_kp.public.hss_public_key_hex.clone(),
-                        new_key_id: new_kp.public.key_id.clone(),
-                        new_hss_public_key_hex: new_kp.public.hss_public_key_hex.clone(),
-                        rotated_at_unix: now,
-                    };
-                    Some(old_kp.sign_rotation_persisted(&old_key_path, payload)?)
-                } else {
-                    None
-                };
-                if old_key_path == new_key_path {
-                    let backup = archive_key_backup_path(&old_key_path, &old_kp.public.key_id);
-                    let raw_old = fs::read(&old_key_path).map_err(|e| e.to_string())?;
-                    write_private(&backup, &raw_old, true)?;
-                    archived_backup_path = Some(backup);
-                }
-                att
-            } else {
-                None
-            };
+            let has_active_root = ws
+                .release_trust_roots
+                .iter()
+                .any(|r| r.status == ReleaseTrustRootStatus::Active);
 
             let replace_dest = old_key_path == new_key_path
                 && new_key_path.try_exists().map_err(|e| e.to_string())?;
@@ -535,13 +734,78 @@ pub(crate) fn run(action: ReleaseAction) -> Result<(), String> {
                     new_key_path.display()
                 ));
             }
+
+            let new_kp = LmsReleaseKeyPair::generate_with_params(id, params)?;
+
+            let mut archived_backup_path: Option<PathBuf> = None;
+            let mut old_key_backup_material: Option<(PathBuf, Vec<u8>)> = None;
+            let rotation_att = if let Some(ref recovery_path) = recovery_auth {
+                let raw = fs::read_to_string(recovery_path).map_err(|e| {
+                    format!("Read recovery authorization {}: {e}", recovery_path.display())
+                })?;
+                let auth: ReleaseRootRecoveryAuthorization =
+                    serde_json::from_str(&raw).map_err(|e| {
+                        format!(
+                            "Invalid recovery authorization JSON {}: {e}",
+                            recovery_path.display()
+                        )
+                    })?;
+                ws.recover_release_trust_root(&new_kp.public, &auth)?;
+                if old_key_path == new_key_path
+                    && old_key_path.try_exists().map_err(|e| e.to_string())?
+                {
+                    let old_kp = LmsReleaseKeyPair::load(&old_key_path)?;
+                    let backup = archive_key_backup_path(&old_key_path, &old_kp.public.key_id);
+                    let raw_old = fs::read(&old_key_path).map_err(|e| e.to_string())?;
+                    old_key_backup_material = Some((backup, raw_old));
+                }
+                None
+            } else {
+                let att = if old_key_path.try_exists().map_err(|e| e.to_string())? {
+                    let mut old_kp = LmsReleaseKeyPair::load(&old_key_path)?;
+                    if old_kp.is_exhausted() {
+                        return Err(format!(
+                            "Previous release key '{}' is exhausted and cannot sign a rotation attestation; provide --recovery-auth with dual capability authorization (approver != author).",
+                            old_kp.public.key_id
+                        ));
+                    }
+                    let payload = ReleaseRotationPayload {
+                        previous_key_id: old_kp.public.key_id.clone(),
+                        previous_hss_public_key_hex: old_kp.public.hss_public_key_hex.clone(),
+                        new_key_id: new_kp.public.key_id.clone(),
+                        new_hss_public_key_hex: new_kp.public.hss_public_key_hex.clone(),
+                        rotated_at_unix: now,
+                    };
+                    let att = old_kp.sign_rotation_persisted(&old_key_path, payload)?;
+                    if old_key_path == new_key_path {
+                        let backup =
+                            archive_key_backup_path(&old_key_path, &old_kp.public.key_id);
+                        let raw_old = fs::read(&old_key_path).map_err(|e| e.to_string())?;
+                        old_key_backup_material = Some((backup, raw_old));
+                    }
+                    Some(att)
+                } else if has_active_root {
+                    return Err(format!(
+                        "Active pinned release trust root exists in .ket/config.json, but previous key file {} was not found. Supply --old-key-file for the active root or --recovery-auth with dual capability authorization (approver != author).",
+                        old_key_path.display()
+                    ));
+                } else {
+                    None
+                };
+                ws.rotate_release_trust_root(&new_kp.public, now, att.clone())?;
+                att
+            };
+
+            if let Some((backup, raw_old)) = old_key_backup_material {
+                write_private(&backup, &raw_old, true)?;
+                archived_backup_path = Some(backup);
+            }
+
             write_private(
                 &new_key_path,
                 schema::encode(&new_kp)?.as_bytes(),
                 replace_dest,
             )?;
-
-            ws.rotate_release_trust_root(&new_kp.public, now, rotation_att.clone())?;
 
             if let Some(ref pub_out) = out {
                 write_atomic(

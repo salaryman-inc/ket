@@ -25,10 +25,11 @@ use ket_crypto::persistence::{read_json_lines_with_bytes, WorkspaceLock};
 use ket_crypto::schema;
 use ket_crypto::{
     allows_pattern, authorize_cosigner_with_context, build_slsa_provenance_bundle,
-    partition_for_excision, patch_digest_sha512, sign_patch, verify_crl_offline,
-    verify_landing_approval, verify_patch_signature, verify_release_rotation_attestation,
-    ActorKeyPair, AuthDecision, CapabilityPolicy, KeyRegistry, LmsReleaseAttestation,
-    LmsReleaseKeyPair, LmsReleasePublicKey, PatchLogStore, ProvenanceBuildInput, ReleaseManifest,
+    canonical_release_root_recovery_bytes, partition_for_excision, patch_digest_sha512,
+    sign_patch, verify_crl_offline, verify_landing_approval, verify_patch_signature,
+    verify_release_rotation_attestation, ActorKeyPair, AuthDecision, CapabilityPolicy, KeyRegistry,
+    LmsReleaseAttestation, LmsReleaseKeyPair, LmsReleasePublicKey, PatchLogStore,
+    ProvenanceBuildInput, ReleaseManifest, ReleaseRootRecoveryAuthorization,
     ReleaseRotationAttestation, ReleaseTrustRoot, ReleaseTrustRootStatus, ShortLivedCert,
     SignedCrl, SlsaProvenanceBundle,
 };
@@ -4610,23 +4611,34 @@ impl KetWorkspaceServer {
         hex::encode(h.finalize())
     }
 
-    /// Sign a frozen `prod`/Frontier release snapshot with stateful RFC 8554 / SP 800-208 LMS/HSS.
-    pub fn sign_release_snapshot(
+    /// Build a frozen `prod`/Frontier release manifest bound optionally to `SHA512SUMS`.
+    pub fn release_manifest(
         &self,
-        lms_keys: &mut LmsReleaseKeyPair,
         release_tag: &str,
-    ) -> Result<LmsReleaseAttestation, String> {
+        sha512_sums_sha512: Option<String>,
+    ) -> ReleaseManifest {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        let manifest = ReleaseManifest {
+        ReleaseManifest {
             release_tag: release_tag.to_string(),
             frontier_id: self.repo.frontier_id(),
             graph_sha512: self.graph_sha512(),
             log_tip_sha512: self.log.tip_hash(),
             issued_at_unix: now,
-        };
-        lms_keys.sign_release(manifest)
+            sha512_sums_sha512,
+        }
+    }
+
+    /// Sign a frozen `prod`/Frontier release snapshot with durable WAL-backed RFC 8554 / SP 800-208 LMS/HSS.
+    pub fn sign_release_snapshot(
+        &self,
+        state_path: &Path,
+        lms_keys: &mut LmsReleaseKeyPair,
+        release_tag: &str,
+    ) -> Result<LmsReleaseAttestation, String> {
+        let manifest = self.release_manifest(release_tag, None);
+        lms_keys.sign_release_persisted(state_path, manifest)
     }
 
     /// Pin an active RFC 8554 HSS release trust root in `.ket/config.json`.
@@ -4653,24 +4665,20 @@ impl KetWorkspaceServer {
     }
 
     /// Archive active release trust root(s) for historical verification and pin a successor root.
+    ///
+    /// Fails closed when an active pinned root exists unless `rotation_attestation` is validly
+    /// signed by that currently pinned active root.
     pub fn rotate_release_trust_root(
         &mut self,
         new_public: &LmsReleasePublicKey,
         rotated_at_unix: u64,
         rotation_attestation: Option<ReleaseRotationAttestation>,
     ) -> Result<ReleaseTrustRoot, String> {
-        if let Some(ref att) = rotation_attestation {
-            if att.payload.new_key_id != new_public.key_id
-                || att.payload.new_hss_public_key_hex != new_public.hss_public_key_hex
-            {
-                return Err("Rotation attestation successor does not match new public key".into());
-            }
-            if !verify_release_rotation_attestation(&att.payload.previous_hss_public_key_hex, att) {
-                return Err("Rotation attestation cryptographic verification failed".into());
-            }
-        }
-        let next_root =
-            ReleaseTrustRoot::active_from_public(new_public, rotated_at_unix, rotation_attestation)?;
+        let next_root = ReleaseTrustRoot::active_from_public(
+            new_public,
+            rotated_at_unix,
+            rotation_attestation,
+        )?;
         self.mutate(true, |ws| {
             if ws.release_trust_roots.iter().any(|r| {
                 r.key_id == next_root.key_id
@@ -4681,10 +4689,181 @@ impl KetWorkspaceServer {
                     next_root.key_id
                 ));
             }
+            let active_roots: Vec<&ReleaseTrustRoot> = ws
+                .release_trust_roots
+                .iter()
+                .filter(|r| r.status == ReleaseTrustRootStatus::Active)
+                .collect();
+            match next_root.rotation_attestation.as_ref() {
+                Some(att) => {
+                    if att.payload.new_key_id != new_public.key_id
+                        || att.payload.new_hss_public_key_hex != new_public.hss_public_key_hex
+                    {
+                        return Err(
+                            "Rotation attestation successor does not match new public key".into(),
+                        );
+                    }
+                    let pinned_predecessor = if active_roots.is_empty() {
+                        ws.release_trust_roots.iter().find(|r| {
+                            r.status != ReleaseTrustRootStatus::Revoked
+                                && r.key_id == att.payload.previous_key_id
+                                && r.hss_public_key_hex == att.payload.previous_hss_public_key_hex
+                        })
+                    } else {
+                        active_roots.iter().copied().find(|r| {
+                            r.key_id == att.payload.previous_key_id
+                                && r.hss_public_key_hex == att.payload.previous_hss_public_key_hex
+                        })
+                    };
+                    let Some(predecessor) = pinned_predecessor else {
+                        return Err(format!(
+                            "Rotation attestation predecessor '{}' does not match any currently pinned active release trust root",
+                            att.payload.previous_key_id
+                        ));
+                    };
+                    if !verify_release_rotation_attestation(&predecessor.hss_public_key_hex, att) {
+                        return Err(
+                            "Rotation attestation cryptographic verification against pinned active root failed"
+                                .into(),
+                        );
+                    }
+                }
+                None => {
+                    if !active_roots.is_empty() {
+                        return Err(
+                            "Cannot rotate active release trust root without a valid rotation attestation signed by the currently pinned active root; for exhausted or compromised keys use capability-authorized recovery rotation (approver != author)"
+                                .into(),
+                        );
+                    }
+                }
+            }
             for existing in &mut ws.release_trust_roots {
                 if existing.status == ReleaseTrustRootStatus::Active {
                     existing.status = ReleaseTrustRootStatus::Archived;
                     existing.rotated_at_unix = Some(rotated_at_unix);
+                    existing.superseded_by = Some(next_root.key_id.clone());
+                }
+            }
+            ws.release_trust_roots.push(next_root.clone());
+            Ok(next_root)
+        })
+    }
+
+    /// Emergency release trust-root recovery for exhausted or compromised LMS/HSS roots.
+    ///
+    /// Requires dual independent ML-DSA-87 signatures from enrolled, non-revoked principals
+    /// (`approver_id != author_id`) where the author holds `can_manage_policy` and the independent
+    /// approver holds `can_manage_policy` or `prod` environment approval capability.
+    pub fn recover_release_trust_root(
+        &mut self,
+        new_public: &LmsReleasePublicKey,
+        recovery: &ReleaseRootRecoveryAuthorization,
+    ) -> Result<ReleaseTrustRoot, String> {
+        let payload = &recovery.payload;
+        if payload.new_key_id != new_public.key_id
+            || payload.new_hss_public_key_hex != new_public.hss_public_key_hex
+        {
+            return Err("Recovery authorization successor does not match new public key".into());
+        }
+        if payload.reason.trim().is_empty() {
+            return Err("Recovery authorization must specify a non-empty reason".into());
+        }
+        if payload.author_id.trim().is_empty()
+            || payload.approver_id.trim().is_empty()
+            || payload.author_id == payload.approver_id
+        {
+            return Err(
+                "Recovery authorization requires two distinct principals (approver != author)"
+                    .into(),
+            );
+        }
+        let canonical_bytes = canonical_release_root_recovery_bytes(payload)?;
+        let next_root =
+            ReleaseTrustRoot::active_from_public(new_public, payload.rotated_at_unix, None)?;
+        self.mutate(true, |ws| {
+            if ws.release_trust_roots.iter().any(|r| {
+                r.key_id == next_root.key_id
+                    || r.hss_public_key_hex == next_root.hss_public_key_hex
+            }) {
+                return Err(format!(
+                    "Release trust root '{}' (or its public key) is already pinned in .ket/config.json",
+                    next_root.key_id
+                ));
+            }
+            let active_ids: BTreeSet<String> = ws
+                .release_trust_roots
+                .iter()
+                .filter(|r| r.status == ReleaseTrustRootStatus::Active)
+                .map(|r| r.key_id.clone())
+                .collect();
+            if active_ids.is_empty() {
+                return Err(
+                    "Recovery rotation is only applicable when an active pinned release trust root exists"
+                        .into(),
+                );
+            }
+            let declared_ids: BTreeSet<String> =
+                payload.superseded_key_ids.iter().cloned().collect();
+            if declared_ids != active_ids {
+                return Err(
+                    "Recovery authorization supersededKeyIds must exactly match currently active pinned trust roots"
+                        .into(),
+                );
+            }
+            for actor_id in [&payload.author_id, &payload.approver_id] {
+                if ws.access.revoked_actors.contains_key(actor_id) {
+                    return Err(format!(
+                        "Recovery principal '{actor_id}' is revoked and cannot authorize root recovery"
+                    ));
+                }
+                if ws.access.active_certs.contains_key(actor_id) {
+                    return Err(format!(
+                        "Recovery principal '{actor_id}' is certificate-scoped and cannot perform root recovery"
+                    ));
+                }
+            }
+            let author_key = ws.keys.get(&payload.author_id).ok_or_else(|| {
+                format!("Recovery author '{}' is not enrolled", payload.author_id)
+            })?;
+            let author_policy = ws.policies.get(&payload.author_id).ok_or_else(|| {
+                format!(
+                    "No active policy for recovery author '{}'",
+                    payload.author_id
+                )
+            })?;
+            if !author_policy.can_manage_policy {
+                return Err(format!(
+                    "Recovery author '{}' lacks can_manage_policy capability",
+                    payload.author_id
+                ));
+            }
+            let approver_key = ws.keys.get(&payload.approver_id).ok_or_else(|| {
+                format!("Recovery approver '{}' is not enrolled", payload.approver_id)
+            })?;
+            let approver_policy = ws.policies.get(&payload.approver_id).ok_or_else(|| {
+                format!(
+                    "No active policy for recovery approver '{}'",
+                    payload.approver_id
+                )
+            })?;
+            let approver_authorized = approver_policy.can_manage_policy
+                || allows_pattern(&approver_policy.can_approve_envs, "prod");
+            if !approver_authorized {
+                return Err(format!(
+                    "Recovery approver '{}' lacks policy management or prod approval capability",
+                    payload.approver_id
+                ));
+            }
+            if !author_key.verify_bytes(&canonical_bytes, &recovery.author_signature_b64) {
+                return Err("Recovery authorization author ML-DSA-87 signature invalid".into());
+            }
+            if !approver_key.verify_bytes(&canonical_bytes, &recovery.approver_signature_b64) {
+                return Err("Recovery authorization approver ML-DSA-87 signature invalid".into());
+            }
+            for existing in &mut ws.release_trust_roots {
+                if existing.status == ReleaseTrustRootStatus::Active {
+                    existing.status = ReleaseTrustRootStatus::Archived;
+                    existing.rotated_at_unix = Some(payload.rotated_at_unix);
                     existing.superseded_by = Some(next_root.key_id.clone());
                 }
             }

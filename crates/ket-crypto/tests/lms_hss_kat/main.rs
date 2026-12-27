@@ -18,6 +18,7 @@ fn sample_manifest(tag: &str) -> ReleaseManifest {
         graph_sha512: "a".repeat(128),
         log_tip_sha512: "b".repeat(128),
         issued_at_unix: 1_766_650_000,
+        sha512_sums_sha512: None,
     }
 }
 
@@ -200,17 +201,25 @@ fn verifies_and_reproduces_official_rfc9858_sp800_208_kat_vectors() {
 
 #[test]
 fn multilevel_hss_rotates_lower_trees_across_boundary_with_constant_root() {
-    for hash in [LmsHashAlgorithm::Sha256M32, LmsHashAlgorithm::Shake256M32] {
+    let dir = tempfile::tempdir().unwrap();
+    for (idx, hash) in [LmsHashAlgorithm::Sha256M32, LmsHashAlgorithm::Shake256M32]
+        .into_iter()
+        .enumerate()
+    {
         let params = HssParams::from_spec(hash, &[5, 5], 4).unwrap();
         assert_eq!(params.total_capacity(), 1024);
-        let mut kp = LmsReleaseKeyPair::generate_with_params("rot-test", params).unwrap();
+        let state_path = dir.path().join(format!("rot-{idx}.json"));
+        let mut kp =
+            LmsReleaseKeyPair::create_persisted(&state_path, "rot-test", params, false).unwrap();
         let root_pub = kp.public.clone();
 
         let mut leaf_31_sig = Vec::new();
         let mut leaf_32_sig = Vec::new();
 
         for i in 0..35u64 {
-            let att = kp.sign_release(sample_manifest(&format!("v0.1.{i}"))).unwrap();
+            let att = kp
+                .sign_release_persisted(&state_path, sample_manifest(&format!("v0.1.{i}")))
+                .unwrap();
             assert_eq!(att.leaf_index, i);
             assert_eq!(kp.public, root_pub);
             assert!(verify_lms_release_attestation(&root_pub, &att));
@@ -232,8 +241,12 @@ fn multilevel_hss_rotates_lower_trees_across_boundary_with_constant_root() {
 
     let l3_params = HssParams::from_spec(LmsHashAlgorithm::Sha256M32, &[5, 5, 5], 2).unwrap();
     assert_eq!(l3_params.total_capacity(), 32_768);
-    let mut l3 = LmsReleaseKeyPair::generate_with_params("l3-key", l3_params).unwrap();
-    let att0 = l3.sign_release(sample_manifest("v3.0.0")).unwrap();
+    let l3_path = dir.path().join("l3-key.json");
+    let mut l3 =
+        LmsReleaseKeyPair::create_persisted(&l3_path, "l3-key", l3_params, false).unwrap();
+    let att0 = l3
+        .sign_release_persisted(&l3_path, sample_manifest("v3.0.0"))
+        .unwrap();
     assert!(verify_lms_release_attestation(&l3.public, &att0));
 }
 

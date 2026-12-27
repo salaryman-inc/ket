@@ -127,33 +127,51 @@ ket release keygen . --pin --out release.pub
 # Inspect pinned trust roots, remaining leaf capacity, and low-leaf warnings
 ket release status .
 
-# Sign a frozen release snapshot (atomic locked + WAL-journaled leaf reservation)
-ket release sign . --tag v0.2.0 --out ket-v0.2.0-attestation.json --pubkey-out release.pub
+# Sign a frozen release snapshot (atomic locked + WAL-journaled leaf reservation; fails closed if key is missing unless --init)
+ket release sign . --tag v0.2.0 --sha512sums SHA512SUMS --out ket-v0.2.0-attestation.json --pubkey-out release.pub
 
-# Rotate to a fresh HSS keypair (archives old root) or revoke a compromised root
+# Rotate to a fresh HSS keypair (requires predecessor signature chained from the active pinned root,
+# or --recovery-auth with dual independent ML-DSA-87 signatures where approver != author)
 ket release rotate . --out release-v2.pub --attestation-out rotation-attestation.json
 ket release revoke <key-id> .
 ```
 
 ### Verifying a Downloaded Release Offline
 
-1. Verify archive integrity against `SHA512SUMS` (done automatically by `packaging/install.sh` and `packaging/install.ps1`):
+1. Verify archive integrity against `SHA512SUMS` and cryptographically verify the RFC 8554 LMS/HSS attestation binding `SHA512SUMS` against an out-of-band pinned root (supported directly by `packaging/install.sh` and `packaging/install.ps1`):
 
    ```sh
-   sha512sum -c SHA512SUMS --ignore-missing
+   # Unix installer with out-of-band pinned root and pre-installed verifier
+   sh packaging/install.sh --version v0.2.0 --pubkey release.pub --verifier /path/to/trusted/ket --require-attestation
+
+   # Windows installer with out-of-band pinned root and pre-installed verifier
+   powershell -File packaging/install.ps1 -Version v0.2.0 -Pubkey release.pub -Verifier C:\path\to\trusted\ket.exe -RequireAttestation
    ```
 
-2. Verify a signed RFC 8554 LMS/HSS release attestation completely offline—either against trust roots pinned in `.ket/config.json` or against an explicit out-of-band public key file (`--pubkey`):
+2. Verify a signed RFC 8554 LMS/HSS release attestation completely offline against an explicit out-of-band public key (`--pubkey`) or external trust-roots bundle (`--trust-roots`):
 
    ```sh
-   # Verify against pinned trust roots in .ket/config.json (rejects revoked roots)
-   ket release verify ket-v0.2.0-attestation.json --repo .
+   # Preferred: verify against an out-of-band pinned public key and SHA512SUMS binding
+   ket release verify ket-v0.2.0-attestation.json \
+     --pubkey release.pub \
+     --sha512sums SHA512SUMS \
+     --expected-tag v0.2.0
 
-   # Or verify against an explicit pinned public key file
-   ket release verify ket-v0.2.0-attestation.json --pubkey release.pub
+   # Or verify against an external trust-roots bundle (rejects revoked roots)
+   ket release verify ket-v0.2.0-attestation.json \
+     --trust-roots /etc/ket/release-trust-roots.json \
+     --sha512sums SHA512SUMS
+
+   # Repository-local lookup is refused by default to prevent self-referential trust;
+   # opt in explicitly only when the repository checkout itself is already authenticated:
+   ket release verify ket-v0.2.0-attestation.json --repo . --allow-repo-trust-roots
    ```
 
-### Maintainer Notes on `KET_RELEASE_SIGNING_KEY`
+### Operator Setup for Durable CI Release Signing (`.github/workflows/release.yml`)
 
-- **Dry-run without a secret:** If the `KET_RELEASE_SIGNING_KEY` repository secret is not configured, `.github/workflows/release.yml` still publishes `SHA512SUMS` and runs an ephemeral `ket release keygen --levels 1 --heights 5 --lmots w8 --pin` + `ket release sign` + `ket release verify` (both `--repo` and `--pubkey`) smoke test without uploading the ephemeral key as a production signature.
-- **Stateful LMS/HSS key discipline:** LMS/HSS is a **stateful** hash-based signature scheme—each one-time leaf index may be used **at most once**. Never reuse the same static `KET_RELEASE_SIGNING_KEY` JSON across two CI runs without advancing or rotating the persisted key state. Maintainers should either update/rotate `KET_RELEASE_SIGNING_KEY` immediately after each release or run `ket release sign` offline on a dedicated persistent signing host (which maintains the atomic WAL leaf reservation journal) and attach the resulting attestation and public key to the GitHub Release.
+- **Why static GitHub Secrets are forbidden for LMS/HSS:** LMS/HSS is a **stateful** hash-based signature scheme—reusing a single one-time LM-OTS leaf across two distinct messages breaks cryptographic unforgeability. Ephemeral GitHub Actions runners discard `$TMP_DIR` (including updated leaf counters and `<key-file>.lock` WAL journals) after every job, so `.github/workflows/release.yml` **never** writes a static `KET_RELEASE_SIGNING_KEY` to an ephemeral runner and **fails closed** on `push` to `refs/tags/v*` if durable signing is not configured.
+- **Required production configuration:**
+  1. Host a durable, exclusively locked signing service (backed by an HSM/KMS or persistent host running `ket release sign` with atomic WAL leaf reservations and `Idempotency-Key` deduplication) exposing `POST https://<host>/v1/release/sign`.
+  2. Configure repository variable (or secret) `KET_RELEASE_SIGNING_ENDPOINT` (`https://...`), repository variable `KET_RELEASE_SIGNING_KEY_ID` (used to serialize all signing jobs globally via concurrency group `release-signing-lms-<key-id>` with `cancel-in-progress: false`), and repository variable `KET_RELEASE_PINNED_PUBKEY` (the out-of-band pinned `LmsReleasePublicKey` JSON used to verify every returned attestation before publishing).
+  3. Authenticate the `publish` job via GitHub Actions OIDC (`id-token: write`, audience `ket-release-signer`) or secret `KET_RELEASE_SIGNING_TOKEN`.
+- **Dry-run isolation (`workflow_dispatch`):** Manually dispatching `release.yml` runs an isolated ephemeral LMS/HSS smoke test (`--allow-ephemeral-dryrun`) in a throwaway temp directory without accessing production signing endpoints, tokens, or keys, and never uploads the ephemeral attestation or publishes a GitHub Release.

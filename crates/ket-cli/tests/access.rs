@@ -12,7 +12,8 @@ fn command(root: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ket"));
     cmd.current_dir(root)
         .env("KET_HOME", root.parent().unwrap().join("private"))
-        .env_remove("KET_SIGNING_KEY");
+        .env_remove("KET_SIGNING_KEY")
+        .env_remove("GITHUB_ACTIONS");
     cmd
 }
 
@@ -306,6 +307,7 @@ fn persistence_lms_serializes_independent_workspaces_and_burns_failed_output() {
         ".",
         "--tag",
         "test",
+        "--init",
         "--key-file",
         "../shared.json",
         "--pubkey-out",

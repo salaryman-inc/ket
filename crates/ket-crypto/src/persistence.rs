@@ -1,7 +1,7 @@
 //! Persistence primitives shared by the audit log, release keys and workspace.
 
 use serde::de::DeserializeOwned;
-use std::fs::{self, File, TryLockError};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -72,15 +72,24 @@ fn publish(path: &Path, bytes: &[u8], private: bool, replace: bool) -> Result<()
 
 #[cfg(unix)]
 fn restrict_access(tmp: &tempfile::NamedTempFile) -> Result<(), String> {
+    restrict_file_access(tmp.as_file(), tmp.path())
+}
+
+#[cfg(unix)]
+fn restrict_file_access(file: &File, _path: &Path) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
-    tmp.as_file()
-        .set_permissions(fs::Permissions::from_mode(0o600))
+    file.set_permissions(fs::Permissions::from_mode(0o600))
         .map_err(|e| e.to_string())
 }
 
 #[cfg(windows)]
-fn restrict_access(tmp: &tempfile::NamedTempFile) -> Result<(), String> {
+fn windows_current_user_sid() -> Result<&'static str, String> {
     use std::process::Command;
+    use std::sync::OnceLock;
+    static SID: OnceLock<String> = OnceLock::new();
+    if let Some(cached) = SID.get() {
+        return Ok(cached.as_str());
+    }
     let system =
         std::path::PathBuf::from(std::env::var_os("SystemRoot").ok_or("Missing SystemRoot")?)
             .join("System32");
@@ -98,8 +107,24 @@ fn restrict_access(tmp: &tempfile::NamedTempFile) -> Result<(), String> {
     if !owner.status.success() || !sid.starts_with("S-1-") {
         return Err("Cannot identify the current Windows account".into());
     }
+    let _ = SID.set(sid.to_owned());
+    Ok(SID.get().map_or("", String::as_str))
+}
+
+#[cfg(windows)]
+fn restrict_access(tmp: &tempfile::NamedTempFile) -> Result<(), String> {
+    restrict_file_access(tmp.as_file(), tmp.path())
+}
+
+#[cfg(windows)]
+fn restrict_file_access(_file: &File, path: &Path) -> Result<(), String> {
+    use std::process::Command;
+    let system =
+        std::path::PathBuf::from(std::env::var_os("SystemRoot").ok_or("Missing SystemRoot")?)
+            .join("System32");
+    let sid = windows_current_user_sid()?;
     let result = Command::new(system.join("icacls.exe"))
-        .arg(tmp.path())
+        .arg(path)
         .args(["/inheritance:r", "/grant:r", &format!("*{sid}:F")])
         .output()
         .map_err(|e| e.to_string())?;
@@ -114,6 +139,11 @@ fn restrict_access(tmp: &tempfile::NamedTempFile) -> Result<(), String> {
 
 #[cfg(not(any(unix, windows)))]
 fn restrict_access(_: &tempfile::NamedTempFile) -> Result<(), String> {
+    Err("Private key storage is unsupported on this platform".into())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn restrict_file_access(_: &File, _: &Path) -> Result<(), String> {
     Err("Private key storage is unsupported on this platform".into())
 }
 
@@ -132,7 +162,7 @@ impl WorkspaceLock {
     fn acquire_for(dir: &Path, timeout: Duration) -> Result<Self, String> {
         ensure_directory(dir)?;
         let path = dir.join("lock");
-        Self::lock_file(&path, timeout)
+        Self::lock_file(&path, timeout, false)
     }
 
     /// A stable sibling lock survives atomic replacement and works across workspaces.
@@ -140,7 +170,7 @@ impl WorkspaceLock {
         ensure_directory(parent_dir(path))?;
         let mut name = path.as_os_str().to_owned();
         name.push(".lock");
-        let lock = Self::lock_file(Path::new(&name), Duration::from_secs(30))?;
+        let lock = Self::lock_file(Path::new(&name), Duration::from_secs(30), true)?;
         match fs::symlink_metadata(path) {
             Ok(meta) if !meta.is_file() => return Err("Expected a regular LMS state file".into()),
             Ok(meta) => {
@@ -191,19 +221,25 @@ impl WorkspaceLock {
             .map_err(|e| format!("Cannot commit LMS reservation: {e}"))
     }
 
-    fn lock_file(path: &Path, timeout: Duration) -> Result<Self, String> {
+    fn lock_file(path: &Path, timeout: Duration, private: bool) -> Result<Self, String> {
         let err = |e| format!("Cannot lock {}: {e}", path.display());
-        let file = File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)
-            .map_err(err)?;
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        if private {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(path).map_err(err)?;
         let start = Instant::now();
         loop {
             match file.try_lock() {
-                Ok(()) => return Ok(Self { file }),
+                Ok(()) => {
+                    if private {
+                        restrict_file_access(&file, path)?;
+                    }
+                    return Ok(Self { file });
+                }
                 Err(TryLockError::Error(e)) => return Err(err(e)),
                 Err(TryLockError::WouldBlock) if start.elapsed() >= timeout => {
                     return Err(format!(

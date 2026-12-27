@@ -6,6 +6,11 @@ VERSION="${KET_VERSION:-latest}"
 INSTALL_DIR="${KET_INSTALL_DIR:-${HOME}/.local/bin}"
 BASE_URL="${KET_INSTALL_BASE_URL:-}"
 TARGET_OVERRIDE="${KET_INSTALL_TARGET:-}"
+PUBKEY_PATH="${KET_RELEASE_PUBKEY:-}"
+VERIFIER_BIN="${KET_VERIFIER_BIN:-}"
+REQUIRE_ATTESTATION="${KET_REQUIRE_ATTESTATION:-0}"
+ALLOW_CHECKSUM_ONLY="${KET_ALLOW_UNVERIFIED_CHECKSUM_ONLY:-0}"
+PINNED_RELEASE_PUBKEY_JSON="${KET_PINNED_RELEASE_PUBKEY_JSON:-}"
 
 usage() {
     cat <<'EOF'
@@ -15,16 +20,25 @@ Usage:
   install.sh [options]
 
 Options:
-  --version <tag>     Release tag to install (e.g. v0.2.0 or latest; default: latest)
-  --dir <path>        Destination directory for the ket binary (default: ~/.local/bin)
-  --repo <owner/repo> GitHub repository (default: salaryman-inc/ket)
-  --base-url <url>    Override base download URL (https:// or local file:// mirror)
-  -h, --help          Show this help message
+  --version <tag>                  Release tag to install (e.g. v0.2.0 or latest; default: latest)
+  --dir <path>                     Destination directory for the ket binary (default: ~/.local/bin)
+  --repo <owner/repo>              GitHub repository (default: salaryman-inc/ket)
+  --base-url <url>                 Override base download URL (https:// or local file:// mirror)
+  --pubkey <path>                  Pinned out-of-band RFC 8554 LMS/HSS release public key JSON file
+  --verifier <path>                Pre-installed trusted ket binary for offline LMS/HSS verification
+  --require-attestation            Fail closed unless cryptographic LMS/HSS attestation succeeds
+  --allow-unverified-checksum-only Explicitly opt in to SHA512SUMS-only verification without a pinned root
+  -h, --help                       Show this help message
 
 Environment variables:
-  KET_VERSION           Same as --version
-  KET_INSTALL_DIR       Same as --dir
-  KET_INSTALL_BASE_URL  Same as --base-url
+  KET_VERSION                      Same as --version
+  KET_INSTALL_DIR                  Same as --dir
+  KET_INSTALL_BASE_URL             Same as --base-url
+  KET_RELEASE_PUBKEY               Same as --pubkey
+  KET_VERIFIER_BIN                 Same as --verifier
+  KET_REQUIRE_ATTESTATION          Set to 1 for --require-attestation
+  KET_ALLOW_UNVERIFIED_CHECKSUM_ONLY Set to 1 for --allow-unverified-checksum-only
+  KET_PINNED_RELEASE_PUBKEY_JSON   Optional inline pinned RFC 8554 LMS/HSS public key JSON
 EOF
 }
 
@@ -69,6 +83,32 @@ while [ "$#" -gt 0 ]; do
             ;;
         --base-url=*)
             BASE_URL="${1#--base-url=}"
+            shift
+            ;;
+        --pubkey)
+            [ "$#" -ge 2 ] || fail "--pubkey requires a value"
+            PUBKEY_PATH="$2"
+            shift 2
+            ;;
+        --pubkey=*)
+            PUBKEY_PATH="${1#--pubkey=}"
+            shift
+            ;;
+        --verifier)
+            [ "$#" -ge 2 ] || fail "--verifier requires a value"
+            VERIFIER_BIN="$2"
+            shift 2
+            ;;
+        --verifier=*)
+            VERIFIER_BIN="${1#--verifier=}"
+            shift
+            ;;
+        --require-attestation)
+            REQUIRE_ATTESTATION="1"
+            shift
+            ;;
+        --allow-unverified-checksum-only)
+            ALLOW_CHECKSUM_ONLY="1"
             shift
             ;;
         -h|--help)
@@ -155,6 +195,16 @@ compute_sha512() {
     fi
 }
 
+extract_json_string() {
+    json_file="$1"
+    field="$2"
+    tr -d '\r\n' < "$json_file" | sed -n "s/.*\"${field}\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" | head -n 1
+}
+
+if [ "$REQUIRE_ATTESTATION" = "1" ] && [ "$ALLOW_CHECKSUM_ONLY" = "1" ]; then
+    fail "cannot combine --require-attestation with --allow-unverified-checksum-only"
+fi
+
 TMP_DIR="$(mktemp -d)"
 cleanup() {
     rm -rf "$TMP_DIR"
@@ -217,6 +267,64 @@ if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
     fail "SHA-512 verification FAILED for ${ARCHIVE} (expected ${EXPECTED_SHA}, got ${ACTUAL_SHA})"
 fi
 printf 'Verified SHA-512 checksum for %s\n' "$ARCHIVE"
+
+PUBKEY_FILE=""
+if [ -n "$PUBKEY_PATH" ]; then
+    [ -f "$PUBKEY_PATH" ] || fail "pinned release public key not found: $PUBKEY_PATH"
+    PUBKEY_FILE="$PUBKEY_PATH"
+elif [ -n "$PINNED_RELEASE_PUBKEY_JSON" ] && [ "$ALLOW_CHECKSUM_ONLY" != "1" ]; then
+    PUBKEY_FILE="${TMP_DIR}/pinned-release.pub"
+    printf '%s' "$PINNED_RELEASE_PUBKEY_JSON" > "$PUBKEY_FILE"
+fi
+
+if [ "$REQUIRE_ATTESTATION" = "1" ] || [ -n "$PUBKEY_FILE" ]; then
+    if [ -z "$PUBKEY_FILE" ]; then
+        fail "cryptographic attestation verification required, but no pinned release public key was configured (--pubkey / KET_RELEASE_PUBKEY)"
+    fi
+
+    ATT_NAME="ket-${VERSION}-attestation.json"
+    ATT_PATH="${TMP_DIR}/${ATT_NAME}"
+    printf 'Downloading %s...\n' "$ATT_NAME"
+    download_file "${BASE_URL}/${ATT_NAME}" "$ATT_PATH"
+
+    ATT_TAG="$(extract_json_string "$ATT_PATH" "releaseTag")"
+    if [ "$ATT_TAG" != "$VERSION" ]; then
+        fail "attestation releaseTag mismatch (expected ${VERSION}, got ${ATT_TAG:-<missing>})"
+    fi
+
+    ATT_SUMS_SHA="$(extract_json_string "$ATT_PATH" "sha512SumsSha512" | tr 'A-Z' 'a-z')"
+    if ! printf '%s' "$ATT_SUMS_SHA" | grep -Eq '^[0-9a-f]{128}$'; then
+        fail "attestation is missing a valid 128-hex manifest.sha512SumsSha512 binding"
+    fi
+
+    ACTUAL_SUMS_SHA="$(compute_sha512 "$SUMS_PATH")"
+    if [ "$ATT_SUMS_SHA" != "$ACTUAL_SUMS_SHA" ]; then
+        fail "SHA512SUMS binding mismatch against ${ATT_NAME} (expected ${ATT_SUMS_SHA}, got ${ACTUAL_SUMS_SHA})"
+    fi
+    printf 'Verified %s binding to SHA512SUMS\n' "$ATT_NAME"
+
+    RESOLVED_VERIFIER=""
+    if [ -n "$VERIFIER_BIN" ]; then
+        [ -x "$VERIFIER_BIN" ] || fail "specified --verifier is not executable: $VERIFIER_BIN"
+        RESOLVED_VERIFIER="$VERIFIER_BIN"
+    elif [ -x "${INSTALL_DIR}/ket" ]; then
+        RESOLVED_VERIFIER="${INSTALL_DIR}/ket"
+    elif command -v ket >/dev/null 2>&1; then
+        RESOLVED_VERIFIER="$(command -v ket)"
+    else
+        fail "cannot verify RFC 8554 LMS/HSS attestation without an independent pre-installed ket verifier (refusing circular self-verification with the downloaded binary); pass --verifier <path-to-ket> or verify offline before installing"
+    fi
+
+    if ! "$RESOLVED_VERIFIER" release verify "$ATT_PATH" \
+        --pubkey "$PUBKEY_FILE" \
+        --sha512sums "$SUMS_PATH" \
+        --expected-tag "$VERSION"; then
+        fail "cryptographic RFC 8554 LMS/HSS release attestation verification FAILED for ${VERSION}"
+    fi
+    printf 'Verified RFC 8554 LMS/HSS release attestation for %s against pinned root\n' "$VERSION"
+elif [ "$ALLOW_CHECKSUM_ONLY" != "1" ]; then
+    printf 'WARNING: no pinned release public key configured (--pubkey / KET_RELEASE_PUBKEY); verifying same-origin SHA512SUMS only. Pass --pubkey <file> for RFC 8554 LMS/HSS attestation verification or --allow-unverified-checksum-only to acknowledge.\n' >&2
+fi
 
 EXTRACT_DIR="${TMP_DIR}/extract"
 mkdir -p "$EXTRACT_DIR"

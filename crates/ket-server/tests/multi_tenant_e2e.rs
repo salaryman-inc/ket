@@ -1163,8 +1163,18 @@ fn slsa_v1_provenance_export_links_sha512_audit_chain_and_rfc8554_lms_hss_attest
     land_price_edit(&mut ws, &key, 200);
     remote::push_url(&ws, &repo_url, Some(&auth)).unwrap();
 
-    let mut lms_kp = LmsReleaseKeyPair::generate("acme-release-root").unwrap();
-    let attestation = ws.sign_release_snapshot(&mut lms_kp, "v1.0.0").unwrap();
+    let lms_dir = tempfile::tempdir().unwrap();
+    let lms_path = lms_dir.path().join("acme-release-root.json");
+    let mut lms_kp = LmsReleaseKeyPair::create_persisted(
+        &lms_path,
+        "acme-release-root",
+        ket_crypto::HssParams::compact_l2(),
+        false,
+    )
+    .unwrap();
+    let attestation = ws
+        .sign_release_snapshot(&lms_path, &mut lms_kp, "v1.0.0")
+        .unwrap();
     let trust_root =
         ReleaseTrustRoot::active_from_public(&lms_kp.public, unix_now(), None).unwrap();
 
