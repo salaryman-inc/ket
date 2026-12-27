@@ -937,6 +937,26 @@ async fn update_org_policy(
     }
 }
 
+async fn list_repos(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(org): Path<String>,
+) -> Response {
+    if let Err(err) = require_admin(&state, &headers) {
+        return error_response(&err);
+    }
+    let state_clone = state.clone();
+    match run_blocking(&state, move || match state_clone.manager.list_repos(&org) {
+        Ok(repos) => (StatusCode::OK, Json(json!({ "org": org, "repos": repos }))).into_response(),
+        Err(err) => error_response(&err),
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(err) => error_response(&err),
+    }
+}
+
 async fn create_repo(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -990,6 +1010,31 @@ async fn enroll_repo_actor(
             &body.public_key_b64,
             body.policy,
         ) {
+            Ok(record) => (StatusCode::OK, Json(record)).into_response(),
+            Err(err) => error_response(&err),
+        }
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(err) => error_response(&err),
+    }
+}
+
+async fn revoke_repo_actor(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org, repo, actor_id)): Path<(String, String, String)>,
+) -> Response {
+    if let Err(err) = require_admin(&state, &headers) {
+        return error_response(&err);
+    }
+    let state_clone = state.clone();
+    match run_blocking(&state, move || {
+        match state_clone
+            .manager
+            .revoke_repo_actor(&org, &repo, &actor_id)
+        {
             Ok(record) => (StatusCode::OK, Json(record)).into_response(),
             Err(err) => error_response(&err),
         }
@@ -1743,8 +1788,12 @@ fn build_router(state: AppState) -> Router {
         .route("/v1/orgs", post(create_org))
         .route("/v1/orgs/{org}", get(get_org))
         .route("/v1/orgs/{org}/policy", put(update_org_policy))
-        .route("/v1/orgs/{org}/repos", post(create_repo))
+        .route("/v1/orgs/{org}/repos", get(list_repos).post(create_repo))
         .route("/v1/repos/{org}/{repo}/actors", post(enroll_repo_actor))
+        .route(
+            "/v1/repos/{org}/{repo}/actors/{actor_id}",
+            delete(revoke_repo_actor),
+        )
         .route("/v1/repos/{org}/{repo}/policy", put(update_repo_policy))
         .route("/v1/repos/{org}/{repo}/tokens", post(issue_repo_token))
         .route(
