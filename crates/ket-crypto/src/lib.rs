@@ -2241,6 +2241,7 @@ impl PatchLogStore {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::fs;
     use super::*;
     use ket_core::{ActorType, Edge, GraphOp, Principal};
