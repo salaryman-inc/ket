@@ -767,7 +767,7 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
                     NodeKind::Class => "cls",
                     _ => "fn",
                 };
-                graph.allocate_unique_id(prefix, &input.module, &d.name)
+                graph.allocate_deterministic_id(prefix, &input.module, &d.name)
             };
 
             let (symbol_spans, mut edges, bound) =

@@ -1,9 +1,21 @@
-use ket_daemon::{server::DaemonClient, KetHttpDaemon, KetWorkspaceServer, McpProfile};
+use ket_core::CausalPatch;
+use ket_crypto::{sign_patch, ActorKeyPair};
+use ket_daemon::{server::DaemonClient, sign_read_args, KetHttpDaemon, KetWorkspaceServer, McpProfile};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
+
+fn signed_rpc_land(daemon: &KetHttpDaemon, mut args: Value, key: &ActorKeyPair) -> Value {
+    args["prepareOnly"] = json!(true);
+    let prep = call(daemon, "ket_land", &args);
+    assert_eq!(prep["ok"], true, "{prep}");
+    let mut patch: CausalPatch = serde_json::from_value(prep["unsignedPatch"].clone()).unwrap();
+    args["prepareOnly"] = json!(false);
+    args["clientSignature"] = json!(sign_patch(&mut patch, key).unwrap());
+    call(daemon, "ket_land", &args)
+}
 
 fn workspace() -> (tempfile::TempDir, KetWorkspaceServer) {
     let dir = tempfile::tempdir().unwrap();
@@ -59,8 +71,10 @@ fn next_event(reader: &mut impl BufRead) -> String {
 #[test]
 fn clients_receive_live_commits_and_conflicts_while_reads_bypass_the_verifier() {
     let (_dir, mut ws) = workspace();
-    ws.ensure_agent("a").unwrap();
-    ws.ensure_agent("b").unwrap();
+    let key_a = ActorKeyPair::generate("a").unwrap();
+    let key_b = ActorKeyPair::generate("b").unwrap();
+    ws.register_public_key_agent("a", &key_a.public_key_b64, ket_crypto::CapabilityPolicy::default());
+    ws.register_public_key_agent("b", &key_b.public_key_b64, ket_crypto::CapabilityPolicy::default());
     let (started, wait) = mpsc::channel();
     let (release, blocked) = mpsc::channel();
     let gate = Mutex::new(Some(blocked));
@@ -83,12 +97,21 @@ fn clients_receive_live_commits_and_conflicts_while_reads_bypass_the_verifier() 
             "code": format!("export function f() {{ return {value}; }}")
         })
     };
+    let mut edit_a = edit("a", 1);
+    edit_a["prepareOnly"] = json!(true);
+    let prep_a = call(&daemon, "ket_land", &edit_a);
+    assert_eq!(prep_a["ok"], true, "{prep_a}");
+    let mut patch_a: CausalPatch = serde_json::from_value(prep_a["unsignedPatch"].clone()).unwrap();
+    edit_a["prepareOnly"] = json!(false);
+    edit_a["clientSignature"] = json!(sign_patch(&mut patch_a, &key_a).unwrap());
     std::thread::scope(|scope| {
-        let pending = scope.spawn(|| call(&daemon, "ket_land", &edit("a", 1)));
+        let pending = scope.spawn(|| call(&daemon, "ket_land", &edit_a));
         wait.recv_timeout(Duration::from_secs(10)).unwrap();
         assert_eq!(call(&daemon, "ket_status", &json!({}))["frontier"], "F0");
-        let read = call(&daemon, "ket_read", &json!({"actorId":"b","symbol":"f"}));
+        let read_args = sign_read_args(&key_b, json!({"symbol":"f"}), None).unwrap();
+        let read = call(&daemon, "ket_read", &read_args);
         assert_eq!(read["baseFrontier"], "F0");
+        assert_eq!(read["readTracked"], true);
         assert!(read["code"].as_str().unwrap().contains("return 0"));
         release.send(()).unwrap();
         assert_eq!(pending.join().unwrap()["status"], "collapsed");
@@ -103,7 +126,7 @@ fn clients_receive_live_commits_and_conflicts_while_reads_bypass_the_verifier() 
     assert!(settled.contains(r#""state":"settled""#), "{settled}");
     assert_eq!(call(&daemon, "ket_status", &json!({}))["frontier"], "F1");
     assert_eq!(
-        call(&daemon, "ket_land", &edit("b", 2))["status"],
+        signed_rpc_land(&daemon, edit("b", 2), &key_b)["status"],
         "superposition"
     );
     assert!(next_event(&mut first).contains("event: superposition"));
@@ -436,17 +459,39 @@ fn outbound_webhook_signs_hmac_retries_503_enforces_timeout_and_accepts_https() 
 
 #[test]
 fn inbound_deployment_callbacks_reject_replays_stale_and_out_of_order_across_restarts() {
+    use base64::engine::general_purpose::STANDARD as B64;
+    use base64::Engine;
     use ket_daemon::compute_webhook_signature;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     let (dir, mut ws) = workspace();
-    ws.ensure_agent("bot").unwrap();
+    let bot = ActorKeyPair::generate("bot").unwrap();
+    ws.register_public_key_agent("bot", &bot.public_key_b64, ket_crypto::CapabilityPolicy::default());
     ws.set_webhook_max_age_secs(120);
-    ws.call_tool(
-        "ket_preview_create",
-        &json!({"slug": "feat", "author": "bot", "baseEnv": "prod", "patchIds": []}),
-    )
-    .unwrap();
+    let prep = ws
+        .call_tool(
+            "ket_preview_create",
+            &json!({"slug": "feat", "author": "bot", "baseEnv": "prod", "patchIds": [], "prepareOnly": true}),
+        )
+        .unwrap();
+    let sig = bot
+        .sign_bytes(&B64.decode(prep["canonicalPayloadB64"].as_str().unwrap()).unwrap())
+        .unwrap();
+    let created = ws
+        .call_tool(
+            "ket_preview_create",
+            &json!({
+                "slug": "feat",
+                "author": "bot",
+                "baseEnv": "prod",
+                "patchIds": [],
+                "nonce": prep["nonce"],
+                "timestamp": prep["timestamp"],
+                "signature": sig,
+            }),
+        )
+        .unwrap();
+    assert_eq!(created["ok"], true, "{created}");
     ws.persist_all().unwrap();
 
     let secret = "inbound-callback-secret-74";

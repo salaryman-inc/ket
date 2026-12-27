@@ -49,15 +49,19 @@ fn fixture() -> Fixture {
 }
 
 fn edit(ws: &mut KetWorkspaceServer, name: &str) {
-    let result = ws
-        .call_tool(
-            "ket_land",
-            &json!({
-                "actorId": "bot", "module": name, "symbol": name,
-                "language": "py", "code": format!("def {name}():\n    return 42\n"),
-            }),
-        )
-        .unwrap();
+    let bot = ws.keys.get("bot").unwrap().clone();
+    let mut req = json!({
+        "actorId": "bot", "module": name, "symbol": name,
+        "language": "py", "code": format!("def {name}():\n    return 42\n"),
+        "prepareOnly": true,
+    });
+    let prep = ws.call_tool("ket_land", &req).unwrap();
+    assert_eq!(prep["ok"], true, "{prep}");
+    let mut patch: ket_core::CausalPatch =
+        serde_json::from_value(prep["unsignedPatch"].clone()).unwrap();
+    req["prepareOnly"] = json!(false);
+    req["clientSignature"] = json!(ket_crypto::sign_patch(&mut patch, &bot).unwrap());
+    let result = ws.call_tool("ket_land", &req).unwrap();
     assert_eq!(result["status"], "collapsed", "{result}");
 }
 
@@ -195,8 +199,36 @@ fn persistence_checkpoint_must_match_the_log_prefix_and_excision_set() {
     ws.persist_all().unwrap();
     let manifest = root.join(".ket/checkpoints/latest.json");
     let old = fs::read(&manifest).unwrap();
-    ws.call_tool("ket_excise_actor", &json!({"actorId": "bot"}))
+    let human = ws.local_signer().unwrap();
+    let prep = ws
+        .call_tool(
+            "ket_excise_actor",
+            &json!({"actorId": "bot", "requesterId": human.actor_id, "prepareOnly": true}),
+        )
         .unwrap();
+    let sig = human
+        .sign_bytes(
+            &base64::Engine::decode(
+                &base64::engine::general_purpose::STANDARD,
+                prep["canonicalPayloadB64"].as_str().unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        ws.call_tool(
+            "ket_excise_actor",
+            &json!({
+                "actorId": "bot",
+                "requesterId": human.actor_id,
+                "nonce": prep["nonce"],
+                "timestamp": prep["timestamp"],
+                "requesterSignature": sig,
+            }),
+        )
+        .unwrap()["ok"],
+        true
+    );
     write_atomic(&manifest, &old).unwrap();
     let reopened = open(root).unwrap();
     assert_eq!(reopened.checkpoint_replayed_from, 0);
@@ -272,15 +304,44 @@ fn persistence_simultaneous_stdio_daemons_refresh_without_a_log_advance() {
         assert!(line.contains("serverInfo"), "{line}");
         children.push((child, input, output));
     }
+    let ws_meta = open(dir.path()).unwrap();
+    let human = ws_meta.local_signer().unwrap();
+    let ws_id = ws_meta.workspace_id();
+    let frontier = ws_meta.repo.frontier_id();
+    drop(ws_meta);
+    let now_ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
     let lock = lock_handle(dir.path());
     lock.try_lock().unwrap();
     for ((_, input, _), slug) in children.iter_mut().zip(["one", "two"]) {
+        let nonce = ket_daemon::generate_action_nonce().unwrap();
+        let sig = ket_daemon::sign_rpc_action(
+            "ket_preview_create",
+            &ws_id,
+            &frontier,
+            &human,
+            &json!({"slug": slug, "baseEnv": "prod", "patchIds": []}),
+            &nonce,
+            now_ts,
+        )
+        .unwrap();
         writeln!(
             input,
             "{}",
             json!({
                 "method":"tools/call", "id":2,
-                "params":{"name":"ket_preview_create","arguments":{"slug":slug,"author":"bot"}}
+                "params":{
+                    "name":"ket_preview_create",
+                    "arguments":{
+                        "slug":slug,
+                        "author":human.actor_id,
+                        "nonce":nonce,
+                        "timestamp":now_ts,
+                        "signature":sig
+                    }
+                }
             })
         )
         .unwrap();
@@ -304,15 +365,18 @@ fn persistence_log_only_replay_recovers_multi_patch_frontier_and_detects_truncat
     let dir = fixture();
     let mut ws = open(dir.path()).unwrap();
     ws.ensure_agent("bot").unwrap();
-    let queued = ws
-        .call_tool(
-            "ket_land",
-            &json!({
-                "actorId": "bot", "module": "left", "symbol": "left",
-                "language": "py", "code": "def left():\n    return 42\n", "solve":false,
-            }),
-        )
-        .unwrap();
+    let bot = ws.keys.get("bot").unwrap().clone();
+    let mut q_req = json!({
+        "actorId": "bot", "module": "left", "symbol": "left",
+        "language": "py", "code": "def left():\n    return 42\n", "solve": false,
+        "prepareOnly": true,
+    });
+    let q_prep = ws.call_tool("ket_land", &q_req).unwrap();
+    let mut q_patch: ket_core::CausalPatch =
+        serde_json::from_value(q_prep["unsignedPatch"].clone()).unwrap();
+    q_req["prepareOnly"] = json!(false);
+    q_req["clientSignature"] = json!(ket_crypto::sign_patch(&mut q_patch, &bot).unwrap());
+    let queued = ws.call_tool("ket_land", &q_req).unwrap();
     assert_eq!(queued["status"], "queued");
     edit(&mut ws, "right");
     assert_eq!(ws.log.entries.len(), 2);
@@ -354,16 +418,19 @@ fn persistence_verified_prefix_fast_path_replays_suffix_and_preserves_fail_close
     assert_eq!(reopened.log.entries.prefix_len(), 2);
     assert!(reopened.log.entries.suffix().is_empty());
 
-    reopened.ensure_agent("bot2").unwrap();
-    let suffix_result = reopened
-        .call_tool(
-            "ket_land",
-            &json!({
-                "actorId": "bot2", "module": "daemon", "symbol": "daemon",
-                "language": "py", "code": "def daemon():\n    return 42\n",
-            }),
-        )
-        .unwrap();
+    let bot2 = ket_crypto::ActorKeyPair::generate("bot2").unwrap();
+    reopened.register_public_key_agent("bot2", &bot2.public_key_b64, ket_crypto::CapabilityPolicy::default());
+    let mut s_req = json!({
+        "actorId": "bot2", "module": "daemon", "symbol": "daemon",
+        "language": "py", "code": "def daemon():\n    return 42\n",
+        "prepareOnly": true,
+    });
+    let s_prep = reopened.call_tool("ket_land", &s_req).unwrap();
+    let mut s_patch: ket_core::CausalPatch =
+        serde_json::from_value(s_prep["unsignedPatch"].clone()).unwrap();
+    s_req["prepareOnly"] = json!(false);
+    s_req["clientSignature"] = json!(ket_crypto::sign_patch(&mut s_patch, &bot2).unwrap());
+    let suffix_result = reopened.call_tool("ket_land", &s_req).unwrap();
     assert_eq!(suffix_result["status"], "collapsed", "{suffix_result}");
     drop(reopened);
 

@@ -350,13 +350,38 @@ if res < 0:
         "{stderr}"
     );
 
+    let ws_for_sig = open(root);
+    let alice_key = ws_for_sig.local_signer().unwrap();
+    let promote_nonce = ket_daemon::generate_action_nonce().unwrap();
+    let promote_ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let promote_sig = ket_daemon::sign_rpc_action(
+        "ket_promote",
+        &ws_for_sig.workspace_id(),
+        &ws_for_sig.repo.frontier_id(),
+        &alice_key,
+        &json!({"fromEnv": "dev", "toEnv": "prod"}),
+        &promote_nonce,
+        promote_ts,
+    )
+    .unwrap();
+    drop(ws_for_sig);
     let rpc_req = json!({
         "jsonrpc": "2.0",
         "id": 1,
         "method": "tools/call",
         "params": {
             "name": "ket_promote",
-            "arguments": {"fromEnv": "dev", "toEnv": "prod", "promotedBy": "alice"}
+            "arguments": {
+                "fromEnv": "dev",
+                "toEnv": "prod",
+                "promotedBy": "alice",
+                "nonce": promote_nonce,
+                "timestamp": promote_ts,
+                "signature": promote_sig
+            }
         }
     });
     let home = root.parent().unwrap().join("ket-home");

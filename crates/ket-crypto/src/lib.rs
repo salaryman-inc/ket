@@ -161,6 +161,45 @@ pub fn canonical_landing_approval_payload(
     out
 }
 
+/// Canonical ML-DSA-87 signing payload for state-mutating daemon RPC actions,
+/// binding action, workspace, frontier, target parameters, actor, nonce, and timestamp.
+pub fn canonical_rpc_action_payload(
+    action: &str,
+    workspace_id: &str,
+    frontier: &str,
+    actor_id: &str,
+    target: &serde_json::Value,
+    nonce: &str,
+    timestamp: u64,
+) -> Vec<u8> {
+    let mut out = b"ket-rpc-action-v1:".to_vec();
+    let body = serde_json::json!({
+        "version": 1,
+        "action": action,
+        "workspaceId": workspace_id,
+        "frontier": frontier,
+        "actorId": actor_id,
+        "target": target,
+        "nonce": nonce,
+        "timestamp": timestamp,
+    });
+    out.extend_from_slice(&serde_json::to_vec(&body).unwrap_or_default());
+    out
+}
+
+/// Canonical ML-DSA-87 signing payload for authenticated `ket_read` tracking.
+pub fn canonical_read_payload(actor_id: &str, target: &str, timestamp: u64) -> Vec<u8> {
+    let mut out = b"ket-read-v1:".to_vec();
+    let body = serde_json::json!({
+        "version": 1,
+        "actorId": actor_id,
+        "target": target,
+        "timestamp": timestamp,
+    });
+    out.extend_from_slice(&serde_json::to_vec(&body).unwrap_or_default());
+    out
+}
+
 pub fn sign_landing_approval(
     auth: &mut LandingAuthorization,
     cosigner_kp: &ActorKeyPair,

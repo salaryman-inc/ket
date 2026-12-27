@@ -17,6 +17,40 @@ fn ket(root: &Path, args: &[&str], ok: bool) -> String {
     String::from_utf8(if ok { out.stdout } else { out.stderr }).unwrap()
 }
 
+fn signed_land(
+    ws: &mut KetWorkspaceServer,
+    mut args: Value,
+    key: &ActorKeyPair,
+) -> Value {
+    args["prepareOnly"] = json!(true);
+    let prep = ws.call_tool("ket_land", &args).unwrap();
+    assert_eq!(prep["ok"], true, "{prep}");
+    let mut patch: CausalPatch = serde_json::from_value(prep["unsignedPatch"].clone()).unwrap();
+    args["prepareOnly"] = json!(false);
+    args["clientSignature"] = json!(sign_patch(&mut patch, key).unwrap());
+    ws.call_tool("ket_land", &args).unwrap()
+}
+
+fn signed_solve(ws: &mut KetWorkspaceServer, key: &ActorKeyPair) -> Result<Value, String> {
+    let prep = ws
+        .call_tool("ket_solve", &json!({"actorId": key.actor_id, "prepareOnly": true}))?;
+    let payload = base64::Engine::decode(
+        &base64::engine::general_purpose::STANDARD,
+        prep["canonicalPayloadB64"].as_str().unwrap(),
+    )
+    .unwrap();
+    let sig = key.sign_bytes(&payload)?;
+    ws.call_tool(
+        "ket_solve",
+        &json!({
+            "actorId": key.actor_id,
+            "nonce": prep["nonce"],
+            "timestamp": prep["timestamp"],
+            "signature": sig,
+        }),
+    )
+}
+
 fn fixture() -> (tempfile::TempDir, std::path::PathBuf) {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("project");
@@ -27,19 +61,19 @@ fn fixture() -> (tempfile::TempDir, std::path::PathBuf) {
     let mut ws = KetWorkspaceServer::new(&root, None, McpProfile::Full)
         .unwrap()
         .with_key_home(tmp.path().join("ket-home"));
-    ws.ensure_agent("bot").unwrap();
-    let result = ws
-        .call_tool(
-            "ket_land",
-            &json!({
-                "actorId":"bot","module":"test","symbol":"price","language":"py",
-                "code":"def price():\n    return 1\n",
-            }),
-        )
-        .unwrap();
+    let bot = ActorKeyPair::generate("bot").unwrap();
+    ws.register_public_key_agent("bot", &bot.public_key_b64, CapabilityPolicy::default());
+    let result = signed_land(
+        &mut ws,
+        json!({
+            "actorId":"bot","module":"test","symbol":"price","language":"py",
+            "code":"def price():\n    return 1\n",
+        }),
+        &bot,
+    );
     assert_eq!(result["status"], "collapsed", "{result}");
     ws.persist_all().unwrap();
-    let att = ws.log.sign_tip(ws.keys.get("bot").unwrap()).unwrap();
+    let att = ws.log.sign_tip(&bot).unwrap();
     fs::write(root.join("tip.json"), serde_json::to_vec(&att).unwrap()).unwrap();
     (tmp, root)
 }
@@ -452,18 +486,18 @@ fn causal_parent_validation_blocks_invalid_parents_across_direct_queued_signed_a
     assert_eq!(reopened.log.entries.len(), 2);
     ket(root, &["fsck"], true);
 
-    reopened.ensure_agent("a").unwrap();
+    let a_key = ActorKeyPair::generate("a").unwrap();
+    reopened.register_public_key_agent("a", &a_key.public_key_b64, CapabilityPolicy::default());
     reopened.ensure_agent("b").unwrap();
-    let r1 = reopened
-        .call_tool(
-            "ket_land",
-            &json!({
-                "actorId": "a", "symbol": "price", "baseFrontier": "F1",
-                "parents": ["p_1_bot"],
-                "code": "def price():\n    return 10\n"
-            }),
-        )
-        .unwrap();
+    let r1 = signed_land(
+        &mut reopened,
+        json!({
+            "actorId": "a", "symbol": "price", "baseFrontier": "F1",
+            "parents": ["p_1_bot"],
+            "code": "def price():\n    return 10\n"
+        }),
+        &a_key,
+    );
     assert_eq!(r1["status"], "superposition", "{r1}");
     let bad_resolve = reopened
         .call_tool(
@@ -521,9 +555,7 @@ fn causal_parent_validation_blocks_invalid_parents_across_direct_queued_signed_a
     let mut after_restart = KetWorkspaceServer::new(root, None, McpProfile::Full)
         .unwrap()
         .with_key_home(&home);
-    let solve_err = after_restart
-        .call_tool("ket_solve", &json!({}))
-        .unwrap_err();
+    let solve_err = signed_solve(&mut after_restart, &signed_key).unwrap_err();
     assert!(solve_err.contains("causal parent"), "{solve_err}");
 }
 
@@ -775,7 +807,7 @@ fn signed_landing_authorization_binds_env_mode_workspace_and_persists_through_qu
         .unwrap()
         .with_key_home(&home);
     assert_eq!(reopened.repo.pending_patches.len(), 1);
-    let solved = reopened.call_tool("ket_solve", &json!({})).unwrap();
+    let solved = signed_solve(&mut reopened, &human).unwrap();
     assert_eq!(solved["ok"], true, "{solved}");
     assert!(
         reopened.envs.environments["prod"]
@@ -937,20 +969,20 @@ fn persistence_fsck_repairs_and_migrates_delta_packed_checkpoints() {
     let mut ws = KetWorkspaceServer::new(&root, None, McpProfile::Full)
         .unwrap()
         .with_key_home(tmp.path().join("ket-home"));
-    ws.ensure_agent("bot").unwrap();
+    let bot = ActorKeyPair::generate("bot").unwrap();
+    ws.register_public_key_agent("bot", &bot.public_key_b64, CapabilityPolicy::default());
     for (idx, val) in [(0, 100), (1, 200)] {
-        let res = ws
-            .call_tool(
-                "ket_land",
-                &json!({
-                    "actorId": "bot",
-                    "module": format!("m{idx}"),
-                    "symbol": format!("f{idx}"),
-                    "language": "py",
-                    "code": format!("def f{idx}():\n    return {val}\n"),
-                }),
-            )
-            .unwrap();
+        let res = signed_land(
+            &mut ws,
+            json!({
+                "actorId": "bot",
+                "module": format!("m{idx}"),
+                "symbol": format!("f{idx}"),
+                "language": "py",
+                "code": format!("def f{idx}():\n    return {val}\n"),
+            }),
+            &bot,
+        );
         assert_eq!(res["status"], "collapsed", "{res}");
         ws.persist_all().unwrap();
     }

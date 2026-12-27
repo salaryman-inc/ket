@@ -1,5 +1,8 @@
 use super::handle_json_rpc;
-use crate::workspace::{KetWorkspaceServer, ReadTracking};
+use crate::workspace::{
+    check_tool_profile, unix_now_secs, KetWorkspaceServer, McpProfile, ReadAuthoritySnapshot,
+    ReadTracking,
+};
 use ket_core::{EdgeKind, GraphOp, SemanticGraph};
 use ket_crypto::verify_patch_signature;
 use serde_json::{json, Value};
@@ -20,6 +23,7 @@ pub(super) struct Snapshot {
     pub(super) tips: Vec<String>,
     pub(super) ui_state: Value,
     tracking: ReadTracking,
+    authority: ReadAuthoritySnapshot,
     excised: BTreeSet<String>,
     finality: ket_core::FinalityController,
     pub(super) revision: String,
@@ -290,6 +294,7 @@ impl Snapshot {
             tips,
             ui_state,
             tracking: ws.read_tracking.clone(),
+            authority: ReadAuthoritySnapshot::from_workspace(ws),
             excised: ws.excised_patch_ids.clone(),
             finality: ws.finality.clone(),
             revision: ws.revision_id()?,
@@ -330,7 +335,13 @@ impl Snapshot {
         match name {
             "ket_status" | "ket_explore" => Ok(self.status.clone()),
             "ket_envs" => Ok(self.envs.clone()),
-            "ket_read" => self.tracking.read(&self.graph, &self.frontier, args),
+            "ket_read" => self.tracking.read_authenticated(
+                &self.graph,
+                &self.frontier,
+                args,
+                unix_now_secs(),
+                |actor, cert| self.authority.verify_actor(actor, cert),
+            ),
             _ => Err(format!("Not a snapshot tool: {name}")),
         }
     }
@@ -340,21 +351,23 @@ pub(super) struct Dispatcher {
     workspace: Arc<Mutex<KetWorkspaceServer>>,
     writer: Arc<AsyncMutex<()>>,
     snapshot: RwLock<Arc<Snapshot>>,
+    profile: McpProfile,
     tools: Vec<Value>,
     pub(super) events: broadcast::Sender<Update>,
 }
 
 impl Dispatcher {
     pub(super) fn new(workspace: Arc<Mutex<KetWorkspaceServer>>) -> Result<Self, String> {
-        let (snapshot, tools) = {
+        let (snapshot, tools, profile) = {
             let mut ws = workspace.lock().map_err(|e| e.to_string())?;
             let _lock = ws.lock_current()?;
-            (Snapshot::capture(&mut ws)?, ws.get_tool_definitions())
+            (Snapshot::capture(&mut ws)?, ws.get_tool_definitions(), ws.profile)
         };
         Ok(Self {
             workspace,
             writer: Arc::default(),
             snapshot: RwLock::new(Arc::new(snapshot)),
+            profile,
             tools,
             events: broadcast::channel(EVENT_CAPACITY).0,
         })
@@ -419,7 +432,9 @@ impl Dispatcher {
             || matches!(name, "ket_read" | "ket_status" | "ket_explore" | "ket_envs")
         {
             let view = self.snapshot();
+            let profile = self.profile;
             return Ok(handle_json_rpc(&req, &self.tools, |tool, args| {
+                check_tool_profile(profile, tool)?;
                 view.read(tool, args)
             }));
         }

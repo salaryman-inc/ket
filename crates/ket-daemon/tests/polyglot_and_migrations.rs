@@ -1,8 +1,40 @@
-use ket_core::{MigrationStatus, NodeKind, SemanticGraph, VerificationResult, VerificationTimings, Witness};
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
+use ket_core::{
+    CausalPatch, MigrationStatus, NodeKind, SemanticGraph, VerificationResult, VerificationTimings,
+    Witness,
+};
+use ket_crypto::{sign_patch, ActorKeyPair, CapabilityPolicy};
 use ket_daemon::{KetWorkspaceServer, McpProfile};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::fs;
 use std::sync::Arc;
+
+fn signed_call(
+    ws: &mut KetWorkspaceServer,
+    tool: &str,
+    mut args: Value,
+    key: &ActorKeyPair,
+) -> Value {
+    args["prepareOnly"] = json!(true);
+    let prep = ws.call_tool(tool, &args).unwrap();
+    if prep["ok"] != true {
+        return prep;
+    }
+    args["prepareOnly"] = json!(false);
+    if prep["unsignedPatch"].is_null() {
+        let payload = B64
+            .decode(prep["canonicalPayloadB64"].as_str().unwrap())
+            .unwrap();
+        args["nonce"] = prep["nonce"].clone();
+        args["timestamp"] = prep["timestamp"].clone();
+        args["signature"] = json!(key.sign_bytes(&payload).unwrap());
+    } else {
+        let mut patch: CausalPatch = serde_json::from_value(prep["unsignedPatch"].clone()).unwrap();
+        args["clientSignature"] = json!(sign_patch(&mut patch, key).unwrap());
+    }
+    ws.call_tool(tool, &args).unwrap()
+}
 
 fn attach_fast_ok_verifier(ws: &mut KetWorkspaceServer) {
     ws.set_custom_verifier(Some(Arc::new(|_: &SemanticGraph, _: &[Witness]| {
@@ -43,8 +75,10 @@ fn tauri_command_edit_via_ket_land_updates_contract_and_flags_stale_svelte_calle
     )
     .unwrap();
     attach_fast_ok_verifier(&mut ws);
-    ws.ensure_agent("agent-rust").unwrap();
-    ws.ensure_agent("agent-svelte").unwrap();
+    let key_rust = ActorKeyPair::generate("agent-rust").unwrap();
+    let key_svelte = ActorKeyPair::generate("agent-svelte").unwrap();
+    ws.register_public_key_agent("agent-rust", &key_rust.public_key_b64, CapabilityPolicy::default());
+    ws.register_public_key_agent("agent-svelte", &key_svelte.public_key_b64, CapabilityPolicy::default());
 
     let tauri_before = ws.repo.graph.get_node("tauri_cmd_quote_order").unwrap().clone();
     assert_eq!(tauri_before.kind, NodeKind::TauriCommand);
@@ -94,17 +128,17 @@ fn tauri_command_edit_via_ket_land_updates_contract_and_flags_stale_svelte_calle
         "ket_check must flag stale Svelte invoke() caller: {check_res}"
     );
 
-    let land_rs = ws
-        .call_tool(
-            "ket_land",
-            &json!({
-                "actorId": "agent-rust",
-                "nodeId": rs_cmd_id,
-                "intent": "Add currency parameter to quote_order Tauri command",
-                "code": new_rust_code,
-            }),
-        )
-        .unwrap();
+    let land_rs = signed_call(
+        &mut ws,
+        "ket_land",
+        json!({
+            "actorId": "agent-rust",
+            "nodeId": rs_cmd_id,
+            "intent": "Add currency parameter to quote_order Tauri command",
+            "code": new_rust_code,
+        }),
+        &key_rust,
+    );
     assert_eq!(land_rs["ok"], true, "expected Rust edit to land: {land_rs}");
 
     let tauri_after = ws.repo.graph.get_node("tauri_cmd_quote_order").unwrap();
@@ -141,7 +175,12 @@ fn tauri_command_edit_via_ket_land_updates_contract_and_flags_stale_svelte_calle
     )
     .unwrap();
     attach_fast_ok_verifier(&mut reopened);
-    reopened.ensure_agent("agent-svelte-fix").unwrap();
+    let key_sv_fix = ActorKeyPair::generate("agent-svelte-fix").unwrap();
+    reopened.register_public_key_agent(
+        "agent-svelte-fix",
+        &key_sv_fix.public_key_b64,
+        CapabilityPolicy::default(),
+    );
 
     assert!(reopened
         .repo
@@ -153,17 +192,17 @@ fn tauri_command_edit_via_ket_land_updates_contract_and_flags_stale_svelte_calle
         .contains("currency: String"));
     assert_eq!(reopened.repo.active_causal_conflicts.len(), 1);
 
-    let land_sv = reopened
-        .call_tool(
-            "ket_land",
-            &json!({
-                "actorId": "agent-svelte-fix",
-                "nodeId": sv_submit_id,
-                "intent": "Pass currency to quote_order invoke call",
-                "code": "export async function submitOrder(orderId: string, subtotal: number): Promise<number> {\n  return await invoke<number>(\"quote_order\", { order_id: orderId, subtotal, currency: \"USD\" });\n}",
-            }),
-        )
-        .unwrap();
+    let land_sv = signed_call(
+        &mut reopened,
+        "ket_land",
+        json!({
+            "actorId": "agent-svelte-fix",
+            "nodeId": sv_submit_id,
+            "intent": "Pass currency to quote_order invoke call",
+            "code": "export async function submitOrder(orderId: string, subtotal: number): Promise<number> {\n  return await invoke<number>(\"quote_order\", { order_id: orderId, subtotal, currency: \"USD\" });\n}",
+        }),
+        &key_sv_fix,
+    );
     assert_eq!(land_sv["ok"], true, "expected Svelte fix to land: {land_sv}");
     assert!(
         land_sv["activeCausalConflicts"]
@@ -199,11 +238,15 @@ fn openapi_asset_edit_via_ket_land_relinks_and_flags_stale_ts_consumer() {
     )
     .unwrap();
     attach_fast_ok_verifier(&mut ws);
-    ws.ensure_agent("agent-api").unwrap();
-    ws.policies
-        .get_mut("agent-api")
-        .unwrap()
-        .allow_new_network_effect = true;
+    let key_api = ActorKeyPair::generate("agent-api").unwrap();
+    ws.register_public_key_agent(
+        "agent-api",
+        &key_api.public_key_b64,
+        CapabilityPolicy {
+            allow_new_network_effect: true,
+            ..CapabilityPolicy::default()
+        },
+    );
 
     let openapi_id = ws
         .repo
@@ -225,17 +268,17 @@ fn openapi_asset_edit_via_ket_land_relinks_and_flags_stale_ts_consumer() {
     assert!(!ws.repo.graph.node_assumptions(&fetch_id).is_empty());
 
     let updated_spec = r#"{"openapi":"3.0.0","paths":{"/api/items":{"get":{"operationId":"listItems","responses":{"200":{"content":{"application/json":{"schema":{"type":"object","properties":{"itemCode":{"type":"string"}}}}}}}}}}}"#;
-    let res = ws
-        .call_tool(
-            "ket_land",
-            &json!({
-                "actorId": "agent-api",
-                "nodeId": openapi_id,
-                "intent": "Rename sku field to itemCode in OpenAPI spec",
-                "code": updated_spec,
-            }),
-        )
-        .unwrap();
+    let res = signed_call(
+        &mut ws,
+        "ket_land",
+        json!({
+            "actorId": "agent-api",
+            "nodeId": openapi_id,
+            "intent": "Rename sku field to itemCode in OpenAPI spec",
+            "code": updated_spec,
+        }),
+        &key_api,
+    );
     assert_eq!(res["ok"], true, "expected OpenAPI edit to land: {res}");
     assert!(ws
         .repo
@@ -254,17 +297,17 @@ fn openapi_asset_edit_via_ket_land_relinks_and_flags_stale_ts_consumer() {
         "expected stale TS fetch() caller flagged: {res}"
     );
 
-    let fix = ws
-        .call_tool(
-            "ket_land",
-            &json!({
-                "actorId": "agent-api",
-                "nodeId": fetch_id,
-                "intent": "Update fetchItems consumer for itemCode schema",
-                "code": "export async function fetchItems() {\n  const res = await fetch(\"/api/items\");\n  return res;\n}",
-            }),
-        )
-        .unwrap();
+    let fix = signed_call(
+        &mut ws,
+        "ket_land",
+        json!({
+            "actorId": "agent-api",
+            "nodeId": fetch_id,
+            "intent": "Update fetchItems consumer for itemCode schema",
+            "code": "export async function fetchItems() {\n  const res = await fetch(\"/api/items\");\n  return res;\n}",
+        }),
+        &key_api,
+    );
     assert_eq!(fix["ok"], true, "expected fetchItems fix to land: {fix}");
     assert!(fix["activeCausalConflicts"].as_array().unwrap().is_empty());
 }
@@ -288,68 +331,77 @@ fn bilingual_migration_persists_across_restart_and_enforces_moving_target_and_bo
     )
     .unwrap();
     attach_fast_ok_verifier(&mut ws);
-    ws.ensure_agent("agent-mig").unwrap();
+    let key_mig = ActorKeyPair::generate("agent-mig").unwrap();
+    ws.register_public_key_agent(
+        "agent-mig",
+        &key_mig.public_key_b64,
+        CapabilityPolicy::operator_full(),
+    );
 
-    let reg_tax = ws
-        .call_tool(
-            "ket_migration_register",
-            &json!({
-                "symbol": "pricing::computeTax",
-                "targetLang": "rs",
-                "targetNodeId": "rs_fn_pricing_compute_tax",
-            }),
-        )
-        .unwrap();
+    let reg_tax = signed_call(
+        &mut ws,
+        "ket_migration_register",
+        json!({
+            "actorId": "agent-mig",
+            "symbol": "pricing::computeTax",
+            "targetLang": "rs",
+            "targetNodeId": "rs_fn_pricing_compute_tax",
+        }),
+        &key_mig,
+    );
     assert_eq!(reg_tax["ok"], true);
 
-    let reg_quote = ws
-        .call_tool(
-            "ket_migration_register",
-            &json!({
-                "symbol": "pricing::quoteTotal",
-                "targetLang": "rs",
-                "targetNodeId": "rs_fn_pricing_quote_total",
-            }),
-        )
-        .unwrap();
+    let reg_quote = signed_call(
+        &mut ws,
+        "ket_migration_register",
+        json!({
+            "actorId": "agent-mig",
+            "symbol": "pricing::quoteTotal",
+            "targetLang": "rs",
+            "targetNodeId": "rs_fn_pricing_quote_total",
+        }),
+        &key_mig,
+    );
     assert_eq!(reg_quote["ok"], true);
 
     assert!(store_dir.path().join(".ket/migrations.json").is_file());
 
-    let cut_unverified = ws
-        .call_tool(
-            "ket_migration_cutover",
-            &json!({ "symbol": "pricing::computeTax" }),
-        )
-        .unwrap();
+    let cut_unverified = signed_call(
+        &mut ws,
+        "ket_migration_cutover",
+        json!({ "actorId": "agent-mig", "symbol": "pricing::computeTax" }),
+        &key_mig,
+    );
     assert_eq!(
         cut_unverified["ok"], false,
         "unverified migration must fail closed on cutover"
     );
 
     assert_eq!(
-        ws.call_tool(
+        signed_call(
+            &mut ws,
             "ket_migration_verify",
-            &json!({ "symbol": "pricing::computeTax", "passed": true }),
-        )
-        .unwrap()["ok"],
+            json!({ "actorId": "agent-mig", "symbol": "pricing::computeTax", "passed": true }),
+            &key_mig,
+        )["ok"],
         true
     );
     assert_eq!(
-        ws.call_tool(
+        signed_call(
+            &mut ws,
             "ket_migration_verify",
-            &json!({ "symbol": "pricing::quoteTotal", "passed": true }),
-        )
-        .unwrap()["ok"],
+            json!({ "actorId": "agent-mig", "symbol": "pricing::quoteTotal", "passed": true }),
+            &key_mig,
+        )["ok"],
         true
     );
 
-    let cut_caller_early = ws
-        .call_tool(
-            "ket_migration_cutover",
-            &json!({ "symbol": "pricing::quoteTotal" }),
-        )
-        .unwrap();
+    let cut_caller_early = signed_call(
+        &mut ws,
+        "ket_migration_cutover",
+        json!({ "actorId": "agent-mig", "symbol": "pricing::quoteTotal" }),
+        &key_mig,
+    );
     assert_eq!(
         cut_caller_early["ok"], false,
         "caller must not cut over before callee dependency: {cut_caller_early}"
@@ -359,17 +411,17 @@ fn bilingual_migration_persists_across_restart_and_enforces_moving_target_and_bo
         json!(["fn_pricing_computeTax"])
     );
 
-    let mutate_legacy = ws
-        .call_tool(
-            "ket_land",
-            &json!({
-                "actorId": "agent-mig",
-                "symbol": "pricing::computeTax",
-                "intent": "Adjust tax rate to 9%",
-                "code": "export function computeTax(subtotal: number): number {\n  return Math.floor(subtotal * 0.09);\n}",
-            }),
-        )
-        .unwrap();
+    let mutate_legacy = signed_call(
+        &mut ws,
+        "ket_land",
+        json!({
+            "actorId": "agent-mig",
+            "symbol": "pricing::computeTax",
+            "intent": "Adjust tax rate to 9%",
+            "code": "export function computeTax(subtotal: number): number {\n  return Math.floor(subtotal * 0.09);\n}",
+        }),
+        &key_mig,
+    );
     assert_eq!(mutate_legacy["ok"], true);
 
     let tax_status = ws
@@ -383,28 +435,31 @@ fn bilingual_migration_persists_across_restart_and_enforces_moving_target_and_bo
         "mutating legacy source must immediately mark twin stale: {tax_status}"
     );
     assert_eq!(
-        ws.call_tool(
+        signed_call(
+            &mut ws,
             "ket_migration_cutover",
-            &json!({ "symbol": "pricing::computeTax" }),
-        )
-        .unwrap()["ok"],
+            json!({ "actorId": "agent-mig", "symbol": "pricing::computeTax" }),
+            &key_mig,
+        )["ok"],
         false
     );
 
     assert_eq!(
-        ws.call_tool(
+        signed_call(
+            &mut ws,
             "ket_migration_verify",
-            &json!({ "symbol": "pricing::computeTax", "passed": true }),
-        )
-        .unwrap()["ok"],
+            json!({ "actorId": "agent-mig", "symbol": "pricing::computeTax", "passed": true }),
+            &key_mig,
+        )["ok"],
         true
     );
     assert_eq!(
-        ws.call_tool(
+        signed_call(
+            &mut ws,
             "ket_migration_cutover",
-            &json!({ "symbol": "pricing::computeTax" }),
-        )
-        .unwrap()["ok"],
+            json!({ "actorId": "agent-mig", "symbol": "pricing::computeTax" }),
+            &key_mig,
+        )["ok"],
         true
     );
 
@@ -433,12 +488,12 @@ fn bilingual_migration_persists_across_restart_and_enforces_moving_target_and_bo
         MigrationStatus::Cutover
     );
 
-    let cut_caller = reopened
-        .call_tool(
-            "ket_migration_cutover",
-            &json!({ "symbol": "pricing::quoteTotal" }),
-        )
-        .unwrap();
+    let cut_caller = signed_call(
+        &mut reopened,
+        "ket_migration_cutover",
+        json!({ "actorId": "agent-mig", "symbol": "pricing::quoteTotal" }),
+        &key_mig,
+    );
     assert_eq!(
         cut_caller["ok"], true,
         "caller cutover must succeed after callee cutover across restart: {cut_caller}"

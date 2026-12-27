@@ -1,10 +1,7 @@
 //! Offline interactive Web Review UI and zero-trust prepare/sign/submit HTTP API.
 
 use super::state::Dispatcher;
-use crate::workspace::{
-    canonical_excise_payload, canonical_preview_approval_payload, canonical_promote_payload,
-    KetWorkspaceServer,
-};
+use crate::workspace::KetWorkspaceServer;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -14,8 +11,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use ket_core::{CausalPatch, LandingAuthorization};
 use ket_crypto::{
-    allows_pattern, canonical_landing_approval_payload, canonical_patch_payload,
-    partition_for_excision,
+    canonical_landing_approval_payload, canonical_patch_payload, partition_for_excision,
 };
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -237,156 +233,105 @@ async fn ui_prepare_resolve(State(state): State<Shared>, Json(mut body): Json<Va
     }
 }
 
-fn prepare_preview_approve(ws: &KetWorkspaceServer, body: &Value) -> (StatusCode, Value) {
+fn prepare_preview_approve(
+    ws: &mut KetWorkspaceServer,
+    body: &Value,
+) -> Result<(StatusCode, Value), String> {
     let Some(slug) = non_empty_str(body, "slug") else {
-        return (
+        return Ok((
             StatusCode::BAD_REQUEST,
             json!({"ok": false, "reason": "slug is required"}),
-        );
+        ));
     };
     let Some(approver) = non_empty_str(body, "approverId") else {
-        return (
+        return Ok((
             StatusCode::FORBIDDEN,
             json!({"ok": false, "status": "security_rejected", "reason": "approverId is required"}),
-        );
+        ));
     };
-    let Some(preview) = ws.envs.previews.get(slug) else {
-        return (
+    if !ws.envs.previews.contains_key(slug) {
+        return Ok((
             StatusCode::NOT_FOUND,
             json!({"ok": false, "reason": format!("Unknown preview: {slug}")}),
-        );
-    };
-    if preview.author == approver {
-        return (
-            StatusCode::FORBIDDEN,
-            json!({
-                "ok": false,
-                "status": "security_rejected",
-                "reason": "Author cannot self-approve preview (separation of duties)"
-            }),
-        );
+        ));
     }
-    let (_, eff) = match ws.resolve_actor_authority(approver, &body["approverCert"]) {
-        Ok(ok) => ok,
-        Err((reason, cert_decision)) => {
-            return (
-                StatusCode::FORBIDDEN,
-                json!({
-                    "ok": false,
-                    "status": "security_rejected",
-                    "reason": format!("Approver {approver} is not authorized ({reason})"),
-                    "certDecision": cert_decision,
-                }),
-            );
-        }
-    };
-    if !eff.policy.can_approve_previews {
-        return (
-            StatusCode::FORBIDDEN,
-            json!({
-                "ok": false,
-                "status": "security_rejected",
-                "reason": format!("Principal {approver} lacks canApprovePreviews capability"),
-            }),
-        );
+    let mut tool_args = json!({
+        "slug": slug,
+        "approverId": approver,
+        "prepareOnly": true,
+    });
+    if let Some(target_env) = non_empty_str(body, "targetEnv") {
+        tool_args["targetEnv"] = json!(target_env);
     }
-    let target_env = non_empty_str(body, "targetEnv").unwrap_or(&preview.base_env);
-    if !allows_pattern(&eff.policy.can_approve_envs, target_env) {
-        return (
-            StatusCode::FORBIDDEN,
-            json!({
-                "ok": false,
-                "status": "security_rejected",
-                "reason": format!("Principal {approver} is not authorized to approve previews targeting {target_env}"),
-            }),
-        );
+    if !body["approverCert"].is_null() {
+        tool_args["approverCert"] = body["approverCert"].clone();
     }
-    let payload = canonical_preview_approval_payload(slug, approver);
-    let payload_b64 = B64.encode(&payload);
-    (
-        StatusCode::OK,
-        json!({
-            "ok": true,
-            "kind": "preview_approve",
-            "slug": slug,
-            "approverId": approver,
-            "targetEnv": target_env,
-            "canonicalPayload": String::from_utf8_lossy(&payload),
-            "canonicalPayloadB64": payload_b64,
-            "signingCommand": signing_command(&payload_b64),
-        }),
-    )
+    let mut prepared = ws.call_tool_locked("ket_preview_approve", &tool_args)?;
+    if prepared["ok"] != true {
+        return Ok((StatusCode::FORBIDDEN, prepared));
+    }
+    let payload_b64 = prepared["canonicalPayloadB64"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    prepared["kind"] = json!("preview_approve");
+    prepared["slug"] = json!(slug);
+    prepared["approverId"] = json!(approver);
+    prepared["targetEnv"] = prepared["target"]["targetEnv"].clone();
+    prepared["signingCommand"] = json!(signing_command(&payload_b64));
+    Ok((StatusCode::OK, prepared))
 }
 
-fn prepare_promote_preview(ws: &KetWorkspaceServer, body: &Value) -> (StatusCode, Value) {
+fn prepare_promote_preview(
+    ws: &mut KetWorkspaceServer,
+    body: &Value,
+) -> Result<(StatusCode, Value), String> {
     let Some(slug) = non_empty_str(body, "slug") else {
-        return (
+        return Ok((
             StatusCode::BAD_REQUEST,
             json!({"ok": false, "reason": "slug is required"}),
-        );
+        ));
     };
     let to_env = non_empty_str(body, "toEnv").unwrap_or("prod");
     let Some(actor_id) = non_empty_str(body, "actorId") else {
-        return (
+        return Ok((
             StatusCode::FORBIDDEN,
             json!({"ok": false, "status": "security_rejected", "reason": "actorId is required"}),
-        );
+        ));
     };
     if !ws.envs.previews.contains_key(slug) {
-        return (
+        return Ok((
             StatusCode::NOT_FOUND,
             json!({"ok": false, "reason": format!("Unknown preview: {slug}")}),
-        );
+        ));
     }
-    let (_, eff) = match ws.resolve_actor_authority(actor_id, &body["cert"]) {
-        Ok(ok) => ok,
-        Err((reason, cert_decision)) => {
-            return (
-                StatusCode::FORBIDDEN,
-                json!({
-                    "ok": false,
-                    "status": "security_rejected",
-                    "reason": format!("Principal {actor_id} is not authorized ({reason})"),
-                    "certDecision": cert_decision,
-                }),
-            );
-        }
-    };
-    if ws
-        .envs
-        .environments
-        .get(to_env)
-        .is_some_and(|e| e.require_approval)
-        && !allows_pattern(&eff.policy.can_approve_envs, to_env)
-    {
-        return (
-            StatusCode::FORBIDDEN,
-            json!({
-                "ok": false,
-                "status": "security_rejected",
-                "reason": format!("Principal {actor_id} lacks promotion authorization for {to_env}"),
-            }),
-        );
+    let mut tool_args = json!({
+        "previewSlug": slug,
+        "toEnv": to_env,
+        "promotedBy": actor_id,
+        "prepareOnly": true,
+    });
+    if !body["cert"].is_null() {
+        tool_args["cert"] = body["cert"].clone();
     }
-    let payload = canonical_promote_payload(slug, to_env, actor_id);
-    let payload_b64 = B64.encode(&payload);
-    (
-        StatusCode::OK,
-        json!({
-            "ok": true,
-            "kind": "promote_preview",
-            "slug": slug,
-            "toEnv": to_env,
-            "actorId": actor_id,
-            "canonicalPayload": String::from_utf8_lossy(&payload),
-            "canonicalPayloadB64": payload_b64,
-            "signingCommand": signing_command(&payload_b64),
-        }),
-    )
+    let mut prepared = ws.call_tool_locked("ket_promote", &tool_args)?;
+    if prepared["ok"] != true {
+        return Ok((StatusCode::FORBIDDEN, prepared));
+    }
+    let payload_b64 = prepared["canonicalPayloadB64"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    prepared["kind"] = json!("promote_preview");
+    prepared["slug"] = json!(slug);
+    prepared["toEnv"] = json!(to_env);
+    prepared["actorId"] = json!(actor_id);
+    prepared["signingCommand"] = json!(signing_command(&payload_b64));
+    Ok((StatusCode::OK, prepared))
 }
 
 fn prepare_excise_actor(
-    ws: &KetWorkspaceServer,
+    ws: &mut KetWorkspaceServer,
     body: &Value,
 ) -> Result<(StatusCode, Value), String> {
     let Some(bad_actor) = non_empty_str(body, "badActorId") else {
@@ -401,29 +346,17 @@ fn prepare_excise_actor(
             json!({"ok": false, "status": "security_rejected", "reason": "requesterId is required"}),
         ));
     };
-    let (_, eff) = match ws.resolve_actor_authority(requester, &body["requesterCert"]) {
-        Ok(ok) => ok,
-        Err((reason, cert_decision)) => {
-            return Ok((
-                StatusCode::FORBIDDEN,
-                json!({
-                    "ok": false,
-                    "status": "security_rejected",
-                    "reason": format!("Requester {requester} is not authorized ({reason})"),
-                    "certDecision": cert_decision,
-                }),
-            ));
-        }
-    };
-    if !eff.policy.can_excise_actors {
-        return Ok((
-            StatusCode::FORBIDDEN,
-            json!({
-                "ok": false,
-                "status": "security_rejected",
-                "reason": format!("Principal {requester} lacks canExciseActors capability"),
-            }),
-        ));
+    let mut tool_args = json!({
+        "actorId": bad_actor,
+        "requesterId": requester,
+        "prepareOnly": true,
+    });
+    if !body["requesterCert"].is_null() {
+        tool_args["requesterCert"] = body["requesterCert"].clone();
+    }
+    let mut prepared = ws.call_tool_locked("ket_excise_actor", &tool_args)?;
+    if prepared["ok"] != true {
+        return Ok((StatusCode::FORBIDDEN, prepared));
     }
     let all_patches: Vec<CausalPatch> = ws
         .log
@@ -433,21 +366,16 @@ fn prepare_excise_actor(
         .map(|e| e.patch.clone())
         .collect();
     let partition = partition_for_excision(&all_patches, bad_actor);
-    let payload = canonical_excise_payload(bad_actor, requester);
-    let payload_b64 = B64.encode(&payload);
-    Ok((
-        StatusCode::OK,
-        json!({
-            "ok": true,
-            "kind": "excise_actor",
-            "badActorId": bad_actor,
-            "requesterId": requester,
-            "partition": partition,
-            "canonicalPayload": String::from_utf8_lossy(&payload),
-            "canonicalPayloadB64": payload_b64,
-            "signingCommand": signing_command(&payload_b64),
-        }),
-    ))
+    let payload_b64 = prepared["canonicalPayloadB64"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    prepared["kind"] = json!("excise_actor");
+    prepared["badActorId"] = json!(bad_actor);
+    prepared["requesterId"] = json!(requester);
+    prepared["partition"] = json!(partition);
+    prepared["signingCommand"] = json!(signing_command(&payload_b64));
+    Ok((StatusCode::OK, prepared))
 }
 
 async fn ui_prepare_approve(State(state): State<Shared>, Json(mut body): Json<Value>) -> Response {
@@ -456,14 +384,14 @@ async fn ui_prepare_approve(State(state): State<Shared>, Json(mut body): Json<Va
         .to_string();
     match kind.as_str() {
         "preview_approve" => match state
-            .query(move |ws| Ok(prepare_preview_approve(ws, &body)))
+            .query(move |ws| prepare_preview_approve(ws, &body))
             .await
         {
             Ok((status, val)) => (status, Json(val)).into_response(),
             Err(err) => bad_request(err),
         },
         "promote_preview" => match state
-            .query(move |ws| Ok(prepare_promote_preview(ws, &body)))
+            .query(move |ws| prepare_promote_preview(ws, &body))
             .await
         {
             Ok((status, val)) => (status, Json(val)).into_response(),
@@ -581,76 +509,22 @@ fn submit_preview_approve(
             }),
         ));
     };
-    let (preview_author, base_env) = {
-        let Some(pv) = ws.envs.previews.get(slug) else {
-            return Ok((
-                StatusCode::NOT_FOUND,
-                json!({"ok": false, "reason": format!("Unknown preview: {slug}")}),
-            ));
-        };
-        (pv.author.clone(), pv.base_env.clone())
-    };
-    if preview_author == approver {
+    if !ws.envs.previews.contains_key(slug) {
         return Ok((
-            StatusCode::FORBIDDEN,
-            json!({
-                "ok": false,
-                "status": "security_rejected",
-                "reason": "Author cannot self-approve preview (separation of duties)",
-            }),
-        ));
-    }
-    let (kp, eff) = match ws.resolve_actor_authority(approver, &body["approverCert"]) {
-        Ok(ok) => ok,
-        Err((reason, cert_decision)) => {
-            return Ok((
-                StatusCode::FORBIDDEN,
-                json!({
-                    "ok": false,
-                    "status": "security_rejected",
-                    "reason": format!("Approver {approver} is not authorized ({reason})"),
-                    "certDecision": cert_decision,
-                }),
-            ));
-        }
-    };
-    if !eff.policy.can_approve_previews {
-        return Ok((
-            StatusCode::FORBIDDEN,
-            json!({
-                "ok": false,
-                "status": "security_rejected",
-                "reason": format!("Principal {approver} lacks canApprovePreviews capability"),
-            }),
-        ));
-    }
-    let target_env = non_empty_str(body, "targetEnv").unwrap_or(&base_env);
-    if !allows_pattern(&eff.policy.can_approve_envs, target_env) {
-        return Ok((
-            StatusCode::FORBIDDEN,
-            json!({
-                "ok": false,
-                "status": "security_rejected",
-                "reason": format!("Principal {approver} is not authorized to approve previews targeting {target_env}"),
-            }),
-        ));
-    }
-    let payload = canonical_preview_approval_payload(slug, approver);
-    if !kp.verify_bytes(&payload, sig) {
-        return Ok((
-            StatusCode::FORBIDDEN,
-            json!({
-                "ok": false,
-                "status": "security_rejected",
-                "reason": "Invalid ML-DSA-87 approverSignature",
-            }),
+            StatusCode::NOT_FOUND,
+            json!({"ok": false, "reason": format!("Unknown preview: {slug}")}),
         ));
     }
     let mut tool_args = json!({
         "slug": slug,
         "approverId": approver,
         "approverSignature": sig,
+        "nonce": body["nonce"],
+        "timestamp": body["timestamp"],
     });
+    if let Some(target_env) = non_empty_str(body, "targetEnv") {
+        tool_args["targetEnv"] = json!(target_env);
+    }
     if !body["approverCert"].is_null() {
         tool_args["approverCert"] = body["approverCert"].clone();
     }
@@ -692,55 +566,18 @@ fn submit_promote_preview(ws: &mut KetWorkspaceServer, body: &Value) -> (StatusC
             json!({"ok": false, "reason": format!("Unknown preview: {slug}")}),
         );
     }
-    let (kp, eff) = match ws.resolve_actor_authority(actor_id, &body["cert"]) {
-        Ok(ok) => ok,
-        Err((reason, cert_decision)) => {
-            return (
-                StatusCode::FORBIDDEN,
-                json!({
-                    "ok": false,
-                    "status": "security_rejected",
-                    "reason": format!("Principal {actor_id} is not authorized ({reason})"),
-                    "certDecision": cert_decision,
-                }),
-            );
-        }
-    };
-    if ws
-        .envs
-        .environments
-        .get(to_env)
-        .is_some_and(|e| e.require_approval)
-        && !allows_pattern(&eff.policy.can_approve_envs, to_env)
-    {
-        return (
-            StatusCode::FORBIDDEN,
-            json!({
-                "ok": false,
-                "status": "security_rejected",
-                "reason": format!("Principal {actor_id} lacks promotion authorization for {to_env}"),
-            }),
-        );
+    let mut tool_args = json!({
+        "previewSlug": slug,
+        "toEnv": to_env,
+        "promotedBy": actor_id,
+        "signature": sig,
+        "nonce": body["nonce"],
+        "timestamp": body["timestamp"],
+    });
+    if !body["cert"].is_null() {
+        tool_args["cert"] = body["cert"].clone();
     }
-    let payload = canonical_promote_payload(slug, to_env, actor_id);
-    if !kp.verify_bytes(&payload, sig) {
-        return (
-            StatusCode::FORBIDDEN,
-            json!({
-                "ok": false,
-                "status": "security_rejected",
-                "reason": "Invalid ML-DSA-87 promotion signature",
-            }),
-        );
-    }
-    match ws.call_tool(
-        "ket_promote",
-        &json!({
-            "previewSlug": slug,
-            "toEnv": to_env,
-            "promotedBy": actor_id,
-        }),
-    ) {
+    match ws.call_tool("ket_promote", &tool_args) {
         Ok(result) if result["ok"] == true => (StatusCode::OK, result),
         Ok(result) if result["status"] == "security_rejected" => (StatusCode::FORBIDDEN, result),
         Ok(result) => (StatusCode::CONFLICT, result),
@@ -844,44 +681,12 @@ fn submit_excise_actor(
             }),
         ));
     };
-    let (kp, eff) = match ws.resolve_actor_authority(requester, &body["requesterCert"]) {
-        Ok(ok) => ok,
-        Err((reason, cert_decision)) => {
-            return Ok((
-                StatusCode::FORBIDDEN,
-                json!({
-                    "ok": false,
-                    "status": "security_rejected",
-                    "reason": format!("Requester {requester} is not authorized ({reason})"),
-                    "certDecision": cert_decision,
-                }),
-            ));
-        }
-    };
-    if !eff.policy.can_excise_actors {
-        return Ok((
-            StatusCode::FORBIDDEN,
-            json!({
-                "ok": false,
-                "status": "security_rejected",
-                "reason": format!("Principal {requester} lacks canExciseActors capability"),
-            }),
-        ));
-    }
-    let payload = canonical_excise_payload(bad_actor, requester);
-    if !kp.verify_bytes(&payload, sig) {
-        return Ok((
-            StatusCode::FORBIDDEN,
-            json!({
-                "ok": false,
-                "status": "security_rejected",
-                "reason": "Invalid ML-DSA-87 excision signature",
-            }),
-        ));
-    }
     let mut tool_args = json!({
         "actorId": bad_actor,
         "requesterId": requester,
+        "requesterSignature": sig,
+        "nonce": body["nonce"],
+        "timestamp": body["timestamp"],
     });
     if !body["requesterCert"].is_null() {
         tool_args["requesterCert"] = body["requesterCert"].clone();

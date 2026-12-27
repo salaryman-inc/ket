@@ -2,11 +2,17 @@ mod binding;
 mod probes;
 mod read;
 mod webhook;
+pub(crate) use access::ReadAuthoritySnapshot;
 pub(crate) use read::ReadTracking;
+pub use ket_crypto::{canonical_read_payload, canonical_rpc_action_payload};
 pub use webhook::{
     compute_webhook_signature, deliver_webhook_json, verify_webhook_signature,
     HttpPreviewWebhookHook, WebhookConfig,
 };
+
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
+use rand_core::{OsRng, RngCore};
 
 use crate::object_store::{
     CheckpointPrefixCache, ContentObjectStore, FrontierCheckpoint, DEFAULT_MAX_DELTA_CHAIN_LEN,
@@ -61,6 +67,117 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 pub enum McpProfile {
     Full,
     Agent,
+}
+
+impl McpProfile {
+    /// Return whether `name` is permitted to be dispatched under this MCP profile.
+    pub fn allows_tool(self, name: &str) -> bool {
+        match self {
+            Self::Agent => matches!(
+                name,
+                "ket_explore" | "ket_read" | "ket_check" | "ket_land" | "ket_resolve"
+            ),
+            Self::Full => matches!(
+                name,
+                "ket_status"
+                    | "ket_explore"
+                    | "ket_list_nodes"
+                    | "ket_read"
+                    | "ket_check"
+                    | "ket_edit"
+                    | "ket_land"
+                    | "ket_solve"
+                    | "ket_resolve"
+                    | "ket_resolve_superposition"
+                    | "ket_withdraw"
+                    | "ket_story"
+                    | "ket_envs"
+                    | "ket_preview_create"
+                    | "ket_preview_combine"
+                    | "ket_preview_approve"
+                    | "ket_preview_set_deployment"
+                    | "ket_promote"
+                    | "ket_excise_actor"
+                    | "ket_metrics"
+                    | "ket_migration_register"
+                    | "ket_migration_verify"
+                    | "ket_migration_status"
+                    | "ket_migration_cutover"
+                    | "ket_pin_counterexample"
+            ),
+        }
+    }
+}
+
+pub(crate) fn check_tool_profile(profile: McpProfile, name: &str) -> Result<(), String> {
+    if profile.allows_tool(name) {
+        return Ok(());
+    }
+    if McpProfile::Full.allows_tool(name) {
+        return Err(format!(
+            "Tool '{name}' is not allowed under {profile:?} MCP profile"
+        ));
+    }
+    Err(format!("Unknown ket tool: {name}"))
+}
+
+pub(crate) fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Generate a cryptographically random replay-protection nonce for signed RPC actions.
+pub fn generate_action_nonce() -> Result<String, String> {
+    let mut bytes = [0u8; 16];
+    OsRng
+        .try_fill_bytes(&mut bytes)
+        .map_err(|e| format!("Failed to generate action nonce: {e}"))?;
+    Ok(hex::encode(bytes))
+}
+
+/// Sign a canonical state-mutating daemon RPC action payload client-side using ML-DSA-87.
+pub fn sign_rpc_action(
+    action: &str,
+    workspace_id: &str,
+    frontier: &str,
+    signer: &ActorKeyPair,
+    target: &Value,
+    nonce: &str,
+    timestamp: u64,
+) -> Result<String, String> {
+    let payload = canonical_rpc_action_payload(
+        action,
+        workspace_id,
+        frontier,
+        &signer.actor_id,
+        target,
+        nonce,
+        timestamp,
+    );
+    signer.sign_bytes(&payload)
+}
+
+/// Attach ML-DSA-87 authentication fields to `ket_read` arguments for tracked reads.
+pub fn sign_read_args(
+    signer: &ActorKeyPair,
+    mut args: Value,
+    cert: Option<&ShortLivedCert>,
+) -> Result<Value, String> {
+    let target = args["nodeId"]
+        .as_str()
+        .or_else(|| args["symbol"].as_str())
+        .ok_or_else(|| "ket_read requires nodeId or symbol".to_string())?
+        .to_string();
+    let timestamp = unix_now_secs();
+    let sig = signer.sign_bytes(&canonical_read_payload(&signer.actor_id, &target, timestamp))?;
+    args["actorId"] = json!(signer.actor_id);
+    args["timestamp"] = json!(timestamp);
+    args["readSignature"] = json!(sig);
+    if let Some(c) = cert {
+        args["cert"] = json!(c);
+    }
+    Ok(args)
 }
 
 type CosignerGrant = (ActorKeyPair, Option<ShortLivedCert>);
@@ -119,6 +236,7 @@ struct WorkspaceState {
     superpositions: Vec<ket_core::SuperpositionNode>,
     conflicts: Vec<ket_core::CausalConflict>,
     inbound_deliveries: Vec<InboundDeliveryRecord>,
+    consumed_action_nonces: Vec<ConsumedActionNonce>,
 }
 
 #[derive(Deserialize)]
@@ -157,10 +275,21 @@ struct WorkspaceStateWire {
     conflicts: Vec<ket_core::CausalConflict>,
     #[serde(default)]
     inbound_deliveries: Vec<InboundDeliveryRecord>,
+    #[serde(default)]
+    consumed_action_nonces: Vec<ConsumedActionNonce>,
 }
 
 const DEFAULT_WEBHOOK_MAX_AGE_SECS: u64 = 300;
 const MAX_INBOUND_DELIVERIES: usize = 512;
+const DEFAULT_ACTION_MAX_AGE_SECS: u64 = 300;
+const MAX_CONSUMED_ACTION_NONCES: usize = 4096;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConsumedActionNonce {
+    pub nonce: String,
+    pub timestamp: u64,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -200,6 +329,8 @@ struct WorkspaceStateRef<'a> {
     conflicts: &'a Vec<ket_core::CausalConflict>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     inbound_deliveries: &'a Vec<InboundDeliveryRecord>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    consumed_action_nonces: &'a Vec<ConsumedActionNonce>,
 }
 
 impl Serialize for WorkspaceState {
@@ -220,6 +351,7 @@ impl Serialize for WorkspaceState {
             superpositions: &self.superpositions,
             conflicts: &self.conflicts,
             inbound_deliveries: &self.inbound_deliveries,
+            consumed_action_nonces: &self.consumed_action_nonces,
         }
         .serialize(serializer)
     }
@@ -246,6 +378,7 @@ impl<'de> Deserialize<'de> for WorkspaceState {
             superpositions: wire.superpositions,
             conflicts: wire.conflicts,
             inbound_deliveries: wire.inbound_deliveries,
+            consumed_action_nonces: wire.consumed_action_nonces,
         })
     }
 }
@@ -866,6 +999,7 @@ pub struct KetWorkspaceServer {
     pub deploy_webhook_urls: Arc<Mutex<Vec<String>>>,
     deploy_webhook_secrets: Arc<Mutex<BTreeMap<String, String>>>,
     inbound_deliveries: Vec<InboundDeliveryRecord>,
+    consumed_action_nonces: Vec<ConsumedActionNonce>,
     webhook_max_age_secs: u64,
     persisted_actors: RefCell<BTreeSet<String>>,
     last_persisted_log: RefCell<Option<PersistedLogDigest>>,
@@ -1128,6 +1262,7 @@ impl KetWorkspaceServer {
             deploy_webhook_urls: webhook_urls,
             deploy_webhook_secrets: webhook_secrets,
             inbound_deliveries: Vec::new(),
+            consumed_action_nonces: Vec::new(),
             webhook_max_age_secs: std::env::var("KET_WEBHOOK_MAX_AGE_SECONDS")
                 .ok()
                 .and_then(|v| v.parse::<u64>().ok())
@@ -2505,6 +2640,7 @@ impl KetWorkspaceServer {
             superpositions: self.repo.active_superpositions.clone(),
             conflicts: self.repo.active_causal_conflicts.clone(),
             inbound_deliveries: self.inbound_deliveries.clone(),
+            consumed_action_nonces: self.consumed_action_nonces.clone(),
         };
         let mut metrics = String::new();
         for ev in &self.metrics.events {
@@ -2663,6 +2799,7 @@ impl KetWorkspaceServer {
         self.repo.active_superpositions = st.superpositions;
         self.repo.active_causal_conflicts = st.conflicts;
         self.inbound_deliveries = st.inbound_deliveries;
+        self.consumed_action_nonces = st.consumed_action_nonces;
         Ok(())
     }
 
@@ -2943,15 +3080,200 @@ impl KetWorkspaceServer {
         ]
     }
 
+    /// Configure bounded eviction limits for authenticated read tracking.
+    pub fn set_read_tracking_limits(&mut self, max_actors: usize, max_nodes_per_actor: usize) {
+        self.read_tracking = ReadTracking::with_limits(max_actors, max_nodes_per_actor);
+    }
+
+    /// Return the number of distinct actors currently tracked in read tracking.
+    pub fn tracked_read_actor_count(&self) -> usize {
+        self.read_tracking.tracked_actor_count()
+    }
+
+    /// Return the number of tracked node entries for `actor`.
+    pub fn tracked_read_node_count(&self, actor: &str) -> usize {
+        self.read_tracking.tracked_node_count(actor)
+    }
+
+    pub(crate) fn withdraw_patch_locked(&mut self, pid: &str) -> bool {
+        let removed = self.repo.withdraw_patch(pid);
+        if removed {
+            self.pending_certs.remove(pid);
+            self.pending_cosigner_certs.remove(pid);
+            self.repo.active_superpositions.retain_mut(|sup| {
+                sup.variants.retain(|v| v.patch_id != pid);
+                sup.variants.len() > 1
+            });
+            self.repo.active_causal_conflicts.retain(|c| {
+                c.patch_id != pid && !c.caused_by_patch_ids.iter().any(|id| id == pid)
+            });
+            for preview in self.envs.previews.values_mut() {
+                if preview.patch_ids.iter().any(|id| id == pid) {
+                    preview.patch_ids.retain(|id| id != pid);
+                    preview.approved_by.clear();
+                    preview.deploy_status = PreviewDeployStatus::Pending;
+                    preview.preview_url = None;
+                    preview.deploy_message = None;
+                    preview.base_frontier.clear();
+                }
+            }
+            self.envs.refresh_all_previews();
+            self.envs.patch_catalog.remove(pid);
+        }
+        removed
+    }
+
+    fn prepare_or_verify_rpc_action(
+        &mut self,
+        action: &str,
+        actor_id: &str,
+        kp: &ActorKeyPair,
+        target: &Value,
+        args: &Value,
+        sig_opt: Option<&str>,
+    ) -> Result<Option<Value>, Value> {
+        let workspace_id = self.workspace_id();
+        let frontier = self.repo.frontier_id();
+        let now_unix = unix_now_secs();
+        if args["prepareOnly"].as_bool() == Some(true) {
+            let nonce = match args["nonce"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_graphic()))
+            {
+                Some(n) => n.to_string(),
+                None => match generate_action_nonce() {
+                    Ok(n) => n,
+                    Err(e) => return Err(self.reject(actor_id, &e)),
+                },
+            };
+            let timestamp = args["timestamp"].as_u64().unwrap_or(now_unix);
+            let payload = canonical_rpc_action_payload(
+                action,
+                &workspace_id,
+                &frontier,
+                actor_id,
+                target,
+                &nonce,
+                timestamp,
+            );
+            return Ok(Some(json!({
+                "ok": true,
+                "action": action,
+                "workspaceId": workspace_id,
+                "frontier": frontier,
+                "actorId": actor_id,
+                "target": target,
+                "nonce": nonce,
+                "timestamp": timestamp,
+                "canonicalPayload": String::from_utf8_lossy(&payload),
+                "canonicalPayloadB64": B64.encode(&payload),
+            })));
+        }
+        let Some(sig) = sig_opt.map(str::trim).filter(|s| !s.is_empty()) else {
+            let mut rej = self.reject(
+                actor_id,
+                &format!("Missing ML-DSA-87 signature for {action}. Prepare with prepareOnly: true or sign canonical_rpc_action_payload client-side."),
+            );
+            rej["retryPreparation"] = json!(true);
+            return Err(rej);
+        };
+        let Some(nonce) = args["nonce"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_graphic()))
+        else {
+            let mut rej = self.reject(
+                actor_id,
+                &format!("Missing or invalid replay-protection nonce for {action}"),
+            );
+            rej["retryPreparation"] = json!(true);
+            return Err(rej);
+        };
+        let Some(timestamp) = args["timestamp"].as_u64() else {
+            let mut rej = self.reject(
+                actor_id,
+                &format!("Missing Unix timestamp for {action}"),
+            );
+            rej["retryPreparation"] = json!(true);
+            return Err(rej);
+        };
+        if timestamp.saturating_add(DEFAULT_ACTION_MAX_AGE_SECS) < now_unix
+            || timestamp > now_unix.saturating_add(DEFAULT_ACTION_MAX_AGE_SECS)
+        {
+            let mut rej = self.reject(
+                actor_id,
+                &format!(
+                    "Stale or out-of-window timestamp {timestamp} for {action} (allowed window +/-{DEFAULT_ACTION_MAX_AGE_SECS}s)"
+                ),
+            );
+            rej["retryPreparation"] = json!(true);
+            return Err(rej);
+        }
+        if self
+            .consumed_action_nonces
+            .iter()
+            .any(|rec| rec.nonce == nonce)
+        {
+            return Err(self.reject(
+                actor_id,
+                &format!("Replay rejected: nonce '{nonce}' has already been consumed"),
+            ));
+        }
+        let payload = canonical_rpc_action_payload(
+            action,
+            &workspace_id,
+            &frontier,
+            actor_id,
+            target,
+            nonce,
+            timestamp,
+        );
+        if !kp.verify_bytes(&payload, sig) {
+            let mut rej = self.reject(
+                actor_id,
+                &format!("Invalid ML-DSA-87 signature for {action}"),
+            );
+            rej["retryPreparation"] = json!(true);
+            return Err(rej);
+        }
+        let prune_before = now_unix.saturating_sub(DEFAULT_ACTION_MAX_AGE_SECS.saturating_mul(2));
+        self.consumed_action_nonces
+            .retain(|rec| rec.timestamp >= prune_before);
+        self.consumed_action_nonces.push(ConsumedActionNonce {
+            nonce: nonce.to_string(),
+            timestamp,
+        });
+        if self.consumed_action_nonces.len() > MAX_CONSUMED_ACTION_NONCES {
+            let drain = self.consumed_action_nonces.len() - MAX_CONSUMED_ACTION_NONCES;
+            self.consumed_action_nonces.drain(0..drain);
+        }
+        self.remember_signer(kp);
+        Ok(None)
+    }
+
     pub fn call_tool(&mut self, name: &str, args: &Value) -> Result<Value, String> {
-        if matches!(
-            name,
-            "ket_edit"
-                | "ket_land"
-                | "ket_resolve"
-                | "ket_resolve_superposition"
-                | "ket_pin_counterexample"
-        ) && args["prepareOnly"].as_bool() == Some(true)
+        check_tool_profile(self.profile, name)?;
+        if args["prepareOnly"].as_bool() == Some(true)
+            && matches!(
+                name,
+                "ket_edit"
+                    | "ket_land"
+                    | "ket_resolve"
+                    | "ket_resolve_superposition"
+                    | "ket_pin_counterexample"
+                    | "ket_solve"
+                    | "ket_withdraw"
+                    | "ket_preview_create"
+                    | "ket_preview_combine"
+                    | "ket_preview_approve"
+                    | "ket_preview_set_deployment"
+                    | "ket_promote"
+                    | "ket_excise_actor"
+                    | "ket_migration_register"
+                    | "ket_migration_verify"
+                    | "ket_migration_cutover"
+            )
         {
             let _lock = self.lock_current()?;
             return self.call_tool_locked(name, args);
@@ -3046,7 +3368,21 @@ impl KetWorkspaceServer {
                     "nodes": nodes,
                 }))
             }
-            "ket_read" => self.read_tracking.read(&self.repo.graph, &self.repo.frontier_id(), args),
+            "ket_read" => {
+                let frontier = self.repo.frontier_id();
+                let res = self.read_tracking.read_authenticated(
+                    &self.repo.graph,
+                    &frontier,
+                    args,
+                    unix_now_secs(),
+                    |actor, cert| self.resolve_actor_authority(actor, cert).map(|(kp, _)| kp),
+                )?;
+                if res["status"] == "security_rejected" {
+                    let actor = args["actorId"].as_str().unwrap_or("");
+                    self.metrics.record("security_rejected", None, actor);
+                }
+                Ok(res)
+            }
             "ket_check" => {
                 let actor_id = args["actorId"].as_str().unwrap_or("agent").to_string();
                 let target_node_id = args["nodeId"]
@@ -3212,7 +3548,14 @@ impl KetWorkspaceServer {
                 }))
             }
             "ket_edit" | "ket_land" => {
-                let actor_id = args["actorId"].as_str().unwrap_or("agent").to_string();
+                let Some(actor_id) = args["actorId"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(String::from)
+                else {
+                    return Ok(self.reject("", "actorId is required"));
+                };
 
                 let (key, effective_policy) = match self.actor_credentials(&actor_id, args) {
                     Ok(credentials) => credentials,
@@ -3420,9 +3763,7 @@ impl KetWorkspaceServer {
                         "authorization": auth,
                     }));
                 }
-                if args["clientSignature"].is_null() && key.private_key_b64.is_some() {
-                    sign_patch(&mut patch, &key)?;
-                } else if !verify_patch_signature(&patch, &key) {
+                if !verify_patch_signature(&patch, &key) {
                     let mut rejection = self.reject(
                         &actor_id,
                         "Missing or invalid ML-DSA-87 clientSignature. Retry with prepareOnly: true and sign the complete unsignedPatch using ket_crypto::sign_patch.",
@@ -3483,6 +3824,36 @@ impl KetWorkspaceServer {
                 }))
             }
             "ket_solve" => {
+                let Some(actor_id) = args["actorId"]
+                    .as_str()
+                    .or_else(|| args["requesterId"].as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                else {
+                    return Ok(self.reject("", "actorId is required for ket_solve"));
+                };
+                let (kp, _) = match self.actor_credentials(&actor_id, args) {
+                    Ok(ok) => ok,
+                    Err(rej) => return Ok(rej),
+                };
+                let target = json!({});
+                let sig = args["signature"]
+                    .as_str()
+                    .or_else(|| args["clientSignature"].as_str());
+                if let Some(prep) = match self.prepare_or_verify_rpc_action(
+                    "ket_solve",
+                    &actor_id,
+                    &kp,
+                    &target,
+                    args,
+                    sig,
+                ) {
+                    Ok(v) => v,
+                    Err(rej) => return Ok(rej),
+                } {
+                    return Ok(prep);
+                }
                 let report = self.solve_repo()?;
                 self.commit_advanced_patches(&report, "dev", None, None);
                 Ok(json!({
@@ -3691,7 +4062,51 @@ impl KetWorkspaceServer {
             "ket_withdraw" => {
                 let pid = args["patchId"]
                     .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                     .ok_or_else(|| "ket_withdraw requires patchId".to_string())?;
+                let Some(actor_id) = args["actorId"]
+                    .as_str()
+                    .or_else(|| args["requesterId"].as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                else {
+                    return Ok(self.reject("", "actorId is required for ket_withdraw"));
+                };
+                let (kp, eff) = match self.actor_credentials(&actor_id, args) {
+                    Ok(ok) => ok,
+                    Err(rej) => return Ok(rej),
+                };
+                if let Some(pending) = self.repo.pending_patches.iter().find(|p| p.id == pid) {
+                    let is_owner = pending.author == actor_id;
+                    if !is_owner && !eff.policy.can_excise_actors && !eff.policy.can_manage_policy {
+                        return Ok(self.reject(
+                            &actor_id,
+                            &format!(
+                                "Actor {actor_id} cannot withdraw patch {pid} authored by {} without excision or policy management capability",
+                                pending.author
+                            ),
+                        ));
+                    }
+                }
+                let target = json!({ "patchId": pid });
+                let sig = args["signature"]
+                    .as_str()
+                    .or_else(|| args["clientSignature"].as_str());
+                if let Some(prep) = match self.prepare_or_verify_rpc_action(
+                    "ket_withdraw",
+                    &actor_id,
+                    &kp,
+                    &target,
+                    args,
+                    sig,
+                ) {
+                    Ok(v) => v,
+                    Err(rej) => return Ok(rej),
+                } {
+                    return Ok(prep);
+                }
                 if self
                     .envs
                     .environments
@@ -3700,30 +4115,7 @@ impl KetWorkspaceServer {
                 {
                     return Err("Cannot withdraw a patch already in an environment".to_string());
                 }
-                let removed = self.repo.withdraw_patch(pid);
-                if removed {
-                    self.pending_certs.remove(pid);
-                self.pending_cosigner_certs.remove(pid);
-                    self.repo.active_superpositions.retain_mut(|sup| {
-                        sup.variants.retain(|v| v.patch_id != pid);
-                        sup.variants.len() > 1
-                    });
-                    self.repo.active_causal_conflicts.retain(|c| {
-                        c.patch_id != pid && !c.caused_by_patch_ids.iter().any(|id| id == pid)
-                    });
-                    for preview in self.envs.previews.values_mut() {
-                        if preview.patch_ids.iter().any(|id| id == pid) {
-                            preview.patch_ids.retain(|id| id != pid);
-                            preview.approved_by.clear();
-                            preview.deploy_status = PreviewDeployStatus::Pending;
-                            preview.preview_url = None;
-                            preview.deploy_message = None;
-                            preview.base_frontier.clear();
-                        }
-                    }
-                    self.envs.refresh_all_previews();
-                    self.envs.patch_catalog.remove(pid);
-                }
+                let removed = self.withdraw_patch_locked(pid);
                 Ok(json!({ "ok": removed, "patchId": pid }))
             }
             "ket_story" => {
@@ -3740,9 +4132,34 @@ impl KetWorkspaceServer {
                 "emittedEvents": self.envs.emitted_events,
             })),
             "ket_preview_create" => {
-                let slug = args["slug"].as_str().ok_or("slug required")?;
-                let author = args["author"].as_str().unwrap_or("agent");
+                let slug = args["slug"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("slug required")?;
+                let author_opt = args["author"].as_str().map(str::trim).filter(|s| !s.is_empty());
+                let actor_opt = args["actorId"].as_str().map(str::trim).filter(|s| !s.is_empty());
+                if let (Some(a), Some(b)) = (author_opt, actor_opt) {
+                    if a != b {
+                        return Ok(self.reject(b, "author and actorId must match for ket_preview_create"));
+                    }
+                }
+                let Some(author) = author_opt.or(actor_opt).map(String::from) else {
+                    return Ok(self.reject("", "author or actorId is required for ket_preview_create"));
+                };
+                let (kp, eff) = match self.actor_credentials(&author, args) {
+                    Ok(ok) => ok,
+                    Err(rej) => return Ok(rej),
+                };
                 let base_env = args["baseEnv"].as_str().unwrap_or("prod");
+                if let Some(scope) = eff.cert.as_ref().and_then(|c| c.scope.as_ref()) {
+                    if !allows_pattern(&scope.allowed_envs, base_env) {
+                        return Ok(self.reject(
+                            &author,
+                            &format!("Actor {author} certificate scope does not cover baseEnv {base_env}"),
+                        ));
+                    }
+                }
                 let patch_ids: Vec<String> = if let Some(a) = args["patchIds"].as_array() {
                     a.iter()
                         .filter_map(|v| v.as_str().map(String::from))
@@ -3750,22 +4167,89 @@ impl KetWorkspaceServer {
                 } else {
                     Vec::new()
                 };
-                let pv = self.envs.create_preview(slug, author, base_env, patch_ids)?;
+                let target = json!({
+                    "slug": slug,
+                    "baseEnv": base_env,
+                    "patchIds": patch_ids,
+                });
+                let sig = args["signature"]
+                    .as_str()
+                    .or_else(|| args["clientSignature"].as_str());
+                if let Some(prep) = match self.prepare_or_verify_rpc_action(
+                    "ket_preview_create",
+                    &author,
+                    &kp,
+                    &target,
+                    args,
+                    sig,
+                ) {
+                    Ok(v) => v,
+                    Err(rej) => return Ok(rej),
+                } {
+                    return Ok(prep);
+                }
+                let pv = self.envs.create_preview(slug, &author, base_env, patch_ids)?;
                 Ok(json!({ "ok": true, "preview": pv }))
             }
             "ket_preview_combine" => {
-                let slug = args["slug"].as_str().ok_or("slug required")?;
-                let author = args["author"].as_str().unwrap_or("operator");
+                let slug = args["slug"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("slug required")?;
+                let author_opt = args["author"].as_str().map(str::trim).filter(|s| !s.is_empty());
+                let actor_opt = args["actorId"].as_str().map(str::trim).filter(|s| !s.is_empty());
+                if let (Some(a), Some(b)) = (author_opt, actor_opt) {
+                    if a != b {
+                        return Ok(self.reject(b, "author and actorId must match for ket_preview_combine"));
+                    }
+                }
+                let Some(author) = author_opt.or(actor_opt).map(String::from) else {
+                    return Ok(self.reject("", "author or actorId is required for ket_preview_combine"));
+                };
+                let (kp, eff) = match self.actor_credentials(&author, args) {
+                    Ok(ok) => ok,
+                    Err(rej) => return Ok(rej),
+                };
                 let base_env = args["baseEnv"].as_str();
+                if let (Some(be), Some(scope)) = (base_env, eff.cert.as_ref().and_then(|c| c.scope.as_ref())) {
+                    if !allows_pattern(&scope.allowed_envs, be) {
+                        return Ok(self.reject(
+                            &author,
+                            &format!("Actor {author} certificate scope does not cover baseEnv {be}"),
+                        ));
+                    }
+                }
                 let source_slugs: Vec<String> = args["sourceSlugs"]
                     .as_array()
                     .ok_or("sourceSlugs array required")?
                     .iter()
                     .filter_map(|v| v.as_str().map(String::from))
                     .collect();
+                let target = json!({
+                    "slug": slug,
+                    "baseEnv": base_env,
+                    "sourceSlugs": source_slugs,
+                });
+                let sig = args["signature"]
+                    .as_str()
+                    .or_else(|| args["clientSignature"].as_str());
+                if let Some(prep) = match self.prepare_or_verify_rpc_action(
+                    "ket_preview_combine",
+                    &author,
+                    &kp,
+                    &target,
+                    args,
+                    sig,
+                ) {
+                    Ok(v) => v,
+                    Err(rej) => return Ok(rej),
+                } {
+                    return Ok(prep);
+                }
                 let composed = self
                     .envs
-                    .compose_previews(slug, author, &source_slugs, base_env)?;
+                    .compose_previews(slug, &author, &source_slugs, base_env)?;
                 let verification = if composed.preview.clean {
                     let base_ids = self
                         .envs
@@ -3793,12 +4277,43 @@ impl KetWorkspaceServer {
                 }))
             }
             "ket_preview_approve" => {
-                let slug = args["slug"].as_str().ok_or("slug required")?;
-                let approver = args["approverId"].as_str().ok_or("approverId required")?;
-                let (kp, approver_eff) = match self.resolve_actor_authority(approver, &args["approverCert"]) {
+                let slug = args["slug"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("slug required")?;
+                let Some(approver) = args["approverId"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                else {
+                    return Ok(self.reject("", "approverId is required"));
+                };
+                let (preview_author, base_env) = self
+                    .envs
+                    .previews
+                    .get(slug)
+                    .map(|p| (p.author.clone(), p.base_env.clone()))
+                    .ok_or_else(|| format!("Unknown preview: {slug}"))?;
+                if preview_author == approver {
+                    return Ok(self.reject(
+                        &approver,
+                        "Author cannot self-approve preview (separation of duties)",
+                    ));
+                }
+                let cert_val = if args["approverCert"].is_null() {
+                    &args["cert"]
+                } else {
+                    &args["approverCert"]
+                };
+                let (kp, approver_eff) = match self.resolve_actor_authority(&approver, cert_val) {
                     Ok(ok) => ok,
                     Err((reason, cert_decision)) => {
-                        let mut rej = self.reject(approver, &format!("Approver {approver} is not an authorized principal ({reason})"));
+                        let mut rej = self.reject(
+                            &approver,
+                            &format!("Approver {approver} is not an authorized principal ({reason})"),
+                        );
                         if let Some(d) = cert_decision {
                             rej["certDecision"] = json!(d);
                         }
@@ -3807,61 +4322,208 @@ impl KetWorkspaceServer {
                 };
                 if !approver_eff.policy.can_approve_previews {
                     return Ok(self.reject(
-                        approver,
+                        &approver,
                         &format!("Approver {approver} lacks preview approval capability (canApprovePreviews)"),
                     ));
                 }
+                let target_env = args["targetEnv"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&base_env)
+                    .to_string();
+                if !allows_pattern(&approver_eff.policy.can_approve_envs, &base_env)
+                    || !allows_pattern(&approver_eff.policy.can_approve_envs, &target_env)
+                {
+                    return Ok(self.reject(
+                        &approver,
+                        &format!(
+                            "Approver {approver} is not authorized to approve previews targeting {target_env}"
+                        ),
+                    ));
+                }
+                if let Some(scope) = approver_eff.cert.as_ref().and_then(|c| c.scope.as_ref()) {
+                    if !allows_pattern(&scope.allowed_envs, &base_env)
+                        || !allows_pattern(&scope.allowed_envs, &target_env)
+                    {
+                        return Ok(self.reject(
+                            &approver,
+                            &format!(
+                                "Approver {approver} certificate scope does not allow environment {target_env}"
+                            ),
+                        ));
+                    }
+                }
+                let target = json!({
+                    "slug": slug,
+                    "targetEnv": target_env,
+                });
+                let sig = args["approverSignature"]
+                    .as_str()
+                    .or_else(|| args["signature"].as_str())
+                    .or_else(|| args["clientSignature"].as_str());
+                if let Some(prep) = match self.prepare_or_verify_rpc_action(
+                    "ket_preview_approve",
+                    &approver,
+                    &kp,
+                    &target,
+                    args,
+                    sig,
+                ) {
+                    Ok(v) => v,
+                    Err(rej) => return Ok(rej),
+                } {
+                    return Ok(prep);
+                }
+                let pv = self.envs.approve_preview(slug, &approver)?;
+                Ok(json!({ "ok": true, "preview": pv }))
+            }
+            "ket_preview_set_deployment" => {
+                let slug = args["slug"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("slug required")?;
+                let url = match args.get("previewUrl") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(raw)) => Some(ket_core::validate_preview_url(raw)?),
+                    Some(_) => return Err("Invalid previewUrl: must be a string".into()),
+                };
+                let (status_str, status) = match args["status"].as_str().unwrap_or("ready") {
+                    "pending" => ("pending", PreviewDeployStatus::Pending),
+                    "building" => ("building", PreviewDeployStatus::Building),
+                    "failed" => ("failed", PreviewDeployStatus::Failed),
+                    _ => ("ready", PreviewDeployStatus::Ready),
+                };
+                let msg = args["message"].as_str().map(String::from);
+                let Some(actor_id) = args["actorId"]
+                    .as_str()
+                    .or_else(|| args["requesterId"].as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                else {
+                    return Ok(self.reject("", "actorId is required for ket_preview_set_deployment"));
+                };
+                let (kp, eff) = match self.actor_credentials(&actor_id, args) {
+                    Ok(ok) => ok,
+                    Err(rej) => return Ok(rej),
+                };
                 let base_env = self
                     .envs
                     .previews
                     .get(slug)
                     .map(|p| p.base_env.clone())
                     .ok_or_else(|| format!("Unknown preview: {slug}"))?;
-                if !allows_pattern(&approver_eff.policy.can_approve_envs, &base_env) {
+                let authorized = self.access.ci_actors.contains(&actor_id)
+                    || eff.policy.can_manage_policy
+                    || eff.policy.can_approve_previews
+                    || eff.policy.can_sync_remote
+                    || allows_pattern(&eff.policy.can_approve_envs, &base_env);
+                if !authorized {
                     return Ok(self.reject(
-                        approver,
+                        &actor_id,
                         &format!(
-                            "Approver {approver} is not authorized to approve previews targeting {base_env}"
+                            "Actor {actor_id} lacks deployment update capability for preview:{slug}"
                         ),
                     ));
                 }
-                if kp.private_key_b64.is_none() {
-                    let Some(sig) = args["approverSignature"].as_str() else {
+                if let Some(scope) = eff.cert.as_ref().and_then(|c| c.scope.as_ref()) {
+                    if !allows_pattern(&scope.allowed_envs, &base_env) {
                         return Ok(self.reject(
-                            approver,
-                            "Missing ML-DSA-87 approverSignature for public-key principal",
+                            &actor_id,
+                            &format!(
+                                "Actor {actor_id} certificate scope does not cover environment {base_env}"
+                            ),
                         ));
-                    };
-                    let payload = canonical_preview_approval_payload(slug, approver);
-                    if !kp.verify_bytes(&payload, sig) {
-                        return Ok(self.reject(approver, "Invalid ML-DSA-87 approverSignature"));
                     }
                 }
-                self.remember_signer(&kp);
-                let pv = self.envs.approve_preview(slug, approver)?;
-                Ok(json!({ "ok": true, "preview": pv }))
-            }
-            "ket_preview_set_deployment" => {
-                let slug = args["slug"].as_str().ok_or("slug required")?;
-                let url = match args.get("previewUrl") {
-                    None | Some(Value::Null) => None,
-                    Some(Value::String(raw)) => Some(ket_core::validate_preview_url(raw)?),
-                    Some(_) => return Err("Invalid previewUrl: must be a string".into()),
-                };
-                let status = match args["status"].as_str().unwrap_or("ready") {
-                    "pending" => PreviewDeployStatus::Pending,
-                    "building" => PreviewDeployStatus::Building,
-                    "failed" => PreviewDeployStatus::Failed,
-                    _ => PreviewDeployStatus::Ready,
-                };
-                let msg = args["message"].as_str().map(String::from);
+                let target = json!({
+                    "slug": slug,
+                    "status": status_str,
+                    "previewUrl": url,
+                    "message": msg,
+                });
+                let sig = args["signature"]
+                    .as_str()
+                    .or_else(|| args["clientSignature"].as_str());
+                if let Some(prep) = match self.prepare_or_verify_rpc_action(
+                    "ket_preview_set_deployment",
+                    &actor_id,
+                    &kp,
+                    &target,
+                    args,
+                    sig,
+                ) {
+                    Ok(v) => v,
+                    Err(rej) => return Ok(rej),
+                } {
+                    return Ok(prep);
+                }
                 let pv = self.envs.set_preview_deployment(slug, url, status, msg)?;
                 Ok(json!({ "ok": true, "preview": pv }))
             }
             "ket_promote" => {
                 let to_env = args["toEnv"].as_str().unwrap_or("prod");
-                let by = args["promotedBy"].as_str().unwrap_or("operator");
-                if let Some(slug) = args["previewSlug"].as_str() {
+                let Some(by) = args["promotedBy"]
+                    .as_str()
+                    .or_else(|| args["actorId"].as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                else {
+                    return Ok(self.reject("", "promotedBy or actorId is required for ket_promote"));
+                };
+                let (kp, eff) = match self.actor_credentials(&by, args) {
+                    Ok(ok) => ok,
+                    Err(rej) => return Ok(rej),
+                };
+                if !allows_pattern(&eff.policy.can_approve_envs, to_env) {
+                    return Ok(self.reject(
+                        &by,
+                        &format!("Principal {by} lacks promotion authorization for {to_env} (canApproveEnvs)"),
+                    ));
+                }
+                if let Some(scope) = eff.cert.as_ref().and_then(|c| c.scope.as_ref()) {
+                    if !allows_pattern(&scope.allowed_envs, to_env) {
+                        return Ok(self.reject(
+                            &by,
+                            &format!("Principal {by} certificate scope does not cover {to_env}"),
+                        ));
+                    }
+                }
+                let preview_slug = args["previewSlug"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let from_env = args["fromEnv"].as_str().unwrap_or("dev");
+                if let Some(slug) = preview_slug {
+                    if !self.envs.previews.contains_key(slug) {
+                        return Err(format!("Unknown preview: {slug}"));
+                    }
+                }
+                let target = if let Some(slug) = preview_slug {
+                    json!({ "previewSlug": slug, "toEnv": to_env })
+                } else {
+                    json!({ "fromEnv": from_env, "toEnv": to_env })
+                };
+                let sig = args["signature"]
+                    .as_str()
+                    .or_else(|| args["clientSignature"].as_str());
+                if let Some(prep) = match self.prepare_or_verify_rpc_action(
+                    "ket_promote",
+                    &by,
+                    &kp,
+                    &target,
+                    args,
+                    sig,
+                ) {
+                    Ok(v) => v,
+                    Err(rej) => return Ok(rej),
+                } {
+                    return Ok(prep);
+                }
+                if let Some(slug) = preview_slug {
                     if self
                         .envs
                         .environments
@@ -3874,26 +4536,26 @@ impl KetWorkspaceServer {
                             .get(slug)
                             .ok_or_else(|| format!("Unknown preview: {slug}"))?;
                         let has_valid_approver = pv.approved_by.iter().any(|approver| {
-                            !self.access.revoked_actors.contains_key(approver)
+                            approver != &pv.author
+                                && !self.access.revoked_actors.contains_key(approver)
                                 && self.policies.get(approver).is_some_and(|p| {
                                     p.can_approve_previews
                                         && allows_pattern(&p.can_approve_envs, to_env)
                                 })
                         });
-                        if !pv.approved_by.is_empty() && !has_valid_approver {
+                        if !has_valid_approver {
                             return Ok(self.reject(
-                                by,
+                                &by,
                                 &format!(
-                                    "Promotion to {to_env} requires an active approver authorized for {to_env} on preview:{slug}"
+                                    "Promotion to {to_env} requires approval by an active independent approver authorized for {to_env} on preview:{slug}"
                                 ),
                             ));
                         }
                     }
                 }
-                let (base_ids, merged_ids) = if let Some(slug) = args["previewSlug"].as_str() {
+                let (base_ids, merged_ids) = if let Some(slug) = preview_slug {
                     self.envs.preview_promotion_plan(slug, to_env)?
                 } else {
-                    let from_env = args["fromEnv"].as_str().unwrap_or("dev");
                     self.envs.env_promotion_plan(from_env, to_env)?
                 };
                 let verification =
@@ -3922,10 +4584,9 @@ impl KetWorkspaceServer {
                         "verification": verification,
                     }));
                 }
-                let env_state = if let Some(slug) = args["previewSlug"].as_str() {
-                    self.envs.promote_preview(slug, to_env, by)?
+                let env_state = if let Some(slug) = preview_slug {
+                    self.envs.promote_preview(slug, to_env, &by)?
                 } else {
-                    let from_env = args["fromEnv"].as_str().unwrap_or("dev");
                     self.envs.promote_env(from_env, to_env)?
                 };
                 Ok(json!({
@@ -3939,25 +4600,64 @@ impl KetWorkspaceServer {
                 }))
             }
             "ket_excise_actor" => {
-                if let Some(requester) = args["requesterId"].as_str() {
-                    let (_, req_eff) = match self.resolve_actor_authority(requester, &args["requesterCert"]) {
-                        Ok(ok) => ok,
-                        Err((reason, cert_decision)) => {
-                            let mut rej = self.reject(requester, &reason);
-                            if let Some(d) = cert_decision {
-                                rej["certDecision"] = json!(d);
-                            }
-                            return Ok(rej);
-                        }
-                    };
-                    if !req_eff.policy.can_excise_actors {
-                        return Ok(self.reject(
-                            requester,
-                            &format!("Actor {requester} lacks excision capability (canExciseActors)"),
-                        ));
-                    }
+                let bad_actor = args["actorId"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("actorId required")?;
+                let Some(requester) = args["requesterId"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                else {
+                    return Ok(self.reject("", "requesterId is required for ket_excise_actor"));
+                };
+                if requester == bad_actor {
+                    return Ok(self.reject(
+                        &requester,
+                        "Requester cannot excise self (separation of duties)",
+                    ));
                 }
-                let bad_actor = args["actorId"].as_str().ok_or("actorId required")?;
+                let cert_val = if args["requesterCert"].is_null() {
+                    &args["cert"]
+                } else {
+                    &args["requesterCert"]
+                };
+                let (kp, req_eff) = match self.resolve_actor_authority(&requester, cert_val) {
+                    Ok(ok) => ok,
+                    Err((reason, cert_decision)) => {
+                        let mut rej = self.reject(&requester, &reason);
+                        if let Some(d) = cert_decision {
+                            rej["certDecision"] = json!(d);
+                        }
+                        return Ok(rej);
+                    }
+                };
+                if !req_eff.policy.can_excise_actors {
+                    return Ok(self.reject(
+                        &requester,
+                        &format!("Actor {requester} lacks excision capability (canExciseActors)"),
+                    ));
+                }
+                let target = json!({ "actorId": bad_actor });
+                let sig = args["requesterSignature"]
+                    .as_str()
+                    .or_else(|| args["signature"].as_str())
+                    .or_else(|| args["clientSignature"].as_str());
+                if let Some(prep) = match self.prepare_or_verify_rpc_action(
+                    "ket_excise_actor",
+                    &requester,
+                    &kp,
+                    &target,
+                    args,
+                    sig,
+                ) {
+                    Ok(v) => v,
+                    Err(rej) => return Ok(rej),
+                } {
+                    return Ok(prep);
+                }
                 let all_patches: Vec<CausalPatch> =
                     self.log.entries.iter().map(|e| e.patch.clone()).collect();
                 let part = partition_for_excision(&all_patches, bad_actor);
@@ -4067,16 +4767,31 @@ impl KetWorkspaceServer {
     }
 
     fn tool_pin_counterexample(&mut self, args: &Value) -> Result<Value, String> {
-        let (source_id, trace) = self.resolve_counterexample_for_pin(args)?;
-        let actor_id = if let Some(id) = args["actorId"].as_str() {
-            id.to_string()
-        } else {
-            self.local_signer()?.actor_id
+        let Some(actor_id) = args["actorId"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+        else {
+            return Ok(self.reject("", "actorId is required for ket_pin_counterexample"));
         };
         let (key, effective_policy) = match self.actor_credentials(&actor_id, args) {
             Ok(credentials) => credentials,
             Err(rejection) => return Ok(rejection),
         };
+        let allow_failing = args["allowFailing"].as_bool() == Some(true);
+        if allow_failing
+            && !effective_policy.policy.allow_protected_witness_edits
+            && !effective_policy.policy.can_manage_policy
+        {
+            return Ok(self.reject(
+                &actor_id,
+                &format!(
+                    "Actor {actor_id} lacks capability to pin failing witnesses (allowFailing)"
+                ),
+            ));
+        }
+        let (source_id, trace) = self.resolve_counterexample_for_pin(args)?;
 
         let mut target_nodes: Vec<NodeId> = Vec::new();
         if let Some(arr) = args["targetNodes"].as_array() {
@@ -4153,7 +4868,6 @@ impl KetWorkspaceServer {
             ));
         }
 
-        let allow_failing = args["allowFailing"].as_bool() == Some(true);
         let verification = self.verify_graph(&self.repo.graph, std::slice::from_ref(&witness));
         if !verification.ok && !allow_failing {
             let mut reasons = verification.type_errors.clone();
@@ -4225,6 +4939,23 @@ impl KetWorkspaceServer {
             }
         };
 
+        if self
+            .envs
+            .environments
+            .get(target_env)
+            .is_some_and(|e| e.require_approval)
+            && !patch.co_signed
+        {
+            self.metrics.record("security_rejected", None, &actor_id);
+            return Ok(json!({
+                "ok": false,
+                "status": "security_rejected",
+                "reason": format!(
+                    "Direct landing into {target_env} requires independent approval"
+                ),
+            }));
+        }
+
         let decision = effective_policy.authorize(self, &patch, target_env);
         if decision != AuthDecision::Allowed {
             self.metrics.record("security_rejected", None, &patch_id);
@@ -4247,29 +4978,13 @@ impl KetWorkspaceServer {
             }));
         }
 
-        if args["clientSignature"].is_null() {
-            if key.private_key_b64.is_some() {
-                sign_patch(&mut patch, &key)?;
-            } else if let Ok(local) = self.local_signer() {
-                if local.actor_id == actor_id && local.public_key_b64 == key.public_key_b64 {
-                    sign_patch(&mut patch, &local)?;
-                } else {
-                    return Ok(self.reject(
-                        &actor_id,
-                        "Missing ML-DSA-87 clientSignature for ket_pin_counterexample",
-                    ));
-                }
-            } else {
-                return Ok(self.reject(
-                    &actor_id,
-                    "Missing ML-DSA-87 clientSignature for ket_pin_counterexample",
-                ));
-            }
-        } else if !verify_patch_signature(&patch, &key) {
-            return Ok(self.reject(
+        if !verify_patch_signature(&patch, &key) {
+            let mut rejection = self.reject(
                 &actor_id,
-                "Invalid ML-DSA-87 clientSignature for ket_pin_counterexample",
-            ));
+                "Missing or invalid ML-DSA-87 clientSignature for ket_pin_counterexample. Retry with prepareOnly: true and sign unsignedPatch client-side.",
+            );
+            rejection["retryPreparation"] = json!(true);
+            return Ok(rejection);
         }
 
         self.patch_counter += 1;
@@ -4296,15 +5011,58 @@ impl KetWorkspaceServer {
     }
 
     fn tool_migration_register(&mut self, args: &Value) -> Result<Value, String> {
+        let Some(actor_id) = args["actorId"]
+            .as_str()
+            .or_else(|| args["requesterId"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+        else {
+            return Ok(self.reject("", "actorId is required for ket_migration_register"));
+        };
+        let (kp, eff) = match self.actor_credentials(&actor_id, args) {
+            Ok(ok) => ok,
+            Err(rej) => return Ok(rej),
+        };
+        if !eff.policy.can_manage_policy
+            && !eff.policy.can_approve_protected_witnesses
+            && !eff.policy.allow_protected_witness_edits
+        {
+            return Ok(self.reject(
+                &actor_id,
+                &format!("Actor {actor_id} lacks migration management capability"),
+            ));
+        }
         let target_lang = args["targetLang"]
             .as_str()
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| "ket_migration_register requires targetLang".to_string())?;
+        let sig = args["signature"]
+            .as_str()
+            .or_else(|| args["clientSignature"].as_str());
         if let Some(module) = args["module"]
             .as_str()
             .filter(|_| args["nodeId"].is_null() && args["symbol"].is_null())
         {
             let target_module = args["targetModule"].as_str();
+            let target = json!({
+                "module": module,
+                "targetLang": target_lang,
+                "targetModule": target_module,
+            });
+            if let Some(prep) = match self.prepare_or_verify_rpc_action(
+                "ket_migration_register",
+                &actor_id,
+                &kp,
+                &target,
+                args,
+                sig,
+            ) {
+                Ok(v) => v,
+                Err(rej) => return Ok(rej),
+            } {
+                return Ok(prep);
+            }
             let nodes = self.migration_register_module_locked(module, target_lang, target_module)?;
             return Ok(json!({
                 "ok": true,
@@ -4318,9 +5076,16 @@ impl KetWorkspaceServer {
             .ok_or_else(|| {
                 "ket_migration_register requires nodeId, symbol, or module".to_string()
             })?;
+        let resolved_source = self
+            .resolve_symbol_alias(source_ref)
+            .ok_or_else(|| format!("Unknown source node or symbol: {source_ref}"))?;
         let target_ref = args["targetNodeId"]
             .as_str()
             .or_else(|| args["targetSymbol"].as_str());
+        let resolved_target = target_ref.map(|tr| {
+            self.resolve_symbol_alias(tr)
+                .unwrap_or_else(|| tr.to_string())
+        });
         let data_witnesses: Vec<DataWitness> = args["dataWitnesses"]
             .as_array()
             .map_or_default(|arr| {
@@ -4328,10 +5093,29 @@ impl KetWorkspaceServer {
                     .filter_map(|v| serde_json::from_value::<DataWitness>(v.clone()).ok())
                     .collect()
             });
+        let target = json!({
+            "nodeId": resolved_source,
+            "targetLang": target_lang,
+            "targetNodeId": resolved_target,
+            "dataWitnesses": data_witnesses,
+        });
+        if let Some(prep) = match self.prepare_or_verify_rpc_action(
+            "ket_migration_register",
+            &actor_id,
+            &kp,
+            &target,
+            args,
+            sig,
+        ) {
+            Ok(v) => v,
+            Err(rej) => return Ok(rej),
+        } {
+            return Ok(prep);
+        }
         let entry = self.migration_register_node_locked(
-            source_ref,
+            &resolved_source,
             target_lang,
-            target_ref,
+            resolved_target.as_deref(),
             data_witnesses,
         )?;
         Ok(json!({
@@ -4341,15 +5125,70 @@ impl KetWorkspaceServer {
     }
 
     fn tool_migration_verify(&mut self, args: &Value) -> Result<Value, String> {
+        let Some(actor_id) = args["actorId"]
+            .as_str()
+            .or_else(|| args["requesterId"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+        else {
+            return Ok(self.reject("", "actorId is required for ket_migration_verify"));
+        };
+        let (kp, eff) = match self.actor_credentials(&actor_id, args) {
+            Ok(ok) => ok,
+            Err(rej) => return Ok(rej),
+        };
         let source_ref = args["nodeId"]
             .as_str()
             .or_else(|| args["symbol"].as_str())
             .ok_or_else(|| "ket_migration_verify requires nodeId or symbol".to_string())?;
+        let resolved_source = self
+            .resolve_symbol_alias(source_ref)
+            .unwrap_or_else(|| source_ref.to_string());
         let passed_override = args["passed"].as_bool();
+        let has_override_cap = eff.policy.can_manage_policy
+            || eff.policy.can_approve_protected_witnesses
+            || eff.policy.allow_protected_witness_edits;
+        if passed_override.is_some() && !has_override_cap {
+            return Ok(self.reject(
+                &actor_id,
+                &format!(
+                    "Actor {actor_id} lacks capability to record manual migration verification override (passed)"
+                ),
+            ));
+        }
+        if !has_override_cap && !eff.policy.can_land_lens {
+            return Ok(self.reject(
+                &actor_id,
+                &format!("Actor {actor_id} lacks migration verification capability"),
+            ));
+        }
         let note = args["note"].as_str().map(String::from);
         let witnesses = parse_witnesses_arg(args);
+        let target = json!({
+            "nodeId": resolved_source,
+            "passed": passed_override,
+            "note": note,
+            "witnesses": witnesses,
+        });
+        let sig = args["signature"]
+            .as_str()
+            .or_else(|| args["clientSignature"].as_str());
+        if let Some(prep) = match self.prepare_or_verify_rpc_action(
+            "ket_migration_verify",
+            &actor_id,
+            &kp,
+            &target,
+            args,
+            sig,
+        ) {
+            Ok(v) => v,
+            Err(rej) => return Ok(rej),
+        } {
+            return Ok(prep);
+        }
         let (entry, verification) =
-            self.migration_verify_locked(source_ref, passed_override, &witnesses, note)?;
+            self.migration_verify_locked(&resolved_source, passed_override, &witnesses, note)?;
         let equivalent = matches!(
             &entry.status,
             MigrationStatus::Equivalent { verified_hash } if verified_hash == &entry.source_body_hash
@@ -4367,10 +5206,49 @@ impl KetWorkspaceServer {
     }
 
     fn tool_migration_cutover(&mut self, args: &Value) -> Result<Value, String> {
+        let Some(actor_id) = args["actorId"]
+            .as_str()
+            .or_else(|| args["requesterId"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+        else {
+            return Ok(self.reject("", "actorId is required for ket_migration_cutover"));
+        };
+        let (kp, eff) = match self.actor_credentials(&actor_id, args) {
+            Ok(ok) => ok,
+            Err(rej) => return Ok(rej),
+        };
+        if !eff.policy.can_manage_policy
+            && !eff.policy.can_approve_protected_witnesses
+            && !eff.policy.allow_protected_witness_edits
+        {
+            return Ok(self.reject(
+                &actor_id,
+                &format!("Actor {actor_id} lacks migration cutover capability"),
+            ));
+        }
+        let sig = args["signature"]
+            .as_str()
+            .or_else(|| args["clientSignature"].as_str());
         if let Some(module) = args["module"]
             .as_str()
             .filter(|_| args["nodeId"].is_null() && args["symbol"].is_null())
         {
+            let target = json!({ "module": module });
+            if let Some(prep) = match self.prepare_or_verify_rpc_action(
+                "ket_migration_cutover",
+                &actor_id,
+                &kp,
+                &target,
+                args,
+                sig,
+            ) {
+                Ok(v) => v,
+                Err(rej) => return Ok(rej),
+            } {
+                return Ok(prep);
+            }
             let cut = self.migration_cutover_module_locked(module)?;
             return Ok(json!({
                 "ok": true,
@@ -4384,21 +5262,35 @@ impl KetWorkspaceServer {
             .ok_or_else(|| {
                 "ket_migration_cutover requires nodeId, symbol, or module".to_string()
             })?;
-        match self.migration_cutover_locked(source_ref) {
+        let resolved_source = self
+            .resolve_symbol_alias(source_ref)
+            .unwrap_or_else(|| source_ref.to_string());
+        let target = json!({ "nodeId": resolved_source });
+        if let Some(prep) = match self.prepare_or_verify_rpc_action(
+            "ket_migration_cutover",
+            &actor_id,
+            &kp,
+            &target,
+            args,
+            sig,
+        ) {
+            Ok(v) => v,
+            Err(rej) => return Ok(rej),
+        } {
+            return Ok(prep);
+        }
+        match self.migration_cutover_locked(&resolved_source) {
             Ok(entry) => Ok(json!({
                 "ok": true,
                 "migration": entry,
             })),
             Err(reason) => {
-                let node_id = self
-                    .resolve_symbol_alias(source_ref)
-                    .unwrap_or_else(|| source_ref.to_string());
                 let blockers = self
                     .migrations
-                    .blocking_dependencies(&self.repo.graph, &node_id);
+                    .blocking_dependencies(&self.repo.graph, &resolved_source);
                 Ok(json!({
                     "ok": false,
-                    "nodeId": node_id,
+                    "nodeId": resolved_source,
                     "reason": reason,
                     "blockingDependencies": blockers,
                 }))

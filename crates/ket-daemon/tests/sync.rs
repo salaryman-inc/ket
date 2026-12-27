@@ -373,17 +373,21 @@ fn native_sync_preserves_binary_blobs_and_batched_frontiers_after_restart() {
     .unwrap();
     init_ket_workspace_in(&src_root, "dev", Some(&src_home)).unwrap();
     let mut ws = open(src.path());
-    ws.ensure_agent("bot").unwrap();
+    let bot = ActorKeyPair::generate("bot").unwrap();
+    ws.register_public_key_agent("bot", &bot.public_key_b64, ket_crypto::CapabilityPolicy::default());
     for name in ["a", "b"] {
-        let response = ws
-            .call_tool(
-                "ket_land",
-                &serde_json::json!({
-                    "actorId": "bot", "symbol": name, "solve":name=="b",
-                    "code": format!("export function {name}() {{ return 1; }}"),
-                }),
-            )
-            .unwrap();
+        let mut req = serde_json::json!({
+            "actorId": "bot", "symbol": name, "solve": name == "b",
+            "code": format!("export function {name}() {{ return 1; }}"),
+            "prepareOnly": true,
+        });
+        let prep = ws.call_tool("ket_land", &req).unwrap();
+        assert_eq!(prep["ok"], true, "{prep}");
+        let mut patch: ket_core::CausalPatch =
+            serde_json::from_value(prep["unsignedPatch"].clone()).unwrap();
+        req["prepareOnly"] = serde_json::json!(false);
+        req["clientSignature"] = serde_json::json!(ket_crypto::sign_patch(&mut patch, &bot).unwrap());
+        let response = ws.call_tool("ket_land", &req).unwrap();
         assert_eq!(response["ok"], true, "{response}");
     }
     assert_eq!(ws.repo.frontier_id(), "F1");

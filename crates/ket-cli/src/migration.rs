@@ -1,6 +1,8 @@
 use clap::Subcommand;
+use ket_core::BilingualNode;
 use ket_daemon::{KetWorkspaceServer, McpProfile};
 use ket_lang::unsafe_unsandboxed_env_enabled;
+use serde_json::json;
 use std::path::PathBuf;
 
 #[derive(Subcommand)]
@@ -88,12 +90,31 @@ pub(super) fn run(command: Commands) -> Result<(), String> {
                 target_module,
             } => {
                 let mut ws = open_workspace(store, unsafe_unsandboxed_env_enabled())?;
+                let key = super::daily::signer(&ws)?;
                 if let Some(mod_name) = module {
-                    let nodes = ws.migration_register_module(
-                        &mod_name,
-                        &target_lang,
-                        target_module.as_deref(),
+                    let mut payload = json!({
+                        "actorId": key.actor_id,
+                        "module": mod_name,
+                        "targetLang": target_lang,
+                    });
+                    if let Some(tm) = target_module {
+                        payload["targetModule"] = json!(tm);
+                    }
+                    let res = super::daily::call_signed_tool(
+                        &mut ws,
+                        "ket_migration_register",
+                        payload,
+                        &key,
+                        None,
                     )?;
+                    if res["ok"] != true {
+                        return Err(res["reason"]
+                            .as_str()
+                            .unwrap_or("Migration registration rejected")
+                            .to_string());
+                    }
+                    let nodes: Vec<BilingualNode> = serde_json::from_value(res["migrations"].clone())
+                        .map_err(|e| e.to_string())?;
                     println!(
                         "Registered {} migration(s) in module {} -> {}",
                         nodes.len(),
@@ -113,12 +134,29 @@ pub(super) fn run(command: Commands) -> Result<(), String> {
                     let src = source.ok_or_else(|| {
                         "ket migration register requires <SOURCE> or --module <MODULE>".to_string()
                     })?;
-                    let entry = ws.migration_register_node(
-                        &src,
-                        &target_lang,
-                        target.as_deref(),
-                        vec![],
+                    let mut payload = json!({
+                        "actorId": key.actor_id,
+                        "symbol": src,
+                        "targetLang": target_lang,
+                    });
+                    if let Some(t) = target {
+                        payload["targetSymbol"] = json!(t);
+                    }
+                    let res = super::daily::call_signed_tool(
+                        &mut ws,
+                        "ket_migration_register",
+                        payload,
+                        &key,
+                        None,
                     )?;
+                    if res["ok"] != true {
+                        return Err(res["reason"]
+                            .as_str()
+                            .unwrap_or("Migration registration rejected")
+                            .to_string());
+                    }
+                    let entry: BilingualNode = serde_json::from_value(res["migration"].clone())
+                        .map_err(|e| e.to_string())?;
                     println!(
                         "Registered migration {} ({} -> {}, target={}) [{}]",
                         entry.node_id,
@@ -139,7 +177,32 @@ pub(super) fn run(command: Commands) -> Result<(), String> {
                 let allow_unsandboxed =
                     unsafe_unsandboxed_witnesses || unsafe_unsandboxed_env_enabled();
                 let mut ws = open_workspace(store, allow_unsandboxed)?;
-                let (entry, _ver) = ws.migration_verify(&source, passed, &[], note)?;
+                let key = super::daily::signer(&ws)?;
+                let mut payload = json!({
+                    "actorId": key.actor_id,
+                    "symbol": source,
+                });
+                if let Some(p) = passed {
+                    payload["passed"] = json!(p);
+                }
+                if let Some(n) = note {
+                    payload["note"] = json!(n);
+                }
+                let res = super::daily::call_signed_tool(
+                    &mut ws,
+                    "ket_migration_verify",
+                    payload,
+                    &key,
+                    None,
+                )?;
+                if res["status"] == "security_rejected" {
+                    return Err(res["reason"]
+                        .as_str()
+                        .unwrap_or("Migration verification rejected")
+                        .to_string());
+                }
+                let entry: BilingualNode = serde_json::from_value(res["migration"].clone())
+                    .map_err(|e| e.to_string())?;
                 println!(
                     "Migration {} status: {}",
                     entry.node_id,
@@ -210,8 +273,26 @@ pub(super) fn run(command: Commands) -> Result<(), String> {
             }
             MigrationAction::Cutover { source, module } => {
                 let mut ws = open_workspace(store, unsafe_unsandboxed_env_enabled())?;
+                let key = super::daily::signer(&ws)?;
                 if let Some(mod_name) = module {
-                    let entries = ws.migration_cutover_module(&mod_name)?;
+                    let res = super::daily::call_signed_tool(
+                        &mut ws,
+                        "ket_migration_cutover",
+                        json!({
+                            "actorId": key.actor_id,
+                            "module": mod_name,
+                        }),
+                        &key,
+                        None,
+                    )?;
+                    if res["ok"] != true {
+                        return Err(res["reason"]
+                            .as_str()
+                            .unwrap_or("Module cutover rejected")
+                            .to_string());
+                    }
+                    let entries: Vec<BilingualNode> = serde_json::from_value(res["migrations"].clone())
+                        .map_err(|e| e.to_string())?;
                     println!(
                         "Cut over {} node(s) in module {} cleanly",
                         entries.len(),
@@ -224,7 +305,24 @@ pub(super) fn run(command: Commands) -> Result<(), String> {
                     let src = source.ok_or_else(|| {
                         "ket migration cutover requires <SOURCE> or --module <MODULE>".to_string()
                     })?;
-                    let entry = ws.migration_cutover(&src)?;
+                    let res = super::daily::call_signed_tool(
+                        &mut ws,
+                        "ket_migration_cutover",
+                        json!({
+                            "actorId": key.actor_id,
+                            "symbol": src,
+                        }),
+                        &key,
+                        None,
+                    )?;
+                    if res["ok"] != true {
+                        return Err(res["reason"]
+                            .as_str()
+                            .unwrap_or("Migration cutover rejected")
+                            .to_string());
+                    }
+                    let entry: BilingualNode = serde_json::from_value(res["migration"].clone())
+                        .map_err(|e| e.to_string())?;
                     println!(
                         "Cut over {} ({} -> {}) cleanly",
                         entry.node_id, entry.source_lang, entry.target_lang

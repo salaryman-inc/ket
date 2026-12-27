@@ -163,7 +163,9 @@ fn enrollment_policies_and_revocation_are_durable() {
     assert_eq!(policy["ci-1"]["allowDbEffects"], false);
     assert_eq!(policy["ci-1"]["requireApproval"], true);
     assert_eq!(policy["ci-1"]["allowedNodes"], json!(["fn_m_pay"]));
-    let mut ws = KetWorkspaceServer::new(&root, None, McpProfile::Full).unwrap();
+    let mut ws = KetWorkspaceServer::new(&root, None, McpProfile::Full)
+        .unwrap()
+        .with_key_home(tmp.path().join("private"));
     ket(&root, &["actor", "revoke", "ci-1"]);
     let result = ws
         .call_tool("ket_land", &json!({"actorId":"ci-1"}))
@@ -190,7 +192,9 @@ fn enrollment_policies_and_revocation_are_durable() {
 fn certificates_limit_actual_patches_and_survive_daemon_reload() {
     let tmp = workspace();
     let root = tmp.path().join("project");
-    let mut ws = KetWorkspaceServer::new(&root, None, McpProfile::Full).unwrap();
+    let mut ws = KetWorkspaceServer::new(&root, None, McpProfile::Full)
+        .unwrap()
+        .with_key_home(tmp.path().join("private"));
     ket(
         &root,
         &[
@@ -279,7 +283,30 @@ fn certificates_limit_actual_patches_and_survive_daemon_reload() {
     args["prepareOnly"] = json!(false);
     assert_eq!(ws.call_tool("ket_land", &args).unwrap()["status"], "queued");
     ket(&root, &["cert", "issue", "bot", "--out", "../next.cert"]);
-    let error = ws.call_tool("ket_solve", &json!({})).unwrap_err();
+    let alice_key = ws.local_signer().unwrap();
+    let solve_prep = ws
+        .call_tool(
+            "ket_solve",
+            &json!({"actorId": alice_key.actor_id, "prepareOnly": true}),
+        )
+        .unwrap();
+    let solve_payload = base64::Engine::decode(
+        &base64::engine::general_purpose::STANDARD,
+        solve_prep["canonicalPayloadB64"].as_str().unwrap(),
+    )
+    .unwrap();
+    let solve_sig = alice_key.sign_bytes(&solve_payload).unwrap();
+    let error = ws
+        .call_tool(
+            "ket_solve",
+            &json!({
+                "actorId": alice_key.actor_id,
+                "nonce": solve_prep["nonce"],
+                "timestamp": solve_prep["timestamp"],
+                "signature": solve_sig,
+            }),
+        )
+        .unwrap_err();
     assert!(error.contains(&next.id) && error.contains("no longer authorized"));
     assert!(run(&root, &["cert", "verify", "../bot.cert"], false).contains("revoked"));
     ket(&root, &["cert", "verify", "../next.cert"]);
@@ -730,7 +757,9 @@ fn delegated_agent_lens_sync_subdelegation_and_legacy_store_compat() {
     let worker_key: ActorKeyPair =
         serde_json::from_value(read(&tmp.path().join("worker-1.key"))).unwrap();
     let worker_cert = read(&tmp.path().join("worker-1.cert"));
-    let mut ws = KetWorkspaceServer::new(&root, None, McpProfile::Full).unwrap();
+    let mut ws = KetWorkspaceServer::new(&root, None, McpProfile::Full)
+        .unwrap()
+        .with_key_home(tmp.path().join("private"));
     let mut req = json!({
         "actorId": "worker-1",
         "cert": worker_cert,

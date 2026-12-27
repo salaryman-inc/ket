@@ -321,7 +321,8 @@ fn inline_evidence_must_fail_on_base_and_pass_on_candidate() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("a.py"), "def amount():\n    return 1\n").unwrap();
     let mut ws = open(dir.path());
-    ws.ensure_agent("a").unwrap();
+    let key_a = ket_crypto::ActorKeyPair::generate("a").unwrap();
+    ws.register_public_key_agent("a", &key_a.public_key_b64, ket_crypto::CapabilityPolicy::default());
     ws.tests.red_to_green = true;
     let mut request = json!({"actorId":"a","symbol":"amount","code":"def amount():\n    return 2\n",
         "witnesses":[{"id":"amount-test","description":"amount", "code":"assert amount() > 0"}]});
@@ -331,6 +332,13 @@ fn inline_evidence_must_fail_on_base_and_pass_on_candidate() {
         .to_string()
         .contains("already passes"));
     request["witnesses"][0]["code"] = json!("assert amount() == 2");
+    request["prepareOnly"] = json!(true);
+    let prep = ws.call_tool("ket_land", &request).unwrap();
+    assert_eq!(prep["ok"], true, "{prep}");
+    let mut patch: ket_core::CausalPatch =
+        serde_json::from_value(prep["unsignedPatch"].clone()).unwrap();
+    request["prepareOnly"] = json!(false);
+    request["clientSignature"] = json!(ket_crypto::sign_patch(&mut patch, &key_a).unwrap());
     let result = ws.call_tool("ket_land", &request).unwrap();
     assert_eq!(result["ok"], true, "{result}");
     assert_eq!(result["finality"]["state"], "settled");

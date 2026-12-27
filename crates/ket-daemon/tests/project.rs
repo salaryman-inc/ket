@@ -106,18 +106,27 @@ fn daemon_check_land_and_reopen_use_project_aliases_types_and_installed_package(
     let original = "import { twice } from 'dep';\nimport { value } from '@/value';\nexport function page(): number { return twice(value); }";
     fs::write(root.join("src/app/page.tsx"), original).unwrap();
     let mut ws = KetWorkspaceServer::new(root, None, McpProfile::Full).unwrap();
-    ws.ensure_agent("editor").unwrap();
+    let editor = ket_crypto::ActorKeyPair::generate("editor").unwrap();
+    ws.register_public_key_agent("editor", &editor.public_key_b64, ket_crypto::CapabilityPolicy::default());
     let edit = json!({"actorId":"editor", "symbol":"page", "code":"export function page(): number { return twice(value + ctx); }"});
-    for action in ["ket_check", "ket_land"] {
-        let res = ws.call_tool(action, &edit).unwrap();
-        assert_eq!(res["ok"], true, "{res}");
-    }
+    let res = ws.call_tool("ket_check", &edit).unwrap();
+    assert_eq!(res["ok"], true, "{res}");
+    let mut land_req = edit;
+    land_req["prepareOnly"] = json!(true);
+    let prep = ws.call_tool("ket_land", &land_req).unwrap();
+    assert_eq!(prep["ok"], true, "{prep}");
+    let mut patch: ket_core::CausalPatch =
+        serde_json::from_value(prep["unsignedPatch"].clone()).unwrap();
+    land_req["prepareOnly"] = json!(false);
+    land_req["clientSignature"] = json!(ket_crypto::sign_patch(&mut patch, &editor).unwrap());
+    let res = ws.call_tool("ket_land", &land_req).unwrap();
+    assert_eq!(res["ok"], true, "{res}");
     assert_eq!(
         fs::read_to_string(root.join("src/app/page.tsx")).unwrap(),
         original
     );
     let mut ws = KetWorkspaceServer::new(root, None, McpProfile::Full).unwrap();
-    ws.ensure_agent("editor").unwrap();
+    ws.register_public_key_agent("editor", &editor.public_key_b64, ket_crypto::CapabilityPolicy::default());
     let res = ws.call_tool("ket_check", &json!({"actorId":"editor", "symbol":"page", "code":"export function page(): number { return twice('wrong'); }"})).unwrap();
     assert_eq!(res["ok"], false, "{res}");
     assert!(res.to_string().contains("TS2345"), "{res}");

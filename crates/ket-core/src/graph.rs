@@ -901,6 +901,28 @@ impl SemanticGraph {
         }
     }
 
+    /// Deterministically derive the first unused, non-tombstoned node ID for `(prefix, module, name)`
+    /// against this graph snapshot so `prepareOnly` and signed submission produce identical new IDs.
+    pub fn allocate_deterministic_id(&self, prefix: &str, module: &str, name: &str) -> NodeId {
+        let mut attempt: u64 = 0;
+        loop {
+            let mut hasher = Sha384::new();
+            hasher.update(prefix.as_bytes());
+            hasher.update(b"::");
+            hasher.update(module.as_bytes());
+            hasher.update(b"::");
+            hasher.update(name.as_bytes());
+            hasher.update(b"::");
+            hasher.update(attempt.to_be_bytes());
+            let digest = hex::encode(hasher.finalize());
+            let candidate = format!("{prefix}_{}", &digest[..12]);
+            if !self.nodes.contains_key(&candidate) && !self.is_tombstoned(&candidate) {
+                return candidate;
+            }
+            attempt = attempt.saturating_add(1);
+        }
+    }
+
     /// Append a typed edge to `from` and update the reverse-edge index incrementally.
     pub fn add_edge(&mut self, from: &str, edge: Edge) -> bool {
         let Some(mut node) = self.nodes.get(from).cloned() else {
