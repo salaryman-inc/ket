@@ -255,6 +255,7 @@ pub(crate) struct WorkspaceState {
     pub(crate) inbound_deliveries: Vec<InboundDeliveryRecord>,
     pub(crate) consumed_action_nonces: Vec<ConsumedActionNonce>,
     pub(crate) excision_records: Vec<ExcisionSyncRecord>,
+    pub(crate) remote_sync_anchors: BTreeMap<String, RemoteSyncAnchor>,
     pub(crate) trust_anchor_mac: Option<String>,
 }
 
@@ -301,7 +302,19 @@ struct WorkspaceStateWire {
     #[serde(default)]
     excision_records: Vec<ExcisionSyncRecord>,
     #[serde(default)]
+    remote_sync_anchors: BTreeMap<String, RemoteSyncAnchor>,
+    #[serde(default)]
     trust_anchor_mac: Option<String>,
+}
+
+/// Last cryptographically verified remote audit history anchored for a given remote target,
+/// preventing silent unauthorized history rewrites on subsequent pulls.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RemoteSyncAnchor {
+    pub(crate) audit: Vec<String>,
+    pub(crate) excision_epoch: u64,
+    pub(crate) latest: String,
 }
 
 const DEFAULT_WEBHOOK_MAX_AGE_SECS: u64 = 300;
@@ -375,6 +388,8 @@ struct WorkspaceStateRef<'a> {
     consumed_action_nonces: &'a Vec<ConsumedActionNonce>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     excision_records: &'a Vec<ExcisionSyncRecord>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    remote_sync_anchors: &'a BTreeMap<String, RemoteSyncAnchor>,
     #[serde(skip_serializing_if = "Option::is_none")]
     trust_anchor_mac: &'a Option<String>,
 }
@@ -400,6 +415,7 @@ impl Serialize for WorkspaceState {
             inbound_deliveries: &self.inbound_deliveries,
             consumed_action_nonces: &self.consumed_action_nonces,
             excision_records: &self.excision_records,
+            remote_sync_anchors: &self.remote_sync_anchors,
             trust_anchor_mac: &self.trust_anchor_mac,
         }
         .serialize(serializer)
@@ -430,6 +446,7 @@ impl<'de> Deserialize<'de> for WorkspaceState {
             inbound_deliveries: wire.inbound_deliveries,
             consumed_action_nonces: wire.consumed_action_nonces,
             excision_records: wire.excision_records,
+            remote_sync_anchors: wire.remote_sync_anchors,
             trust_anchor_mac: wire.trust_anchor_mac,
         })
     }
@@ -1282,6 +1299,7 @@ pub struct KetWorkspaceServer {
     wake_probes: Cell<bool>,
     pub excised_patch_ids: BTreeSet<String>,
     pub excision_records: Vec<ExcisionSyncRecord>,
+    pub(crate) remote_sync_anchors: BTreeMap<String, RemoteSyncAnchor>,
     pub narrative: NarrativeLedger,
     pub metrics: MetricsTracker,
     max_metrics_events: usize,
@@ -1603,6 +1621,7 @@ impl KetWorkspaceServer {
             wake_probes: Cell::new(false),
             excised_patch_ids: BTreeSet::new(),
             excision_records: Vec::new(),
+            remote_sync_anchors: BTreeMap::new(),
             narrative: NarrativeLedger::default(),
             metrics,
             max_metrics_events: DEFAULT_MAX_METRICS_EVENTS,
@@ -4125,6 +4144,7 @@ impl KetWorkspaceServer {
             inbound_deliveries: self.inbound_deliveries.clone(),
             consumed_action_nonces: self.consumed_action_nonces.clone(),
             excision_records: self.excision_records.clone(),
+            remote_sync_anchors: self.remote_sync_anchors.clone(),
             trust_anchor_mac: None,
         };
         if let Some(trust_key) = identity::load_trust_anchor_key(
@@ -4472,6 +4492,7 @@ impl KetWorkspaceServer {
         }
         self.excised_patch_ids.clone_from(&st.env.excised_patch_ids);
         self.excision_records = st.excision_records;
+        self.remote_sync_anchors = st.remote_sync_anchors;
         self.envs.restore_persisted_state(st.env);
         self.finality = st.finality;
         self.patch_counter = st.patch_counter;
@@ -4685,6 +4706,88 @@ impl KetWorkspaceServer {
         self.log_append_state.replace(None);
         self.log = log;
         self.repo = repo;
+    }
+
+    pub(crate) fn allocate_next_patch_id(&mut self, actor_id: &str) -> String {
+        loop {
+            self.patch_counter += 1;
+            let candidate = format!("p_{}_{}", self.patch_counter, actor_id);
+            let exists_in_log = self.log.entries.iter().any(|e| e.patch.id == candidate);
+            let exists_in_pending = self
+                .repo
+                .pending_patches
+                .iter()
+                .any(|p| p.id == candidate);
+            let exists_in_landed = self
+                .repo
+                .landed_patches
+                .iter()
+                .any(|p| p.id == candidate);
+            if !exists_in_log && !exists_in_pending && !exists_in_landed {
+                return candidate;
+            }
+        }
+    }
+
+    pub(crate) fn solve_and_commit_rebased_patch(
+        &mut self,
+        patch: CausalPatch,
+    ) -> Result<ket_core::SolveReport, String> {
+        let patch_id = patch.id.clone();
+        let target_env = patch
+            .authorization
+            .as_ref()
+            .map_or("dev", |a| a.target_env.as_str())
+            .to_string();
+        self.envs.record_patch(patch.clone());
+        self.repo.submit_patch(patch);
+        let (report, _quarantined) =
+            self.solve_and_commit_repo("dev", Some(patch_id.as_str()), Some(target_env.as_str()))?;
+        Ok(report)
+    }
+
+    pub(crate) fn record_remote_sync_anchor(
+        &mut self,
+        remote_key: &str,
+        audit: Vec<String>,
+        excision_epoch: u64,
+        latest: String,
+    ) {
+        self.remote_sync_anchors.insert(
+            remote_key.to_string(),
+            RemoteSyncAnchor {
+                audit,
+                excision_epoch,
+                latest,
+            },
+        );
+    }
+
+    pub(crate) fn check_remote_sync_anchor(
+        &self,
+        remote_key: &str,
+        inventory: &crate::remote::SyncInventory,
+    ) -> Result<(), String> {
+        let Some(anchor) = self.remote_sync_anchors.get(remote_key) else {
+            return Ok(());
+        };
+        let authorized_excision = inventory.excision_epoch > anchor.excision_epoch
+            && inventory
+                .excision_records
+                .starts_with(&self.excision_records);
+        if inventory.excision_epoch < anchor.excision_epoch {
+            return Err("remote would roll back previously synced excision epoch".into());
+        }
+        if !inventory.audit.starts_with(&anchor.audit) {
+            return Err("remote rewrote previously synced history without authorized excision".into());
+        }
+        if inventory.audit == anchor.audit
+            && inventory.latest != anchor.latest
+            && !authorized_excision
+        {
+            return Err("remote rewrote previously synced Frontier checkpoint without authorized excision".into());
+        }
+        Ok(())
     }
 
     /// Reconstruct each solver advance as a single frontier even if it contains

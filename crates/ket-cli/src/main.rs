@@ -86,12 +86,27 @@ enum Commands {
         #[arg(long)]
         unsafe_unsandboxed_witnesses: bool,
     },
-    /// Sync local IDE Lens with latest Frontier while preserving uncommitted edits
+    /// Sync local IDE Lens with latest Frontier, or pull -> algebraically reconcile -> push with a Ket remote
     Sync {
+        /// Workspace source directory, or an HTTP(S) `ket-server` remote URL
         src_dir: Option<PathBuf>,
         work_dir: Option<PathBuf>,
         #[arg(long)]
         store: Option<PathBuf>,
+        /// Optional Ket remote directory or hosted HTTP(S) `ket-server` repo URL for pull -> reconcile -> push sync
+        #[arg(long)]
+        remote: Option<String>,
+        #[command(flatten)]
+        auth: bridge::RemoteAuthArgs,
+        /// Optional trusted peer ML-DSA-87 public key JSON file(s) for zero-trust remote sync
+        #[arg(long = "trusted-key")]
+        trusted_keys: Vec<PathBuf>,
+        /// Optional trusted CA ML-DSA-87 public key JSON file(s) for CA-chained cert verification
+        #[arg(long = "trusted-ca")]
+        trusted_cas: Vec<PathBuf>,
+        /// Maximum CAS retry attempts when racing concurrent remote pushes
+        #[arg(long, default_value_t = ket_daemon::remote::DEFAULT_SYNC_MAX_RETRIES)]
+        max_retries: usize,
     },
     /// Auto-detect languages (TS/TSX/Rust/Svelte/Python) and ingest into a `SemanticGraph`
     Ingest { dir: PathBuf },
@@ -339,33 +354,87 @@ fn run(cli: Cli) -> Result<(), String> {
             src_dir,
             work_dir,
             store,
+            remote,
+            auth,
+            trusted_keys,
+            trusted_cas,
+            max_retries,
         } => {
-            let src_dir = daily::work_dir(src_dir)?;
-            let work_dir = work_dir.unwrap_or_else(|| src_dir.clone());
-            let client = DaemonClient::discover(store.as_ref().unwrap_or(&src_dir))?;
-            let revision = client.as_ref().map(DaemonClient::sync).transpose()?;
-            let mut ws = KetWorkspaceServer::new(&src_dir, store, McpProfile::Full)?;
-            let (updated, preserved) = ws.with_snapshot(|ws| {
-                if let Some(expected) = revision {
-                    if expected != ws.revision_id()? {
-                        return Err("Workspace advanced during sync. Retry ket sync.".into());
-                    }
+            let positional_remote = if remote.is_none() {
+                src_dir
+                    .as_ref()
+                    .and_then(|p| p.to_str())
+                    .filter(|s| {
+                        ket_daemon::remote::is_http_remote(s)
+                            || (work_dir.is_none()
+                                && PathBuf::from(s).join("HEAD").is_file()
+                                && !PathBuf::from(s).join(".ket").exists())
+                    })
+                    .map(String::from)
+            } else {
+                None
+            };
+            let effective_remote = remote.or_else(|| positional_remote.clone());
+            let effective_src = if positional_remote.is_some() {
+                None
+            } else {
+                src_dir
+            };
+
+            if let Some(remote_target) = effective_remote {
+                let auth = auth.resolve()?;
+                let src_dir = daily::work_dir(effective_src)?;
+                let mut ws = KetWorkspaceServer::new(&src_dir, store, McpProfile::Full)?;
+                bridge::load_trusted_keys_and_cas(&mut ws, &trusted_keys, &trusted_cas)?;
+                let stats = ket_daemon::remote::sync_target(
+                    &mut ws,
+                    &remote_target,
+                    auth.as_ref(),
+                    max_retries,
+                )?;
+                if let Some(ref lens_dir) = work_dir {
+                    let _ = ws.with_snapshot(|ws| {
+                        daily::ensure_lens(ws, lens_dir)?;
+                        sync_human_lens(
+                            &ws.registry,
+                            &ws.repo.graph,
+                            lens_dir,
+                            &ws.repo.frontier_id(),
+                        )
+                    });
                 }
-                daily::ensure_lens(ws, &work_dir)?;
-                sync_human_lens(
-                    &ws.registry,
-                    &ws.repo.graph,
-                    &work_dir,
-                    &ws.repo.frontier_id(),
-                )
-            })?;
-            println!(
-                "Synced {} -> {} (updated={}, preservedLocal={})",
-                work_dir.display(),
-                ws.repo.frontier_id(),
-                updated.len(),
-                preserved.len()
-            );
+                println!(
+                    "{}",
+                    serde_json::to_string(&stats).map_err(|e| e.to_string())?
+                );
+            } else {
+                let src_dir = daily::work_dir(effective_src)?;
+                let work_dir = work_dir.unwrap_or_else(|| src_dir.clone());
+                let client = DaemonClient::discover(store.as_ref().unwrap_or(&src_dir))?;
+                let revision = client.as_ref().map(DaemonClient::sync).transpose()?;
+                let mut ws = KetWorkspaceServer::new(&src_dir, store, McpProfile::Full)?;
+                let (updated, preserved) = ws.with_snapshot(|ws| {
+                    if let Some(expected) = revision {
+                        if expected != ws.revision_id()? {
+                            return Err("Workspace advanced during sync. Retry ket sync.".into());
+                        }
+                    }
+                    daily::ensure_lens(ws, &work_dir)?;
+                    sync_human_lens(
+                        &ws.registry,
+                        &ws.repo.graph,
+                        &work_dir,
+                        &ws.repo.frontier_id(),
+                    )
+                })?;
+                println!(
+                    "Synced {} -> {} (updated={}, preservedLocal={})",
+                    work_dir.display(),
+                    ws.repo.frontier_id(),
+                    updated.len(),
+                    preserved.len()
+                );
+            }
         }
         Commands::Check {
             dir,

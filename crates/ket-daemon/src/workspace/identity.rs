@@ -237,6 +237,9 @@ pub(crate) fn compute_state_trust_anchor_mac(
     if !state.excision_records.is_empty() {
         canonical["excisionRecords"] = serde_json::json!(&state.excision_records);
     }
+    if !state.remote_sync_anchors.is_empty() {
+        canonical["remoteSyncAnchors"] = serde_json::json!(&state.remote_sync_anchors);
+    }
     let payload = serde_json::to_vec(&canonical).map_err(|e| e.to_string())?;
     hmac_sha512_hex(key, b"ket-trust-anchor-state-v1:", &payload)
 }

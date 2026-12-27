@@ -90,6 +90,37 @@ impl RemoteAuthArgs {
     }
 }
 
+pub(super) fn load_trusted_keys_and_cas(
+    ws: &mut KetWorkspaceServer,
+    trusted_keys: &[PathBuf],
+    trusted_cas: &[PathBuf],
+) -> Result<(), String> {
+    for key_path in trusted_keys {
+        let raw = fs::read(key_path)
+            .map_err(|e| format!("Read trusted public key {}: {e}", key_path.display()))?;
+        let kp: ActorKeyPair = ket_crypto::schema::decode(&raw)
+            .map_err(|e| format!("Invalid trusted public key {}: {e}", key_path.display()))?;
+        kp.validate_public()?;
+        if ws
+            .keys
+            .get(&kp.actor_id)
+            .is_some_and(|old| old.public_key_b64 != kp.public_key_b64)
+        {
+            return Err(format!("Trusted key mismatch for actor '{}'", kp.actor_id));
+        }
+        ws.keys.register_public_key(&kp.actor_id, &kp.public_key_b64);
+    }
+    for ca_path in trusted_cas {
+        let raw = fs::read(ca_path)
+            .map_err(|e| format!("Read trusted CA key {}: {e}", ca_path.display()))?;
+        let kp: ActorKeyPair = ket_crypto::schema::decode(&raw)
+            .map_err(|e| format!("Invalid trusted CA key {}: {e}", ca_path.display()))?;
+        kp.validate_public()?;
+        ws.add_trusted_ca(&kp.public_only());
+    }
+    Ok(())
+}
+
 #[derive(Subcommand)]
 pub(super) enum Commands {
     /// Import a local Git branch or fetch and import a remote branch
@@ -186,36 +217,7 @@ pub(super) fn run(command: Commands) -> Result<(), String> {
         } => {
             let auth = auth.resolve()?;
             let mut ws = workspace.open()?;
-            for key_path in trusted_keys {
-                let raw = fs::read(&key_path).map_err(|e| {
-                    format!("Read trusted public key {}: {e}", key_path.display())
-                })?;
-                let kp: ActorKeyPair = ket_crypto::schema::decode(&raw).map_err(|e| {
-                    format!("Invalid trusted public key {}: {e}", key_path.display())
-                })?;
-                kp.validate_public()?;
-                if ws
-                    .keys
-                    .get(&kp.actor_id)
-                    .is_some_and(|old| old.public_key_b64 != kp.public_key_b64)
-                {
-                    return Err(format!(
-                        "Trusted key mismatch for actor '{}'",
-                        kp.actor_id
-                    ));
-                }
-                ws.keys.register_public_key(&kp.actor_id, &kp.public_key_b64);
-            }
-            for ca_path in trusted_cas {
-                let raw = fs::read(&ca_path).map_err(|e| {
-                    format!("Read trusted CA key {}: {e}", ca_path.display())
-                })?;
-                let kp: ActorKeyPair = ket_crypto::schema::decode(&raw).map_err(|e| {
-                    format!("Invalid trusted CA key {}: {e}", ca_path.display())
-                })?;
-                kp.validate_public()?;
-                ws.add_trusted_ca(&kp.public_only());
-            }
+            load_trusted_keys_and_cas(&mut ws, &trusted_keys, &trusted_cas)?;
             let stats = remote::pull_target(&mut ws, &remote, auth.as_ref())?;
             println!(
                 "{}",
