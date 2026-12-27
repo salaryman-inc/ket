@@ -10,7 +10,7 @@ use crate::oidc::{
     SubDelegateRequest,
 };
 use crate::storage::{
-    LocalFsObjectStore, LocalJsonMetadataStore, MetadataStore, ObjectStore,
+    LocalFsObjectStore, LocalJsonMetadataStore, MetadataStore, ObjectStore, StorageError,
 };
 use crate::tenant::{
     ApprovePreviewRequest, AttachReleaseRequest, CertPopAuth, CreatePreviewRequest,
@@ -39,12 +39,304 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::fmt;
 use std::fs;
-use std::net::TcpListener;
+use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::{broadcast, oneshot, Semaphore};
+
+/// Default idle TTL in seconds for multi-tenant MCP Streamable HTTP sessions (1 hour).
+pub const DEFAULT_MCP_SESSION_TTL_SECS: u64 = 3600;
+/// Default maximum number of concurrent tracked MCP sessions across the server.
+pub const DEFAULT_MAX_MCP_SESSIONS: usize = 4096;
+
+/// TLS certificate and private key paths for `ket-server`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TlsConfig {
+    pub cert_path: PathBuf,
+    pub key_path: PathBuf,
+}
+
+impl TlsConfig {
+    /// Validate that both PEM files exist, contain certificate/private-key blocks,
+    /// and that the private key file is not group- or world-accessible on Unix.
+    pub fn validate(&self) -> Result<(), String> {
+        let cert_meta = fs::metadata(&self.cert_path).map_err(|e| {
+            format!(
+                "Invalid TLS certificate path {}: {e}",
+                self.cert_path.display()
+            )
+        })?;
+        if !cert_meta.is_file() {
+            return Err(format!(
+                "TLS certificate path {} is not a regular file",
+                self.cert_path.display()
+            ));
+        }
+        let key_meta = fs::metadata(&self.key_path).map_err(|e| {
+            format!(
+                "Invalid TLS private key path {}: {e}",
+                self.key_path.display()
+            )
+        })?;
+        if !key_meta.is_file() {
+            return Err(format!(
+                "TLS private key path {} is not a regular file",
+                self.key_path.display()
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = key_meta.permissions().mode() & 0o777;
+            if (mode & 0o077) != 0 {
+                return Err(format!(
+                    "TLS private key {} has insecure permissions {:04o}; restrict to 0600",
+                    self.key_path.display(),
+                    mode
+                ));
+            }
+        }
+        let cert_pem = fs::read_to_string(&self.cert_path).map_err(|e| {
+            format!(
+                "Failed to read TLS certificate {}: {e}",
+                self.cert_path.display()
+            )
+        })?;
+        if !cert_pem.contains("-----BEGIN CERTIFICATE-----")
+            || !cert_pem.contains("-----END CERTIFICATE-----")
+        {
+            return Err(format!(
+                "TLS certificate {} does not contain a valid PEM CERTIFICATE block",
+                self.cert_path.display()
+            ));
+        }
+        let key_pem = fs::read_to_string(&self.key_path).map_err(|e| {
+            format!(
+                "Failed to read TLS private key {}: {e}",
+                self.key_path.display()
+            )
+        })?;
+        let has_key_begin = key_pem.contains("-----BEGIN PRIVATE KEY-----")
+            || key_pem.contains("-----BEGIN RSA PRIVATE KEY-----")
+            || key_pem.contains("-----BEGIN EC PRIVATE KEY-----");
+        let has_key_end = key_pem.contains("-----END PRIVATE KEY-----")
+            || key_pem.contains("-----END RSA PRIVATE KEY-----")
+            || key_pem.contains("-----END EC PRIVATE KEY-----");
+        if !has_key_begin || !has_key_end {
+            return Err(format!(
+                "TLS private key {} does not contain a valid PEM PRIVATE KEY block",
+                self.key_path.display()
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Return `true` when `bind_addr` targets a loopback interface (`127.0.0.0/8`, `::1`, `localhost`).
+pub fn is_loopback_bind_addr(bind_addr: &str) -> bool {
+    if let Ok(sock) = bind_addr.parse::<SocketAddr>() {
+        return sock.ip().is_loopback();
+    }
+    let host = if let Some(rest) = bind_addr.strip_prefix('[') {
+        rest.split(']').next().unwrap_or_default()
+    } else {
+        bind_addr
+            .rsplit_once(':')
+            .map_or(bind_addr, |(h, _)| h)
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Outcome of resolving or provisioning the `ket-server` admin bearer token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedAdminToken {
+    pub token: String,
+    pub generated: bool,
+    pub persisted_path: Option<PathBuf>,
+}
+
+/// Resolve an explicit admin token, load an existing token file, or generate and persist
+/// a new `0o600`-protected admin token file on first boot.
+pub fn resolve_admin_token(
+    cli_token: Option<String>,
+    env_token: Option<String>,
+    token_file: Option<PathBuf>,
+    data_dir: &std::path::Path,
+) -> Result<ResolvedAdminToken, String> {
+    if let Some(tok) = cli_token {
+        if token_file.is_some() {
+            return Err("Cannot specify both --admin-token and --admin-token-file".into());
+        }
+        if tok.trim().is_empty() {
+            return Err("Admin token must not be empty".into());
+        }
+        return Ok(ResolvedAdminToken {
+            token: tok,
+            generated: false,
+            persisted_path: None,
+        });
+    }
+    if let Some(tok) = env_token {
+        if token_file.is_some() {
+            return Err(
+                "Cannot specify both KET_SERVER_ADMIN_TOKEN and --admin-token-file".into(),
+            );
+        }
+        if tok.trim().is_empty() {
+            return Err("KET_SERVER_ADMIN_TOKEN must not be empty".into());
+        }
+        return Ok(ResolvedAdminToken {
+            token: tok,
+            generated: false,
+            persisted_path: None,
+        });
+    }
+    let path = token_file.unwrap_or_else(|| data_dir.join("admin-token"));
+    if path.try_exists().map_err(|e| e.to_string())? {
+        let raw = fs::read_to_string(&path)
+            .map_err(|e| format!("Failed to read admin token file {}: {e}", path.display()))?;
+        let trimmed = raw.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(format!("Admin token file {} is empty", path.display()));
+        }
+        return Ok(ResolvedAdminToken {
+            token: trimmed,
+            generated: false,
+            persisted_path: Some(path),
+        });
+    }
+    let mut bytes = [0u8; 24];
+    rand_core::RngCore::try_fill_bytes(&mut rand_core::OsRng, &mut bytes)
+        .map_err(|e| e.to_string())?;
+    let token = format!("ket_admin_{}", hex::encode(bytes));
+    let file_contents = format!("{token}\n");
+    write_private(&path, file_contents.as_bytes(), false)?;
+    Ok(ResolvedAdminToken {
+        token,
+        generated: true,
+        persisted_path: Some(path),
+    })
+}
+
+#[derive(Debug, Clone)]
+struct McpSessionEntry {
+    tenant: String,
+    last_seen: u64,
+    last_seq: u64,
+}
+
+#[derive(Debug, Default)]
+struct McpSessionTable {
+    next_seq: u64,
+    entries: HashMap<String, McpSessionEntry>,
+}
+
+/// Bounded multi-tenant MCP session registry with TTL expiry and LRU-style cap eviction.
+#[derive(Debug)]
+pub struct McpSessionStore {
+    ttl_secs: u64,
+    max_sessions: usize,
+    table: Mutex<McpSessionTable>,
+}
+
+impl McpSessionStore {
+    /// Create a bounded session registry with `ttl_secs` idle lifetime and `max_sessions` cap.
+    pub fn new(ttl_secs: u64, max_sessions: usize) -> Self {
+        Self {
+            ttl_secs: ttl_secs.max(1),
+            max_sessions: max_sessions.max(1),
+            table: Mutex::new(McpSessionTable::default()),
+        }
+    }
+
+    /// Create and bind a new session ID to `tenant` at timestamp `now`, evicting expired or oldest entries.
+    pub fn create_session(&self, tenant: String, now: u64) -> Option<String> {
+        let mut raw = [0u8; 16];
+        rand_core::RngCore::try_fill_bytes(&mut rand_core::OsRng, &mut raw).ok()?;
+        let sid = hex::encode(raw);
+        let mut guard = self
+            .table
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.evict_expired_locked(&mut guard.entries, now);
+        while guard.entries.len() >= self.max_sessions {
+            let Some(oldest_sid) = guard
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| (entry.last_seen, entry.last_seq))
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            guard.entries.remove(&oldest_sid);
+        }
+        let seq = guard.next_seq;
+        guard.next_seq = guard.next_seq.saturating_add(1);
+        guard.entries.insert(
+            sid.clone(),
+            McpSessionEntry {
+                tenant,
+                last_seen: now,
+                last_seq: seq,
+            },
+        );
+        Some(sid)
+    }
+
+    /// Validate that `sid` exists, has not expired at `now`, and belongs to `tenant`, refreshing its TTL.
+    pub fn validate_and_touch(&self, sid: &str, tenant: &str, now: u64) -> bool {
+        let mut guard = self
+            .table
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.evict_expired_locked(&mut guard.entries, now);
+        let seq = guard.next_seq;
+        let Some(entry) = guard.entries.get_mut(sid) else {
+            return false;
+        };
+        if entry.tenant != tenant {
+            return false;
+        }
+        entry.last_seen = now;
+        entry.last_seq = seq;
+        guard.next_seq = guard.next_seq.saturating_add(1);
+        true
+    }
+
+    /// Remove a session explicitly (e.g. on `DELETE /mcp`).
+    pub fn remove(&self, sid: &str) -> bool {
+        self.table
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .remove(sid)
+            .is_some()
+    }
+
+    /// Current number of tracked sessions (including any not yet lazily evicted).
+    pub fn len(&self) -> usize {
+        self.table
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .len()
+    }
+
+    /// Returns `true` if no sessions are currently tracked.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn evict_expired_locked(&self, entries: &mut HashMap<String, McpSessionEntry>, now: u64) {
+        let ttl = self.ttl_secs;
+        entries.retain(|_, entry| now.saturating_sub(entry.last_seen) < ttl);
+    }
+}
 
 /// Configuration for launching a [`KetServerHandle`].
 pub struct KetServerConfig {
@@ -56,6 +348,11 @@ pub struct KetServerConfig {
     pub ca_keys: ActorKeyPair,
     pub oidc_providers: Vec<OidcProviderConfig>,
     pub telemetry: Arc<TelemetryCollector>,
+    pub tls: Option<TlsConfig>,
+    pub worker_threads: Option<usize>,
+    pub max_blocking_tasks: Option<usize>,
+    pub mcp_session_ttl_secs: u64,
+    pub max_mcp_sessions: usize,
 }
 
 impl fmt::Debug for KetServerConfig {
@@ -64,6 +361,11 @@ impl fmt::Debug for KetServerConfig {
             .field("bind_addr", &self.bind_addr)
             .field("ca_id", &self.ca_id)
             .field("oidc_providers", &self.oidc_providers)
+            .field("tls", &self.tls)
+            .field("worker_threads", &self.worker_threads)
+            .field("max_blocking_tasks", &self.max_blocking_tasks)
+            .field("mcp_session_ttl_secs", &self.mcp_session_ttl_secs)
+            .field("max_mcp_sessions", &self.max_mcp_sessions)
             .finish_non_exhaustive()
     }
 }
@@ -102,6 +404,11 @@ impl KetServerConfig {
             ca_keys,
             oidc_providers: Vec::new(),
             telemetry: TelemetryCollector::new("ket-server"),
+            tls: None,
+            worker_threads: None,
+            max_blocking_tasks: None,
+            mcp_session_ttl_secs: DEFAULT_MCP_SESSION_TTL_SECS,
+            max_mcp_sessions: DEFAULT_MAX_MCP_SESSIONS,
         })
     }
 }
@@ -109,7 +416,24 @@ impl KetServerConfig {
 #[derive(Clone)]
 struct AppState {
     manager: Arc<TenantManager>,
-    mcp_sessions: Arc<Mutex<HashMap<String, String>>>,
+    mcp_sessions: Arc<McpSessionStore>,
+    blocking_limiter: Arc<Semaphore>,
+}
+
+async fn run_blocking<F, T>(state: &AppState, f: F) -> Result<T, TenantError>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    let _permit = state
+        .blocking_limiter
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| TenantError::Internal("blocking execution pool closed".into()))?;
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| TenantError::Internal(format!("blocking task failed: {e}")))
 }
 
 #[derive(Debug, Deserialize)]
@@ -304,9 +628,15 @@ fn error_response(err: &TenantError) -> Response {
     let status = match err {
         TenantError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
         TenantError::Forbidden(_) => StatusCode::FORBIDDEN,
-        TenantError::NotFound(_) => StatusCode::NOT_FOUND,
-        TenantError::BadRequest(_) => StatusCode::BAD_REQUEST,
-        TenantError::Conflict(_) => StatusCode::CONFLICT,
+        TenantError::NotFound(_) | TenantError::Storage(StorageError::NotFound(_)) => {
+            StatusCode::NOT_FOUND
+        }
+        TenantError::BadRequest(_) | TenantError::Storage(StorageError::InvalidIdentifier(_)) => {
+            StatusCode::BAD_REQUEST
+        }
+        TenantError::Conflict(_) | TenantError::Storage(StorageError::Conflict(_)) => {
+            StatusCode::CONFLICT
+        }
         TenantError::Ca(ca_err) => match ca_err {
             CaError::InvalidToken(_) | CaError::InvalidCert(_) => StatusCode::UNAUTHORIZED,
             CaError::UntrustedIssuer(_) | CaError::Forbidden(_) => StatusCode::FORBIDDEN,
@@ -389,38 +719,51 @@ async fn ca_issue(
     State(state): State<AppState>,
     Json(req): Json<OidcIssueRequest>,
 ) -> Response {
-    let org = match state.manager.metadata.get_org(&req.org) {
-        Ok(Some(o)) => o,
-        Ok(None) => return error_response(&TenantError::NotFound(format!("org '{}' not found", req.org))),
-        Err(e) => return error_response(&TenantError::Storage(e)),
-    };
-    let repo = match state.manager.metadata.get_repo(&req.org, &req.repo) {
-        Ok(Some(r)) => r,
-        Ok(None) => {
-            return error_response(&TenantError::NotFound(format!(
-                "repo '{}/{}' not found",
-                req.org, req.repo
-            )))
+    let state_clone = state.clone();
+    match run_blocking(&state, move || {
+        let org = match state_clone.manager.metadata.get_org(&req.org) {
+            Ok(Some(o)) => o,
+            Ok(None) => {
+                return error_response(&TenantError::NotFound(format!(
+                    "org '{}' not found",
+                    req.org
+                )));
+            }
+            Err(e) => return error_response(&TenantError::Storage(e)),
+        };
+        let repo = match state_clone.manager.metadata.get_repo(&req.org, &req.repo) {
+            Ok(Some(r)) => r,
+            Ok(None) => {
+                return error_response(&TenantError::NotFound(format!(
+                    "repo '{}/{}' not found",
+                    req.org, req.repo
+                )));
+            }
+            Err(e) => return error_response(&TenantError::Storage(e)),
+        };
+        let now = unix_now();
+        match state_clone.manager.ca.issue_from_oidc(&req, &org, &repo, now) {
+            Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+            Err(err) => {
+                let cat = match &err {
+                    CaError::InvalidToken(_) | CaError::UntrustedIssuer(_) => "oidc_invalid_token",
+                    CaError::Forbidden(_) => "capability_escalation",
+                    _ => "invalid_signature",
+                };
+                state_clone.manager.telemetry.record_security_denial(
+                    cat,
+                    req.actor_id_hint.as_deref().unwrap_or("oidc-subject"),
+                    err.to_string(),
+                    Some(format!("{}/{}", req.org, req.repo)),
+                );
+                ca_error_response(&err)
+            }
         }
-        Err(e) => return error_response(&TenantError::Storage(e)),
-    };
-    let now = unix_now();
-    match state.manager.ca.issue_from_oidc(&req, &org, &repo, now) {
-        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
-        Err(err) => {
-            let cat = match &err {
-                CaError::InvalidToken(_) | CaError::UntrustedIssuer(_) => "oidc_invalid_token",
-                CaError::Forbidden(_) => "capability_escalation",
-                _ => "invalid_signature",
-            };
-            state.manager.telemetry.record_security_denial(
-                cat,
-                req.actor_id_hint.as_deref().unwrap_or("oidc-subject"),
-                err.to_string(),
-                Some(format!("{}/{}", req.org, req.repo)),
-            );
-            ca_error_response(&err)
-        }
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(err) => error_response(&err),
     }
 }
 
@@ -428,36 +771,44 @@ async fn ca_delegate(
     State(state): State<AppState>,
     Json(req): Json<SubDelegateRequest>,
 ) -> Response {
-    let first_repo = req
-        .child_cert
-        .scope
-        .as_ref()
-        .and_then(|s| s.allowed_repos.first())
-        .map(String::as_str);
-    match state
-        .manager
-        .ca
-        .verify_sub_delegation(&req, unix_now(), None)
-    {
-        Ok(()) => (
-            StatusCode::OK,
-            Json(json!({
-                "ok": true,
-                "certId": req.child_cert.cert_id,
-                "actorId": req.child_cert.actor_id,
-                "issuerId": req.child_cert.issuer_id,
-            })),
-        )
-            .into_response(),
-        Err(err) => {
-            state.manager.telemetry.record_security_denial(
-                "capability_escalation",
-                &req.parent_cert.actor_id,
-                err.to_string(),
-                first_repo.map(String::from),
-            );
-            ca_error_response(&err)
+    let state_clone = state.clone();
+    match run_blocking(&state, move || {
+        let first_repo = req
+            .child_cert
+            .scope
+            .as_ref()
+            .and_then(|s| s.allowed_repos.first())
+            .cloned();
+        match state_clone
+            .manager
+            .ca
+            .verify_sub_delegation(&req, unix_now(), None)
+        {
+            Ok(()) => (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "certId": req.child_cert.cert_id,
+                    "actorId": req.child_cert.actor_id,
+                    "issuerId": req.child_cert.issuer_id,
+                })),
+            )
+                .into_response(),
+            Err(err) => {
+                state_clone.manager.telemetry.record_security_denial(
+                    "capability_escalation",
+                    &req.parent_cert.actor_id,
+                    err.to_string(),
+                    first_repo,
+                );
+                ca_error_response(&err)
+            }
         }
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(err) => error_response(&err),
     }
 }
 
@@ -469,27 +820,35 @@ async fn ca_revoke(
     if let Err(err) = require_admin(&state, &headers) {
         return error_response(&err);
     }
-    let actor_for_broadcast = req.actor_id.clone();
-    let target_org = req
-        .org
-        .clone()
-        .or_else(|| state.manager.ca.cert_org(&req.cert_id));
-    match state.manager.ca.revoke_cert_with_options(
-        req.cert_id,
-        req.actor_id,
-        req.reason,
-        req.expires_at,
-        req.excise_history,
-    ) {
-        Ok(crl) => {
-            state.manager.broadcast_crl_excision(
-                target_org.as_deref(),
-                &crl,
-                actor_for_broadcast.as_deref(),
-            );
-            (StatusCode::OK, Json(crl)).into_response()
+    let state_clone = state.clone();
+    match run_blocking(&state, move || {
+        let actor_for_broadcast = req.actor_id.clone();
+        let target_org = req
+            .org
+            .clone()
+            .or_else(|| state_clone.manager.ca.cert_org(&req.cert_id));
+        match state_clone.manager.ca.revoke_cert_with_options(
+            req.cert_id,
+            req.actor_id,
+            req.reason,
+            req.expires_at,
+            req.excise_history,
+        ) {
+            Ok(crl) => {
+                state_clone.manager.broadcast_crl_excision(
+                    target_org.as_deref(),
+                    &crl,
+                    actor_for_broadcast.as_deref(),
+                );
+                (StatusCode::OK, Json(crl)).into_response()
+            }
+            Err(err) => ca_error_response(&err),
         }
-        Err(err) => ca_error_response(&err),
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(err) => error_response(&err),
     }
 }
 
@@ -501,16 +860,24 @@ async fn create_org(
     if let Err(err) = require_admin(&state, &headers) {
         return error_response(&err);
     }
-    let display = if body.display_name.is_empty() {
-        body.org_id.clone()
-    } else {
-        body.display_name
-    };
-    match state
-        .manager
-        .create_or_update_org(&body.org_id, &display, body.policy)
+    let state_clone = state.clone();
+    match run_blocking(&state, move || {
+        let display = if body.display_name.is_empty() {
+            body.org_id.clone()
+        } else {
+            body.display_name
+        };
+        match state_clone
+            .manager
+            .create_or_update_org(&body.org_id, &display, body.policy)
+        {
+            Ok(org) => (StatusCode::CREATED, Json(org)).into_response(),
+            Err(err) => error_response(&err),
+        }
+    })
+    .await
     {
-        Ok(org) => (StatusCode::CREATED, Json(org)).into_response(),
+        Ok(resp) => resp,
         Err(err) => error_response(&err),
     }
 }
@@ -523,10 +890,16 @@ async fn get_org(
     if let Err(err) = require_admin(&state, &headers) {
         return error_response(&err);
     }
-    match state.manager.metadata.get_org(&org) {
+    let state_clone = state.clone();
+    match run_blocking(&state, move || match state_clone.manager.metadata.get_org(&org) {
         Ok(Some(record)) => (StatusCode::OK, Json(record)).into_response(),
         Ok(None) => error_response(&TenantError::NotFound(format!("org '{org}' not found"))),
         Err(err) => error_response(&TenantError::Storage(err)),
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(err) => error_response(&err),
     }
 }
 
@@ -539,15 +912,26 @@ async fn update_org_policy(
     if let Err(err) = require_admin(&state, &headers) {
         return error_response(&err);
     }
-    let display = state
-        .manager
-        .metadata
-        .get_org(&org)
-        .ok()
-        .flatten()
-        .map_or_else(|| org.clone(), |o| o.display_name);
-    match state.manager.create_or_update_org(&org, &display, policy) {
-        Ok(record) => (StatusCode::OK, Json(record)).into_response(),
+    let state_clone = state.clone();
+    match run_blocking(&state, move || {
+        let display = state_clone
+            .manager
+            .metadata
+            .get_org(&org)
+            .ok()
+            .flatten()
+            .map_or_else(|| org.clone(), |o| o.display_name);
+        match state_clone
+            .manager
+            .create_or_update_org(&org, &display, policy)
+        {
+            Ok(record) => (StatusCode::OK, Json(record)).into_response(),
+            Err(err) => error_response(&err),
+        }
+    })
+    .await
+    {
+        Ok(resp) => resp,
         Err(err) => error_response(&err),
     }
 }
@@ -561,11 +945,19 @@ async fn create_repo(
     if let Err(err) = require_admin(&state, &headers) {
         return error_response(&err);
     }
-    match state
-        .manager
-        .create_repo(&org, &body.repo, body.repo_override)
+    let state_clone = state.clone();
+    match run_blocking(&state, move || {
+        match state_clone
+            .manager
+            .create_repo(&org, &body.repo, body.repo_override)
+        {
+            Ok(record) => (StatusCode::CREATED, Json(record)).into_response(),
+            Err(err) => error_response(&err),
+        }
+    })
+    .await
     {
-        Ok(record) => (StatusCode::CREATED, Json(record)).into_response(),
+        Ok(resp) => resp,
         Err(err) => error_response(&err),
     }
 }
@@ -579,8 +971,19 @@ async fn update_repo_policy(
     if let Err(err) = require_admin(&state, &headers) {
         return error_response(&err);
     }
-    match state.manager.update_repo_policy(&org, &repo, repo_override) {
-        Ok(record) => (StatusCode::OK, Json(record)).into_response(),
+    let state_clone = state.clone();
+    match run_blocking(&state, move || {
+        match state_clone
+            .manager
+            .update_repo_policy(&org, &repo, repo_override)
+        {
+            Ok(record) => (StatusCode::OK, Json(record)).into_response(),
+            Err(err) => error_response(&err),
+        }
+    })
+    .await
+    {
+        Ok(resp) => resp,
         Err(err) => error_response(&err),
     }
 }
@@ -594,16 +997,24 @@ async fn issue_repo_token(
     if let Err(err) = require_admin(&state, &headers) {
         return error_response(&err);
     }
-    let ttl_secs = body.ttl_secs.unwrap_or(DEFAULT_TENANT_TOKEN_TTL_SECS);
-    match state.manager.issue_tenant_token_with_options(
-        &org,
-        &repo,
-        &body.actor_id,
-        body.can_write,
-        body.can_manage_policy,
-        ttl_secs,
-    ) {
-        Ok(issued) => (StatusCode::CREATED, Json::<IssuedTenantToken>(issued)).into_response(),
+    let state_clone = state.clone();
+    match run_blocking(&state, move || {
+        let ttl_secs = body.ttl_secs.unwrap_or(DEFAULT_TENANT_TOKEN_TTL_SECS);
+        match state_clone.manager.issue_tenant_token_with_options(
+            &org,
+            &repo,
+            &body.actor_id,
+            body.can_write,
+            body.can_manage_policy,
+            ttl_secs,
+        ) {
+            Ok(issued) => (StatusCode::CREATED, Json::<IssuedTenantToken>(issued)).into_response(),
+            Err(err) => error_response(&err),
+        }
+    })
+    .await
+    {
+        Ok(resp) => resp,
         Err(err) => error_response(&err),
     }
 }
@@ -622,8 +1033,16 @@ async fn revoke_repo_token_post(
             "tokenId or token is required".into(),
         ));
     };
-    match state.manager.revoke_tenant_token(&org, &repo, &target) {
-        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true, "revoked": true }))).into_response(),
+    let state_clone = state.clone();
+    match run_blocking(&state, move || {
+        match state_clone.manager.revoke_tenant_token(&org, &repo, &target) {
+            Ok(()) => (StatusCode::OK, Json(json!({ "ok": true, "revoked": true }))).into_response(),
+            Err(err) => error_response(&err),
+        }
+    })
+    .await
+    {
+        Ok(resp) => resp,
         Err(err) => error_response(&err),
     }
 }
@@ -636,8 +1055,19 @@ async fn revoke_repo_token_delete(
     if let Err(err) = require_admin(&state, &headers) {
         return error_response(&err);
     }
-    match state.manager.revoke_tenant_token(&org, &repo, &token_id) {
-        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true, "revoked": true }))).into_response(),
+    let state_clone = state.clone();
+    match run_blocking(&state, move || {
+        match state_clone
+            .manager
+            .revoke_tenant_token(&org, &repo, &token_id)
+        {
+            Ok(()) => (StatusCode::OK, Json(json!({ "ok": true, "revoked": true }))).into_response(),
+            Err(err) => error_response(&err),
+        }
+    })
+    .await
+    {
+        Ok(resp) => resp,
         Err(err) => error_response(&err),
     }
 }
@@ -651,8 +1081,16 @@ async fn pin_release_root(
     if let Err(err) = require_admin(&state, &headers) {
         return error_response(&err);
     }
-    match state.manager.pin_release_trust_root(&org, &repo, root) {
-        Ok(pinned) => (StatusCode::CREATED, Json(pinned)).into_response(),
+    let state_clone = state.clone();
+    match run_blocking(&state, move || {
+        match state_clone.manager.pin_release_trust_root(&org, &repo, root) {
+            Ok(pinned) => (StatusCode::CREATED, Json(pinned)).into_response(),
+            Err(err) => error_response(&err),
+        }
+    })
+    .await
+    {
+        Ok(resp) => resp,
         Err(err) => error_response(&err),
     }
 }
@@ -665,8 +1103,19 @@ async fn revoke_release_root(
     if let Err(err) = require_admin(&state, &headers) {
         return error_response(&err);
     }
-    match state.manager.revoke_release_trust_root(&org, &repo, &key_id) {
-        Ok(revoked) => (StatusCode::OK, Json(revoked)).into_response(),
+    let state_clone = state.clone();
+    match run_blocking(&state, move || {
+        match state_clone
+            .manager
+            .revoke_release_trust_root(&org, &repo, &key_id)
+        {
+            Ok(revoked) => (StatusCode::OK, Json(revoked)).into_response(),
+            Err(err) => error_response(&err),
+        }
+    })
+    .await
+    {
+        Ok(resp) => resp,
         Err(err) => error_response(&err),
     }
 }
@@ -678,12 +1127,29 @@ async fn sync_refs(
     headers: HeaderMap,
     Path((org, repo)): Path<(String, String)>,
 ) -> Response {
-    let caller = match authenticate_repo(&state, &org, &repo, &method, &uri, &headers, &[], false) {
-        Ok(c) => c,
-        Err(err) => return error_response(&err),
-    };
-    match state.manager.get_sync_refs(&caller) {
-        Ok(refs) => (StatusCode::OK, Json(refs)).into_response(),
+    let state_clone = state.clone();
+    match run_blocking(&state, move || {
+        let caller = match authenticate_repo(
+            &state_clone,
+            &org,
+            &repo,
+            &method,
+            &uri,
+            &headers,
+            &[],
+            false,
+        ) {
+            Ok(c) => c,
+            Err(err) => return error_response(&err),
+        };
+        match state_clone.manager.get_sync_refs(&caller) {
+            Ok(refs) => (StatusCode::OK, Json(refs)).into_response(),
+            Err(err) => error_response(&err),
+        }
+    })
+    .await
+    {
+        Ok(resp) => resp,
         Err(err) => error_response(&err),
     }
 }
@@ -696,13 +1162,29 @@ async fn sync_pull(
     Path((org, repo)): Path<(String, String)>,
     body: Bytes,
 ) -> Response {
-    let caller =
-        match authenticate_repo(&state, &org, &repo, &method, &uri, &headers, &body, false) {
+    let state_clone = state.clone();
+    match run_blocking(&state, move || {
+        let caller = match authenticate_repo(
+            &state_clone,
+            &org,
+            &repo,
+            &method,
+            &uri,
+            &headers,
+            &body,
+            false,
+        ) {
             Ok(c) => c,
             Err(err) => return error_response(&err),
         };
-    match state.manager.get_sync_refs(&caller) {
-        Ok(refs) => (StatusCode::OK, Json(refs)).into_response(),
+        match state_clone.manager.get_sync_refs(&caller) {
+            Ok(refs) => (StatusCode::OK, Json(refs)).into_response(),
+            Err(err) => error_response(&err),
+        }
+    })
+    .await
+    {
+        Ok(resp) => resp,
         Err(err) => error_response(&err),
     }
 }
@@ -715,17 +1197,34 @@ async fn sync_get_object(
     Path((org, repo, hash)): Path<(String, String, String)>,
     Query(query): Query<ObjectQuery>,
 ) -> Response {
-    let caller = match authenticate_repo(&state, &org, &repo, &method, &uri, &headers, &[], false) {
-        Ok(c) => c,
-        Err(err) => return error_response(&err),
-    };
-    match state.manager.get_sync_object(&caller, &hash, &query.ext) {
-        Ok(bytes) => (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, "application/octet-stream")],
-            bytes,
-        )
-            .into_response(),
+    let state_clone = state.clone();
+    match run_blocking(&state, move || {
+        let caller = match authenticate_repo(
+            &state_clone,
+            &org,
+            &repo,
+            &method,
+            &uri,
+            &headers,
+            &[],
+            false,
+        ) {
+            Ok(c) => c,
+            Err(err) => return error_response(&err),
+        };
+        match state_clone.manager.get_sync_object(&caller, &hash, &query.ext) {
+            Ok(bytes) => (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "application/octet-stream")],
+                bytes,
+            )
+                .into_response(),
+            Err(err) => error_response(&err),
+        }
+    })
+    .await
+    {
+        Ok(resp) => resp,
         Err(err) => error_response(&err),
     }
 }
@@ -739,18 +1238,34 @@ async fn sync_put_object(
     Query(query): Query<ObjectQuery>,
     body: Bytes,
 ) -> Response {
-    let caller =
-        match authenticate_repo(&state, &org, &repo, &method, &uri, &headers, &body, true) {
+    let state_clone = state.clone();
+    match run_blocking(&state, move || {
+        let caller = match authenticate_repo(
+            &state_clone,
+            &org,
+            &repo,
+            &method,
+            &uri,
+            &headers,
+            &body,
+            true,
+        ) {
             Ok(c) => c,
             Err(err) => return error_response(&err),
         };
-    match state
-        .manager
-        .put_sync_object(&caller, &hash, &query.ext, &body)
-    {
-        Ok(created) => {
-            (StatusCode::OK, Json(json!({ "ok": true, "created": created }))).into_response()
+        match state_clone
+            .manager
+            .put_sync_object(&caller, &hash, &query.ext, &body)
+        {
+            Ok(created) => {
+                (StatusCode::OK, Json(json!({ "ok": true, "created": created }))).into_response()
+            }
+            Err(err) => error_response(&err),
         }
+    })
+    .await
+    {
+        Ok(resp) => resp,
         Err(err) => error_response(&err),
     }
 }
@@ -763,17 +1278,33 @@ async fn sync_push(
     Path((org, repo)): Path<(String, String)>,
     body: Bytes,
 ) -> Response {
-    let caller =
-        match authenticate_repo(&state, &org, &repo, &method, &uri, &headers, &body, true) {
+    let state_clone = state.clone();
+    match run_blocking(&state, move || {
+        let caller = match authenticate_repo(
+            &state_clone,
+            &org,
+            &repo,
+            &method,
+            &uri,
+            &headers,
+            &body,
+            true,
+        ) {
             Ok(c) => c,
             Err(err) => return error_response(&err),
         };
-    let req: SyncPushRequest = match parse_json_body(&body) {
-        Ok(r) => r,
-        Err(err) => return error_response(&err),
-    };
-    match state.manager.commit_sync_push(&caller, req) {
-        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        let req: SyncPushRequest = match parse_json_body(&body) {
+            Ok(r) => r,
+            Err(err) => return error_response(&err),
+        };
+        match state_clone.manager.commit_sync_push(&caller, req) {
+            Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+            Err(err) => error_response(&err),
+        }
+    })
+    .await
+    {
+        Ok(resp) => resp,
         Err(err) => error_response(&err),
     }
 }
@@ -785,19 +1316,34 @@ async fn repo_events(
     headers: HeaderMap,
     Path((org, repo)): Path<(String, String)>,
 ) -> Response {
-    let caller = match authenticate_repo(&state, &org, &repo, &method, &uri, &headers, &[], false) {
-        Ok(c) => c,
-        Err(err) => return error_response(&err),
+    let state_clone = state.clone();
+    let (caller, frontier) = match run_blocking(&state, move || {
+        let caller = authenticate_repo(
+            &state_clone,
+            &org,
+            &repo,
+            &method,
+            &uri,
+            &headers,
+            &[],
+            false,
+        )?;
+        let frontier = state_clone
+            .manager
+            .metadata
+            .get_repo(&caller.org, &caller.repo)
+            .ok()
+            .flatten()
+            .and_then(|r| r.latest_frontier)
+            .unwrap_or_else(|| "F0".to_string());
+        Ok((caller, frontier))
+    })
+    .await
+    {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(err)) | Err(err) => return error_response(&err),
     };
     let rx = state.manager.subscribe_repo_events(&caller.org, &caller.repo);
-    let frontier = state
-        .manager
-        .metadata
-        .get_repo(&caller.org, &caller.repo)
-        .ok()
-        .flatten()
-        .and_then(|r| r.latest_frontier)
-        .unwrap_or_else(|| "F0".to_string());
     let initial = json!({
         "tenant": format!("{}/{}", caller.org, caller.repo),
         "frontier": frontier,
@@ -834,46 +1380,50 @@ async fn repo_mcp_post(
     Path((org, repo)): Path<(String, String)>,
     body: Bytes,
 ) -> Response {
-    let caller =
-        match authenticate_repo(&state, &org, &repo, &method, &uri, &headers, &body, false) {
+    let state_clone = state.clone();
+    match run_blocking(&state, move || {
+        let caller = match authenticate_repo(
+            &state_clone,
+            &org,
+            &repo,
+            &method,
+            &uri,
+            &headers,
+            &body,
+            false,
+        ) {
             Ok(c) => c,
             Err(err) => return error_response(&err),
         };
-    let req: Value = match parse_json_body(&body) {
-        Ok(r) => r,
-        Err(err) => return error_response(&err),
-    };
-    let ns = format!("{org}/{repo}");
-    let method_name = req["method"].as_str().unwrap_or_default();
-    let mut out_headers = HeaderMap::new();
-    if method_name == "initialize" {
-        let mut raw = [0u8; 16];
-        if rand_core::RngCore::try_fill_bytes(&mut rand_core::OsRng, &mut raw).is_ok() {
-            let sid = hex::encode(raw);
-            state
-                .mcp_sessions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(sid.clone(), ns);
-            if let Ok(val) = sid.parse() {
-                out_headers.insert("mcp-session-id", val);
+        let req: Value = match parse_json_body(&body) {
+            Ok(r) => r,
+            Err(err) => return error_response(&err),
+        };
+        let ns = format!("{org}/{repo}");
+        let method_name = req["method"].as_str().unwrap_or_default();
+        let now = unix_now();
+        let mut out_headers = HeaderMap::new();
+        if method_name == "initialize" {
+            if let Some(sid) = state_clone.mcp_sessions.create_session(ns, now) {
+                if let Ok(val) = sid.parse() {
+                    out_headers.insert("mcp-session-id", val);
+                }
+            }
+        } else if let Some(sid) = headers.get("mcp-session-id").and_then(|v| v.to_str().ok()) {
+            if !state_clone.mcp_sessions.validate_and_touch(sid, &ns, now) {
+                return error_response(&TenantError::Forbidden(
+                    "MCP session is expired or does not belong to this repository tenant".into(),
+                ));
             }
         }
-    } else if let Some(sid) = headers.get("mcp-session-id").and_then(|v| v.to_str().ok()) {
-        let valid = state
-            .mcp_sessions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(sid)
-            .is_some_and(|bound| bound == &ns);
-        if !valid {
-            return error_response(&TenantError::Forbidden(
-                "MCP session does not belong to this repository tenant".into(),
-            ));
+        match state_clone.manager.handle_mcp_rpc(&caller, &req) {
+            Ok(resp) => (StatusCode::OK, out_headers, Json(resp)).into_response(),
+            Err(err) => error_response(&err),
         }
-    }
-    match state.manager.handle_mcp_rpc(&caller, &req) {
-        Ok(resp) => (StatusCode::OK, out_headers, Json(resp)).into_response(),
+    })
+    .await
+    {
+        Ok(resp) => resp,
         Err(err) => error_response(&err),
     }
 }
@@ -885,17 +1435,30 @@ async fn repo_mcp_delete(
     headers: HeaderMap,
     Path((org, repo)): Path<(String, String)>,
 ) -> Response {
-    if let Err(err) = authenticate_repo(&state, &org, &repo, &method, &uri, &headers, &[], false) {
-        return error_response(&err);
+    let state_clone = state.clone();
+    match run_blocking(&state, move || {
+        if let Err(err) = authenticate_repo(
+            &state_clone,
+            &org,
+            &repo,
+            &method,
+            &uri,
+            &headers,
+            &[],
+            false,
+        ) {
+            return error_response(&err);
+        }
+        if let Some(sid) = headers.get("mcp-session-id").and_then(|v| v.to_str().ok()) {
+            state_clone.mcp_sessions.remove(sid);
+        }
+        StatusCode::NO_CONTENT.into_response()
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(err) => error_response(&err),
     }
-    if let Some(sid) = headers.get("mcp-session-id").and_then(|v| v.to_str().ok()) {
-        state
-            .mcp_sessions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(sid);
-    }
-    StatusCode::NO_CONTENT.into_response()
 }
 
 async fn list_previews(
@@ -905,12 +1468,29 @@ async fn list_previews(
     headers: HeaderMap,
     Path((org, repo)): Path<(String, String)>,
 ) -> Response {
-    let caller = match authenticate_repo(&state, &org, &repo, &method, &uri, &headers, &[], false) {
-        Ok(c) => c,
-        Err(err) => return error_response(&err),
-    };
-    match state.manager.list_previews(&caller) {
-        Ok(previews) => (StatusCode::OK, Json(previews)).into_response(),
+    let state_clone = state.clone();
+    match run_blocking(&state, move || {
+        let caller = match authenticate_repo(
+            &state_clone,
+            &org,
+            &repo,
+            &method,
+            &uri,
+            &headers,
+            &[],
+            false,
+        ) {
+            Ok(c) => c,
+            Err(err) => return error_response(&err),
+        };
+        match state_clone.manager.list_previews(&caller) {
+            Ok(previews) => (StatusCode::OK, Json(previews)).into_response(),
+            Err(err) => error_response(&err),
+        }
+    })
+    .await
+    {
+        Ok(resp) => resp,
         Err(err) => error_response(&err),
     }
 }
@@ -923,17 +1503,33 @@ async fn create_preview(
     Path((org, repo)): Path<(String, String)>,
     body: Bytes,
 ) -> Response {
-    let caller =
-        match authenticate_repo(&state, &org, &repo, &method, &uri, &headers, &body, true) {
+    let state_clone = state.clone();
+    match run_blocking(&state, move || {
+        let caller = match authenticate_repo(
+            &state_clone,
+            &org,
+            &repo,
+            &method,
+            &uri,
+            &headers,
+            &body,
+            true,
+        ) {
             Ok(c) => c,
             Err(err) => return error_response(&err),
         };
-    let req: CreatePreviewRequest = match parse_json_body(&body) {
-        Ok(r) => r,
-        Err(err) => return error_response(&err),
-    };
-    match state.manager.create_preview(&caller, req) {
-        Ok(pv) => (StatusCode::CREATED, Json(pv)).into_response(),
+        let req: CreatePreviewRequest = match parse_json_body(&body) {
+            Ok(r) => r,
+            Err(err) => return error_response(&err),
+        };
+        match state_clone.manager.create_preview(&caller, req) {
+            Ok(pv) => (StatusCode::CREATED, Json(pv)).into_response(),
+            Err(err) => error_response(&err),
+        }
+    })
+    .await
+    {
+        Ok(resp) => resp,
         Err(err) => error_response(&err),
     }
 }
@@ -946,17 +1542,33 @@ async fn approve_preview(
     Path((org, repo, slug)): Path<(String, String, String)>,
     body: Bytes,
 ) -> Response {
-    let caller =
-        match authenticate_repo(&state, &org, &repo, &method, &uri, &headers, &body, true) {
+    let state_clone = state.clone();
+    match run_blocking(&state, move || {
+        let caller = match authenticate_repo(
+            &state_clone,
+            &org,
+            &repo,
+            &method,
+            &uri,
+            &headers,
+            &body,
+            true,
+        ) {
             Ok(c) => c,
             Err(err) => return error_response(&err),
         };
-    let req: ApprovePreviewRequest = match parse_json_body(&body) {
-        Ok(r) => r,
-        Err(err) => return error_response(&err),
-    };
-    match state.manager.approve_preview(&caller, &slug, &req) {
-        Ok(pv) => (StatusCode::OK, Json(pv)).into_response(),
+        let req: ApprovePreviewRequest = match parse_json_body(&body) {
+            Ok(r) => r,
+            Err(err) => return error_response(&err),
+        };
+        match state_clone.manager.approve_preview(&caller, &slug, &req) {
+            Ok(pv) => (StatusCode::OK, Json(pv)).into_response(),
+            Err(err) => error_response(&err),
+        }
+    })
+    .await
+    {
+        Ok(resp) => resp,
         Err(err) => error_response(&err),
     }
 }
@@ -969,17 +1581,36 @@ async fn update_preview_deployment(
     Path((org, repo, slug)): Path<(String, String, String)>,
     body: Bytes,
 ) -> Response {
-    let caller =
-        match authenticate_repo(&state, &org, &repo, &method, &uri, &headers, &body, true) {
+    let state_clone = state.clone();
+    match run_blocking(&state, move || {
+        let caller = match authenticate_repo(
+            &state_clone,
+            &org,
+            &repo,
+            &method,
+            &uri,
+            &headers,
+            &body,
+            true,
+        ) {
             Ok(c) => c,
             Err(err) => return error_response(&err),
         };
-    let req: UpdatePreviewDeploymentRequest = match parse_json_body(&body) {
-        Ok(r) => r,
-        Err(err) => return error_response(&err),
-    };
-    match state.manager.set_preview_deployment(&caller, &slug, req) {
-        Ok(pv) => (StatusCode::OK, Json(pv)).into_response(),
+        let req: UpdatePreviewDeploymentRequest = match parse_json_body(&body) {
+            Ok(r) => r,
+            Err(err) => return error_response(&err),
+        };
+        match state_clone
+            .manager
+            .set_preview_deployment(&caller, &slug, req)
+        {
+            Ok(pv) => (StatusCode::OK, Json(pv)).into_response(),
+            Err(err) => error_response(&err),
+        }
+    })
+    .await
+    {
+        Ok(resp) => resp,
         Err(err) => error_response(&err),
     }
 }
@@ -992,21 +1623,37 @@ async fn attach_release(
     Path((org, repo)): Path<(String, String)>,
     body: Bytes,
 ) -> Response {
-    let caller =
-        match authenticate_repo(&state, &org, &repo, &method, &uri, &headers, &body, true) {
+    let state_clone = state.clone();
+    match run_blocking(&state, move || {
+        let caller = match authenticate_repo(
+            &state_clone,
+            &org,
+            &repo,
+            &method,
+            &uri,
+            &headers,
+            &body,
+            true,
+        ) {
             Ok(c) => c,
             Err(err) => return error_response(&err),
         };
-    let req: AttachReleaseRequest = match parse_json_body(&body) {
-        Ok(r) => r,
-        Err(err) => return error_response(&err),
-    };
-    match state.manager.attach_release_attestation(&caller, req) {
-        Ok(count) => (
-            StatusCode::CREATED,
-            Json(json!({ "ok": true, "releaseAttestationCount": count })),
-        )
-            .into_response(),
+        let req: AttachReleaseRequest = match parse_json_body(&body) {
+            Ok(r) => r,
+            Err(err) => return error_response(&err),
+        };
+        match state_clone.manager.attach_release_attestation(&caller, req) {
+            Ok(count) => (
+                StatusCode::CREATED,
+                Json(json!({ "ok": true, "releaseAttestationCount": count })),
+            )
+                .into_response(),
+            Err(err) => error_response(&err),
+        }
+    })
+    .await
+    {
+        Ok(resp) => resp,
         Err(err) => error_response(&err),
     }
 }
@@ -1018,12 +1665,29 @@ async fn export_provenance(
     headers: HeaderMap,
     Path((org, repo)): Path<(String, String)>,
 ) -> Response {
-    let caller = match authenticate_repo(&state, &org, &repo, &method, &uri, &headers, &[], false) {
-        Ok(c) => c,
-        Err(err) => return error_response(&err),
-    };
-    match state.manager.export_provenance(&caller) {
-        Ok(bundle) => (StatusCode::OK, Json(bundle)).into_response(),
+    let state_clone = state.clone();
+    match run_blocking(&state, move || {
+        let caller = match authenticate_repo(
+            &state_clone,
+            &org,
+            &repo,
+            &method,
+            &uri,
+            &headers,
+            &[],
+            false,
+        ) {
+            Ok(c) => c,
+            Err(err) => return error_response(&err),
+        };
+        match state_clone.manager.export_provenance(&caller) {
+            Ok(bundle) => (StatusCode::OK, Json(bundle)).into_response(),
+            Err(err) => error_response(&err),
+        }
+    })
+    .await
+    {
+        Ok(resp) => resp,
         Err(err) => error_response(&err),
     }
 }
@@ -1108,6 +1772,24 @@ impl fmt::Debug for KetServerHandle {
 impl KetServerHandle {
     /// Start a live multi-tenant `ket-server` bound to `config.bind_addr` (e.g. `"127.0.0.1:0"`).
     pub fn start(config: KetServerConfig) -> Result<Self, String> {
+        if let Some(ref tls) = config.tls {
+            tls.validate()?;
+            return Err(
+                "TLS certificate and key validated, but native in-process TLS termination is not compiled into this ket-server build; terminate TLS at a reverse proxy/ingress and pass --allow-insecure-http for non-loopback listeners"
+                    .into(),
+            );
+        }
+
+        let worker_threads = config.worker_threads.unwrap_or_else(|| {
+            thread::available_parallelism()
+                .map_or(4, std::num::NonZeroUsize::get)
+                .clamp(2, 16)
+        });
+        let max_blocking_tasks = config
+            .max_blocking_tasks
+            .unwrap_or_else(|| (worker_threads * 4).max(16))
+            .max(1);
+
         let ca = Arc::new(
             CaService::new(
                 config.ca_keys,
@@ -1125,7 +1807,11 @@ impl KetServerHandle {
         ));
         let app_state = AppState {
             manager: manager.clone(),
-            mcp_sessions: Arc::new(Mutex::new(HashMap::new())),
+            mcp_sessions: Arc::new(McpSessionStore::new(
+                config.mcp_session_ttl_secs,
+                config.max_mcp_sessions,
+            )),
+            blocking_limiter: Arc::new(Semaphore::new(max_blocking_tasks)),
         };
         let app = build_router(app_state);
 
@@ -1138,7 +1824,8 @@ impl KetServerHandle {
         let addr = format!("http://{local_addr}");
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(worker_threads)
+            .max_blocking_threads(max_blocking_tasks.max(32))
             .enable_all()
             .build()
             .map_err(|e| e.to_string())?;

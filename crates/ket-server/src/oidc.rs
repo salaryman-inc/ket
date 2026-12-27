@@ -6,7 +6,7 @@
 //! `OrgCapabilityPolicy` guardrails, and mints offline-verifiable ML-DSA-87
 //! [`ShortLivedCert`]s and [`SignedCrl`]s without ever holding client private keys.
 
-use crate::storage::{validate_namespace, MetadataStore, OrgRecord, RepoRecord};
+use crate::storage::{validate_identifier, validate_namespace, MetadataStore, OrgRecord, RepoRecord};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
 use base64::Engine;
 use ket_crypto::{
@@ -29,6 +29,8 @@ use thiserror::Error;
 
 const DEFAULT_JWKS_TIMEOUT_SECS: u64 = 10;
 const DEFAULT_JWKS_CONNECT_TIMEOUT_SECS: u64 = 5;
+const DEFAULT_JWKS_CACHE_TTL_SECS: u64 = 300;
+const DEFAULT_OIDC_CLOCK_SKEW_SECS: u64 = 60;
 const DEFAULT_CRL_TTL_SECS: u64 = 3600;
 
 /// Error returned by the OIDC verifier or ML-DSA-87 CA service.
@@ -304,6 +306,149 @@ impl fmt::Debug for OidcProviderConfig {
             )
             .finish_non_exhaustive()
     }
+}
+
+const fn default_oidc_clock_skew_secs() -> u64 {
+    DEFAULT_OIDC_CLOCK_SKEW_SECS
+}
+
+/// Serializable OIDC/SSO provider bootstrap configuration loaded from `--oidc-config` JSON files.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OidcProviderBootstrapConfig {
+    pub provider_id: String,
+    pub kind: OidcProviderKind,
+    pub issuer: String,
+    pub audience: String,
+    pub default_org: String,
+    #[serde(default)]
+    pub default_policy_ceiling: CapabilityPolicy,
+    #[serde(default)]
+    pub default_require_approval: bool,
+    #[serde(default)]
+    pub allowed_repos: Vec<String>,
+    #[serde(default)]
+    pub allowed_repository_owner_ids: Vec<String>,
+    #[serde(default)]
+    pub repo_id_bindings: BTreeMap<String, String>,
+    #[serde(default)]
+    pub claim_rules: Vec<OidcClaimPolicyRule>,
+    #[serde(default = "default_oidc_clock_skew_secs")]
+    pub clock_skew_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jwks_uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jwks_cache_ttl_secs: Option<u64>,
+    #[serde(default)]
+    pub allow_loopback_http: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub static_jwks: Option<JwksDocument>,
+}
+
+impl OidcProviderBootstrapConfig {
+    /// Validate and convert this serializable config into a runtime [`OidcProviderConfig`].
+    pub fn into_provider_config(self) -> Result<OidcProviderConfig, CaError> {
+        if self.provider_id.trim().is_empty() {
+            return Err(CaError::BadRequest(
+                "OIDC provider config providerId must not be empty".into(),
+            ));
+        }
+        if self.issuer.trim().is_empty() {
+            return Err(CaError::BadRequest(format!(
+                "OIDC provider '{}' issuer must not be empty",
+                self.provider_id
+            )));
+        }
+        if self.audience.trim().is_empty() {
+            return Err(CaError::BadRequest(format!(
+                "OIDC provider '{}' audience must not be empty",
+                self.provider_id
+            )));
+        }
+        validate_identifier(&self.default_org, "org")
+            .map_err(|e| CaError::BadRequest(format!("OIDC provider '{}': {e}", self.provider_id)))?;
+        let jwks_provider: Arc<dyn JwksProvider> = match (self.jwks_uri, self.static_jwks) {
+            (Some(_), Some(_)) => {
+                return Err(CaError::BadRequest(format!(
+                    "OIDC provider '{}' must specify either jwksUri or staticJwks, not both",
+                    self.provider_id
+                )));
+            }
+            (None, None) => {
+                return Err(CaError::BadRequest(format!(
+                    "OIDC provider '{}' must specify either jwksUri or staticJwks",
+                    self.provider_id
+                )));
+            }
+            (Some(uri), None) => {
+                validate_jwks_uri(&uri, self.allow_loopback_http)?;
+                let ttl = self
+                    .jwks_cache_ttl_secs
+                    .unwrap_or(DEFAULT_JWKS_CACHE_TTL_SECS);
+                Arc::new(
+                    HttpJwksProvider::new(uri, ttl)
+                        .with_allow_loopback_http(self.allow_loopback_http),
+                )
+            }
+            (None, Some(doc)) => {
+                if doc.keys.is_empty() {
+                    return Err(CaError::BadRequest(format!(
+                        "OIDC provider '{}' staticJwks must contain at least one key",
+                        self.provider_id
+                    )));
+                }
+                Arc::new(StaticJwksProvider::new(doc))
+            }
+        };
+
+        Ok(OidcProviderConfig {
+            provider_id: self.provider_id,
+            kind: self.kind,
+            issuer: self.issuer,
+            audience: self.audience,
+            default_org: self.default_org,
+            default_policy_ceiling: self.default_policy_ceiling,
+            default_require_approval: self.default_require_approval,
+            allowed_repos: self.allowed_repos,
+            allowed_repository_owner_ids: self.allowed_repository_owner_ids,
+            repo_id_bindings: self.repo_id_bindings,
+            claim_rules: self.claim_rules,
+            clock_skew_secs: self.clock_skew_secs,
+            jwks_provider,
+        })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum OidcBootstrapFileFormat {
+    List(Vec<OidcProviderBootstrapConfig>),
+    Wrapper {
+        providers: Vec<OidcProviderBootstrapConfig>,
+    },
+}
+
+/// Parse an OIDC bootstrap JSON document (either a JSON array or `{"providers": [...]}`).
+pub fn parse_oidc_providers_json(raw: &str) -> Result<Vec<OidcProviderConfig>, String> {
+    let parsed: OidcBootstrapFileFormat = serde_json::from_str(raw)
+        .map_err(|e| format!("Invalid OIDC provider config JSON: {e}"))?;
+    let items = match parsed {
+        OidcBootstrapFileFormat::List(v) | OidcBootstrapFileFormat::Wrapper { providers: v } => v,
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        out.push(item.into_provider_config().map_err(|e| e.to_string())?);
+    }
+    Ok(out)
+}
+
+/// Load and validate OIDC provider bootstrap definitions from a JSON file path.
+pub fn load_oidc_providers_from_path(
+    path: &std::path::Path,
+) -> Result<Vec<OidcProviderConfig>, String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("Failed to read OIDC config {}: {e}", path.display()))?;
+    parse_oidc_providers_json(&raw)
 }
 
 #[derive(Debug, Deserialize)]

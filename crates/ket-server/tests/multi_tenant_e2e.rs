@@ -30,12 +30,14 @@ use ket_lang::{
     WarmVerificationPool,
 };
 use ket_server::{
-    export_otlp_traces_http, ApprovePreviewRequest, AttachReleaseRequest, CreatePreviewRequest,
-    Ed25519OidcSigner, Es256OidcSigner, HttpJwksProvider, InMemorySqlBackend, JwksProvider,
-    KetServerConfig, KetServerHandle, MetadataStore, ObjectStore, OidcClaimPolicyRule,
+    export_otlp_traces_http, load_oidc_providers_from_path, ApprovePreviewRequest,
+    AttachReleaseRequest, CreatePreviewRequest, Ed25519OidcSigner, Es256OidcSigner,
+    HttpJwksProvider, InMemoryObjectStore, InMemorySqlBackend, JwksProvider, KetServerConfig,
+    KetServerHandle, McpSessionStore, MetadataStore, ObjectStore, OidcClaimPolicyRule,
     OidcIssueRequest, OidcIssueResponse, OidcProviderConfig, OidcProviderKind, RevokeCertRequest,
-    S3Config, S3ObjectStore, StaticJwksProvider, StructuredSqlMetadataStore, SubDelegateRequest,
-    TenantTokenRecord,
+    S3Config, S3ObjectStore, StaticJwksProvider, StorageError, StructuredSqlMetadataStore,
+    SubDelegateRequest, TenantError, TenantManager, TenantTokenRecord, DEFAULT_MAX_MCP_SESSIONS,
+    DEFAULT_MCP_SESSION_TTL_SECS,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -1769,6 +1771,11 @@ fn s3_object_store_sigv4_and_structured_sql_metadata_store_roundtrip() {
         ca_keys,
         oidc_providers: vec![],
         telemetry: TelemetryCollector::new("ket-cloud-test"),
+        tls: None,
+        worker_threads: None,
+        max_blocking_tasks: None,
+        mcp_session_ttl_secs: DEFAULT_MCP_SESSION_TTL_SECS,
+        max_mcp_sessions: DEFAULT_MAX_MCP_SESSIONS,
     })
     .unwrap();
 
@@ -2449,6 +2456,423 @@ fn tenant_token_expiration_revocation_and_jwks_https_timeout_enforcement() {
         "JWKS fetch should time out promptly, got error: {timeout_err}"
     );
     let _ = slow_thread.join();
+
+    server.stop();
+}
+
+#[test]
+fn concurrent_repo_creation_and_metadata_updates_never_clobber_and_replicas_detect_cas_conflicts() {
+    let dir = tempdir().unwrap();
+    let mut server = start_local_server(dir.path(), "race-admin", vec![], None);
+    server
+        .manager
+        .create_or_update_org(
+            "raceorg",
+            "Race Org",
+            OrgCapabilityPolicy::new("raceorg", CapabilityPolicy::operator_full()),
+        )
+        .unwrap();
+
+    let barrier = Arc::new(std::sync::Barrier::new(8));
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let mgr = server.manager.clone();
+        let b = barrier.clone();
+        handles.push(thread::spawn(move || {
+            b.wait();
+            mgr.create_repo("raceorg", "contested", RepoCapabilityOverride::default())
+        }));
+    }
+    let mut created = 0usize;
+    let mut conflicts = 0usize;
+    for h in handles {
+        match h.join().unwrap() {
+            Ok(_) => created += 1,
+            Err(TenantError::Conflict(_)) => conflicts += 1,
+            Err(other) => panic!("unexpected error during concurrent create_repo: {other}"),
+        }
+    }
+    assert_eq!(created, 1, "exactly one concurrent create_repo must win");
+    assert_eq!(conflicts, 7, "all losing concurrent create_repo calls must conflict");
+
+    let tok = server
+        .manager
+        .issue_tenant_token("raceorg", "contested", "dev-a", true)
+        .unwrap();
+    let (_ws_dir, mut ws, key) = make_ts_fixture("dev-a");
+    land_price_edit(&mut ws, &key, 999);
+    let repo_url = format!("{}/v1/repos/raceorg/contested", server.addr);
+    let auth = RemoteAuth::bearer(tok);
+
+    let sync_barrier = Arc::new(std::sync::Barrier::new(3));
+    let b1 = sync_barrier.clone();
+    let mgr_policy = server.manager.clone();
+    let t_policy = thread::spawn(move || {
+        b1.wait();
+        let strict = RepoCapabilityOverride {
+            allow_new_network_effect: Some(false),
+            ..RepoCapabilityOverride::default()
+        };
+        mgr_policy
+            .update_repo_policy("raceorg", "contested", strict)
+            .unwrap();
+    });
+
+    let b2 = sync_barrier.clone();
+    let mgr_root = server.manager.clone();
+    let t_root = thread::spawn(move || {
+        let lms = LmsReleaseKeyPair::generate("race-root").unwrap();
+        let root = ReleaseTrustRoot::active_from_public(&lms.public, unix_now(), None).unwrap();
+        b2.wait();
+        mgr_root
+            .pin_release_trust_root("raceorg", "contested", root)
+            .unwrap();
+    });
+
+    let b3 = sync_barrier;
+    let t_push = thread::spawn(move || {
+        b3.wait();
+        remote::push_url(&ws, &repo_url, Some(&auth)).unwrap();
+    });
+
+    t_policy.join().unwrap();
+    t_root.join().unwrap();
+    t_push.join().unwrap();
+
+    let final_repo = server
+        .manager
+        .metadata
+        .get_repo("raceorg", "contested")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        final_repo.repo_override.allow_new_network_effect,
+        Some(false),
+        "policy update must survive concurrent push and root pin"
+    );
+    assert_eq!(
+        final_repo.release_trust_roots.len(),
+        1,
+        "release trust root pin must survive concurrent policy update and push"
+    );
+    assert_eq!(
+        final_repo.latest_frontier.as_deref(),
+        Some("F1"),
+        "sync push frontier must survive concurrent metadata updates"
+    );
+    assert_eq!(
+        server
+            .manager
+            .metadata
+            .list_audit_entries("raceorg", "contested")
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let shared_meta = Arc::new(StructuredSqlMetadataStore::new(InMemorySqlBackend::default()));
+    let shared_objs = Arc::new(InMemoryObjectStore::default());
+    let ca_keys = ActorKeyPair::generate("replica-ca").unwrap();
+    let ca_a = Arc::new(
+        ket_server::CaService::new(ca_keys.clone(), vec![], shared_meta.clone()).unwrap(),
+    );
+    let ca_b = Arc::new(ket_server::CaService::new(ca_keys, vec![], shared_meta.clone()).unwrap());
+    let replica_a = TenantManager::new(
+        shared_objs.clone(),
+        shared_meta.clone(),
+        ca_a,
+        TelemetryCollector::new("replica-a"),
+        "adm",
+    );
+    let replica_b = TenantManager::new(
+        shared_objs,
+        shared_meta.clone(),
+        ca_b,
+        TelemetryCollector::new("replica-b"),
+        "adm",
+    );
+    replica_a
+        .create_or_update_org(
+            "reporg",
+            "Replica Org",
+            OrgCapabilityPolicy::new("reporg", CapabilityPolicy::operator_full()),
+        )
+        .unwrap();
+    replica_a
+        .create_repo("reporg", "svc", RepoCapabilityOverride::default())
+        .unwrap();
+    assert!(matches!(
+        replica_b.create_repo("reporg", "svc", RepoCapabilityOverride::default()),
+        Err(TenantError::Conflict(_))
+    ));
+    let snapshot_v0 = shared_meta.get_repo("reporg", "svc").unwrap().unwrap();
+    replica_a
+        .update_repo_policy(
+            "reporg",
+            "svc",
+            RepoCapabilityOverride {
+                allow_new_network_effect: Some(false),
+                ..RepoCapabilityOverride::default()
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        shared_meta.compare_and_swap_repo(snapshot_v0.version, snapshot_v0),
+        Err(StorageError::Conflict(_))
+    ));
+
+    server.stop();
+}
+
+#[test]
+fn bounded_mcp_sessions_evict_by_ttl_and_max_cap() {
+    let store = McpSessionStore::new(10, 2);
+    let s1 = store.create_session("acme/a".into(), 100).unwrap();
+    let s2 = store.create_session("acme/a".into(), 101).unwrap();
+    assert_eq!(store.len(), 2);
+    assert!(store.validate_and_touch(&s1, "acme/a", 105));
+    let s3 = store.create_session("acme/a".into(), 106).unwrap();
+    assert_eq!(store.len(), 2);
+    assert!(
+        !store.validate_and_touch(&s2, "acme/a", 107),
+        "least-recently-used session s2 must be evicted at cap"
+    );
+    assert!(store.validate_and_touch(&s1, "acme/a", 107));
+    assert!(store.validate_and_touch(&s3, "acme/a", 107));
+    assert!(
+        !store.validate_and_touch(&s1, "acme/a", 120),
+        "idle session must expire after TTL"
+    );
+    assert_eq!(store.len(), 0);
+
+    let dir = tempdir().unwrap();
+    let mut cfg = KetServerConfig::local(dir.path(), "127.0.0.1:0", "mcp-cap-admin").unwrap();
+    cfg.max_mcp_sessions = 2;
+    cfg.mcp_session_ttl_secs = 60;
+    let mut server = KetServerHandle::start(cfg).unwrap();
+    server
+        .manager
+        .create_or_update_org(
+            "mcporg",
+            "MCP Org",
+            OrgCapabilityPolicy::new("mcporg", CapabilityPolicy::operator_full()),
+        )
+        .unwrap();
+    server
+        .manager
+        .create_repo("mcporg", "repo", RepoCapabilityOverride::default())
+        .unwrap();
+    let tok = server
+        .manager
+        .issue_tenant_token("mcporg", "repo", "agent-1", false)
+        .unwrap();
+
+    let agent = http_agent();
+    let mcp_url = format!("{}/v1/repos/mcporg/repo/mcp", server.addr);
+    let mut session_ids = Vec::new();
+    for idx in 0..3 {
+        let resp = agent
+            .post(&mcp_url)
+            .header("Authorization", &format!("Bearer {tok}"))
+            .send_json(json!({ "jsonrpc": "2.0", "id": idx, "method": "initialize" }))
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let sid = resp
+            .headers()
+            .get("mcp-session-id")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        session_ids.push(sid);
+    }
+    let evicted = agent
+        .post(&mcp_url)
+        .header("Authorization", &format!("Bearer {tok}"))
+        .header("mcp-session-id", &session_ids[0])
+        .send_json(json!({ "jsonrpc": "2.0", "id": 10, "method": "tools/list" }))
+        .unwrap();
+    assert_eq!(
+        evicted.status().as_u16(),
+        403,
+        "evicted oldest MCP session must be rejected"
+    );
+    let kept = agent
+        .post(&mcp_url)
+        .header("Authorization", &format!("Bearer {tok}"))
+        .header("mcp-session-id", &session_ids[2])
+        .send_json(json!({ "jsonrpc": "2.0", "id": 11, "method": "tools/list" }))
+        .unwrap();
+    assert_eq!(kept.status().as_u16(), 200);
+
+    server.stop();
+}
+
+#[derive(Debug)]
+struct SlowObjectStore {
+    inner: InMemoryObjectStore,
+    delay: Duration,
+}
+
+impl ObjectStore for SlowObjectStore {
+    fn put_object(&self, namespace: &str, key: &str, bytes: &[u8]) -> Result<bool, StorageError> {
+        thread::sleep(self.delay);
+        self.inner.put_object(namespace, key, bytes)
+    }
+
+    fn get_object(&self, namespace: &str, key: &str) -> Result<Option<Vec<u8>>, StorageError> {
+        thread::sleep(self.delay);
+        self.inner.get_object(namespace, key)
+    }
+
+    fn has_object(&self, namespace: &str, key: &str) -> Result<bool, StorageError> {
+        self.inner.has_object(namespace, key)
+    }
+
+    fn list_objects(&self, namespace: &str, prefix: &str) -> Result<Vec<String>, StorageError> {
+        self.inner.list_objects(namespace, prefix)
+    }
+
+    fn delete_object(&self, namespace: &str, key: &str) -> Result<(), StorageError> {
+        self.inner.delete_object(namespace, key)
+    }
+}
+
+#[test]
+fn blocking_storage_work_does_not_starve_async_runtime_healthz() {
+    let dir = tempdir().unwrap();
+    let mut cfg = KetServerConfig::local(dir.path(), "127.0.0.1:0", "async-admin").unwrap();
+    cfg.worker_threads = Some(2);
+    cfg.max_blocking_tasks = Some(8);
+    cfg.object_store = Arc::new(SlowObjectStore {
+        inner: InMemoryObjectStore::default(),
+        delay: Duration::from_millis(250),
+    });
+    let mut server = KetServerHandle::start(cfg).unwrap();
+    server
+        .manager
+        .create_or_update_org(
+            "sloworg",
+            "Slow Org",
+            OrgCapabilityPolicy::new("sloworg", CapabilityPolicy::operator_full()),
+        )
+        .unwrap();
+    server
+        .manager
+        .create_repo("sloworg", "app", RepoCapabilityOverride::default())
+        .unwrap();
+    let tok = server
+        .manager
+        .issue_tenant_token("sloworg", "app", "dev", true)
+        .unwrap();
+
+    let payload = b"{\"ok\":true}".to_vec();
+    let hash = hex::encode(<sha2::Sha384 as sha2::Digest>::digest(&payload));
+    let mut slow_threads = Vec::new();
+    for _ in 0..4 {
+        let url = format!(
+            "{}/v1/repos/sloworg/app/sync/objects/{hash}?ext=json",
+            server.addr
+        );
+        let auth = format!("Bearer {tok}");
+        let body = payload.clone();
+        slow_threads.push(thread::spawn(move || {
+            let agent = http_agent();
+            let resp = agent
+                .post(&url)
+                .header("Authorization", &auth)
+                .send(&body[..])
+                .unwrap();
+            assert_eq!(resp.status().as_u16(), 200);
+        }));
+    }
+
+    thread::sleep(Duration::from_millis(30));
+    let health_start = std::time::Instant::now();
+    let health_resp = http_agent()
+        .get(&format!("{}/healthz", server.addr))
+        .call()
+        .unwrap();
+    assert_eq!(health_resp.status().as_u16(), 200);
+    assert!(
+        health_start.elapsed() < Duration::from_millis(150),
+        "healthz must stay responsive while blocking storage I/O runs on spawn_blocking"
+    );
+
+    for t in slow_threads {
+        t.join().unwrap();
+    }
+    server.stop();
+}
+
+#[test]
+fn oidc_bootstrap_config_file_registers_provider_and_mints_cert() {
+    let dir = tempdir().unwrap();
+    let signer = Ed25519OidcSigner::generate("file-boot-idp").unwrap();
+    let oidc_path = dir.path().join("oidc-providers.json");
+    let config_doc = json!([{
+        "providerId": "boot-gha",
+        "kind": "git_hub_actions",
+        "issuer": "https://token.actions.githubusercontent.com",
+        "audience": "ket-server",
+        "defaultOrg": "bootorg",
+        "defaultPolicyCeiling": CapabilityPolicy::operator_full(),
+        "allowedRepos": ["bootorg/svc"],
+        "allowedRepositoryOwnerIds": ["777"],
+        "repoIdBindings": { "bootorg/svc": "888" },
+        "staticJwks": signer.jwks()
+    }]);
+    fs::write(&oidc_path, serde_json::to_vec_pretty(&config_doc).unwrap()).unwrap();
+
+    let providers = load_oidc_providers_from_path(&oidc_path).unwrap();
+    let mut cfg = KetServerConfig::local(dir.path(), "127.0.0.1:0", "boot-admin").unwrap();
+    cfg.oidc_providers = providers;
+    let mut server = KetServerHandle::start(cfg).unwrap();
+
+    server
+        .manager
+        .create_or_update_org(
+            "bootorg",
+            "Boot Org",
+            OrgCapabilityPolicy::new("bootorg", CapabilityPolicy::operator_full()),
+        )
+        .unwrap();
+    server
+        .manager
+        .create_repo("bootorg", "svc", RepoCapabilityOverride::default())
+        .unwrap();
+
+    let now = unix_now();
+    let jwt = signer
+        .sign_jwt(&json!({
+            "iss": "https://token.actions.githubusercontent.com",
+            "sub": "repo:bootorg/svc:ref:refs/heads/main",
+            "aud": "ket-server",
+            "repository": "bootorg/svc",
+            "repository_owner_id": "777",
+            "repository_id": "888",
+            "actor": "ci-bot",
+            "exp": now + 300,
+            "iat": now
+        }))
+        .unwrap();
+    let client_kp = ActorKeyPair::generate("ci-bot").unwrap();
+    let mut resp = http_agent()
+        .post(&format!("{}/v1/ca/issue", server.addr))
+        .send_json(OidcIssueRequest {
+            id_token: jwt,
+            org: "bootorg".to_string(),
+            repo: "svc".to_string(),
+            subject_public_key_b64: client_kp.public_key_b64,
+            actor_id_hint: Some("ci-bot".to_string()),
+            ttl_secs: 300,
+            allowed_nodes: vec!["*".to_string()],
+            requested_scope: CertScope::default(),
+        })
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let issued: OidcIssueResponse = resp.body_mut().read_json().unwrap();
+    assert_eq!(issued.cert.actor_id, "gha:777:888:ci-bot");
 
     server.stop();
 }
