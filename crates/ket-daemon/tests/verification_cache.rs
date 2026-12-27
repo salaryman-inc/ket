@@ -752,7 +752,8 @@ fn effect_net_and_probes_bypass_verification_cache() {
         python_executable(),
         probe_script.to_string_lossy().into_owned(),
     ]);
-    let probe_policy = SandboxPolicy::default().with_unsafe_allow_unsandboxed(true);
+    let mut probe_policy = SandboxPolicy::default().with_unsafe_allow_unsandboxed(true);
+    probe_policy.force_unavailable_for_test = true;
     assert_eq!(
         ws.tests
             .probe_with_sandbox(&ws.registry, &ws.repo.graph, &probe_policy)
@@ -791,15 +792,26 @@ fn unsandboxed_witnesses_bypass_verification_cache() {
         code: "assert compute_tax(100) == 10".into(),
     };
 
+    let caps = ket_lang::probe_sandbox_capabilities_uncached();
     let r1 = ws.verify_graph(&ws.repo.graph, std::slice::from_ref(&witness));
     assert!(r1.ok, "{r1:?}");
-    assert!(
-        r1.sandbox
-            .as_ref()
-            .is_some_and(|s| s.unsafe_unsandboxed && !s.enforced),
-        "expected unsandboxed telemetry: {:?}",
-        r1.sandbox
-    );
+    if caps.full_isolation() {
+        assert!(
+            r1.sandbox
+                .as_ref()
+                .is_some_and(|s| s.enforced && !s.unsafe_unsandboxed),
+            "available OS sandbox must NOT be bypassed by unsafe_unsandboxed_witnesses: {:?}",
+            r1.sandbox
+        );
+    } else {
+        assert!(
+            r1.sandbox
+                .as_ref()
+                .is_some_and(|s| s.unsafe_unsandboxed && !s.enforced),
+            "expected unsandboxed fallback telemetry when OS sandbox is unavailable: {:?}",
+            r1.sandbox
+        );
+    }
     let bypasses_after_first = ws.verification_cache.stats().bypassed_non_deterministic;
     assert!(bypasses_after_first >= 1);
 
@@ -807,11 +819,43 @@ fn unsandboxed_witnesses_bypass_verification_cache() {
     assert!(r2.ok, "{r2:?}");
     assert!(
         ws.verification_cache.stats().bypassed_non_deterministic > bypasses_after_first,
-        "repeated unsandboxed witness must bypass cache instead of hitting it"
+        "repeated unsafe_allow_unsandboxed policy must bypass cache instead of hitting it"
     );
     assert_eq!(
         r2.timings.cache_hits, 1,
-        "only static typecheck should hit cache while unsandboxed witness bypasses: {r2:?}"
+        "only static typecheck should hit cache while unsafe policy witness bypasses: {r2:?}"
+    );
+
+    // Explicitly verify true unsandboxed fallback (when OS sandbox is unavailable) also bypasses cache.
+    let mut fallback_policy = SandboxPolicy::default().with_unsafe_allow_unsandboxed(true);
+    fallback_policy.force_unavailable_for_test = true;
+    let pool = ket_lang::WarmVerificationPool::new();
+    let bypasses_before_fallback = ws.verification_cache.stats().bypassed_non_deterministic;
+    let r_fallback = ws
+        .registry
+        .verify_polyglot_graph_cached_with_sandbox(
+            &pool,
+            "fallback-cache-bypass",
+            None,
+            false,
+            &ws.repo.graph,
+            std::slice::from_ref(&witness),
+            &ws.verification_cache,
+            &fallback_policy,
+        )
+        .unwrap();
+    assert!(r_fallback.ok, "{r_fallback:?}");
+    assert!(
+        r_fallback
+            .sandbox
+            .as_ref()
+            .is_some_and(|s| s.unsafe_unsandboxed && !s.enforced),
+        "expected unsandboxed fallback telemetry when OS sandbox is unavailable: {:?}",
+        r_fallback.sandbox
+    );
+    assert!(
+        ws.verification_cache.stats().bypassed_non_deterministic > bypasses_before_fallback,
+        "unsandboxed fallback run must bypass verification cache"
     );
 }
 

@@ -15,6 +15,10 @@ fn exec_out(exit_code: i32) -> WitnessExecOutput {
         status_desc: format!("exit code {exit_code}"),
         stdout: String::new(),
         stderr: String::new(),
+        stdout_truncated: false,
+        stderr_truncated: false,
+        stdout_total_bytes: 0,
+        stderr_total_bytes: 0,
         telemetry: ket_core::SandboxTelemetry {
             backend: "test".to_string(),
             enforced: true,

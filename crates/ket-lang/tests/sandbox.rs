@@ -810,3 +810,308 @@ fn sandboxed_interactive_worker_enforces_deadline_and_kills_wedged_process() {
         );
     }
 }
+
+#[test]
+fn sandbox_bounds_stdout_and_stderr_and_records_truncation_metadata() {
+    let caps = probe_sandbox_capabilities_uncached();
+    let work = tempfile::tempdir().unwrap();
+    let spam_script = work.path().join("spam.py");
+    fs::write(
+        &spam_script,
+        concat!(
+            "import sys\n",
+            "chunk_out = b'O' * 65536\n",
+            "chunk_err = b'E' * 65536\n",
+            "for _ in range(96):\n", // 6 MiB stdout
+            "    sys.stdout.buffer.write(chunk_out)\n",
+            "sys.stdout.buffer.flush()\n",
+            "for _ in range(64):\n", // 4 MiB stderr
+            "    sys.stderr.buffer.write(chunk_err)\n",
+            "sys.stderr.buffer.flush()\n",
+        ),
+    )
+    .unwrap();
+    let spam_str = spam_script.to_string_lossy().into_owned();
+
+    let cap_bytes = 32 * 1024;
+    let policy = SandboxPolicy::for_timeout(Duration::from_secs(10))
+        .with_max_output_bytes(cap_bytes)
+        .with_unsafe_allow_unsandboxed(!caps.full_isolation());
+    let out =
+        run_sandboxed_witness_with_policy(python_bin(), &[&spam_str], work.path(), &policy).unwrap();
+
+    assert!(out.success, "bounded capture must drain excess output without failing child: {out:?}");
+    assert_eq!(out.stdout.len(), cap_bytes);
+    assert!(out.stdout_truncated, "expected stdout_truncated=true: {out:?}");
+    assert_eq!(out.stdout_total_bytes, 96 * 65536);
+    assert_eq!(out.stderr.len(), cap_bytes);
+    assert!(out.stderr_truncated, "expected stderr_truncated=true: {out:?}");
+    assert_eq!(out.stderr_total_bytes, 64 * 65536);
+
+    let small_script = work.path().join("small.py");
+    fs::write(&small_script, "import sys\nsys.stdout.write('hello')\nsys.stderr.write('warn')\n")
+        .unwrap();
+    let small_str = small_script.to_string_lossy().into_owned();
+    let small_out =
+        run_sandboxed_witness_with_policy(python_bin(), &[&small_str], work.path(), &policy)
+            .unwrap();
+    assert!(small_out.success, "{small_out:?}");
+    assert_eq!(small_out.stdout, "hello");
+    assert_eq!(small_out.stderr, "warn");
+    assert!(!small_out.stdout_truncated);
+    assert!(!small_out.stderr_truncated);
+    assert_eq!(small_out.stdout_total_bytes, 5);
+    assert_eq!(small_out.stderr_total_bytes, 4);
+}
+
+#[test]
+fn sandbox_timeout_kills_grandchild_holding_pipes_and_does_not_hang() {
+    let caps = probe_sandbox_capabilities_uncached();
+    let work = tempfile::tempdir().unwrap();
+    let heartbeat = work.path().join("leaked_grandchild.txt");
+    let script = work.path().join("double_fork.py");
+    let code = if cfg!(unix) {
+        format!(
+            concat!(
+                "import os, pathlib, sys, time\n",
+                "sys.stdout.write('parent-started\\n')\n",
+                "sys.stdout.flush()\n",
+                "pid = os.fork()\n",
+                "if pid == 0:\n",
+                "    pid2 = os.fork()\n",
+                "    if pid2 == 0:\n",
+                "        # Double-forked grandchild inherits stdout/stderr and reparents to PID 1\n",
+                "        time.sleep(0.7)\n",
+                "        pathlib.Path(r'{}').write_text('leaked')\n",
+                "        time.sleep(10)\n",
+                "        os._exit(0)\n",
+                "    os._exit(0)\n",
+                "os.waitpid(pid, 0)\n",
+                "time.sleep(10)\n",
+            ),
+            heartbeat.display()
+        )
+    } else {
+        format!(
+            concat!(
+                "import pathlib, subprocess, sys, time\n",
+                "sys.stdout.write('parent-started\\n')\n",
+                "sys.stdout.flush()\n",
+                "subprocess.Popen([sys.executable, '-c', ",
+                "'import pathlib, time; time.sleep(0.7); pathlib.Path(r\"{}\").write_text(\"leaked\"); time.sleep(10)'])\n",
+                "time.sleep(10)\n",
+            ),
+            heartbeat.display()
+        )
+    };
+    fs::write(&script, code).unwrap();
+    let script_str = script.to_string_lossy().into_owned();
+
+    let policy = SandboxPolicy::for_timeout(Duration::from_millis(350))
+        .with_unsafe_allow_unsandboxed(!caps.full_isolation());
+    let started = Instant::now();
+    let out =
+        run_sandboxed_witness_with_policy(python_bin(), &[&script_str], work.path(), &policy)
+            .unwrap();
+    let elapsed = started.elapsed();
+
+    assert!(out.timed_out, "expected timeout: {out:?}");
+    assert!(!out.success);
+    assert!(
+        out.telemetry
+            .violations
+            .contains(&SandboxViolationKind::TimeoutExceeded),
+        "expected TimeoutExceeded violation: {:?}",
+        out.telemetry
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "timeout hung waiting for grandchild pipes to close: elapsed={elapsed:?}"
+    );
+
+    thread::sleep(Duration::from_millis(900));
+    assert!(
+        !heartbeat.exists(),
+        "double-forked grandchild survived process-group/job termination and wrote heartbeat!"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn sandbox_timeout_bounds_pipe_drain_even_if_setsid_grandchild_holds_stdout_open() {
+    let caps = probe_sandbox_capabilities_uncached();
+    let work = tempfile::tempdir().unwrap();
+    let script = work.path().join("setsid_pipe_holder.py");
+    fs::write(
+        &script,
+        concat!(
+            "import os, sys, time\n",
+            "sys.stdout.write('before-timeout\\n')\n",
+            "sys.stdout.flush()\n",
+            "pid = os.fork()\n",
+            "if pid == 0:\n",
+            "    os.setsid()\n",
+            "    # Hold inherited stdout open briefly past parent timeout\n",
+            "    time.sleep(3.5)\n",
+            "    os._exit(0)\n",
+            "time.sleep(10)\n",
+        ),
+    )
+    .unwrap();
+    let script_str = script.to_string_lossy().into_owned();
+
+    let policy = SandboxPolicy::for_timeout(Duration::from_millis(250))
+        .with_unsafe_allow_unsandboxed(!caps.full_isolation());
+    let started = Instant::now();
+    let out =
+        run_sandboxed_witness_with_policy(python_bin(), &[&script_str], work.path(), &policy)
+            .unwrap();
+    let elapsed = started.elapsed();
+
+    assert!(out.timed_out, "expected timeout: {out:?}");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "parent blocked on pipe join despite bounded drain timeout: elapsed={elapsed:?}"
+    );
+    assert!(
+        out.stdout.contains("before-timeout"),
+        "expected stdout captured before timeout to be preserved: {:?}",
+        out.stdout
+    );
+}
+
+#[test]
+fn unsafe_unsandboxed_flag_cannot_bypass_available_os_sandbox() {
+    let caps = probe_sandbox_capabilities_uncached();
+    if !caps.full_isolation() {
+        return;
+    }
+
+    let secret_dir = tempfile::tempdir().unwrap();
+    let secret_file = secret_dir.path().join("host-secret.txt");
+    let secret_payload = "MUST_NOT_BYPASS_AVAILABLE_OS_SANDBOX";
+    fs::write(&secret_file, secret_payload).unwrap();
+
+    let work = tempfile::tempdir().unwrap();
+    let steal_script = work.path().join("steal.py");
+    fs::write(
+        &steal_script,
+        format!(
+            "import pathlib\nprint(pathlib.Path(r'{}').read_text())\n",
+            secret_file.display()
+        ),
+    )
+    .unwrap();
+    let steal_str = steal_script.to_string_lossy().into_owned();
+
+    let opt_in_policy = SandboxPolicy::for_timeout(Duration::from_secs(5))
+        .with_allow_network(false)
+        .with_unsafe_allow_unsandboxed(true);
+
+    let blocked =
+        run_sandboxed_witness_with_policy(python_bin(), &[&steal_str], work.path(), &opt_in_policy)
+            .unwrap();
+    assert!(
+        !blocked.success,
+        "unsafe_allow_unsandboxed must NOT disable an available OS sandbox: {blocked:?}"
+    );
+    assert!(
+        !blocked.stdout.contains(secret_payload),
+        "secret leaked when unsafe_allow_unsandboxed was set on a sandbox-capable host!"
+    );
+    assert!(
+        blocked.telemetry.enforced,
+        "expected OS sandbox to remain enforced: {:?}",
+        blocked.telemetry
+    );
+    assert!(
+        !blocked.telemetry.unsafe_unsandboxed,
+        "expected unsafe_unsandboxed=false when OS sandbox is available: {:?}",
+        blocked.telemetry
+    );
+
+    let ok_script = work.path().join("ok.py");
+    fs::write(&ok_script, "print('sandbox-still-active')\n").unwrap();
+    let ok_str = ok_script.to_string_lossy().into_owned();
+    let ok_out =
+        run_sandboxed_witness_with_policy(python_bin(), &[&ok_str], work.path(), &opt_in_policy)
+            .unwrap();
+    assert!(ok_out.success, "{ok_out:?}");
+    assert!(ok_out.telemetry.enforced);
+    assert!(!ok_out.telemetry.unsafe_unsandboxed);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_seatbelt_default_deny_blocks_same_uid_signals_and_system_file_reads() {
+    let work = tempfile::tempdir().unwrap();
+    let parent_pid = std::process::id();
+
+    let signal_script = work.path().join("signal_host.py");
+    fs::write(
+        &signal_script,
+        format!("import os\nos.kill({parent_pid}, 0)\nprint('SIGNAL_ALLOWED')\n"),
+    )
+    .unwrap();
+    let signal_str = signal_script.to_string_lossy().into_owned();
+
+    let policy = SandboxPolicy::for_timeout(Duration::from_secs(5))
+        .with_allow_network(false)
+        .with_unsafe_allow_unsandboxed(false);
+    let sig_out =
+        run_sandboxed_witness_with_policy(python_bin(), &[&signal_str], work.path(), &policy)
+            .unwrap();
+    assert!(
+        !sig_out.success,
+        "default-deny Seatbelt must block signaling same-UID host processes: {sig_out:?}"
+    );
+    assert!(
+        !sig_out.stdout.contains("SIGNAL_ALLOWED"),
+        "signal to parent PID succeeded inside sandbox!"
+    );
+
+    let passwd_script = work.path().join("read_passwd.py");
+    fs::write(
+        &passwd_script,
+        "print(open('/etc/passwd', encoding='utf-8').read())\n",
+    )
+    .unwrap();
+    let passwd_str = passwd_script.to_string_lossy().into_owned();
+    let passwd_out =
+        run_sandboxed_witness_with_policy(python_bin(), &[&passwd_str], work.path(), &policy)
+            .unwrap();
+    assert!(
+        !passwd_out.success,
+        "default-deny Seatbelt must block reading /etc/passwd: {passwd_out:?}"
+    );
+    assert!(
+        passwd_out
+            .telemetry
+            .violations
+            .contains(&SandboxViolationKind::FilesystemBlocked),
+        "expected FilesystemBlocked violation: {:?}",
+        passwd_out.telemetry
+    );
+
+    // Signaling a child process inside the same sandbox must still work.
+    let same_sandbox_sig = work.path().join("same_sandbox_sig.py");
+    fs::write(
+        &same_sandbox_sig,
+        concat!(
+            "import os, signal, subprocess, sys\n",
+            "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(5)'])\n",
+            "os.kill(p.pid, signal.SIGTERM)\n",
+            "p.wait(timeout=3)\n",
+            "print('SAME_SANDBOX_OK')\n",
+        ),
+    )
+    .unwrap();
+    let same_sig_str = same_sandbox_sig.to_string_lossy().into_owned();
+    let same_out =
+        run_sandboxed_witness_with_policy(python_bin(), &[&same_sig_str], work.path(), &policy)
+            .unwrap();
+    assert!(
+        same_out.success && same_out.stdout.contains("SAME_SANDBOX_OK"),
+        "signaling child inside same sandbox should succeed: {same_out:?}"
+    );
+}
