@@ -15,20 +15,23 @@
 
 use ket_core::{SandboxTelemetry, SandboxViolationKind};
 use serde::{Deserialize, Serialize};
+#[cfg(any(windows, test))]
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fmt;
-use std::io::{BufRead, BufReader, Write};
-#[cfg(not(windows))]
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read, Write};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 #[cfg(not(windows))]
 use std::process::{Child, Command, Stdio};
-use std::sync::{mpsc, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
+use std::time::Duration;
 #[cfg(not(windows))]
 use std::time::Instant;
-use std::time::Duration;
 
 /// Default per-witness wall-clock execution timeout.
 pub const DEFAULT_WITNESS_TIMEOUT: Duration = Duration::from_secs(10);
@@ -47,6 +50,21 @@ pub const DEFAULT_MAX_MEMORY_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// Default minimum memory cap for sandboxed compiler/typecheck invocations (2 GiB).
 pub const DEFAULT_COMPILER_MEMORY_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Default maximum bytes captured per child output stream (stdout / stderr): 2 MiB.
+pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum bytes read for a single line from an interactive sandboxed worker.
+const MAX_INTERACTIVE_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Bounded wait for child stdout/stderr pipes to reach EOF after a normal exit.
+const PIPE_DRAIN_AFTER_EXIT_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Bounded wait for child stdout/stderr pipes to reach EOF after process-group/job kill.
+const PIPE_DRAIN_AFTER_KILL_TIMEOUT: Duration = Duration::from_millis(200);
+
+/// Bounded wait for the parent stdin writer thread after child exit/kill.
+const STDIN_JOIN_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// Default maximum active processes per witness sandbox.
 #[cfg(windows)]
@@ -161,6 +179,7 @@ pub struct SandboxPolicy {
     pub max_memory_bytes: u64,
     pub max_processes: u32,
     pub max_cpu_secs: u64,
+    pub max_output_bytes: usize,
     pub timeout: Duration,
     pub extra_read_paths: Vec<PathBuf>,
     pub extra_env: Vec<(String, String)>,
@@ -186,6 +205,7 @@ impl SandboxPolicy {
             max_memory_bytes: DEFAULT_MAX_MEMORY_BYTES,
             max_processes: DEFAULT_MAX_PROCESSES,
             max_cpu_secs: cpu_secs,
+            max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
             timeout,
             extra_read_paths: Vec::new(),
             extra_env: Vec::new(),
@@ -227,6 +247,12 @@ impl SandboxPolicy {
     /// Return a copy of this policy with a custom CPU time cap in seconds.
     pub const fn with_max_cpu_secs(mut self, secs: u64) -> Self {
         self.max_cpu_secs = secs;
+        self
+    }
+
+    /// Return a copy of this policy with a custom per-stream (stdout/stderr) capture cap in bytes.
+    pub const fn with_max_output_bytes(mut self, bytes: usize) -> Self {
+        self.max_output_bytes = bytes;
         self
     }
 
@@ -306,6 +332,10 @@ pub struct WitnessExecOutput {
     pub status_desc: String,
     pub stdout: String,
     pub stderr: String,
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
+    pub stdout_total_bytes: u64,
+    pub stderr_total_bytes: u64,
     pub telemetry: SandboxTelemetry,
 }
 
@@ -412,6 +442,10 @@ fn run_sandboxed_inner(
             status_desc: msg.clone(),
             stdout: String::new(),
             stderr: msg.clone(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            stdout_total_bytes: 0,
+            stderr_total_bytes: 0,
             telemetry: SandboxTelemetry {
                 backend: caps.backend.as_str().to_string(),
                 enforced: false,
@@ -426,7 +460,7 @@ fn run_sandboxed_inner(
         });
     }
 
-    let unsafe_fallback = allow_unsandboxed;
+    let unsafe_fallback = allow_unsandboxed && !missing.is_empty();
 
     #[cfg(target_os = "linux")]
     let mut output = execute_linux(program, args, cwd, stdin_bytes, policy, &caps, unsafe_fallback)?;
@@ -487,11 +521,12 @@ impl std::error::Error for SandboxSpawnError {}
 
 enum SandboxedChildInner {
     #[cfg(not(windows))]
-    Unix(Child),
+    Unix { child: Child, killed: bool },
     #[cfg(windows)]
     Windows {
         proc: win_custody::Process,
         job: Option<win_custody::Job>,
+        lease: Option<win_impl::AppContainerLease>,
     },
 }
 
@@ -563,20 +598,24 @@ impl SandboxedChild {
         self.stdin = None;
         match &mut self.inner {
             #[cfg(not(windows))]
-            SandboxedChildInner::Unix(child) => {
-                #[cfg(target_os = "macos")]
-                macos_kill_subtree(child.id());
-                let _ = child.kill();
-                let _ = child.wait();
+            SandboxedChildInner::Unix { child, killed } => {
+                if !*killed {
+                    *killed = true;
+                    #[cfg(unix)]
+                    unix_kill_process_group(child.id());
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
             }
             #[cfg(windows)]
-            SandboxedChildInner::Windows { proc, job } => {
+            SandboxedChildInner::Windows { proc, job, lease } => {
                 if let Some(j) = job.as_ref() {
                     let _ = j.terminate(1);
                 }
                 let _ = proc.terminate(1);
                 let _ = proc.wait(Some(Duration::from_secs(2)));
                 *job = None;
+                *lease = None;
             }
         }
     }
@@ -588,7 +627,7 @@ impl Drop for SandboxedChild {
     }
 }
 
-fn spawn_stdout_line_reader<R: std::io::Read + Send + 'static>(
+fn spawn_stdout_line_reader<R: Read + Send + 'static>(
     reader: R,
 ) -> (
     mpsc::Receiver<std::io::Result<String>>,
@@ -598,13 +637,26 @@ fn spawn_stdout_line_reader<R: std::io::Read + Send + 'static>(
     let handle = thread::spawn(move || {
         let mut buf_reader = BufReader::new(reader);
         loop {
-            let mut line = String::new();
-            match buf_reader.read_line(&mut line) {
+            let mut raw = Vec::new();
+            let read_res = (&mut buf_reader)
+                .take((MAX_INTERACTIVE_LINE_BYTES + 1) as u64)
+                .read_until(b'\n', &mut raw);
+            match read_res {
                 Ok(0) => {
                     let _ = tx.send(Ok(String::new()));
                     break;
                 }
+                Ok(n) if n > MAX_INTERACTIVE_LINE_BYTES && !raw.ends_with(b"\n") => {
+                    let _ = tx.send(Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "sandboxed worker stdout line exceeded {MAX_INTERACTIVE_LINE_BYTES} byte limit"
+                        ),
+                    )));
+                    break;
+                }
                 Ok(_) => {
+                    let line = String::from_utf8_lossy(&raw).into_owned();
                     if tx.send(Ok(line)).is_err() {
                         break;
                     }
@@ -664,7 +716,7 @@ pub fn spawn_sandboxed_interactive(
         });
     }
 
-    let unsafe_fallback = allow_unsandboxed;
+    let unsafe_fallback = allow_unsandboxed && !missing.is_empty();
 
     #[cfg(target_os = "linux")]
     {
@@ -686,6 +738,8 @@ pub fn spawn_sandboxed_interactive(
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        #[cfg(unix)]
+        cmd.process_group(0);
         apply_scrubbed_env(&mut cmd, program, cwd, &policy.extra_env);
         let mut child = cmd.spawn().map_err(SandboxSpawnError::Io)?;
         let stdin = child.stdin.take().ok_or_else(|| {
@@ -696,7 +750,10 @@ pub fn spawn_sandboxed_interactive(
         })?;
         let (stdout_rx, reader_thread) = spawn_stdout_line_reader(stdout);
         Ok(SandboxedChild {
-            inner: SandboxedChildInner::Unix(child),
+            inner: SandboxedChildInner::Unix {
+                child,
+                killed: false,
+            },
             stdin: Some(Box::new(stdin)),
             stdout_rx,
             _reader_thread: Some(reader_thread),
@@ -709,7 +766,11 @@ pub fn spawn_sandboxed_interactive(
                 allow_network: policy.allow_network,
                 unsafe_unsandboxed: unsafe_fallback,
                 violations: Vec::new(),
-                detail: Some("Running with --unsafe-unsandboxed-witnesses fallback".to_string()),
+                detail: Some(
+                    "UNTRUSTED/UNVERIFIED: running with --unsafe-unsandboxed-witnesses fallback \
+                     because no OS sandbox backend is available"
+                        .to_string(),
+                ),
             },
         })
     }
@@ -967,67 +1028,175 @@ fn apply_scrubbed_env(
     }
 }
 
-#[cfg(target_os = "macos")]
-fn macos_subtree_pids_and_rss_bytes(root_pid: u32) -> (Vec<u32>, u64) {
-    let Ok(out) = Command::new("/bin/ps")
-        .args(["-eo", "pid=,ppid=,rss="])
-        .stdin(Stdio::null())
-        .output()
-    else {
-        return (vec![root_pid], 0);
-    };
-    if !out.status.success() {
-        return (vec![root_pid], 0);
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut rows: Vec<(u32, u32, u64)> = Vec::new();
-    for line in text.lines() {
-        let mut parts = line.split_whitespace();
-        let (Some(p), Some(pp), Some(rss)) = (parts.next(), parts.next(), parts.next()) else {
-            continue;
-        };
-        if let (Ok(pid), Ok(ppid), Ok(rss_kb)) =
-            (p.parse::<u32>(), pp.parse::<u32>(), rss.parse::<u64>())
-        {
-            rows.push((pid, ppid, rss_kb));
-        }
-    }
-    let mut tree = vec![root_pid];
-    let mut idx = 0;
-    while idx < tree.len() {
-        let cur = tree[idx];
-        idx += 1;
-        for &(pid, ppid, _) in &rows {
-            if ppid == cur && !tree.contains(&pid) {
-                tree.push(pid);
+#[derive(Debug, Default)]
+struct CapturedOutput {
+    text: String,
+    truncated: bool,
+    total_bytes: u64,
+}
+
+#[derive(Debug, Default)]
+struct PipeBufferState {
+    bytes: Vec<u8>,
+    total_bytes: u64,
+    truncated: bool,
+}
+
+struct BoundedPipeReader {
+    state: Arc<Mutex<PipeBufferState>>,
+    stop_draining: Arc<AtomicBool>,
+    done_rx: mpsc::Receiver<()>,
+    eof_reached: bool,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl BoundedPipeReader {
+    fn spawn<R: Read + Send + 'static>(mut reader: R, max_bytes: usize) -> Self {
+        let state = Arc::new(Mutex::new(PipeBufferState::default()));
+        let stop_draining = Arc::new(AtomicBool::new(false));
+        let (done_tx, done_rx) = mpsc::channel();
+        let state_bg = Arc::clone(&state);
+        let stop_bg = Arc::clone(&stop_draining);
+        let handle = thread::spawn(move || {
+            let mut chunk = [0u8; 8192];
+            loop {
+                if stop_bg.load(Ordering::Relaxed) {
+                    break;
+                }
+                match reader.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let mut guard = state_bg
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        guard.total_bytes = guard.total_bytes.saturating_add(n as u64);
+                        let remaining = max_bytes.saturating_sub(guard.bytes.len());
+                        if remaining > 0 {
+                            let take = remaining.min(n);
+                            guard.bytes.extend_from_slice(&chunk[..take]);
+                            if take < n {
+                                guard.truncated = true;
+                            }
+                        } else {
+                            guard.truncated = true;
+                        }
+                    }
+                }
             }
+            let _ = done_tx.send(());
+        });
+        Self {
+            state,
+            stop_draining,
+            done_rx,
+            eof_reached: false,
+            handle: Some(handle),
         }
     }
-    let mut total_kb = 0u64;
-    for &(pid, _, rss_kb) in &rows {
-        if tree.contains(&pid) {
-            total_kb = total_kb.saturating_add(rss_kb);
+
+    fn wait_eof(&mut self, timeout: Duration) -> bool {
+        if self.eof_reached {
+            return true;
+        }
+        match self.done_rx.recv_timeout(timeout) {
+            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                self.eof_reached = true;
+                true
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => false,
         }
     }
-    (tree, total_kb.saturating_mul(1024))
+
+    fn finish(mut self, timeout: Duration) -> CapturedOutput {
+        let finished = self.wait_eof(timeout);
+        if finished {
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        } else {
+            self.stop_draining.store(true, Ordering::Relaxed);
+            let _ = self.handle.take();
+        }
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        CapturedOutput {
+            text: String::from_utf8_lossy(&guard.bytes).into_owned(),
+            truncated: guard.truncated,
+            total_bytes: guard.total_bytes,
+        }
+    }
+}
+
+struct BoundedStdinWriter {
+    done_rx: mpsc::Receiver<()>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl BoundedStdinWriter {
+    fn spawn<W: Write + Send + 'static>(mut writer: W, bytes: Vec<u8>) -> Self {
+        let (done_tx, done_rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let _ = writer.write_all(&bytes);
+            let _ = writer.flush();
+            drop(writer);
+            let _ = done_tx.send(());
+        });
+        Self {
+            done_rx,
+            handle: Some(handle),
+        }
+    }
+
+    fn finish(mut self, timeout: Duration) {
+        if matches!(
+            self.done_rx.recv_timeout(timeout),
+            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected)
+        ) {
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        } else {
+            let _ = self.handle.take();
+        }
+    }
+}
+
+#[cfg(unix)]
+fn unix_kill_process_group(pgid: u32) {
+    if let Ok(raw) = i32::try_from(pgid) {
+        if raw > 1 {
+            let _ = nix::sys::signal::killpg(
+                nix::unistd::Pid::from_raw(raw),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
-fn macos_kill_subtree(root_pid: u32) {
-    let (pids, _) = macos_subtree_pids_and_rss_bytes(root_pid);
-    if pids.is_empty() {
-        return;
-    }
-    let mut cmd = Command::new("/bin/kill");
-    cmd.arg("-9");
-    for pid in pids.into_iter().rev() {
-        cmd.arg(pid.to_string());
-    }
-    let _ = cmd
+fn macos_pgid_rss_bytes(pgid: u32) -> u64 {
+    let pgid_str = pgid.to_string();
+    let Ok(out) = Command::new("/bin/ps")
+        .args(["-g", &pgid_str, "-o", "rss="])
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status();
+        .output()
+    else {
+        return 0;
+    };
+    if !out.status.success() {
+        return 0;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut total_kb = 0u64;
+    for line in text.lines() {
+        if let Ok(rss_kb) = line.trim().parse::<u64>() {
+            total_kb = total_kb.saturating_add(rss_kb);
+        }
+    }
+    total_kb.saturating_mul(1024)
 }
 
 #[cfg(not(windows))]
@@ -1035,6 +1204,7 @@ fn run_command_with_limits(
     cmd: &mut Command,
     stdin_bytes: Option<&[u8]>,
     timeout: Duration,
+    max_output_bytes: usize,
     #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
     max_memory_bytes: Option<u64>,
     #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
@@ -1046,58 +1216,60 @@ fn run_command_with_limits(
         cmd.stdin(Stdio::null());
     }
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(unix)]
+    cmd.process_group(0);
 
     let mut child = cmd.spawn()?;
-    let in_handle = if let (Some(bytes), Some(mut in_pipe)) = (stdin_bytes, child.stdin.take()) {
-        let owned = bytes.to_vec();
-        Some(thread::spawn(move || {
-            let _ = in_pipe.write_all(&owned);
-            let _ = in_pipe.flush();
-        }))
-    } else {
-        None
-    };
-    let mut out_pipe = child.stdout.take();
-    let mut err_pipe = child.stderr.take();
-
-    let out_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut p) = out_pipe {
-            let _ = p.read_to_end(&mut buf);
-        }
-        String::from_utf8_lossy(&buf).to_string()
-    });
-    let err_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut p) = err_pipe {
-            let _ = p.read_to_end(&mut buf);
-        }
-        String::from_utf8_lossy(&buf).to_string()
-    });
+    let child_pid = child.id();
+    let in_writer = stdin_bytes
+        .zip(child.stdin.take())
+        .map(|(bytes, in_pipe)| BoundedStdinWriter::spawn(in_pipe, bytes.to_vec()));
+    let mut out_reader = child
+        .stdout
+        .take()
+        .map(|p| BoundedPipeReader::spawn(p, max_output_bytes));
+    let mut err_reader = child
+        .stderr
+        .take()
+        .map(|p| BoundedPipeReader::spawn(p, max_output_bytes));
 
     let start = Instant::now();
     let mut timed_out = false;
     #[cfg(target_os = "macos")]
     let mut oom_killed: Option<u64> = None;
+    #[cfg(target_os = "macos")]
+    let mut next_rss_check = start + Duration::from_millis(50);
+    #[cfg(target_os = "macos")]
+    let mut rss_poll_interval = Duration::from_millis(50);
+
     let status = loop {
         if let Some(st) = child.try_wait()? {
             break Some(st);
         }
+        let now = Instant::now();
         #[cfg(target_os = "macos")]
         if let Some(limit) = max_memory_bytes.filter(|&b| b > 0) {
-            let (_, rss_bytes) = macos_subtree_pids_and_rss_bytes(child.id());
-            if rss_bytes > limit {
-                oom_killed = Some(limit);
-                macos_kill_subtree(child.id());
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
+            if now >= next_rss_check {
+                let rss_bytes = macos_pgid_rss_bytes(child_pid);
+                if rss_bytes > limit {
+                    oom_killed = Some(limit);
+                    unix_kill_process_group(child_pid);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                if rss_bytes >= limit / 2 {
+                    rss_poll_interval = Duration::from_millis(50);
+                } else {
+                    rss_poll_interval = (rss_poll_interval * 2).min(Duration::from_millis(200));
+                }
+                next_rss_check = now + rss_poll_interval;
             }
         }
-        if start.elapsed() >= timeout {
+        if now.duration_since(start) >= timeout {
             timed_out = true;
-            #[cfg(target_os = "macos")]
-            macos_kill_subtree(child.id());
+            #[cfg(unix)]
+            unix_kill_process_group(child_pid);
             let _ = child.kill();
             let _ = child.wait();
             break None;
@@ -1105,11 +1277,46 @@ fn run_command_with_limits(
         thread::sleep(Duration::from_millis(10));
     };
 
-    if let Some(h) = in_handle {
-        let _ = h.join();
+    if let Some(writer) = in_writer {
+        writer.finish(STDIN_JOIN_TIMEOUT);
     }
-    let stdout = out_handle.join().unwrap_or_default();
-    let stderr = err_handle.join().unwrap_or_default();
+
+    let was_killed = timed_out || {
+        #[cfg(target_os = "macos")]
+        {
+            oom_killed.is_some()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    };
+
+    let drain_timeout = if was_killed {
+        PIPE_DRAIN_AFTER_KILL_TIMEOUT
+    } else {
+        PIPE_DRAIN_AFTER_EXIT_TIMEOUT
+    };
+
+    let out_eof = out_reader
+        .as_mut()
+        .is_none_or(|r| r.wait_eof(drain_timeout));
+    let err_eof = err_reader
+        .as_mut()
+        .is_none_or(|r| r.wait_eof(drain_timeout));
+
+    #[cfg(unix)]
+    if !was_killed && (!out_eof || !err_eof) {
+        unix_kill_process_group(child_pid);
+    }
+
+    let final_wait = if out_eof && err_eof {
+        Duration::ZERO
+    } else {
+        PIPE_DRAIN_AFTER_KILL_TIMEOUT
+    };
+    let out_cap = out_reader.map_or_default(|r| r.finish(final_wait));
+    let err_cap = err_reader.map_or_default(|r| r.finish(final_wait));
 
     #[cfg(target_os = "macos")]
     if let Some(limit) = oom_killed {
@@ -1123,8 +1330,12 @@ fn run_command_with_limits(
             exit_code: Some(137),
             timed_out: false,
             status_desc: format!("Witness exceeded memory limit ({limit} bytes)"),
-            stdout,
-            stderr,
+            stdout: out_cap.text,
+            stderr: err_cap.text,
+            stdout_truncated: out_cap.truncated,
+            stderr_truncated: err_cap.truncated,
+            stdout_total_bytes: out_cap.total_bytes,
+            stderr_total_bytes: err_cap.total_bytes,
             telemetry,
         });
     }
@@ -1135,8 +1346,12 @@ fn run_command_with_limits(
             exit_code: None,
             timed_out: true,
             status_desc: format!("Witness timed out after {}ms", timeout.as_millis()),
-            stdout,
-            stderr,
+            stdout: out_cap.text,
+            stderr: err_cap.text,
+            stdout_truncated: out_cap.truncated,
+            stderr_truncated: err_cap.truncated,
+            stdout_total_bytes: out_cap.total_bytes,
+            stderr_total_bytes: err_cap.total_bytes,
             telemetry,
         });
     }
@@ -1147,8 +1362,12 @@ fn run_command_with_limits(
         exit_code: st.code(),
         timed_out: false,
         status_desc: format!("Witness exited with status {st}"),
-        stdout,
-        stderr,
+        stdout: out_cap.text,
+        stderr: err_cap.text,
+        stdout_truncated: out_cap.truncated,
+        stderr_truncated: err_cap.truncated,
+        stdout_total_bytes: out_cap.total_bytes,
+        stderr_total_bytes: err_cap.total_bytes,
         telemetry,
     })
 }
@@ -1180,12 +1399,23 @@ fn execute_unsandboxed_command(
         unsafe_unsandboxed,
         violations: Vec::new(),
         detail: if unsafe_unsandboxed {
-            Some("Running with --unsafe-unsandboxed-witnesses fallback".to_string())
+            Some(
+                "UNTRUSTED/UNVERIFIED: running with --unsafe-unsandboxed-witnesses fallback \
+                 because no OS sandbox backend is available"
+                    .to_string(),
+            )
         } else {
             None
         },
     };
-    run_command_with_limits(&mut cmd, stdin_bytes, policy.timeout, None, telemetry)
+    run_command_with_limits(
+        &mut cmd,
+        stdin_bytes,
+        policy.timeout,
+        policy.max_output_bytes,
+        None,
+        telemetry,
+    )
 }
 
 #[cfg(unix)]
@@ -1364,6 +1594,23 @@ fn safe_toolchain_root(exe: &Path, home: Option<&Path>) -> Option<PathBuf> {
     root.is_dir().then(|| root.to_path_buf())
 }
 
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LinuxResourceLimiter {
+    Prlimit,
+    Ulimit,
+    None,
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LinuxLimitValues {
+    data_bytes: u64,
+    as_bytes: u64,
+    nproc: u64,
+    cpu_secs: u64,
+}
+
 #[cfg(target_os = "linux")]
 fn linux_true_bin() -> &'static str {
     if Path::new("/bin/true").is_file() {
@@ -1376,31 +1623,51 @@ fn linux_true_bin() -> &'static str {
 }
 
 #[cfg(target_os = "linux")]
-fn probe_linux() -> SandboxCapabilities {
-    let mut details = Vec::new();
+fn probe_linux_resource_limiter() -> LinuxResourceLimiter {
     let true_bin = linux_true_bin();
-
     let has_prlimit = Command::new("prlimit")
         .args(["--nofile=1024", "--", true_bin])
         .stdin(Stdio::null())
         .output()
         .is_ok_and(|o| o.status.success());
-
-    let has_ulimit = if has_prlimit {
-        true
-    } else {
-        Command::new("/bin/sh")
-            .args(["-c", "ulimit -t 5 && true"])
-            .stdin(Stdio::null())
-            .output()
-            .is_ok_and(|o| o.status.success())
-    };
     if has_prlimit {
-        details.push("prlimit resource caps available".to_string());
-    } else if has_ulimit {
-        details.push("prlimit missing; POSIX ulimit fallback available".to_string());
+        return LinuxResourceLimiter::Prlimit;
+    }
+    let has_ulimit = Command::new("/bin/sh")
+        .args(["-c", "ulimit -t 5 && ulimit -v 262144 && true"])
+        .stdin(Stdio::null())
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if has_ulimit {
+        LinuxResourceLimiter::Ulimit
     } else {
-        details.push("neither prlimit nor shell ulimit available".to_string());
+        LinuxResourceLimiter::None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn cached_linux_resource_limiter() -> LinuxResourceLimiter {
+    static CACHED: OnceLock<LinuxResourceLimiter> = OnceLock::new();
+    *CACHED.get_or_init(probe_linux_resource_limiter)
+}
+
+#[cfg(target_os = "linux")]
+fn probe_linux() -> SandboxCapabilities {
+    let mut details = Vec::new();
+    let true_bin = linux_true_bin();
+
+    let limiter = probe_linux_resource_limiter();
+    let has_resource_limits = limiter != LinuxResourceLimiter::None;
+    match limiter {
+        LinuxResourceLimiter::Prlimit => {
+            details.push("prlimit resource caps available".to_string());
+        }
+        LinuxResourceLimiter::Ulimit => {
+            details.push("prlimit missing; POSIX ulimit resource caps available".to_string());
+        }
+        LinuxResourceLimiter::None => {
+            details.push("neither prlimit nor shell ulimit available".to_string());
+        }
     }
 
     match Command::new("bwrap")
@@ -1426,7 +1693,7 @@ fn probe_linux() -> SandboxCapabilities {
                 backend: SandboxBackend::LinuxBubblewrap,
                 network_isolation: true,
                 filesystem_isolation: true,
-                resource_limits: has_prlimit || has_ulimit,
+                resource_limits: has_resource_limits,
                 kill_on_close: true,
                 details,
             };
@@ -1452,7 +1719,7 @@ fn probe_linux() -> SandboxCapabilities {
                 backend: SandboxBackend::LinuxUnshare,
                 network_isolation: true,
                 filesystem_isolation: false,
-                resource_limits: has_prlimit || has_ulimit,
+                resource_limits: has_resource_limits,
                 kill_on_close: false,
                 details,
             };
@@ -1466,7 +1733,7 @@ fn probe_linux() -> SandboxCapabilities {
         }
     }
 
-    if has_prlimit || has_ulimit {
+    if has_resource_limits {
         SandboxCapabilities {
             os: "linux".to_string(),
             backend: SandboxBackend::LinuxPrlimitOnly,
@@ -1506,19 +1773,30 @@ fn read_linux_hard_limit(label: &str) -> Option<u64> {
     None
 }
 
-#[cfg(target_os = "linux")]
-fn clamp_hard(requested: u64, label: &str) -> u64 {
-    read_linux_hard_limit(label)
-        .filter(|&hard| hard > 0)
-        .map_or(requested, |hard| requested.min(hard))
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(clippy::missing_const_for_fn))]
+fn clamp_hard(
+    requested: u64,
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] label: &str,
+) -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        read_linux_hard_limit(label)
+            .filter(|&hard| hard > 0)
+            .map_or(requested, |hard| requested.min(hard))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        requested
+    }
 }
 
-#[cfg(target_os = "linux")]
-fn build_linux_prlimit_prefix(
+#[cfg(any(target_os = "linux", test))]
+fn compute_linux_limits(
     program: &str,
     policy: &SandboxPolicy,
     is_long_lived: bool,
-) -> Vec<String> {
+) -> LinuxLimitValues {
     let prog_name = Path::new(program)
         .file_name()
         .and_then(OsStr::to_str)
@@ -1541,14 +1819,66 @@ fn build_linux_prlimit_prefix(
     } else {
         policy.max_cpu_secs.max(1)
     };
-    let cpu = clamp_hard(requested_cpu, "Max cpu time");
-    vec![
-        format!("--data={data_bytes}"),
-        format!("--as={as_bytes}"),
-        format!("--nproc={nproc}"),
-        format!("--cpu={cpu}"),
-        "--".to_string(),
-    ]
+    let cpu_secs = clamp_hard(requested_cpu, "Max cpu time");
+    LinuxLimitValues {
+        data_bytes,
+        as_bytes,
+        nproc,
+        cpu_secs,
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn build_linux_inner_command(
+    limiter: LinuxResourceLimiter,
+    program: &str,
+    args: &[&str],
+    policy: &SandboxPolicy,
+    is_long_lived: bool,
+) -> Vec<String> {
+    let limits = compute_linux_limits(program, policy, is_long_lived);
+    match limiter {
+        LinuxResourceLimiter::Prlimit => {
+            let mut inner = vec![
+                "prlimit".to_string(),
+                format!("--data={}", limits.data_bytes),
+                format!("--as={}", limits.as_bytes),
+                format!("--nproc={}", limits.nproc),
+                format!("--cpu={}", limits.cpu_secs),
+                "--".to_string(),
+                program.to_string(),
+            ];
+            inner.extend(args.iter().map(|s| (*s).to_string()));
+            inner
+        }
+        LinuxResourceLimiter::Ulimit => {
+            let data_kb = limits.data_bytes.div_ceil(1024).max(1);
+            let as_kb = limits.as_bytes.div_ceil(1024).max(1);
+            let wrapper = format!(
+                "ulimit -d {data_kb} 2>/dev/null || true; \
+                 ulimit -v {as_kb} 2>/dev/null || true; \
+                 ulimit -t {} 2>/dev/null || true; \
+                 ulimit -u {} 2>/dev/null || ulimit -p {} 2>/dev/null || true; \
+                 exec \"$@\"",
+                limits.cpu_secs, limits.nproc, limits.nproc
+            );
+            let mut inner = vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                wrapper,
+                "--".to_string(),
+                program.to_string(),
+            ];
+            inner.extend(args.iter().map(|s| (*s).to_string()));
+            inner
+        }
+        LinuxResourceLimiter::None => {
+            let mut inner = Vec::with_capacity(args.len() + 1);
+            inner.push(program.to_string());
+            inner.extend(args.iter().map(|s| (*s).to_string()));
+            inner
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1567,30 +1897,15 @@ fn build_linux_command(
             format!("Executable not found: {program}"),
         ));
     }
-    let has_prlimit = caps.resource_limits
-        && Command::new("prlimit")
-            .arg("--version")
-            .stdin(Stdio::null())
-            .output()
-            .is_ok_and(|o| o.status.success());
-
-    let mut inner_cmd: Vec<String> = Vec::new();
-    if has_prlimit {
-        inner_cmd.push("prlimit".to_string());
-        inner_cmd.extend(build_linux_prlimit_prefix(program, policy, is_long_lived));
-    }
-    inner_cmd.push(program.to_string());
-    inner_cmd.extend(args.iter().map(|s| (*s).to_string()));
-
-    let effective_backend = if unsafe_unsandboxed {
-        if has_prlimit {
-            SandboxBackend::LinuxPrlimitOnly
-        } else {
-            SandboxBackend::UnsandboxedFallback
-        }
+    let limiter = if caps.resource_limits {
+        cached_linux_resource_limiter()
     } else {
-        caps.backend
+        LinuxResourceLimiter::None
     };
+    let resource_limited = limiter != LinuxResourceLimiter::None;
+    let inner_cmd = build_linux_inner_command(limiter, program, args, policy, is_long_lived);
+
+    let effective_backend = caps.backend;
 
     match effective_backend {
         SandboxBackend::LinuxBubblewrap => {
@@ -1676,11 +1991,19 @@ fn build_linux_command(
                 enforced: !unsafe_unsandboxed,
                 network_isolated: !policy.allow_network,
                 filesystem_isolated: true,
-                resource_limited: has_prlimit,
+                resource_limited,
                 allow_network: policy.allow_network,
                 unsafe_unsandboxed,
                 violations: Vec::new(),
-                detail: None,
+                detail: if unsafe_unsandboxed {
+                    Some(
+                        "UNTRUSTED/UNVERIFIED: running bwrap with degraded resource limits under \
+                         --unsafe-unsandboxed-witnesses fallback"
+                            .to_string(),
+                    )
+                } else {
+                    None
+                },
             };
             Ok((cmd, telemetry))
         }
@@ -1702,12 +2025,16 @@ fn build_linux_command(
                 enforced: !unsafe_unsandboxed,
                 network_isolated: !policy.allow_network,
                 filesystem_isolated: false,
-                resource_limited: has_prlimit,
+                resource_limited,
                 allow_network: policy.allow_network,
                 unsafe_unsandboxed,
                 violations: Vec::new(),
                 detail: if unsafe_unsandboxed {
-                    Some("unshare provides network isolation without filesystem mount isolation".to_string())
+                    Some(
+                        "UNTRUSTED/UNVERIFIED: unshare provides network isolation without \
+                         filesystem mount isolation under --unsafe-unsandboxed-witnesses fallback"
+                            .to_string(),
+                    )
                 } else {
                     None
                 },
@@ -1723,11 +2050,15 @@ fn build_linux_command(
                 enforced: false,
                 network_isolated: false,
                 filesystem_isolated: false,
-                resource_limited: has_prlimit,
+                resource_limited,
                 allow_network: policy.allow_network,
                 unsafe_unsandboxed,
                 violations: Vec::new(),
-                detail: Some("Running with prlimit only under --unsafe-unsandboxed-witnesses".to_string()),
+                detail: Some(
+                    "UNTRUSTED/UNVERIFIED: running with resource limits only under \
+                     --unsafe-unsandboxed-witnesses fallback"
+                        .to_string(),
+                ),
             };
             Ok((cmd, telemetry))
         }
@@ -1744,7 +2075,11 @@ fn build_linux_command(
                 allow_network: policy.allow_network,
                 unsafe_unsandboxed,
                 violations: Vec::new(),
-                detail: Some("Running unsandboxed under --unsafe-unsandboxed-witnesses".to_string()),
+                detail: Some(
+                    "UNTRUSTED/UNVERIFIED: running unsandboxed under \
+                     --unsafe-unsandboxed-witnesses fallback because no OS sandbox is available"
+                        .to_string(),
+                ),
             };
             Ok((cmd, telemetry))
         }
@@ -1767,6 +2102,7 @@ fn execute_linux(
         &mut cmd,
         stdin_bytes,
         policy.timeout,
+        policy.max_output_bytes,
         Some(policy.max_memory_bytes),
         telemetry,
     )
@@ -1786,7 +2122,8 @@ fn spawn_linux_interactive(
             .map_err(SandboxSpawnError::Io)?;
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        .process_group(0);
     let mut child = cmd.spawn().map_err(SandboxSpawnError::Io)?;
     let stdin = child.stdin.take().ok_or_else(|| {
         SandboxSpawnError::Io(std::io::Error::other("missing child stdin pipe"))
@@ -1796,7 +2133,10 @@ fn spawn_linux_interactive(
     })?;
     let (stdout_rx, reader_thread) = spawn_stdout_line_reader(stdout);
     Ok(SandboxedChild {
-        inner: SandboxedChildInner::Unix(child),
+        inner: SandboxedChildInner::Unix {
+            child,
+            killed: false,
+        },
         stdin: Some(Box::new(stdin)),
         stdout_rx,
         _reader_thread: Some(reader_thread),
@@ -1814,19 +2154,29 @@ fn probe_macos() -> SandboxCapabilities {
         .is_ok_and(|o| o.status.success());
 
     let probe_profile = "(version 1)\n\
-         (allow default)\n\
-         (deny network*)\n\
-         (deny file-write*)\n\
-         (allow file-write* (literal \"/dev/null\"))\n\
-         (deny file-read* (subpath \"/Users\") (subpath \"/private/var/folders\"))\n\
-         (allow file-read-metadata)\n";
+         (deny default)\n\
+         (allow process-exec)\n\
+         (allow signal (target same-sandbox))\n\
+         (allow sysctl-read)\n\
+         (allow file-read-metadata)\n\
+         (allow file-read*\n\
+           (literal \"/\")\n\
+           (subpath \"/System\")\n\
+           (subpath \"/usr/lib\")\n\
+           (subpath \"/usr/bin\")\n\
+           (subpath \"/bin\")\n\
+           (subpath \"/Library/Apple\"))\n\
+         (allow file-write* (literal \"/dev/null\"))\n";
     match Command::new("/usr/bin/sandbox-exec")
         .args(["-p", probe_profile, "/usr/bin/true"])
         .stdin(Stdio::null())
         .output()
     {
         Ok(out) if out.status.success() => {
-            details.push("macOS Seatbelt sandbox-exec active (network + filesystem)".to_string());
+            details.push(
+                "macOS Seatbelt sandbox-exec active (default-deny network + filesystem + signal)"
+                    .to_string(),
+            );
             if has_ulimit {
                 details.push("POSIX ulimit resource caps available".to_string());
             }
@@ -1876,35 +2226,112 @@ fn seatbelt_escape(path: &Path) -> String {
 }
 
 #[cfg(target_os = "macos")]
+fn macos_xcode_contents_dirs() -> Vec<PathBuf> {
+    let mut dirs = BTreeSet::new();
+    let default_xcode = PathBuf::from("/Applications/Xcode.app/Contents");
+    if default_xcode.is_dir() {
+        dirs.insert(default_xcode);
+    }
+    let candidates = [
+        std::env::var_os("DEVELOPER_DIR").map(PathBuf::from),
+        std::fs::read_link("/var/select/developer_dir").ok(),
+        std::fs::read_link("/private/var/select/developer_dir").ok(),
+    ];
+    for candidate in candidates.into_iter().flatten() {
+        let dev_dir = candidate.canonicalize().unwrap_or(candidate);
+        let contents = if dev_dir.file_name().and_then(OsStr::to_str) == Some("Developer") {
+            dev_dir.parent().map(Path::to_path_buf)
+        } else {
+            Some(dev_dir)
+        };
+        if let Some(dir) = contents {
+            if (dir.starts_with("/Applications/") || dir.starts_with("/Library/Developer"))
+                && dir.is_dir()
+            {
+                dirs.insert(dir);
+            }
+        }
+    }
+    dirs.into_iter().collect()
+}
+
+#[cfg(target_os = "macos")]
 fn build_seatbelt_profile(
     cwd: &Path,
     extra_ro: &[PathBuf],
     allow_network: bool,
 ) -> String {
     use std::fmt::Write as _;
-    let mut profile = String::from("(version 1)\n(allow default)\n");
-    if allow_network {
-        profile.push_str("(allow network*)\n");
-    } else {
-        profile.push_str("(deny network*)\n");
-    }
-    profile.push_str(
-        "(deny file-write*)\n\
+    let mut profile = String::from(
+        "(version 1)\n\
+         (deny default)\n\
+         (allow process-exec)\n\
+         (allow process-fork)\n\
+         (allow signal (target same-sandbox))\n\
+         (allow sysctl-read)\n\
+         (allow file-read-metadata)\n\
+         (allow file-read*\n\
+           (literal \"/\")\n\
+           (subpath \"/System\")\n\
+           (subpath \"/usr/lib\")\n\
+           (subpath \"/usr/bin\")\n\
+           (subpath \"/usr/sbin\")\n\
+           (subpath \"/usr/share\")\n\
+           (subpath \"/usr/include\")\n\
+           (subpath \"/bin\")\n\
+           (subpath \"/sbin\")\n\
+           (subpath \"/Library/Apple\")\n\
+           (subpath \"/Library/Developer\")\n\
+           (literal \"/Library/Preferences/com.apple.dt.Xcode.plist\")\n\
+           (subpath \"/private/var/select\")\n\
+           (subpath \"/var/select\")\n\
+           (subpath \"/opt/homebrew\")\n\
+           (subpath \"/usr/local\")\n\
+           (subpath \"/private/var/db/timezone\")\n\
+           (subpath \"/var/db/timezone\")\n\
+           (literal \"/private/etc/localtime\")\n\
+           (literal \"/etc/localtime\")\n\
+           (literal \"/private/etc/protocols\")\n\
+           (literal \"/private/etc/services\")\n\
+           (subpath \"/private/etc/ssl\")\n\
+           (subpath \"/etc/ssl\")\n\
+           (literal \"/dev/null\")\n\
+           (literal \"/dev/zero\")\n\
+           (literal \"/dev/random\")\n\
+           (literal \"/dev/urandom\")\n\
+           (literal \"/dev/dtracehelper\")\n\
+           (literal \"/dev/autofs_nowait\")\n\
+           (subpath \"/dev/fd\"))\n\
          (allow file-write*\n\
            (literal \"/dev/null\")\n\
            (literal \"/dev/zero\")\n\
+           (literal \"/dev/dtracehelper\")\n\
+           (subpath \"/dev/fd\"))\n\
+         (allow file-ioctl\n\
+           (literal \"/dev/null\")\n\
            (literal \"/dev/dtracehelper\"))\n\
-         (deny file-read*\n\
-           (subpath \"/Users\")\n\
-           (subpath \"/Volumes\")\n\
-           (subpath \"/tmp\")\n\
-           (subpath \"/private/tmp\")\n\
-           (subpath \"/var/folders\")\n\
-           (subpath \"/private/var/folders\")\n\
-           (literal \"/etc/master.passwd\")\n\
-           (literal \"/private/etc/master.passwd\"))\n\
-         (allow file-read-metadata)\n",
+         (allow mach-lookup\n\
+           (global-name \"com.apple.system.opendirectoryd.libinfo\"))\n",
     );
+    for xcode_dir in macos_xcode_contents_dirs() {
+        let esc = seatbelt_escape(&xcode_dir);
+        let _ = writeln!(profile, "(allow file-read* (subpath \"{esc}\"))");
+    }
+    if allow_network {
+        profile.push_str(
+            "(allow network*)\n\
+             (allow file-read*\n\
+               (literal \"/private/etc/resolv.conf\")\n\
+               (literal \"/etc/resolv.conf\")\n\
+               (literal \"/private/etc/hosts\")\n\
+               (literal \"/etc/hosts\"))\n\
+             (allow mach-lookup\n\
+               (global-name \"com.apple.mDNSResponder\")\n\
+               (global-name \"com.apple.SystemConfiguration.configd\")\n\
+               (global-name \"com.apple.trustd\")\n\
+               (global-name \"com.apple.trustd.agent\"))\n",
+        );
+    }
     for p in extra_ro {
         if p.exists() {
             let rule_kind = if p.is_file() { "literal" } else { "subpath" };
@@ -2005,12 +2432,12 @@ fn build_macos_command(
         apply_scrubbed_env(&mut cmd, program, cwd, &policy.extra_env);
         let telemetry = SandboxTelemetry {
             backend: SandboxBackend::MacosSeatbelt.as_str().to_string(),
-            enforced: !unsafe_unsandboxed,
+            enforced: true,
             network_isolated: !policy.allow_network,
             filesystem_isolated: true,
             resource_limited: caps.resource_limits,
             allow_network: policy.allow_network,
-            unsafe_unsandboxed,
+            unsafe_unsandboxed: false,
             violations: Vec::new(),
             detail: None,
         };
@@ -2028,7 +2455,11 @@ fn build_macos_command(
             allow_network: policy.allow_network,
             unsafe_unsandboxed,
             violations: Vec::new(),
-            detail: Some("Running unsandboxed under --unsafe-unsandboxed-witnesses".to_string()),
+            detail: Some(
+                "UNTRUSTED/UNVERIFIED: running unsandboxed under \
+                 --unsafe-unsandboxed-witnesses fallback because no OS sandbox is available"
+                    .to_string(),
+            ),
         };
         Ok((cmd, telemetry))
     }
@@ -2051,7 +2482,14 @@ fn execute_macos(
     } else {
         None
     };
-    run_command_with_limits(&mut cmd, stdin_bytes, policy.timeout, mem_cap, telemetry)
+    run_command_with_limits(
+        &mut cmd,
+        stdin_bytes,
+        policy.timeout,
+        policy.max_output_bytes,
+        mem_cap,
+        telemetry,
+    )
 }
 
 #[cfg(target_os = "macos")]
@@ -2068,7 +2506,8 @@ fn spawn_macos_interactive(
             .map_err(SandboxSpawnError::Io)?;
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        .process_group(0);
     let mut child = cmd.spawn().map_err(SandboxSpawnError::Io)?;
     let stdin = child.stdin.take().ok_or_else(|| {
         SandboxSpawnError::Io(std::io::Error::other("missing child stdin pipe"))
@@ -2078,7 +2517,10 @@ fn spawn_macos_interactive(
     })?;
     let (stdout_rx, reader_thread) = spawn_stdout_line_reader(stdout);
     Ok(SandboxedChild {
-        inner: SandboxedChildInner::Unix(child),
+        inner: SandboxedChildInner::Unix {
+            child,
+            killed: false,
+        },
         stdin: Some(Box::new(stdin)),
         stdout_rx,
         _reader_thread: Some(reader_thread),
@@ -2086,29 +2528,62 @@ fn spawn_macos_interactive(
     })
 }
 
+#[cfg(any(windows, test))]
+fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        if !rest.starts_with("UNC\\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Derive a deterministic, workspace-scoped Windows `AppContainer` profile name
+/// (`<= 64` UTF-16 code units as required by `CreateAppContainerProfile`).
+///
+/// Distinct workspaces and distinct network modes (`nonet` vs `net`) always map to
+/// distinct `AppContainer` SIDs so NTFS ACL grants for one workspace never grant access
+/// to another workspace.
+#[cfg(any(windows, test))]
+fn windows_workspace_profile_name(cwd: &Path, allow_network: bool) -> String {
+    let clean = strip_windows_verbatim_prefix(
+        &cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf()),
+    );
+    let normalized = clean.to_string_lossy().to_ascii_lowercase();
+    let mode = if allow_network { "net" } else { "nonet" };
+    let mut hasher = Sha256::new();
+    hasher.update(b"ket.appcontainer.workspace.v2\0");
+    hasher.update(mode.as_bytes());
+    hasher.update([0]);
+    hasher.update(normalized.as_bytes());
+    let digest = hex::encode(hasher.finalize());
+    format!("ket.ws.v2.{mode}.{}", &digest[..24])
+}
+
 #[cfg(windows)]
 mod win_impl {
     use super::{
-        collect_safe_cargo_ro_paths, is_cargo_home_dir, spawn_stdout_line_reader, SandboxBackend,
-        SandboxCapabilities, SandboxPolicy, SandboxSpawnError, SandboxedChild, SandboxedChildInner,
-        WitnessExecOutput, SAFE_BOOTSTRAP_ENV_KEYS,
+        collect_safe_cargo_ro_paths, is_cargo_home_dir, spawn_stdout_line_reader,
+        strip_windows_verbatim_prefix, windows_workspace_profile_name, BoundedPipeReader,
+        BoundedStdinWriter, SandboxBackend, SandboxCapabilities, SandboxPolicy, SandboxSpawnError,
+        SandboxedChild, SandboxedChildInner, WitnessExecOutput, PIPE_DRAIN_AFTER_EXIT_TIMEOUT,
+        PIPE_DRAIN_AFTER_KILL_TIMEOUT, SAFE_BOOTSTRAP_ENV_KEYS, STDIN_JOIN_TIMEOUT,
     };
     use ket_core::SandboxTelemetry;
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeSet, HashMap};
     use std::ffi::OsStr;
     use std::fs::File;
-    use std::io::{self, Read, Write};
+    use std::io;
     use std::path::{Path, PathBuf};
-    use std::sync::{Mutex, OnceLock};
+    use std::process::{Command, Stdio};
+    use std::sync::{Arc, Mutex, OnceLock};
     use std::thread;
     use std::time::{Duration, Instant};
     use win_custody::{
         anonymous_pipe, null_device, AppContainerAccess, AppContainerProfile, Job, JobLimits,
         Launch, WaitOutcome,
     };
-
-    const PROFILE_NONET: &str = "ket.witness.sandbox.v1.nonet";
-    const PROFILE_NET: &str = "ket.witness.sandbox.v1.net";
 
     fn profile_init_lock() -> &'static Mutex<()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -2145,80 +2620,105 @@ mod win_impl {
         }
     }
 
-    fn granted_path_cache() -> &'static Mutex<BTreeSet<(bool, PathBuf, u8)>> {
-        static CACHE: OnceLock<Mutex<BTreeSet<(bool, PathBuf, u8)>>> = OnceLock::new();
-        CACHE.get_or_init(|| Mutex::new(BTreeSet::new()))
+    struct ActiveProfileEntry {
+        profile: Arc<AppContainerProfile>,
+        refcount: usize,
+        /// `(path, access_tag)` pairs already verified during this active workspace session.
+        checked_access: BTreeSet<(PathBuf, u8)>,
+        /// Paths where this session actually wrote a new NTFS ACE (`ensure_path_access == Ok(true)`)
+        /// that must be revoked on teardown.
+        modified_acl_paths: BTreeSet<PathBuf>,
     }
 
-    fn ensure_shared_path_access(
-        profile: &AppContainerProfile,
-        allow_network: bool,
-        path: &Path,
-        access: AppContainerAccess,
-    ) -> io::Result<()> {
-        let key = (allow_network, path.to_path_buf(), access_tag(access));
-        if granted_path_cache()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(&key)
-        {
-            return Ok(());
+    fn active_profiles() -> &'static Mutex<HashMap<String, ActiveProfileEntry>> {
+        static PROFILES: OnceLock<Mutex<HashMap<String, ActiveProfileEntry>>> = OnceLock::new();
+        PROFILES.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn icacls_exe_path() -> PathBuf {
+        let sys_root = std::env::var_os("SystemRoot")
+            .or_else(|| std::env::var_os("SYSTEMROOT"))
+            .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+        sys_root.join(r"System32\icacls.exe")
+    }
+
+    fn revoke_sid_acl_from_path(path: &Path, sid_string: &str) {
+        if path == Path::new(r"\\.\NUL") || !path.exists() {
+            return;
         }
-        with_appcontainer_lock(|| {
-            if granted_path_cache()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .contains(&key)
-            {
-                return Ok(());
-            }
-            let mut last_err = None;
-            for attempt in 0..4u64 {
-                match profile.ensure_path_access(path, access) {
-                    Ok(_) => {
-                        let mut cache = granted_path_cache()
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if cache.len() >= 256 {
-                            cache.clear();
-                        }
-                        cache.insert(key);
-                        return Ok(());
-                    }
-                    Err(e) => {
-                        last_err = Some(e);
-                        thread::sleep(Duration::from_millis(50 * (attempt + 1)));
+        let sid_arg = format!("*{sid_string}");
+        let _ = Command::new(icacls_exe_path())
+            .arg(path)
+            .args(["/remove:g", &sid_arg, "/Q", "/C"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+
+    /// Reference-counted RAII lease for a per-workspace Windows `AppContainer` profile.
+    ///
+    /// When the last active lease for a workspace drops, every temporary NTFS ACE added by
+    /// this session is revoked via `icacls /remove:g *<SID>` and the `AppContainer` profile is
+    /// deleted so neither ACL grants nor profiles leak across workspaces.
+    pub(super) struct AppContainerLease {
+        name: String,
+        profile: Option<Arc<AppContainerProfile>>,
+    }
+
+    impl AppContainerLease {
+        fn acquire(cwd: &Path, allow_network: bool) -> Result<Self, String> {
+            let name = windows_workspace_profile_name(cwd, allow_network);
+            with_appcontainer_lock(|| {
+                {
+                    let mut map = active_profiles()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(entry) = map.get_mut(&name) {
+                        entry.refcount = entry.refcount.saturating_add(1);
+                        return Ok(Self {
+                            name,
+                            profile: Some(Arc::clone(&entry.profile)),
+                        });
                     }
                 }
-            }
-            Err(last_err.unwrap_or_else(|| io::Error::other("ensure_path_access failed")))
-        })
-    }
 
-    fn app_container_profile(allow_network: bool) -> Result<&'static AppContainerProfile, String> {
-        static NONET: OnceLock<Result<AppContainerProfile, String>> = OnceLock::new();
-        static NET: OnceLock<Result<AppContainerProfile, String>> = OnceLock::new();
-        let slot = if allow_network { &NET } else { &NONET };
-        let res = slot.get_or_init(|| {
-            with_appcontainer_lock(|| {
                 let mut last_err = String::new();
                 for attempt in 0..8u64 {
                     let res = if allow_network {
                         AppContainerProfile::create_or_open_with_capabilities(
-                            PROFILE_NET,
-                            "Ket Witness Sandbox (Network Authorized)",
-                            "Isolated witness sandbox with authorized outbound network access",
+                            &name,
+                            "Ket Witness Sandbox (Workspace, Network Authorized)",
+                            "Workspace-isolated witness sandbox with authorized outbound network access",
                             &["internetClient", "privateNetworkClientServer"],
                         )
                     } else {
                         AppContainerProfile::create_or_open(
-                            PROFILE_NONET,
-                            "Ket Witness Sandbox (Network Denied)",
-                            "Isolated witness sandbox with outbound network denied",
+                            &name,
+                            "Ket Witness Sandbox (Workspace, Network Denied)",
+                            "Workspace-isolated witness sandbox with outbound network denied",
                         )
                     };
                     match res {
-                        Ok(profile) => return Ok(profile),
+                        Ok(profile) => {
+                            let arc = Arc::new(profile);
+                            let mut map = active_profiles()
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            map.insert(
+                                name.clone(),
+                                ActiveProfileEntry {
+                                    profile: Arc::clone(&arc),
+                                    refcount: 1,
+                                    checked_access: BTreeSet::new(),
+                                    modified_acl_paths: BTreeSet::new(),
+                                },
+                            );
+                            return Ok(Self {
+                                name,
+                                profile: Some(arc),
+                            });
+                        }
                         Err(e) => {
                             last_err = format!("AppContainer profile error: {e}");
                             thread::sleep(Duration::from_millis(25 * (attempt + 1)));
@@ -2227,8 +2727,96 @@ mod win_impl {
                 }
                 Err(last_err)
             })
-        });
-        res.as_ref().map_err(Clone::clone)
+        }
+
+        fn profile(&self) -> &AppContainerProfile {
+            self.profile
+                .as_deref()
+                .expect("AppContainerLease profile active until drop")
+        }
+
+        fn ensure_path_access(&self, path: &Path, access: AppContainerAccess) -> io::Result<()> {
+            let key = (path.to_path_buf(), access_tag(access));
+            {
+                let map = active_profiles()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if map
+                    .get(&self.name)
+                    .is_some_and(|e| e.checked_access.contains(&key))
+                {
+                    return Ok(());
+                }
+            }
+            with_appcontainer_lock(|| {
+                {
+                    let map = active_profiles()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if map
+                        .get(&self.name)
+                        .is_some_and(|e| e.checked_access.contains(&key))
+                    {
+                        return Ok(());
+                    }
+                }
+                let profile = self.profile();
+                let mut last_err = None;
+                for attempt in 0..4u64 {
+                    match profile.ensure_path_access(path, access) {
+                        Ok(wrote_ace) => {
+                            let mut map = active_profiles()
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if let Some(entry) = map.get_mut(&self.name) {
+                                entry.checked_access.insert(key);
+                                if wrote_ace {
+                                    entry.modified_acl_paths.insert(path.to_path_buf());
+                                }
+                            }
+                            return Ok(());
+                        }
+                        Err(e) => {
+                            last_err = Some(e);
+                            thread::sleep(Duration::from_millis(50 * (attempt + 1)));
+                        }
+                    }
+                }
+                Err(last_err.unwrap_or_else(|| io::Error::other("ensure_path_access failed")))
+            })
+        }
+    }
+
+    impl Drop for AppContainerLease {
+        fn drop(&mut self) {
+            self.profile = None;
+            with_appcontainer_lock(|| {
+                let removed = {
+                    let mut map = active_profiles()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let should_remove = map.get_mut(&self.name).is_some_and(|entry| {
+                        entry.refcount = entry.refcount.saturating_sub(1);
+                        entry.refcount == 0
+                    });
+                    if should_remove {
+                        map.remove(&self.name)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(entry) = removed {
+                    if let Ok(sid) = entry.profile.sid_string() {
+                        for path in entry.modified_acl_paths.into_iter().rev() {
+                            revoke_sid_acl_from_path(&path, &sid);
+                        }
+                    }
+                    if let Ok(profile) = Arc::try_unwrap(entry.profile) {
+                        let _ = profile.delete();
+                    }
+                }
+            });
+        }
     }
 
     fn cmd_exe_path() -> PathBuf {
@@ -2241,8 +2829,7 @@ mod win_impl {
     fn resolve_windows_executable(
         program: &str,
         cwd: &Path,
-        app_container: Option<&AppContainerProfile>,
-        allow_network: bool,
+        lease: Option<&AppContainerLease>,
     ) -> io::Result<(PathBuf, Vec<String>, Option<String>)> {
         let candidates = find_windows_executables(program, cwd);
         if candidates.is_empty() {
@@ -2253,15 +2840,10 @@ mod win_impl {
         }
 
         let mut acl_error: Option<String> = None;
-        let chosen = if let Some(profile) = app_container {
+        let chosen = if let Some(lease) = lease {
             let mut accessible = None;
             for cand in &candidates {
-                match ensure_executable_accessible_in_app_container(
-                    profile,
-                    allow_network,
-                    cand,
-                    cwd,
-                ) {
+                match ensure_executable_accessible_in_app_container(lease, cand, cwd) {
                     Ok(runnable) => {
                         accessible = Some(runnable);
                         break;
@@ -2370,8 +2952,7 @@ mod win_impl {
     }
 
     fn stage_standalone_exe_for_app_container(
-        profile: &AppContainerProfile,
-        allow_network: bool,
+        lease: &AppContainerLease,
         exe: &Path,
     ) -> Result<PathBuf, String> {
         let local_app_data = std::env::var_os("LOCALAPPDATA")
@@ -2379,13 +2960,9 @@ mod win_impl {
             .ok_or_else(|| "LOCALAPPDATA unset".to_string())?;
         let cache_dir = local_app_data.join("ket").join("sandbox-runtime");
         std::fs::create_dir_all(&cache_dir).map_err(|e| e.to_string())?;
-        ensure_shared_path_access(
-            profile,
-            allow_network,
-            &cache_dir,
-            AppContainerAccess::ReadExecute,
-        )
-        .map_err(|e| e.to_string())?;
+        lease
+            .ensure_path_access(&cache_dir, AppContainerAccess::ReadExecute)
+            .map_err(|e| e.to_string())?;
         let meta = std::fs::metadata(exe).map_err(|e| e.to_string())?;
         let stem = exe
             .file_stem()
@@ -2412,30 +2989,22 @@ mod win_impl {
                 let _ = std::fs::remove_file(&tmp);
             }
         }
-        ensure_shared_path_access(
-            profile,
-            allow_network,
-            &staged,
-            AppContainerAccess::ReadExecute,
-        )
-        .map_err(|e| e.to_string())?;
+        lease
+            .ensure_path_access(&staged, AppContainerAccess::ReadExecute)
+            .map_err(|e| e.to_string())?;
         Ok(staged)
     }
 
     fn ensure_executable_accessible_in_app_container(
-        profile: &AppContainerProfile,
-        allow_network: bool,
+        lease: &AppContainerLease,
         exe: &Path,
         cwd: &Path,
     ) -> Result<PathBuf, String> {
         if let Some(py_home) = super::pyvenv_home_dir(exe) {
             if !is_windows_system_dir(&py_home) {
-                if let Err(err) = ensure_shared_path_access(
-                    profile,
-                    allow_network,
-                    &py_home,
-                    AppContainerAccess::ReadExecute,
-                ) {
+                if let Err(err) =
+                    lease.ensure_path_access(&py_home, AppContainerAccess::ReadExecute)
+                {
                     return Err(format!(
                         "Windows AppContainer cannot execute venv '{}' because its base Python directory '{}' does not grant ALL APPLICATION PACKAGES (S-1-15-2-1) read/execute access ({err}). \
                          Grant access (e.g. `icacls \"{}\" /grant \"*S-1-15-2-1:(OI)(CI)(RX)\"`), use a user-installed Python, or pass --unsafe-unsandboxed-witnesses.",
@@ -2450,18 +3019,9 @@ mod win_impl {
             return Ok(exe.to_path_buf());
         }
         if let Some(target_dir) = safe_windows_toolchain_root(exe) {
-            let acl_err = match ensure_shared_path_access(
-                profile,
-                allow_network,
-                &target_dir,
-                AppContainerAccess::ReadExecute,
-            ) {
-                Ok(()) => match ensure_shared_path_access(
-                    profile,
-                    allow_network,
-                    exe,
-                    AppContainerAccess::ReadExecute,
-                ) {
+            let acl_err = match lease.ensure_path_access(&target_dir, AppContainerAccess::ReadExecute)
+            {
+                Ok(()) => match lease.ensure_path_access(exe, AppContainerAccess::ReadExecute) {
                     Ok(()) => return Ok(exe.to_path_buf()),
                     Err(err) => err.to_string(),
                 },
@@ -2472,9 +3032,7 @@ mod win_impl {
                             .and_then(OsStr::to_str)
                             .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
                     {
-                        if let Ok(staged) =
-                            stage_standalone_exe_for_app_container(profile, allow_network, exe)
-                        {
+                        if let Ok(staged) = stage_standalone_exe_for_app_container(lease, exe) {
                             return Ok(staged);
                         }
                     }
@@ -2490,7 +3048,8 @@ mod win_impl {
             ));
         }
 
-        if ensure_shared_path_access(profile, allow_network, exe, AppContainerAccess::ReadExecute)
+        if lease
+            .ensure_path_access(exe, AppContainerAccess::ReadExecute)
             .is_ok()
         {
             return Ok(exe.to_path_buf());
@@ -2501,9 +3060,7 @@ mod win_impl {
                 .and_then(OsStr::to_str)
                 .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
         {
-            if let Ok(staged) =
-                stage_standalone_exe_for_app_container(profile, allow_network, exe)
-            {
+            if let Ok(staged) = stage_standalone_exe_for_app_container(lease, exe) {
                 return Ok(staged);
             }
         }
@@ -2543,16 +3100,16 @@ mod win_impl {
         if let Some(profile) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
             let clean_parent = parent
                 .canonicalize()
-                .map_or_else(|_| parent.to_path_buf(), |p| strip_verbatim_prefix(&p));
+                .map_or_else(|_| parent.to_path_buf(), |p| strip_windows_verbatim_prefix(&p));
             let clean_profile = profile
                 .canonicalize()
-                .map_or_else(|_| profile.clone(), |p| strip_verbatim_prefix(&p));
+                .map_or_else(|_| profile.clone(), |p| strip_windows_verbatim_prefix(&p));
             if parent == profile || clean_parent == clean_profile {
                 return None;
             }
             let clean_root = root
                 .canonicalize()
-                .map_or_else(|_| root.to_path_buf(), |p| strip_verbatim_prefix(&p));
+                .map_or_else(|_| root.to_path_buf(), |p| strip_windows_verbatim_prefix(&p));
             if root == profile || clean_root == clean_profile {
                 return parent.is_dir().then(|| parent.to_path_buf());
             }
@@ -2561,44 +3118,29 @@ mod win_impl {
         root.is_dir().then(|| root.to_path_buf())
     }
 
-    fn strip_verbatim_prefix(path: &Path) -> PathBuf {
-        let s = path.to_string_lossy();
-        if let Some(rest) = s.strip_prefix(r"\\?\") {
-            if !rest.starts_with("UNC\\") {
-                return PathBuf::from(rest);
-            }
-        }
-        path.to_path_buf()
-    }
-
     fn grant_app_container_paths(
-        profile: &AppContainerProfile,
-        allow_network: bool,
+        lease: &AppContainerLease,
         exe: &Path,
         program: &str,
         cwd: &Path,
         extra_read_paths: &[PathBuf],
     ) {
-        let _ = profile.ensure_path_access(cwd, AppContainerAccess::ReadWriteExecute);
+        let _ = lease.ensure_path_access(cwd, AppContainerAccess::ReadWriteExecute);
         if let Ok(canon) = cwd.canonicalize() {
-            let clean = strip_verbatim_prefix(&canon);
+            let clean = strip_windows_verbatim_prefix(&canon);
             if clean != cwd {
-                let _ = profile.ensure_path_access(&clean, AppContainerAccess::ReadWriteExecute);
+                let _ = lease.ensure_path_access(&clean, AppContainerAccess::ReadWriteExecute);
             }
         }
-        let _ = ensure_shared_path_access(
-            profile,
-            allow_network,
-            Path::new(r"\\.\NUL"),
-            AppContainerAccess::ReadWrite,
-        );
+        let _ = lease.ensure_path_access(Path::new(r"\\.\NUL"), AppContainerAccess::ReadWrite);
 
         let mut ro_roots = BTreeSet::new();
         if let Some(root) = safe_windows_toolchain_root(exe) {
             ro_roots.insert(root);
         }
         if let Ok(canon) = exe.canonicalize() {
-            if let Some(root) = safe_windows_toolchain_root(&strip_verbatim_prefix(&canon)) {
+            if let Some(root) = safe_windows_toolchain_root(&strip_windows_verbatim_prefix(&canon))
+            {
                 ro_roots.insert(root);
             }
         }
@@ -2635,7 +3177,7 @@ mod win_impl {
             if extra.exists() {
                 ro_roots.insert(extra.clone());
                 if let Ok(canon) = extra.canonicalize() {
-                    let clean = strip_verbatim_prefix(&canon);
+                    let clean = strip_windows_verbatim_prefix(&canon);
                     if clean != *extra {
                         ro_roots.insert(clean);
                     }
@@ -2644,12 +3186,7 @@ mod win_impl {
         }
         for path in ro_roots {
             if !path.starts_with(cwd) && !is_windows_system_dir(&path) {
-                let _ = ensure_shared_path_access(
-                    profile,
-                    allow_network,
-                    &path,
-                    AppContainerAccess::ReadExecute,
-                );
+                let _ = lease.ensure_path_access(&path, AppContainerAccess::ReadExecute);
             }
         }
     }
@@ -2678,7 +3215,25 @@ mod win_impl {
         };
 
         let app_container_ok = if let Some(ref job) = has_job {
-            match app_container_profile(false) {
+            let probe_name = format!("ket.ws.v2.probe.{}", std::process::id());
+            let created_profile = with_appcontainer_lock(|| {
+                let mut last_err = String::new();
+                for attempt in 0..8u64 {
+                    match AppContainerProfile::create_or_open(
+                        &probe_name,
+                        "Ket Witness Sandbox Probe",
+                        "Ephemeral probe profile for Windows AppContainer verification",
+                    ) {
+                        Ok(profile) => return Ok(profile),
+                        Err(e) => {
+                            last_err = format!("AppContainer profile error: {e}");
+                            thread::sleep(Duration::from_millis(25 * (attempt + 1)));
+                        }
+                    }
+                }
+                Err(last_err)
+            });
+            match created_profile {
                 Ok(profile) => {
                     let cmd_exe = cmd_exe_path();
                     let probe_run = (|| -> io::Result<bool> {
@@ -2691,15 +3246,16 @@ mod win_impl {
                             .stdin(&null_in)
                             .stdout(&null_out)
                             .stderr(&null_err)
-                            .app_container(profile);
+                            .app_container(&profile);
                         let proc = launch.spawn_in_job(job)?;
                         let outcome = proc.wait(Some(Duration::from_secs(5)))?;
                         Ok(outcome == WaitOutcome::Signaled && proc.exit_code()? == Some(0))
                     })();
+                    let _ = with_appcontainer_lock(|| profile.delete());
                     match probe_run {
                         Ok(true) => {
                             details.push(
-                                "Windows AppContainer active (network + filesystem isolation)"
+                                "Windows AppContainer active (per-workspace SID network + filesystem isolation)"
                                     .to_string(),
                             );
                             true
@@ -2936,9 +3492,13 @@ mod win_impl {
             SandboxBackend::WindowsAppContainerJob | SandboxBackend::WindowsJobObject
         );
 
-        let initial_profile = if use_app_container {
+        let effective_cwd = cwd
+            .canonicalize()
+            .map_or_else(|_| cwd.to_path_buf(), |p| strip_windows_verbatim_prefix(&p));
+
+        let mut lease = if use_app_container {
             Some(
-                app_container_profile(policy.allow_network)
+                AppContainerLease::acquire(&effective_cwd, policy.allow_network)
                     .map_err(|e| SandboxSpawnError::Io(io::Error::other(e)))?,
             )
         } else {
@@ -2946,7 +3506,7 @@ mod win_impl {
         };
 
         let (exe, prefix_args, acl_error) =
-            resolve_windows_executable(program, cwd, initial_profile, policy.allow_network)
+            resolve_windows_executable(program, cwd, lease.as_ref())
                 .map_err(SandboxSpawnError::Io)?;
         let effective_unsafe = if let Some(reason) = acl_error {
             let needs_ac = (policy.require_network_isolation && !policy.allow_network)
@@ -2968,6 +3528,7 @@ mod win_impl {
                 });
             }
             use_app_container = false;
+            lease = None;
             true
         } else {
             unsafe_unsandboxed
@@ -2987,27 +3548,19 @@ mod win_impl {
             None
         };
 
-        let effective_cwd = cwd
-            .canonicalize()
-            .map_or_else(|_| cwd.to_path_buf(), |p| strip_verbatim_prefix(&p));
-
-        let profile = if use_app_container {
-            let p = initial_profile.expect("profile initialized");
+        if let Some(ref active_lease) = lease {
             grant_app_container_paths(
-                p,
-                policy.allow_network,
+                active_lease,
                 &exe,
                 program,
                 &effective_cwd,
                 &policy.extra_read_paths,
             );
             if effective_cwd != cwd {
-                let _ = p.ensure_path_access(cwd, AppContainerAccess::ReadWriteExecute);
+                let _ =
+                    active_lease.ensure_path_access(cwd, AppContainerAccess::ReadWriteExecute);
             }
-            Some(p)
-        } else {
-            None
-        };
+        }
 
         let (in_read, in_write) = anonymous_pipe().map_err(SandboxSpawnError::Io)?;
         let (out_read, out_write) = anonymous_pipe().map_err(SandboxSpawnError::Io)?;
@@ -3020,8 +3573,8 @@ mod win_impl {
             .current_dir(&effective_cwd);
         apply_windows_scrubbed_env(&mut launch, program, &effective_cwd, policy, use_app_container);
         launch.stdin(&in_read).stdout(&out_write).stderr(&null_err);
-        if let Some(p) = profile {
-            launch.app_container(p);
+        if let Some(ref active_lease) = lease {
+            launch.app_container(active_lease.profile());
         }
 
         let proc = if let Some(ref j) = job {
@@ -3029,6 +3582,7 @@ mod win_impl {
         } else {
             launch.spawn().map_err(SandboxSpawnError::Io)?
         };
+        drop(launch);
 
         drop(in_read);
         drop(out_write);
@@ -3056,14 +3610,18 @@ mod win_impl {
             unsafe_unsandboxed: effective_unsafe,
             violations: Vec::new(),
             detail: if effective_unsafe {
-                Some("Running with --unsafe-unsandboxed-witnesses fallback".to_string())
+                Some(
+                    "UNTRUSTED/UNVERIFIED: running with --unsafe-unsandboxed-witnesses fallback \
+                     because AppContainer isolation is unavailable"
+                        .to_string(),
+                )
             } else {
                 None
             },
         };
 
         Ok(SandboxedChild {
-            inner: SandboxedChildInner::Windows { proc, job },
+            inner: SandboxedChildInner::Windows { proc, job, lease },
             stdin: Some(Box::new(stdin_file)),
             stdout_rx,
             _reader_thread: Some(reader_thread),
@@ -3087,14 +3645,21 @@ mod win_impl {
             SandboxBackend::WindowsAppContainerJob | SandboxBackend::WindowsJobObject
         );
 
-        let initial_profile = if use_app_container {
-            Some(app_container_profile(policy.allow_network).map_err(io::Error::other)?)
+        let effective_cwd = cwd
+            .canonicalize()
+            .map_or_else(|_| cwd.to_path_buf(), |p| strip_windows_verbatim_prefix(&p));
+
+        let mut lease = if use_app_container {
+            Some(
+                AppContainerLease::acquire(&effective_cwd, policy.allow_network)
+                    .map_err(io::Error::other)?,
+            )
         } else {
             None
         };
 
         let (exe, prefix_args, acl_error) =
-            resolve_windows_executable(program, cwd, initial_profile, policy.allow_network)?;
+            resolve_windows_executable(program, cwd, lease.as_ref())?;
         let effective_unsafe = if let Some(reason) = acl_error {
             let needs_ac = (policy.require_network_isolation && !policy.allow_network)
                 || policy.require_filesystem_isolation;
@@ -3106,6 +3671,10 @@ mod win_impl {
                     status_desc: reason.clone(),
                     stdout: String::new(),
                     stderr: reason.clone(),
+                    stdout_truncated: false,
+                    stderr_truncated: false,
+                    stdout_total_bytes: 0,
+                    stderr_total_bytes: 0,
                     telemetry: SandboxTelemetry {
                         backend: SandboxBackend::WindowsJobObject.as_str().to_string(),
                         enforced: false,
@@ -3120,6 +3689,7 @@ mod win_impl {
                 });
             }
             use_app_container = false;
+            lease = None;
             true
         } else {
             unsafe_unsandboxed
@@ -3139,27 +3709,19 @@ mod win_impl {
             None
         };
 
-        let effective_cwd = cwd
-            .canonicalize()
-            .map_or_else(|_| cwd.to_path_buf(), |p| strip_verbatim_prefix(&p));
-
-        let profile = if use_app_container {
-            let p = initial_profile.expect("profile initialized");
+        if let Some(ref active_lease) = lease {
             grant_app_container_paths(
-                p,
-                policy.allow_network,
+                active_lease,
                 &exe,
                 program,
                 &effective_cwd,
                 &policy.extra_read_paths,
             );
             if effective_cwd != cwd {
-                let _ = p.ensure_path_access(cwd, AppContainerAccess::ReadWriteExecute);
+                let _ =
+                    active_lease.ensure_path_access(cwd, AppContainerAccess::ReadWriteExecute);
             }
-            Some(p)
-        } else {
-            None
-        };
+        }
 
         let (out_read, out_write) = anonymous_pipe()?;
         let (err_read, err_write) = anonymous_pipe()?;
@@ -3179,8 +3741,8 @@ mod win_impl {
             launch.stdin(null_in);
         }
         launch.stdout(&out_write).stderr(&err_write);
-        if let Some(p) = profile {
-            launch.app_container(p);
+        if let Some(ref active_lease) = lease {
+            launch.app_container(active_lease.profile());
         }
 
         let proc = if let Some(ref j) = job {
@@ -3188,35 +3750,18 @@ mod win_impl {
         } else {
             launch.spawn()?
         };
+        drop(launch);
 
         drop(out_write);
         drop(err_write);
         drop(stdin_read_pipe);
         drop(null_in);
 
-        let in_handle = if let (Some(bytes), Some(in_w)) = (stdin_bytes, stdin_write_pipe) {
-            let owned = bytes.to_vec();
-            Some(thread::spawn(move || {
-                let mut file = File::from(in_w);
-                let _ = file.write_all(&owned);
-                let _ = file.flush();
-            }))
-        } else {
-            None
-        };
-
-        let out_handle = thread::spawn(move || {
-            let mut file = File::from(out_read);
-            let mut buf = Vec::new();
-            let _ = file.read_to_end(&mut buf);
-            String::from_utf8_lossy(&buf).to_string()
-        });
-        let err_handle = thread::spawn(move || {
-            let mut file = File::from(err_read);
-            let mut buf = Vec::new();
-            let _ = file.read_to_end(&mut buf);
-            String::from_utf8_lossy(&buf).to_string()
-        });
+        let in_writer = stdin_bytes
+            .zip(stdin_write_pipe)
+            .map(|(bytes, in_w)| BoundedStdinWriter::spawn(File::from(in_w), bytes.to_vec()));
+        let out_reader = BoundedPipeReader::spawn(File::from(out_read), policy.max_output_bytes);
+        let err_reader = BoundedPipeReader::spawn(File::from(err_read), policy.max_output_bytes);
 
         let start = Instant::now();
         let outcome = proc.wait(Some(policy.timeout))?;
@@ -3236,13 +3781,20 @@ mod win_impl {
             }
             code
         };
+        drop(proc);
         drop(job);
+        drop(lease);
 
-        if let Some(h) = in_handle {
-            let _ = h.join();
+        if let Some(writer) = in_writer {
+            writer.finish(STDIN_JOIN_TIMEOUT);
         }
-        let stdout = out_handle.join().unwrap_or_default();
-        let stderr = err_handle.join().unwrap_or_default();
+        let drain_timeout = if timed_out {
+            PIPE_DRAIN_AFTER_KILL_TIMEOUT
+        } else {
+            PIPE_DRAIN_AFTER_EXIT_TIMEOUT
+        };
+        let out_cap = out_reader.finish(drain_timeout);
+        let err_cap = err_reader.finish(drain_timeout);
 
         let backend = if use_app_container {
             SandboxBackend::WindowsAppContainerJob
@@ -3262,7 +3814,11 @@ mod win_impl {
             unsafe_unsandboxed: effective_unsafe,
             violations: Vec::new(),
             detail: if effective_unsafe {
-                Some("Running with --unsafe-unsandboxed-witnesses fallback".to_string())
+                Some(
+                    "UNTRUSTED/UNVERIFIED: running with --unsafe-unsandboxed-witnesses fallback \
+                     because AppContainer isolation is unavailable"
+                        .to_string(),
+                )
             } else {
                 None
             },
@@ -3278,8 +3834,12 @@ mod win_impl {
                     policy.timeout.as_millis(),
                     start.elapsed().as_millis()
                 ),
-                stdout,
-                stderr,
+                stdout: out_cap.text,
+                stderr: err_cap.text,
+                stdout_truncated: out_cap.truncated,
+                stderr_truncated: err_cap.truncated,
+                stdout_total_bytes: out_cap.total_bytes,
+                stderr_total_bytes: err_cap.total_bytes,
                 telemetry,
             });
         }
@@ -3294,8 +3854,12 @@ mod win_impl {
             exit_code,
             timed_out: false,
             status_desc,
-            stdout,
-            stderr,
+            stdout: out_cap.text,
+            stderr: err_cap.text,
+            stdout_truncated: out_cap.truncated,
+            stderr_truncated: err_cap.truncated,
+            stdout_total_bytes: out_cap.total_bytes,
+            stderr_total_bytes: err_cap.total_bytes,
             telemetry,
         })
     }
@@ -3379,5 +3943,94 @@ mod tests {
             safe_toolchain_root(&nvm_node, Some(&home)),
             Some(home.join(".nvm/versions/node"))
         );
+    }
+
+    #[test]
+    fn linux_inner_command_applies_prlimit_ulimit_or_passthrough_accurately() {
+        let policy = SandboxPolicy::for_timeout(Duration::from_secs(7))
+            .with_max_memory_bytes(128 * 1024 * 1024)
+            .with_max_processes(64)
+            .with_max_cpu_secs(15);
+
+        let prlimit_cmd = build_linux_inner_command(
+            LinuxResourceLimiter::Prlimit,
+            "python3",
+            &["-c", "print(1)"],
+            &policy,
+            false,
+        );
+        assert_eq!(prlimit_cmd[0], "prlimit");
+        assert!(prlimit_cmd.iter().any(|a| a.starts_with("--data=")));
+        assert!(prlimit_cmd.iter().any(|a| a.starts_with("--as=")));
+        assert!(prlimit_cmd.iter().any(|a| a.starts_with("--nproc=")));
+        assert!(prlimit_cmd.iter().any(|a| a.starts_with("--cpu=")));
+        assert_eq!(&prlimit_cmd[prlimit_cmd.len() - 3..], ["python3", "-c", "print(1)"]);
+
+        let ulimit_cmd = build_linux_inner_command(
+            LinuxResourceLimiter::Ulimit,
+            "python3",
+            &["-c", "print(1)"],
+            &policy,
+            false,
+        );
+        assert_eq!(ulimit_cmd[0], "/bin/sh");
+        assert_eq!(ulimit_cmd[1], "-c");
+        assert!(ulimit_cmd[2].contains("ulimit -d "));
+        assert!(ulimit_cmd[2].contains("ulimit -v "));
+        assert!(ulimit_cmd[2].contains("ulimit -t "));
+        assert!(ulimit_cmd[2].contains("ulimit -u "));
+        assert!(ulimit_cmd[2].contains("ulimit -p "));
+        assert!(ulimit_cmd[2].contains("exec \"$@\""));
+        assert_eq!(&ulimit_cmd[3..], ["--", "python3", "-c", "print(1)"]);
+
+        let none_cmd = build_linux_inner_command(
+            LinuxResourceLimiter::None,
+            "python3",
+            &["-c", "print(1)"],
+            &policy,
+            false,
+        );
+        assert_eq!(none_cmd, vec!["python3", "-c", "print(1)"]);
+    }
+
+    #[test]
+    fn windows_workspace_profile_name_is_scoped_per_workspace_and_network_mode() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+
+        let nonet_a1 = windows_workspace_profile_name(dir_a.path(), false);
+        let nonet_a2 = windows_workspace_profile_name(dir_a.path(), false);
+        let net_a = windows_workspace_profile_name(dir_a.path(), true);
+        let nonet_b = windows_workspace_profile_name(dir_b.path(), false);
+
+        assert_eq!(nonet_a1, nonet_a2);
+        assert_ne!(nonet_a1, nonet_b, "distinct workspaces must use distinct AppContainer SIDs");
+        assert_ne!(nonet_a1, net_a, "network and non-network profiles must use distinct SIDs");
+        for name in [&nonet_a1, &net_a, &nonet_b] {
+            let utf16_len = name.encode_utf16().count();
+            assert!(
+                (1..=64).contains(&utf16_len),
+                "AppContainer profile name exceeds 64 UTF-16 code units: {name} ({utf16_len})"
+            );
+            assert!(name.starts_with("ket.ws.v2."));
+        }
+    }
+
+    #[test]
+    fn bounded_pipe_reader_caps_buffer_and_drains_excess_bytes() {
+        let payload = vec![b'A'; 512 * 1024];
+        let cursor = std::io::Cursor::new(payload.clone());
+        let reader = BoundedPipeReader::spawn(cursor, 16 * 1024);
+        let out = reader.finish(Duration::from_secs(2));
+        assert!(out.truncated);
+        assert_eq!(out.text.len(), 16 * 1024);
+        assert_eq!(out.total_bytes, payload.len() as u64);
+
+        let small = std::io::Cursor::new(b"hello world".to_vec());
+        let small_reader = BoundedPipeReader::spawn(small, 16 * 1024);
+        let small_out = small_reader.finish(Duration::from_secs(2));
+        assert!(!small_out.truncated);
+        assert_eq!(small_out.text, "hello world");
+        assert_eq!(small_out.total_bytes, 11);
     }
 }

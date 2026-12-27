@@ -60,8 +60,8 @@ pub use sandbox::{
     unsafe_unsandboxed_env_enabled, SandboxBackend, SandboxCapabilities, SandboxPolicy,
     SandboxSpawnError, SandboxedChild, WitnessExecOutput, DEFAULT_CARGO_TIMEOUT,
     DEFAULT_COMPILER_MEMORY_BYTES, DEFAULT_COMPILER_TIMEOUT, DEFAULT_MAX_MEMORY_BYTES,
-    DEFAULT_MAX_PROCESSES, DEFAULT_WITNESS_TIMEOUT, DEFAULT_WORKER_REQUEST_TIMEOUT,
-    UNSAFE_UNSANDBOXED_ENV,
+    DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_PROCESSES, DEFAULT_WITNESS_TIMEOUT,
+    DEFAULT_WORKER_REQUEST_TIMEOUT, UNSAFE_UNSANDBOXED_ENV,
 };
 pub use verification::validate_project_dep_dir;
 pub use svelte::SvelteLanguageAdapter;

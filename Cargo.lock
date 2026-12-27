@@ -1176,6 +1176,7 @@ dependencies = [
  "ignore",
  "junction",
  "ket-core",
+ "nix",
  "oxc_allocator",
  "oxc_ast",
  "oxc_parser",

@@ -355,31 +355,36 @@ fn wait_until(mut condition: impl FnMut() -> bool) {
 #[test]
 fn asynchronous_rollback_preserves_concurrent_land_and_audit_after_restart() {
     let (_dir, root) = project_dir();
-    let gate = tempfile::tempdir().unwrap();
     let root = root.as_path();
+    let gate = root.join("node_modules");
+    fs::create_dir_all(&gate).unwrap();
     fs::write(root.join("a.py"), "def price():\n    return 1\n").unwrap();
     fs::write(root.join("b.py"), "def tax():\n    return 1\n").unwrap();
     let probe = r"from pathlib import Path
-import sys,time
-p = Path(sys.argv[1])
-(p/'started').touch()
-while not (p/'continue').exists(): time.sleep(.02)
+import time
+while not Path('node_modules/continue').exists(): time.sleep(.02)
 from a import price
 assert price() == 1";
     setup(
         root,
-        json!({"probes":[["python","-c",probe,gate.path()]],"timeoutSeconds":45}),
+        json!({"probes":[["python","-c",probe]],"timeoutSeconds":45}),
     );
     fs::write(root.join("a.py"), "def price():\n    return 0\n").unwrap();
     ket(root, &["land", "--unsafe-unsandboxed-witnesses"]);
-    wait_until(|| gate.path().join("started").exists());
+    wait_until(|| {
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(root.join(".ket/probes.lock"))
+            .is_ok_and(|f| matches!(f.try_lock(), Err(fs::TryLockError::WouldBlock)))
+    });
     let mut observer = open(root);
     let old = observer.finality.clone();
     assert_eq!(old.records["p_1_alice"].state, FinalityState::Tentative);
     fs::write(root.join("b.py"), "def tax():\n    return 2\n").unwrap();
     ket(root, &["land", "--unsafe-unsandboxed-witnesses"]);
     let before = fs::read(root.join(".ket/log.jsonl")).unwrap();
-    fs::write(gate.path().join("continue"), "").unwrap();
+    fs::write(gate.join("continue"), "").unwrap();
     wait_until(|| {
         let status = observer.call_tool("ket_status", &json!({})).unwrap();
         status["finality"]["p_2_alice"]["state"] == "settled"

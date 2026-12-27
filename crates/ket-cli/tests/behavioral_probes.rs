@@ -74,8 +74,9 @@ fn wait_until(mut condition: impl FnMut() -> bool) {
 #[test]
 fn behavioral_probe_rollback_preserves_concurrent_patch_surfaces_counterexample_and_pins_layer1() {
     let (_dir, root) = project_dir();
-    let gate = tempfile::tempdir().unwrap();
     let root = root.as_path();
+    let gate = root.join("node_modules");
+    fs::create_dir_all(&gate).unwrap();
 
     fs::write(
         root.join("refund.py"),
@@ -100,9 +101,7 @@ from pathlib import Path
 assert "KET_TEST_SECRET" not in os.environ
 assert os.environ.get("KET_PROBE_ID") == "refund-fsm"
 assert os.environ.get("KET_PROBE_SEED") == "42"
-gate = Path(sys.argv[1])
-(gate / "started").touch()
-while not (gate / "continue").exists():
+while not Path("node_modules/continue").exists():
     time.sleep(0.02)
 from refund import compute_refund
 out = compute_refund(100, 150)
@@ -133,7 +132,7 @@ print(json.dumps({"passed": True}))
                 {
                     "id": "refund-fsm",
                     "kind": "quint",
-                    "command": [python_bin(), "-c", probe_script, gate.path()],
+                    "command": [python_bin(), "-c", probe_script],
                     "timeoutMs": 30000,
                     "seed": 42,
                     "maxSteps": 10,
@@ -152,7 +151,13 @@ print(json.dumps({"passed": True}))
     .unwrap();
     ket(root, &["land", "--unsafe-unsandboxed-witnesses"]);
 
-    wait_until(|| gate.path().join("started").exists());
+    wait_until(|| {
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(root.join(".ket/probes.lock"))
+            .is_ok_and(|f| matches!(f.try_lock(), Err(fs::TryLockError::WouldBlock)))
+    });
     let mut observer = open(root);
     let before_finality = observer.finality.clone();
     assert_eq!(
@@ -167,7 +172,7 @@ print(json.dumps({"passed": True}))
     .unwrap();
     ket(root, &["land", "--unsafe-unsandboxed-witnesses"]);
 
-    fs::write(gate.path().join("continue"), "").unwrap();
+    fs::write(gate.join("continue"), "").unwrap();
 
     wait_until(|| {
         let status = observer.call_tool("ket_status", &json!({})).unwrap();
