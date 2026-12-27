@@ -395,12 +395,18 @@ if res < 0:
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
+    let dev_env = &ws_for_sig.envs.environments["dev"];
     let promote_sig = ket_daemon::sign_rpc_action(
         "ket_promote",
         &ws_for_sig.workspace_id(),
         &ws_for_sig.repo.frontier_id(),
         &alice_key,
-        &json!({"fromEnv": "dev", "toEnv": "prod"}),
+        &json!({
+            "fromEnv": "dev",
+            "toEnv": "prod",
+            "baseFrontier": dev_env.frontier_label(),
+            "patchIdsDigest": ket_core::preview_patch_ids_digest(&dev_env.patch_ids),
+        }),
         &promote_nonce,
         promote_ts,
     )

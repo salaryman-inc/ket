@@ -201,15 +201,16 @@ fn build_ui_state(
 
     let mut actor_ids: BTreeSet<&String> = ws.keys.keys.keys().collect();
     actor_ids.extend(ws.policies.keys());
+    actor_ids.extend(ws.access.active_certs.keys());
     let actors: Vec<Value> = actor_ids
         .into_iter()
         .map(|id| {
-            let pol = ws.policies.get(id);
+            let pol = ws.effective_actor_policy(id);
             json!({
                 "actorId": id,
                 "role": ws.actor_role(id),
                 "revoked": ws.access.revoked_actors.contains_key(id),
-                "enrolled": pol.is_some(),
+                "enrolled": ws.policies.contains_key(id),
                 "activeCertId": ws.access.active_certs.get(id),
                 "capabilities": pol.map(|p| json!({
                     "allowedNodes": p.allowed_nodes,

@@ -375,7 +375,7 @@ fn multi_tenant_push_pull_convergence_and_strict_repo_isolation() {
     remote::push_url(&ws_a1, &pay_url, Some(&pay_auth)).unwrap();
 
     let patch_id = ws_a1.log.entries.last().unwrap().patch.id.clone();
-    let pv_create = agent
+    let mut pv_create = agent
         .post(&format!("{pay_url}/previews"))
         .header("Authorization", &format!("Bearer {pay_token}"))
         .send_json(CreatePreviewRequest {
@@ -386,9 +386,22 @@ fn multi_tenant_push_pull_convergence_and_strict_repo_isolation() {
         })
         .unwrap();
     assert_eq!(pv_create.status().as_u16(), 201);
+    let created_pv: ket_core::PreviewEnvironment = pv_create.body_mut().read_json().unwrap();
+    let ws_id = ket_server::hosted_workspace_id("acme", "payments");
+    let apr_ts = unix_now();
 
     let self_sig = key_a1
-        .sign_bytes(&canonical_preview_approval_payload("promo-59", "dev-a"))
+        .sign_bytes(&canonical_preview_approval_payload(
+            &ws_id,
+            "promo-59",
+            "prod",
+            &created_pv.base_frontier,
+            &created_pv.patch_ids_digest(),
+            "dev-a",
+            None,
+            "nonce-self-59",
+            apr_ts,
+        ))
         .unwrap();
     let self_approve = agent
         .post(&format!("{pay_url}/previews/promo-59/approve"))
@@ -396,6 +409,9 @@ fn multi_tenant_push_pull_convergence_and_strict_repo_isolation() {
         .send_json(ApprovePreviewRequest {
             approver_id: "dev-a".to_string(),
             approver_signature: self_sig,
+            target_env: Some("prod".to_string()),
+            nonce: "nonce-self-59".to_string(),
+            timestamp: apr_ts,
             approver_cert: None,
             approver_cert_chain: vec![],
         })
@@ -404,8 +420,15 @@ fn multi_tenant_push_pull_convergence_and_strict_repo_isolation() {
 
     let rev_sig = reviewer_key
         .sign_bytes(&canonical_preview_approval_payload(
+            &ws_id,
             "promo-59",
+            "prod",
+            &created_pv.base_frontier,
+            &created_pv.patch_ids_digest(),
             "reviewer-bot",
+            None,
+            "nonce-rev-59",
+            apr_ts,
         ))
         .unwrap();
     let rev_approve = agent
@@ -414,6 +437,9 @@ fn multi_tenant_push_pull_convergence_and_strict_repo_isolation() {
         .send_json(ApprovePreviewRequest {
             approver_id: "reviewer-bot".to_string(),
             approver_signature: rev_sig,
+            target_env: Some("prod".to_string()),
+            nonce: "nonce-rev-59".to_string(),
+            timestamp: apr_ts,
             approver_cert: None,
             approver_cert_chain: vec![],
         })
@@ -2873,6 +2899,352 @@ fn oidc_bootstrap_config_file_registers_provider_and_mints_cert() {
     assert_eq!(resp.status().as_u16(), 200);
     let issued: OidcIssueResponse = resp.body_mut().read_json().unwrap();
     assert_eq!(issued.cert.actor_id, "gha:777:888:ci-bot");
+
+    server.stop();
+}
+
+#[test]
+fn hosted_preview_approval_enforces_author_derivation_slug_uniqueness_env_scope_crl_and_replay() {
+    let dir = tempdir().unwrap();
+    let admin = "admin-token-issue-119".to_string();
+    let cfg = KetServerConfig::local(dir.path().join("server-data"), "127.0.0.1:0", &admin).unwrap();
+    let mut server = KetServerHandle::start(cfg).unwrap();
+    let agent = http_agent();
+
+    let mut org_policy = OrgCapabilityPolicy::new("acme", CapabilityPolicy::operator_full());
+    org_policy.allowed_envs = vec!["dev".to_string(), "staging".to_string(), "prod".to_string()];
+    let org_resp = agent
+        .post(&format!("{}/v1/orgs", server.addr))
+        .header("Authorization", &format!("Bearer {admin}"))
+        .send_json(json!({
+            "orgId": "acme",
+            "displayName": "Acme Corp",
+            "policy": org_policy,
+        }))
+        .unwrap();
+    assert_eq!(org_resp.status().as_u16(), 201);
+
+    let repo_resp = agent
+        .post(&format!("{}/v1/orgs/acme/repos", server.addr))
+        .header("Authorization", &format!("Bearer {admin}"))
+        .send_json(json!({
+            "repo": "payments",
+            "policyOverride": RepoCapabilityOverride::default(),
+        }))
+        .unwrap();
+    assert_eq!(repo_resp.status().as_u16(), 201);
+
+    let token = server
+        .manager
+        .issue_tenant_token("acme", "payments", "dev-a", true)
+        .unwrap();
+    let pay_url = format!("{}/v1/repos/acme/payments", server.addr);
+    let pay_auth = RemoteAuth::bearer(token.clone());
+
+    let (_dir_a, mut ws_a, key_a) = make_ts_fixture("dev-a");
+    let reviewer = ActorKeyPair::generate("reviewer-no-cert").unwrap();
+    let revoked_rev = ActorKeyPair::generate("revoked-reviewer").unwrap();
+    ws_a.register_public_key_agent(
+        "reviewer-no-cert",
+        &reviewer.public_key_b64,
+        CapabilityPolicy::operator_enrolled(),
+    );
+    ws_a.register_public_key_agent(
+        "revoked-reviewer",
+        &revoked_rev.public_key_b64,
+        CapabilityPolicy::operator_enrolled(),
+    );
+    ws_a.persist_all().unwrap();
+    land_price_edit(&mut ws_a, &key_a, 42);
+    remote::push_url(&ws_a, &pay_url, Some(&pay_auth)).unwrap();
+    let patch_id = ws_a.log.entries.last().unwrap().patch.id.clone();
+
+    let mut create_resp = agent
+        .post(&format!("{pay_url}/previews"))
+        .header("Authorization", &format!("Bearer {token}"))
+        .send_json(CreatePreviewRequest {
+            slug: "hosted-119".to_string(),
+            author: "spoofed-non-author".to_string(),
+            base_env: "prod".to_string(),
+            patch_ids: vec![patch_id.clone()],
+        })
+        .unwrap();
+    assert_eq!(create_resp.status().as_u16(), 201);
+    let pv: ket_core::PreviewEnvironment = create_resp.body_mut().read_json().unwrap();
+    assert_eq!(pv.author, "dev-a");
+    assert_eq!(pv.authors, vec!["dev-a".to_string()]);
+
+    let duplicate = agent
+        .post(&format!("{pay_url}/previews"))
+        .header("Authorization", &format!("Bearer {token}"))
+        .send_json(CreatePreviewRequest {
+            slug: "hosted-119".to_string(),
+            author: "spoofed-2".to_string(),
+            base_env: "prod".to_string(),
+            patch_ids: vec![patch_id],
+        })
+        .unwrap();
+    assert_eq!(
+        duplicate.status().as_u16(),
+        409,
+        "hosted create_preview must reject silent slug overwrite"
+    );
+
+    let ws_id = ket_server::hosted_workspace_id("acme", "payments");
+    let now = unix_now();
+
+    let self_sig = key_a
+        .sign_bytes(&canonical_preview_approval_payload(
+            &ws_id,
+            "hosted-119",
+            "prod",
+            &pv.base_frontier,
+            &pv.patch_ids_digest(),
+            "dev-a",
+            None,
+            "nonce-self",
+            now,
+        ))
+        .unwrap();
+    let self_resp = agent
+        .post(&format!("{pay_url}/previews/hosted-119/approve"))
+        .header("Authorization", &format!("Bearer {token}"))
+        .send_json(ApprovePreviewRequest {
+            approver_id: "dev-a".to_string(),
+            approver_signature: self_sig,
+            target_env: Some("prod".to_string()),
+            nonce: "nonce-self".to_string(),
+            timestamp: now,
+            approver_cert: None,
+            approver_cert_chain: vec![],
+        })
+        .unwrap();
+    assert_eq!(
+        self_resp.status().as_u16(),
+        403,
+        "verified patch signer cannot bypass separation of duties via spoofed author"
+    );
+
+    let oidc_signer = Es256OidcSigner::generate("kid-119").unwrap();
+    let staging_bot_key = ActorKeyPair::generate("okta:staging@acme.dev").unwrap();
+    let provider = OidcProviderConfig {
+        provider_id: "okta-119".to_string(),
+        kind: OidcProviderKind::OktaSso,
+        issuer: "https://acme.okta.com/oauth2/119".to_string(),
+        audience: "ket-server-119".to_string(),
+        default_org: "acme".to_string(),
+        default_policy_ceiling: CapabilityPolicy {
+            can_approve_previews: true,
+            can_approve_envs: vec!["staging".to_string()],
+            ..CapabilityPolicy::default()
+        },
+        default_require_approval: false,
+        allowed_repos: vec!["acme/payments".to_string()],
+        allowed_repository_owner_ids: vec![],
+        repo_id_bindings: BTreeMap::new(),
+        claim_rules: vec![],
+        clock_skew_secs: 30,
+        jwks_provider: Arc::new(StaticJwksProvider::new(oidc_signer.jwks())),
+    };
+    server.manager.ca.register_provider(provider);
+
+    let id_token = oidc_signer
+        .sign_jwt(&json!({
+            "iss": "https://acme.okta.com/oauth2/119",
+            "aud": "ket-server-119",
+            "sub": "00u119",
+            "preferred_username": "staging@acme.dev",
+            "exp": now + 600,
+            "iat": now,
+        }))
+        .unwrap();
+    let mut issue_resp = agent
+        .post(&format!("{}/v1/ca/issue", server.addr))
+        .send_json(OidcIssueRequest {
+            id_token,
+            subject_public_key_b64: staging_bot_key.public_key_b64.clone(),
+            org: "acme".to_string(),
+            repo: "payments".to_string(),
+            ttl_secs: 600,
+            allowed_nodes: vec!["*".to_string()],
+            requested_scope: CertScope {
+                allowed_modules: vec!["*".to_string()],
+                allowed_envs: vec!["staging".to_string()],
+                can_approve_previews: true,
+                can_approve_envs: vec!["staging".to_string()],
+                ..CertScope::default()
+            },
+            actor_id_hint: None,
+        })
+        .unwrap();
+    assert_eq!(issue_resp.status().as_u16(), 200);
+    let issued_staging_cert: OidcIssueResponse = issue_resp.body_mut().read_json().unwrap();
+    let cert_actor = issued_staging_cert.cert.actor_id.clone();
+
+    let staging_cert_sig = staging_bot_key
+        .sign_bytes(&canonical_preview_approval_payload(
+            &ws_id,
+            "hosted-119",
+            "prod",
+            &pv.base_frontier,
+            &pv.patch_ids_digest(),
+            &cert_actor,
+            Some(&issued_staging_cert.cert.cert_id),
+            "nonce-cert-env",
+            now,
+        ))
+        .unwrap();
+    let cert_env_denied = agent
+        .post(&format!("{pay_url}/previews/hosted-119/approve"))
+        .header("Authorization", &format!("Bearer {token}"))
+        .send_json(ApprovePreviewRequest {
+            approver_id: cert_actor,
+            approver_signature: staging_cert_sig,
+            target_env: None,
+            nonce: "nonce-cert-env".to_string(),
+            timestamp: now,
+            approver_cert: Some(issued_staging_cert.cert),
+            approver_cert_chain: vec![],
+        })
+        .unwrap();
+    assert_eq!(
+        cert_env_denied.status().as_u16(),
+        403,
+        "approver_cert lacking can_approve_envs for preview.base_env must be rejected"
+    );
+
+    let revoke_resp = agent
+        .post(&format!("{}/v1/ca/revoke", server.addr))
+        .header("Authorization", &format!("Bearer {admin}"))
+        .send_json(RevokeCertRequest {
+            cert_id: "manual-revoke-119".to_string(),
+            actor_id: Some("revoked-reviewer".to_string()),
+            reason: "compromised".to_string(),
+            org: Some("acme".to_string()),
+            expires_at: None,
+            excise_history: false,
+        })
+        .unwrap();
+    assert_eq!(revoke_resp.status().as_u16(), 200);
+
+    let revoked_sig = revoked_rev
+        .sign_bytes(&canonical_preview_approval_payload(
+            &ws_id,
+            "hosted-119",
+            "prod",
+            &pv.base_frontier,
+            &pv.patch_ids_digest(),
+            "revoked-reviewer",
+            None,
+            "nonce-revoked-nocert",
+            now,
+        ))
+        .unwrap();
+    let revoked_denied = agent
+        .post(&format!("{pay_url}/previews/hosted-119/approve"))
+        .header("Authorization", &format!("Bearer {token}"))
+        .send_json(ApprovePreviewRequest {
+            approver_id: "revoked-reviewer".to_string(),
+            approver_signature: revoked_sig,
+            target_env: Some("prod".to_string()),
+            nonce: "nonce-revoked-nocert".to_string(),
+            timestamp: now,
+            approver_cert: None,
+            approver_cert_chain: vec![],
+        })
+        .unwrap();
+    assert_eq!(
+        revoked_denied.status().as_u16(),
+        401,
+        "CRL-revoked approver with approver_cert: None must be rejected"
+    );
+
+    server
+        .manager
+        .update_repo_policy(
+            "acme",
+            "payments",
+            RepoCapabilityOverride {
+                can_approve_envs: Some(vec!["staging".to_string()]),
+                ..RepoCapabilityOverride::default()
+            },
+        )
+        .unwrap();
+    let rev_sig_blocked = reviewer
+        .sign_bytes(&canonical_preview_approval_payload(
+            &ws_id,
+            "hosted-119",
+            "prod",
+            &pv.base_frontier,
+            &pv.patch_ids_digest(),
+            "reviewer-no-cert",
+            None,
+            "nonce-cap-blocked",
+            now,
+        ))
+        .unwrap();
+    let cap_blocked = agent
+        .post(&format!("{pay_url}/previews/hosted-119/approve"))
+        .header("Authorization", &format!("Bearer {token}"))
+        .send_json(ApprovePreviewRequest {
+            approver_id: "reviewer-no-cert".to_string(),
+            approver_signature: rev_sig_blocked,
+            target_env: Some("prod".to_string()),
+            nonce: "nonce-cap-blocked".to_string(),
+            timestamp: now,
+            approver_cert: None,
+            approver_cert_chain: vec![],
+        })
+        .unwrap();
+    assert_eq!(
+        cap_blocked.status().as_u16(),
+        403,
+        "approver_cert: None must enforce repo can_approve_envs ceiling"
+    );
+
+    server
+        .manager
+        .update_repo_policy("acme", "payments", RepoCapabilityOverride::default())
+        .unwrap();
+    let valid_sig = reviewer
+        .sign_bytes(&canonical_preview_approval_payload(
+            &ws_id,
+            "hosted-119",
+            "prod",
+            &pv.base_frontier,
+            &pv.patch_ids_digest(),
+            "reviewer-no-cert",
+            None,
+            "nonce-ok-119",
+            now,
+        ))
+        .unwrap();
+    let ok_req = ApprovePreviewRequest {
+        approver_id: "reviewer-no-cert".to_string(),
+        approver_signature: valid_sig,
+        target_env: Some("prod".to_string()),
+        nonce: "nonce-ok-119".to_string(),
+        timestamp: now,
+        approver_cert: None,
+        approver_cert_chain: vec![],
+    };
+    let ok_resp = agent
+        .post(&format!("{pay_url}/previews/hosted-119/approve"))
+        .header("Authorization", &format!("Bearer {token}"))
+        .send_json(&ok_req)
+        .unwrap();
+    assert_eq!(ok_resp.status().as_u16(), 200);
+
+    let replay_resp = agent
+        .post(&format!("{pay_url}/previews/hosted-119/approve"))
+        .header("Authorization", &format!("Bearer {token}"))
+        .send_json(&ok_req)
+        .unwrap();
+    assert_eq!(
+        replay_resp.status().as_u16(),
+        401,
+        "replayed preview approval nonce must be rejected"
+    );
 
     server.stop();
 }

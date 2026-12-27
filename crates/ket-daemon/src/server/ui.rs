@@ -278,6 +278,8 @@ fn prepare_preview_approve(
     prepared["slug"] = json!(slug);
     prepared["approverId"] = json!(approver);
     prepared["targetEnv"] = prepared["target"]["targetEnv"].clone();
+    prepared["baseFrontier"] = prepared["target"]["baseFrontier"].clone();
+    prepared["patchIdsDigest"] = prepared["target"]["patchIdsDigest"].clone();
     prepared["signingCommand"] = json!(signing_command(&payload_b64));
     Ok((StatusCode::OK, prepared))
 }

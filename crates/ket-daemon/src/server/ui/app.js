@@ -263,9 +263,12 @@
           : p.previewUrl
             ? '<span class="hint">Blocked invalid deployment URL</span>'
             : '<span class="hint">No deployment URL yet</span>';
-        const approved = (p.approvedBy || []).length
-          ? "Approved by: " + escapeHtml(p.approvedBy.join(", "))
-          : "Awaiting independent approval";
+        const approved = (p.approvals || []).length
+          ? "Approved by: " + escapeHtml(p.approvals.map((a) => a.approverId + " (" + a.targetEnv + ")").join(", "))
+          : (p.approvedBy || []).length
+            ? "Approved by: " + escapeHtml(p.approvedBy.join(", "))
+            : "Awaiting independent approval";
+        const pvAuthors = (p.authors && p.authors.length ? p.authors : [p.author]).join(", ");
         return (
           '<div class="preview-item">' +
           "<div>" +
@@ -273,7 +276,7 @@
           '<span class="pill ' + pillCls + '">' + escapeHtml(status) + "</span> " +
           '<span class="pill pill-muted">base ' + escapeHtml(p.baseFrontier || p.baseEnv) + "</span> " +
           '<span class="pill pill-muted">rebases: ' + escapeHtml(p.rebaseCount || 0) + "</span></div>" +
-          '<div class="hint">Author: <code>' + escapeHtml(p.author) + "</code> &bull; " + approved + " &bull; " + urlHtml + "</div>" +
+          '<div class="hint">Author: <code>' + escapeHtml(pvAuthors) + "</code> &bull; " + approved + " &bull; " + urlHtml + "</div>" +
           "</div>" +
           '<div class="btn-row">' +
           '<button class="btn btn-sm btn-primary" data-approve-slug="' + escapeHtml(p.slug) + '" type="button">Approve</button>' +

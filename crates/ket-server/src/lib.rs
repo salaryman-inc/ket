@@ -32,7 +32,7 @@ pub use storage::{
     SQL_LIKE_ESCAPE_CHAR,
 };
 pub use tenant::{
-    ApprovePreviewRequest, AttachReleaseRequest, CertPopAuth, CreatePreviewRequest,
-    IssuedTenantToken, TenantCaller, TenantError, TenantManager, UpdatePreviewDeploymentRequest,
-    DEFAULT_TENANT_TOKEN_TTL_SECS, MAX_TENANT_TOKEN_TTL_SECS,
+    hosted_workspace_id, ApprovePreviewRequest, AttachReleaseRequest, CertPopAuth,
+    CreatePreviewRequest, IssuedTenantToken, TenantCaller, TenantError, TenantManager,
+    UpdatePreviewDeploymentRequest, DEFAULT_TENANT_TOKEN_TTL_SECS, MAX_TENANT_TOKEN_TTL_SECS,
 };

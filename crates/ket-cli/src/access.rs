@@ -319,35 +319,39 @@ fn policy(ws: &mut KetWorkspaceServer, action: Policy) -> Result<(), String> {
             Some(actor)
         }
     };
+    let mut actor_ids: std::collections::BTreeSet<String> = ws.policies.keys().cloned().collect();
+    actor_ids.extend(ws.access.active_certs.keys().cloned());
     if actor
         .as_ref()
-        .is_some_and(|id| !ws.policies.contains_key(id))
+        .is_some_and(|id| ws.effective_actor_policy(id).is_none())
     {
         return Err("No active policy for actor".into());
     }
     let mut result = serde_json::Map::new();
-    for (id, p) in &ws.policies {
-        if actor.as_ref().is_none_or(|selected| selected == id) {
-            result.insert(
-                id.clone(),
-                json!({
-                    "allowedNodes": p.allowed_nodes,
-                    "allowNetworkEffects": p.allow_new_network_effect,
-                    "allowDbEffects": p.allow_new_db_effect,
-                    "requireApproval": ws.access.require_approval.contains(id),
-                    "protectedWitnesses": p.protected_witnesses,
-                    "allowProtectedWitnessEdits": p.allow_protected_witness_edits,
-                    "canApproveEffects": p.can_approve_effects,
-                    "canApproveProtectedWitnesses": p.can_approve_protected_witnesses,
-                    "canApprovePreviews": p.can_approve_previews,
-                    "canApproveEnvs": p.can_approve_envs,
-                    "canIssueCerts": p.can_issue_certs,
-                    "canLandLens": p.can_land_lens,
-                    "canSyncRemote": p.can_sync_remote,
-                    "canExciseActors": p.can_excise_actors,
-                    "canManagePolicy": p.can_manage_policy,
-                }),
-            );
+    for id in actor_ids {
+        if actor.as_ref().is_none_or(|selected| selected == &id) {
+            if let Some(p) = ws.effective_actor_policy(&id) {
+                result.insert(
+                    id.clone(),
+                    json!({
+                        "allowedNodes": p.allowed_nodes,
+                        "allowNetworkEffects": p.allow_new_network_effect,
+                        "allowDbEffects": p.allow_new_db_effect,
+                        "requireApproval": ws.access.require_approval.contains(&id),
+                        "protectedWitnesses": p.protected_witnesses,
+                        "allowProtectedWitnessEdits": p.allow_protected_witness_edits,
+                        "canApproveEffects": p.can_approve_effects,
+                        "canApproveProtectedWitnesses": p.can_approve_protected_witnesses,
+                        "canApprovePreviews": p.can_approve_previews,
+                        "canApproveEnvs": p.can_approve_envs,
+                        "canIssueCerts": p.can_issue_certs,
+                        "canLandLens": p.can_land_lens,
+                        "canSyncRemote": p.can_sync_remote,
+                        "canExciseActors": p.can_excise_actors,
+                        "canManagePolicy": p.can_manage_policy,
+                    }),
+                );
+            }
         }
     }
     println!("{}", json!(result));

@@ -4,6 +4,7 @@ use crate::types::{
     CausalConflict, CausalPatch, FrontierId, PatchId, StructuralConflict, SuperpositionNode,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha512};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,16 +65,46 @@ impl EnvironmentState {
     }
 }
 
+/// Compute a canonical SHA-512 digest over a preview's ordered `patch_ids`.
+pub fn preview_patch_ids_digest(patch_ids: &[PatchId]) -> String {
+    let mut h = Sha512::new();
+    h.update(b"ket-preview-patches-v1:");
+    let encoded = serde_json::to_vec(patch_ids).unwrap_or_default();
+    h.update(&encoded);
+    hex::encode(h.finalize())
+}
+
+/// Cryptographically bound approval record attached to a [`PreviewEnvironment`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewApprovalRecord {
+    pub workspace_id: String,
+    pub slug: String,
+    pub target_env: String,
+    pub base_frontier: FrontierId,
+    pub patch_ids_digest: String,
+    pub approver_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_id: Option<String>,
+    pub nonce: String,
+    pub timestamp: u64,
+    pub signature: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreviewEnvironment {
     pub slug: String,
     pub author: String,
+    #[serde(default)]
+    pub authors: Vec<String>,
     pub base_env: String,
     pub base_frontier: FrontierId,
     pub patch_ids: Vec<PatchId>,
     pub rebase_count: u32,
     pub approved_by: Vec<String>,
+    #[serde(default)]
+    pub approvals: Vec<PreviewApprovalRecord>,
     pub deploy_status: PreviewDeployStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview_url: Option<String>,
@@ -89,6 +120,57 @@ pub struct PreviewEnvironment {
     pub deploy_delivery_id: Option<String>,
     pub clean: bool,
     pub conflict_count: usize,
+}
+
+impl PreviewEnvironment {
+    /// Return the canonical SHA-512 digest of this preview's ordered patch list.
+    pub fn patch_ids_digest(&self) -> String {
+        preview_patch_ids_digest(&self.patch_ids)
+    }
+
+    /// Return the deduplicated set of all authors associated with this preview.
+    pub fn all_authors(&self) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        for author in &self.authors {
+            if !author.is_empty() {
+                out.insert(author.clone());
+            }
+        }
+        if !self.author.is_empty() {
+            out.insert(self.author.clone());
+        }
+        out
+    }
+
+    /// Clear all stored preview approvals (e.g. after rebase or patch excision).
+    pub fn clear_approvals(&mut self) {
+        self.approved_by.clear();
+        self.approvals.clear();
+    }
+
+    /// Remove all approvals authored by `actor_id` (e.g. on actor revocation).
+    pub fn remove_approvals_for(&mut self, actor_id: &str) {
+        self.approved_by.retain(|actor| actor != actor_id);
+        self.approvals.retain(|rec| rec.approver_id != actor_id);
+    }
+
+    /// Check whether this preview has an approval valid for promoting to `to_env`.
+    pub fn has_approval_for(&self, to_env: &str) -> bool {
+        let authors = self.all_authors();
+        if !self.approvals.is_empty() {
+            let digest = self.patch_ids_digest();
+            return self.approvals.iter().any(|rec| {
+                rec.slug == self.slug
+                    && rec.target_env == to_env
+                    && rec.base_frontier == self.base_frontier
+                    && rec.patch_ids_digest == digest
+                    && !authors.contains(&rec.approver_id)
+            });
+        }
+        self.approved_by
+            .iter()
+            .any(|approver| !authors.contains(approver))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -351,6 +433,26 @@ impl EnvironmentManager {
         Ok(graph)
     }
 
+    fn derive_authors_from_catalog(&self, patch_ids: &[PatchId], fallback: &str) -> Vec<String> {
+        let mut derived = BTreeSet::new();
+        for pid in patch_ids {
+            if let Some(patch) = self.patch_catalog.get(pid) {
+                if !patch.author.is_empty() {
+                    derived.insert(patch.author.clone());
+                }
+                if let Some(ref principal) = patch.principal {
+                    if !principal.actor_id.is_empty() {
+                        derived.insert(principal.actor_id.clone());
+                    }
+                }
+            }
+        }
+        if derived.is_empty() && !fallback.is_empty() {
+            derived.insert(fallback.to_string());
+        }
+        derived.into_iter().collect()
+    }
+
     pub fn create_preview(
         &mut self,
         slug: &str,
@@ -358,6 +460,24 @@ impl EnvironmentManager {
         base_env: &str,
         patch_ids: Vec<PatchId>,
     ) -> Result<PreviewEnvironment, String> {
+        let authors = self.derive_authors_from_catalog(&patch_ids, author);
+        self.create_preview_with_authors(slug, authors, base_env, patch_ids)
+    }
+
+    /// Create a new preview environment with explicitly verified authors, rejecting duplicate slugs.
+    pub fn create_preview_with_authors(
+        &mut self,
+        slug: &str,
+        authors: Vec<String>,
+        base_env: &str,
+        patch_ids: Vec<PatchId>,
+    ) -> Result<PreviewEnvironment, String> {
+        if slug.trim().is_empty() {
+            return Err("Preview slug cannot be empty".into());
+        }
+        if self.previews.contains_key(slug) {
+            return Err(format!("Preview {slug} already exists"));
+        }
         let env = self
             .environments
             .get(base_env)
@@ -376,14 +496,24 @@ impl EnvironmentManager {
             + res.superpositions.len()
             + res.causal_conflicts.len();
 
+        let normalized_authors: Vec<String> = authors
+            .into_iter()
+            .filter(|a| !a.trim().is_empty())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let primary_author = normalized_authors.first().cloned().unwrap_or_default();
+
         let pv = PreviewEnvironment {
             slug: slug.to_string(),
-            author: author.to_string(),
+            author: primary_author,
+            authors: normalized_authors,
             base_env: base_env.to_string(),
             base_frontier: env.frontier_label(),
             patch_ids: patch_ids.clone(),
             rebase_count: 0,
             approved_by: vec![],
+            approvals: vec![],
             deploy_status: PreviewDeployStatus::Pending,
             preview_url: None,
             deploy_message: None,
@@ -414,6 +544,18 @@ impl EnvironmentManager {
         &mut self,
         slug: &str,
         author: &str,
+        source_slugs: &[String],
+        base_env_override: Option<&str>,
+    ) -> Result<ComposedPreviewResult, String> {
+        self.compose_previews_with_authors(slug, None, author, source_slugs, base_env_override)
+    }
+
+    /// Algebraically combine two or more previews with optional explicitly verified authors.
+    pub fn compose_previews_with_authors(
+        &mut self,
+        slug: &str,
+        verified_authors: Option<Vec<String>>,
+        fallback_author: &str,
         source_slugs: &[String],
         base_env_override: Option<&str>,
     ) -> Result<ComposedPreviewResult, String> {
@@ -480,14 +622,38 @@ impl EnvironmentManager {
             + res.superpositions.len()
             + res.causal_conflicts.len();
 
+        let derived_authors: Vec<String> = if let Some(explicit) = verified_authors {
+            explicit
+                .into_iter()
+                .filter(|a| !a.trim().is_empty())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect()
+        } else {
+            let mut set: BTreeSet<String> = self
+                .derive_authors_from_catalog(&combined_ids, "")
+                .into_iter()
+                .collect();
+            for pv in &sources {
+                set.extend(pv.all_authors());
+            }
+            if set.is_empty() && !fallback_author.is_empty() {
+                set.insert(fallback_author.to_string());
+            }
+            set.into_iter().collect()
+        };
+        let primary_author = derived_authors.first().cloned().unwrap_or_default();
+
         let pv = PreviewEnvironment {
             slug: slug.to_string(),
-            author: author.to_string(),
+            author: primary_author,
+            authors: derived_authors,
             base_env: base_env_name,
             base_frontier: env.frontier_label(),
             patch_ids: combined_ids.clone(),
             rebase_count: 0,
             approved_by: vec![],
+            approvals: vec![],
             deploy_status: PreviewDeployStatus::Pending,
             preview_url: None,
             deploy_message: None,
@@ -538,7 +704,7 @@ impl EnvironmentManager {
                 pv.conflict_count
             ));
         }
-        if target.require_approval && pv.approved_by.is_empty() {
+        if target.require_approval && !pv.has_approval_for(to_env) {
             return Err(format!(
                 "Promotion to {to_env} requires approval on preview:{slug}"
             ));
@@ -606,7 +772,7 @@ impl EnvironmentManager {
             .previews
             .get_mut(slug)
             .ok_or_else(|| format!("Unknown preview: {slug}"))?;
-        if pv.author == approver_id {
+        if pv.all_authors().contains(approver_id) {
             return Err(format!(
                 "Preview author {approver_id} cannot self-approve preview:{slug}"
             ));
@@ -614,6 +780,52 @@ impl EnvironmentManager {
         if !pv.approved_by.contains(&approver_id.to_string()) {
             pv.approved_by.push(approver_id.to_string());
         }
+        Ok(pv.clone())
+    }
+
+    /// Record a cryptographically verified structured approval bound to this preview's
+    /// workspace, slug, target environment, base frontier, and patch set digest.
+    pub fn record_preview_approval(
+        &mut self,
+        slug: &str,
+        record: PreviewApprovalRecord,
+    ) -> Result<PreviewEnvironment, String> {
+        if !self.environments.contains_key(&record.target_env) {
+            return Err(format!("Unknown target environment: {}", record.target_env));
+        }
+        let pv = self
+            .previews
+            .get_mut(slug)
+            .ok_or_else(|| format!("Unknown preview: {slug}"))?;
+        if record.slug != pv.slug {
+            return Err(format!(
+                "Approval slug mismatch: expected '{}', got '{}'",
+                pv.slug, record.slug
+            ));
+        }
+        if record.base_frontier != pv.base_frontier {
+            return Err(format!(
+                "Approval baseFrontier mismatch: expected '{}', got '{}'",
+                pv.base_frontier, record.base_frontier
+            ));
+        }
+        let expected_digest = pv.patch_ids_digest();
+        if record.patch_ids_digest != expected_digest {
+            return Err("Approval patchIdsDigest does not match current preview patches".into());
+        }
+        if pv.all_authors().contains(&record.approver_id) {
+            return Err(format!(
+                "Preview author {} cannot self-approve preview:{slug}",
+                record.approver_id
+            ));
+        }
+        pv.approvals.retain(|existing| {
+            !(existing.approver_id == record.approver_id && existing.target_env == record.target_env)
+        });
+        if !pv.approved_by.contains(&record.approver_id) {
+            pv.approved_by.push(record.approver_id.clone());
+        }
+        pv.approvals.push(record);
         Ok(pv.clone())
     }
 
@@ -640,7 +852,7 @@ impl EnvironmentManager {
                 pv.conflict_count
             ));
         }
-        if target.require_approval && pv.approved_by.is_empty() {
+        if target.require_approval && !pv.has_approval_for(to_env) {
             return Err(format!(
                 "Promotion to {to_env} requires approval on preview:{slug}"
             ));
@@ -746,6 +958,7 @@ impl EnvironmentManager {
             if let Some(entry) = self.previews.get_mut(&slug) {
                 entry.base_frontier = base_env.frontier_label();
                 entry.rebase_count += 1;
+                entry.clear_approvals();
                 entry.clean = conflicts == 0;
                 entry.conflict_count = conflicts;
                 entry.deploy_status = PreviewDeployStatus::Pending;
@@ -774,8 +987,47 @@ impl EnvironmentManager {
                 env.frontier_index += 1;
             }
         }
-        for pv in self.previews.values_mut() {
+        let mut modified_slugs = Vec::new();
+        for (slug, pv) in &mut self.previews {
+            let before = pv.patch_ids.len();
             pv.patch_ids.retain(|pid| !excised.contains(pid));
+            if pv.patch_ids.len() != before {
+                pv.clear_approvals();
+                pv.deploy_status = PreviewDeployStatus::Pending;
+                modified_slugs.push(slug.clone());
+            }
+        }
+        for slug in modified_slugs {
+            if let Some(pv) = self.previews.get(&slug).cloned() {
+                if let Some(base_env) = self.environments.get(&pv.base_env).cloned() {
+                    if let Ok(base_env_graph) = self.materialize_graph(&base_env.patch_ids) {
+                        let base_set: BTreeSet<&str> =
+                            base_env.patch_ids.iter().map(String::as_str).collect();
+                        let preview_patches: Vec<CausalPatch> = pv
+                            .patch_ids
+                            .iter()
+                            .filter(|id| !base_set.contains(id.as_str()))
+                            .filter_map(|id| self.patch_catalog.get(id).cloned())
+                            .collect();
+                        let res = apply_patch_set(&base_env_graph, &preview_patches);
+                        let conflicts = res.structural_conflicts.len()
+                            + res.superpositions.len()
+                            + res.causal_conflicts.len();
+                        let updated_authors = self.derive_authors_from_catalog(
+                            &pv.patch_ids,
+                            &pv.author,
+                        );
+                        if let Some(entry) = self.previews.get_mut(&slug) {
+                            entry.authors = updated_authors;
+                            if let Some(first) = entry.authors.first() {
+                                entry.author.clone_from(first);
+                            }
+                            entry.clean = conflicts == 0;
+                            entry.conflict_count = conflicts;
+                        }
+                    }
+                }
+            }
         }
         self.refresh_all_previews();
     }

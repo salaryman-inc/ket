@@ -3,8 +3,8 @@ use base64::Engine;
 use ket_core::{CausalPatch, LandingAuthorization};
 use ket_crypto::{sign_landing_approval, sign_patch, ActorKeyPair, CapabilityPolicy};
 use ket_daemon::{
-    canonical_rpc_action_payload, generate_action_nonce, sign_read_args, KetHttpDaemon,
-    KetWorkspaceServer, McpProfile,
+    canonical_preview_approval_payload, canonical_rpc_action_payload, generate_action_nonce,
+    sign_read_args, KetHttpDaemon, KetWorkspaceServer, McpProfile,
 };
 use serde_json::{json, Value};
 use std::fs;
@@ -653,12 +653,14 @@ fn end_to_end_signed_prod_preview_approval_effect_cosign_and_excision_by_authori
         .unwrap();
     assert_eq!(
         apr_payload,
-        canonical_rpc_action_payload(
-            "ket_preview_approve",
+        canonical_preview_approval_payload(
             prep_apr["workspaceId"].as_str().unwrap(),
-            prep_apr["frontier"].as_str().unwrap(),
+            "checkout-v2",
+            "prod",
+            prep_apr["baseFrontier"].as_str().unwrap(),
+            prep_apr["patchIdsDigest"].as_str().unwrap(),
             "release-agent",
-            &json!({ "slug": "checkout-v2", "targetEnv": "prod" }),
+            None,
             prep_apr["nonce"].as_str().unwrap(),
             prep_apr["timestamp"].as_u64().unwrap(),
         )
@@ -1042,5 +1044,163 @@ fn preview_url_rejects_xss_schemes_across_rpc_and_webhook_and_accepts_http_https
     assert_eq!(
         ok_wh_body["preview"]["previewUrl"],
         "https://xss-check.preview.example.test/app"
+    );
+}
+
+#[test]
+fn web_ui_preview_approval_binds_target_env_and_prevents_staging_to_prod_promotion() {
+    let (_dir, mut ws) = oxc_workspace();
+    ws.set_env_require_approval("prod", true).unwrap();
+
+    let coder = ActorKeyPair::generate("coder-ui").unwrap();
+    ws.register_public_key_agent("coder-ui", &coder.public_key_b64, CapabilityPolicy::default());
+
+    let staging_approver = ActorKeyPair::generate("staging-approver").unwrap();
+    ws.register_public_key_agent(
+        "staging-approver",
+        &staging_approver.public_key_b64,
+        CapabilityPolicy {
+            can_approve_previews: true,
+            can_approve_envs: vec!["staging".to_string()],
+            ..CapabilityPolicy::default()
+        },
+    );
+
+    let prod_promoter = ActorKeyPair::generate("prod-promoter").unwrap();
+    ws.register_public_key_agent(
+        "prod-promoter",
+        &prod_promoter.public_key_b64,
+        CapabilityPolicy {
+            can_approve_previews: true,
+            can_approve_envs: vec!["prod".to_string(), "staging".to_string()],
+            ..CapabilityPolicy::default()
+        },
+    );
+
+    let daemon = KetHttpDaemon::start(Arc::new(Mutex::new(ws)), 0).unwrap();
+
+    let prep_edit = rpc_call(
+        &daemon,
+        "ket_land",
+        &json!({
+            "actorId": "coder-ui",
+            "symbol": "f",
+            "module": "m",
+            "code": "export function f(): number { return 12; }",
+            "prepareOnly": true,
+        }),
+    );
+    let mut patch: CausalPatch =
+        serde_json::from_value(prep_edit["unsignedPatch"].clone()).unwrap();
+    let edit_sig = sign_patch(&mut patch, &coder).unwrap();
+    let landed = rpc_call(
+        &daemon,
+        "ket_land",
+        &json!({
+            "actorId": "coder-ui",
+            "symbol": "f",
+            "module": "m",
+            "code": "export function f(): number { return 12; }",
+            "prepareOnly": false,
+            "clientSignature": edit_sig,
+        }),
+    );
+    assert_eq!(landed["ok"], true, "{landed}");
+    let pid = landed["patchId"].as_str().unwrap().to_string();
+
+    let pv = signed_rpc_call(
+        &daemon,
+        "ket_preview_create",
+        json!({
+            "slug": "env-bound-ui",
+            "actorId": "coder-ui",
+            "baseEnv": "prod",
+            "patchIds": [pid],
+        }),
+        &coder,
+    );
+    assert_eq!(pv["ok"], true, "{pv}");
+
+    let (prep_staging_code, prep_staging) = ui_post(
+        &daemon,
+        "/api/ui/prepare-approve",
+        &json!({
+            "kind": "preview_approve",
+            "slug": "env-bound-ui",
+            "approverId": "staging-approver",
+            "targetEnv": "staging",
+        }),
+    );
+    assert_eq!(prep_staging_code, 200, "{prep_staging}");
+    assert_eq!(prep_staging["targetEnv"], "staging");
+
+    let staging_payload = B64
+        .decode(prep_staging["canonicalPayloadB64"].as_str().unwrap())
+        .unwrap();
+    let staging_sig = staging_approver.sign_bytes(&staging_payload).unwrap();
+
+    let (wrong_env_submit, _) = ui_post(
+        &daemon,
+        "/api/ui/submit-signed",
+        &json!({
+            "kind": "preview_approve",
+            "slug": "env-bound-ui",
+            "approverId": "staging-approver",
+            "approverSignature": staging_sig,
+            "targetEnv": "prod",
+            "nonce": prep_staging["nonce"],
+            "timestamp": prep_staging["timestamp"],
+        }),
+    );
+    assert_eq!(wrong_env_submit, 403);
+
+    let (ok_staging_submit, ok_staging_body) = ui_post(
+        &daemon,
+        "/api/ui/submit-signed",
+        &json!({
+            "kind": "preview_approve",
+            "slug": "env-bound-ui",
+            "approverId": "staging-approver",
+            "approverSignature": staging_sig,
+            "targetEnv": "staging",
+            "nonce": prep_staging["nonce"],
+            "timestamp": prep_staging["timestamp"],
+        }),
+    );
+    assert_eq!(ok_staging_submit, 200, "{ok_staging_body}");
+
+    let (prep_prom_code, prep_prom) = ui_post(
+        &daemon,
+        "/api/ui/prepare-approve",
+        &json!({
+            "kind": "promote_preview",
+            "slug": "env-bound-ui",
+            "toEnv": "prod",
+            "actorId": "prod-promoter",
+        }),
+    );
+    assert_eq!(prep_prom_code, 200, "{prep_prom}");
+    let prom_sig = prod_promoter
+        .sign_bytes(
+            &B64.decode(prep_prom["canonicalPayloadB64"].as_str().unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+    let (blocked_prod, blocked_body) = ui_post(
+        &daemon,
+        "/api/ui/submit-signed",
+        &json!({
+            "kind": "promote_preview",
+            "slug": "env-bound-ui",
+            "toEnv": "prod",
+            "actorId": "prod-promoter",
+            "signature": prom_sig,
+            "nonce": prep_prom["nonce"],
+            "timestamp": prep_prom["timestamp"],
+        }),
+    );
+    assert_eq!(
+        blocked_prod, 403,
+        "staging approval must not allow prod promotion: {blocked_body}"
     );
 }
