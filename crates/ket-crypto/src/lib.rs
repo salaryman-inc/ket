@@ -2,10 +2,13 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use fips204::ml_dsa_87;
 use fips204::traits::{SerDes, Signer, Verifier};
-use ket_core::{ActorId, CausalPatch, EdgeKind, GraphOp, LandingAuthorization, NodeId, PatchId};
+use ket_core::{
+    visit_graph_op_refs, visit_template_refs, ActorId, Assumption, CausalPatch, Edge, EdgeKind,
+    GraphOp, LandingAuthorization, NodeId, PatchId, QueryKind, SemanticGraph,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha384, Sha512};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
 use std::io::{self, Read};
 use std::ops::Deref;
@@ -831,92 +834,331 @@ fn patch_actor(p: &CausalPatch) -> &str {
         .map_or(p.author.as_str(), |pr| pr.actor_id.as_str())
 }
 
-fn patch_supersedes(p: &CausalPatch) -> Vec<&str> {
-    let mut out = Vec::new();
-    for op in &p.mutates {
-        if let ket_core::GraphOp::ResolveSuperposition { supersedes, .. } = op {
-            for s in supersedes {
-                out.push(s.as_str());
+fn push_unique_idx<'a>(map: &mut HashMap<&'a str, Vec<usize>>, key: &'a str, idx: usize) {
+    let entry = map.entry(key).or_default();
+    if entry.last() != Some(&idx) {
+        entry.push(idx);
+    }
+}
+
+fn record_assumption_consumers<'a>(
+    assumption: &'a Assumption,
+    idx: usize,
+    node_consumers: &mut HashMap<&'a str, Vec<usize>>,
+    module_consumers: &mut HashMap<&'a str, Vec<usize>>,
+    impl_target_consumers: &mut HashMap<&'a str, Vec<usize>>,
+    caller_target_consumers: &mut HashMap<&'a str, Vec<usize>>,
+) {
+    match assumption {
+        Assumption::Contract { node_id, .. } | Assumption::BehaviorTag { node_id, .. } => {
+            push_unique_idx(node_consumers, node_id.as_str(), idx);
+        }
+        Assumption::Query {
+            query,
+            target,
+            expected_node_ids,
+        } => {
+            for nid in expected_node_ids {
+                push_unique_idx(node_consumers, nid.as_str(), idx);
+            }
+            match query {
+                QueryKind::ModuleNodes => {
+                    push_unique_idx(module_consumers, target.as_str(), idx);
+                }
+                QueryKind::Implementors => {
+                    push_unique_idx(node_consumers, target.as_str(), idx);
+                    push_unique_idx(impl_target_consumers, target.as_str(), idx);
+                }
+                QueryKind::Callers => {
+                    push_unique_idx(node_consumers, target.as_str(), idx);
+                    push_unique_idx(caller_target_consumers, target.as_str(), idx);
+                }
             }
         }
     }
-    out
 }
 
-pub fn partition_for_excision(log: &[CausalPatch], bad_actor: &str) -> ExcisionPartition {
-    let mut tainted_indices: BTreeSet<usize> = log
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| patch_actor(p) == bad_actor)
-        .map(|(i, _)| i)
-        .collect();
-    let mut tainted_ids: BTreeSet<PatchId> = tainted_indices
-        .iter()
-        .map(|&i| log[i].id.clone())
-        .collect();
+fn record_edge_query_targets<'a>(
+    edges: &'a [Edge],
+    impl_targets: &mut Vec<&'a str>,
+    caller_targets: &mut Vec<&'a str>,
+) {
+    for edge in edges {
+        match edge.kind {
+            EdgeKind::Implements => impl_targets.push(edge.to.as_str()),
+            EdgeKind::Calls => caller_targets.push(edge.to.as_str()),
+            _ => {}
+        }
+    }
+}
 
-    loop {
-        let mut added = Vec::new();
-        for (j, p) in log.iter().enumerate() {
-            if tainted_indices.contains(&j) {
-                continue;
+fn propagate_ordered_consumers<'a>(
+    keys: &[&'a str],
+    writer_idx: usize,
+    consumers: &mut HashMap<&'a str, Vec<usize>>,
+    is_tainted: &mut [bool],
+    queue: &mut VecDeque<usize>,
+) {
+    for &key in keys {
+        if let Some(list) = consumers.get_mut(key) {
+            while let Some(&consumer_idx) = list.last() {
+                if consumer_idx > writer_idx {
+                    list.pop();
+                    if !is_tainted[consumer_idx] {
+                        is_tainted[consumer_idx] = true;
+                        queue.push_back(consumer_idx);
+                    }
+                } else {
+                    break;
+                }
             }
-            let dep_parent = p.parents.iter().any(|pid| tainted_ids.contains(pid));
-            let dep_sup = patch_supersedes(p)
-                .iter()
-                .any(|sid| tainted_ids.contains(*sid));
+        }
+    }
+}
 
-            let mut prior_bad_nodes: BTreeSet<&str> = BTreeSet::new();
-            for &i in &tainted_indices {
-                if i < j {
-                    for op in &log[i].mutates {
-                        prior_bad_nodes.insert(op.target_node_id());
+#[derive(Default)]
+struct PatchWrites<'a> {
+    nodes: Vec<&'a str>,
+    modules: Vec<&'a str>,
+    impl_targets: Vec<&'a str>,
+    caller_targets: Vec<&'a str>,
+}
+
+fn partition_patch_refs<'a>(
+    base: Option<&'a SemanticGraph>,
+    patches: &[&'a CausalPatch],
+    bad_actor: &str,
+) -> ExcisionPartition {
+    let n = patches.len();
+    let mut is_tainted = vec![false; n];
+    let mut queue: VecDeque<usize> = VecDeque::new();
+
+    for (i, p) in patches.iter().enumerate() {
+        if patch_actor(p) == bad_actor {
+            is_tainted[i] = true;
+            queue.push_back(i);
+        }
+    }
+
+    if queue.is_empty() {
+        return ExcisionPartition {
+            malicious: Vec::new(),
+            tainted: Vec::new(),
+            clean: patches.iter().map(|p| p.id.clone()).collect(),
+        };
+    }
+
+    let mut patch_id_consumers: HashMap<&'a str, Vec<usize>> = HashMap::new();
+    let mut node_consumers: HashMap<&'a str, Vec<usize>> = HashMap::new();
+    let mut module_consumers: HashMap<&'a str, Vec<usize>> = HashMap::new();
+    let mut impl_target_consumers: HashMap<&'a str, Vec<usize>> = HashMap::new();
+    let mut caller_target_consumers: HashMap<&'a str, Vec<usize>> = HashMap::new();
+
+    let mut current_module: HashMap<&'a str, Option<&'a str>> = HashMap::new();
+    let mut current_edges: HashMap<&'a str, Option<&'a [Edge]>> = HashMap::new();
+    let mut writes: Vec<PatchWrites<'a>> = Vec::with_capacity(n);
+
+    for (idx, p) in patches.iter().enumerate() {
+        for pid in &p.parents {
+            push_unique_idx(&mut patch_id_consumers, pid.as_str(), idx);
+        }
+        for rd in &p.read_deps {
+            push_unique_idx(&mut node_consumers, rd.as_str(), idx);
+        }
+        for assumption in &p.assumes {
+            record_assumption_consumers(
+                assumption,
+                idx,
+                &mut node_consumers,
+                &mut module_consumers,
+                &mut impl_target_consumers,
+                &mut caller_target_consumers,
+            );
+        }
+        for witness in &p.witnesses {
+            for nid in &witness.target_nodes {
+                push_unique_idx(&mut node_consumers, nid.as_str(), idx);
+            }
+            visit_template_refs(&witness.code, |ref_id| {
+                push_unique_idx(&mut node_consumers, ref_id, idx);
+            });
+        }
+
+        let mut pw = PatchWrites::default();
+        for op in &p.mutates {
+            let tid = op.target_node_id();
+            pw.nodes.push(tid);
+            push_unique_idx(&mut node_consumers, tid, idx);
+            visit_graph_op_refs(op, |ref_id| {
+                push_unique_idx(&mut node_consumers, ref_id, idx);
+            });
+
+            let prev_mod = match current_module.get(tid) {
+                Some(&m) => m,
+                None => base
+                    .and_then(|g| g.get_node(tid))
+                    .map(|node| node.module.as_str()),
+            };
+            let prev_edges = match current_edges.get(tid) {
+                Some(&e) => e,
+                None => base
+                    .and_then(|g| g.get_node(tid))
+                    .map(|node| node.edges.as_slice()),
+            };
+
+            match op {
+                GraphOp::AddNode { node } => {
+                    for assumption in &node.assumptions {
+                        record_assumption_consumers(
+                            assumption,
+                            idx,
+                            &mut node_consumers,
+                            &mut module_consumers,
+                            &mut impl_target_consumers,
+                            &mut caller_target_consumers,
+                        );
+                    }
+                    pw.modules.push(node.module.as_str());
+                    record_edge_query_targets(
+                        &node.edges,
+                        &mut pw.impl_targets,
+                        &mut pw.caller_targets,
+                    );
+                    current_module.insert(node.id.as_str(), Some(node.module.as_str()));
+                    current_edges.insert(node.id.as_str(), Some(node.edges.as_slice()));
+                }
+                GraphOp::MoveNode {
+                    node_id,
+                    target_module,
+                    ..
+                } => {
+                    if let Some(m) = prev_mod {
+                        pw.modules.push(m);
+                    }
+                    pw.modules.push(target_module.as_str());
+                    current_module.insert(node_id.as_str(), Some(target_module.as_str()));
+                }
+                GraphOp::RemoveNode { node_id } => {
+                    if let Some(m) = prev_mod {
+                        pw.modules.push(m);
+                    }
+                    if let Some(edges) = prev_edges {
+                        record_edge_query_targets(
+                            edges,
+                            &mut pw.impl_targets,
+                            &mut pw.caller_targets,
+                        );
+                    }
+                    current_module.insert(node_id.as_str(), None);
+                    current_edges.insert(node_id.as_str(), None);
+                }
+                GraphOp::MutateBody {
+                    node_id, new_edges, ..
+                }
+                | GraphOp::ChangeContract {
+                    node_id, new_edges, ..
+                } => {
+                    if let Some(m) = prev_mod {
+                        pw.modules.push(m);
+                    }
+                    if let Some(edges) = prev_edges {
+                        record_edge_query_targets(
+                            edges,
+                            &mut pw.impl_targets,
+                            &mut pw.caller_targets,
+                        );
+                    }
+                    record_edge_query_targets(
+                        new_edges,
+                        &mut pw.impl_targets,
+                        &mut pw.caller_targets,
+                    );
+                    current_edges.insert(node_id.as_str(), Some(new_edges.as_slice()));
+                }
+                GraphOp::ResolveSuperposition {
+                    node_id,
+                    unified_edges,
+                    supersedes,
+                    ..
+                } => {
+                    for sid in supersedes {
+                        push_unique_idx(&mut patch_id_consumers, sid.as_str(), idx);
+                    }
+                    if let Some(m) = prev_mod {
+                        pw.modules.push(m);
+                    }
+                    if let Some(edges) = prev_edges {
+                        record_edge_query_targets(
+                            edges,
+                            &mut pw.impl_targets,
+                            &mut pw.caller_targets,
+                        );
+                    }
+                    record_edge_query_targets(
+                        unified_edges,
+                        &mut pw.impl_targets,
+                        &mut pw.caller_targets,
+                    );
+                    current_edges.insert(node_id.as_str(), Some(unified_edges.as_slice()));
+                }
+                GraphOp::RenameSymbol { .. } | GraphOp::SetProjection { .. } => {
+                    if let Some(m) = prev_mod {
+                        pw.modules.push(m);
                     }
                 }
             }
+        }
+        writes.push(pw);
+    }
 
-            let dep_read = p
-                .read_deps
-                .iter()
-                .any(|nid| prior_bad_nodes.contains(nid.as_str()));
-            let dep_assumes = p.assumes.iter().any(|a| match a {
-                ket_core::Assumption::Contract { node_id, .. }
-                | ket_core::Assumption::BehaviorTag { node_id, .. } => {
-                    prior_bad_nodes.contains(node_id.as_str())
+    while let Some(i) = queue.pop_front() {
+        if let Some(dependents) = patch_id_consumers.remove(patches[i].id.as_str()) {
+            for consumer_idx in dependents {
+                if !is_tainted[consumer_idx] {
+                    is_tainted[consumer_idx] = true;
+                    queue.push_back(consumer_idx);
                 }
-                ket_core::Assumption::Query { target, .. } => {
-                    prior_bad_nodes.contains(target.as_str())
-                }
-            });
-            let dep_mutates_or_refs = p.mutates.iter().any(|op| {
-                prior_bad_nodes.contains(op.target_node_id())
-                    || op
-                        .edges()
-                        .iter()
-                        .any(|e| prior_bad_nodes.contains(e.to.as_str()))
-            });
-
-            if dep_parent || dep_sup || dep_read || dep_assumes || dep_mutates_or_refs {
-                added.push((j, p.id.clone()));
             }
         }
-        if added.is_empty() {
-            break;
-        }
-        for (idx, id) in added {
-            tainted_indices.insert(idx);
-            tainted_ids.insert(id);
-        }
+        let pw = &writes[i];
+        propagate_ordered_consumers(
+            &pw.nodes,
+            i,
+            &mut node_consumers,
+            &mut is_tainted,
+            &mut queue,
+        );
+        propagate_ordered_consumers(
+            &pw.modules,
+            i,
+            &mut module_consumers,
+            &mut is_tainted,
+            &mut queue,
+        );
+        propagate_ordered_consumers(
+            &pw.impl_targets,
+            i,
+            &mut impl_target_consumers,
+            &mut is_tainted,
+            &mut queue,
+        );
+        propagate_ordered_consumers(
+            &pw.caller_targets,
+            i,
+            &mut caller_target_consumers,
+            &mut is_tainted,
+            &mut queue,
+        );
     }
 
     let mut malicious = Vec::new();
     let mut tainted = Vec::new();
     let mut clean = Vec::new();
 
-    for (i, p) in log.iter().enumerate() {
+    for (i, p) in patches.iter().enumerate() {
         if patch_actor(p) == bad_actor {
             malicious.push(p.id.clone());
-        } else if tainted_indices.contains(&i) {
+        } else if is_tainted[i] {
             tainted.push(p.id.clone());
         } else {
             clean.push(p.id.clone());
@@ -928,6 +1170,32 @@ pub fn partition_for_excision(log: &[CausalPatch], bad_actor: &str) -> ExcisionP
         tainted,
         clean,
     }
+}
+
+/// Partition `log` into `malicious`, causally `tainted`, and `clean` patches for `bad_actor`.
+pub fn partition_for_excision(log: &[CausalPatch], bad_actor: &str) -> ExcisionPartition {
+    partition_for_excision_with_base(None, log, bad_actor)
+}
+
+/// Partition `log` for `bad_actor`, optionally using `base` (the genesis graph before `log[0]`)
+/// to resolve modules and prior edges of genesis nodes deleted, moved, or mutated in `log`.
+pub fn partition_for_excision_with_base(
+    base: Option<&SemanticGraph>,
+    log: &[CausalPatch],
+    bad_actor: &str,
+) -> ExcisionPartition {
+    let refs: Vec<&CausalPatch> = log.iter().collect();
+    partition_patch_refs(base, &refs, bad_actor)
+}
+
+/// Partition committed `LogEntry` slices for `bad_actor` without cloning every `CausalPatch`.
+pub fn partition_entries_for_excision(
+    base: Option<&SemanticGraph>,
+    entries: &[LogEntry],
+    bad_actor: &str,
+) -> ExcisionPartition {
+    let refs: Vec<&CausalPatch> = entries.iter().map(|e| &e.patch).collect();
+    partition_patch_refs(base, &refs, bad_actor)
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -2545,6 +2813,352 @@ mod tests {
         assert_eq!(part.malicious, vec!["p1"]);
         assert_eq!(part.tainted, vec!["p2"]);
         assert_eq!(part.clean, vec!["p0", "p3"]);
+    }
+
+    fn make_node(id: &str, module: &str, name: &str) -> ket_core::SemanticNode {
+        ket_core::SemanticNode {
+            id: id.to_string(),
+            module: module.to_string(),
+            kind: ket_core::NodeKind::Function,
+            name: name.to_string(),
+            language: "ts".to_string(),
+            file_path: Some(format!("{module}.ts")),
+            directive: None,
+            order_rank: None,
+            leading_trivia: None,
+            previous_names: vec![],
+            exported: true,
+            is_default_export: false,
+            contract: ket_core::Contract {
+                signature: format!("export function {name}(): void"),
+                behavior_tags: vec![],
+                signature_spans: vec![],
+            },
+            body: format!("export function {name}() {{}}"),
+            edges: vec![],
+            external_imports: vec![],
+            symbol_spans: vec![],
+            span_indexed: false,
+            assumptions: vec![],
+        }
+    }
+
+    fn span_ref(node_id: &str) -> ket_core::SymbolSpanRef {
+        ket_core::SymbolSpanRef {
+            start: 0,
+            end: 1,
+            target: ket_core::SymbolRefTarget::Node {
+                node_id: node_id.to_string(),
+            },
+            kind: ket_core::SymbolSpanKind::TypeReference,
+            binding_mode: ket_core::SpanBindingMode::Direct,
+        }
+    }
+
+    #[test]
+    fn excision_taints_module_nodes_and_query_assumptions_without_false_positives() {
+        let mut p0_prior_query = sample_patch("p0_prior", "alice", "fn_prior");
+        p0_prior_query.assumes = vec![Assumption::Query {
+            query: QueryKind::ModuleNodes,
+            target: "payments".to_string(),
+            expected_node_ids: vec![],
+        }];
+
+        let mut p1_add_evil = sample_patch("p1_add_evil", "mallory", "fn_evil");
+        p1_add_evil.mutates = vec![GraphOp::AddNode {
+            node: make_node("fn_evil", "payments", "evil"),
+        }];
+
+        let mut p2_mod_query_empty_expected = sample_patch("p2_mod_empty", "bob", "fn_bob");
+        p2_mod_query_empty_expected.assumes = vec![Assumption::Query {
+            query: QueryKind::ModuleNodes,
+            target: "payments".to_string(),
+            expected_node_ids: vec![],
+        }];
+
+        let mut p3_mod_query_unrelated = sample_patch("p3_unrelated_mod", "carol", "fn_carol");
+        p3_mod_query_unrelated.assumes = vec![Assumption::Query {
+            query: QueryKind::ModuleNodes,
+            target: "billing".to_string(),
+            expected_node_ids: vec!["fn_billing_ok".to_string()],
+        }];
+
+        let mut p4_same_mod_no_query = sample_patch("p4_same_mod_clean", "dave", "fn_pay_clean");
+        p4_same_mod_no_query.mutates = vec![GraphOp::AddNode {
+            node: make_node("fn_pay_clean", "payments", "payClean"),
+        }];
+
+        let mut p5_move_from_ledger = sample_patch("p5_move", "mallory", "fn_ledger");
+        p5_move_from_ledger.mutates = vec![GraphOp::MoveNode {
+            node_id: "fn_ledger".to_string(),
+            target_module: "archive".to_string(),
+            target_file_path: None,
+        }];
+
+        let mut p6_assumes_old_mod = sample_patch("p6_old_mod", "eve", "fn_eve");
+        p6_assumes_old_mod.assumes = vec![Assumption::Query {
+            query: QueryKind::ModuleNodes,
+            target: "ledger".to_string(),
+            expected_node_ids: vec![],
+        }];
+
+        let mut p7_assumes_new_mod = sample_patch("p7_new_mod", "frank", "fn_frank");
+        p7_assumes_new_mod.assumes = vec![Assumption::Query {
+            query: QueryKind::ModuleNodes,
+            target: "archive".to_string(),
+            expected_node_ids: vec![],
+        }];
+
+        let mut base = SemanticGraph::new(vec![]);
+        base.apply_op(&GraphOp::AddNode {
+            node: make_node("fn_ledger", "ledger", "ledger"),
+        })
+        .unwrap();
+        let mut genesis_removed = make_node("fn_gen_del", "vault", "genDel");
+        genesis_removed.edges = vec![
+            Edge {
+                to: "fn_callee".to_string(),
+                kind: EdgeKind::Calls,
+            },
+            Edge {
+                to: "iface_store".to_string(),
+                kind: EdgeKind::Implements,
+            },
+        ];
+        base.apply_op(&GraphOp::AddNode {
+            node: genesis_removed,
+        })
+        .unwrap();
+
+        let mut p8_del_genesis = sample_patch("p8_del_gen", "mallory", "fn_gen_del");
+        p8_del_genesis.mutates = vec![GraphOp::RemoveNode {
+            node_id: "fn_gen_del".to_string(),
+        }];
+
+        let mut p9_vault_query = sample_patch("p9_vault_query", "grace", "fn_grace");
+        p9_vault_query.assumes = vec![Assumption::Query {
+            query: QueryKind::ModuleNodes,
+            target: "vault".to_string(),
+            expected_node_ids: vec![],
+        }];
+
+        let mut p10_callers_query = sample_patch("p10_callers_query", "heidi", "fn_heidi");
+        p10_callers_query.assumes = vec![Assumption::Query {
+            query: QueryKind::Callers,
+            target: "fn_callee".to_string(),
+            expected_node_ids: vec![],
+        }];
+
+        let mut p11_impls_query = sample_patch("p11_impls_query", "ivan", "fn_ivan");
+        p11_impls_query.assumes = vec![Assumption::Query {
+            query: QueryKind::Implementors,
+            target: "iface_store".to_string(),
+            expected_node_ids: vec![],
+        }];
+
+        let mut p12_expected_ids_only = sample_patch("p12_expected_ids", "judy", "fn_judy");
+        p12_expected_ids_only.assumes = vec![Assumption::Query {
+            query: QueryKind::ModuleNodes,
+            target: "unrelated_mod_name".to_string(),
+            expected_node_ids: vec!["fn_evil".to_string()],
+        }];
+
+        let log = vec![
+            p0_prior_query,
+            p1_add_evil,
+            p2_mod_query_empty_expected,
+            p3_mod_query_unrelated,
+            p4_same_mod_no_query,
+            p5_move_from_ledger,
+            p6_assumes_old_mod,
+            p7_assumes_new_mod,
+            p8_del_genesis,
+            p9_vault_query,
+            p10_callers_query,
+            p11_impls_query,
+            p12_expected_ids_only,
+        ];
+
+        let part = partition_for_excision_with_base(Some(&base), &log, "mallory");
+        assert_eq!(part.malicious, vec!["p1_add_evil", "p5_move", "p8_del_gen"]);
+        assert_eq!(
+            part.tainted,
+            vec![
+                "p2_mod_empty",
+                "p6_old_mod",
+                "p7_new_mod",
+                "p9_vault_query",
+                "p10_callers_query",
+                "p11_impls_query",
+                "p12_expected_ids",
+            ]
+        );
+        assert_eq!(
+            part.clean,
+            vec!["p0_prior", "p3_unrelated_mod", "p4_same_mod_clean"]
+        );
+    }
+
+    #[test]
+    fn excision_taints_symbol_spans_signature_spans_and_template_refs_without_edges() {
+        let mut p1_bad = sample_patch("p1_bad", "mallory", "type_evil");
+        p1_bad.mutates = vec![GraphOp::AddNode {
+            node: make_node("type_evil", "types", "EvilType"),
+        }];
+
+        let mut p2_symbol_span = sample_patch("p2_symbol_span", "bob", "fn_span_user");
+        p2_symbol_span.mutates = vec![GraphOp::MutateBody {
+            node_id: "fn_span_user".to_string(),
+            new_body: "export function spanUser(x: EvilType) { return x; }".to_string(),
+            new_edges: vec![],
+            new_symbol_spans: Some(vec![span_ref("type_evil")]),
+        }];
+
+        let mut p3_sig_span = sample_patch("p3_sig_span", "carol", "fn_sig_user");
+        p3_sig_span.mutates = vec![GraphOp::ChangeContract {
+            node_id: "fn_sig_user".to_string(),
+            new_contract: ket_core::Contract {
+                signature: "export function sigUser(x: EvilType): void".to_string(),
+                behavior_tags: vec![],
+                signature_spans: vec![span_ref("type_evil")],
+            },
+            new_body: "export function sigUser(x: any) {}".to_string(),
+            new_edges: vec![],
+            new_symbol_spans: Some(vec![]),
+        }];
+
+        let mut p4_template_body = sample_patch("p4_tpl_body", "dave", "fn_tpl_body");
+        p4_template_body.mutates = vec![GraphOp::MutateBody {
+            node_id: "fn_tpl_body".to_string(),
+            new_body: "return @{fn_span_user}(1);".to_string(),
+            new_edges: vec![],
+            new_symbol_spans: None,
+        }];
+
+        let mut p5_template_sig = sample_patch("p5_tpl_sig", "eve", "fn_tpl_sig");
+        p5_template_sig.mutates = vec![GraphOp::ChangeContract {
+            node_id: "fn_tpl_sig".to_string(),
+            new_contract: ket_core::Contract {
+                signature: "export function tplSig(x: @{fn_sig_user}): void".to_string(),
+                behavior_tags: vec![],
+                signature_spans: vec![],
+            },
+            new_body: "export function tplSig(x: any) {}".to_string(),
+            new_edges: vec![],
+            new_symbol_spans: None,
+        }];
+
+        let mut p6_add_node_spans = sample_patch("p6_add_spans", "frank", "fn_add_spans");
+        let mut add_node = make_node("fn_add_spans", "app", "addSpans");
+        add_node.span_indexed = true;
+        add_node.contract.signature_spans = vec![span_ref("fn_tpl_body")];
+        p6_add_node_spans.mutates = vec![GraphOp::AddNode { node: add_node }];
+
+        let mut p7_resolve_sup_spans = sample_patch("p7_sup_spans", "grace", "fn_sup_spans");
+        p7_resolve_sup_spans.mutates = vec![GraphOp::ResolveSuperposition {
+            node_id: "fn_sup_spans".to_string(),
+            unified_contract: ket_core::Contract {
+                signature: "export function sup(): void".to_string(),
+                behavior_tags: vec![],
+                signature_spans: vec![],
+            },
+            unified_body: "return addSpans();".to_string(),
+            unified_edges: vec![],
+            supersedes: vec![],
+            unified_symbol_spans: Some(vec![span_ref("fn_add_spans")]),
+        }];
+
+        let mut p8_literal_at_brace_clean = sample_patch("p8_literal_clean", "heidi", "fn_lit");
+        p8_literal_at_brace_clean.mutates = vec![GraphOp::MutateBody {
+            node_id: "fn_lit".to_string(),
+            new_body: "export const MSG = \"@{type_evil}\";".to_string(),
+            new_edges: vec![],
+            new_symbol_spans: Some(vec![]),
+        }];
+
+        let p9_unrelated = sample_patch("p9_unrelated", "ivan", "fn_unrelated");
+
+        let log = vec![
+            p1_bad,
+            p2_symbol_span,
+            p3_sig_span,
+            p4_template_body,
+            p5_template_sig,
+            p6_add_node_spans,
+            p7_resolve_sup_spans,
+            p8_literal_at_brace_clean,
+            p9_unrelated,
+        ];
+
+        let part = partition_for_excision(&log, "mallory");
+        assert_eq!(part.malicious, vec!["p1_bad"]);
+        assert_eq!(
+            part.tainted,
+            vec![
+                "p2_symbol_span",
+                "p3_sig_span",
+                "p4_tpl_body",
+                "p5_tpl_sig",
+                "p6_add_spans",
+                "p7_sup_spans",
+            ]
+        );
+        assert_eq!(part.clean, vec!["p8_literal_clean", "p9_unrelated"]);
+    }
+
+    #[test]
+    fn excision_scales_linearly_on_large_log() {
+        let total = 6_000usize;
+        let mut log = Vec::with_capacity(total);
+        for i in 0..total {
+            let pid = format!("p{i}");
+            if i == 100 {
+                let mut p = sample_patch(&pid, "mallory", "fn_chain_0");
+                p.mutates = vec![GraphOp::AddNode {
+                    node: make_node("fn_chain_0", "mod_bad", "chain0"),
+                }];
+                log.push(p);
+            } else if i > 100 && i <= 1100 {
+                let step = i - 100;
+                let prev = format!("fn_chain_{}", step - 1);
+                let cur = format!("fn_chain_{step}");
+                let mut p = sample_patch(&pid, "bob", &cur);
+                p.mutates = vec![GraphOp::MutateBody {
+                    node_id: cur,
+                    new_body: "return prev();".to_string(),
+                    new_edges: vec![],
+                    new_symbol_spans: Some(vec![span_ref(&prev)]),
+                }];
+                log.push(p);
+            } else if i == 1101 {
+                let mut p = sample_patch(&pid, "carol", "fn_mod_dep");
+                p.assumes = vec![Assumption::Query {
+                    query: QueryKind::ModuleNodes,
+                    target: "mod_bad".to_string(),
+                    expected_node_ids: vec![],
+                }];
+                log.push(p);
+            } else {
+                let node_id = format!("fn_clean_{i}");
+                let mut p = sample_patch(&pid, "alice", &node_id);
+                p.mutates = vec![GraphOp::AddNode {
+                    node: make_node(&node_id, &format!("mod_clean_{}", i % 64), &node_id),
+                }];
+                log.push(p);
+            }
+        }
+
+        let start = std::time::Instant::now();
+        let part = partition_for_excision(&log, "mallory");
+        let elapsed = start.elapsed();
+
+        assert_eq!(part.malicious.len(), 1);
+        assert_eq!(part.tainted.len(), 1001);
+        assert_eq!(part.clean.len(), total - 1002);
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "partition_for_excision on {total} patches took {elapsed:?}, expected near-linear latency"
+        );
     }
 
     #[test]

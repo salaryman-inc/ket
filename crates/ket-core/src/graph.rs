@@ -224,7 +224,8 @@ pub fn format_contract_summary(contract: &Contract) -> String {
     }
 }
 
-pub(crate) fn visit_template_refs<'a>(code: &'a str, mut f: impl FnMut(&'a str)) {
+/// Visit every `@{nodeId}` reference in legacy template code (skipping `@{self}` and escaped `@@{`).
+pub fn visit_template_refs<'a>(code: &'a str, mut f: impl FnMut(&'a str)) {
     let bytes = code.as_bytes();
     let mut i = 0;
     while i + 2 < bytes.len() {
@@ -348,13 +349,86 @@ pub fn extract_node_refs(node: &SemanticNode) -> Vec<NodeId> {
     }
 }
 
+/// Visit every external `NodeId` referenced by a `Contract` signature
+/// (via `signature_spans` when present, or legacy `@{nodeId}` when not span-indexed).
+pub fn visit_contract_refs<'a>(
+    contract: &'a Contract,
+    span_indexed: bool,
+    mut f: impl FnMut(&'a str),
+) {
+    if !contract.signature_spans.is_empty() {
+        for s in &contract.signature_spans {
+            if let Some(id) = s.target_node_id() {
+                f(id);
+            }
+        }
+    } else if !span_indexed {
+        visit_template_refs(&contract.signature, f);
+    }
+}
+
+/// Visit every external `NodeId` referenced by a `GraphOp` via edges, body spans/templates,
+/// and contract signature spans/templates (excluding `op.target_node_id()`).
+pub fn visit_graph_op_refs<'a>(op: &'a GraphOp, mut f: impl FnMut(&'a str)) {
+    for edge in op.edges() {
+        f(edge.to.as_str());
+    }
+    match op {
+        GraphOp::AddNode { node } => {
+            visit_node_refs(node, &mut f);
+            visit_contract_refs(&node.contract, node.is_span_indexed(), &mut f);
+        }
+        GraphOp::MutateBody {
+            new_body,
+            new_symbol_spans,
+            ..
+        } => {
+            visit_body_refs(
+                new_body,
+                new_symbol_spans.as_deref(),
+                new_symbol_spans.is_some(),
+                &mut f,
+            );
+        }
+        GraphOp::ChangeContract {
+            new_contract,
+            new_body,
+            new_symbol_spans,
+            ..
+        } => {
+            let span_indexed = new_symbol_spans.is_some();
+            visit_body_refs(new_body, new_symbol_spans.as_deref(), span_indexed, &mut f);
+            visit_contract_refs(new_contract, span_indexed, &mut f);
+        }
+        GraphOp::ResolveSuperposition {
+            unified_contract,
+            unified_body,
+            unified_symbol_spans,
+            ..
+        } => {
+            let span_indexed = unified_symbol_spans.is_some();
+            visit_body_refs(
+                unified_body,
+                unified_symbol_spans.as_deref(),
+                span_indexed,
+                &mut f,
+            );
+            visit_contract_refs(unified_contract, span_indexed, &mut f);
+        }
+        GraphOp::RemoveNode { .. }
+        | GraphOp::RenameSymbol { .. }
+        | GraphOp::MoveNode { .. }
+        | GraphOp::SetProjection { .. } => {}
+    }
+}
+
 /// Extract all unique referenced `NodeId`s from a `Contract` signature (span-indexed or legacy).
 pub fn extract_contract_refs(contract: &Contract, span_indexed: bool) -> Vec<NodeId> {
-    if span_indexed || !contract.signature_spans.is_empty() {
-        extract_span_refs(&contract.signature_spans)
-    } else {
-        extract_template_refs(&contract.signature)
-    }
+    let mut refs = BTreeSet::new();
+    visit_contract_refs(contract, span_indexed, |id| {
+        refs.insert(id.to_string());
+    });
+    refs.into_iter().collect()
 }
 
 /// Normalize all `SelfDecl` spans (or legacy `@{self}` tokens) to a canonical placeholder

@@ -10,9 +10,7 @@ use axum::{Json, Router};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use ket_core::{CausalPatch, LandingAuthorization};
-use ket_crypto::{
-    canonical_landing_approval_payload, canonical_patch_payload, partition_for_excision,
-};
+use ket_crypto::{canonical_landing_approval_payload, canonical_patch_payload};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -144,14 +142,7 @@ async fn ui_taint_preview(State(state): State<Shared>, Json(body): Json<Value>) 
     let actor_for_query = actor_id.clone();
     match state
         .query(move |ws| {
-            let all_patches: Vec<CausalPatch> = ws
-                .log
-                .entries
-                .try_as_slice()?
-                .iter()
-                .map(|e| e.patch.clone())
-                .collect();
-            let partition = partition_for_excision(&all_patches, &actor_for_query);
+            let partition = ws.partition_for_excision(&actor_for_query)?;
             Ok(json!({
                 "ok": true,
                 "actorId": actor_for_query,
@@ -360,14 +351,7 @@ fn prepare_excise_actor(
     if prepared["ok"] != true {
         return Ok((StatusCode::FORBIDDEN, prepared));
     }
-    let all_patches: Vec<CausalPatch> = ws
-        .log
-        .entries
-        .try_as_slice()?
-        .iter()
-        .map(|e| e.patch.clone())
-        .collect();
-    let partition = partition_for_excision(&all_patches, bad_actor);
+    let partition = ws.partition_for_excision(bad_actor)?;
     let payload_b64 = prepared["canonicalPayloadB64"]
         .as_str()
         .unwrap_or_default()

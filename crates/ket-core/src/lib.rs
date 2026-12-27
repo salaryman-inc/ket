@@ -29,7 +29,8 @@ pub use graph::{
     format_contract_summary, hash_body, hash_contract, normalize_self_spans,
     normalize_ws_with_spans, remap_symbol_spans, render_contract_signature,
     render_contract_signature_normalized, render_node_body, render_span_indexed,
-    render_variant_body, resolve_template, SemanticGraph,
+    render_variant_body, resolve_template, visit_contract_refs, visit_graph_op_refs,
+    visit_template_refs, SemanticGraph,
 };
 pub use merkle::{MerkleNodeMap, MerkleValue, PersistentMap};
 pub use migration::{

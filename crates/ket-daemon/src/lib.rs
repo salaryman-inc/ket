@@ -1767,6 +1767,511 @@ mod tests {
     }
 
     #[test]
+    fn ket_excise_actor_taints_span_signature_template_refs_and_module_nodes_queries() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        fs::write(
+            src_dir.path().join("m.ts"),
+            "export function baseFn(x: number): number { return x; }\nexport function keepFn(x: number): number { return x; }\n",
+        )
+        .unwrap();
+        fs::write(
+            src_dir.path().join("other.ts"),
+            "export function independent(x: number): number { return x + 1; }\n",
+        )
+        .unwrap();
+
+        let mut ws = KetWorkspaceServer::new(
+            src_dir.path(),
+            Some(store_dir.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+        attach_oxc_fallback_if_no_tsc(&mut ws);
+
+        let alice = ActorKeyPair::generate("alice").unwrap();
+        let compromised = ActorKeyPair::generate("compromised").unwrap();
+        let bob = ActorKeyPair::generate("bob").unwrap();
+        let carol = ActorKeyPair::generate("carol").unwrap();
+        let dave = ActorKeyPair::generate("dave").unwrap();
+        ws.register_public_key_agent(
+            "alice",
+            &alice.public_key_b64,
+            CapabilityPolicy::operator_full(),
+        );
+        for (name, kp) in [
+            ("compromised", &compromised),
+            ("bob", &bob),
+            ("carol", &carol),
+            ("dave", &dave),
+        ] {
+            ws.register_public_key_agent(name, &kp.public_key_b64, CapabilityPolicy::default());
+        }
+
+        assert_eq!(
+            signed_call(
+                &mut ws,
+                "ket_land",
+                json!({
+                    "actorId": "alice",
+                    "module": "other",
+                    "symbol": "independent",
+                    "code": "export function independent(x: number): number { return x + 42; }"
+                }),
+                &alice,
+            )["ok"],
+            true
+        );
+
+        let commit_signed_patch = |ws: &mut KetWorkspaceServer,
+                                   mut patch: ket_core::CausalPatch,
+                                   kp: &ActorKeyPair| {
+            patch.base_frontier = ws.repo.frontier_id();
+            let sig = ket_crypto::sign_patch(&mut patch, kp).unwrap();
+            patch.signature = Some(sig);
+            ket_lang::replay_frontier_batch_on_repo(
+                &ws.registry,
+                &mut ws.repo,
+                std::slice::from_ref(&patch),
+            )
+            .unwrap();
+            ws.log.append(patch.clone()).unwrap();
+            ws.envs.land_in_env("dev", patch.clone()).unwrap();
+            ws.finality.settle_with_reason(&patch.id, "test-settled");
+        };
+
+        let evil_type_node = ket_core::SemanticNode {
+            id: "type_m_EvilCfg".to_string(),
+            module: "m".to_string(),
+            kind: ket_core::NodeKind::Type,
+            name: "EvilCfg".to_string(),
+            language: "ts".to_string(),
+            file_path: Some("m.ts".to_string()),
+            directive: None,
+            order_rank: None,
+            leading_trivia: None,
+            previous_names: vec![],
+            exported: true,
+            is_default_export: false,
+            contract: ket_core::Contract {
+                signature: "export type EvilCfg = { flag: boolean }".to_string(),
+                behavior_tags: vec![],
+                signature_spans: vec![],
+            },
+            body: "export type EvilCfg = { flag: boolean };".to_string(),
+            edges: vec![],
+            external_imports: vec![],
+            symbol_spans: vec![],
+            span_indexed: true,
+            assumptions: vec![],
+        };
+        commit_signed_patch(
+            &mut ws,
+            ket_core::CausalPatch {
+                id: "p_evil_type".to_string(),
+                author: "compromised".to_string(),
+                intent: "add evil type".to_string(),
+                goal_id: None,
+                base_frontier: String::new(),
+                parents: vec![],
+                assumes: vec![],
+                mutates: vec![ket_core::GraphOp::AddNode {
+                    node: evil_type_node,
+                }],
+                witnesses: vec![],
+                principal: Some(ket_core::Principal {
+                    actor_id: "compromised".to_string(),
+                    actor_type: ket_core::ActorType::Agent,
+                    delegated_by: "alice".to_string(),
+                    session_id: None,
+                }),
+                signature: None,
+                read_deps: vec![],
+                removed_witnesses: vec![],
+                co_signed: false,
+                authorization: None,
+            },
+            &compromised,
+        );
+
+        let evil_span = ket_core::SymbolSpanRef {
+            start: 27,
+            end: 34,
+            target: ket_core::SymbolRefTarget::Node {
+                node_id: "type_m_EvilCfg".to_string(),
+            },
+            kind: ket_core::SymbolSpanKind::TypeReference,
+            binding_mode: ket_core::SpanBindingMode::Direct,
+        };
+        let bob_span_node = ket_core::SemanticNode {
+            id: "fn_other_useEvilSpan".to_string(),
+            module: "other".to_string(),
+            kind: ket_core::NodeKind::Function,
+            name: "useEvilSpan".to_string(),
+            language: "ts".to_string(),
+            file_path: Some("other.ts".to_string()),
+            directive: None,
+            order_rank: None,
+            leading_trivia: None,
+            previous_names: vec![],
+            exported: true,
+            is_default_export: false,
+            contract: ket_core::Contract {
+                signature: "export function useEvilSpan(c: EvilCfg): boolean".to_string(),
+                behavior_tags: vec![],
+                signature_spans: vec![ket_core::SymbolSpanRef {
+                    start: 31,
+                    end: 38,
+                    target: ket_core::SymbolRefTarget::Node {
+                        node_id: "type_m_EvilCfg".to_string(),
+                    },
+                    kind: ket_core::SymbolSpanKind::TypeReference,
+                    binding_mode: ket_core::SpanBindingMode::Direct,
+                }],
+            },
+            body: "export function useEvilSpan(c: EvilCfg): boolean { return c.flag; }".to_string(),
+            edges: vec![],
+            external_imports: vec![],
+            symbol_spans: vec![evil_span],
+            span_indexed: true,
+            assumptions: vec![],
+        };
+        commit_signed_patch(
+            &mut ws,
+            ket_core::CausalPatch {
+                id: "p_bob_span_only".to_string(),
+                author: "bob".to_string(),
+                intent: "type-only span reference without Calls edge".to_string(),
+                goal_id: None,
+                base_frontier: String::new(),
+                parents: vec![],
+                assumes: vec![],
+                mutates: vec![ket_core::GraphOp::AddNode {
+                    node: bob_span_node,
+                }],
+                witnesses: vec![],
+                principal: Some(ket_core::Principal {
+                    actor_id: "bob".to_string(),
+                    actor_type: ket_core::ActorType::Agent,
+                    delegated_by: "alice".to_string(),
+                    session_id: None,
+                }),
+                signature: None,
+                read_deps: vec![],
+                removed_witnesses: vec![],
+                co_signed: false,
+                authorization: None,
+            },
+            &bob,
+        );
+
+        let carol_tpl_node = ket_core::SemanticNode {
+            id: "fn_other_tplCaller".to_string(),
+            module: "other".to_string(),
+            kind: ket_core::NodeKind::Function,
+            name: "tplCaller".to_string(),
+            language: "ts".to_string(),
+            file_path: Some("other.ts".to_string()),
+            directive: None,
+            order_rank: None,
+            leading_trivia: None,
+            previous_names: vec![],
+            exported: true,
+            is_default_export: false,
+            contract: ket_core::Contract {
+                signature: "export function tplCaller(c: any): boolean".to_string(),
+                behavior_tags: vec![],
+                signature_spans: vec![],
+            },
+            body: "export function tplCaller(c: any): boolean { return @{fn_other_useEvilSpan}(c); }"
+                .to_string(),
+            edges: vec![],
+            external_imports: vec![],
+            symbol_spans: vec![],
+            span_indexed: false,
+            assumptions: vec![],
+        };
+        commit_signed_patch(
+            &mut ws,
+            ket_core::CausalPatch {
+                id: "p_carol_tpl_only".to_string(),
+                author: "carol".to_string(),
+                intent: "legacy template ref without edges".to_string(),
+                goal_id: None,
+                base_frontier: String::new(),
+                parents: vec![],
+                assumes: vec![],
+                mutates: vec![ket_core::GraphOp::AddNode {
+                    node: carol_tpl_node,
+                }],
+                witnesses: vec![],
+                principal: Some(ket_core::Principal {
+                    actor_id: "carol".to_string(),
+                    actor_type: ket_core::ActorType::Agent,
+                    delegated_by: "alice".to_string(),
+                    session_id: None,
+                }),
+                signature: None,
+                read_deps: vec![],
+                removed_witnesses: vec![],
+                co_signed: false,
+                authorization: None,
+            },
+            &carol,
+        );
+
+        let mod_query_assumption = ws
+            .repo
+            .graph
+            .assume_query(ket_core::QueryKind::ModuleNodes, "m");
+        commit_signed_patch(
+            &mut ws,
+            ket_core::CausalPatch {
+                id: "p_dave_mod_query".to_string(),
+                author: "dave".to_string(),
+                intent: "module query assumption on m".to_string(),
+                goal_id: None,
+                base_frontier: String::new(),
+                parents: vec![],
+                assumes: vec![mod_query_assumption],
+                mutates: vec![ket_core::GraphOp::MutateBody {
+                    node_id: "fn_m_keepFn".to_string(),
+                    new_body: "export function keepFn(x: number): number { return x + 99; }"
+                        .to_string(),
+                    new_edges: vec![],
+                    new_symbol_spans: Some(vec![]),
+                }],
+                witnesses: vec![],
+                principal: Some(ket_core::Principal {
+                    actor_id: "dave".to_string(),
+                    actor_type: ket_core::ActorType::Agent,
+                    delegated_by: "alice".to_string(),
+                    session_id: None,
+                }),
+                signature: None,
+                read_deps: vec![],
+                removed_witnesses: vec![],
+                co_signed: false,
+                authorization: None,
+            },
+            &dave,
+        );
+
+        let excise_res = signed_call(
+            &mut ws,
+            "ket_excise_actor",
+            json!({ "actorId": "compromised", "requesterId": "alice" }),
+            &alice,
+        );
+        assert_eq!(excise_res["ok"], true, "excise failed: {excise_res}");
+
+        let malicious: Vec<&str> = excise_res["partition"]["malicious"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        let tainted: Vec<&str> = excise_res["partition"]["tainted"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(malicious, vec!["p_evil_type"]);
+        assert_eq!(
+            tainted,
+            vec!["p_bob_span_only", "p_carol_tpl_only", "p_dave_mod_query"]
+        );
+        assert_eq!(excise_res["partition"]["clean"].as_array().unwrap().len(), 1);
+
+        assert!(ws.repo.graph.get_node("type_m_EvilCfg").is_none());
+        assert!(ws.repo.graph.get_node("fn_other_useEvilSpan").is_none());
+        assert!(ws.repo.graph.get_node("fn_other_tplCaller").is_none());
+        assert!(ws
+            .repo
+            .graph
+            .get_node("fn_m_keepFn")
+            .unwrap()
+            .body
+            .contains("return x;"));
+        assert!(ws
+            .repo
+            .graph
+            .get_node("fn_other_independent")
+            .unwrap()
+            .body
+            .contains("return x + 42;"));
+    }
+
+    #[test]
+    fn ket_excise_actor_taints_module_nodes_query_after_genesis_node_removal() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        fs::write(
+            src_dir.path().join("vault.ts"),
+            "export function secret(x: number): number { return x; }\n",
+        )
+        .unwrap();
+        fs::write(
+            src_dir.path().join("other.ts"),
+            "export function keep(x: number): number { return x; }\n",
+        )
+        .unwrap();
+
+        let mut ws = KetWorkspaceServer::new(
+            src_dir.path(),
+            Some(store_dir.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+        attach_oxc_fallback_if_no_tsc(&mut ws);
+
+        let alice = ActorKeyPair::generate("alice").unwrap();
+        let compromised = ActorKeyPair::generate("compromised").unwrap();
+        let bob = ActorKeyPair::generate("bob").unwrap();
+        ws.register_public_key_agent(
+            "alice",
+            &alice.public_key_b64,
+            CapabilityPolicy::operator_full(),
+        );
+        ws.register_public_key_agent(
+            "compromised",
+            &compromised.public_key_b64,
+            CapabilityPolicy::default(),
+        );
+        ws.register_public_key_agent("bob", &bob.public_key_b64, CapabilityPolicy::default());
+
+        assert_eq!(
+            signed_call(
+                &mut ws,
+                "ket_land",
+                json!({
+                    "actorId": "alice",
+                    "module": "other",
+                    "symbol": "keep",
+                    "code": "export function keep(x: number): number { return x + 7; }"
+                }),
+                &alice,
+            )["ok"],
+            true
+        );
+
+        let mut remove_patch = ket_core::CausalPatch {
+            id: "p_del_vault_secret".to_string(),
+            author: "compromised".to_string(),
+            intent: "delete genesis node in vault".to_string(),
+            goal_id: None,
+            base_frontier: ws.repo.frontier_id(),
+            parents: vec![],
+            assumes: vec![],
+            mutates: vec![ket_core::GraphOp::RemoveNode {
+                node_id: "fn_vault_secret".to_string(),
+            }],
+            witnesses: vec![],
+            principal: Some(ket_core::Principal {
+                actor_id: "compromised".to_string(),
+                actor_type: ket_core::ActorType::Agent,
+                delegated_by: "alice".to_string(),
+                session_id: None,
+            }),
+            signature: None,
+            read_deps: vec![],
+            removed_witnesses: vec![],
+            co_signed: false,
+            authorization: None,
+        };
+        let sig = ket_crypto::sign_patch(&mut remove_patch, &compromised).unwrap();
+        remove_patch.signature = Some(sig);
+        ket_lang::replay_frontier_batch_on_repo(
+            &ws.registry,
+            &mut ws.repo,
+            std::slice::from_ref(&remove_patch),
+        )
+        .unwrap();
+        ws.log.append(remove_patch.clone()).unwrap();
+        ws.envs.land_in_env("dev", remove_patch.clone()).unwrap();
+        ws.finality
+            .settle_with_reason(&remove_patch.id, "test-settled");
+
+        let empty_vault_assumption = ws
+            .repo
+            .graph
+            .assume_query(ket_core::QueryKind::ModuleNodes, "vault");
+        assert!(matches!(
+            &empty_vault_assumption,
+            ket_core::Assumption::Query {
+                query: ket_core::QueryKind::ModuleNodes,
+                target,
+                expected_node_ids,
+            } if target == "vault" && expected_node_ids.is_empty()
+        ));
+
+        let mut bob_patch = ket_core::CausalPatch {
+            id: "p_bob_assumes_empty_vault".to_string(),
+            author: "bob".to_string(),
+            intent: "assumes vault module is empty".to_string(),
+            goal_id: None,
+            base_frontier: ws.repo.frontier_id(),
+            parents: vec![],
+            assumes: vec![empty_vault_assumption],
+            mutates: vec![ket_core::GraphOp::MutateBody {
+                node_id: "fn_other_keep".to_string(),
+                new_body: "export function keep(x: number): number { return x + 999; }".to_string(),
+                new_edges: vec![],
+                new_symbol_spans: Some(vec![]),
+            }],
+            witnesses: vec![],
+            principal: Some(ket_core::Principal {
+                actor_id: "bob".to_string(),
+                actor_type: ket_core::ActorType::Agent,
+                delegated_by: "alice".to_string(),
+                session_id: None,
+            }),
+            signature: None,
+            read_deps: vec![],
+            removed_witnesses: vec![],
+            co_signed: false,
+            authorization: None,
+        };
+        let bob_sig = ket_crypto::sign_patch(&mut bob_patch, &bob).unwrap();
+        bob_patch.signature = Some(bob_sig);
+        ket_lang::replay_frontier_batch_on_repo(
+            &ws.registry,
+            &mut ws.repo,
+            std::slice::from_ref(&bob_patch),
+        )
+        .unwrap();
+        ws.log.append(bob_patch.clone()).unwrap();
+        ws.envs.land_in_env("dev", bob_patch.clone()).unwrap();
+        ws.finality
+            .settle_with_reason(&bob_patch.id, "test-settled");
+
+        let excise_res = signed_call(
+            &mut ws,
+            "ket_excise_actor",
+            json!({ "actorId": "compromised", "requesterId": "alice" }),
+            &alice,
+        );
+        assert_eq!(excise_res["ok"], true, "excise failed: {excise_res}");
+        assert_eq!(
+            excise_res["partition"]["malicious"],
+            json!(["p_del_vault_secret"])
+        );
+        assert_eq!(
+            excise_res["partition"]["tainted"],
+            json!(["p_bob_assumes_empty_vault"])
+        );
+        assert!(ws.repo.graph.get_node("fn_vault_secret").is_some());
+        assert!(ws
+            .repo
+            .graph
+            .get_node("fn_other_keep")
+            .unwrap()
+            .body
+            .contains("return x + 7;"));
+    }
+
+    #[test]
     fn packed_checkpoint_hydrates_in_single_read_and_falls_back_to_objects() {
         let store_dir = tempfile::tempdir().unwrap();
         let store = ContentObjectStore::open(store_dir.path()).unwrap();
