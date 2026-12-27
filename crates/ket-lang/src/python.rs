@@ -756,21 +756,21 @@ impl LanguageAdapter for PythonLanguageAdapter {
 }
 
 pub(crate) const CHECK_SYNTAX_ONLY: &str = r"
-import os, py_compile, sys, tempfile
-temp_dir = tempfile.mkdtemp(prefix='ket_py_syn_')
-py_compile.compile(sys.argv[1], cfile=os.path.join(temp_dir, 'check.pyc'), doraise=True)
+import sys
+path = sys.argv[1]
+with open(path, 'rb') as source:
+    compile(source.read(), path, 'exec', dont_inherit=True)
 ";
 
 pub(crate) const CHECK_PROJECT_IMPORTS: &str = r"
-import ast, importlib.util, os, py_compile, sys, tempfile, tokenize
+import ast, importlib.util, os, sys
 path = sys.argv[1]
 project_dir = sys.argv[2] if len(sys.argv) > 2 else os.path.dirname(path)
 base_path = list(sys.path)
-temp_dir = tempfile.mkdtemp(prefix='ket_py_chk_')
-pyc_path = os.path.join(temp_dir, 'check.pyc')
-py_compile.compile(path, cfile=pyc_path, doraise=True)
-with tokenize.open(path) as source:
-    tree = ast.parse(source.read(), filename=path)
+with open(path, 'rb') as source:
+    raw = source.read()
+compile(raw, path, 'exec', dont_inherit=True)
+tree = ast.parse(raw, filename=path)
 try:
     sys.path[:] = [os.path.dirname(path), os.path.join(project_dir, 'src')] + base_path
     for stmt in tree.body:

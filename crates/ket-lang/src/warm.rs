@@ -185,17 +185,16 @@ rl.on('close', () => process.exit(0));
 ";
 
 const PY_WORKER_SCRIPT: &str = r#"
-import ast, importlib, importlib.util, json, os, py_compile, sys, tempfile, tokenize
+import ast, importlib, importlib.util, json, os, sys
 
 base_path = list(sys.path)
-temp_dir = tempfile.mkdtemp(prefix='ket_py_warm_')
-pyc_path = os.path.join(temp_dir, 'check.pyc')
 
 def check_one(path, cwd, check_imports):
-    py_compile.compile(path, cfile=pyc_path, doraise=True)
+    with open(path, 'rb') as source:
+        raw = source.read()
+    compile(raw, path, 'exec', dont_inherit=True)
     if check_imports:
-        with tokenize.open(path) as source:
-            tree = ast.parse(source.read(), filename=path)
+        tree = ast.parse(raw, filename=path)
         importlib.invalidate_caches()
         try:
             sys.path[:] = [os.path.dirname(path), os.path.join(cwd, 'src')] + base_path
@@ -236,22 +235,21 @@ for line in sys.stdin:
 "#;
 
 const PY_BATCH_SCRIPT: &str = r#"
-import ast, importlib.util, json, os, py_compile, sys, tempfile, tokenize
+import ast, importlib.util, json, os, sys
 
 check_imports = sys.argv[1] == "1"
 cwd = sys.argv[2]
 files = sys.argv[3:]
 base_path = list(sys.path)
-temp_dir = tempfile.mkdtemp(prefix='ket_py_batch_')
-pyc_path = os.path.join(temp_dir, 'check.pyc')
 errors = []
 
 for path in files:
     try:
-        py_compile.compile(path, cfile=pyc_path, doraise=True)
+        with open(path, 'rb') as source:
+            raw = source.read()
+        compile(raw, path, 'exec', dont_inherit=True)
         if check_imports:
-            with tokenize.open(path) as source:
-                tree = ast.parse(source.read(), filename=path)
+            tree = ast.parse(raw, filename=path)
             try:
                 sys.path[:] = [os.path.dirname(path), os.path.join(cwd, 'src')] + base_path
                 for stmt in tree.body:
