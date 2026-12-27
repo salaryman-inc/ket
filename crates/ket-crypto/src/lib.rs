@@ -4,7 +4,7 @@ use fips204::ml_dsa_87;
 use fips204::traits::{SerDes, Signer, Verifier};
 use ket_core::{ActorId, CausalPatch, EdgeKind, GraphOp, LandingAuthorization, NodeId, PatchId};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha512};
+use sha2::{Digest, Sha384, Sha512};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, Read};
@@ -19,8 +19,9 @@ pub mod policy;
 pub mod provenance;
 pub mod schema;
 pub use crl::{
-    canonical_crl_payload, sign_crl, verify_crl_offline, verify_crl_signature,
-    verify_signed_cert_with_crl, CrlEntry, SignedCrl,
+    canonical_crl_payload, prune_expired_crl_entries, sign_crl, verify_cert_chain_with_crl,
+    verify_crl_offline, verify_crl_offline_at, verify_crl_signature, verify_signed_cert_with_crl,
+    CrlEntry, SignedCrl,
 };
 pub use lms::{
     canonical_release_manifest_bytes, canonical_release_root_recovery_bytes,
@@ -386,8 +387,20 @@ impl CapabilityPolicy {
     }
 }
 
+fn pattern_covers(pattern: &str, value: &str) -> bool {
+    if pattern == "*" || pattern == value {
+        return true;
+    }
+    if let Some(prefix) = pattern.strip_suffix("/*") {
+        if let Some(rest) = value.strip_prefix(prefix).and_then(|s| s.strip_prefix('/')) {
+            return !rest.is_empty() && !rest.contains('/');
+        }
+    }
+    false
+}
+
 pub fn allows_pattern(patterns: &[String], value: &str) -> bool {
-    patterns.iter().any(|p| p == "*" || p == value)
+    patterns.iter().any(|p| pattern_covers(p, value))
 }
 
 pub fn patterns_attenuate(issuer_patterns: &[String], child_patterns: &[String]) -> bool {
@@ -396,7 +409,7 @@ pub fn patterns_attenuate(issuer_patterns: &[String], child_patterns: &[String])
     }
     child_patterns
         .iter()
-        .all(|child| child != "*" && issuer_patterns.iter().any(|issuer| issuer == child))
+        .all(|child| child != "*" && issuer_patterns.iter().any(|issuer| pattern_covers(issuer, child)))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1045,6 +1058,13 @@ pub enum CertDecision {
         #[serde(rename = "notAfter")]
         not_after: u64,
     },
+    DeniedStaleCrl {
+        #[serde(rename = "issuerId")]
+        issuer_id: String,
+        now: u64,
+        #[serde(rename = "nextUpdate")]
+        next_update: u64,
+    },
 }
 
 impl CertDecision {
@@ -1058,8 +1078,89 @@ impl CertDecision {
             Self::DeniedRevoked { cert_id } => format!("denied_revoked:{cert_id}"),
             Self::DeniedNotYetValid { .. } => "denied_not_yet_valid".to_string(),
             Self::DeniedExpired { .. } => "denied_expired".to_string(),
+            Self::DeniedStaleCrl { issuer_id, .. } => format!("denied_stale_crl:{issuer_id}"),
         }
     }
+}
+
+/// Canonical proof-of-possession signing payload binding an HTTP request to a [`ShortLivedCert`].
+pub fn canonical_cert_pop_payload(
+    method: &str,
+    path_and_query: &str,
+    body_sha384: &str,
+    cert_id: &str,
+    timestamp: u64,
+    nonce: &str,
+) -> Vec<u8> {
+    let mut out = b"ket-http-pop-v1:".to_vec();
+    let obj = serde_json::json!({
+        "method": method.to_ascii_uppercase(),
+        "path": path_and_query,
+        "bodySha384": body_sha384,
+        "certId": cert_id,
+        "timestamp": timestamp,
+        "nonce": nonce,
+    });
+    out.extend_from_slice(&serde_json::to_vec(&obj).unwrap_or_default());
+    out
+}
+
+/// Produce an ML-DSA-87 proof-of-possession signature for an HTTP request authenticated with `cert`.
+pub fn sign_cert_pop_request(
+    subject_key: &ActorKeyPair,
+    cert: &ShortLivedCert,
+    method: &str,
+    path_and_query: &str,
+    body: &[u8],
+    timestamp: u64,
+    nonce: &str,
+) -> Result<String, String> {
+    if subject_key.public_key_b64 != cert.subject_public_key_b64 {
+        return Err(
+            "Signing key public key does not match X-Ket-Cert subjectPublicKeyB64".into(),
+        );
+    }
+    let body_sha384 = hex::encode(Sha384::digest(body));
+    let payload = canonical_cert_pop_payload(
+        method,
+        path_and_query,
+        &body_sha384,
+        &cert.cert_id,
+        timestamp,
+        nonce,
+    );
+    subject_key.sign_bytes(&payload)
+}
+
+/// Verify an ML-DSA-87 proof-of-possession signature over an HTTP request against `cert`'s subject public key.
+pub fn verify_cert_pop_request(
+    cert: &ShortLivedCert,
+    method: &str,
+    path_and_query: &str,
+    body: &[u8],
+    timestamp: u64,
+    nonce: &str,
+    signature_b64: &str,
+) -> bool {
+    let subject_pub = ActorKeyPair {
+        actor_id: cert.actor_id.clone(),
+        algorithm: "ML-DSA-87".to_string(),
+        public_key_b64: cert.subject_public_key_b64.clone(),
+        private_key_b64: None,
+    };
+    if subject_pub.validate_public().is_err() {
+        return false;
+    }
+    let body_sha384 = hex::encode(Sha384::digest(body));
+    let payload = canonical_cert_pop_payload(
+        method,
+        path_and_query,
+        &body_sha384,
+        &cert.cert_id,
+        timestamp,
+        nonce,
+    );
+    subject_pub.verify_bytes(&payload, signature_b64)
 }
 
 fn canonical_cert_payload(cert: &ShortLivedCert) -> Vec<u8> {

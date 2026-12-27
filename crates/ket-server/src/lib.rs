@@ -13,9 +13,9 @@ pub mod tenant;
 
 pub use http::{KetServerConfig, KetServerHandle};
 pub use oidc::{
-    verify_jwt_with_jwks, CaError, CaService, Ed25519OidcSigner, Es256OidcSigner,
-    HttpJwksProvider, Jwk, JwksDocument, JwksProvider, OidcClaimPolicyRule, OidcIssueRequest,
-    OidcIssueResponse, OidcProviderConfig, OidcProviderKind, RevokeCertRequest,
+    validate_jwks_uri, verify_jwt_with_jwks, CaError, CaService, Ed25519OidcSigner,
+    Es256OidcSigner, HttpJwksProvider, Jwk, JwksDocument, JwksProvider, OidcClaimPolicyRule,
+    OidcIssueRequest, OidcIssueResponse, OidcProviderConfig, OidcProviderKind, RevokeCertRequest,
     StaticJwksProvider, SubDelegateRequest, VerifiedOidcClaims,
 };
 pub use otlp::export_otlp_traces_http;
@@ -26,6 +26,7 @@ pub use storage::{
     StructuredSqlMetadataStore, TenantTokenRecord,
 };
 pub use tenant::{
-    ApprovePreviewRequest, AttachReleaseRequest, CreatePreviewRequest, TenantCaller, TenantError,
-    TenantManager, UpdatePreviewDeploymentRequest,
+    ApprovePreviewRequest, AttachReleaseRequest, CertPopAuth, CreatePreviewRequest,
+    IssuedTenantToken, TenantCaller, TenantError, TenantManager, UpdatePreviewDeploymentRequest,
+    DEFAULT_TENANT_TOKEN_TTL_SECS, MAX_TENANT_TOKEN_TTL_SECS,
 };

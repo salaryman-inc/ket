@@ -13,6 +13,10 @@ const fn default_max_cert_ttl() -> u64 {
     3600
 }
 
+fn default_star_patterns() -> Vec<String> {
+    vec!["*".to_string()]
+}
+
 /// Organization-level capability policy baseline and guardrails inherited by all org repositories.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -31,6 +35,12 @@ pub struct OrgCapabilityPolicy {
     /// Maximum short-lived certificate lifetime in seconds permitted by the org CA.
     #[serde(default = "default_max_cert_ttl")]
     pub max_cert_ttl_secs: u64,
+    /// Allowed environment patterns that repositories and certificates in this org may target.
+    #[serde(default = "default_star_patterns")]
+    pub allowed_envs: Vec<String>,
+    /// Allowed module patterns that repositories and certificates in this org may target.
+    #[serde(default = "default_star_patterns")]
+    pub allowed_modules: Vec<String>,
 }
 
 impl OrgCapabilityPolicy {
@@ -43,7 +53,40 @@ impl OrgCapabilityPolicy {
             network_effect_allowed_repos: Vec::new(),
             db_effect_allowed_repos: Vec::new(),
             max_cert_ttl_secs: default_max_cert_ttl(),
+            allowed_envs: default_star_patterns(),
+            allowed_modules: default_star_patterns(),
         }
+    }
+
+    /// Resolve effective `(allowed_envs, allowed_modules)` for `repo_name`, failing closed on any escalation.
+    pub fn effective_scope_bounds(
+        &self,
+        repo_name: &str,
+        override_cfg: &RepoCapabilityOverride,
+    ) -> Result<(Vec<String>, Vec<String>), String> {
+        let envs = if let Some(ref req_envs) = override_cfg.allowed_envs {
+            if !patterns_attenuate(&self.allowed_envs, req_envs) {
+                return Err(format!(
+                    "Repo '{repo_name}' override allowedEnvs escalates beyond org '{}' policy",
+                    self.org_id
+                ));
+            }
+            req_envs.clone()
+        } else {
+            self.allowed_envs.clone()
+        };
+        let modules = if let Some(ref req_modules) = override_cfg.allowed_modules {
+            if !patterns_attenuate(&self.allowed_modules, req_modules) {
+                return Err(format!(
+                    "Repo '{repo_name}' override allowedModules escalates beyond org '{}' policy",
+                    self.org_id
+                ));
+            }
+            req_modules.clone()
+        } else {
+            self.allowed_modules.clone()
+        };
+        Ok((envs, modules))
     }
 
     /// Merge a repository-level override onto this org policy, failing closed on any disallowed escalation.
@@ -194,6 +237,8 @@ impl OrgCapabilityPolicy {
             None => self.require_approval,
         };
 
+        let _ = self.effective_scope_bounds(repo_name, override_cfg)?;
+
         Ok((effective, effective_require_approval))
     }
 
@@ -228,6 +273,8 @@ impl OrgCapabilityPolicy {
             can_excise_actors: Some(repo_policy.can_excise_actors),
             can_manage_policy: Some(repo_policy.can_manage_policy),
             require_approval: Some(repo_require_approval),
+            allowed_envs: None,
+            allowed_modules: None,
         };
         self.merge_repo_override(repo_name, &override_cfg)
     }
@@ -286,4 +333,8 @@ pub struct RepoCapabilityOverride {
     pub can_manage_policy: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub require_approval: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_envs: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_modules: Option<Vec<String>>,
 }

@@ -8,14 +8,15 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use ket_core::{KetRepo, SemanticGraph, SemanticNode};
 use ket_crypto::{
-    verify_crl_offline, KeyRegistry, LogEntry, PatchLogStore, ShortLivedCert, SignedCrl,
-    SlsaProvenanceBundle,
+    sign_cert_pop_request, verify_crl_offline, ActorKeyPair, KeyRegistry, LogEntry, PatchLogStore,
+    ShortLivedCert, SignedCrl, SlsaProvenanceBundle,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha384};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -61,6 +62,8 @@ pub struct SyncPushRequest {
     pub inventory: SyncInventory,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signer_cert: Option<ShortLivedCert>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signer_cert_chain: Vec<ShortLivedCert>,
 }
 
 /// Response payload returned by `POST /v1/repos/{org}/{repo}/sync/push`.
@@ -78,6 +81,8 @@ pub struct SyncPushResponse {
 pub struct RemoteAuth {
     pub bearer_token: Option<String>,
     pub cert: Option<ShortLivedCert>,
+    pub cert_key: Option<ActorKeyPair>,
+    pub cert_chain: Vec<ShortLivedCert>,
 }
 
 impl RemoteAuth {
@@ -86,27 +91,89 @@ impl RemoteAuth {
         Self {
             bearer_token: Some(token.into()),
             cert: None,
+            cert_key: None,
+            cert_chain: Vec::new(),
         }
     }
 
-    /// Construct credentials carrying a short-lived ML-DSA-87 certificate.
-    pub const fn with_cert(cert: ShortLivedCert) -> Self {
+    /// Construct credentials carrying a short-lived ML-DSA-87 certificate and its subject signing key
+    /// for per-request proof-of-possession signatures.
+    pub const fn with_cert(cert: ShortLivedCert, cert_key: ActorKeyPair) -> Self {
         Self {
             bearer_token: None,
             cert: Some(cert),
+            cert_key: Some(cert_key),
+            cert_chain: Vec::new(),
         }
     }
 
-    fn apply_headers<B>(&self, mut req: ureq::RequestBuilder<B>) -> Result<ureq::RequestBuilder<B>> {
+    /// Attach an ancestor delegation chain (`X-Ket-Cert-Chain`) for a sub-delegated certificate.
+    #[must_use]
+    pub fn with_cert_chain(mut self, cert_chain: Vec<ShortLivedCert>) -> Self {
+        self.cert_chain = cert_chain;
+        self
+    }
+
+    fn apply_headers<B>(
+        &self,
+        method: &str,
+        url: &str,
+        body: &[u8],
+        mut req: ureq::RequestBuilder<B>,
+    ) -> Result<ureq::RequestBuilder<B>> {
         if let Some(ref token) = self.bearer_token {
             req = req.header("Authorization", &format!("Bearer {token}"));
         }
         if let Some(ref cert) = self.cert {
+            let key = self.cert_key.as_ref().ok_or_else(|| {
+                "X-Ket-Cert authentication requires the subject's ML-DSA-87 private key for proof-of-possession"
+                    .to_string()
+            })?;
             let encoded = B64.encode(serde_json::to_vec(cert).map_err(err)?);
             req = req.header("X-Ket-Cert", &encoded);
+            if !self.cert_chain.is_empty() {
+                let encoded_chain = B64.encode(serde_json::to_vec(&self.cert_chain).map_err(err)?);
+                req = req.header("X-Ket-Cert-Chain", &encoded_chain);
+            }
+            let path_and_query = extract_path_and_query(url)?;
+            let timestamp = unix_now();
+            let mut nonce_bytes = [0u8; 16];
+            rand_core::RngCore::try_fill_bytes(&mut rand_core::OsRng, &mut nonce_bytes)
+                .map_err(err)?;
+            let nonce = hex::encode(nonce_bytes);
+            let signature = sign_cert_pop_request(
+                key,
+                cert,
+                method,
+                &path_and_query,
+                body,
+                timestamp,
+                &nonce,
+            )?;
+            req = req
+                .header("X-Ket-Cert-Timestamp", &timestamp.to_string())
+                .header("X-Ket-Cert-Nonce", &nonce)
+                .header("X-Ket-Cert-Signature", &signature);
         }
         Ok(req)
     }
+}
+
+fn extract_path_and_query(url: &str) -> Result<String> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .ok_or_else(|| format!("Invalid HTTP(S) URL '{url}'"))?;
+    match rest.find('/') {
+        Some(idx) => Ok(rest[idx..].to_string()),
+        None => Ok("/".to_string()),
+    }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// Summary statistics returned by `push` and `pull`.
@@ -309,7 +376,9 @@ impl HttpStore {
 
     fn fetch_refs(&self) -> Result<SyncRefsResponse> {
         let url = format!("{}/sync/refs", self.base_url);
-        let req = self.auth.apply_headers(self.agent.get(&url))?;
+        let req = self
+            .auth
+            .apply_headers("GET", &url, &[], self.agent.get(&url))?;
         let mut resp = req.call().map_err(|e| format!("GET {url}: {e}"))?;
         Self::check_status(&mut resp, "GET sync/refs")?;
         resp.body_mut()
@@ -319,9 +388,13 @@ impl HttpStore {
 
     fn pull_refs(&self) -> Result<SyncRefsResponse> {
         let url = format!("{}/sync/pull", self.base_url);
-        let req = self.auth.apply_headers(self.agent.post(&url))?;
+        let body = b"{}".to_vec();
+        let req = self
+            .auth
+            .apply_headers("POST", &url, &body, self.agent.post(&url))?
+            .header("Content-Type", "application/json");
         let mut resp = req
-            .send_json(serde_json::json!({}))
+            .send(&body[..])
             .map_err(|e| format!("POST {url}: {e}"))?;
         Self::check_status(&mut resp, "POST sync/pull")?;
         resp.body_mut()
@@ -331,9 +404,13 @@ impl HttpStore {
 
     fn commit_push(&self, payload: &SyncPushRequest) -> Result<SyncPushResponse> {
         let url = format!("{}/sync/push", self.base_url);
-        let req = self.auth.apply_headers(self.agent.post(&url))?;
+        let body = encode(payload)?;
+        let req = self
+            .auth
+            .apply_headers("POST", &url, &body, self.agent.post(&url))?
+            .header("Content-Type", "application/json");
         let mut resp = req
-            .send_json(payload)
+            .send(&body[..])
             .map_err(|e| format!("POST {url}: {e}"))?;
         Self::check_status(&mut resp, "POST sync/push")?;
         resp.body_mut()
@@ -346,7 +423,9 @@ impl RemoteStore for HttpStore {
     fn get_bytes(&self, hash: &str, ext: &str) -> Result<Vec<u8>> {
         validate(hash)?;
         let url = format!("{}/sync/objects/{hash}?ext={ext}", self.base_url);
-        let req = self.auth.apply_headers(self.agent.get(&url))?;
+        let req = self
+            .auth
+            .apply_headers("GET", &url, &[], self.agent.get(&url))?;
         let mut resp = req.call().map_err(|e| format!("GET {url}: {e}"))?;
         Self::check_status(&mut resp, &format!("GET object {hash}"))?;
         let bytes = resp
@@ -364,7 +443,7 @@ impl RemoteStore for HttpStore {
         let url = format!("{}/sync/objects/{hash}?ext={ext}", self.base_url);
         let req = self
             .auth
-            .apply_headers(self.agent.post(&url))?
+            .apply_headers("POST", &url, data, self.agent.post(&url))?
             .header("Content-Type", "application/octet-stream");
         let mut resp = req.send(data).map_err(|e| format!("POST {url}: {e}"))?;
         Self::check_status(&mut resp, &format!("POST object {hash}"))?;
@@ -402,13 +481,13 @@ fn verify_head_and_inventory(
     let signer = registry
         .get(&head.signer)
         .ok_or("missing manifest signer")?;
-    let revoked_by_crl = crl.is_some_and(|c| {
-        c.entries
-            .iter()
-            .any(|e| e.actor_id.as_deref() == Some(head.signer.as_str()))
+    let excised_by_crl = crl.is_some_and(|c| {
+        c.entries.iter().any(|e| {
+            e.excise_history && e.actor_id.as_deref() == Some(head.signer.as_str())
+        })
     });
     if ws.access.revoked_actors.contains_key(&head.signer)
-        || revoked_by_crl
+        || excised_by_crl
         || (!ws.keys.keys.is_empty() && ws.keys.get(&head.signer).is_none())
         || !signer.verify_bytes(
             format!("ket-sync-v1:{}", head.manifest).as_bytes(),
@@ -540,6 +619,23 @@ pub fn push(ws: &KetWorkspaceServer, remote: &Path) -> Result<Transfer> {
     Ok(stats)
 }
 
+fn resolve_auth_with_workspace(
+    ws: &KetWorkspaceServer,
+    auth: Option<&RemoteAuth>,
+) -> Option<RemoteAuth> {
+    let mut resolved = auth?.clone();
+    if let Some(ref cert) = resolved.cert {
+        if resolved.cert_key.is_none() {
+            if let Ok(local) = ws.local_signer() {
+                if local.public_key_b64 == cert.subject_public_key_b64 {
+                    resolved.cert_key = Some(local);
+                }
+            }
+        }
+    }
+    Some(resolved)
+}
+
 /// Publish missing blobs and audit segments to a hosted HTTP(S) `ket-server` repository.
 pub fn push_url(
     ws: &KetWorkspaceServer,
@@ -552,7 +648,8 @@ pub fn push_url(
     let _lock = ws.lock_snapshot()?;
     ready(ws)?;
     let (initial, checkpoint, inventory, head) = build_push_bundle(ws)?;
-    let store = HttpStore::new(remote_url, auth);
+    let resolved_auth = resolve_auth_with_workspace(ws, auth);
+    let store = HttpStore::new(remote_url, resolved_auth.as_ref());
     let mut stats = Transfer {
         frontier: ws.repo.frontier_id(),
         ..Transfer::default()
@@ -591,7 +688,10 @@ pub fn push_url(
     let push_resp = store.commit_push(&SyncPushRequest {
         head,
         inventory,
-        signer_cert: auth.and_then(|a| a.cert.clone()),
+        signer_cert: resolved_auth.as_ref().and_then(|a| a.cert.clone()),
+        signer_cert_chain: resolved_auth
+            .as_ref()
+            .map_or_else(Vec::new, |a| a.cert_chain.clone()),
     })?;
     if !push_resp.ok {
         return Err("remote server rejected push".into());
@@ -634,7 +734,8 @@ pub fn pull_url(
     }
     ws.mutate(true, |ws| {
         ready(ws)?;
-        let store = HttpStore::new(remote_url, auth);
+        let resolved_auth = resolve_auth_with_workspace(ws, auth);
+        let store = HttpStore::new(remote_url, resolved_auth.as_ref());
         let refs = store.pull_refs()?;
         if let Some(ref crl) = refs.crl {
             if ws.trusted_cas.contains_key(&crl.issuer_id) {
@@ -687,7 +788,7 @@ pub fn fetch_provenance_url(
         .http_status_as_error(false)
         .build();
     let agent: ureq::Agent = config.into();
-    let req = auth.apply_headers(agent.get(&url))?;
+    let req = auth.apply_headers("GET", &url, &[], agent.get(&url))?;
     let mut resp = req.call().map_err(|e| format!("GET {url}: {e}"))?;
     HttpStore::check_status(&mut resp, "GET provenance")?;
     resp.body_mut()
@@ -735,12 +836,13 @@ fn pull_from_store_locked(
             }
         } else {
             let entry: LogEntry = store.get_json(hash)?;
-            let revoked_by_crl = crl.is_some_and(|c| {
-                c.entries
-                    .iter()
-                    .any(|e| e.actor_id.as_deref() == Some(entry.patch.author.as_str()))
+            let excised_by_crl = crl.is_some_and(|c| {
+                c.entries.iter().any(|e| {
+                    e.excise_history
+                        && e.actor_id.as_deref() == Some(entry.patch.author.as_str())
+                })
             });
-            if ws.access.revoked_actors.contains_key(&entry.patch.author) || revoked_by_crl {
+            if ws.access.revoked_actors.contains_key(&entry.patch.author) || excised_by_crl {
                 return Err("Incoming patch signed by a revoked actor".into());
             }
             log.entries.push(entry);

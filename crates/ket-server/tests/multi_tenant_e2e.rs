@@ -16,10 +16,11 @@ use ket_core::{
     PreviewDeployStatus, SemanticGraph, SemanticNode, TelemetryCollector, Witness,
 };
 use ket_crypto::{
-    sign_cert, verify_crl_offline, verify_signed_cert_with_crl, verify_slsa_provenance_bundle,
-    ActorKeyPair, CapabilityPolicy, CertDecision, CertScope, LmsReleaseKeyPair,
-    OrgCapabilityPolicy, ReleaseTrustRoot, RepoCapabilityOverride, ShortLivedCert, SignedCrl,
-    SlsaProvenanceBundle, IN_TOTO_STATEMENT_V1, SLSA_PROVENANCE_V1,
+    sign_cert, sign_cert_pop_request, verify_crl_offline, verify_signed_cert_with_crl,
+    verify_slsa_provenance_bundle, ActorKeyPair, CapabilityPolicy, CertDecision, CertScope,
+    LmsReleaseKeyPair, OrgCapabilityPolicy, ReleaseRotationPayload, ReleaseTrustRoot,
+    RepoCapabilityOverride, ShortLivedCert, SignedCrl, SlsaProvenanceBundle, IN_TOTO_STATEMENT_V1,
+    SLSA_PROVENANCE_V1,
 };
 use ket_daemon::remote::{self, RemoteAuth};
 use ket_daemon::workspace::canonical_preview_approval_payload;
@@ -30,10 +31,11 @@ use ket_lang::{
 };
 use ket_server::{
     export_otlp_traces_http, ApprovePreviewRequest, AttachReleaseRequest, CreatePreviewRequest,
-    Ed25519OidcSigner, Es256OidcSigner, HttpJwksProvider, InMemorySqlBackend, KetServerConfig,
-    KetServerHandle, MetadataStore, ObjectStore, OidcIssueRequest, OidcIssueResponse,
-    OidcProviderConfig, OidcProviderKind, RevokeCertRequest, S3Config, S3ObjectStore,
-    StaticJwksProvider, StructuredSqlMetadataStore, SubDelegateRequest,
+    Ed25519OidcSigner, Es256OidcSigner, HttpJwksProvider, InMemorySqlBackend, JwksProvider,
+    KetServerConfig, KetServerHandle, MetadataStore, ObjectStore, OidcClaimPolicyRule,
+    OidcIssueRequest, OidcIssueResponse, OidcProviderConfig, OidcProviderKind, RevokeCertRequest,
+    S3Config, S3ObjectStore, StaticJwksProvider, StructuredSqlMetadataStore, SubDelegateRequest,
+    TenantTokenRecord,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -124,6 +126,33 @@ fn start_local_server(
         cfg.telemetry = tel;
     }
     KetServerHandle::start(cfg).unwrap()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_pop_headers<B>(
+    mut req: ureq::RequestBuilder<B>,
+    cert: &ShortLivedCert,
+    key: &ActorKeyPair,
+    chain: &[ShortLivedCert],
+    method: &str,
+    path_and_query: &str,
+    body: &[u8],
+    timestamp: u64,
+    nonce: &str,
+) -> ureq::RequestBuilder<B> {
+    let cert_header = B64.encode(serde_json::to_vec(cert).unwrap());
+    let sig = sign_cert_pop_request(key, cert, method, path_and_query, body, timestamp, nonce)
+        .unwrap();
+    req = req
+        .header("X-Ket-Cert", &cert_header)
+        .header("X-Ket-Cert-Timestamp", &timestamp.to_string())
+        .header("X-Ket-Cert-Nonce", nonce)
+        .header("X-Ket-Cert-Signature", &sig);
+    if !chain.is_empty() {
+        let chain_header = B64.encode(serde_json::to_vec(chain).unwrap());
+        req = req.header("X-Ket-Cert-Chain", &chain_header);
+    }
+    req
 }
 
 fn make_fn_node(id: &str, module: &str, name: &str, body: &str) -> SemanticNode {
@@ -366,6 +395,7 @@ fn multi_tenant_push_pull_convergence_and_strict_repo_isolation() {
             approver_id: "dev-a".to_string(),
             approver_signature: self_sig,
             approver_cert: None,
+            approver_cert_chain: vec![],
         })
         .unwrap();
     assert_eq!(self_approve.status().as_u16(), 403);
@@ -383,6 +413,7 @@ fn multi_tenant_push_pull_convergence_and_strict_repo_isolation() {
             approver_id: "reviewer-bot".to_string(),
             approver_signature: rev_sig,
             approver_cert: None,
+            approver_cert_chain: vec![],
         })
         .unwrap();
     assert_eq!(rev_approve.status().as_u16(), 200);
@@ -493,12 +524,14 @@ fn oidc_workload_identity_ca_minting_offline_verification_subdelegation_and_crl_
         default_policy_ceiling: CapabilityPolicy::operator_full(),
         default_require_approval: false,
         allowed_repos: vec!["acme/*".to_string()],
+        allowed_repository_owner_ids: vec!["1001".to_string()],
+        repo_id_bindings: BTreeMap::from([("acme/payments".to_string(), "2001".to_string())]),
         claim_rules: vec![],
         clock_skew_secs: 30,
-        jwks_provider: Arc::new(HttpJwksProvider::new(
-            format!("http://{jwks_addr}/jwks"),
-            300,
-        )),
+        jwks_provider: Arc::new(
+            HttpJwksProvider::new(format!("http://{jwks_addr}/jwks"), 300)
+                .with_allow_loopback_http(true),
+        ),
     };
 
     let okta_provider = OidcProviderConfig {
@@ -510,6 +543,8 @@ fn oidc_workload_identity_ca_minting_offline_verification_subdelegation_and_crl_
         default_policy_ceiling: CapabilityPolicy::operator_enrolled(),
         default_require_approval: false,
         allowed_repos: vec!["acme/payments".to_string()],
+        allowed_repository_owner_ids: vec![],
+        repo_id_bindings: BTreeMap::new(),
         claim_rules: vec![],
         clock_skew_secs: 30,
         jwks_provider: Arc::new(StaticJwksProvider::new(okta_idp.jwks())),
@@ -545,7 +580,7 @@ fn oidc_workload_identity_ca_minting_offline_verification_subdelegation_and_crl_
     }
 
     let now = unix_now();
-    let (_cert_sync_dir, mut cert_ws, ci_key) = make_ts_fixture("gha:acme_payments:ci-bot");
+    let (_cert_sync_dir, mut cert_ws, ci_key) = make_ts_fixture("gha:1001:2001:ci-bot");
 
     let expired_jwt = gha_idp
         .sign_jwt(&json!({
@@ -553,6 +588,8 @@ fn oidc_workload_identity_ca_minting_offline_verification_subdelegation_and_crl_
             "aud": "ket-server",
             "sub": "repo:acme/payments:ref:refs/heads/main",
             "repository": "acme/payments",
+            "repository_id": "2001",
+            "repository_owner_id": "1001",
             "actor": "ci-bot",
             "exp": now - 600,
         }))
@@ -582,6 +619,8 @@ fn oidc_workload_identity_ca_minting_offline_verification_subdelegation_and_crl_
             "aud": "ket-server",
             "sub": "repo:acme/payments:ref:refs/heads/main",
             "repository": "acme/payments",
+            "repository_id": "2001",
+            "repository_owner_id": "1001",
             "actor": "ci-bot",
             "exp": now + 600,
             "nbf": now - 10,
@@ -609,7 +648,7 @@ fn oidc_workload_identity_ca_minting_offline_verification_subdelegation_and_crl_
         .unwrap();
     assert_eq!(issue_resp.status().as_u16(), 200);
     let issued: OidcIssueResponse = issue_resp.body_mut().read_json().unwrap();
-    assert_eq!(issued.cert.actor_id, "gha:acme_payments:ci-bot");
+    assert_eq!(issued.cert.actor_id, "gha:1001:2001:ci-bot");
     assert_eq!(
         issued.cert.scope.as_ref().unwrap().allowed_repos,
         vec!["acme/payments".to_string()]
@@ -647,24 +686,122 @@ fn oidc_workload_identity_ca_minting_offline_verification_subdelegation_and_crl_
     assert_eq!(okta_issued.cert.actor_id, "okta:alice@acme.dev");
 
     let cert_header = B64.encode(serde_json::to_vec(&issued.cert).unwrap());
-    let refs_ok = agent
+    let unsigned_cert_denied = agent
         .get(&format!("{}/v1/repos/acme/payments/sync/refs", server.addr))
         .header("X-Ket-Cert", &cert_header)
         .call()
         .unwrap();
+    assert_eq!(
+        unsigned_cert_denied.status().as_u16(),
+        401,
+        "X-Ket-Cert without proof-of-possession must fail closed"
+    );
+
+    let pop_ts = unix_now();
+    let refs_ok = apply_pop_headers(
+        agent.get(&format!("{}/v1/repos/acme/payments/sync/refs", server.addr)),
+        &issued.cert,
+        &ci_key,
+        &[],
+        "GET",
+        "/v1/repos/acme/payments/sync/refs",
+        &[],
+        pop_ts,
+        "nonce-refs-1",
+    )
+    .call()
+    .unwrap();
     assert_eq!(refs_ok.status().as_u16(), 200);
 
-    let refs_other_repo = agent
-        .get(&format!("{}/v1/repos/acme/billing/sync/refs", server.addr))
+    let replay_denied = apply_pop_headers(
+        agent.get(&format!("{}/v1/repos/acme/payments/sync/refs", server.addr)),
+        &issued.cert,
+        &ci_key,
+        &[],
+        "GET",
+        "/v1/repos/acme/payments/sync/refs",
+        &[],
+        pop_ts,
+        "nonce-refs-1",
+    )
+    .call()
+    .unwrap();
+    assert_eq!(
+        replay_denied.status().as_u16(),
+        401,
+        "replayed X-Ket-Cert PoP nonce must be rejected"
+    );
+
+    let stale_pop_denied = apply_pop_headers(
+        agent.get(&format!("{}/v1/repos/acme/payments/sync/refs", server.addr)),
+        &issued.cert,
+        &ci_key,
+        &[],
+        "GET",
+        "/v1/repos/acme/payments/sync/refs",
+        &[],
+        pop_ts.saturating_sub(600),
+        "nonce-stale-1",
+    )
+    .call()
+    .unwrap();
+    assert_eq!(stale_pop_denied.status().as_u16(), 401);
+
+    let wrong_key = ActorKeyPair::generate("impostor").unwrap();
+    let wrong_sig = wrong_key
+        .sign_bytes(&ket_crypto::canonical_cert_pop_payload(
+            "GET",
+            "/v1/repos/acme/payments/sync/refs",
+            &hex::encode(<sha2::Sha384 as sha2::Digest>::digest([])),
+            &issued.cert.cert_id,
+            pop_ts,
+            "nonce-wrong-key",
+        ))
+        .unwrap();
+    let wrong_key_denied = agent
+        .get(&format!("{}/v1/repos/acme/payments/sync/refs", server.addr))
         .header("X-Ket-Cert", &cert_header)
+        .header("X-Ket-Cert-Timestamp", &pop_ts.to_string())
+        .header("X-Ket-Cert-Nonce", "nonce-wrong-key")
+        .header("X-Ket-Cert-Signature", &wrong_sig)
         .call()
         .unwrap();
+    assert_eq!(wrong_key_denied.status().as_u16(), 401);
+
+    let tampered_path_denied = apply_pop_headers(
+        agent.get(&format!("{}/v1/repos/acme/payments/sync/refs", server.addr)),
+        &issued.cert,
+        &ci_key,
+        &[],
+        "GET",
+        "/v1/repos/acme/payments/previews",
+        &[],
+        pop_ts,
+        "nonce-wrong-path",
+    )
+    .call()
+    .unwrap();
+    assert_eq!(tampered_path_denied.status().as_u16(), 401);
+
+    let refs_other_repo = apply_pop_headers(
+        agent.get(&format!("{}/v1/repos/acme/billing/sync/refs", server.addr)),
+        &issued.cert,
+        &ci_key,
+        &[],
+        "GET",
+        "/v1/repos/acme/billing/sync/refs",
+        &[],
+        pop_ts,
+        "nonce-other-repo",
+    )
+    .call()
+    .unwrap();
     assert_eq!(refs_other_repo.status().as_u16(), 403);
 
     cert_ws.add_trusted_ca(&issued.ca_public_key);
     land_price_edit(&mut cert_ws, &ci_key, 99);
     let cert_repo_url = format!("{}/v1/repos/acme/payments", server.addr);
-    let cert_auth = RemoteAuth::with_cert(issued.cert.clone());
+    let cert_auth = RemoteAuth::with_cert(issued.cert.clone(), ci_key.clone());
     let cert_push = remote::push_url(&cert_ws, &cert_repo_url, Some(&cert_auth)).unwrap();
     assert_eq!(cert_push.frontier, "F1");
 
@@ -680,6 +817,7 @@ fn oidc_workload_identity_ca_minting_offline_verification_subdelegation_and_crl_
         scope: Some(CertScope {
             allowed_modules: vec!["lib".to_string()],
             allowed_envs: vec!["dev".to_string()],
+            can_sync_remote: true,
             allowed_repos: vec!["acme/payments".to_string()],
             ..CertScope::default()
         }),
@@ -687,14 +825,89 @@ fn oidc_workload_identity_ca_minting_offline_verification_subdelegation_and_crl_
         issuer_signature: None,
     };
     let child_signed = sign_cert(&ci_key, child_unsigned).unwrap();
+
+    let child_stateless_ok = apply_pop_headers(
+        agent.get(&format!("{}/v1/repos/acme/payments/sync/refs", server.addr)),
+        &child_signed,
+        &worker_key,
+        std::slice::from_ref(&issued.cert),
+        "GET",
+        "/v1/repos/acme/payments/sync/refs",
+        &[],
+        unix_now(),
+        "nonce-child-stateless",
+    )
+    .call()
+    .unwrap();
+    assert_eq!(
+        child_stateless_ok.status().as_u16(),
+        200,
+        "sub-delegated cert with X-Ket-Cert-Chain must authenticate"
+    );
+
+    let multi_repo_escape_child = sign_cert(
+        &ci_key,
+        ShortLivedCert {
+            cert_id: "child-cert-multi-repo".to_string(),
+            actor_id: "worker-ephemeral".to_string(),
+            issuer_id: ci_key.actor_id.clone(),
+            not_before: issued.cert.not_before,
+            not_after: issued.cert.not_after - 60,
+            subject_public_key_b64: worker_key.public_key_b64.clone(),
+            allowed_nodes: vec!["fn_lib_price".to_string()],
+            scope: Some(CertScope {
+                allowed_modules: vec!["lib".to_string()],
+                allowed_envs: vec!["dev".to_string()],
+                allowed_repos: vec!["acme/payments".to_string(), "acme/billing".to_string()],
+                ..CertScope::default()
+            }),
+            issuer_cert_id: Some(issued.cert.cert_id.clone()),
+            issuer_signature: None,
+        },
+    )
+    .unwrap();
+    let delegate_multi_repo_denied = agent
+        .post(&format!("{}/v1/ca/delegate", server.addr))
+        .send_json(SubDelegateRequest {
+            parent_cert: issued.cert.clone(),
+            child_cert: multi_repo_escape_child,
+            cert_chain: vec![],
+        })
+        .unwrap();
+    assert_eq!(
+        delegate_multi_repo_denied.status().as_u16(),
+        403,
+        "delegate must verify ALL allowedRepos, not only the first"
+    );
+
     let delegate_ok = agent
         .post(&format!("{}/v1/ca/delegate", server.addr))
         .send_json(SubDelegateRequest {
             parent_cert: issued.cert.clone(),
-            child_cert: child_signed,
+            child_cert: child_signed.clone(),
+            cert_chain: vec![],
         })
         .unwrap();
     assert_eq!(delegate_ok.status().as_u16(), 200);
+
+    let child_persisted_ok = apply_pop_headers(
+        agent.get(&format!("{}/v1/repos/acme/payments/sync/refs", server.addr)),
+        &child_signed,
+        &worker_key,
+        &[],
+        "GET",
+        "/v1/repos/acme/payments/sync/refs",
+        &[],
+        unix_now(),
+        "nonce-child-persisted",
+    )
+    .call()
+    .unwrap();
+    assert_eq!(
+        child_persisted_ok.status().as_u16(),
+        200,
+        "persisted sub-delegated cert must authenticate without resending chain"
+    );
 
     let escalated_child = sign_cert(
         &ci_key,
@@ -704,7 +917,7 @@ fn oidc_workload_identity_ca_minting_offline_verification_subdelegation_and_crl_
             issuer_id: ci_key.actor_id.clone(),
             not_before: issued.cert.not_before,
             not_after: issued.cert.not_after - 60,
-            subject_public_key_b64: worker_key.public_key_b64,
+            subject_public_key_b64: worker_key.public_key_b64.clone(),
             allowed_nodes: vec!["*".to_string()],
             scope: Some(CertScope {
                 allowed_modules: vec!["*".to_string()],
@@ -723,6 +936,7 @@ fn oidc_workload_identity_ca_minting_offline_verification_subdelegation_and_crl_
         .send_json(SubDelegateRequest {
             parent_cert: issued.cert.clone(),
             child_cert: escalated_child,
+            cert_chain: vec![],
         })
         .unwrap();
     assert_eq!(delegate_denied.status().as_u16(), 403);
@@ -746,6 +960,9 @@ fn oidc_workload_identity_ca_minting_offline_verification_subdelegation_and_crl_
             cert_id: issued.cert.cert_id.clone(),
             actor_id: Some(issued.cert.actor_id.clone()),
             reason: "emergency_excision".to_string(),
+            org: Some("acme".to_string()),
+            expires_at: None,
+            excise_history: false,
         })
         .unwrap();
     assert_eq!(revoke_resp.status().as_u16(), 200);
@@ -753,12 +970,39 @@ fn oidc_workload_identity_ca_minting_offline_verification_subdelegation_and_crl_
     assert!(new_crl.sequence >= 2);
     assert!(verify_crl_offline(&trusted_cas, &new_crl).is_ok());
 
-    let refs_after_revoke = agent
-        .get(&format!("{}/v1/repos/acme/payments/sync/refs", server.addr))
-        .header("X-Ket-Cert", &cert_header)
-        .call()
-        .unwrap();
+    let refs_after_revoke = apply_pop_headers(
+        agent.get(&format!("{}/v1/repos/acme/payments/sync/refs", server.addr)),
+        &issued.cert,
+        &ci_key,
+        &[],
+        "GET",
+        "/v1/repos/acme/payments/sync/refs",
+        &[],
+        unix_now(),
+        "nonce-after-revoke",
+    )
+    .call()
+    .unwrap();
     assert_eq!(refs_after_revoke.status().as_u16(), 401);
+
+    let child_after_parent_revoke = apply_pop_headers(
+        agent.get(&format!("{}/v1/repos/acme/payments/sync/refs", server.addr)),
+        &child_signed,
+        &worker_key,
+        std::slice::from_ref(&issued.cert),
+        "GET",
+        "/v1/repos/acme/payments/sync/refs",
+        &[],
+        unix_now(),
+        "nonce-child-after-parent-revoke",
+    )
+    .call()
+    .unwrap();
+    assert_eq!(
+        child_after_parent_revoke.status().as_u16(),
+        401,
+        "revoking parent cert in root CA CRL must revoke sub-delegated child cert"
+    );
 
     let push_after_revoke = remote::push_url(&cert_ws, &cert_repo_url, Some(&cert_auth)).unwrap_err();
     assert!(
@@ -1080,8 +1324,34 @@ fn opentelemetry_structured_telemetry_and_otlp_export_capture_solve_verify_confl
         .unwrap();
     assert_eq!(denied.status().as_u16(), 401);
 
+    let metrics_unauth = agent
+        .get(&format!("{}/v1/metrics", server.addr))
+        .call()
+        .unwrap();
+    assert_eq!(
+        metrics_unauth.status().as_u16(),
+        401,
+        "unauthenticated /v1/metrics must fail closed"
+    );
+
+    let tenant_tok = server
+        .manager
+        .issue_tenant_token("acme", "payments", "tenant-user", false)
+        .unwrap();
+    let metrics_tenant_forbidden = agent
+        .get(&format!("{}/v1/metrics", server.addr))
+        .header("Authorization", &format!("Bearer {tenant_tok}"))
+        .call()
+        .unwrap();
+    assert_eq!(
+        metrics_tenant_forbidden.status().as_u16(),
+        403,
+        "tenant token must not access global /v1/metrics"
+    );
+
     let metrics_json: Value = agent
         .get(&format!("{}/v1/metrics", server.addr))
+        .header("Authorization", &format!("Bearer {admin}"))
         .call()
         .unwrap()
         .body_mut()
@@ -1097,6 +1367,7 @@ fn opentelemetry_structured_telemetry_and_otlp_export_capture_solve_verify_confl
 
     let prom_text = agent
         .get(&format!("{}/v1/metrics?format=prometheus", server.addr))
+        .header("Authorization", &format!("Bearer {admin}"))
         .call()
         .unwrap()
         .body_mut()
@@ -1213,15 +1484,95 @@ fn slsa_v1_provenance_export_links_sha512_audit_chain_and_rfc8554_lms_hss_attest
     let trust_root =
         ReleaseTrustRoot::active_from_public(&lms_kp.public, unix_now(), None).unwrap();
 
-    let attach_resp = agent
+    let self_pin_denied = agent
         .post(&format!("{repo_url}/releases"))
         .header("Authorization", &format!("Bearer {token}"))
         .send_json(AttachReleaseRequest {
             trust_root: Some(trust_root.clone()),
+            attestation: attestation.clone(),
+        })
+        .unwrap();
+    assert_eq!(
+        self_pin_denied.status().as_u16(),
+        403,
+        "unprivileged tenant must not self-pin a new ReleaseTrustRoot"
+    );
+
+    let pin_resp = agent
+        .post(&format!("{repo_url}/release-roots"))
+        .header("Authorization", &format!("Bearer {admin}"))
+        .send_json(&trust_root)
+        .unwrap();
+    assert_eq!(pin_resp.status().as_u16(), 201);
+
+    let mut forged_manifest = ws.release_manifest("v1.0.0-forged", None);
+    forged_manifest.graph_sha512 = "0".repeat(128);
+    let forged_att = lms_kp
+        .sign_release_persisted(&lms_path, forged_manifest)
+        .unwrap();
+    let forged_graph_resp = agent
+        .post(&format!("{repo_url}/releases"))
+        .header("Authorization", &format!("Bearer {token}"))
+        .send_json(AttachReleaseRequest {
+            trust_root: None,
+            attestation: forged_att,
+        })
+        .unwrap();
+    assert_eq!(
+        forged_graph_resp.status().as_u16(),
+        400,
+        "release attestation with mismatched graphSha512 must be rejected"
+    );
+
+    let attach_resp = agent
+        .post(&format!("{repo_url}/releases"))
+        .header("Authorization", &format!("Bearer {token}"))
+        .send_json(AttachReleaseRequest {
+            trust_root: None,
             attestation,
         })
         .unwrap();
     assert_eq!(attach_resp.status().as_u16(), 201);
+
+    let lms_path_v2 = lms_dir.path().join("acme-release-root-v2.json");
+    let mut lms_kp_v2 = LmsReleaseKeyPair::create_persisted(
+        &lms_path_v2,
+        "acme-release-root-v2",
+        ket_crypto::HssParams::compact_l2(),
+        false,
+    )
+    .unwrap();
+    let rot_att = lms_kp
+        .sign_rotation_persisted(
+            &lms_path,
+            ReleaseRotationPayload {
+                previous_key_id: lms_kp.public.key_id.clone(),
+                previous_hss_public_key_hex: lms_kp.public.hss_public_key_hex.clone(),
+                new_key_id: lms_kp_v2.public.key_id.clone(),
+                new_hss_public_key_hex: lms_kp_v2.public.hss_public_key_hex.clone(),
+                rotated_at_unix: unix_now(),
+            },
+        )
+        .unwrap();
+    let trust_root_v2 =
+        ReleaseTrustRoot::active_from_public(&lms_kp_v2.public, unix_now(), Some(rot_att))
+            .unwrap();
+    let att_v2 = ws
+        .sign_release_snapshot(&lms_path_v2, &mut lms_kp_v2, "v1.0.1")
+        .unwrap();
+    let attach_rotated_resp = agent
+        .post(&format!("{repo_url}/releases"))
+        .header("Authorization", &format!("Bearer {token}"))
+        .send_json(AttachReleaseRequest {
+            trust_root: Some(trust_root_v2.clone()),
+            attestation: att_v2,
+        })
+        .unwrap();
+    assert_eq!(
+        attach_rotated_resp.status().as_u16(),
+        201,
+        "valid signed ReleaseRotationAttestation chain must be accepted"
+    );
 
     let bundle: SlsaProvenanceBundle =
         remote::fetch_provenance_url(&repo_url, Some(&auth)).unwrap();
@@ -1231,33 +1582,29 @@ fn slsa_v1_provenance_export_links_sha512_audit_chain_and_rfc8554_lms_hss_attest
     assert_eq!(bundle.ket_audit.log_entries.len(), 2);
     assert!(bundle.ket_audit.tip_attestation.is_some());
     assert!(bundle.statement_signature.is_some());
-    assert_eq!(bundle.release_attestations.len(), 1);
+    assert_eq!(bundle.release_attestations.len(), 2);
 
     let ca_pub = server.manager.ca.ca_public_key();
     let mut verifier_keys = ws.keys.clone();
     verifier_keys.register_public_key(&ca_pub.actor_id, &ca_pub.public_key_b64);
+    let pinned_roots = vec![trust_root, trust_root_v2];
 
-    let report = verify_slsa_provenance_bundle(
-        &bundle,
-        Some(&verifier_keys),
-        std::slice::from_ref(&trust_root),
-    );
+    let report = verify_slsa_provenance_bundle(&bundle, Some(&verifier_keys), &pinned_roots);
     assert!(report.ok, "unexpected provenance errors: {:?}", report.errors);
     assert!(report.audit_chain_valid);
     assert!(report.audit_signatures_verified);
     assert!(report.statement_signature_verified);
     assert!(report.tip_attestation_verified);
     assert_eq!(report.checked_audit_entries, 2);
-    assert_eq!(report.verified_release_attestations, 1);
+    assert_eq!(report.verified_release_attestations, 2);
 
-    let lms_only_report =
-        verify_slsa_provenance_bundle(&bundle, None, std::slice::from_ref(&trust_root));
+    let lms_only_report = verify_slsa_provenance_bundle(&bundle, None, &pinned_roots);
     assert!(
         lms_only_report.ok,
         "unexpected LMS-only provenance errors: {:?}",
         lms_only_report.errors
     );
-    assert_eq!(lms_only_report.verified_release_attestations, 1);
+    assert_eq!(lms_only_report.verified_release_attestations, 2);
 
     let untrusted_report = verify_slsa_provenance_bundle(&bundle, None, &[]);
     assert!(!untrusted_report.ok);
@@ -1266,18 +1613,15 @@ fn slsa_v1_provenance_export_links_sha512_audit_chain_and_rfc8554_lms_hss_attest
     tampered_subject.subject[0]
         .digest
         .insert("sha256".to_string(), "0".repeat(64));
-    let tampered_subject_report = verify_slsa_provenance_bundle(
-        &tampered_subject,
-        Some(&verifier_keys),
-        std::slice::from_ref(&trust_root),
-    );
+    let tampered_subject_report =
+        verify_slsa_provenance_bundle(&tampered_subject, Some(&verifier_keys), &pinned_roots);
     assert!(!tampered_subject_report.ok);
     assert!(!tampered_subject_report.statement_signature_verified);
 
     let mut tampered = bundle;
     tampered.ket_audit.entries[1].entry_hash = "f".repeat(128);
     let tampered_report =
-        verify_slsa_provenance_bundle(&tampered, Some(&verifier_keys), &[trust_root]);
+        verify_slsa_provenance_bundle(&tampered, Some(&verifier_keys), &pinned_roots);
     assert!(!tampered_report.ok);
     assert!(!tampered_report.audit_chain_valid);
 
@@ -1460,6 +1804,651 @@ fn s3_object_store_sigv4_and_structured_sql_metadata_store_roundtrip() {
         sql_meta.list_audit_entries("cloudorg", "service").unwrap().len(),
         1
     );
+
+    server.stop();
+}
+
+#[test]
+fn oidc_hardening_rejects_malformed_repo_unpinned_ids_can_issue_certs_escalation_and_non_monotonic_rules() {
+    let gha_idp = Ed25519OidcSigner::generate("gha-hardened").unwrap();
+    let okta_idp = Es256OidcSigner::generate("okta-hardened").unwrap();
+
+    let restricted_ceiling = CapabilityPolicy {
+        can_sync_remote: true,
+        can_issue_certs: false,
+        allow_new_network_effect: true,
+        ..CapabilityPolicy::default()
+    };
+
+    let gha_provider = OidcProviderConfig {
+        provider_id: "gha-strict".to_string(),
+        kind: OidcProviderKind::GitHubActions,
+        issuer: "https://token.actions.githubusercontent.com".to_string(),
+        audience: "ket-server".to_string(),
+        default_org: "acme".to_string(),
+        default_policy_ceiling: restricted_ceiling.clone(),
+        default_require_approval: false,
+        allowed_repos: vec!["acme/payments".to_string()],
+        allowed_repository_owner_ids: vec!["1001".to_string()],
+        repo_id_bindings: BTreeMap::from([("acme/payments".to_string(), "2001".to_string())]),
+        claim_rules: vec![],
+        clock_skew_secs: 30,
+        jwks_provider: Arc::new(StaticJwksProvider::new(gha_idp.jwks())),
+    };
+
+    let okta_provider = OidcProviderConfig {
+        provider_id: "okta-monotonic".to_string(),
+        kind: OidcProviderKind::OktaSso,
+        issuer: "https://acme.okta.com/oauth2/default".to_string(),
+        audience: "ket-server".to_string(),
+        default_org: "acme".to_string(),
+        default_policy_ceiling: CapabilityPolicy {
+            can_sync_remote: true,
+            allow_new_network_effect: true,
+            can_issue_certs: false,
+            ..CapabilityPolicy::default()
+        },
+        default_require_approval: false,
+        allowed_repos: vec!["acme/*".to_string()],
+        allowed_repository_owner_ids: vec![],
+        repo_id_bindings: BTreeMap::new(),
+        claim_rules: vec![
+            OidcClaimPolicyRule {
+                claim_key: "groups".to_string(),
+                claim_value: "restricted".to_string(),
+                policy_ceiling: CapabilityPolicy {
+                    can_sync_remote: true,
+                    allow_new_network_effect: false,
+                    can_issue_certs: false,
+                    ..CapabilityPolicy::default()
+                },
+                require_approval: true,
+                allowed_repos: vec!["acme/payments".to_string()],
+                allowed_envs: vec!["dev".to_string()],
+                allowed_modules: vec!["pricing".to_string()],
+            },
+            OidcClaimPolicyRule {
+                claim_key: "groups".to_string(),
+                claim_value: "devs".to_string(),
+                policy_ceiling: CapabilityPolicy::operator_full(),
+                require_approval: false,
+                allowed_repos: vec!["acme/*".to_string()],
+                allowed_envs: vec!["*".to_string()],
+                allowed_modules: vec!["*".to_string()],
+            },
+        ],
+        clock_skew_secs: 30,
+        jwks_provider: Arc::new(StaticJwksProvider::new(okta_idp.jwks())),
+    };
+
+    let srv_dir = tempdir().unwrap();
+    let admin = "oidc-hardening-admin";
+    let mut server = start_local_server(
+        srv_dir.path(),
+        admin,
+        vec![gha_provider, okta_provider],
+        None,
+    );
+    let agent = http_agent();
+
+    let mut org_policy = OrgCapabilityPolicy::new("acme", restricted_ceiling);
+    org_policy.allowed_envs = vec!["dev".to_string(), "staging".to_string()];
+    org_policy.allowed_modules = vec!["pricing".to_string(), "tax".to_string()];
+    server
+        .manager
+        .create_or_update_org("acme", "Acme", org_policy)
+        .unwrap();
+    server
+        .manager
+        .create_repo("acme", "payments", RepoCapabilityOverride::default())
+        .unwrap();
+    server
+        .manager
+        .create_repo("acme", "billing", RepoCapabilityOverride::default())
+        .unwrap();
+
+    let now = unix_now();
+    let key = ActorKeyPair::generate("ci-agent").unwrap();
+
+    let malformed_repo_jwt = gha_idp
+        .sign_jwt(&json!({
+            "iss": "https://token.actions.githubusercontent.com",
+            "aud": "ket-server",
+            "sub": "repo:malformed",
+            "repository": "no-slash-malformed",
+            "repository_id": "2001",
+            "repository_owner_id": "1001",
+            "actor": "ci",
+            "exp": now + 600,
+        }))
+        .unwrap();
+    let malformed_resp = agent
+        .post(&format!("{}/v1/ca/issue", server.addr))
+        .send_json(OidcIssueRequest {
+            id_token: malformed_repo_jwt,
+            subject_public_key_b64: key.public_key_b64.clone(),
+            org: "acme".to_string(),
+            repo: "payments".to_string(),
+            ttl_secs: 300,
+            allowed_nodes: vec!["*".to_string()],
+            requested_scope: CertScope {
+                allowed_envs: vec!["dev".to_string()],
+                allowed_modules: vec!["pricing".to_string()],
+                can_sync_remote: true,
+                ..CertScope::default()
+            },
+            actor_id_hint: None,
+        })
+        .unwrap();
+    assert_eq!(
+        malformed_resp.status().as_u16(),
+        401,
+        "malformed repository claim must fail closed and never fall back to allowedRepos"
+    );
+
+    let missing_ids_jwt = gha_idp
+        .sign_jwt(&json!({
+            "iss": "https://token.actions.githubusercontent.com",
+            "aud": "ket-server",
+            "sub": "repo:acme/payments:ref:refs/heads/main",
+            "repository": "acme/payments",
+            "actor": "ci",
+            "exp": now + 600,
+        }))
+        .unwrap();
+    let missing_ids_resp = agent
+        .post(&format!("{}/v1/ca/issue", server.addr))
+        .send_json(OidcIssueRequest {
+            id_token: missing_ids_jwt,
+            subject_public_key_b64: key.public_key_b64.clone(),
+            org: "acme".to_string(),
+            repo: "payments".to_string(),
+            ttl_secs: 300,
+            allowed_nodes: vec!["*".to_string()],
+            requested_scope: CertScope {
+                allowed_envs: vec!["dev".to_string()],
+                allowed_modules: vec!["pricing".to_string()],
+                can_sync_remote: true,
+                ..CertScope::default()
+            },
+            actor_id_hint: None,
+        })
+        .unwrap();
+    assert_eq!(missing_ids_resp.status().as_u16(), 401);
+
+    let wrong_repo_id_jwt = gha_idp
+        .sign_jwt(&json!({
+            "iss": "https://token.actions.githubusercontent.com",
+            "aud": "ket-server",
+            "sub": "repo:acme/payments:ref:refs/heads/main",
+            "repository": "acme/payments",
+            "repository_id": "9999",
+            "repository_owner_id": "1001",
+            "actor": "ci",
+            "exp": now + 600,
+        }))
+        .unwrap();
+    let wrong_repo_id_resp = agent
+        .post(&format!("{}/v1/ca/issue", server.addr))
+        .send_json(OidcIssueRequest {
+            id_token: wrong_repo_id_jwt,
+            subject_public_key_b64: key.public_key_b64.clone(),
+            org: "acme".to_string(),
+            repo: "payments".to_string(),
+            ttl_secs: 300,
+            allowed_nodes: vec!["*".to_string()],
+            requested_scope: CertScope {
+                allowed_envs: vec!["dev".to_string()],
+                allowed_modules: vec!["pricing".to_string()],
+                can_sync_remote: true,
+                ..CertScope::default()
+            },
+            actor_id_hint: None,
+        })
+        .unwrap();
+    assert_eq!(
+        wrong_repo_id_resp.status().as_u16(),
+        403,
+        "renamed repo with different repository_id must be rejected"
+    );
+
+    let valid_gha_jwt = gha_idp
+        .sign_jwt(&json!({
+            "iss": "https://token.actions.githubusercontent.com",
+            "aud": "ket-server",
+            "sub": "repo:acme/payments:ref:refs/heads/main",
+            "repository": "acme/payments",
+            "repository_id": "2001",
+            "repository_owner_id": "1001",
+            "actor": "ci",
+            "exp": now + 600,
+        }))
+        .unwrap();
+
+    let can_issue_escalation = agent
+        .post(&format!("{}/v1/ca/issue", server.addr))
+        .send_json(OidcIssueRequest {
+            id_token: valid_gha_jwt.clone(),
+            subject_public_key_b64: key.public_key_b64.clone(),
+            org: "acme".to_string(),
+            repo: "payments".to_string(),
+            ttl_secs: 300,
+            allowed_nodes: vec!["*".to_string()],
+            requested_scope: CertScope {
+                allowed_envs: vec!["dev".to_string()],
+                allowed_modules: vec!["pricing".to_string()],
+                can_sync_remote: true,
+                can_issue_certs: true,
+                ..CertScope::default()
+            },
+            actor_id_hint: None,
+        })
+        .unwrap();
+    assert_eq!(
+        can_issue_escalation.status().as_u16(),
+        403,
+        "canIssueCerts must be rejected when disallowed by policy"
+    );
+
+    let env_escalation = agent
+        .post(&format!("{}/v1/ca/issue", server.addr))
+        .send_json(OidcIssueRequest {
+            id_token: valid_gha_jwt.clone(),
+            subject_public_key_b64: key.public_key_b64.clone(),
+            org: "acme".to_string(),
+            repo: "payments".to_string(),
+            ttl_secs: 300,
+            allowed_nodes: vec!["*".to_string()],
+            requested_scope: CertScope {
+                allowed_envs: vec!["prod".to_string()],
+                allowed_modules: vec!["pricing".to_string()],
+                can_sync_remote: true,
+                ..CertScope::default()
+            },
+            actor_id_hint: None,
+        })
+        .unwrap();
+    assert_eq!(
+        env_escalation.status().as_u16(),
+        403,
+        "allowedEnvs exceeding org policy must be rejected"
+    );
+
+    let module_escalation = agent
+        .post(&format!("{}/v1/ca/issue", server.addr))
+        .send_json(OidcIssueRequest {
+            id_token: valid_gha_jwt,
+            subject_public_key_b64: key.public_key_b64.clone(),
+            org: "acme".to_string(),
+            repo: "payments".to_string(),
+            ttl_secs: 300,
+            allowed_nodes: vec!["*".to_string()],
+            requested_scope: CertScope {
+                allowed_envs: vec!["dev".to_string()],
+                allowed_modules: vec!["secrets".to_string()],
+                can_sync_remote: true,
+                ..CertScope::default()
+            },
+            actor_id_hint: None,
+        })
+        .unwrap();
+    assert_eq!(
+        module_escalation.status().as_u16(),
+        403,
+        "allowedModules exceeding org policy must be rejected"
+    );
+
+    let okta_multi_rule_jwt = okta_idp
+        .sign_jwt(&json!({
+            "iss": "https://acme.okta.com/oauth2/default",
+            "aud": "ket-server",
+            "sub": "u-multi",
+            "preferred_username": "bob@acme.dev",
+            "groups": ["restricted", "devs"],
+            "exp": now + 600,
+        }))
+        .unwrap();
+
+    let non_monotonic_approval_bypass = agent
+        .post(&format!("{}/v1/ca/issue", server.addr))
+        .send_json(OidcIssueRequest {
+            id_token: okta_multi_rule_jwt.clone(),
+            subject_public_key_b64: key.public_key_b64.clone(),
+            org: "acme".to_string(),
+            repo: "payments".to_string(),
+            ttl_secs: 300,
+            allowed_nodes: vec!["*".to_string()],
+            requested_scope: CertScope {
+                allowed_envs: vec!["dev".to_string()],
+                allowed_modules: vec!["pricing".to_string()],
+                require_approval: false,
+                can_sync_remote: true,
+                ..CertScope::default()
+            },
+            actor_id_hint: None,
+        })
+        .unwrap();
+    assert_eq!(
+        non_monotonic_approval_bypass.status().as_u16(),
+        403,
+        "later claim rule must not clear requireApproval set by earlier rule"
+    );
+
+    let non_monotonic_net_bypass = agent
+        .post(&format!("{}/v1/ca/issue", server.addr))
+        .send_json(OidcIssueRequest {
+            id_token: okta_multi_rule_jwt.clone(),
+            subject_public_key_b64: key.public_key_b64.clone(),
+            org: "acme".to_string(),
+            repo: "payments".to_string(),
+            ttl_secs: 300,
+            allowed_nodes: vec!["*".to_string()],
+            requested_scope: CertScope {
+                allowed_envs: vec!["dev".to_string()],
+                allowed_modules: vec!["pricing".to_string()],
+                require_approval: true,
+                allow_network_effects: true,
+                can_sync_remote: true,
+                ..CertScope::default()
+            },
+            actor_id_hint: None,
+        })
+        .unwrap();
+    assert_eq!(
+        non_monotonic_net_bypass.status().as_u16(),
+        403,
+        "later claim rule must not re-enable allowNewNetworkEffect disallowed by earlier rule"
+    );
+
+    let non_monotonic_repo_bypass = agent
+        .post(&format!("{}/v1/ca/issue", server.addr))
+        .send_json(OidcIssueRequest {
+            id_token: okta_multi_rule_jwt.clone(),
+            subject_public_key_b64: key.public_key_b64.clone(),
+            org: "acme".to_string(),
+            repo: "billing".to_string(),
+            ttl_secs: 300,
+            allowed_nodes: vec!["*".to_string()],
+            requested_scope: CertScope {
+                allowed_envs: vec!["dev".to_string()],
+                allowed_modules: vec!["pricing".to_string()],
+                require_approval: true,
+                can_sync_remote: true,
+                ..CertScope::default()
+            },
+            actor_id_hint: None,
+        })
+        .unwrap();
+    assert_eq!(
+        non_monotonic_repo_bypass.status().as_u16(),
+        403,
+        "later claim rule must not widen allowedRepos beyond earlier rule"
+    );
+
+    let monotonic_valid = agent
+        .post(&format!("{}/v1/ca/issue", server.addr))
+        .send_json(OidcIssueRequest {
+            id_token: okta_multi_rule_jwt,
+            subject_public_key_b64: key.public_key_b64,
+            org: "acme".to_string(),
+            repo: "payments".to_string(),
+            ttl_secs: 300,
+            allowed_nodes: vec!["*".to_string()],
+            requested_scope: CertScope {
+                allowed_envs: vec!["dev".to_string()],
+                allowed_modules: vec!["pricing".to_string()],
+                require_approval: true,
+                can_sync_remote: true,
+                ..CertScope::default()
+            },
+            actor_id_hint: None,
+        })
+        .unwrap();
+    assert_eq!(monotonic_valid.status().as_u16(), 200);
+
+    server.stop();
+}
+
+#[test]
+fn historical_crl_revocation_preserves_sync_while_blocking_revoked_actor_and_scoping_sse_per_org() {
+    let srv_dir = tempdir().unwrap();
+    let admin = "hist-crl-admin";
+    let mut server = start_local_server(srv_dir.path(), admin, vec![], None);
+    let agent = http_agent();
+
+    for org in ["acme", "beta"] {
+        server
+            .manager
+            .create_or_update_org(
+                org,
+                org,
+                OrgCapabilityPolicy::new(org, CapabilityPolicy::operator_full()),
+            )
+            .unwrap();
+        server
+            .manager
+            .create_repo(org, "app", RepoCapabilityOverride::default())
+            .unwrap();
+    }
+
+    let acme_tok = server
+        .manager
+        .issue_tenant_token("acme", "app", "alice", true)
+        .unwrap();
+    let bob_tok = server
+        .manager
+        .issue_tenant_token("acme", "app", "bob", true)
+        .unwrap();
+    let beta_tok = server
+        .manager
+        .issue_tenant_token("beta", "app", "carol", true)
+        .unwrap();
+
+    let acme_url = format!("{}/v1/repos/acme/app", server.addr);
+    let (_alice_dir, mut alice_ws, alice_key) = make_ts_fixture("alice");
+    land_price_edit(&mut alice_ws, &alice_key, 11);
+    let alice_auth = RemoteAuth::bearer(&acme_tok);
+    let p1 = remote::push_url(&alice_ws, &acme_url, Some(&alice_auth)).unwrap();
+    assert_eq!(p1.frontier, "F1");
+
+    let mut acme_rx = server.manager.subscribe_repo_events("acme", "app");
+    let mut beta_rx = server.manager.subscribe_repo_events("beta", "app");
+
+    let revoke_resp = agent
+        .post(&format!("{}/v1/ca/revoke", server.addr))
+        .header("Authorization", &format!("Bearer {admin}"))
+        .send_json(RevokeCertRequest {
+            cert_id: "alice-cert-1".to_string(),
+            actor_id: Some("alice".to_string()),
+            reason: "offboarding".to_string(),
+            org: Some("acme".to_string()),
+            expires_at: None,
+            excise_history: false,
+        })
+        .unwrap();
+    assert_eq!(revoke_resp.status().as_u16(), 200);
+
+    let (ev_name, ev_body) = acme_rx
+        .try_recv()
+        .expect("acme subscriber must receive org-scoped excision event");
+    assert_eq!(ev_name, "excision");
+    assert!(ev_body.contains("\"org\":\"acme\""));
+    assert!(ev_body.contains("alice"));
+    assert!(
+        beta_rx.try_recv().is_err(),
+        "unrelated org beta must NOT receive acme excision SSE event"
+    );
+
+    land_price_edit(&mut alice_ws, &alice_key, 12);
+    let alice_post_revoke_err =
+        remote::push_url(&alice_ws, &acme_url, Some(&alice_auth)).unwrap_err();
+    assert!(
+        alice_post_revoke_err.contains("401"),
+        "revoked actor must not push new commits: {alice_post_revoke_err}"
+    );
+
+    let bob_dir = tempdir().unwrap();
+    let bob_root = bob_dir.path().join("project");
+    let bob_home = bob_dir.path().join("ket-home");
+    fs::create_dir_all(&bob_root).unwrap();
+    let (_, _, bob_key) = init_ket_workspace_in(&bob_root, "bob", Some(&bob_home)).unwrap();
+    let mut bob_ws = open_workspace(bob_dir.path());
+    bob_ws.register_public_key_agent(
+        "alice",
+        &alice_key.public_key_b64,
+        CapabilityPolicy::operator_full(),
+    );
+    bob_ws.persist_all().unwrap();
+    let bob_auth = RemoteAuth::bearer(&bob_tok);
+    let pulled = remote::pull_url(&mut bob_ws, &acme_url, Some(&bob_auth)).unwrap();
+    assert_eq!(pulled.frontier, "F1");
+    land_price_edit(&mut bob_ws, &bob_key, 22);
+
+    let bob_push = remote::push_url(&bob_ws, &acme_url, Some(&bob_auth)).unwrap();
+    assert_eq!(
+        bob_push.frontier, "F2",
+        "non-revoked actor must be able to push on top of pre-revocation historical commits"
+    );
+
+    let carol_dir = tempdir().unwrap();
+    let mut carol_ws = open_workspace(carol_dir.path());
+    let carol_pull = remote::pull_url(&mut carol_ws, &acme_url, Some(&bob_auth)).unwrap();
+    assert_eq!(carol_pull.frontier, "F2");
+    assert!(carol_ws
+        .repo
+        .graph
+        .get_node("fn_lib_price")
+        .unwrap()
+        .body
+        .contains("return 22"));
+
+    let _ = beta_tok;
+    server.stop();
+}
+
+#[test]
+fn tenant_token_expiration_revocation_and_jwks_https_timeout_enforcement() {
+    let srv_dir = tempdir().unwrap();
+    let admin = "tok-lifecycle-admin";
+    let mut server = start_local_server(srv_dir.path(), admin, vec![], None);
+    let agent = http_agent();
+
+    server
+        .manager
+        .create_or_update_org(
+            "acme",
+            "Acme",
+            OrgCapabilityPolicy::new("acme", CapabilityPolicy::operator_full()),
+        )
+        .unwrap();
+    server
+        .manager
+        .create_repo("acme", "payments", RepoCapabilityOverride::default())
+        .unwrap();
+
+    let mut tok_resp = agent
+        .post(&format!("{}/v1/repos/acme/payments/tokens", server.addr))
+        .header("Authorization", &format!("Bearer {admin}"))
+        .send_json(json!({ "actorId": "dev-a", "canWrite": true, "ttlSecs": 300 }))
+        .unwrap();
+    assert_eq!(tok_resp.status().as_u16(), 201);
+    let issued: Value = tok_resp.body_mut().read_json().unwrap();
+    let token = issued["token"].as_str().unwrap().to_string();
+    let token_id = issued["tokenId"].as_str().unwrap().to_string();
+    assert!(issued["expiresAt"].as_u64().unwrap() > unix_now());
+
+    let ok_before = agent
+        .get(&format!("{}/v1/repos/acme/payments/sync/refs", server.addr))
+        .header("Authorization", &format!("Bearer {token}"))
+        .call()
+        .unwrap();
+    assert_eq!(ok_before.status().as_u16(), 200);
+
+    let revoke_tok = agent
+        .delete(&format!(
+            "{}/v1/repos/acme/payments/tokens/{token_id}",
+            server.addr
+        ))
+        .header("Authorization", &format!("Bearer {admin}"))
+        .call()
+        .unwrap();
+    assert_eq!(revoke_tok.status().as_u16(), 200);
+
+    let denied_after_revoke = agent
+        .get(&format!("{}/v1/repos/acme/payments/sync/refs", server.addr))
+        .header("Authorization", &format!("Bearer {token}"))
+        .call()
+        .unwrap();
+    assert_eq!(
+        denied_after_revoke.status().as_u16(),
+        401,
+        "revoked tenant token must be rejected"
+    );
+
+    let expired_raw = "ket_tok_expired_deterministic_test_token";
+    server
+        .manager
+        .metadata
+        .register_tenant_token(TenantTokenRecord {
+            token_sha256: ket_server::hash_bearer_token(expired_raw),
+            token_id: "tok_expired".to_string(),
+            org: "acme".to_string(),
+            repo: "payments".to_string(),
+            actor_id: "dev-expired".to_string(),
+            can_write: true,
+            can_manage_policy: false,
+            created_at: unix_now().saturating_sub(100),
+            expires_at: Some(unix_now().saturating_sub(10)),
+            revoked: false,
+            revoked_at: None,
+        })
+        .unwrap();
+    let denied_expired = agent
+        .get(&format!("{}/v1/repos/acme/payments/sync/refs", server.addr))
+        .header("Authorization", &format!("Bearer {expired_raw}"))
+        .call()
+        .unwrap();
+    assert_eq!(
+        denied_expired.status().as_u16(),
+        401,
+        "expired tenant token must be rejected"
+    );
+
+    let plaintext_default_err = HttpJwksProvider::new("http://127.0.0.1:9/jwks", 60)
+        .get_jwks()
+        .unwrap_err();
+    assert!(plaintext_default_err.to_string().contains("https://"));
+
+    let non_loopback_err = HttpJwksProvider::new("http://example.com/jwks", 60)
+        .with_allow_loopback_http(true)
+        .get_jwks()
+        .unwrap_err();
+    assert!(non_loopback_err.to_string().contains("loopback"));
+
+    let userinfo_bypass_err = HttpJwksProvider::new("http://127.0.0.1@example.com/jwks", 60)
+        .with_allow_loopback_http(true)
+        .get_jwks()
+        .unwrap_err();
+    assert!(userinfo_bypass_err.to_string().contains("authority"));
+
+    let slow_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let slow_addr = slow_listener.local_addr().unwrap();
+    let slow_thread = thread::spawn(move || {
+        if let Ok((_stream, _)) = slow_listener.accept() {
+            thread::sleep(Duration::from_secs(2));
+        }
+    });
+    let start = std::time::Instant::now();
+    let timeout_err = HttpJwksProvider::new(format!("http://{slow_addr}/jwks"), 60)
+        .with_allow_loopback_http(true)
+        .with_timeout(Duration::from_millis(250))
+        .get_jwks()
+        .unwrap_err();
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "JWKS fetch should time out promptly, got error: {timeout_err}"
+    );
+    let _ = slow_thread.join();
 
     server.stop();
 }
