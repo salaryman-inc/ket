@@ -15,19 +15,19 @@ use crate::transaction::{bytes_digest, combine_revision, file_digest, revision, 
 use crate::write_atomic;
 use ket_core::{
     apply_patch_set, hash_body, ActorType, Assumption, BilingualMigrationTracker, BilingualNode,
-    CausalPatch, DataWitness, EdgeKind, EnvironmentManager, EnvironmentState, FinalityController,
-    FrontierId, GraphOp, KetRepo, LandingAuthorization, MetricsTracker, MigrationStatus,
-    NarrativeEntry, NarrativeLedger, NodeId, NodeKind, PatchId, PersistedEnvState,
+    CausalPatch, CounterexampleTrace, DataWitness, EdgeKind, EnvironmentManager, EnvironmentState,
+    FinalityController, FrontierId, GraphOp, KetRepo, LandingAuthorization, MetricsTracker,
+    MigrationStatus, NarrativeEntry, NarrativeLedger, NodeId, NodeKind, PatchId, PersistedEnvState,
     PreviewDeployStatus, PreviewEnvironment, Principal, SemanticGraph, SolveReport,
     VerificationResult, VerificationTimings, Witness,
 };
 use ket_crypto::persistence::{read_json_lines_with_bytes, WorkspaceLock};
 use ket_crypto::schema;
 use ket_crypto::{
-    allows_pattern, authorize_cosigner, partition_for_excision, patch_digest_sha512, sign_patch,
-    verify_landing_approval, verify_patch_signature, verify_release_rotation_attestation,
-    ActorKeyPair, AuthDecision, CapabilityPolicy, KeyRegistry, LmsReleaseAttestation,
-    LmsReleaseKeyPair, LmsReleasePublicKey, PatchLogStore, ReleaseManifest,
+    allows_pattern, authorize_cosigner_with_context, partition_for_excision, patch_digest_sha512,
+    sign_patch, verify_landing_approval, verify_patch_signature,
+    verify_release_rotation_attestation, ActorKeyPair, AuthDecision, CapabilityPolicy, KeyRegistry,
+    LmsReleaseAttestation, LmsReleaseKeyPair, LmsReleasePublicKey, PatchLogStore, ReleaseManifest,
     ReleaseRotationAttestation, ReleaseTrustRoot, ReleaseTrustRootStatus, ShortLivedCert,
 };
 use ket_lang::cache::{
@@ -1360,6 +1360,15 @@ impl KetWorkspaceServer {
         base_ids: &[String],
         merged_ids: &[String],
     ) -> Result<VerificationResult, String> {
+        self.verify_env_transition_for_env(base_ids, merged_ids, None)
+    }
+
+    fn verify_env_transition_for_env(
+        &self,
+        base_ids: &[String],
+        merged_ids: &[String],
+        target_env: Option<&str>,
+    ) -> Result<VerificationResult, String> {
         let base_graph = self.envs.materialize_graph(base_ids)?;
         let candidate_graph = self.envs.materialize_graph(merged_ids)?;
         let changed = base_graph.diff_node_ids(&candidate_graph);
@@ -1442,6 +1451,21 @@ impl KetWorkspaceServer {
             ) {
                 result.ok = false;
                 result.type_errors.push(err);
+            }
+        }
+        if let Some(env_name) = target_env {
+            if result.ok && self.tests.has_promotion_probes(env_name) {
+                if let Err(err) = self.tests.verify_promotion_probes_cached_with_sandbox(
+                    &self.registry,
+                    &candidate_graph,
+                    env_name,
+                    Some(&self.verification_cache),
+                    &policy,
+                    &mut result,
+                ) {
+                    result.ok = false;
+                    result.type_errors.push(err);
+                }
             }
         }
         if result.ok {
@@ -1600,11 +1624,11 @@ impl KetWorkspaceServer {
                 }
             });
             if let Some(ms) = verified_ms {
-                if self.tests.probes.is_empty() {
+                if self.tests.has_background_probes() {
+                    self.wake_probes.set(true);
+                } else {
                     self.finality
                         .settle_with_reason(pid, "Loop-1 passed, no probes configured");
-                } else {
-                    self.wake_probes.set(true);
                 }
                 self.metrics.record("verify", Some(ms), pid);
             }
@@ -1808,7 +1832,7 @@ impl KetWorkspaceServer {
         if landed {
             return Ok(Some(patch_id));
         }
-        if !self.tests.runners.is_empty() || !self.tests.probes.is_empty() {
+        if !self.tests.runners.is_empty() || self.tests.has_background_probes() {
             if let Some(failure) = report
                 .components
                 .iter()
@@ -2021,7 +2045,9 @@ impl KetWorkspaceServer {
                     cert: None,
                 }
             };
-            authorize_cosigner(
+            let extra_protected = self.protected_spec_patterns();
+            let touched_targets = self.patch_touched_witness_targets(patch);
+            authorize_cosigner_with_context(
                 &author_eff.policy,
                 author_eff.requires_approval(self, &patch.author),
                 cosigner_id,
@@ -2029,6 +2055,8 @@ impl KetWorkspaceServer {
                 patch,
                 &auth.target_env,
                 env_requires_approval,
+                &extra_protected,
+                &touched_targets,
             )
             .map_err(|reason| {
                 format!(
@@ -2100,7 +2128,9 @@ impl KetWorkspaceServer {
                         "Co-signer {cosigner_id} certificate module scope does not cover this patch"
                     ));
                 }
-                authorize_cosigner(
+                let extra_protected = self.protected_spec_patterns();
+                let touched_targets = self.patch_touched_witness_targets(patch);
+                authorize_cosigner_with_context(
                     &author_policy.policy,
                     author_requires_approval,
                     cosigner_id,
@@ -2108,6 +2138,8 @@ impl KetWorkspaceServer {
                     patch,
                     target_env,
                     env_requires_approval,
+                    &extra_protected,
+                    &touched_targets,
                 )?;
                 patch.co_signed = true;
                 let auth = LandingAuthorization {
@@ -2133,7 +2165,9 @@ impl KetWorkspaceServer {
                         "Co-signer {cosigner_id} certificate module scope does not cover this patch"
                     ));
                 }
-                authorize_cosigner(
+                let extra_protected = self.protected_spec_patterns();
+                let touched_targets = self.patch_touched_witness_targets(patch);
+                authorize_cosigner_with_context(
                     &author_policy.policy,
                     author_requires_approval,
                     cosigner_id,
@@ -2141,6 +2175,8 @@ impl KetWorkspaceServer {
                     patch,
                     target_env,
                     env_requires_approval,
+                    &extra_protected,
+                    &touched_targets,
                 )?;
                 patch.co_signed = true;
                 let auth = LandingAuthorization {
@@ -2735,12 +2771,19 @@ impl KetWorkspaceServer {
             json!({ "name": "ket_migration_verify", "description": "Run or record differential equivalence verification for a migrating node" }),
             json!({ "name": "ket_migration_status", "description": "Inspect bilingual migration status, staleness, and dependency blockers" }),
             json!({ "name": "ket_migration_cutover", "description": "Perform bottom-up safe cutover once equivalence and dependency prerequisites hold" }),
+            json!({ "name": "ket_pin_counterexample", "description": "Pin a captured model-checker or property-based counterexample trace as a fast deterministic Layer-1 regression witness" }),
         ]
     }
 
     pub fn call_tool(&mut self, name: &str, args: &Value) -> Result<Value, String> {
-        if matches!(name, "ket_edit" | "ket_land" | "ket_resolve" | "ket_resolve_superposition")
-            && args["prepareOnly"].as_bool() == Some(true)
+        if matches!(
+            name,
+            "ket_edit"
+                | "ket_land"
+                | "ket_resolve"
+                | "ket_resolve_superposition"
+                | "ket_pin_counterexample"
+        ) && args["prepareOnly"].as_bool() == Some(true)
         {
             let _lock = self.lock_current()?;
             return self.call_tool_locked(name, args);
@@ -2783,6 +2826,14 @@ impl KetWorkspaceServer {
                         })
                     })
                     .collect();
+                let counterexamples: BTreeMap<String, &CounterexampleTrace> = self
+                    .finality
+                    .records
+                    .iter()
+                    .filter_map(|(pid, rec)| {
+                        rec.counterexample.as_ref().map(|ce| (pid.clone(), ce))
+                    })
+                    .collect();
                 Ok(json!({
                     "ok": true,
                     "frontier": self.repo.frontier_id(),
@@ -2793,6 +2844,13 @@ impl KetWorkspaceServer {
                     "activeCausalConflicts": self.repo.active_causal_conflicts,
                     "logIntegrity": integrity,
                     "finality": self.finality.records,
+                    "counterexamples": counterexamples,
+                    "registeredWitnesses": self
+                        .repo
+                        .registered_witnesses
+                        .iter()
+                        .map(|w| json!({"id": w.id, "description": w.description, "targetNodes": w.target_nodes}))
+                        .collect::<Vec<_>>(),
                     "testWitnesses": ket_lang::suites::discover_witnesses(&self.repo.graph)?
                         .iter().map(|w| json!({"id": w.id, "targetNodes": w.target_nodes})).collect::<Vec<_>>(),
                 }))
@@ -3666,7 +3724,8 @@ impl KetWorkspaceServer {
                     let from_env = args["fromEnv"].as_str().unwrap_or("dev");
                     self.envs.env_promotion_plan(from_env, to_env)?
                 };
-                let verification = self.verify_env_transition(&base_ids, &merged_ids)?;
+                let verification =
+                    self.verify_env_transition_for_env(&base_ids, &merged_ids, Some(to_env))?;
                 if !verification.ok {
                     let mut reasons = verification.type_errors.clone();
                     for wr in verification.witness_results.iter().filter(|w| !w.passed) {
@@ -3782,8 +3841,286 @@ impl KetWorkspaceServer {
             "ket_migration_verify" => self.tool_migration_verify(args),
             "ket_migration_status" => self.tool_migration_status(args),
             "ket_migration_cutover" => self.tool_migration_cutover(args),
+            "ket_pin_counterexample" => self.tool_pin_counterexample(args),
             other => Err(format!("Unknown ket tool: {other}")),
         }
+    }
+
+    fn resolve_counterexample_for_pin(
+        &self,
+        args: &Value,
+    ) -> Result<(String, CounterexampleTrace), String> {
+        if !args["counterexample"].is_null() {
+            let trace: CounterexampleTrace = serde_json::from_value(args["counterexample"].clone())
+                .map_err(|e| format!("Invalid counterexample payload: {e}"))?;
+            let source_id = args["source"]
+                .as_str()
+                .or_else(|| args["patchId"].as_str())
+                .or_else(|| args["witnessId"].as_str())
+                .or(trace.probe_id.as_deref())
+                .or(trace.property_name.as_deref())
+                .unwrap_or("inline")
+                .to_string();
+            return Ok((source_id, trace));
+        }
+
+        let query = args["source"]
+            .as_str()
+            .or_else(|| args["patchId"].as_str())
+            .or_else(|| args["witnessId"].as_str())
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                "ket_pin_counterexample requires patchId, witnessId, source, or counterexample"
+                    .to_string()
+            })?;
+
+        if let Some(rec) = self.finality.records.get(query) {
+            if let Some(ref trace) = rec.counterexample {
+                return Ok((query.to_string(), trace.clone()));
+            }
+        }
+        let stripped = query.strip_prefix("probe:").unwrap_or(query);
+        for (pid, rec) in self.finality.records.iter().rev() {
+            if let Some(ref trace) = rec.counterexample {
+                if trace.probe_id.as_deref() == Some(stripped)
+                    || trace.property_name.as_deref() == Some(query)
+                {
+                    return Ok((pid.clone(), trace.clone()));
+                }
+            }
+        }
+        Err(format!(
+            "No captured counterexample trace found for '{query}'"
+        ))
+    }
+
+    fn tool_pin_counterexample(&mut self, args: &Value) -> Result<Value, String> {
+        let (source_id, trace) = self.resolve_counterexample_for_pin(args)?;
+        let actor_id = if let Some(id) = args["actorId"].as_str() {
+            id.to_string()
+        } else {
+            self.local_signer()?.actor_id
+        };
+        let (key, effective_policy) = match self.actor_credentials(&actor_id, args) {
+            Ok(credentials) => credentials,
+            Err(rejection) => return Ok(rejection),
+        };
+
+        let mut target_nodes: Vec<NodeId> = Vec::new();
+        if let Some(arr) = args["targetNodes"].as_array() {
+            for item in arr {
+                if let Some(raw) = item.as_str() {
+                    let resolved = self
+                        .resolve_symbol_alias(raw)
+                        .unwrap_or_else(|| raw.to_string());
+                    if !target_nodes.contains(&resolved) {
+                        target_nodes.push(resolved);
+                    }
+                }
+            }
+        }
+        if let Some(single) = args["targetNode"].as_str() {
+            let resolved = self
+                .resolve_symbol_alias(single)
+                .unwrap_or_else(|| single.to_string());
+            if !target_nodes.contains(&resolved) {
+                target_nodes.push(resolved);
+            }
+        }
+        if target_nodes.is_empty() {
+            for nid in &trace.target_nodes {
+                if self.repo.graph.get_node(nid).is_some() && !target_nodes.contains(nid) {
+                    target_nodes.push(nid.clone());
+                }
+            }
+        }
+
+        let target_node_ref = target_nodes
+            .iter()
+            .filter_map(|id| self.repo.graph.get_node(id))
+            .find(|n| n.kind != NodeKind::Asset);
+        let language = args["language"]
+            .as_str()
+            .map(String::from)
+            .or_else(|| target_node_ref.map(|n| n.language.clone()))
+            .or_else(|| {
+                self.repo
+                    .graph
+                    .nodes
+                    .values()
+                    .find(|n| n.kind != NodeKind::Asset)
+                    .map(|n| n.language.clone())
+            })
+            .unwrap_or_else(|| "py".to_string());
+        let target_symbol = target_node_ref.map(|n| n.name.as_str());
+        let explicit_id = args["newWitnessId"]
+            .as_str()
+            .or_else(|| args["id"].as_str())
+            .or_else(|| {
+                (args["patchId"].is_string()
+                    || args["source"].is_string()
+                    || !args["counterexample"].is_null())
+                .then(|| args["witnessId"].as_str())
+                .flatten()
+            });
+        let custom_code = args["code"].as_str();
+        let witness = ket_lang::build_pinned_regression_witness(
+            &source_id,
+            &trace,
+            &language,
+            target_nodes,
+            target_symbol,
+            explicit_id,
+            custom_code,
+        );
+
+        if self.repo.registered_witnesses.contains_id(&witness.id) {
+            return Err(format!(
+                "Regression witness '{}' is already registered",
+                witness.id
+            ));
+        }
+
+        let allow_failing = args["allowFailing"].as_bool() == Some(true);
+        let verification = self.verify_graph(&self.repo.graph, std::slice::from_ref(&witness));
+        if !verification.ok && !allow_failing {
+            let mut reasons = verification.type_errors.clone();
+            for wr in verification.witness_results.iter().filter(|w| !w.passed) {
+                reasons.push(format!(
+                    "{}: {}",
+                    wr.witness_id,
+                    wr.error.as_deref().unwrap_or("failed")
+                ));
+            }
+            return Ok(json!({
+                "ok": false,
+                "status": "verification_failed",
+                "reason": format!(
+                    "Pinned counterexample witness failed on current Frontier: {}",
+                    reasons.join("; ")
+                ),
+                "witness": witness,
+                "verification": verification,
+            }));
+        }
+
+        let target_env = args["targetEnv"].as_str().unwrap_or("dev");
+        let prepare_only = args["prepareOnly"].as_bool() == Some(true);
+        let patch_id = format!("p_{}_{}", self.patch_counter + 1, actor_id);
+        let mut patch = CausalPatch {
+            id: patch_id.clone(),
+            author: actor_id.clone(),
+            intent: format!("Pin counterexample regression witness {}", witness.id),
+            goal_id: args["goalId"].as_str().map(String::from),
+            base_frontier: self.repo.frontier_id(),
+            parents: self.repo.tip_patch_ids_at(&self.repo.frontier_id()),
+            assumes: vec![],
+            mutates: vec![],
+            witnesses: vec![witness.clone()],
+            principal: Some(Principal {
+                actor_id: actor_id.clone(),
+                actor_type: if self.human_actors.contains(&actor_id) {
+                    ActorType::Human
+                } else {
+                    ActorType::Agent
+                },
+                delegated_by: "ket-operator".to_string(),
+                session_id: None,
+            }),
+            signature: args["clientSignature"].as_str().map(String::from),
+            read_deps: vec![],
+            removed_witnesses: vec![],
+            co_signed: false,
+            authorization: None,
+        };
+
+        let (auth, cosigner_grant) = match self.bind_landing_authorization(
+            &effective_policy,
+            &mut patch,
+            target_env,
+            "immediate",
+            args,
+            prepare_only,
+        ) {
+            Ok(res) => res,
+            Err(reason) => {
+                self.metrics.record("security_rejected", None, &actor_id);
+                return Ok(json!({
+                    "ok": false,
+                    "status": "security_rejected",
+                    "reason": reason,
+                }));
+            }
+        };
+
+        let decision = effective_policy.authorize(self, &patch, target_env);
+        if decision != AuthDecision::Allowed {
+            self.metrics.record("security_rejected", None, &patch_id);
+            return Ok(json!({
+                "ok": false,
+                "status": "security_rejected",
+                "patchId": patch_id,
+                "decision": decision,
+            }));
+        }
+
+        if prepare_only {
+            patch.signature = None;
+            return Ok(json!({
+                "ok": true,
+                "unsignedPatch": patch,
+                "witness": witness,
+                "workspaceId": self.workspace_id(),
+                "authorization": auth,
+            }));
+        }
+
+        if args["clientSignature"].is_null() {
+            if key.private_key_b64.is_some() {
+                sign_patch(&mut patch, &key)?;
+            } else if let Ok(local) = self.local_signer() {
+                if local.actor_id == actor_id && local.public_key_b64 == key.public_key_b64 {
+                    sign_patch(&mut patch, &local)?;
+                } else {
+                    return Ok(self.reject(
+                        &actor_id,
+                        "Missing ML-DSA-87 clientSignature for ket_pin_counterexample",
+                    ));
+                }
+            } else {
+                return Ok(self.reject(
+                    &actor_id,
+                    "Missing ML-DSA-87 clientSignature for ket_pin_counterexample",
+                ));
+            }
+        } else if !verify_patch_signature(&patch, &key) {
+            return Ok(self.reject(
+                &actor_id,
+                "Invalid ML-DSA-87 clientSignature for ket_pin_counterexample",
+            ));
+        }
+
+        self.patch_counter += 1;
+        self.remember_signer(&key);
+        if let Some((cosigner_kp, _)) = cosigner_grant {
+            self.remember_signer(&cosigner_kp);
+        }
+        self.repo.replay_committed_patch(patch.clone())?;
+        self.log.stage(patch.clone());
+        self.finality
+            .settle_with_reason(&patch_id, "Pinned counterexample regression witness");
+        self.envs.record_patch(patch.clone());
+        let _ = self.envs.land_in_env(target_env, patch);
+        self.metrics.record("edit_collapsed", None, &patch_id);
+
+        Ok(json!({
+            "ok": true,
+            "patchId": patch_id,
+            "frontier": self.repo.frontier_id(),
+            "witness": witness,
+            "sourceId": source_id,
+            "verification": verification,
+        }))
     }
 
     fn tool_migration_register(&mut self, args: &Value) -> Result<Value, String> {

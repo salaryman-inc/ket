@@ -233,6 +233,7 @@ fn nodes(report: &mut Report<'_>, size: usize) -> Result<()> {
                     passed,
                     error: None,
                     sandbox: None,
+                    counterexample: None,
                 }
             })
             .collect::<Vec<_>>();

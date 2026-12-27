@@ -570,6 +570,45 @@ pub struct SandboxTelemetry {
     pub detail: Option<String>,
 }
 
+/// Single state transition step inside a model-checker or stateful property counterexample.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CounterexampleStep {
+    pub step: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    pub state: String,
+}
+
+/// Minimal or shrunk counterexample trace captured from a stateful model checker or property-based suite.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CounterexampleTrace {
+    pub runner_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub property_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minimal_input: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<CounterexampleStep>,
+    #[serde(default)]
+    pub shrunk: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invariant_violated: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_nodes: Vec<NodeId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_excerpt: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WitnessResult {
@@ -580,6 +619,8 @@ pub struct WitnessResult {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<SandboxTelemetry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counterexample: Option<CounterexampleTrace>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

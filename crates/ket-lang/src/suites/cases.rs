@@ -273,6 +273,7 @@ pub(super) fn evaluate_suite_reports(
                 green_report.suite_errors.join("; ")
             )),
             sandbox: None,
+            counterexample: None,
         });
     }
 
@@ -289,6 +290,7 @@ pub(super) fn evaluate_suite_reports(
                         red.suite_errors.join("; ")
                     )),
                     sandbox: None,
+                    counterexample: None,
                 });
                 return (ok, results);
             }
@@ -314,6 +316,7 @@ pub(super) fn evaluate_suite_reports(
                     passed: false,
                     error: Some(reason),
                     sandbox: None,
+                    counterexample: None,
                 });
                 continue;
             }
@@ -328,6 +331,7 @@ pub(super) fn evaluate_suite_reports(
                     passed: true,
                     error: None,
                     sandbox: None,
+                    counterexample: None,
                 });
             }
             CaseOutcome::Failed => {
@@ -338,6 +342,7 @@ pub(super) fn evaluate_suite_reports(
                     passed: false,
                     error: Some(format_case_error("Test failed on candidate", green_case)),
                     sandbox: None,
+                    counterexample: None,
                 });
             }
             CaseOutcome::Error => {
@@ -351,6 +356,7 @@ pub(super) fn evaluate_suite_reports(
                         green_case,
                     )),
                     sandbox: None,
+                    counterexample: None,
                 });
             }
             CaseOutcome::TimedOut => {
@@ -361,6 +367,7 @@ pub(super) fn evaluate_suite_reports(
                     passed: false,
                     error: Some(format_case_error("Test timed out on candidate", green_case)),
                     sandbox: None,
+                    counterexample: None,
                 });
             }
             CaseOutcome::Skipped => {
@@ -379,6 +386,7 @@ pub(super) fn evaluate_suite_reports(
                             green_case,
                         )),
                         sandbox: None,
+                        counterexample: None,
                     });
                 }
             }
@@ -396,6 +404,7 @@ pub(super) fn evaluate_suite_reports(
                         passed: false,
                         error: Some(reason),
                         sandbox: None,
+                        counterexample: None,
                     });
                 }
             }
@@ -409,6 +418,7 @@ pub(super) fn evaluate_suite_reports(
                         passed: false,
                         error: Some(reason),
                         sandbox: None,
+                        counterexample: None,
                     });
                 }
             }
@@ -428,6 +438,7 @@ pub(super) fn evaluate_suite_reports(
             passed: false,
             error: Some(reason),
             sandbox: None,
+            counterexample: None,
         });
     }
 

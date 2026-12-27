@@ -1089,6 +1089,7 @@ impl LanguageAdapter for RustLanguageAdapter {
                         passed: all_ok,
                         error: if all_ok { None } else { Some(err_msg.clone()) },
                         sandbox: Some(run_out.telemetry.clone()),
+                        counterexample: None,
                     });
                 }
             } else {
@@ -1100,6 +1101,7 @@ impl LanguageAdapter for RustLanguageAdapter {
                         passed: false,
                         error: Some(format!("Rust witness compile failed: {err}")),
                         sandbox: None,
+                        counterexample: None,
                     });
                 }
             }
@@ -1247,6 +1249,7 @@ pub(crate) fn run_cargo_witnesses(
                     passed: failure.is_none(),
                     error: failure,
                     sandbox: last_telemetry,
+                    counterexample: None,
                 });
             }
         }

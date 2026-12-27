@@ -16,6 +16,9 @@ use crate::cache::{
     witness_code_has_network_effect, CachedVerificationPayload, DeterminismTier, VerificationCache,
     VerificationCacheKey,
 };
+use crate::probes::{
+    execute_behavioral_probe, BehavioralProbeConfig, ProbeFailure,
+};
 use crate::{
     aggregate_sandbox_telemetry, asset_bytes, run_sandboxed_witness_with_policy,
     verification::Workspace, LanguageRegistry, SandboxPolicy,
@@ -45,12 +48,49 @@ pub struct TestPolicy {
     pub runners: BTreeMap<Runner, Vec<String>>,
     pub red_to_green: bool,
     pub probes: Vec<Vec<String>>,
+    #[serde(
+        default,
+        alias = "behavioral_probes",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub behavioral_probes: Vec<BehavioralProbeConfig>,
     pub timeout_seconds: Option<u64>,
 }
 
 impl TestPolicy {
+    /// Returns `true` if any legacy raw probe or Loop-2 background behavioral probe is configured.
+    pub fn has_background_probes(&self) -> bool {
+        !self.probes.is_empty()
+            || self
+                .behavioral_probes
+                .iter()
+                .any(|probe| probe.run_as_background_probe)
+    }
+
+    /// Returns `true` if any behavioral probe is required synchronously when promoting into `env`.
+    pub fn has_promotion_probes(&self, env: &str) -> bool {
+        self.behavioral_probes
+            .iter()
+            .any(|probe| probe.requires_on_promote(env))
+    }
+
+    /// Collect all configured model-checking and property-based spec file patterns.
+    pub fn configured_spec_files(&self) -> Vec<String> {
+        let mut files = BTreeSet::new();
+        for probe in &self.behavioral_probes {
+            for spec in &probe.spec_files {
+                if !spec.trim().is_empty() {
+                    files.insert(spec.trim().to_string());
+                }
+            }
+        }
+        files.into_iter().collect()
+    }
+
     pub fn require_trust(&self) -> Result<(), String> {
-        if (!self.runners.is_empty() || !self.probes.is_empty())
+        if (!self.runners.is_empty()
+            || !self.probes.is_empty()
+            || !self.behavioral_probes.is_empty())
             && std::env::var_os("KET_TRUST_PROJECT_RUNNERS").as_deref() != Some("1".as_ref())
         {
             return Err("Project runners disabled. Review .ket/config.json and the project before setting KET_TRUST_PROJECT_RUNNERS=1".into());
@@ -59,6 +99,12 @@ impl TestPolicy {
             if cmd.first().is_none_or(String::is_empty) {
                 return Err("Expected non-empty test command argv".into());
             }
+        }
+        for probe in &self.behavioral_probes {
+            if probe.id.trim().is_empty() {
+                return Err("Expected non-empty id on behavioral probe config".into());
+            }
+            probe.resolved_command()?;
         }
         Ok(())
     }
@@ -317,6 +363,7 @@ impl Runner {
             error: (!output.success)
                 .then(|| format!("{}: {}{}", output.status_desc, output.stdout, output.stderr)),
             sandbox: Some(output.telemetry),
+            counterexample: None,
         })
     }
 
@@ -729,6 +776,7 @@ impl TestPolicy {
                     passed: false,
                     error: Some(format!("{err}")),
                     sandbox: green_telemetry,
+                    counterexample: None,
                 });
                 return Ok(());
             }
@@ -781,6 +829,7 @@ impl TestPolicy {
                             "Red-to-green rejected: baseline suite failed on the base frontier ({err})"
                         )),
                         sandbox: old_telemetry,
+                        counterexample: None,
                     });
                     return Ok(());
                 }
@@ -821,6 +870,7 @@ impl TestPolicy {
                         "Red-to-green rejected on the base frontier: {err}"
                     )),
                     sandbox: red_telemetry,
+                    counterexample: None,
                 });
                 return Ok(());
             }
@@ -859,26 +909,116 @@ impl TestPolicy {
         self.probe_with_sandbox(registry, graph, &SandboxPolicy::default())
     }
 
-    /// Execute Loop-2 behavioral probes under `policy`.
+    /// Execute Loop-2 behavioral probes under `policy`, returning only a failure summary string.
     pub fn probe_with_sandbox(
         &self,
         registry: &LanguageRegistry,
         graph: &SemanticGraph,
         policy: &SandboxPolicy,
     ) -> Result<Option<String>, String> {
+        Ok(self
+            .probe_with_sandbox_detailed(registry, graph, policy)?
+            .map(|failure| failure.reason))
+    }
+
+    /// Execute legacy and structured Loop-2 behavioral probes under `policy`, preserving
+    /// any parsed minimal [`ket_core::CounterexampleTrace`] on failure.
+    pub fn probe_with_sandbox_detailed(
+        &self,
+        registry: &LanguageRegistry,
+        graph: &SemanticGraph,
+        policy: &SandboxPolicy,
+    ) -> Result<Option<ProbeFailure>, String> {
         self.require_trust()?;
-        let probe_policy = policy.clone().with_timeout(self.timeout());
+        if !self.has_background_probes() {
+            return Ok(None);
+        }
+        let fallback_timeout = self.timeout();
+        let probe_policy = policy.clone().with_timeout(fallback_timeout);
         let workspace = projected(registry, graph)?;
         for (index, command) in self.probes.iter().enumerate() {
             let output = execute(&workspace.root, command, None, &probe_policy)?;
             if !output.success {
-                return Ok(Some(format!(
-                    "Loop-2 probe {} failed: {}",
-                    index + 1,
-                    output.status_desc
-                )));
+                return Ok(Some(ProbeFailure {
+                    probe_id: format!("probe-{}", index + 1),
+                    reason: format!("Loop-2 probe {} failed: {}", index + 1, output.status_desc),
+                    counterexample: None,
+                    is_structured_probe: false,
+                }));
+            }
+        }
+        for probe in self
+            .behavioral_probes
+            .iter()
+            .filter(|p| p.run_as_background_probe)
+        {
+            let (res, _) = execute_behavioral_probe(
+                &workspace.root,
+                graph,
+                probe,
+                policy,
+                fallback_timeout,
+                None,
+                true,
+            )?;
+            if !res.passed {
+                return Ok(Some(ProbeFailure {
+                    probe_id: probe.id.clone(),
+                    reason: res
+                        .error
+                        .unwrap_or_else(|| format!("Behavioral probe '{}' failed", probe.id)),
+                    counterexample: res.counterexample,
+                    is_structured_probe: true,
+                }));
             }
         }
         Ok(None)
+    }
+
+    /// Synchronously execute behavioral probes configured with `requireOnPromoteEnvs` matching
+    /// `target_env`, appending structured [`WitnessResult`] entries (with counterexamples) to `result`.
+    pub fn verify_promotion_probes_cached_with_sandbox(
+        &self,
+        registry: &LanguageRegistry,
+        graph: &SemanticGraph,
+        target_env: &str,
+        cache: Option<&VerificationCache>,
+        policy: &SandboxPolicy,
+        result: &mut VerificationResult,
+    ) -> Result<(), String> {
+        if !self.has_promotion_probes(target_env) {
+            return Ok(());
+        }
+        self.require_trust()?;
+        let start = Instant::now();
+        let fallback_timeout = self.timeout();
+        let workspace = projected(registry, graph)?;
+        for probe in self
+            .behavioral_probes
+            .iter()
+            .filter(|p| p.requires_on_promote(target_env))
+        {
+            let (check, cache_hit) = execute_behavioral_probe(
+                &workspace.root,
+                graph,
+                probe,
+                policy,
+                fallback_timeout,
+                cache,
+                false,
+            )?;
+            if cache_hit {
+                result.timings.cache_hits += 1;
+            } else if cache.is_some() && probe.allow_cache && probe.seed.is_some() {
+                result.timings.cache_misses += 1;
+            }
+            result.ok &= check.passed;
+            result.witness_results.push(check);
+        }
+        let ms = start.elapsed().as_secs_f64() * 1000.0;
+        result.timings.witnesses_ms += ms;
+        result.timings.total_ms += ms;
+        result.sandbox = aggregate_sandbox_telemetry(&result.witness_results);
+        Ok(())
     }
 }

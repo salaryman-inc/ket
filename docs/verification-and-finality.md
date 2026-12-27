@@ -57,14 +57,14 @@ When `tests.redToGreen` is enabled in `.ket/config.json`, Ket enforces real test
    - Every new or modified test case must be **red on base** and **green on candidate**.
    - **Fail-closed on ambiguity:** Setup errors, collection failures, skipped tests, missing reports, missing executables, or timeouts fail verification rather than silently passing.
 
-## 4. Two-Stage Finality & Automatic Rollback
+## 4. Two-Stage Finality, Stateful Model Checking & Property-Based Probes
 
-When background `probes` are configured in `.ket/config.json` (and opted into via `KET_TRUST_PROJECT_RUNNERS=1`):
+When background `probes` or structured `behavioralProbes` are configured in `.ket/config.json` (and opted into via `KET_TRUST_PROJECT_RUNNERS=1`):
 
 ```txt
 Loop 1 passes ──► Patch lands as Tentative
                         │
-                        ▼  (background probe worker, outside workspace lock)
+                        ▼  (background probe worker, outside workspace lock, inside OS sandbox)
               ┌─────────┴──────────┐
               │ All probes pass    │ Any probe exits non-zero
               ▼                    ▼
@@ -73,14 +73,32 @@ Loop 1 passes ──► Patch lands as Tentative
                               - Surviving unrelated patches replayed cleanly
                               - Later tentative patches only excised if they
                                 can no longer replay cleanly
+                              - Structured CounterexampleTrace persisted in finality state
                               - Immutable audit log preserves full history
 ```
 
-- **No silent loss on tool errors:** If a probe executable is missing or times out, the patch stays `Tentative` for retry on the next trusted open rather than silently settling.
-- **Live notifications:** Finality state changes (`tentative`, `settled`, `excised`) are exposed in `ket_status` / `ket_explore` and streamed over SSE (`finality` events) and MCP resource subscriptions (`ket://status`).
-- **Instant settlement when no probes are configured:** Without background probes, passing Loop 1 settles the patch immediately.
+### Declarative Model-Checking & Property-Based Runners (`tests.behavioralProbes`)
 
-> **Next step (#99):** Extending background finality probes with first-class **stateful model checking and property-based testing** (Quint / TLA+, `fast-check`, `hypothesis`, `proptest`, `kani`), shortest counterexample traces attached to rollback events, and closed-loop pinning of shrunk counterexamples into fast Loop-1 regression witnesses is tracked in **#99**.
+`.ket/config.json` supports structured `behavioralProbes` profiles for both finite state-machine model checkers and property-based / stateful fuzzing suites:
+
+- **Finite state-machine model checkers:** `quint`, `tla` (Quint / TLC state-transition exploration)
+- **Property-based & stateful fuzzing suites:** `fast-check`, `hypothesis`, `proptest`, `kani`
+- **Custom structured adapters:** `json` (structured `{ "passed": false, "counterexample": { ... } }` output) and `command` (auto-detecting counterexample parser)
+
+Each profile supports explicit `id`, `kind`, `command`, `timeoutMs`, `seed`, `maxExamples`, `maxSteps`, `targetPaths`, `specFiles`, `runAsBackgroundProbe` (default `true`), `requireOnPromoteEnvs` (e.g. `["staging", "prod"]`), and `allowCache` (default `false`).
+
+- **Fast Loop-1 + Asynchronous Loop-2 + Synchronous Promotion Gates:** Routine `ket_land` calls stay fast by running Loop-1 unit/contract checks synchronously while executing heavier model-checking and property probes asynchronously in Loop 2. Setting `requireOnPromoteEnvs: ["staging", "prod"]` additionally executes those probes **synchronously** during `ket_promote` / `ket promote`, blocking promotion with the structured counterexample trace whenever an invariant is violated.
+- **OS sandbox & cache discipline:** Every behavioral probe executes inside Ket's OS-level sandbox (`crates/ket-lang/src/sandbox.rs`) with scrubbed host environment variables and safe `KET_PROBE_*` configuration variables. Loop-2 background probes and unseeded probabilistic probes **never** read or write `.ket/cache/`; synchronous promotion-gate probes may opt into bounded-TTL `SeededBounded` caching only when `allowCache: true`, an explicit `seed` is set, and execution is sandboxed without `EffectNet`.
+- **Shortest counterexample traces (`CounterexampleTrace`):** When a structured behavioral probe fails, Ket parses the minimal/shrunk failing input and state-transition steps (Quint `[State N]`, TLA+ `State N:`, `hypothesis` `Falsifying example:`, `proptest` `minimal failing input:`, `fast-check` `Counterexample:` + `Shrunk N time(s)`, `kani` concrete playback, or structured JSON), transitions the tentative patch to `FinalityState::RolledBack` (`"rolled_back"`), persists the `CounterexampleTrace` durably in finality state, and surfaces it in `ket_status`, `ket status`, and `finality` SSE events.
+- **No silent loss on tool errors:** If a probe executable is missing or times out, the patch stays `Tentative` for retry on the next trusted open rather than silently settling or falsely rolling back.
+- **Instant settlement when no background probes are configured:** Without background probes, passing Loop 1 settles the patch immediately.
+
+### Closed-Loop Counterexample Pinning (Layer 3/4 → Layer 1)
+
+Once a model checker or property-based probe catches a bug and persists a `CounterexampleTrace`, any authorized actor can pin that minimal reproduction as a permanent, millisecond Loop-1 regression `Witness` (Python, TypeScript, or Rust):
+
+- **CLI:** `ket witness pin-counterexample <patch-id-or-witness-id> [--target-node <node-or-symbol>] [--language py|ts|rs] [--code <override>]` (and `ket witness list` to inspect registered witnesses and captured counterexamples).
+- **Daemon RPC / MCP:** `ket_pin_counterexample` verifies the synthesized regression witness against the current Frontier, signs a witness-registration patch with ML-DSA-87, and indexes it in `WitnessIndex` so every future `ket_check` and `ket_land` catches that exact regression synchronously in milliseconds.
 
 ## 5. OS-Level Execution Sandbox & Runtime Effect Enforcement
 

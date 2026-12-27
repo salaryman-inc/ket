@@ -1,4 +1,4 @@
-use crate::types::{ActorId, FrontierId, PatchId};
+use crate::types::{ActorId, CounterexampleTrace, FrontierId, PatchId};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -8,6 +8,14 @@ pub enum FinalityState {
     Tentative,
     Settled,
     Excised,
+    RolledBack,
+}
+
+impl FinalityState {
+    /// Returns `true` when the patch was removed from the active Frontier via excision or rollback.
+    pub const fn is_removed(&self) -> bool {
+        matches!(self, Self::Excised | Self::RolledBack)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -16,6 +24,8 @@ pub struct FinalityRecord {
     pub patch_id: PatchId,
     pub state: FinalityState,
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counterexample: Option<CounterexampleTrace>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -31,6 +41,7 @@ impl FinalityController {
                 patch_id: patch_id.to_string(),
                 state: FinalityState::Tentative,
                 reason: None,
+                counterexample: None,
             },
         );
     }
@@ -46,6 +57,7 @@ impl FinalityController {
                 patch_id: patch_id.to_string(),
                 state: FinalityState::Settled,
                 reason: Some(reason.to_string()),
+                counterexample: None,
             },
         );
     }
@@ -57,6 +69,25 @@ impl FinalityController {
                 patch_id: patch_id.to_string(),
                 state: FinalityState::Excised,
                 reason: Some(reason.to_string()),
+                counterexample: None,
+            },
+        );
+    }
+
+    /// Transition a tentative patch to `RolledBack`, attaching any minimal counterexample trace.
+    pub fn roll_back(
+        &mut self,
+        patch_id: &str,
+        reason: &str,
+        counterexample: Option<CounterexampleTrace>,
+    ) {
+        self.records.insert(
+            patch_id.to_string(),
+            FinalityRecord {
+                patch_id: patch_id.to_string(),
+                state: FinalityState::RolledBack,
+                reason: Some(reason.to_string()),
+                counterexample,
             },
         );
     }

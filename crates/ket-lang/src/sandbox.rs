@@ -150,6 +150,7 @@ pub struct SandboxPolicy {
     pub max_cpu_secs: u64,
     pub timeout: Duration,
     pub extra_read_paths: Vec<PathBuf>,
+    pub extra_env: Vec<(String, String)>,
     pub force_unavailable_for_test: bool,
 }
 
@@ -174,6 +175,7 @@ impl SandboxPolicy {
             max_cpu_secs: cpu_secs,
             timeout,
             extra_read_paths: Vec::new(),
+            extra_env: Vec::new(),
             force_unavailable_for_test: false,
         }
     }
@@ -212,6 +214,12 @@ impl SandboxPolicy {
     /// Return a copy of this policy with a custom CPU time cap in seconds.
     pub const fn with_max_cpu_secs(mut self, secs: u64) -> Self {
         self.max_cpu_secs = secs;
+        self
+    }
+
+    /// Return a copy of this policy with an additional scrubbed-safe environment variable.
+    pub fn with_extra_env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.extra_env.push((key.into(), value.into()));
         self
     }
 
@@ -585,7 +593,12 @@ fn is_filesystem_blocked_error(lower: &str) -> bool {
 }
 
 #[cfg(not(windows))]
-fn apply_scrubbed_env(cmd: &mut Command, program: &str, cwd: &Path) {
+fn apply_scrubbed_env(
+    cmd: &mut Command,
+    program: &str,
+    cwd: &Path,
+    extra_env: &[(String, String)],
+) {
     cmd.env_clear();
     for key in SAFE_BOOTSTRAP_ENV_KEYS {
         if let Ok(val) = std::env::var(key) {
@@ -596,6 +609,9 @@ fn apply_scrubbed_env(cmd: &mut Command, program: &str, cwd: &Path) {
         .env("TEMP", cwd)
         .env("TMPDIR", cwd)
         .env("PYTHONDONTWRITEBYTECODE", "1");
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
     let prog_name = Path::new(program)
         .file_name()
         .and_then(OsStr::to_str)
@@ -820,7 +836,7 @@ fn execute_unsandboxed_command(
 ) -> std::io::Result<WitnessExecOutput> {
     let mut cmd = Command::new(program);
     cmd.args(args).current_dir(cwd);
-    apply_scrubbed_env(&mut cmd, program, cwd);
+    apply_scrubbed_env(&mut cmd, program, cwd, &policy.extra_env);
     let telemetry = SandboxTelemetry {
         backend: backend.as_str().to_string(),
         enforced: network_isolated && filesystem_isolated && resource_limited,
@@ -1266,7 +1282,7 @@ fn execute_linux(
             cmd.args(["--chdir", &cwd_str]);
             cmd.arg("--");
             cmd.args(&inner_cmd);
-            apply_scrubbed_env(&mut cmd, program, &cwd_canon);
+            apply_scrubbed_env(&mut cmd, program, &cwd_canon, &policy.extra_env);
 
             let telemetry = SandboxTelemetry {
                 backend: SandboxBackend::LinuxBubblewrap.as_str().to_string(),
@@ -1299,7 +1315,7 @@ fn execute_linux(
                 c
             };
             cmd.current_dir(cwd);
-            apply_scrubbed_env(&mut cmd, program, cwd);
+            apply_scrubbed_env(&mut cmd, program, cwd, &policy.extra_env);
             let telemetry = SandboxTelemetry {
                 backend: SandboxBackend::LinuxUnshare.as_str().to_string(),
                 enforced: !unsafe_unsandboxed,
@@ -1326,7 +1342,7 @@ fn execute_linux(
         SandboxBackend::LinuxPrlimitOnly => {
             let mut cmd = Command::new(&inner_cmd[0]);
             cmd.args(&inner_cmd[1..]).current_dir(cwd);
-            apply_scrubbed_env(&mut cmd, program, cwd);
+            apply_scrubbed_env(&mut cmd, program, cwd, &policy.extra_env);
             let telemetry = SandboxTelemetry {
                 backend: SandboxBackend::LinuxPrlimitOnly.as_str().to_string(),
                 enforced: false,
@@ -1349,7 +1365,7 @@ fn execute_linux(
         _ => {
             let mut cmd = Command::new(program);
             cmd.args(args).current_dir(cwd);
-            apply_scrubbed_env(&mut cmd, program, cwd);
+            apply_scrubbed_env(&mut cmd, program, cwd, &policy.extra_env);
             let telemetry = SandboxTelemetry {
                 backend: SandboxBackend::UnsandboxedFallback.as_str().to_string(),
                 enforced: false,
@@ -1540,7 +1556,7 @@ fn execute_macos(
         cmd.args(["-p", &profile, "/bin/sh", "-c", &wrapper, "--", program])
             .args(args)
             .current_dir(cwd);
-        apply_scrubbed_env(&mut cmd, program, cwd);
+        apply_scrubbed_env(&mut cmd, program, cwd, &policy.extra_env);
         let telemetry = SandboxTelemetry {
             backend: SandboxBackend::MacosSeatbelt.as_str().to_string(),
             enforced: !unsafe_unsandboxed,
@@ -1562,7 +1578,7 @@ fn execute_macos(
     } else {
         let mut cmd = Command::new(program);
         cmd.args(args).current_dir(cwd);
-        apply_scrubbed_env(&mut cmd, program, cwd);
+        apply_scrubbed_env(&mut cmd, program, cwd, &policy.extra_env);
         let telemetry = SandboxTelemetry {
             backend: SandboxBackend::UnsandboxedFallback.as_str().to_string(),
             enforced: false,
@@ -2266,6 +2282,9 @@ mod win_impl {
             .env("TEMP", &effective_cwd)
             .env("TMPDIR", &effective_cwd)
             .env("PYTHONDONTWRITEBYTECODE", "1");
+        for (k, v) in &policy.extra_env {
+            launch.env(k, v);
+        }
         if use_app_container {
             if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
                 launch.env("LOCALAPPDATA", local_app_data);
