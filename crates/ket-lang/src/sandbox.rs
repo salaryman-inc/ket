@@ -460,10 +460,6 @@ fn run_sandboxed_inner(
         });
     }
 
-    // Only permit unsandboxed fallback when the host OS cannot satisfy required isolation
-    // primitives. When a working OS sandbox backend IS available (`missing.is_empty()`),
-    // `--unsafe-unsandboxed-witnesses` / `KET_UNSAFE_UNSANDBOXED_WITNESSES=1` must NEVER
-    // silently bypass OS containment.
     let unsafe_fallback = allow_unsandboxed && !missing.is_empty();
 
     #[cfg(target_os = "linux")]
@@ -1118,8 +1114,6 @@ impl BoundedPipeReader {
                 let _ = handle.join();
             }
         } else {
-            // Detach the blocked reader thread so an orphaned descendant holding an inherited
-            // pipe FD can never deadlock the parent or wedge workspace locks.
             self.stop_draining.store(true, Ordering::Relaxed);
             let _ = self.handle.take();
         }
@@ -1313,8 +1307,6 @@ fn run_command_with_limits(
 
     #[cfg(unix)]
     if !was_killed && (!out_eof || !err_eof) {
-        // Direct child exited, but a descendant in the process group is still holding
-        // stdout or stderr open. Kill the process group so it cannot linger or wedge drains.
         unix_kill_process_group(child_pid);
     }
 
@@ -1913,9 +1905,6 @@ fn build_linux_command(
     let resource_limited = limiter != LinuxResourceLimiter::None;
     let inner_cmd = build_linux_inner_command(limiter, program, args, policy, is_long_lived);
 
-    // Keep the strongest available OS backend (`caps.backend`) even during unsandboxed
-    // fallback so partial isolation (e.g. `unshare -r -n` or `prlimit`/`ulimit`) is never
-    // unnecessarily discarded when full isolation is unavailable.
     let effective_backend = caps.backend;
 
     match effective_backend {
@@ -2800,8 +2789,6 @@ mod win_impl {
 
     impl Drop for AppContainerLease {
         fn drop(&mut self) {
-            // Release our Arc handle first so `Arc::try_unwrap` can reclaim the profile
-            // when the final lease for this workspace drops.
             self.profile = None;
             with_appcontainer_lock(|| {
                 let removed = {
@@ -3796,8 +3783,6 @@ mod win_impl {
         };
         drop(proc);
         drop(job);
-        // Release AppContainer lease after child process and job are fully terminated so
-        // temporary NTFS ACL grants and profile data are cleaned up cleanly.
         drop(lease);
 
         if let Some(writer) = in_writer {

@@ -822,10 +822,10 @@ fn sandbox_bounds_stdout_and_stderr_and_records_truncation_metadata() {
             "import sys\n",
             "chunk_out = b'O' * 65536\n",
             "chunk_err = b'E' * 65536\n",
-            "for _ in range(96):\n", // 6 MiB stdout
+            "for _ in range(96):\n",
             "    sys.stdout.buffer.write(chunk_out)\n",
             "sys.stdout.buffer.flush()\n",
-            "for _ in range(64):\n", // 4 MiB stderr
+            "for _ in range(64):\n",
             "    sys.stderr.buffer.write(chunk_err)\n",
             "sys.stderr.buffer.flush()\n",
         ),
@@ -1093,7 +1093,6 @@ fn macos_seatbelt_default_deny_blocks_same_uid_signals_and_system_file_reads() {
         passwd_out.telemetry
     );
 
-    // Signaling a child process inside the same sandbox must still work.
     let same_sandbox_sig = work.path().join("same_sandbox_sig.py");
     fs::write(
         &same_sandbox_sig,

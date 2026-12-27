@@ -826,7 +826,6 @@ fn unsandboxed_witnesses_bypass_verification_cache() {
         "only static typecheck should hit cache while unsafe policy witness bypasses: {r2:?}"
     );
 
-    // Explicitly verify true unsandboxed fallback (when OS sandbox is unavailable) also bypasses cache.
     let mut fallback_policy = SandboxPolicy::default().with_unsafe_allow_unsandboxed(true);
     fallback_policy.force_unavailable_for_test = true;
     let pool = ket_lang::WarmVerificationPool::new();
