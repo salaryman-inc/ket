@@ -115,7 +115,25 @@ The immutable `SHA-512` hash-chained audit log (`.ket/log.jsonl`) retains the hi
 
 ## 5. Release Signing & Verification
 
-Tagging a release (`git tag v0.2.0 && git push origin v0.2.0`) runs [`.github/workflows/release.yml`](../.github/workflows/release.yml), which builds binaries for Linux (`x86_64`, `aarch64`), macOS (`aarch64`, `x86_64`), and Windows (`x86_64`), computes `SHA512SUMS`, and supports dogfooded post-quantum **LMS** release attestations via `ket release sign` / `ket release verify`.
+Tagging a release (`git tag v0.2.0 && git push origin v0.2.0`) runs [`.github/workflows/release.yml`](../.github/workflows/release.yml), which builds binaries for Linux (`x86_64`, `aarch64`), macOS (`aarch64`, `x86_64`), and Windows (`x86_64`), computes `SHA512SUMS`, and supports dogfooded post-quantum **RFC 8554 / NIST SP 800-208 LMS/HSS** release attestations via `ket release keygen`, `ket release status`, `ket release sign`, `ket release verify`, `ket release rotate`, and `ket release revoke`.
+
+### Generating, Pinning & Managing Release Keys
+
+```sh
+# Generate an RFC 8554 / SP 800-208 HSS release keypair (default: L=2, H=10/H=10, 1,048,576 leaves)
+# and pin its public root into .ket/config.json
+ket release keygen . --pin --out release.pub
+
+# Inspect pinned trust roots, remaining leaf capacity, and low-leaf warnings
+ket release status .
+
+# Sign a frozen release snapshot (atomic locked + WAL-journaled leaf reservation)
+ket release sign . --tag v0.2.0 --out ket-v0.2.0-attestation.json --pubkey-out release.pub
+
+# Rotate to a fresh HSS keypair (archives old root) or revoke a compromised root
+ket release rotate . --out release-v2.pub --attestation-out rotation-attestation.json
+ket release revoke <key-id> .
+```
 
 ### Verifying a Downloaded Release Offline
 
@@ -125,13 +143,17 @@ Tagging a release (`git tag v0.2.0 && git push origin v0.2.0`) runs [`.github/wo
    sha512sum -c SHA512SUMS --ignore-missing
    ```
 
-2. When a signed LMS attestation (`ket-<tag>-attestation.json` and pinned trusted public key `release.pub`) is published alongside the release, verify it completely offline:
+2. Verify a signed RFC 8554 LMS/HSS release attestation completely offline—either against trust roots pinned in `.ket/config.json` or against an explicit out-of-band public key file (`--pubkey`):
 
    ```sh
+   # Verify against pinned trust roots in .ket/config.json (rejects revoked roots)
+   ket release verify ket-v0.2.0-attestation.json --repo .
+
+   # Or verify against an explicit pinned public key file
    ket release verify ket-v0.2.0-attestation.json --pubkey release.pub
    ```
 
 ### Maintainer Notes on `KET_RELEASE_SIGNING_KEY`
 
-- **Dry-run without a secret:** If the `KET_RELEASE_SIGNING_KEY` repository secret is not configured, `.github/workflows/release.yml` still publishes `SHA512SUMS` and runs an ephemeral `ket release sign` + `ket release verify` smoke test (without uploading the ephemeral key as a production signature).
-- **Stateful LMS key discipline:** LMS is a **stateful** hash-based signature scheme—each one-time leaf index may be used **at most once**. Never reuse the same static `KET_RELEASE_SIGNING_KEY` JSON across two releases without advancing or rotating the persisted key state. Until multi-level RFC 8554 LMS/HSS (#58) and persistent external signing state are configured, maintainers should either rotate `KET_RELEASE_SIGNING_KEY` immediately after each tag release or run `ket release sign` offline on a dedicated persistent signing host and attach the resulting `.json` and `.pub` files to the GitHub Release.
+- **Dry-run without a secret:** If the `KET_RELEASE_SIGNING_KEY` repository secret is not configured, `.github/workflows/release.yml` still publishes `SHA512SUMS` and runs an ephemeral `ket release keygen --levels 1 --heights 5 --lmots w8 --pin` + `ket release sign` + `ket release verify` (both `--repo` and `--pubkey`) smoke test without uploading the ephemeral key as a production signature.
+- **Stateful LMS/HSS key discipline:** LMS/HSS is a **stateful** hash-based signature scheme—each one-time leaf index may be used **at most once**. Never reuse the same static `KET_RELEASE_SIGNING_KEY` JSON across two CI runs without advancing or rotating the persisted key state. Maintainers should either update/rotate `KET_RELEASE_SIGNING_KEY` immediately after each release or run `ket release sign` offline on a dedicated persistent signing host (which maintains the atomic WAL leaf reservation journal) and attach the resulting attestation and public key to the GitHub Release.

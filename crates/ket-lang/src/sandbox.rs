@@ -1390,6 +1390,7 @@ fn probe_macos() -> SandboxCapabilities {
          (allow process-info* (target self))\n\
          (allow signal (target self))\n\
          (allow file-read-metadata)\n\
+         (allow file-map-executable)\n\
          (allow file-read* (subpath \"/usr\") (subpath \"/bin\") (subpath \"/System\") (subpath \"/Library\") (subpath \"/dev\"))\n\
          (deny network*)\n";
     match Command::new("/usr/bin/sandbox-exec")
@@ -1414,7 +1415,7 @@ fn probe_macos() -> SandboxCapabilities {
         }
         Ok(out) => {
             let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            details.push(format!("sandbox-exec probe failed: {err}"));
+            details.push(format!("sandbox-exec probe failed ({}): {err}", out.status));
             SandboxCapabilities {
                 os: "macos".to_string(),
                 backend: SandboxBackend::UnsandboxedFallback,
@@ -1464,6 +1465,7 @@ fn build_seatbelt_profile(
          (allow process-info* (target self))\n\
          (allow signal (target self))\n\
          (allow file-read-metadata)\n\
+         (allow file-map-executable)\n\
          (allow file-ioctl)\n\
          (allow file-read*\n\
            (subpath \"/usr\")\n\
@@ -1914,6 +1916,16 @@ mod win_impl {
         root.is_dir().then(|| root.to_path_buf())
     }
 
+    fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+        let s = path.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            if !rest.starts_with("UNC\\") {
+                return PathBuf::from(rest);
+            }
+        }
+        path.to_path_buf()
+    }
+
     fn grant_app_container_paths(
         profile: &AppContainerProfile,
         exe: &Path,
@@ -1922,6 +1934,13 @@ mod win_impl {
         extra_read_paths: &[PathBuf],
     ) {
         let _ = profile.ensure_path_access(cwd, AppContainerAccess::ReadWriteExecute);
+        if let Ok(canon) = cwd.canonicalize() {
+            let clean = strip_verbatim_prefix(&canon);
+            if clean != cwd {
+                let _ = profile.ensure_path_access(&clean, AppContainerAccess::ReadWriteExecute);
+            }
+        }
+        let _ = profile.ensure_path_access(Path::new(r"\\.\NUL"), AppContainerAccess::ReadWrite);
 
         let mut ro_roots = BTreeSet::new();
         if let Some(root) = safe_windows_toolchain_root(exe) {
@@ -2213,9 +2232,16 @@ mod win_impl {
             None
         };
 
+        let effective_cwd = cwd
+            .canonicalize()
+            .map_or_else(|_| cwd.to_path_buf(), |p| strip_verbatim_prefix(&p));
+
         let profile = if use_app_container {
             let p = initial_profile.expect("profile initialized");
-            grant_app_container_paths(p, &exe, program, cwd, &policy.extra_read_paths);
+            grant_app_container_paths(p, &exe, program, &effective_cwd, &policy.extra_read_paths);
+            if effective_cwd != cwd {
+                let _ = p.ensure_path_access(cwd, AppContainerAccess::ReadWriteExecute);
+            }
             Some(p)
         } else {
             None
@@ -2231,7 +2257,7 @@ mod win_impl {
         };
 
         let mut launch = Launch::new(&exe);
-        launch.args(&prefix_args).args(args).current_dir(cwd);
+        launch.args(&prefix_args).args(args).current_dir(&effective_cwd);
         launch.env_clear();
         for key in SAFE_BOOTSTRAP_ENV_KEYS {
             if let Ok(val) = std::env::var(key) {
@@ -2239,16 +2265,16 @@ mod win_impl {
             }
         }
         launch
-            .env("TMP", cwd)
-            .env("TEMP", cwd)
-            .env("TMPDIR", cwd)
+            .env("TMP", &effective_cwd)
+            .env("TEMP", &effective_cwd)
+            .env("TMPDIR", &effective_cwd)
             .env("PYTHONDONTWRITEBYTECODE", "1");
         if use_app_container {
             if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
                 launch.env("LOCALAPPDATA", local_app_data);
             }
         } else {
-            launch.env("LOCALAPPDATA", cwd);
+            launch.env("LOCALAPPDATA", &effective_cwd);
         }
         let prog_stem = Path::new(program)
             .file_stem()
@@ -2275,7 +2301,7 @@ mod win_impl {
             {
                 launch.env("CARGO_HOME", cargo);
             }
-            launch.env("CARGO_TARGET_DIR", cwd.join("target"));
+            launch.env("CARGO_TARGET_DIR", effective_cwd.join("target"));
             if use_app_container {
                 if let Some((linker, lib_env)) = windows_msvc_env() {
                     if std::env::var_os("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER").is_none() {

@@ -217,7 +217,7 @@ Ket syncs sibling temporary files before replacing state and syncs parent direct
 - **Polyglot & Tauri-aware.** ket unifies TypeScript/TSX (Next.js App Router directives, `tsconfig.json` paths, opaque assets), Rust (`#[tauri::command]` + `rustc` witness runner), Svelte SFC (lossless markup & `<style>` CST), and Python into one semantic graph — catching cross-language Rust ↔ Svelte IPC breaks before `cargo tauri build`.
 - **Review changes together.** Auto-rebasing Preview Lenses (`preview:<slug>`) refresh automatically when `prod` advances, emit vendor-neutral deploy webhooks (`--webhook-url`), accept live preview URL callbacks (`POST /api/preview/deployment`), and promote cleanly from `dev` → `staging` → `prod`.
 - **Manage access.** [Keys and certificates](ACCESS.md) covers user-scoped private keys, actor enrollment, short-lived agent certificates, revocation and policy gates.
-- **Sign & verify releases offline.** `ket release sign` and `ket release verify` attest frozen Frontier snapshots using a persistent stateful hash-based **LMS** Merkle signing keypair. Keep the key and its reservation journal together outside the workspace.
+- **Sign & verify releases offline.** `ket release keygen --pin`, `ket release status`, `ket release sign`, `ket release verify`, `ket release rotate`, and `ket release revoke` attest frozen Frontier snapshots using standards-compliant **RFC 8554 / NIST SP 800-208 LMS/HSS** keypairs with pinned `.ket/config.json` trust roots and atomic WAL-journaled leaf reservation. Keep the key and its reservation journal together outside the workspace.
 - **Work with Git.** `ket git-export <src-dir> <git-dir>` exports any verified Frontier into a standard Git commit.
 - **Reconcile Git or replicate Ket.** [Sync guide](SYNC.md) covers `git-import`, `git-sync`, and native `push` and `pull` with a filesystem object store.
 
@@ -237,7 +237,7 @@ Legacy signatures over just the actor, module and code are rejected. Withdraw an
 | --- | --- |
 | [docs/](docs/README.md) | Plain-English architecture & design docs for the current system plus the [North Star Vision](docs/VISION.md) |
 | [crates/ket-core/](crates/ket-core/) | Semantic graph, Patch Algebra, Superpositions, Frontier Solver, Promotions/Previews & 600-trace Lean 4 oracle verifier |
-| [crates/ket-crypto/](crates/ket-crypto/) | `ML-DSA-87` (FIPS 204), `SHA-512` hash-chained log with tip attestations, capability gate, taint excision, short-lived cert TTL/CRL & persistent stateful `LMS` (custom H=4 demo profile) release signing |
+| [crates/ket-crypto/](crates/ket-crypto/) | `ML-DSA-87` (FIPS 204), `SHA-512` hash-chained log with tip attestations, capability gate, taint excision, short-lived cert TTL/CRL & persistent stateful **RFC 8554 / SP 800-208 LMS/HSS** release signing |
 | [crates/ket-lang/](crates/ket-lang/) | Pluggable lazy `LanguageRegistry`, `oxc_parser` TS/TSX + Next.js, Rust (`rustc`), Svelte SFC, Python & Tauri IPC bridge |
 | [crates/ket-daemon/](crates/ket-daemon/) | Shared HTTP/SSE/MCP daemon, 5-verb agent profile, preview deploy webhooks, durable `.ket/` store, IDE workspace loop & Git bridge |
 | [crates/ket-cli/](crates/ket-cli/) | Single static `ket` CLI binary |
@@ -249,7 +249,7 @@ Legacy signatures over just the actor, module and code are rejected. Withdraw an
 ## Under the hood
 
 - **Zero-dependency native parsing:** TypeScript & TSX use `oxc_parser`; Rust, Svelte SFC, and Python adapters run in-process and only load when their file extensions are detected. Tier-2 external language plugins are verified by `SHA-512` digest before execution.
-- **Post-quantum cryptography:** Changes and certificates are signed with NIST FIPS 204 `ML-DSA-87`, audit logs are chained with `SHA-512` in `.ket/log.jsonl` (requiring registered signatures on every entry plus signed tip attestations), contracts are hashed with `SHA-384` (internal Merkle trie uses `SHA-256`), and releases are attested with a persistent stateful hash-based `LMS` (height-4 custom RFC 8554-style demo profile) keypair.
+- **Post-quantum cryptography:** Changes and certificates are signed with NIST FIPS 204 `ML-DSA-87`, audit logs are chained with `SHA-512` in `.ket/log.jsonl` (requiring registered signatures on every entry plus signed tip attestations), contracts are hashed with `SHA-384` (internal Merkle trie uses `SHA-256`), and releases are attested with standards-compliant persistent stateful **RFC 8554 / NIST SP 800-208 LMS/HSS** keypairs (default `L=2`, `H=10/H=10`, 1,048,576 leaves, pinned trust roots, and official KAT vectors).
 - **Formal verification:** [spec/KetSpec/](spec/KetSpec/) includes Lean 4 proofs covering stale probe results, preservation of settled patches, Patch Algebra commutation (including `ResolveSuperposition`), causal DAG ancestry, namespace-uniqueness preservation, capability isolation, transitive taint-closure completeness, short-lived cert rejection, and subgraph dependency security. `cargo test --workspace` differentially tests the Rust implementation directly against the compiled Lean 4 oracle across 600+ traces.
 
 ### Development checks

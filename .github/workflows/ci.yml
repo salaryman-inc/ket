@@ -244,6 +244,111 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Grant AppContainer access to Windows NUL device for witness sandbox tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $code = @'
+          using System;
+          using System.Runtime.InteropServices;
+
+          public static class KetNulDeviceAcl {
+              private const int SE_FILE_OBJECT = 1;
+              private const uint DACL_SECURITY_INFORMATION = 0x00000004;
+              private const uint FILE_GENERIC_READ_WRITE = 0x001201BF;
+              private const int GRANT_ACCESS = 1;
+              private const int NO_INHERITANCE = 0;
+              private const int TRUSTEE_IS_SID = 0;
+              private const int TRUSTEE_IS_WELL_KNOWN_GROUP = 5;
+
+              [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+              private struct TRUSTEE {
+                  public IntPtr pMultipleTrustee;
+                  public int MultipleTrusteeOperation;
+                  public int TrusteeForm;
+                  public int TrusteeType;
+                  public IntPtr ptstrName;
+              }
+
+              [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+              private struct EXPLICIT_ACCESS {
+                  public uint grfAccessPermissions;
+                  public int grfAccessMode;
+                  public uint grfInheritance;
+                  public TRUSTEE Trustee;
+              }
+
+              [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+              private static extern bool ConvertStringSidToSidW(string StringSid, out IntPtr Sid);
+
+              [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+              private static extern uint GetNamedSecurityInfoW(
+                  string pObjectName, int ObjectType, uint SecurityInfo,
+                  out IntPtr ppsidOwner, out IntPtr ppsidGroup, out IntPtr ppDacl, out IntPtr ppSacl, out IntPtr ppSecurityDescriptor);
+
+              [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+              private static extern bool ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                  IntPtr SecurityDescriptor, uint RequestedStringSDRevision, uint SecurityInformation,
+                  out IntPtr StringSecurityDescriptor, out uint StringSecurityDescriptorLen);
+
+              [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+              private static extern uint SetEntriesInAclW(
+                  uint cCountOfExplicitEntries, ref EXPLICIT_ACCESS pListOfExplicitEntries, IntPtr OldAcl, out IntPtr NewAcl);
+
+              [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+              private static extern uint SetNamedSecurityInfoW(
+                  string pObjectName, int ObjectType, uint SecurityInfo,
+                  IntPtr psidOwner, IntPtr psidGroup, IntPtr pDacl, IntPtr pSacl);
+
+              [DllImport("kernel32.dll")]
+              private static extern IntPtr LocalFree(IntPtr hMem);
+
+              public static string EnsureAllAppPackagesReadWrite() {
+                  IntPtr o, g, oldDacl, s, sd;
+                  uint rc = GetNamedSecurityInfoW(@"\\.\NUL", SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, out o, out g, out oldDacl, out s, out sd);
+                  if (rc != 0) throw new InvalidOperationException("GetNamedSecurityInfoW(\\\\.\\NUL) failed: " + rc);
+                  try {
+                      IntPtr sddlPtr; uint sddlLen;
+                      if (ConvertSecurityDescriptorToStringSecurityDescriptorW(sd, 1, DACL_SECURITY_INFORMATION, out sddlPtr, out sddlLen)) {
+                          string sddl = Marshal.PtrToStringUni(sddlPtr);
+                          LocalFree(sddlPtr);
+                          if (sddl != null && (sddl.Contains(";;;AC)") || sddl.Contains(";;;S-1-15-2-1)"))) {
+                              return "already-present: " + sddl;
+                          }
+                      }
+                      IntPtr sid;
+                      if (!ConvertStringSidToSidW("S-1-15-2-1", out sid)) {
+                          throw new InvalidOperationException("ConvertStringSidToSidW failed: " + Marshal.GetLastWin32Error());
+                      }
+                      try {
+                          EXPLICIT_ACCESS ea = new EXPLICIT_ACCESS {
+                              grfAccessPermissions = FILE_GENERIC_READ_WRITE,
+                              grfAccessMode = GRANT_ACCESS,
+                              grfInheritance = NO_INHERITANCE,
+                              Trustee = new TRUSTEE {
+                                  pMultipleTrustee = IntPtr.Zero,
+                                  MultipleTrusteeOperation = 0,
+                                  TrusteeForm = TRUSTEE_IS_SID,
+                                  TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP,
+                                  ptstrName = sid
+                              }
+                          };
+                          IntPtr newDacl;
+                          rc = SetEntriesInAclW(1, ref ea, oldDacl, out newDacl);
+                          if (rc != 0) throw new InvalidOperationException("SetEntriesInAclW failed: " + rc);
+                          try {
+                              rc = SetNamedSecurityInfoW(@"\\.\NUL", SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, IntPtr.Zero, IntPtr.Zero, newDacl, IntPtr.Zero);
+                              if (rc != 0) throw new InvalidOperationException("SetNamedSecurityInfoW(\\\\.\\NUL) failed: " + rc);
+                              return "granted-S-1-15-2-1";
+                          } finally { LocalFree(newDacl); }
+                      } finally { LocalFree(sid); }
+                  } finally { LocalFree(sd); }
+              }
+          }
+          '@
+          Add-Type -TypeDefinition $code
+          Write-Host "Windows NUL device AppContainer ACL: $([KetNulDeviceAcl]::EnsureAllAppPackagesReadWrite())"
+
       - name: Run Clippy across workspace
         shell: pwsh
         run: cargo clippy --locked --workspace --all-targets -- -D warnings

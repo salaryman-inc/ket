@@ -248,13 +248,20 @@ jobs:
             "$KET_BIN" release verify "$ATT_OUT" --pubkey "$PUB_OUT"
             echo "Signed and verified release attestation for ${RELEASE_TAG}."
           else
-            echo "::notice::KET_RELEASE_SIGNING_KEY secret is not configured; running ephemeral dry-run attestation verification only (not uploaded)."
+            echo "::notice::KET_RELEASE_SIGNING_KEY secret is not configured; running ephemeral dry-run RFC 8554 LMS/HSS attestation verification only (not uploaded)."
             DRY_ATT="$TMP_DIR/dryrun-attestation.json"
             DRY_PUB="$TMP_DIR/dryrun-release.pub"
+            "$KET_BIN" release keygen "$ATT_WS" \
+              --levels 1 \
+              --heights 5 \
+              --lmots w8 \
+              --pin \
+              --out "$DRY_PUB"
             "$KET_BIN" release sign "$ATT_WS" \
               --tag "$RELEASE_TAG" \
               --out "$DRY_ATT" \
               --pubkey-out "$DRY_PUB"
+            "$KET_BIN" release verify "$DRY_ATT" --repo "$ATT_WS"
             "$KET_BIN" release verify "$DRY_ATT" --pubkey "$DRY_PUB"
           fi
 
