@@ -1325,6 +1325,25 @@ pub(crate) fn check_typescript(
                 dir,
                 &compiler_policy,
             )
+        } else if let Some(global_tsc) = crate::warm::global_tsc_js() {
+            if let Some(pkg_root) = global_tsc.parent().and_then(Path::parent) {
+                if pkg_root.is_dir() {
+                    compiler_policy = compiler_policy.with_extra_read_path(pkg_root);
+                }
+            }
+            let tsc_str = global_tsc.to_string_lossy().into_owned();
+            run_sandboxed_witness_with_policy(
+                "node",
+                &[
+                    &tsc_str,
+                    "--noEmit",
+                    "--allowImportingTsExtensions",
+                    "-p",
+                    &config_str,
+                ],
+                dir,
+                &compiler_policy,
+            )
         } else {
             let tsc_bin = if cfg!(windows) { "tsc.cmd" } else { "tsc" };
             run_sandboxed_witness_with_policy(

@@ -291,6 +291,12 @@ fn global_npm_root() -> Option<&'static Path> {
         .as_deref()
 }
 
+pub(crate) fn global_tsc_js() -> Option<PathBuf> {
+    let root = global_npm_root()?;
+    let candidate = root.join("typescript/bin/tsc");
+    candidate.is_file().then_some(candidate)
+}
+
 fn resolve_typescript_module(
     root: &Path,
     original: Option<&Path>,
@@ -1224,6 +1230,17 @@ impl TsWarmState {
             let mut node_args = vec![tsc_str.as_str()];
             node_args.extend_from_slice(&args);
             run_sandboxed_witness_with_policy("node", &node_args, dir, &base_policy)
+        } else if let Some(global_tsc) = global_tsc_js() {
+            let mut global_policy = base_policy;
+            if let Some(pkg_root) = global_tsc.parent().and_then(Path::parent) {
+                if pkg_root.is_dir() {
+                    global_policy = global_policy.with_extra_read_path(pkg_root);
+                }
+            }
+            let tsc_str = global_tsc.to_string_lossy().into_owned();
+            let mut node_args = vec![tsc_str.as_str()];
+            node_args.extend_from_slice(&args);
+            run_sandboxed_witness_with_policy("node", &node_args, dir, &global_policy)
         } else {
             let tsc_bin = if cfg!(windows) { "tsc.cmd" } else { "tsc" };
             run_sandboxed_witness_with_policy(tsc_bin, &args, dir, &base_policy).or_else(|e| {
@@ -3660,7 +3677,7 @@ mod tests {
         let pool = WarmVerificationPool::new();
         let cold_base = reg.verify_polyglot_graph(&base, &[]).unwrap();
         let warm_base = reg.verify_polyglot_graph_warm(&pool, "ts", &base, &[]).unwrap();
-        assert_eq!(warm_base.ok, cold_base.ok);
+        assert_eq!(warm_base.ok, cold_base.ok, "warm={warm_base:?} cold={cold_base:?}");
 
         if !cold_base.ok {
             assert!(!warm_base.type_errors.is_empty());
