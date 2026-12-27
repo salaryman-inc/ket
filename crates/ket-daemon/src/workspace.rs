@@ -24,9 +24,10 @@ use ket_crypto::persistence::{read_json_lines_with_bytes, WorkspaceLock};
 use ket_crypto::schema;
 use ket_crypto::{
     allows_pattern, authorize_cosigner, partition_for_excision, patch_digest_sha512, sign_patch,
-    verify_landing_approval, verify_patch_signature, ActorKeyPair, AuthDecision, CapabilityPolicy,
-    KeyRegistry, LmsReleaseAttestation, LmsReleaseKeyPair, PatchLogStore, ReleaseManifest,
-    ShortLivedCert,
+    verify_landing_approval, verify_patch_signature, verify_release_rotation_attestation,
+    ActorKeyPair, AuthDecision, CapabilityPolicy, KeyRegistry, LmsReleaseAttestation,
+    LmsReleaseKeyPair, LmsReleasePublicKey, PatchLogStore, ReleaseManifest,
+    ReleaseRotationAttestation, ReleaseTrustRoot, ReleaseTrustRootStatus, ShortLivedCert,
 };
 use ket_lang::cache::{
     config_and_asset_digest, hash_witness_batch, verifier_fingerprint_for_custom,
@@ -79,6 +80,8 @@ pub struct PersistedKetConfig {
     pub trusted_ca_keys: BTreeMap<String, String>,
     #[serde(default)]
     pub revoked_cert_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub release_trust_roots: Vec<ReleaseTrustRoot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_id: Option<String>,
     #[serde(default)]
@@ -818,6 +821,7 @@ pub struct KetWorkspaceServer {
     pub access: AccessControl,
     pub trusted_cas: BTreeMap<String, ActorKeyPair>,
     pub revoked_cert_ids: Vec<String>,
+    pub release_trust_roots: Vec<ReleaseTrustRoot>,
     pub log: PatchLogStore,
     pub object_store: ContentObjectStore,
     pub checkpoint_replayed_from: usize,
@@ -1057,6 +1061,7 @@ impl KetWorkspaceServer {
             access: AccessControl::default(),
             trusted_cas: BTreeMap::new(),
             revoked_cert_ids: Vec::new(),
+            release_trust_roots: Vec::new(),
             log,
             object_store,
             checkpoint_replayed_from: 0,
@@ -2187,6 +2192,7 @@ impl KetWorkspaceServer {
             access: self.access.clone(),
             trusted_ca_keys: self.trusted_cas.iter().map(|(id, k)| (id.clone(), k.public_key_b64.clone())).collect(),
             revoked_cert_ids: self.revoked_cert_ids.clone(),
+            release_trust_roots: self.release_trust_roots.clone(),
             deploy_webhook_urls: self.deploy_webhook_urls.lock().unwrap().clone(),
             tests: self.tests.clone(),
             key_id: self.key_id.clone(),
@@ -2304,6 +2310,7 @@ impl KetWorkspaceServer {
         self.persisted_actors.replace(cfg.public_keys.keys().cloned().collect());
         self.access = cfg.access;
         self.revoked_cert_ids = cfg.revoked_cert_ids;
+        self.release_trust_roots = cfg.release_trust_roots;
         for (id, public_key_b64) in cfg.trusted_ca_keys {
             self.trusted_cas.insert(id.clone(), ActorKeyPair {
                 actor_id: id, algorithm: "ML-DSA-87".into(), public_key_b64, private_key_b64: None,
@@ -3632,7 +3639,7 @@ impl KetWorkspaceServer {
         hex::encode(h.finalize())
     }
 
-    /// Issue #10: Sign a frozen `prod`/Frontier release snapshot with stateful LMS (SP 800-208).
+    /// Sign a frozen `prod`/Frontier release snapshot with stateful RFC 8554 / SP 800-208 LMS/HSS.
     pub fn sign_release_snapshot(
         &self,
         lms_keys: &mut LmsReleaseKeyPair,
@@ -3650,6 +3657,93 @@ impl KetWorkspaceServer {
         };
         lms_keys.sign_release(manifest)
     }
+
+    /// Pin an active RFC 8554 HSS release trust root in `.ket/config.json`.
+    pub fn pin_release_trust_root(
+        &mut self,
+        public: &LmsReleasePublicKey,
+        created_at_unix: u64,
+    ) -> Result<ReleaseTrustRoot, String> {
+        let root = ReleaseTrustRoot::active_from_public(public, created_at_unix, None)?;
+        self.mutate(true, |ws| {
+            if ws
+                .release_trust_roots
+                .iter()
+                .any(|r| r.key_id == root.key_id || r.hss_public_key_hex == root.hss_public_key_hex)
+            {
+                return Err(format!(
+                    "Release trust root '{}' (or its public key) is already pinned in .ket/config.json",
+                    root.key_id
+                ));
+            }
+            ws.release_trust_roots.push(root.clone());
+            Ok(root)
+        })
+    }
+
+    /// Archive active release trust root(s) for historical verification and pin a successor root.
+    pub fn rotate_release_trust_root(
+        &mut self,
+        new_public: &LmsReleasePublicKey,
+        rotated_at_unix: u64,
+        rotation_attestation: Option<ReleaseRotationAttestation>,
+    ) -> Result<ReleaseTrustRoot, String> {
+        if let Some(ref att) = rotation_attestation {
+            if att.payload.new_key_id != new_public.key_id
+                || att.payload.new_hss_public_key_hex != new_public.hss_public_key_hex
+            {
+                return Err("Rotation attestation successor does not match new public key".into());
+            }
+            if !verify_release_rotation_attestation(&att.payload.previous_hss_public_key_hex, att) {
+                return Err("Rotation attestation cryptographic verification failed".into());
+            }
+        }
+        let next_root =
+            ReleaseTrustRoot::active_from_public(new_public, rotated_at_unix, rotation_attestation)?;
+        self.mutate(true, |ws| {
+            if ws.release_trust_roots.iter().any(|r| {
+                r.key_id == next_root.key_id
+                    || r.hss_public_key_hex == next_root.hss_public_key_hex
+            }) {
+                return Err(format!(
+                    "Release trust root '{}' (or its public key) is already pinned in .ket/config.json",
+                    next_root.key_id
+                ));
+            }
+            for existing in &mut ws.release_trust_roots {
+                if existing.status == ReleaseTrustRootStatus::Active {
+                    existing.status = ReleaseTrustRootStatus::Archived;
+                    existing.rotated_at_unix = Some(rotated_at_unix);
+                    existing.superseded_by = Some(next_root.key_id.clone());
+                }
+            }
+            ws.release_trust_roots.push(next_root.clone());
+            Ok(next_root)
+        })
+    }
+
+    /// Revoke a pinned release trust root in `.ket/config.json` so it fails closed during verification.
+    pub fn revoke_release_trust_root(&mut self, key_id: &str) -> Result<ReleaseTrustRoot, String> {
+        self.mutate(true, |ws| {
+            let root = ws
+                .release_trust_roots
+                .iter_mut()
+                .find(|r| r.key_id == key_id)
+                .ok_or_else(|| {
+                    format!("No pinned release trust root with keyId '{key_id}' in .ket/config.json")
+                })?;
+            root.status = ReleaseTrustRootStatus::Revoked;
+            Ok(root.clone())
+        })
+    }
+}
+
+/// Read pinned release trust roots directly from `<repo_root>/.ket/config.json` without opening a daemon.
+pub fn load_pinned_release_trust_roots(repo_root: &Path) -> Result<Vec<ReleaseTrustRoot>, String> {
+    let config_path = repo_root.join(".ket/config.json");
+    let cfg: PersistedKetConfig = schema::read(&config_path)?;
+    cfg.validate_version()?;
+    Ok(cfg.release_trust_roots)
 }
 
 pub mod maintenance;
@@ -3711,6 +3805,7 @@ pub fn init_ket_workspace_with_mode(
         access: AccessControl::default(),
         trusted_ca_keys: BTreeMap::new(),
         revoked_cert_ids: Vec::new(),
+        release_trust_roots: Vec::new(),
         deploy_webhook_urls: vec![],
         tests: TestPolicy::default(),
         key_id,

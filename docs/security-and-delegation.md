@@ -17,7 +17,7 @@ Ket uses post-quantum primitives natively across identities, audit trails, and r
 | **Patch, approval & certificate signatures** | **ML-DSA-87** (NIST FIPS 204, Category 5) | Stateless post-quantum signatures for every `CausalPatch`, `LandingAuthorization`, preview approval, sync `HEAD`, and `ShortLivedCert`. |
 | **Audit log chain & patch digests** | **SHA-512** | Hash-chains `.ket/log.jsonl` entries, signs detached `LogTipAttestation`s, and binds `LandingAuthorization` digests. |
 | **Content-addressed blobs & contracts** | **SHA-384** | Addresses immutable semantic node objects, binary assets, and contract digests (Merkle trie internal nodes use `SHA-256`). |
-| **Offline release attestations** | Stateful **LMS** | Signs frozen Frontier release manifests (`ket release sign` / `ket release verify`) with atomic locked leaf reservation so a one-time leaf can never be reused across crashes. *(Currently a custom H=4 demo profile with 16 leaves; upgrading to standards-compliant RFC 8554 / NIST SP 800-208 LMS/HSS with KAT vectors is tracked in **#58**.)* |
+| **Offline release attestations** | Stateful **RFC 8554 / NIST SP 800-208 LMS + HSS** | Signs frozen Frontier release manifests (`ket release keygen` / `status` / `sign` / `verify` / `rotate` / `revoke`) using standard IANA/SP 800-208 SHA-256 and SHAKE256 parameter sets (`L=1..3`, default `L=2` `H=10/H=10` with `1,048,576` leaves and automatic lower-tree rotation), official RFC 8554 Appendix F & RFC 9858 KAT vectors, pinned `releaseTrustRoots` in `.ket/config.json`, low-leaf warnings, and atomic locked + WAL-journaled leaf reservation so a one-time leaf can never be reused across crashes or concurrent signers. |
 
 ### True Client-Side Signing & Binding Authorization
 
