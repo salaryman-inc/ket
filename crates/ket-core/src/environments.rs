@@ -101,7 +101,7 @@ pub struct ComposedPreviewResult {
     pub causal_conflicts: Vec<CausalConflict>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistedEnvState {
     pub environments: BTreeMap<String, EnvironmentState>,

@@ -1,9 +1,16 @@
-//! Ket object protocol v1. HEAD authenticates an immutable inventory. Each signed audit
-//! entry is also its DAG node (patch ID, parent IDs and operations), addressed once.
+//! Ket object protocol v1 for local filesystem and hosted HTTP(S) `ket-server` remotes.
+//!
+//! `HEAD` authenticates an immutable inventory. Each signed audit entry is also
+//! its DAG node (patch ID, parent IDs, and operations), addressed once by `SHA-384`.
 
 use crate::{write_atomic, ContentObjectStore, FrontierCheckpoint, KetWorkspaceServer};
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
 use ket_core::{KetRepo, SemanticGraph, SemanticNode};
-use ket_crypto::{KeyRegistry, LogEntry, PatchLogStore};
+use ket_crypto::{
+    verify_crl_offline, KeyRegistry, LogEntry, PatchLogStore, ShortLivedCert, SignedCrl,
+    SlsaProvenanceBundle,
+};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha384};
 use std::collections::{BTreeMap, BTreeSet};
@@ -12,24 +19,98 @@ use std::path::{Path, PathBuf};
 
 type Result<T> = std::result::Result<T, String>;
 
-#[derive(Debug, Serialize, Deserialize)]
-struct Head {
-    manifest: String,
-    signer: String,
-    signature: String,
+/// Signed remote head pointing to a content-addressed [`SyncInventory`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncHead {
+    pub manifest: String,
+    pub signer: String,
+    pub signature: String,
 }
 
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
-struct Inventory {
-    version: u32,
-    genesis: String,
-    latest: String,
-    audit: Vec<String>,
-    frontier_tips: BTreeMap<String, Vec<String>>,
-    public_keys: BTreeMap<String, String>,
+/// Content-addressed inventory of genesis checkpoint, latest checkpoint, audit chain,
+/// Frontier tip map, and public keys.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncInventory {
+    pub version: u32,
+    pub genesis: String,
+    pub latest: String,
+    pub audit: Vec<String>,
+    pub frontier_tips: BTreeMap<String, Vec<String>>,
+    pub public_keys: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Default, Serialize)]
+/// Response returned by `GET /v1/repos/{org}/{repo}/sync/refs` and `POST /v1/repos/{org}/{repo}/sync/pull`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncRefsResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<SyncHead>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inventory: Option<SyncInventory>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frontier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crl: Option<SignedCrl>,
+}
+
+/// Request payload for `POST /v1/repos/{org}/{repo}/sync/push`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncPushRequest {
+    pub head: SyncHead,
+    pub inventory: SyncInventory,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signer_cert: Option<ShortLivedCert>,
+}
+
+/// Response payload returned by `POST /v1/repos/{org}/{repo}/sync/push`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncPushResponse {
+    pub ok: bool,
+    pub frontier: String,
+    pub new_entries: usize,
+    pub unchanged: bool,
+}
+
+/// Optional authentication credentials presented to a hosted `ket-server` remote.
+#[derive(Debug, Clone, Default)]
+pub struct RemoteAuth {
+    pub bearer_token: Option<String>,
+    pub cert: Option<ShortLivedCert>,
+}
+
+impl RemoteAuth {
+    /// Construct credentials carrying only a bearer token.
+    pub fn bearer(token: impl Into<String>) -> Self {
+        Self {
+            bearer_token: Some(token.into()),
+            cert: None,
+        }
+    }
+
+    /// Construct credentials carrying a short-lived ML-DSA-87 certificate.
+    pub const fn with_cert(cert: ShortLivedCert) -> Self {
+        Self {
+            bearer_token: None,
+            cert: Some(cert),
+        }
+    }
+
+    fn apply_headers<B>(&self, mut req: ureq::RequestBuilder<B>) -> Result<ureq::RequestBuilder<B>> {
+        if let Some(ref token) = self.bearer_token {
+            req = req.header("Authorization", &format!("Bearer {token}"));
+        }
+        if let Some(ref cert) = self.cert {
+            let encoded = B64.encode(serde_json::to_vec(cert).map_err(err)?);
+            req = req.header("X-Ket-Cert", &encoded);
+        }
+        Ok(req)
+    }
+}
+
+/// Summary statistics returned by `push` and `pull`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Transfer {
     pub frontier: String,
     pub new_objects: usize,
@@ -39,84 +120,47 @@ pub struct Transfer {
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
+
 fn encode(value: &impl Serialize) -> Result<Vec<u8>> {
     serde_json::to_vec(value).map_err(err)
 }
+
 fn digest(data: &[u8]) -> String {
     hex::encode(Sha384::digest(data))
 }
+
 fn validate(hash: &str) -> Result<()> {
     if hash.len() != 96 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("invalid SHA-384 address".into());
     }
     Ok(())
 }
-struct Store<'a>(&'a Path);
 
-impl Store<'_> {
-    fn path(&self, hash: &str) -> Result<PathBuf> {
-        validate(hash)?;
-        Ok(self
-            .0
-            .join("objects")
-            .join(&hash[..2])
-            .join(format!("{hash}.json")))
-    }
+/// Returns `true` when `target` refers to an HTTP(S) hosted `ket-server` repository URL.
+pub fn is_http_remote(target: &str) -> bool {
+    target.starts_with("http://") || target.starts_with("https://")
+}
 
-    fn get<T: DeserializeOwned>(&self, hash: &str) -> Result<T> {
-        let bytes = fs::read(self.path(hash)?).map_err(|e| format!("remote object {hash}: {e}"))?;
+trait RemoteStore {
+    fn get_bytes(&self, hash: &str, ext: &str) -> Result<Vec<u8>>;
+    fn put_bytes(&self, hash: &str, ext: &str, data: &[u8], stats: &mut Transfer) -> Result<()>;
+
+    fn get_json<T: DeserializeOwned>(&self, hash: &str) -> Result<T> {
+        let bytes = self.get_bytes(hash, "json")?;
         if digest(&bytes) != hash {
             return Err(format!("corrupt remote object {hash}"));
         }
         serde_json::from_slice(&bytes).map_err(err)
     }
 
-    fn put(&self, value: &impl Serialize, stats: &mut Transfer) -> Result<String> {
+    fn put_json(&self, value: &impl Serialize, stats: &mut Transfer) -> Result<String> {
         let data = encode(value)?;
         let hash = digest(&data);
-        let path = self.path(&hash)?;
-        if path.try_exists().map_err(err)? {
-            if digest(&fs::read(path).map_err(err)?) != hash {
-                return Err(format!("corrupt remote object {hash}"));
-            }
-        } else {
-            fs::create_dir_all(path.parent().unwrap()).map_err(err)?;
-            write_atomic(&path, &data)?;
-            stats.new_objects += 1;
-        }
+        self.put_bytes(&hash, "json", &data, stats)?;
         Ok(hash)
     }
 
-    fn read(&self, ws: &KetWorkspaceServer) -> Result<(Inventory, KeyRegistry)> {
-        let head: Head =
-            serde_json::from_slice(&fs::read(self.0.join("HEAD")).map_err(err)?).map_err(err)?;
-        let inventory: Inventory = self.get(&head.manifest)?;
-        if inventory.version != 1 {
-            return Err("unsupported Ket object protocol version".into());
-        }
-        let mut registry = KeyRegistry::default();
-        for (id, pk) in &inventory.public_keys {
-            if ws.keys.get(id).is_some_and(|old| old.public_key_b64 != *pk) {
-                return Err(format!("key mismatch for {id}"));
-            }
-            registry.register_public_key(id, pk);
-        }
-        let signer = registry
-            .get(&head.signer)
-            .ok_or("missing manifest signer")?;
-        if ws.access.revoked_actors.contains_key(&head.signer)
-            || (!ws.keys.keys.is_empty() && ws.keys.get(&head.signer).is_none())
-            || !signer.verify_bytes(
-                format!("ket-sync-v1:{}", head.manifest).as_bytes(),
-                &head.signature,
-            )
-        {
-            return Err("untrusted Ket remote signature".into());
-        }
-        Ok((inventory, registry))
-    }
-
-    fn upload(
+    fn upload_checkpoint(
         &self,
         ws: &KetWorkspaceServer,
         cp: &FrontierCheckpoint,
@@ -126,25 +170,18 @@ impl Store<'_> {
             validate(&header.blob_hash)?;
             let node = ws.object_store.get_node_blob(&header.blob_hash)?;
             if let Some(hash) = ket_lang::binary_asset_digest(&node) {
-                let path = self.path(hash)?.with_extension("bin");
-                if path.try_exists().map_err(err)? {
-                    if digest(&fs::read(&path).map_err(err)?) != hash {
-                        return Err(format!("corrupt remote asset {hash}"));
-                    }
-                } else {
-                    write_atomic(&path, &ket_lang::asset_bytes(&node)?)?;
-                    stats.new_objects += 1;
-                }
+                let bytes = ket_lang::asset_bytes(&node)?;
+                self.put_bytes(hash, "bin", &bytes, stats)?;
             }
-            if self.put(&ContentObjectStore::stored_node(&node), stats)? != header.blob_hash {
+            if self.put_json(&ContentObjectStore::stored_node(&node), stats)? != header.blob_hash {
                 return Err("invalid local blob".into());
             }
         }
-        self.put(cp, stats)?;
+        self.put_json(cp, stats)?;
         Ok(())
     }
 
-    fn download(
+    fn download_checkpoint(
         &self,
         ws: &KetWorkspaceServer,
         cp: &FrontierCheckpoint,
@@ -160,12 +197,12 @@ impl Store<'_> {
                 }
                 n
             } else {
-                let mut n: SemanticNode = self.get(hash)?;
+                let mut n: SemanticNode = self.get_json(hash)?;
                 if digest(&encode(&n)?) != *hash {
                     return Err("noncanonical remote blob".into());
                 }
                 if let Some(address) = ket_lang::binary_asset_digest(&n) {
-                    let bytes = fs::read(self.path(address)?.with_extension("bin")).map_err(err)?;
+                    let bytes = self.get_bytes(address, "bin")?;
                     let asset = ket_lang::asset_node(&n.name, &bytes);
                     if ket_lang::binary_asset_digest(&asset) != Some(address) {
                         return Err(format!("corrupt remote asset {address}"));
@@ -190,6 +227,198 @@ impl Store<'_> {
     }
 }
 
+struct FsStore<'a>(&'a Path);
+
+impl FsStore<'_> {
+    fn path(&self, hash: &str, ext: &str) -> Result<PathBuf> {
+        validate(hash)?;
+        Ok(self
+            .0
+            .join("objects")
+            .join(&hash[..2])
+            .join(format!("{hash}.{ext}")))
+    }
+
+    fn read_head(&self, ws: &KetWorkspaceServer) -> Result<(SyncInventory, KeyRegistry)> {
+        let head: SyncHead =
+            serde_json::from_slice(&fs::read(self.0.join("HEAD")).map_err(err)?).map_err(err)?;
+        let inventory: SyncInventory = self.get_json(&head.manifest)?;
+        verify_head_and_inventory(ws, &head, &inventory, None)
+    }
+}
+
+impl RemoteStore for FsStore<'_> {
+    fn get_bytes(&self, hash: &str, ext: &str) -> Result<Vec<u8>> {
+        let bytes = fs::read(self.path(hash, ext)?).map_err(|e| format!("remote object {hash}: {e}"))?;
+        if digest(&bytes) != hash {
+            return Err(format!("corrupt remote object {hash}"));
+        }
+        Ok(bytes)
+    }
+
+    fn put_bytes(&self, hash: &str, ext: &str, data: &[u8], stats: &mut Transfer) -> Result<()> {
+        let path = self.path(hash, ext)?;
+        if path.try_exists().map_err(err)? {
+            if digest(&fs::read(path).map_err(err)?) != hash {
+                return Err(format!("corrupt remote object {hash}"));
+            }
+        } else {
+            fs::create_dir_all(path.parent().unwrap()).map_err(err)?;
+            write_atomic(&path, data)?;
+            stats.new_objects += 1;
+        }
+        Ok(())
+    }
+}
+
+struct HttpStore {
+    base_url: String,
+    auth: RemoteAuth,
+    agent: ureq::Agent,
+}
+
+impl HttpStore {
+    fn new(remote_url: &str, auth: Option<&RemoteAuth>) -> Self {
+        let trimmed = remote_url.trim_end_matches('/');
+        let base_url = trimmed
+            .strip_suffix("/sync")
+            .unwrap_or(trimmed)
+            .to_string();
+        let config = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build();
+        Self {
+            base_url,
+            auth: auth.cloned().unwrap_or_default(),
+            agent: config.into(),
+        }
+    }
+
+    fn check_status(resp: &mut ureq::http::Response<ureq::Body>, ctx: &str) -> Result<()> {
+        let status = resp.status().as_u16();
+        if (200..300).contains(&status) {
+            return Ok(());
+        }
+        let body = resp
+            .body_mut()
+            .read_to_string()
+            .unwrap_or_else(|_| String::new());
+        Err(format!("{ctx} failed with HTTP {status}: {body}"))
+    }
+
+    fn fetch_refs(&self) -> Result<SyncRefsResponse> {
+        let url = format!("{}/sync/refs", self.base_url);
+        let req = self.auth.apply_headers(self.agent.get(&url))?;
+        let mut resp = req.call().map_err(|e| format!("GET {url}: {e}"))?;
+        Self::check_status(&mut resp, "GET sync/refs")?;
+        resp.body_mut()
+            .read_json()
+            .map_err(|e| format!("Invalid sync/refs JSON: {e}"))
+    }
+
+    fn pull_refs(&self) -> Result<SyncRefsResponse> {
+        let url = format!("{}/sync/pull", self.base_url);
+        let req = self.auth.apply_headers(self.agent.post(&url))?;
+        let mut resp = req
+            .send_json(serde_json::json!({}))
+            .map_err(|e| format!("POST {url}: {e}"))?;
+        Self::check_status(&mut resp, "POST sync/pull")?;
+        resp.body_mut()
+            .read_json()
+            .map_err(|e| format!("Invalid sync/pull JSON: {e}"))
+    }
+
+    fn commit_push(&self, payload: &SyncPushRequest) -> Result<SyncPushResponse> {
+        let url = format!("{}/sync/push", self.base_url);
+        let req = self.auth.apply_headers(self.agent.post(&url))?;
+        let mut resp = req
+            .send_json(payload)
+            .map_err(|e| format!("POST {url}: {e}"))?;
+        Self::check_status(&mut resp, "POST sync/push")?;
+        resp.body_mut()
+            .read_json()
+            .map_err(|e| format!("Invalid sync/push JSON: {e}"))
+    }
+}
+
+impl RemoteStore for HttpStore {
+    fn get_bytes(&self, hash: &str, ext: &str) -> Result<Vec<u8>> {
+        validate(hash)?;
+        let url = format!("{}/sync/objects/{hash}?ext={ext}", self.base_url);
+        let req = self.auth.apply_headers(self.agent.get(&url))?;
+        let mut resp = req.call().map_err(|e| format!("GET {url}: {e}"))?;
+        Self::check_status(&mut resp, &format!("GET object {hash}"))?;
+        let bytes = resp
+            .body_mut()
+            .read_to_vec()
+            .map_err(|e| format!("Read object {hash}: {e}"))?;
+        if digest(&bytes) != hash {
+            return Err(format!("corrupt remote object {hash}"));
+        }
+        Ok(bytes)
+    }
+
+    fn put_bytes(&self, hash: &str, ext: &str, data: &[u8], stats: &mut Transfer) -> Result<()> {
+        validate(hash)?;
+        let url = format!("{}/sync/objects/{hash}?ext={ext}", self.base_url);
+        let req = self
+            .auth
+            .apply_headers(self.agent.post(&url))?
+            .header("Content-Type", "application/octet-stream");
+        let mut resp = req.send(data).map_err(|e| format!("POST {url}: {e}"))?;
+        Self::check_status(&mut resp, &format!("POST object {hash}"))?;
+        let body: serde_json::Value = resp
+            .body_mut()
+            .read_json()
+            .unwrap_or_else(|_| serde_json::json!({"created": true}));
+        if body["created"].as_bool().unwrap_or(false) {
+            stats.new_objects += 1;
+        }
+        Ok(())
+    }
+}
+
+fn verify_head_and_inventory(
+    ws: &KetWorkspaceServer,
+    head: &SyncHead,
+    inventory: &SyncInventory,
+    crl: Option<&SignedCrl>,
+) -> Result<(SyncInventory, KeyRegistry)> {
+    if inventory.version != 1 {
+        return Err("unsupported Ket object protocol version".into());
+    }
+    let expected_manifest = digest(&encode(inventory)?);
+    if expected_manifest != head.manifest {
+        return Err("remote inventory digest mismatch".into());
+    }
+    let mut registry = KeyRegistry::default();
+    for (id, pk) in &inventory.public_keys {
+        if ws.keys.get(id).is_some_and(|old| old.public_key_b64 != *pk) {
+            return Err(format!("key mismatch for {id}"));
+        }
+        registry.register_public_key(id, pk);
+    }
+    let signer = registry
+        .get(&head.signer)
+        .ok_or("missing manifest signer")?;
+    let revoked_by_crl = crl.is_some_and(|c| {
+        c.entries
+            .iter()
+            .any(|e| e.actor_id.as_deref() == Some(head.signer.as_str()))
+    });
+    if ws.access.revoked_actors.contains_key(&head.signer)
+        || revoked_by_crl
+        || (!ws.keys.keys.is_empty() && ws.keys.get(&head.signer).is_none())
+        || !signer.verify_bytes(
+            format!("ket-sync-v1:{}", head.manifest).as_bytes(),
+            &head.signature,
+        )
+    {
+        return Err("untrusted Ket remote signature".into());
+    }
+    Ok((inventory.clone(), registry))
+}
+
 fn ready(ws: &KetWorkspaceServer) -> Result<()> {
     if !ws.repo.pending_patches.is_empty() || !ws.excised_patch_ids.is_empty() {
         return Err("native sync requires a settled, unexcised history".into());
@@ -201,10 +430,14 @@ fn ready(ws: &KetWorkspaceServer) -> Result<()> {
     Ok(())
 }
 
-/// Publish missing blobs and audit segments, then atomically replace the signed head.
-pub fn push(ws: &KetWorkspaceServer, remote: &Path) -> Result<Transfer> {
-    let _lock = ws.lock_snapshot()?;
-    ready(ws)?;
+fn build_push_bundle(
+    ws: &KetWorkspaceServer,
+) -> Result<(
+    FrontierCheckpoint,
+    FrontierCheckpoint,
+    SyncInventory,
+    SyncHead,
+)> {
     let signer = ws.local_signer()?;
     if !ws
         .policies
@@ -217,17 +450,6 @@ pub fn push(ws: &KetWorkspaceServer, remote: &Path) -> Result<Transfer> {
         ));
     }
     ws.publish_locked()?;
-    fs::create_dir_all(remote).map_err(err)?;
-    let _writer = tempfile::Builder::new()
-        .prefix("LOCK")
-        .rand_bytes(0)
-        .tempfile_in(remote)
-        .map_err(|e| format!("cannot acquire Ket remote LOCK: {e}"))?;
-    let store = Store(remote);
-    let mut stats = Transfer {
-        frontier: ws.repo.frontier_id(),
-        ..Transfer::default()
-    };
     let initial = ws
         .object_store
         .load_named_checkpoint("genesis")?
@@ -245,7 +467,7 @@ pub fn push(ws: &KetWorkspaceServer, remote: &Path) -> Result<Transfer> {
         .iter()
         .map(|entry| encode(entry).map(|data| digest(&data)))
         .collect::<Result<_>>()?;
-    let inventory = Inventory {
+    let inventory = SyncInventory {
         version: 1,
         genesis: digest(&encode(&initial)?),
         latest: digest(&encode(&checkpoint)?),
@@ -258,9 +480,40 @@ pub fn push(ws: &KetWorkspaceServer, remote: &Path) -> Result<Transfer> {
             .map(|(id, k)| (id.clone(), k.public_key_b64.clone()))
             .collect(),
     };
+    let manifest = digest(&encode(&inventory)?);
+    let payload = format!("ket-sync-v1:{manifest}");
+    let signature = signer.sign_bytes(payload.as_bytes())?;
+    if !signer.verify_bytes(payload.as_bytes(), &signature) {
+        return Err("invalid local signing key".into());
+    }
+    let head = SyncHead {
+        manifest,
+        signer: signer.actor_id,
+        signature,
+    };
+    Ok((initial, checkpoint, inventory, head))
+}
+
+/// Publish missing blobs and audit segments to a local filesystem Ket remote,
+/// then atomically replace the signed head.
+pub fn push(ws: &KetWorkspaceServer, remote: &Path) -> Result<Transfer> {
+    let _lock = ws.lock_snapshot()?;
+    ready(ws)?;
+    let (initial, checkpoint, inventory, head) = build_push_bundle(ws)?;
+    fs::create_dir_all(remote).map_err(err)?;
+    let _writer = tempfile::Builder::new()
+        .prefix("LOCK")
+        .rand_bytes(0)
+        .tempfile_in(remote)
+        .map_err(|e| format!("cannot acquire Ket remote LOCK: {e}"))?;
+    let store = FsStore(remote);
+    let mut stats = Transfer {
+        frontier: ws.repo.frontier_id(),
+        ..Transfer::default()
+    };
     let path = remote.join("HEAD");
     let unchanged = if path.try_exists().map_err(err)? {
-        let (prev, _) = store.read(ws)?;
+        let (prev, _) = store.read_head(ws)?;
         if prev.genesis != inventory.genesis
             || !inventory.audit.starts_with(&prev.audit)
             || (inventory.audit == prev.audit && prev.latest != inventory.latest)
@@ -273,42 +526,183 @@ pub fn push(ws: &KetWorkspaceServer, remote: &Path) -> Result<Transfer> {
         stats.new_entries = inventory.audit.len();
         false
     };
-    let manifest = digest(&encode(&inventory)?);
-    let payload = format!("ket-sync-v1:{manifest}");
-    let signature = signer.sign_bytes(payload.as_bytes())?;
-    if !signer.verify_bytes(payload.as_bytes(), &signature) {
-        return Err("invalid local signing key".into());
-    }
-    store.upload(ws, &initial, &mut stats)?;
-    store.upload(ws, &checkpoint, &mut stats)?;
+    store.upload_checkpoint(ws, &initial, &mut stats)?;
+    store.upload_checkpoint(ws, &checkpoint, &mut stats)?;
     for entry in &ws.log.entries {
-        store.put(entry, &mut stats)?;
+        store.put_json(entry, &mut stats)?;
     }
-    store.put(&inventory, &mut stats)?;
+    store.put_json(&inventory, &mut stats)?;
     if unchanged {
         return Ok(stats);
     }
-    let head = Head {
-        manifest,
-        signer: signer.actor_id,
-        signature,
-    };
     write_atomic(&path, &encode(&head)?)?;
     Ok(stats)
 }
 
-/// Bootstrap an empty store or fast-forward a verified prefix. No private keys, policies,
-/// webhooks, environment configuration or working files are accepted from the remote.
-pub fn pull(ws: &mut KetWorkspaceServer, remote: &Path) -> Result<Transfer> {
-    ws.mutate(true, |ws| pull_locked(ws, remote))
+/// Publish missing blobs and audit segments to a hosted HTTP(S) `ket-server` repository.
+pub fn push_url(
+    ws: &KetWorkspaceServer,
+    remote_url: &str,
+    auth: Option<&RemoteAuth>,
+) -> Result<Transfer> {
+    if !is_http_remote(remote_url) {
+        return Err(format!("Expected http:// or https:// remote URL, got '{remote_url}'"));
+    }
+    let _lock = ws.lock_snapshot()?;
+    ready(ws)?;
+    let (initial, checkpoint, inventory, head) = build_push_bundle(ws)?;
+    let store = HttpStore::new(remote_url, auth);
+    let mut stats = Transfer {
+        frontier: ws.repo.frontier_id(),
+        ..Transfer::default()
+    };
+    let refs = store.fetch_refs()?;
+    let existing_audit_len = if let (Some(prev_head), Some(prev_inv)) = (refs.head, refs.inventory)
+    {
+        if let Some(ref crl) = refs.crl {
+            if ws.trusted_cas.contains_key(&crl.issuer_id) {
+                verify_crl_offline(&ws.trusted_cas, crl)?;
+            }
+        }
+        let (prev, _) = verify_head_and_inventory(ws, &prev_head, &prev_inv, refs.crl.as_ref())?;
+        if prev.genesis != inventory.genesis
+            || !inventory.audit.starts_with(&prev.audit)
+            || (inventory.audit == prev.audit && prev.latest != inventory.latest)
+        {
+            return Err("native push would rewrite remote history".into());
+        }
+        stats.new_entries = inventory.audit.len() - prev.audit.len();
+        if prev == inventory {
+            return Ok(stats);
+        }
+        prev.audit.len()
+    } else {
+        stats.new_entries = inventory.audit.len();
+        0
+    };
+
+    store.upload_checkpoint(ws, &initial, &mut stats)?;
+    store.upload_checkpoint(ws, &checkpoint, &mut stats)?;
+    for entry in ws.log.entries.iter().skip(existing_audit_len) {
+        store.put_json(entry, &mut stats)?;
+    }
+    store.put_json(&inventory, &mut stats)?;
+    let push_resp = store.commit_push(&SyncPushRequest {
+        head,
+        inventory,
+        signer_cert: auth.and_then(|a| a.cert.clone()),
+    })?;
+    if !push_resp.ok {
+        return Err("remote server rejected push".into());
+    }
+    Ok(stats)
 }
 
-fn pull_locked(ws: &mut KetWorkspaceServer, remote: &Path) -> Result<Transfer> {
-    ready(ws)?;
-    let store = Store(remote);
-    let (inventory, keys) = store.read(ws)?;
-    let genesis: FrontierCheckpoint = store.get(&inventory.genesis)?;
-    let latest: FrontierCheckpoint = store.get(&inventory.latest)?;
+/// Push to either a local filesystem Ket remote or an HTTP(S) `ket-server` URL.
+pub fn push_target(
+    ws: &KetWorkspaceServer,
+    remote: &str,
+    auth: Option<&RemoteAuth>,
+) -> Result<Transfer> {
+    if is_http_remote(remote) {
+        push_url(ws, remote, auth)
+    } else {
+        push(ws, Path::new(remote))
+    }
+}
+
+/// Bootstrap an empty store or fast-forward a verified prefix from a local filesystem remote.
+/// No private keys, policies, webhooks, environment configuration or working files are accepted.
+pub fn pull(ws: &mut KetWorkspaceServer, remote: &Path) -> Result<Transfer> {
+    ws.mutate(true, |ws| {
+        ready(ws)?;
+        let store = FsStore(remote);
+        let (inventory, keys) = store.read_head(ws)?;
+        pull_from_store_locked(ws, &store, &inventory, keys, None)
+    })
+}
+
+/// Bootstrap an empty store or fast-forward a verified prefix from a hosted HTTP(S) `ket-server`.
+pub fn pull_url(
+    ws: &mut KetWorkspaceServer,
+    remote_url: &str,
+    auth: Option<&RemoteAuth>,
+) -> Result<Transfer> {
+    if !is_http_remote(remote_url) {
+        return Err(format!("Expected http:// or https:// remote URL, got '{remote_url}'"));
+    }
+    ws.mutate(true, |ws| {
+        ready(ws)?;
+        let store = HttpStore::new(remote_url, auth);
+        let refs = store.pull_refs()?;
+        if let Some(ref crl) = refs.crl {
+            if ws.trusted_cas.contains_key(&crl.issuer_id) {
+                ws.import_signed_crl_locked(crl)?;
+            }
+        }
+        let head = refs
+            .head
+            .ok_or("remote repository has no published Frontier head")?;
+        let inventory = refs
+            .inventory
+            .ok_or("remote repository missing inventory")?;
+        let (inventory, keys) =
+            verify_head_and_inventory(ws, &head, &inventory, refs.crl.as_ref())?;
+        pull_from_store_locked(ws, &store, &inventory, keys, refs.crl.as_ref())
+    })
+}
+
+/// Pull from either a local filesystem Ket remote or an HTTP(S) `ket-server` URL.
+pub fn pull_target(
+    ws: &mut KetWorkspaceServer,
+    remote: &str,
+    auth: Option<&RemoteAuth>,
+) -> Result<Transfer> {
+    if is_http_remote(remote) {
+        pull_url(ws, remote, auth)
+    } else {
+        pull(ws, Path::new(remote))
+    }
+}
+
+/// Fetch a SLSA v1.0 / audit provenance bundle from a hosted `ket-server` repository URL.
+pub fn fetch_provenance_url(
+    remote_url: &str,
+    auth: Option<&RemoteAuth>,
+) -> Result<SlsaProvenanceBundle> {
+    if !is_http_remote(remote_url) {
+        return Err(format!(
+            "Expected http:// or https:// remote URL, got '{remote_url}'"
+        ));
+    }
+    let trimmed = remote_url.trim_end_matches('/');
+    let url = if trimmed.ends_with("/provenance") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}/provenance")
+    };
+    let auth = auth.cloned().unwrap_or_default();
+    let config = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build();
+    let agent: ureq::Agent = config.into();
+    let req = auth.apply_headers(agent.get(&url))?;
+    let mut resp = req.call().map_err(|e| format!("GET {url}: {e}"))?;
+    HttpStore::check_status(&mut resp, "GET provenance")?;
+    resp.body_mut()
+        .read_json()
+        .map_err(|e| format!("Invalid provenance JSON: {e}"))
+}
+
+fn pull_from_store_locked(
+    ws: &mut KetWorkspaceServer,
+    store: &impl RemoteStore,
+    inventory: &SyncInventory,
+    keys: KeyRegistry,
+    crl: Option<&SignedCrl>,
+) -> Result<Transfer> {
+    let genesis: FrontierCheckpoint = store.get_json(&inventory.genesis)?;
+    let latest: FrontierCheckpoint = store.get_json(&inventory.latest)?;
     if genesis.frontier_id != "F0"
         || genesis.log_entry_count != 0
         || genesis.frontier_index != 0
@@ -339,8 +733,13 @@ fn pull_locked(ws: &mut KetWorkspaceServer, remote: &Path) -> Result<Transfer> {
                 return Err("native pull would rewrite local history".into());
             }
         } else {
-            let entry: LogEntry = store.get(hash)?;
-            if ws.access.revoked_actors.contains_key(&entry.patch.author) {
+            let entry: LogEntry = store.get_json(hash)?;
+            let revoked_by_crl = crl.is_some_and(|c| {
+                c.entries
+                    .iter()
+                    .any(|e| e.actor_id.as_deref() == Some(entry.patch.author.as_str()))
+            });
+            if ws.access.revoked_actors.contains_key(&entry.patch.author) || revoked_by_crl {
                 return Err("Incoming patch signed by a revoked actor".into());
             }
             log.entries.push(entry);
@@ -355,9 +754,9 @@ fn pull_locked(ws: &mut KetWorkspaceServer, remote: &Path) -> Result<Transfer> {
         return Err(report.errors.join("\n"));
     }
     let initial = store
-        .download(ws, &genesis, &mut stats)?
+        .download_checkpoint(ws, &genesis, &mut stats)?
         .with_project_root(&ws.source_dir);
-    let graph = store.download(ws, &latest, &mut stats)?;
+    let graph = store.download_checkpoint(ws, &latest, &mut stats)?;
     let mut repo = KetRepo::new(initial.clone(), vec![]);
     let mut entries = log.entries.iter();
     for index in 1..=latest.frontier_index {

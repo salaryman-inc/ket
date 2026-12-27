@@ -623,6 +623,13 @@ impl LanguageRegistry {
         witnesses: &[Witness],
         policy: &crate::SandboxPolicy,
     ) -> Result<VerificationResult, String> {
+        let _verify_span = tracing::info_span!(
+            "ket.verify",
+            mode = "direct",
+            nodes = graph.nodes.len(),
+            witnesses = witnesses.len(),
+        )
+        .entered();
         let mut present_langs = BTreeSet::new();
         for node in graph.nodes.values() {
             if node.kind != NodeKind::Asset && !node.kind.is_polyglot_resource() {
@@ -652,6 +659,7 @@ impl LanguageRegistry {
 
         let sandbox = crate::aggregate_sandbox_telemetry(&witness_results);
         let ok = type_errors.is_empty() && witness_results.iter().all(|w| w.passed);
+        emit_verification_telemetry(total_ms, type_ms, wit_ms, proj_ms, 0, 1, ok, sandbox.as_ref());
         Ok(VerificationResult {
             ok,
             type_errors,
@@ -737,7 +745,15 @@ impl LanguageRegistry {
         cache: &crate::VerificationCache,
         policy: &crate::SandboxPolicy,
     ) -> Result<VerificationResult, String> {
-        pool.verify_cached_with_sandbox(
+        let _verify_span = tracing::info_span!(
+            "ket.verify",
+            mode = "cached",
+            scope = scope,
+            nodes = graph.nodes.len(),
+            witnesses = witnesses.len(),
+        )
+        .entered();
+        let res = pool.verify_cached_with_sandbox(
             self,
             scope,
             base,
@@ -746,7 +762,53 @@ impl LanguageRegistry {
             witnesses,
             cache,
             policy,
-        )
+        )?;
+        emit_verification_telemetry(
+            res.timings.total_ms,
+            res.timings.typecheck_ms,
+            res.timings.witnesses_ms,
+            res.timings.projection_ms,
+            u64::from(res.timings.cache_hits),
+            u64::from(res.timings.cache_misses),
+            res.ok,
+            res.sandbox.as_ref(),
+        );
+        Ok(res)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_verification_telemetry(
+    total_ms: f64,
+    typecheck_ms: f64,
+    witnesses_ms: f64,
+    projection_ms: f64,
+    cache_hits: u64,
+    cache_misses: u64,
+    ok: bool,
+    sandbox: Option<&ket_core::SandboxTelemetry>,
+) {
+    tracing::info!(
+        target: "ket.telemetry",
+        event = "witness_verify",
+        total_ms = total_ms,
+        typecheck_ms = typecheck_ms,
+        witnesses_ms = witnesses_ms,
+        projection_ms = projection_ms,
+        cache_hits = cache_hits,
+        cache_misses = cache_misses,
+        ok = ok,
+    );
+    if let Some(sb) = sandbox {
+        for violation in &sb.violations {
+            tracing::warn!(
+                target: "ket.telemetry",
+                event = "security_denial",
+                category = "sandbox_violation",
+                actor = "witness-runner",
+                reason = ?violation,
+            );
+        }
     }
 }
 

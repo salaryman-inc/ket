@@ -1,0 +1,693 @@
+//! Structured `tracing` and OpenTelemetry-compatible telemetry collection.
+//!
+//! Captures Frontier solve latency, witness verification timings and cache hit/miss rates,
+//! superposition and causal conflict counts, and categorized security denials into an
+//! in-memory collector that exports OTLP/JSON (`ExportTraceServiceRequest`) and
+//! Prometheus text metrics with zero `unsafe` code.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use tracing::field::{Field, Visit};
+use tracing::span::{Attributes, Id};
+use tracing::{Event, Subscriber};
+use tracing_subscriber::layer::{Context, Layer};
+use tracing_subscriber::registry::LookupSpan;
+
+/// Single recorded OpenTelemetry span exported in OTLP/JSON format.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OtlpSpanRecord {
+    pub trace_id: String,
+    pub span_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_span_id: Option<String>,
+    pub name: String,
+    pub target: String,
+    pub start_time_unix_nano: u64,
+    pub end_time_unix_nano: u64,
+    pub duration_ms: f64,
+    pub attributes: BTreeMap<String, String>,
+}
+
+/// Recorded structured security denial event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecurityDenialEvent {
+    pub timestamp_unix_secs: u64,
+    pub category: String,
+    pub actor: String,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant: Option<String>,
+}
+
+/// Aggregated observability snapshot across solving, verification, conflicts, and security.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelemetrySnapshot {
+    pub service_name: String,
+    pub solve_count: u64,
+    pub solve_latency_ms_sum: f64,
+    pub solve_latency_ms_max: f64,
+    pub solve_latency_ms_avg: f64,
+    pub patches_advanced: u64,
+    pub superpositions_created: u64,
+    pub causal_conflicts_created: u64,
+    pub structural_conflicts_created: u64,
+    pub superposition_rate: f64,
+    pub conflict_rate: f64,
+    pub witness_verification_count: u64,
+    pub witness_failures: u64,
+    pub witness_total_ms_sum: f64,
+    pub witness_total_ms_avg: f64,
+    pub witness_typecheck_ms_sum: f64,
+    pub witness_exec_ms_sum: f64,
+    pub witness_projection_ms_sum: f64,
+    pub witness_cache_hits: u64,
+    pub witness_cache_misses: u64,
+    pub witness_cache_hit_rate: f64,
+    pub security_denials_total: u64,
+    pub security_denials_by_category: BTreeMap<String, u64>,
+    pub recent_security_denials: Vec<SecurityDenialEvent>,
+    pub recorded_span_count: usize,
+}
+
+#[derive(Debug, Default)]
+struct TelemetryInner {
+    solve_count: u64,
+    solve_latency_ms_sum: f64,
+    solve_latency_ms_max: f64,
+    patches_advanced: u64,
+    superpositions_created: u64,
+    causal_conflicts_created: u64,
+    structural_conflicts_created: u64,
+    witness_verification_count: u64,
+    witness_failures: u64,
+    witness_total_ms_sum: f64,
+    witness_typecheck_ms_sum: f64,
+    witness_exec_ms_sum: f64,
+    witness_projection_ms_sum: f64,
+    witness_cache_hits: u64,
+    witness_cache_misses: u64,
+    security_denials_by_category: BTreeMap<String, u64>,
+    recent_security_denials: Vec<SecurityDenialEvent>,
+    spans: Vec<OtlpSpanRecord>,
+}
+
+const MAX_RETAINED_SPANS: usize = 2048;
+const MAX_RETAINED_SECURITY_EVENTS: usize = 512;
+
+/// Thread-safe OpenTelemetry-compatible telemetry collector shared by `tracing` layers and HTTP metrics endpoints.
+#[derive(Debug)]
+pub struct TelemetryCollector {
+    service_name: String,
+    next_id: AtomicU64,
+    inner: Mutex<TelemetryInner>,
+}
+
+impl TelemetryCollector {
+    /// Create a new collector tagged with `service_name`.
+    pub fn new(service_name: impl Into<String>) -> Arc<Self> {
+        Arc::new(Self {
+            service_name: service_name.into(),
+            next_id: AtomicU64::new(1),
+            inner: Mutex::new(TelemetryInner::default()),
+        })
+    }
+
+    /// Return the configured OpenTelemetry `service.name` resource attribute.
+    pub fn service_name(&self) -> &str {
+        &self.service_name
+    }
+
+    /// Record a completed Frontier solve operation.
+    pub fn record_solve(
+        &self,
+        duration_ms: f64,
+        advanced_patches: u64,
+        superpositions: u64,
+        causal_conflicts: u64,
+        structural_conflicts: u64,
+    ) {
+        let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.solve_count += 1;
+        guard.solve_latency_ms_sum += duration_ms;
+        if duration_ms > guard.solve_latency_ms_max {
+            guard.solve_latency_ms_max = duration_ms;
+        }
+        guard.patches_advanced += advanced_patches;
+        guard.superpositions_created += superpositions;
+        guard.causal_conflicts_created += causal_conflicts;
+        guard.structural_conflicts_created += structural_conflicts;
+    }
+
+    /// Record a completed witness / typecheck verification batch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_verification(
+        &self,
+        total_ms: f64,
+        typecheck_ms: f64,
+        witnesses_ms: f64,
+        projection_ms: f64,
+        cache_hits: u64,
+        cache_misses: u64,
+        ok: bool,
+    ) {
+        let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.witness_verification_count += 1;
+        if !ok {
+            guard.witness_failures += 1;
+        }
+        guard.witness_total_ms_sum += total_ms;
+        guard.witness_typecheck_ms_sum += typecheck_ms;
+        guard.witness_exec_ms_sum += witnesses_ms;
+        guard.witness_projection_ms_sum += projection_ms;
+        guard.witness_cache_hits += cache_hits;
+        guard.witness_cache_misses += cache_misses;
+    }
+
+    /// Record a categorized security denial (e.g. `invalid_signature`, `revoked_crl`, `capability_escalation`, `sandbox_violation`).
+    pub fn record_security_denial(
+        &self,
+        category: impl Into<String>,
+        actor: impl Into<String>,
+        reason: impl Into<String>,
+        tenant: Option<String>,
+    ) {
+        let category = category.into();
+        let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard
+            .security_denials_by_category
+            .entry(category.clone())
+            .or_insert(0) += 1;
+        if guard.recent_security_denials.len() >= MAX_RETAINED_SECURITY_EVENTS {
+            guard.recent_security_denials.remove(0);
+        }
+        guard.recent_security_denials.push(SecurityDenialEvent {
+            timestamp_unix_secs: unix_now_secs(),
+            category,
+            actor: actor.into(),
+            reason: reason.into(),
+            tenant,
+        });
+    }
+
+    /// Record a finished OpenTelemetry span.
+    pub fn record_span(&self, span: OtlpSpanRecord) {
+        let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.spans.len() >= MAX_RETAINED_SPANS {
+            guard.spans.remove(0);
+        }
+        guard.spans.push(span);
+    }
+
+    /// Return a copy of all retained OTLP span records.
+    pub fn spans(&self) -> Vec<OtlpSpanRecord> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .spans
+            .clone()
+    }
+
+    /// Capture a point-in-time metrics summary snapshot.
+    pub fn snapshot(&self) -> TelemetrySnapshot {
+        let guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let solve_avg = if guard.solve_count > 0 {
+            guard.solve_latency_ms_sum / guard.solve_count as f64
+        } else {
+            0.0
+        };
+        let witness_avg = if guard.witness_verification_count > 0 {
+            guard.witness_total_ms_sum / guard.witness_verification_count as f64
+        } else {
+            0.0
+        };
+        let cache_total = guard.witness_cache_hits + guard.witness_cache_misses;
+        let cache_hit_rate = if cache_total > 0 {
+            guard.witness_cache_hits as f64 / cache_total as f64
+        } else {
+            0.0
+        };
+        let superposition_rate = if guard.solve_count > 0 {
+            guard.superpositions_created as f64 / guard.solve_count as f64
+        } else {
+            0.0
+        };
+        let conflict_total = guard.causal_conflicts_created + guard.structural_conflicts_created;
+        let conflict_rate = if guard.solve_count > 0 {
+            conflict_total as f64 / guard.solve_count as f64
+        } else {
+            0.0
+        };
+        let security_denials_total: u64 = guard.security_denials_by_category.values().sum();
+
+        TelemetrySnapshot {
+            service_name: self.service_name.clone(),
+            solve_count: guard.solve_count,
+            solve_latency_ms_sum: guard.solve_latency_ms_sum,
+            solve_latency_ms_max: guard.solve_latency_ms_max,
+            solve_latency_ms_avg: solve_avg,
+            patches_advanced: guard.patches_advanced,
+            superpositions_created: guard.superpositions_created,
+            causal_conflicts_created: guard.causal_conflicts_created,
+            structural_conflicts_created: guard.structural_conflicts_created,
+            superposition_rate,
+            conflict_rate,
+            witness_verification_count: guard.witness_verification_count,
+            witness_failures: guard.witness_failures,
+            witness_total_ms_sum: guard.witness_total_ms_sum,
+            witness_total_ms_avg: witness_avg,
+            witness_typecheck_ms_sum: guard.witness_typecheck_ms_sum,
+            witness_exec_ms_sum: guard.witness_exec_ms_sum,
+            witness_projection_ms_sum: guard.witness_projection_ms_sum,
+            witness_cache_hits: guard.witness_cache_hits,
+            witness_cache_misses: guard.witness_cache_misses,
+            witness_cache_hit_rate: cache_hit_rate,
+            security_denials_total,
+            security_denials_by_category: guard.security_denials_by_category.clone(),
+            recent_security_denials: guard.recent_security_denials.clone(),
+            recorded_span_count: guard.spans.len(),
+        }
+    }
+
+    /// Build a standards-compliant OTLP/JSON `ExportTraceServiceRequest` payload from collected spans.
+    pub fn to_otlp_trace_json(&self) -> Value {
+        let spans = self.spans();
+        let otlp_spans: Vec<Value> = spans
+            .into_iter()
+            .map(|s| {
+                let attrs: Vec<Value> = s
+                    .attributes
+                    .into_iter()
+                    .map(|(k, v)| {
+                        json!({
+                            "key": k,
+                            "value": { "stringValue": v }
+                        })
+                    })
+                    .collect();
+                let mut obj = json!({
+                    "traceId": s.trace_id,
+                    "spanId": s.span_id,
+                    "name": s.name,
+                    "kind": 1,
+                    "startTimeUnixNano": s.start_time_unix_nano.to_string(),
+                    "endTimeUnixNano": s.end_time_unix_nano.to_string(),
+                    "attributes": attrs,
+                    "status": { "code": 1 }
+                });
+                if let Some(parent) = s.parent_span_id {
+                    obj["parentSpanId"] = Value::String(parent);
+                }
+                obj
+            })
+            .collect();
+
+        json!({
+            "resourceSpans": [{
+                "resource": {
+                    "attributes": [
+                        {
+                            "key": "service.name",
+                            "value": { "stringValue": self.service_name }
+                        },
+                        {
+                            "key": "telemetry.sdk.name",
+                            "value": { "stringValue": "ket-telemetry" }
+                        }
+                    ]
+                },
+                "scopeSpans": [{
+                    "scope": {
+                        "name": "ket",
+                        "version": env!("CARGO_PKG_VERSION")
+                    },
+                    "spans": otlp_spans
+                }]
+            }]
+        })
+    }
+
+    /// Render metrics in Prometheus text exposition format (`text/plain; version=0.0.4`).
+    pub fn render_prometheus(&self) -> String {
+        let snap = self.snapshot();
+        let mut out = String::new();
+        let _ = writeln!(out, "# HELP ket_frontier_solve_total Total Frontier solves executed.");
+        let _ = writeln!(out, "# TYPE ket_frontier_solve_total counter");
+        let _ = writeln!(out, "ket_frontier_solve_total {}", snap.solve_count);
+
+        let _ = writeln!(
+            out,
+            "# HELP ket_frontier_solve_duration_ms_sum Cumulative Frontier solve duration in milliseconds."
+        );
+        let _ = writeln!(out, "# TYPE ket_frontier_solve_duration_ms_sum counter");
+        let _ = writeln!(
+            out,
+            "ket_frontier_solve_duration_ms_sum {:.3}",
+            snap.solve_latency_ms_sum
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP ket_frontier_solve_duration_ms_max Maximum Frontier solve duration in milliseconds."
+        );
+        let _ = writeln!(out, "# TYPE ket_frontier_solve_duration_ms_max gauge");
+        let _ = writeln!(
+            out,
+            "ket_frontier_solve_duration_ms_max {:.3}",
+            snap.solve_latency_ms_max
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP ket_superpositions_total Total superpositions formed during solves."
+        );
+        let _ = writeln!(out, "# TYPE ket_superpositions_total counter");
+        let _ = writeln!(out, "ket_superpositions_total {}", snap.superpositions_created);
+
+        let _ = writeln!(
+            out,
+            "# HELP ket_causal_conflicts_total Total causal conflicts detected during solves."
+        );
+        let _ = writeln!(out, "# TYPE ket_causal_conflicts_total counter");
+        let _ = writeln!(
+            out,
+            "ket_causal_conflicts_total {}",
+            snap.causal_conflicts_created
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP ket_witness_verifications_total Total witness verification runs."
+        );
+        let _ = writeln!(out, "# TYPE ket_witness_verifications_total counter");
+        let _ = writeln!(
+            out,
+            "ket_witness_verifications_total {}",
+            snap.witness_verification_count
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP ket_witness_verification_duration_ms_sum Cumulative witness verification duration in milliseconds."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE ket_witness_verification_duration_ms_sum counter"
+        );
+        let _ = writeln!(
+            out,
+            "ket_witness_verification_duration_ms_sum {:.3}",
+            snap.witness_total_ms_sum
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP ket_witness_cache_hits_total Total verification cache hits."
+        );
+        let _ = writeln!(out, "# TYPE ket_witness_cache_hits_total counter");
+        let _ = writeln!(out, "ket_witness_cache_hits_total {}", snap.witness_cache_hits);
+
+        let _ = writeln!(
+            out,
+            "# HELP ket_witness_cache_misses_total Total verification cache misses."
+        );
+        let _ = writeln!(out, "# TYPE ket_witness_cache_misses_total counter");
+        let _ = writeln!(
+            out,
+            "ket_witness_cache_misses_total {}",
+            snap.witness_cache_misses
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP ket_security_denials_total Total security denials partitioned by category."
+        );
+        let _ = writeln!(out, "# TYPE ket_security_denials_total counter");
+        for (cat, count) in &snap.security_denials_by_category {
+            let escaped = cat.replace('\\', "\\\\").replace('"', "\\\"");
+            let _ = writeln!(
+                out,
+                "ket_security_denials_total{{category=\"{escaped}\"}} {count}"
+            );
+        }
+        out
+    }
+
+    fn next_hex_id(&self, width: usize) -> String {
+        let seq = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let ts = unix_now_nanos();
+        let mixed = ts ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        if width == 32 {
+            format!("{mixed:016x}{seq:016x}")
+        } else {
+            format!("{mixed:016x}")
+        }
+    }
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn unix_now_nanos() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64)
+}
+
+#[derive(Debug, Default)]
+struct FieldCollector {
+    fields: BTreeMap<String, String>,
+    u64_fields: BTreeMap<String, u64>,
+    f64_fields: BTreeMap<String, f64>,
+    bool_fields: BTreeMap<String, bool>,
+}
+
+impl Visit for FieldCollector {
+    fn record_f64(&mut self, field: &Field, value: f64) {
+        self.f64_fields.insert(field.name().to_string(), value);
+        self.fields
+            .insert(field.name().to_string(), format!("{value:.3}"));
+    }
+
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        self.u64_fields.insert(field.name().to_string(), value);
+        self.fields
+            .insert(field.name().to_string(), value.to_string());
+    }
+
+    fn record_i64(&mut self, field: &Field, value: i64) {
+        if let Ok(u) = u64::try_from(value) {
+            self.u64_fields.insert(field.name().to_string(), u);
+        }
+        self.fields
+            .insert(field.name().to_string(), value.to_string());
+    }
+
+    fn record_bool(&mut self, field: &Field, value: bool) {
+        self.bool_fields.insert(field.name().to_string(), value);
+        self.fields
+            .insert(field.name().to_string(), value.to_string());
+    }
+
+    fn record_str(&mut self, field: &Field, value: &str) {
+        self.fields
+            .insert(field.name().to_string(), value.to_string());
+    }
+
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        self.fields
+            .insert(field.name().to_string(), format!("{value:?}"));
+    }
+}
+
+struct ActiveSpanData {
+    trace_id: String,
+    span_id: String,
+    parent_span_id: Option<String>,
+    name: String,
+    target: String,
+    started_at: Instant,
+    start_time_unix_nano: u64,
+    attributes: BTreeMap<String, String>,
+}
+
+/// `tracing_subscriber::Layer` feeding spans and structured Ket telemetry events into a [`TelemetryCollector`].
+#[derive(Debug, Clone)]
+pub struct KetTelemetryLayer {
+    collector: Arc<TelemetryCollector>,
+}
+
+impl KetTelemetryLayer {
+    /// Construct a tracing layer backed by `collector`.
+    pub const fn new(collector: Arc<TelemetryCollector>) -> Self {
+        Self { collector }
+    }
+}
+
+impl<S> Layer<S> for KetTelemetryLayer
+where
+    S: Subscriber + for<'lookup> LookupSpan<'lookup>,
+{
+    fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, ctx: Context<'_, S>) {
+        let mut visitor = FieldCollector::default();
+        attrs.record(&mut visitor);
+
+        let (trace_id, parent_span_id) = ctx
+            .span(id)
+            .and_then(|s| s.parent())
+            .and_then(|parent| {
+                parent
+                    .extensions()
+                    .get::<ActiveSpanData>()
+                    .map(|d| (d.trace_id.clone(), Some(d.span_id.clone())))
+            })
+            .unwrap_or_else(|| (self.collector.next_hex_id(32), None));
+
+        let data = ActiveSpanData {
+            trace_id,
+            span_id: self.collector.next_hex_id(16),
+            parent_span_id,
+            name: attrs.metadata().name().to_string(),
+            target: attrs.metadata().target().to_string(),
+            started_at: Instant::now(),
+            start_time_unix_nano: unix_now_nanos(),
+            attributes: visitor.fields,
+        };
+        if let Some(span) = ctx.span(id) {
+            span.extensions_mut().insert(data);
+        }
+    }
+
+    fn on_record(&self, id: &Id, values: &tracing::span::Record<'_>, ctx: Context<'_, S>) {
+        let mut visitor = FieldCollector::default();
+        values.record(&mut visitor);
+        if let Some(span) = ctx.span(id) {
+            if let Some(data) = span.extensions_mut().get_mut::<ActiveSpanData>() {
+                data.attributes.extend(visitor.fields);
+            }
+        }
+    }
+
+    fn on_close(&self, id: Id, ctx: Context<'_, S>) {
+        if let Some(span) = ctx.span(&id) {
+            let mut exts = span.extensions_mut();
+            if let Some(data) = exts.remove::<ActiveSpanData>() {
+                let elapsed = data.started_at.elapsed();
+                let duration_ms = elapsed.as_secs_f64() * 1000.0;
+                let end_time_unix_nano = data
+                    .start_time_unix_nano
+                    .saturating_add(elapsed.as_nanos() as u64);
+                self.collector.record_span(OtlpSpanRecord {
+                    trace_id: data.trace_id,
+                    span_id: data.span_id,
+                    parent_span_id: data.parent_span_id,
+                    name: data.name,
+                    target: data.target,
+                    start_time_unix_nano: data.start_time_unix_nano,
+                    end_time_unix_nano,
+                    duration_ms,
+                    attributes: data.attributes,
+                });
+            }
+        }
+    }
+
+    fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
+        if event.metadata().target() != "ket.telemetry" {
+            return;
+        }
+        let mut visitor = FieldCollector::default();
+        event.record(&mut visitor);
+        let Some(kind) = visitor.fields.get("event").map(String::as_str) else {
+            return;
+        };
+        match kind {
+            "frontier_solve" => {
+                let duration_ms = visitor.f64_fields.get("duration_ms").copied().unwrap_or(0.0);
+                let advanced = visitor
+                    .u64_fields
+                    .get("advanced_patches")
+                    .copied()
+                    .unwrap_or(0);
+                let superpositions = visitor
+                    .u64_fields
+                    .get("superpositions")
+                    .copied()
+                    .unwrap_or(0);
+                let causal = visitor
+                    .u64_fields
+                    .get("causal_conflicts")
+                    .copied()
+                    .unwrap_or(0);
+                let structural = visitor
+                    .u64_fields
+                    .get("structural_conflicts")
+                    .copied()
+                    .unwrap_or(0);
+                self.collector
+                    .record_solve(duration_ms, advanced, superpositions, causal, structural);
+            }
+            "witness_verify" => {
+                let total_ms = visitor.f64_fields.get("total_ms").copied().unwrap_or(0.0);
+                let typecheck_ms = visitor
+                    .f64_fields
+                    .get("typecheck_ms")
+                    .copied()
+                    .unwrap_or(0.0);
+                let witnesses_ms = visitor
+                    .f64_fields
+                    .get("witnesses_ms")
+                    .copied()
+                    .unwrap_or(0.0);
+                let projection_ms = visitor
+                    .f64_fields
+                    .get("projection_ms")
+                    .copied()
+                    .unwrap_or(0.0);
+                let cache_hits = visitor.u64_fields.get("cache_hits").copied().unwrap_or(0);
+                let cache_misses = visitor.u64_fields.get("cache_misses").copied().unwrap_or(0);
+                let ok = visitor.bool_fields.get("ok").copied().unwrap_or(true);
+                self.collector.record_verification(
+                    total_ms,
+                    typecheck_ms,
+                    witnesses_ms,
+                    projection_ms,
+                    cache_hits,
+                    cache_misses,
+                    ok,
+                );
+            }
+            "security_denial" => {
+                let category = visitor
+                    .fields
+                    .get("category")
+                    .cloned()
+                    .unwrap_or_else(|| "unknown".to_string());
+                let actor = visitor
+                    .fields
+                    .get("actor")
+                    .cloned()
+                    .unwrap_or_else(|| "unknown".to_string());
+                let reason = visitor
+                    .fields
+                    .get("reason")
+                    .cloned()
+                    .unwrap_or_else(|| "denied".to_string());
+                let tenant = visitor.fields.get("tenant").cloned();
+                self.collector
+                    .record_security_denial(category, actor, reason, tenant);
+            }
+            _ => {}
+        }
+    }
+}

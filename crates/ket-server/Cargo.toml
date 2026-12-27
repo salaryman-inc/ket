@@ -1,0 +1,39 @@
+[package]
+name = "ket-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "Hosted multi-tenant Ket server, OIDC/SSO short-lived CA, and observability hub"
+repository.workspace = true
+
+[[bin]]
+name = "ket-server"
+path = "src/main.rs"
+
+[dependencies]
+ket-core.workspace = true
+ket-crypto.workspace = true
+ket-lang.workspace = true
+ket-daemon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+base64.workspace = true
+thiserror.workspace = true
+tempfile.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+ring.workspace = true
+rand_core.workspace = true
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "query"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "net"] }
+futures-util = { version = "0.3", default-features = false }
+hmac = "0.12"
+subtle = "2"
+ureq = { version = "3", default-features = false, features = ["json", "rustls"] }
+
+[lints]
+workspace = true

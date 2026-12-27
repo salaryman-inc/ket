@@ -12,9 +12,16 @@ use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+pub mod crl;
 pub mod lms;
 pub mod persistence;
+pub mod policy;
+pub mod provenance;
 pub mod schema;
+pub use crl::{
+    canonical_crl_payload, sign_crl, verify_crl_offline, verify_crl_signature,
+    verify_signed_cert_with_crl, CrlEntry, SignedCrl,
+};
 pub use lms::{
     canonical_release_manifest_bytes, canonical_rotation_payload_bytes, generate_release_key_id,
     verify_hss_signature, verify_lms_release_against_pinned_roots,
@@ -24,6 +31,13 @@ pub use lms::{
     ParsedHssPublicKey, ParsedLmsPublicKey, ReleaseManifest, ReleaseRotationAttestation,
     ReleaseRotationPayload, ReleaseTrustRoot, ReleaseTrustRootStatus, DEFAULT_LOW_LEAF_PERCENT,
     DEFAULT_LOW_LEAF_THRESHOLD, D_INTR, D_LEAF, D_MESG, D_PBLC,
+};
+pub use policy::{OrgCapabilityPolicy, RepoCapabilityOverride};
+pub use provenance::{
+    build_slsa_provenance_bundle, verify_slsa_provenance_bundle, AuditChainRecord,
+    KetAuditProvenance, ProvenanceBuildInput, ProvenanceVerificationReport, SlsaBuildDefinition,
+    SlsaBuildMetadata, SlsaBuilder, SlsaPredicate, SlsaProvenanceBundle, SlsaRunDetails,
+    SlsaSubject, IN_TOTO_STATEMENT_V1, KET_FRONTIER_BUILD_TYPE_V1, SLSA_PROVENANCE_V1,
 };
 use persistence::{parse_json_lines_slice, read_json_lines, write_atomic, WorkspaceLock};
 
@@ -832,6 +846,9 @@ pub struct CertScope {
     pub can_sync_remote: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub can_excise_actors: bool,
+    /// Optional `<org>/<repo>` tenant scope list for multi-tenant `ket-server` certificates.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_repos: Vec<String>,
 }
 
 impl Default for CertScope {
@@ -851,6 +868,7 @@ impl Default for CertScope {
             can_land_lens: false,
             can_sync_remote: false,
             can_excise_actors: false,
+            allowed_repos: vec![],
         }
     }
 }
@@ -988,6 +1006,12 @@ pub fn verify_cert_attenuation(
         }
         if parent_scope.require_approval && !child_scope.require_approval {
             return Err("Approval-gated issuer cert cannot mint an ungated child cert".to_string());
+        }
+        if !parent_scope.allowed_repos.is_empty()
+            && (child_scope.allowed_repos.is_empty()
+                || !patterns_attenuate(&parent_scope.allowed_repos, &child_scope.allowed_repos))
+        {
+            return Err("Child certificate allowedRepos exceeds issuer cert tenant scope".to_string());
         }
     }
     Ok(())

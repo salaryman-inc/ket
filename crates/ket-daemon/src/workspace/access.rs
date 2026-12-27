@@ -3,7 +3,7 @@ use super::KetWorkspaceServer;
 use ket_core::{CausalPatch, GraphOp, NodeKind};
 use ket_crypto::{
     allows_pattern, authorize_patch_with_context, sign_cert, verify_cert_attenuation,
-    verify_signed_cert_offline, ActorKeyPair, AuthDecision, CapabilityPolicy, CertDecision,
+    verify_signed_cert_with_crl, ActorKeyPair, AuthDecision, CapabilityPolicy, CertDecision,
     CertScope, ShortLivedCert,
 };
 use serde::{Deserialize, Serialize};
@@ -435,9 +435,31 @@ impl KetWorkspaceServer {
                 cert_id: cert.cert_id.clone(),
             });
         }
-        let decision =
-            verify_signed_cert_offline(&self.trusted_cas, &self.revoked_cert_ids, now, cert);
+        let decision = verify_signed_cert_with_crl(
+            &self.trusted_cas,
+            &self.revoked_cert_ids,
+            &self.signed_crls,
+            now,
+            cert,
+        );
         if decision != CertDecision::Valid {
+            if matches!(decision, CertDecision::DeniedRevoked { .. }) {
+                tracing::warn!(
+                    target: "ket.telemetry",
+                    event = "security_denial",
+                    category = "revoked_crl",
+                    actor = %cert.actor_id,
+                    reason = %decision.as_oracle_str(),
+                );
+            } else {
+                tracing::warn!(
+                    target: "ket.telemetry",
+                    event = "security_denial",
+                    category = "invalid_signature",
+                    actor = %cert.actor_id,
+                    reason = %decision.as_oracle_str(),
+                );
+            }
             return Err(decision);
         }
         if self.access.revoked_actors.contains_key(&cert.actor_id)

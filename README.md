@@ -221,7 +221,8 @@ Ket syncs sibling temporary files before replacing state and syncs parent direct
 - **Manage access.** [Keys and certificates](ACCESS.md) covers user-scoped private keys, actor enrollment, short-lived agent certificates, revocation and policy gates.
 - **Sign & verify releases offline.** `ket release keygen --pin`, `ket release status`, `ket release sign`, `ket release verify`, `ket release rotate`, and `ket release revoke` attest frozen Frontier snapshots using standards-compliant **RFC 8554 / NIST SP 800-208 LMS/HSS** keypairs with pinned `.ket/config.json` trust roots and atomic WAL-journaled leaf reservation. Keep the key and its reservation journal together outside the workspace.
 - **Work with Git.** `ket git-export <src-dir> <git-dir>` exports any verified Frontier into a standard Git commit.
-- **Reconcile Git or replicate Ket.** [Sync guide](SYNC.md) covers `git-import`, `git-sync`, and native `push` and `pull` with a filesystem object store.
+- **Reconcile Git or replicate Ket.** [Sync guide](SYNC.md) covers `git-import`, `git-sync`, and native `push` and `pull` with local filesystem stores or hosted HTTP(S) `ket-server` repositories (`ket push <src> https://host/v1/repos/<org>/<repo> --token ...` or `--cert <cert.json>`).
+- **Host multi-tenant teams & fleets (`ket-server`).** Run `ket-server --data-dir ./ket-data --listen 127.0.0.1:4180` (or plug in an S3-compatible object store with `--s3-endpoint` / `--s3-bucket`) for isolated `<org>/<repo>` sync, OIDC/SSO short-lived `ML-DSA-87` CA + signed CRLs, org-wide `CapabilityPolicy` inheritance, multi-tenant MCP & SSE, Prometheus/OTLP observability (`GET /v1/metrics`), and SLSA v1.0 provenance (`ket provenance export` / `ket provenance verify`).
 
 ### Signing an edit or conflict resolution
 
@@ -241,8 +242,9 @@ Legacy signatures over just the actor, module and code are rejected. Withdraw an
 | [crates/ket-core/](crates/ket-core/) | Semantic graph, Patch Algebra, Superpositions, Frontier Solver, Promotions/Previews & 600-trace Lean 4 oracle verifier |
 | [crates/ket-crypto/](crates/ket-crypto/) | `ML-DSA-87` (FIPS 204), `SHA-512` hash-chained log with tip attestations, capability gate, taint excision, short-lived cert TTL/CRL & persistent stateful **RFC 8554 / SP 800-208 LMS/HSS** release signing |
 | [crates/ket-lang/](crates/ket-lang/) | Pluggable lazy `LanguageRegistry`, `oxc_parser` TS/TSX + Next.js, Rust (`rustc`), Svelte SFC, Python & Tauri IPC bridge |
-| [crates/ket-daemon/](crates/ket-daemon/) | Shared HTTP/SSE/MCP daemon, offline Interactive Web Review UI (`GET /`, `/api/ui/*`), 5-verb agent profile, preview deploy webhooks, durable `.ket/` store, IDE workspace loop & Git bridge |
+| [crates/ket-daemon/](crates/ket-daemon/) | Shared HTTP/SSE/MCP daemon, offline Interactive Web Review UI (`GET /`, `/api/ui/*`), 5-verb agent profile, preview deploy webhooks, durable `.ket/` store, IDE workspace loop, Git bridge & local/HTTP(S) sync |
 | [crates/ket-lsp/](crates/ket-lsp/) | Zero-`unsafe` JSON-RPC 2.0 Language Server (`ket lsp` / `ket-lsp`) with zero-polling SSE push diagnostics, hover provenance, CodeLens/CodeActions & `ket/status` |
+| [crates/ket-server/](crates/ket-server/) | Hosted multi-tenant Ket server (`ket-server`), pluggable local/S3 `ObjectStore` & JSON/SQL `MetadataStore`, OIDC/SSO `ML-DSA-87` CA + signed CRLs, org policy inheritance, OpenTelemetry/Prometheus metrics & SLSA v1.0 provenance |
 | [crates/ket-cli/](crates/ket-cli/) | Single static `ket` CLI binary |
 | [editors/vscode/](editors/vscode/) | VS Code & Cursor extension launching `ket lsp`, rendering Frontier status bar & opening Web Review UI superposition diffs |
 | [spec/KetSpec/](spec/KetSpec/) | Machine-checked Lean 4 formal specification (including per-patch finality proofs) & compiled oracle |

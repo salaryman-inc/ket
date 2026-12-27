@@ -5,6 +5,7 @@ mod bridge;
 mod maintenance;
 mod migration;
 mod daily;
+mod provenance;
 mod release;
 mod witness;
 
@@ -37,17 +38,17 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     #[command(flatten)]
-    Bridge(bridge::Commands),
+    Bridge(Box<bridge::Commands>),
     #[command(flatten)]
-    Access(access::Commands),
+    Access(Box<access::Commands>),
     #[command(flatten)]
-    Maintenance(maintenance::Commands),
+    Maintenance(Box<maintenance::Commands>),
     #[command(flatten)]
-    Migration(migration::Commands),
+    Migration(Box<migration::Commands>),
     #[command(flatten)]
-    Witness(witness::Commands),
+    Witness(Box<witness::Commands>),
     /// Report saved lens edits and incoming Frontiers until interrupted
-    Watch(watch::Watch),
+    Watch(Box<watch::Watch>),
     /// Initialize durable .ket/ workspace config & local ML-DSA-87 signing keypair
     Init {
         #[arg(default_value = ".")]
@@ -110,11 +111,16 @@ enum Commands {
     /// Print dogfood telemetry summary
     Metrics { store_dir: PathBuf },
     /// Benchmark agent workflows and Frontier scaling in temporary repositories
-    Bench(bench::Options),
+    Bench(Box<bench::Options>),
     /// Sign, verify, inspect, rotate, or revoke RFC 8554 / SP 800-208 LMS/HSS release attestations
     Release {
         #[command(subcommand)]
-        action: release::ReleaseAction,
+        action: Box<release::ReleaseAction>,
+    },
+    /// Export or offline-verify SLSA v1.0 / audit provenance bundles
+    Provenance {
+        #[command(subcommand)]
+        action: Box<provenance::ProvenanceAction>,
     },
     /// Run JSON-RPC 2.0 MCP server over stdio
     Serve {
@@ -126,7 +132,7 @@ enum Commands {
         unsafe_unsandboxed_witnesses: bool,
     },
     /// Connect a stdio MCP host to a loopback daemon and sign edits locally
-    AgentProxy(agent_proxy::Options),
+    AgentProxy(Box<agent_proxy::Options>),
     /// Run Language Server Protocol (`ket-lsp`) over stdio for live IDE diagnostics
     Lsp {
         #[arg(long)]
@@ -161,7 +167,7 @@ enum Commands {
         unsafe_unsandboxed_witnesses: bool,
     },
     #[command(flatten)]
-    Daily(daily::Command),
+    Daily(Box<daily::Command>),
 }
 
 fn parse_profile(s: &str) -> McpProfile {
@@ -174,7 +180,17 @@ fn parse_profile(s: &str) -> McpProfile {
 
 fn main() {
     let cli = Cli::parse();
-    if let Err(err) = run(cli) {
+    let result = std::thread::Builder::new()
+        .name("ket-main".to_string())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || run(cli))
+        .map_err(|e| format!("Failed to spawn CLI execution thread: {e}"))
+        .and_then(|handle| {
+            handle
+                .join()
+                .map_err(|_| "CLI execution thread panicked".to_string())?
+        });
+    if let Err(err) = result {
         eprintln!("ket error: {err}");
         std::process::exit(1);
     }
@@ -191,11 +207,11 @@ fn run(cli: Cli) -> Result<(), String> {
         Commands::ProbeWorker { source, store } => {
             return ket_daemon::workspace::run_probe_worker(&source, &store)
         }
-        Commands::Access(command) => access::run(command)?,
-        Commands::Bridge(command) => bridge::run(command)?,
-        Commands::Maintenance(command) => return maintenance::run(command),
-        Commands::Migration(command) => return migration::run(command),
-        Commands::Witness(command) => return witness::run(command),
+        Commands::Access(command) => access::run(*command)?,
+        Commands::Bridge(command) => bridge::run(*command)?,
+        Commands::Maintenance(command) => return maintenance::run(*command),
+        Commands::Migration(command) => return migration::run(*command),
+        Commands::Witness(command) => return witness::run(*command),
         Commands::Watch(options) => return options.run(),
         Commands::AgentProxy(options) => return options.run(),
         Commands::Lsp { workspace } => return ket_lsp::run_stdio(workspace),
@@ -382,7 +398,7 @@ fn run(cli: Cli) -> Result<(), String> {
             }
             println!("Checked {}", dir.display());
         }
-        Commands::Daily(command) => return daily::run(command),
+        Commands::Daily(command) => return daily::run(*command),
         Commands::Ingest { dir } => {
             let reg = create_default_language_registry();
             let res = reg.ingest_polyglot_repo(&dir)?;
@@ -423,7 +439,8 @@ fn run(cli: Cli) -> Result<(), String> {
             );
         }
         Commands::Bench(options) => return options.run(),
-        Commands::Release { action } => return release::run(action),
+        Commands::Release { action } => return release::run(*action),
+        Commands::Provenance { action } => return provenance::run(*action),
         Commands::Serve {
             src_dir,
             profile,
