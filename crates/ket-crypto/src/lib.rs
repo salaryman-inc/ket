@@ -284,6 +284,32 @@ pub fn verify_patch_signature(patch: &CausalPatch, kp: &ActorKeyPair) -> bool {
     let Some(sig) = patch.signature.as_deref() else {
         return false;
     };
+    if patch
+        .principal
+        .as_ref()
+        .is_some_and(|p| p.actor_id != patch.author)
+    {
+        return false;
+    }
+    if kp.actor_id != patch.author {
+        return false;
+    }
+    if patch.co_signed {
+        let Some(ref auth) = patch.authorization else {
+            return false;
+        };
+        let valid_cosigner_fields = auth
+            .cosigner_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty() && id != patch.author)
+            && auth
+                .cosignature
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+        if !valid_cosigner_fields {
+            return false;
+        }
+    }
     if let Some(ref auth) = patch.authorization {
         if auth.version != 1
             || auth.workspace_id.is_empty()
@@ -1558,15 +1584,18 @@ impl PatchLogStore {
     /// Open `log.jsonl` using a cryptographically verified historical byte prefix.
     ///
     /// Streams the prefix in fixed chunks to verify its exact `SHA-512` digest, parses
-    /// and hash-chain-verifies only the uncheckpointed suffix, and returns `Ok(None)`
-    /// on any prefix mismatch or truncation so the caller can fall back to full parsing.
-    /// Returns `Err` immediately on suffix corruption or future schema versions.
+    /// and hash-chain-verifies (and ML-DSA-87 signature-verifies when `registry` is supplied)
+    /// only the uncheckpointed suffix, and returns `Ok(None)` on any prefix mismatch or
+    /// truncation so the caller can fall back to full parsing.
+    /// Returns `Err` immediately on suffix corruption, invalid signatures, or future schema versions.
+    #[allow(clippy::too_many_arguments)]
     pub fn open_with_verified_prefix_locked(
         path: PathBuf,
         prefix_byte_len: usize,
         expected_prefix_sha512: &str,
         prefix_entry_count: usize,
         prefix_tip_hash: &str,
+        registry: Option<&KeyRegistry>,
         _lock: &WorkspaceLock,
     ) -> Result<Option<(Self, [u8; 64], usize)>, String> {
         if prefix_entry_count == 0 || prefix_byte_len == 0 {
@@ -1654,10 +1683,14 @@ impl PatchLogStore {
             if entry.entry_hash != recomputed {
                 errors.push(format!("Entry {expected_index} SHA-512 entry_hash tampered"));
             }
+            Self::verify_entry_invariants(expected_index, entry, registry, &mut errors);
             expected_prev.clone_from(&entry.entry_hash);
         }
         if !errors.is_empty() {
-            return Err(format!("Corrupt log.jsonl: {}", errors.join(", ")));
+            return Err(format!(
+                "Audit verification failed (corrupt log.jsonl): {}",
+                errors.join(", ")
+            ));
         }
 
         hasher.update(&suffix_bytes);
@@ -1795,6 +1828,67 @@ impl PatchLogStore {
         signer_pub.verify_bytes(payload.as_bytes(), &att.signature)
     }
 
+    fn verify_entry_invariants(
+        i: usize,
+        entry: &LogEntry,
+        registry: Option<&KeyRegistry>,
+        errors: &mut Vec<String>,
+    ) {
+        if entry
+            .patch
+            .principal
+            .as_ref()
+            .is_some_and(|p| p.actor_id != entry.patch.author)
+        {
+            errors.push(format!(
+                "Entry {i} principal.actor_id disagrees with patch.author"
+            ));
+        }
+        if entry.patch.co_signed && entry.patch.authorization.is_none() {
+            errors.push(format!(
+                "Entry {i} sets co_signed without a LandingAuthorization envelope"
+            ));
+        }
+        let Some(reg) = registry else {
+            return;
+        };
+        let actor = entry.patch.author.as_str();
+        if entry.patch.signature.is_none() {
+            errors.push(format!(
+                "Entry {i} missing required ML-DSA-87 signature for {actor}"
+            ));
+        } else if let Some(kp) = reg.get(actor) {
+            if verify_patch_signature(&entry.patch, kp) {
+                let needs_cosign = entry.patch.co_signed
+                    || entry.patch.authorization.as_ref().is_some_and(|auth| {
+                        auth.cosigner_id.is_some() || auth.cosignature.is_some()
+                    });
+                if needs_cosign {
+                    let valid_cosign = entry.patch.authorization.as_ref().is_some_and(|auth| {
+                        auth.cosigner_id
+                            .as_deref()
+                            .filter(|id| *id != actor)
+                            .and_then(|id| reg.get(id))
+                            .is_some_and(|cosigner| verify_landing_approval(auth, cosigner))
+                    });
+                    if !valid_cosign {
+                        errors.push(format!(
+                            "Entry {i} landing authorization co-signature invalid"
+                        ));
+                    }
+                }
+            } else {
+                errors.push(format!(
+                    "Entry {i} ML-DSA-87 signature invalid for {actor}"
+                ));
+            }
+        } else {
+            errors.push(format!(
+                "Entry {i} signed by unregistered actor {actor}"
+            ));
+        }
+    }
+
     pub fn verify_integrity(&self, registry: Option<&KeyRegistry>) -> LogIntegrityReport {
         let entries = match self.entries.try_as_slice() {
             Ok(entries) => entries,
@@ -1820,41 +1914,7 @@ impl PatchLogStore {
             if entry.entry_hash != recomputed {
                 errors.push(format!("Entry {i} SHA-512 entry_hash tampered"));
             }
-            if let Some(reg) = registry {
-                let actor = patch_actor(&entry.patch);
-                if entry.patch.signature.is_none() {
-                    errors.push(format!(
-                        "Entry {i} missing required ML-DSA-87 signature for {actor}"
-                    ));
-                } else if let Some(kp) = reg.get(actor) {
-                    if !verify_patch_signature(&entry.patch, kp) {
-                        errors.push(format!(
-                            "Entry {i} ML-DSA-87 signature invalid for {actor}"
-                        ));
-                    } else if let Some(ref auth) = entry.patch.authorization {
-                        let needs_cosign = entry.patch.co_signed
-                            || auth.cosigner_id.is_some()
-                            || auth.cosignature.is_some();
-                        if needs_cosign {
-                            let valid_cosign = auth
-                                .cosigner_id
-                                .as_deref()
-                                .filter(|id| *id != actor)
-                                .and_then(|id| reg.get(id))
-                                .is_some_and(|cosigner| verify_landing_approval(auth, cosigner));
-                            if !valid_cosign {
-                                errors.push(format!(
-                                    "Entry {i} landing authorization co-signature invalid"
-                                ));
-                            }
-                        }
-                    }
-                } else {
-                    errors.push(format!(
-                        "Entry {i} signed by unregistered actor {actor}"
-                    ));
-                }
-            }
+            Self::verify_entry_invariants(i, entry, registry, &mut errors);
             expected_prev.clone_from(&entry.entry_hash);
         }
         LogIntegrityReport {
@@ -2782,6 +2842,121 @@ mod tests {
         assert_eq!(
             authorize_patch_with_context(&coder_policy, &edit_spec, &[], &touched),
             AuthDecision::Allowed
+        );
+    }
+
+    #[test]
+    fn rejects_author_principal_mismatch_and_cosigned_without_authorization_envelope() {
+        let mut reg = KeyRegistry::default();
+        let alice = reg.generate_for("alice").unwrap();
+        let bob = reg.generate_for("bob").unwrap();
+        let reviewer = reg.generate_for("reviewer").unwrap();
+
+        let mut split = sample_patch("p_split", "alice", "fn_a");
+        split.principal.as_mut().unwrap().actor_id = "bob".to_string();
+        sign_patch(&mut split, &bob).unwrap();
+        assert!(
+            !verify_patch_signature(&split, &bob.public_only()),
+            "verify_patch_signature must reject principal.actor_id != patch.author even when signed by principal"
+        );
+        assert!(
+            !verify_patch_signature(&split, &alice.public_only()),
+            "verify_patch_signature must reject principal.actor_id != patch.author"
+        );
+
+        let mut split_signed_by_author = sample_patch("p_split2", "alice", "fn_a");
+        split_signed_by_author.principal.as_mut().unwrap().actor_id = "bob".to_string();
+        sign_patch(&mut split_signed_by_author, &alice).unwrap();
+        assert!(
+            !verify_patch_signature(&split_signed_by_author, &alice.public_only()),
+            "verify_patch_signature must reject mismatched principal even when signed by patch.author"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let split_log_path = dir.path().join("split.jsonl");
+        let mut split_log = PatchLogStore::open(&split_log_path).unwrap();
+        split_log.stage(split);
+        assert!(
+            !split_log.verify_integrity(None).ok,
+            "verify_integrity(None) must reject principal.actor_id != patch.author"
+        );
+        assert!(
+            !split_log.verify_integrity(Some(&reg)).ok,
+            "verify_integrity(Some) must reject principal.actor_id != patch.author"
+        );
+
+        let mut forged_cosign = sample_patch("p_cosign_no_env", "alice", "fn_a");
+        forged_cosign.co_signed = true;
+        forged_cosign.authorization = None;
+        sign_patch(&mut forged_cosign, &alice).unwrap();
+        assert!(
+            !verify_patch_signature(&forged_cosign, &alice.public_only()),
+            "verify_patch_signature must reject co_signed=true without LandingAuthorization"
+        );
+
+        let cosign_log_path = dir.path().join("cosign.jsonl");
+        let mut cosign_log = PatchLogStore::open(&cosign_log_path).unwrap();
+        cosign_log.stage(forged_cosign);
+        assert!(
+            !cosign_log.verify_integrity(None).ok,
+            "verify_integrity(None) must reject co_signed=true without LandingAuthorization"
+        );
+        assert!(
+            !cosign_log.verify_integrity(Some(&reg)).ok,
+            "verify_integrity(Some) must reject co_signed=true without LandingAuthorization"
+        );
+
+        let mut valid_cosigned = sample_patch("p_cosign_ok", "alice", "fn_a");
+        valid_cosigned.co_signed = true;
+        let mut auth = LandingAuthorization {
+            version: 1,
+            patch_digest_sha512: patch_digest_sha512(&valid_cosigned),
+            workspace_id: "ket-ws-v1:test".to_string(),
+            target_env: "prod".to_string(),
+            solve_mode: "immediate".to_string(),
+            cosigner_id: None,
+            cosignature: None,
+        };
+        sign_landing_approval(&mut auth, &reviewer).unwrap();
+        valid_cosigned.authorization = Some(auth);
+        sign_patch(&mut valid_cosigned, &alice).unwrap();
+        assert!(verify_patch_signature(&valid_cosigned, &alice.public_only()));
+
+        let ok_log_path = dir.path().join("ok.jsonl");
+        let mut ok_log = PatchLogStore::open(&ok_log_path).unwrap();
+        let e0 = ok_log.append(valid_cosigned).unwrap();
+        assert!(ok_log.verify_integrity(Some(&reg)).ok);
+
+        let prefix_bytes = fs::read(&ok_log_path).unwrap();
+        let prefix_sha = hex::encode(Sha512::digest(&prefix_bytes));
+
+        let mut unsigned_suffix = sample_patch("p_unsigned_suffix", "alice", "fn_a");
+        unsigned_suffix.signature = None;
+        let forged_entry = LogEntry {
+            index: 1,
+            prev_hash: e0.entry_hash.clone(),
+            entry_hash: PatchLogStore::compute_entry_hash(&e0.entry_hash, &unsigned_suffix),
+            patch: unsigned_suffix,
+        };
+        let mut combined = prefix_bytes;
+        combined.extend_from_slice(schema::encode(&forged_entry).unwrap().as_bytes());
+        combined.push(b'\n');
+        fs::write(&ok_log_path, &combined).unwrap();
+
+        let lock = WorkspaceLock::acquire(dir.path()).unwrap();
+        let err = PatchLogStore::open_with_verified_prefix_locked(
+            ok_log_path,
+            combined.len() - (schema::encode(&forged_entry).unwrap().len() + 1),
+            &prefix_sha,
+            1,
+            &e0.entry_hash,
+            Some(&reg),
+            &lock,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("missing required ML-DSA-87 signature"),
+            "verified-prefix fast path must verify suffix signatures: {err}"
         );
     }
 }

@@ -6,9 +6,11 @@
 use crate::{write_atomic, ContentObjectStore, FrontierCheckpoint, KetWorkspaceServer};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
-use ket_core::{KetRepo, SemanticGraph, SemanticNode};
+use ket_core::{CausalPatch, GraphOp, KetRepo, NodeKind, SemanticGraph, SemanticNode};
 use ket_crypto::{
-    sign_cert_pop_request, verify_crl_offline, ActorKeyPair, KeyRegistry, LogEntry, PatchLogStore,
+    allows_pattern, authorize_cosigner_with_context, authorize_patch_with_context,
+    sign_cert_pop_request, verify_cert_chain_with_crl, verify_crl_offline, verify_landing_approval,
+    ActorKeyPair, AuthDecision, CapabilityPolicy, KeyRegistry, LogEntry, PatchLogStore,
     ShortLivedCert, SignedCrl, SlsaProvenanceBundle,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -29,7 +31,7 @@ pub struct SyncHead {
 }
 
 /// Content-addressed inventory of genesis checkpoint, latest checkpoint, audit chain,
-/// Frontier tip map, and public keys.
+/// Frontier tip map, public keys, and optional CA-chained short-lived certificates.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncInventory {
     pub version: u32,
@@ -38,6 +40,8 @@ pub struct SyncInventory {
     pub audit: Vec<String>,
     pub frontier_tips: BTreeMap<String, Vec<String>>,
     pub public_keys: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub certs: Vec<ShortLivedCert>,
 }
 
 /// Response returned by `GET /v1/repos/{org}/{repo}/sync/refs` and `POST /v1/repos/{org}/{repo}/sync/pull`.
@@ -64,6 +68,8 @@ pub struct SyncPushRequest {
     pub signer_cert: Option<ShortLivedCert>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub signer_cert_chain: Vec<ShortLivedCert>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actor_certs: Vec<ShortLivedCert>,
 }
 
 /// Response payload returned by `POST /v1/repos/{org}/{repo}/sync/push`.
@@ -307,7 +313,10 @@ impl FsStore<'_> {
             .join(format!("{hash}.{ext}")))
     }
 
-    fn read_head(&self, ws: &KetWorkspaceServer) -> Result<(SyncInventory, KeyRegistry)> {
+    fn read_head(
+        &self,
+        ws: &KetWorkspaceServer,
+    ) -> Result<(SyncInventory, KeyRegistry, BTreeMap<String, ShortLivedCert>)> {
         let head: SyncHead =
             serde_json::from_slice(&fs::read(self.0.join("HEAD")).map_err(err)?).map_err(err)?;
         let inventory: SyncInventory = self.get_json(&head.manifest)?;
@@ -459,12 +468,126 @@ impl RemoteStore for HttpStore {
     }
 }
 
+fn intersect_pattern_lists(a: &[String], b: &[String]) -> Vec<String> {
+    if a.iter().any(|p| p == "*") {
+        return b.to_vec();
+    }
+    if b.iter().any(|p| p == "*") {
+        return a.to_vec();
+    }
+    a.iter()
+        .filter(|p| b.iter().any(|q| q == *p))
+        .cloned()
+        .collect()
+}
+
+fn intersect_capability_policies(
+    a: &CapabilityPolicy,
+    b: &CapabilityPolicy,
+) -> CapabilityPolicy {
+    let mut protected: BTreeSet<String> = a.protected_witnesses.iter().cloned().collect();
+    protected.extend(b.protected_witnesses.iter().cloned());
+    CapabilityPolicy {
+        allowed_nodes: intersect_pattern_lists(&a.allowed_nodes, &b.allowed_nodes),
+        allow_new_network_effect: a.allow_new_network_effect && b.allow_new_network_effect,
+        allow_new_db_effect: a.allow_new_db_effect && b.allow_new_db_effect,
+        protected_witnesses: protected.into_iter().collect(),
+        allow_protected_witness_edits: a.allow_protected_witness_edits
+            && b.allow_protected_witness_edits,
+        can_approve_effects: a.can_approve_effects && b.can_approve_effects,
+        can_approve_protected_witnesses: a.can_approve_protected_witnesses
+            && b.can_approve_protected_witnesses,
+        can_approve_previews: a.can_approve_previews && b.can_approve_previews,
+        can_approve_envs: intersect_pattern_lists(&a.can_approve_envs, &b.can_approve_envs),
+        can_issue_certs: a.can_issue_certs && b.can_issue_certs,
+        can_land_lens: a.can_land_lens && b.can_land_lens,
+        can_sync_remote: a.can_sync_remote && b.can_sync_remote,
+        can_excise_actors: a.can_excise_actors && b.can_excise_actors,
+        can_manage_policy: a.can_manage_policy && b.can_manage_policy,
+    }
+}
+
+fn policy_from_sync_cert(cert: &ShortLivedCert, local_enrolled: Option<&CapabilityPolicy>) -> CapabilityPolicy {
+    let mut pol = if let Some(ref scope) = cert.scope {
+        CapabilityPolicy {
+            allowed_nodes: if cert.allowed_nodes.is_empty() {
+                vec!["*".to_string()]
+            } else {
+                cert.allowed_nodes.clone()
+            },
+            allow_new_network_effect: scope.allow_network_effects,
+            allow_new_db_effect: scope.allow_db_effects,
+            protected_witnesses: vec![],
+            allow_protected_witness_edits: scope.allow_protected_witness_edits,
+            can_approve_effects: scope.can_approve_effects,
+            can_approve_protected_witnesses: scope.can_approve_protected_witnesses,
+            can_approve_previews: scope.can_approve_previews,
+            can_approve_envs: scope.can_approve_envs.clone(),
+            can_issue_certs: scope.can_issue_certs,
+            can_land_lens: scope.can_land_lens,
+            can_sync_remote: scope.can_sync_remote,
+            can_excise_actors: scope.can_excise_actors,
+            can_manage_policy: false,
+        }
+    } else {
+        CapabilityPolicy {
+            allowed_nodes: if cert.allowed_nodes.is_empty() {
+                vec!["*".to_string()]
+            } else {
+                cert.allowed_nodes.clone()
+            },
+            ..CapabilityPolicy::default()
+        }
+    };
+    if let Some(local) = local_enrolled {
+        pol = intersect_capability_policies(&pol, local);
+    }
+    pol
+}
+
+fn is_actor_revoked_for_pull(
+    ws: &KetWorkspaceServer,
+    combined_crls: &[SignedCrl],
+    actor: &str,
+) -> bool {
+    ws.access.revoked_actors.contains_key(actor)
+        || combined_crls.iter().any(|c| {
+            c.entries
+                .iter()
+                .any(|e| e.excise_history && e.actor_id.as_deref() == Some(actor))
+        })
+}
+
+fn cert_chain_has_locally_revoked_actor(
+    ws: &KetWorkspaceServer,
+    cert: &ShortLivedCert,
+    all_certs: &[ShortLivedCert],
+) -> bool {
+    let mut visited = BTreeSet::new();
+    let mut current = Some(cert);
+    while let Some(c) = current {
+        if !visited.insert(c.cert_id.as_str()) {
+            return true;
+        }
+        if ws.access.revoked_actors.contains_key(&c.actor_id)
+            || ws.access.revoked_actors.contains_key(&c.issuer_id)
+        {
+            return true;
+        }
+        current = c
+            .issuer_cert_id
+            .as_deref()
+            .and_then(|pid| all_certs.iter().find(|cand| cand.cert_id == pid));
+    }
+    false
+}
+
 fn verify_head_and_inventory(
     ws: &KetWorkspaceServer,
     head: &SyncHead,
     inventory: &SyncInventory,
     crl: Option<&SignedCrl>,
-) -> Result<(SyncInventory, KeyRegistry)> {
+) -> Result<(SyncInventory, KeyRegistry, BTreeMap<String, ShortLivedCert>)> {
     if inventory.version != 1 {
         return Err("unsupported Ket object protocol version".into());
     }
@@ -472,32 +595,112 @@ fn verify_head_and_inventory(
     if expected_manifest != head.manifest {
         return Err("remote inventory digest mismatch".into());
     }
-    let mut registry = KeyRegistry::default();
-    for (id, pk) in &inventory.public_keys {
-        if ws.keys.get(id).is_some_and(|old| old.public_key_b64 != *pk) {
-            return Err(format!("key mismatch for {id}"));
-        }
-        registry.register_public_key(id, pk);
+    if ws.keys.keys.is_empty() && ws.trusted_cas.is_empty() {
+        return Err(
+            "Refusing untrusted remote sync: no trusted public keys or CAs enrolled locally"
+                .into(),
+        );
     }
+
+    let mut combined_crls = ws.signed_crls.clone();
+    if let Some(c) = crl {
+        if ws.trusted_cas.contains_key(&c.issuer_id) {
+            verify_crl_offline(&ws.trusted_cas, c)?;
+        }
+        combined_crls.push(c.clone());
+    }
+
+    let now = unix_now();
+    let mut verified_certs: BTreeMap<String, ShortLivedCert> = BTreeMap::new();
+    if !ws.trusted_cas.is_empty() && !inventory.certs.is_empty() {
+        for cert in &inventory.certs {
+            let subject_check = ActorKeyPair {
+                actor_id: cert.actor_id.clone(),
+                algorithm: "ML-DSA-87".to_string(),
+                public_key_b64: cert.subject_public_key_b64.clone(),
+                private_key_b64: None,
+            };
+            if subject_check.validate_public().is_err() {
+                continue;
+            }
+            if cert_chain_has_locally_revoked_actor(ws, cert, &inventory.certs) {
+                continue;
+            }
+            if ws
+                .keys
+                .get(&cert.actor_id)
+                .is_some_and(|old| old.public_key_b64 != cert.subject_public_key_b64)
+            {
+                return Err(format!("key mismatch for {}", cert.actor_id));
+            }
+            if verify_cert_chain_with_crl(
+                &ws.trusted_cas,
+                &ws.revoked_cert_ids,
+                &combined_crls,
+                now,
+                cert,
+                &inventory.certs,
+            )
+            .is_ok()
+            {
+                verified_certs.insert(cert.actor_id.clone(), cert.clone());
+            }
+        }
+    }
+
+    let mut registry = KeyRegistry::default();
+    for (id, kp) in &ws.keys.keys {
+        registry.register_public_key(id, &kp.public_key_b64);
+    }
+    for (id, cert) in &verified_certs {
+        registry.register_public_key(id, &cert.subject_public_key_b64);
+    }
+
+    for (id, pk) in &inventory.public_keys {
+        let check = ActorKeyPair {
+            actor_id: id.clone(),
+            algorithm: "ML-DSA-87".to_string(),
+            public_key_b64: pk.clone(),
+            private_key_b64: None,
+        };
+        check
+            .validate_public()
+            .map_err(|e| format!("invalid public key for {id}: {e}"))?;
+        if let Some(trusted) = registry.get(id) {
+            if trusted.public_key_b64 != *pk {
+                return Err(format!("key mismatch for {id}"));
+            }
+        } else {
+            return Err(format!(
+                "Untrusted actor '{id}' in remote inventory: not locally enrolled or backed by a trusted CA certificate"
+            ));
+        }
+    }
+
     let signer = registry
         .get(&head.signer)
-        .ok_or("missing manifest signer")?;
-    let excised_by_crl = crl.is_some_and(|c| {
-        c.entries.iter().any(|e| {
-            e.excise_history && e.actor_id.as_deref() == Some(head.signer.as_str())
-        })
-    });
-    if ws.access.revoked_actors.contains_key(&head.signer)
-        || excised_by_crl
-        || (!ws.keys.keys.is_empty() && ws.keys.get(&head.signer).is_none())
-        || !signer.verify_bytes(
-            format!("ket-sync-v1:{}", head.manifest).as_bytes(),
-            &head.signature,
-        )
-    {
+        .ok_or("untrusted Ket remote signature: missing manifest signer")?;
+    if is_actor_revoked_for_pull(ws, &combined_crls, &head.signer) {
+        return Err("untrusted Ket remote signature: signer is revoked".into());
+    }
+    if ws.keys.get(&head.signer).is_none() {
+        let Some(cert) = verified_certs.get(&head.signer) else {
+            return Err("untrusted Ket remote signature".into());
+        };
+        if !cert.scope.as_ref().is_some_and(|s| s.can_sync_remote) {
+            return Err(format!(
+                "Remote HEAD signer '{}' certificate lacks canSyncRemote capability",
+                head.signer
+            ));
+        }
+    }
+    if !signer.verify_bytes(
+        format!("ket-sync-v1:{}", head.manifest).as_bytes(),
+        &head.signature,
+    ) {
         return Err("untrusted Ket remote signature".into());
     }
-    Ok((inventory.clone(), registry))
+    Ok((inventory.clone(), registry, verified_certs))
 }
 
 fn ready(ws: &KetWorkspaceServer) -> Result<()> {
@@ -568,6 +771,44 @@ fn build_push_bundle(
         .iter()
         .map(|entry| encode(entry).map(|data| digest(&data)))
         .collect::<Result<_>>()?;
+    let mut certs_by_id: BTreeMap<String, ShortLivedCert> = BTreeMap::new();
+    if let Some(a) = auth {
+        if let Some(ref c) = a.cert {
+            certs_by_id.insert(c.cert_id.clone(), c.clone());
+        }
+        for c in &a.cert_chain {
+            certs_by_id.insert(c.cert_id.clone(), c.clone());
+        }
+    }
+    let mut log_actors: BTreeSet<&str> = BTreeSet::new();
+    for entry in &ws.log.entries {
+        log_actors.insert(entry.patch.author.as_str());
+        if let Some(cid) = entry
+            .patch
+            .authorization
+            .as_ref()
+            .and_then(|a| a.cosigner_id.as_deref())
+        {
+            log_actors.insert(cid);
+        }
+    }
+    for actor in log_actors {
+        if let Some(cert_id) = ws.access.active_certs.get(actor) {
+            let mut cursor = Some(cert_id.as_str());
+            while let Some(cid) = cursor {
+                if certs_by_id.contains_key(cid) {
+                    break;
+                }
+                if let Some(cert) = ws.access.issued_certs.get(cid) {
+                    let parent = cert.issuer_cert_id.as_deref();
+                    certs_by_id.insert(cert.cert_id.clone(), cert.clone());
+                    cursor = parent;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
     let inventory = SyncInventory {
         version: 1,
         genesis: digest(&encode(&initial)?),
@@ -580,6 +821,7 @@ fn build_push_bundle(
             .iter()
             .map(|(id, k)| (id.clone(), k.public_key_b64.clone()))
             .collect(),
+        certs: certs_by_id.into_values().collect(),
     };
     let manifest = digest(&encode(&inventory)?);
     let payload = format!("ket-sync-v1:{manifest}");
@@ -614,7 +856,7 @@ pub fn push(ws: &KetWorkspaceServer, remote: &Path) -> Result<Transfer> {
     };
     let path = remote.join("HEAD");
     let unchanged = if path.try_exists().map_err(err)? {
-        let (prev, _) = store.read_head(ws)?;
+        let (prev, _, _) = store.read_head(ws)?;
         if prev.genesis != inventory.genesis
             || !inventory.audit.starts_with(&prev.audit)
             || (inventory.audit == prev.audit && prev.latest != inventory.latest)
@@ -683,7 +925,8 @@ pub fn push_url(
                 verify_crl_offline(&ws.trusted_cas, crl)?;
             }
         }
-        let (prev, _) = verify_head_and_inventory(ws, &prev_head, &prev_inv, refs.crl.as_ref())?;
+        let (prev, _, _) =
+            verify_head_and_inventory(ws, &prev_head, &prev_inv, refs.crl.as_ref())?;
         if prev.genesis != inventory.genesis
             || !inventory.audit.starts_with(&prev.audit)
             || (inventory.audit == prev.audit && prev.latest != inventory.latest)
@@ -706,6 +949,7 @@ pub fn push_url(
         store.put_json(entry, &mut stats)?;
     }
     store.put_json(&inventory, &mut stats)?;
+    let actor_certs = inventory.certs.clone();
     let push_resp = store.commit_push(&SyncPushRequest {
         head,
         inventory,
@@ -713,6 +957,7 @@ pub fn push_url(
         signer_cert_chain: resolved_auth
             .as_ref()
             .map_or_else(Vec::new, |a| a.cert_chain.clone()),
+        actor_certs,
     })?;
     if !push_resp.ok {
         return Err("remote server rejected push".into());
@@ -739,8 +984,8 @@ pub fn pull(ws: &mut KetWorkspaceServer, remote: &Path) -> Result<Transfer> {
     ws.mutate(true, |ws| {
         ready(ws)?;
         let store = FsStore(remote);
-        let (inventory, keys) = store.read_head(ws)?;
-        pull_from_store_locked(ws, &store, &inventory, keys, None)
+        let (inventory, keys, verified_certs) = store.read_head(ws)?;
+        pull_from_store_locked(ws, &store, &inventory, &keys, &verified_certs, None)
     })
 }
 
@@ -769,9 +1014,16 @@ pub fn pull_url(
         let inventory = refs
             .inventory
             .ok_or("remote repository missing inventory")?;
-        let (inventory, keys) =
+        let (inventory, keys, verified_certs) =
             verify_head_and_inventory(ws, &head, &inventory, refs.crl.as_ref())?;
-        pull_from_store_locked(ws, &store, &inventory, keys, refs.crl.as_ref())
+        pull_from_store_locked(
+            ws,
+            &store,
+            &inventory,
+            &keys,
+            &verified_certs,
+            refs.crl.as_ref(),
+        )
     })
 }
 
@@ -817,11 +1069,189 @@ pub fn fetch_provenance_url(
         .map_err(|e| format!("Invalid provenance JSON: {e}"))
 }
 
+fn touched_targets_in_graph(graph: &SemanticGraph, patch: &CausalPatch) -> Vec<String> {
+    let mut out = BTreeSet::new();
+    for op in &patch.mutates {
+        let target_id = op.target_node_id();
+        out.insert(target_id.to_string());
+        if let GraphOp::AddNode { node } = op {
+            if let Some(ref fp) = node.file_path {
+                out.insert(fp.clone());
+                out.insert(format!("suite:{fp}"));
+            }
+            if node.kind == NodeKind::Asset {
+                out.insert(node.name.clone());
+                out.insert(format!("suite:{}", node.name));
+            }
+        }
+        if let Some(node) = graph.get_node(target_id) {
+            if let Some(ref fp) = node.file_path {
+                out.insert(fp.clone());
+                out.insert(format!("suite:{fp}"));
+            }
+            if node.kind == NodeKind::Asset {
+                out.insert(node.name.clone());
+                out.insert(format!("suite:{}", node.name));
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
+fn cert_covers_patch_modules_in_graph(
+    graph: &SemanticGraph,
+    cert: &ShortLivedCert,
+    patch: &CausalPatch,
+) -> bool {
+    let Some(scope) = cert.scope.as_ref() else {
+        return true;
+    };
+    let allowed = |module: &str| allows_pattern(&scope.allowed_modules, module);
+    for op in &patch.mutates {
+        let in_scope = match op {
+            GraphOp::AddNode { node } => allowed(&node.module),
+            _ => graph
+                .get_node(op.target_node_id())
+                .is_some_and(|node| allowed(&node.module)),
+        };
+        if !in_scope
+            || matches!(op, GraphOp::MoveNode { target_module, .. } if !allowed(target_module))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn authorize_pulled_patch(
+    ws: &KetWorkspaceServer,
+    graph: &SemanticGraph,
+    patch: &CausalPatch,
+    keys: &KeyRegistry,
+    verified_certs: &BTreeMap<String, ShortLivedCert>,
+) -> Result<()> {
+    let target_env = patch
+        .authorization
+        .as_ref()
+        .map_or("dev", |a| a.target_env.as_str());
+    let env_requires_approval = ws
+        .envs
+        .environments
+        .get(target_env)
+        .is_some_and(|e| e.require_approval);
+    let extra_protected = ws.tests.configured_spec_files();
+    let touched = touched_targets_in_graph(graph, patch);
+
+    let (author_policy, author_requires_approval) = if let Some(cert) =
+        verified_certs.get(&patch.author)
+    {
+        if let Some(ref scope) = cert.scope {
+            if !allows_pattern(&scope.allowed_envs, target_env) {
+                return Err(format!(
+                    "Synced patch '{}' targets env '{target_env}' outside author certificate scope",
+                    patch.id
+                ));
+            }
+            if !cert_covers_patch_modules_in_graph(graph, cert, patch) {
+                return Err(format!(
+                    "Synced patch '{}' mutates module outside author certificate scope",
+                    patch.id
+                ));
+            }
+        }
+        let pol = policy_from_sync_cert(cert, ws.policies.get(&patch.author));
+        let req_app = ws.access.require_approval.contains(&patch.author)
+            || cert.scope.as_ref().is_some_and(|s| s.require_approval);
+        (pol, req_app)
+    } else if let Some(pol) = ws.policies.get(&patch.author) {
+        (
+            pol.clone(),
+            ws.access.require_approval.contains(&patch.author),
+        )
+    } else {
+        (
+            CapabilityPolicy::default(),
+            ws.access.require_approval.contains(&patch.author),
+        )
+    };
+
+    if (author_requires_approval || env_requires_approval) && !patch.co_signed {
+        return Err(format!(
+            "Synced patch '{}' requires independent co-signer approval",
+            patch.id
+        ));
+    }
+    let decision = authorize_patch_with_context(&author_policy, patch, &extra_protected, &touched);
+    if decision != AuthDecision::Allowed {
+        return Err(format!(
+            "Capability policy rejected synced patch '{}': {decision:?}",
+            patch.id
+        ));
+    }
+
+    let needs_cosign = patch.co_signed
+        || patch
+            .authorization
+            .as_ref()
+            .is_some_and(|a| a.cosigner_id.is_some() || a.cosignature.is_some());
+    if needs_cosign {
+        let auth = patch.authorization.as_ref().ok_or_else(|| {
+            format!(
+                "Synced co-signed patch '{}' missing LandingAuthorization envelope",
+                patch.id
+            )
+        })?;
+        let cosigner_id = auth.cosigner_id.as_deref().ok_or_else(|| {
+            format!("Synced co-signed patch '{}' missing cosignerId", patch.id)
+        })?;
+        let cosigner_kp = keys.get(cosigner_id).ok_or_else(|| {
+            format!(
+                "Synced patch '{}' co-signer '{cosigner_id}' is not trusted",
+                patch.id
+            )
+        })?;
+        if !verify_landing_approval(auth, cosigner_kp) {
+            return Err(format!(
+                "Invalid co-signature on synced patch '{}' by '{cosigner_id}'",
+                patch.id
+            ));
+        }
+        let cosigner_policy = if let Some(cert) = verified_certs.get(cosigner_id) {
+            if !cert_covers_patch_modules_in_graph(graph, cert, patch) {
+                return Err(format!(
+                    "Co-signer '{cosigner_id}' certificate module scope does not cover synced patch '{}'",
+                    patch.id
+                ));
+            }
+            policy_from_sync_cert(cert, ws.policies.get(cosigner_id))
+        } else {
+            ws.policies
+                .get(cosigner_id)
+                .cloned()
+                .unwrap_or_default()
+        };
+        authorize_cosigner_with_context(
+            &author_policy,
+            author_requires_approval,
+            cosigner_id,
+            &cosigner_policy,
+            patch,
+            target_env,
+            env_requires_approval,
+            &extra_protected,
+            &touched,
+        )
+        .map_err(|reason| format!("Synced patch '{}' co-signer policy denied: {reason}", patch.id))?;
+    }
+    Ok(())
+}
+
 fn pull_from_store_locked(
     ws: &mut KetWorkspaceServer,
     store: &impl RemoteStore,
     inventory: &SyncInventory,
-    keys: KeyRegistry,
+    keys: &KeyRegistry,
+    verified_certs: &BTreeMap<String, ShortLivedCert>,
     crl: Option<&SignedCrl>,
 ) -> Result<Transfer> {
     let genesis: FrontierCheckpoint = store.get_json(&inventory.genesis)?;
@@ -841,6 +1271,11 @@ fn pull_from_store_locked(
     {
         return Err("unrelated Ket histories".into());
     }
+    let mut combined_crls = ws.signed_crls.clone();
+    if let Some(c) = crl {
+        combined_crls.push(c.clone());
+    }
+    let existing_len = ws.log.entries.len();
     let mut stats = Transfer {
         frontier: latest.frontier_id.clone(),
         ..Transfer::default()
@@ -857,14 +1292,46 @@ fn pull_from_store_locked(
             }
         } else {
             let entry: LogEntry = store.get_json(hash)?;
-            let excised_by_crl = crl.is_some_and(|c| {
-                c.entries.iter().any(|e| {
-                    e.excise_history
-                        && e.actor_id.as_deref() == Some(entry.patch.author.as_str())
-                })
-            });
-            if ws.access.revoked_actors.contains_key(&entry.patch.author) || excised_by_crl {
-                return Err("Incoming patch signed by a revoked actor".into());
+            if entry
+                .patch
+                .principal
+                .as_ref()
+                .is_some_and(|p| p.actor_id != entry.patch.author)
+            {
+                return Err(format!(
+                    "Incoming patch '{}' principal.actor_id disagrees with patch.author",
+                    entry.patch.id
+                ));
+            }
+            if entry.patch.co_signed && entry.patch.authorization.is_none() {
+                return Err(format!(
+                    "Incoming patch '{}' sets co_signed without LandingAuthorization",
+                    entry.patch.id
+                ));
+            }
+            let principal_actor = entry
+                .patch
+                .principal
+                .as_ref()
+                .map(|p| p.actor_id.as_str());
+            let delegator = entry
+                .patch
+                .principal
+                .as_ref()
+                .map(|p| p.delegated_by.as_str())
+                .filter(|s| !s.is_empty());
+            let cosigner = entry
+                .patch
+                .authorization
+                .as_ref()
+                .and_then(|a| a.cosigner_id.as_deref());
+            if is_actor_revoked_for_pull(ws, &combined_crls, &entry.patch.author)
+                || principal_actor
+                    .is_some_and(|a| is_actor_revoked_for_pull(ws, &combined_crls, a))
+                || delegator.is_some_and(|d| is_actor_revoked_for_pull(ws, &combined_crls, d))
+                || cosigner.is_some_and(|c| is_actor_revoked_for_pull(ws, &combined_crls, c))
+            {
+                return Err("Incoming patch signed or co-signed by a revoked actor".into());
             }
             for op in &entry.patch.mutates {
                 ket_core::validate_graph_op_paths(op, None)?;
@@ -876,7 +1343,7 @@ fn pull_from_store_locked(
             return Err("duplicate remote patch ID".into());
         }
     }
-    let report = log.verify_integrity(Some(&keys));
+    let report = log.verify_integrity(Some(keys));
     if !report.ok {
         return Err(report.errors.join("\n"));
     }
@@ -885,7 +1352,7 @@ fn pull_from_store_locked(
         .with_project_root(&ws.source_dir);
     let graph = store.download_checkpoint(ws, &latest, &mut stats)?;
     let mut repo = KetRepo::new(initial.clone(), vec![]);
-    let mut entries = log.entries.iter();
+    let mut entries = log.entries.iter().enumerate();
     for index in 1..=latest.frontier_index {
         let id = format!("F{index}");
         let tips = inventory
@@ -897,10 +1364,13 @@ fn pull_from_store_locked(
             return Err(format!("remote rewrites frontier {id}"));
         }
         for patch_id in tips {
-            let entry = entries
+            let (entry_idx, entry) = entries
                 .next()
-                .filter(|e| e.patch.id == *patch_id)
+                .filter(|(_, e)| e.patch.id == *patch_id)
                 .ok_or_else(|| format!("inconsistent remote frontier {id}"))?;
+            if entry_idx >= existing_len {
+                authorize_pulled_patch(ws, &repo.graph, &entry.patch, keys, verified_certs)?;
+            }
             repo.frontier_index = index - 1;
             repo.replay_committed_patch(entry.patch.clone())?;
         }
@@ -915,12 +1385,20 @@ fn pull_from_store_locked(
         ws.envs.base_graph = initial.clone();
         ws.genesis_graph = initial;
     }
-    for entry in &log.entries[ws.log.entries.len()..] {
+    for entry in &log.entries[existing_len..] {
         ws.envs.record_patch(entry.patch.clone());
         ws.envs.land_in_env("dev", entry.patch.clone())?;
     }
-    for (id, key) in keys.keys {
-        ws.keys.keys.entry(id).or_insert(key);
+    for (id, cert) in verified_certs {
+        ws.keys
+            .keys
+            .entry(id.clone())
+            .or_insert_with(|| ActorKeyPair {
+                actor_id: id.clone(),
+                algorithm: "ML-DSA-87".to_string(),
+                public_key_b64: cert.subject_public_key_b64.clone(),
+                private_key_b64: None,
+            });
     }
     ws.install_synced_history(log, repo);
     Ok(stats)

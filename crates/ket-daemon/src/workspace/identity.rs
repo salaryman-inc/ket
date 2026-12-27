@@ -1,14 +1,17 @@
 //! Only local CLI operations resolve private keys. No path comes from a repo config.
-use super::KetWorkspaceServer;
+use super::{KetWorkspaceServer, PersistedKetConfig, WorkspaceState};
+use hmac::{Hmac, Mac};
 use ket_crypto::{
     persistence::{ensure_directory, write_private},
     ActorKeyPair,
 };
-use sha2::{Digest, Sha256};
+use rand_core::{OsRng, RngCore};
+use sha2::{Digest, Sha256, Sha512};
 use std::{
     env, fs,
     path::{Path, PathBuf},
 };
+use subtle::ConstantTimeEq;
 
 #[derive(Debug, Clone, Default)]
 pub enum InitKeyMode {
@@ -92,6 +95,182 @@ fn key_dir(
 
 const SIGNER_KEY_FILE: &str = "signer-key.json";
 const LEGACY_KEY_FILE: &str = "human-key.json";
+const TRUST_ANCHOR_KEY_FILE: &str = "trust-anchor.key";
+
+fn read_trust_anchor_key_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.is_symlink() || !meta.is_file() {
+                return Err(format!(
+                    "Unsafe trust-anchor key file at {}",
+                    path.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("Stat trust-anchor key {}: {e}", path.display())),
+    }
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("Read trust-anchor key {}: {e}", path.display()))?;
+    let bytes = hex::decode(raw.trim())
+        .map_err(|e| format!("Invalid trust-anchor key encoding at {}: {e}", path.display()))?;
+    if bytes.len() != 32 {
+        return Err(format!(
+            "Invalid trust-anchor key length at {}",
+            path.display()
+        ));
+    }
+    Ok(Some(bytes))
+}
+
+fn ensure_trust_anchor_key_in_bucket(bucket: &Path) -> Result<Vec<u8>, String> {
+    let path = bucket.join(TRUST_ANCHOR_KEY_FILE);
+    if let Some(existing) = read_trust_anchor_key_file(&path)? {
+        return Ok(existing);
+    }
+    let mut raw = [0u8; 32];
+    OsRng
+        .try_fill_bytes(&mut raw)
+        .map_err(|e| format!("Failed to generate trust-anchor key: {e}"))?;
+    let encoded = format!("{}\n", hex::encode(raw));
+    write_private(&path, encoded.as_bytes(), false)?;
+    Ok(raw.to_vec())
+}
+
+pub(crate) fn ensure_trust_anchor_key(
+    root: &Path,
+    key_id: Option<&str>,
+    key_home: Option<&Path>,
+) -> Result<Vec<u8>, String> {
+    let bucket = key_dir(root, key_id, key_home, true)?;
+    ensure_trust_anchor_key_in_bucket(&bucket)
+}
+
+pub(crate) fn load_trust_anchor_key(
+    root: &Path,
+    key_id: Option<&str>,
+    key_home: Option<&Path>,
+) -> Result<Option<Vec<u8>>, String> {
+    let home = key_home
+        .map(Path::to_path_buf)
+        .or_else(|| env::var_os("KET_HOME").map(PathBuf::from))
+        .or_else(|| env::home_dir().map(|dir| dir.join(".ket")))
+        .filter(|p| p.is_absolute());
+    let Some(home) = home else {
+        return Ok(None);
+    };
+    let dir = home.join("keys");
+    if !dir.try_exists().map_err(|e| e.to_string())? {
+        return Ok(None);
+    }
+    let dir = dir.canonicalize().map_err(|e| e.to_string())?;
+    let canonical_root = root.canonicalize().map_err(|e| e.to_string())?;
+    if dir.starts_with(&canonical_root) {
+        return Ok(None);
+    }
+    let mut candidate_ids = Vec::new();
+    if let Some(id) = key_id {
+        candidate_ids.push(id.to_string());
+    }
+    let path_id = path_bucket_id(&canonical_root);
+    if !candidate_ids.contains(&path_id) {
+        candidate_ids.push(path_id);
+    }
+    for id in candidate_ids {
+        let bucket = bucket_dir(&dir, &canonical_root, &id, false)?;
+        if !bucket.try_exists().map_err(|e| e.to_string())? {
+            continue;
+        }
+        if let Some(key) = read_trust_anchor_key_file(&bucket.join(TRUST_ANCHOR_KEY_FILE))? {
+            return Ok(Some(key));
+        }
+    }
+    Ok(None)
+}
+
+fn hmac_sha512_hex(key: &[u8], domain: &[u8], payload: &[u8]) -> Result<String, String> {
+    let mut mac = Hmac::<Sha512>::new_from_slice(key)
+        .map_err(|e| format!("Initialize trust-anchor HMAC: {e}"))?;
+    mac.update(domain);
+    mac.update(payload);
+    Ok(hex::encode(mac.finalize().into_bytes()))
+}
+
+pub(crate) fn compute_config_trust_anchor_mac(
+    key: &[u8],
+    cfg: &PersistedKetConfig,
+) -> Result<String, String> {
+    let canonical = serde_json::json!({
+        "version": cfg.version,
+        "policies": &cfg.policies,
+        "publicKeys": &cfg.public_keys,
+        "humanActors": &cfg.human_actors,
+        "access": &cfg.access,
+        "trustedCaKeys": &cfg.trusted_ca_keys,
+        "revokedCertIds": &cfg.revoked_cert_ids,
+        "signedCrls": &cfg.signed_crls,
+        "releaseTrustRoots": &cfg.release_trust_roots,
+        "externalPlugins": &cfg.external_plugins,
+    });
+    let payload = serde_json::to_vec(&canonical).map_err(|e| e.to_string())?;
+    hmac_sha512_hex(key, b"ket-trust-anchor-config-v1:", &payload)
+}
+
+pub(crate) fn compute_state_trust_anchor_mac(
+    key: &[u8],
+    config_mac: &str,
+    state: &WorkspaceState,
+) -> Result<String, String> {
+    let canonical = serde_json::json!({
+        "configMac": config_mac,
+        "logEntryCount": state.log_entry_count,
+        "logTip": &state.log_tip,
+        "excisedPatchIds": &state.env.excised_patch_ids,
+        "environments": &state.env.environments,
+        "previews": &state.env.previews,
+        "pending": &state.pending,
+        "pendingCerts": &state.pending_certs,
+        "pendingCosignerCerts": &state.pending_cosigner_certs,
+        "consumedActionNonces": &state.consumed_action_nonces,
+    });
+    let payload = serde_json::to_vec(&canonical).map_err(|e| e.to_string())?;
+    hmac_sha512_hex(key, b"ket-trust-anchor-state-v1:", &payload)
+}
+
+pub(crate) fn verify_trust_anchors(
+    root: &Path,
+    key_home: Option<&Path>,
+    cfg: &PersistedKetConfig,
+    state: Option<&WorkspaceState>,
+) -> Result<bool, String> {
+    let Some(key) = load_trust_anchor_key(root, cfg.key_id.as_deref(), key_home)? else {
+        return Ok(false);
+    };
+    let expected_cfg_mac = compute_config_trust_anchor_mac(&key, cfg)?;
+    let cfg_ok = cfg
+        .trust_anchor_mac
+        .as_deref()
+        .is_some_and(|actual| bool::from(actual.as_bytes().ct_eq(expected_cfg_mac.as_bytes())));
+    if !cfg_ok {
+        return Err(
+            "Trust anchor authentication failed for .ket/config.json: missing or invalid HMAC seal"
+                .into(),
+        );
+    }
+    if let Some(st) = state {
+        let expected_state_mac = compute_state_trust_anchor_mac(&key, &expected_cfg_mac, st)?;
+        let state_ok = st.trust_anchor_mac.as_deref().is_some_and(|actual| {
+            bool::from(actual.as_bytes().ct_eq(expected_state_mac.as_bytes()))
+        });
+        if !state_ok {
+            return Err(
+                "Trust anchor authentication failed for .ket/state.json: missing or invalid HMAC seal"
+                    .into(),
+            );
+        }
+    }
+    Ok(true)
+}
 
 fn bucket_id_if_managed(keys_dir: &Path, canonical_key: &Path) -> Option<String> {
     let fname = canonical_key.file_name().and_then(|n| n.to_str())?;
@@ -168,12 +347,14 @@ pub(super) fn init_signer(
                 ));
             }
             let key = ActorKeyPair::generate(actor)?;
-            let path = bucket_dir(&dir, &canonical_root, &bucket_id, true)?.join(SIGNER_KEY_FILE);
+            let bucket = bucket_dir(&dir, &canonical_root, &bucket_id, true)?;
+            let path = bucket.join(SIGNER_KEY_FILE);
             write_private(
                 &path,
                 ket_crypto::schema::encode(&key)?.as_bytes(),
                 false,
             )?;
+            let _ = ensure_trust_anchor_key_in_bucket(&bucket)?;
             Ok((path, Some(bucket_id), key))
         }
         InitKeyMode::NewIdentity => {
@@ -183,12 +364,14 @@ pub(super) fn init_signer(
             }
             let key = ActorKeyPair::generate(actor)?;
             let bucket_id = public_key_bucket_id(&key);
-            let path = bucket_dir(&dir, &canonical_root, &bucket_id, true)?.join(SIGNER_KEY_FILE);
+            let bucket = bucket_dir(&dir, &canonical_root, &bucket_id, true)?;
+            let path = bucket.join(SIGNER_KEY_FILE);
             write_private(
                 &path,
                 ket_crypto::schema::encode(&key)?.as_bytes(),
                 false,
             )?;
+            let _ = ensure_trust_anchor_key_in_bucket(&bucket)?;
             Ok((path, Some(bucket_id), key))
         }
         InitKeyMode::RecoverKey(ref key_path) => {
@@ -219,6 +402,11 @@ pub(super) fn init_signer(
                 }
             }
             let key_id = bucket_id_if_managed(&dir, &canonical_key);
+            let seal_bucket_id = key_id
+                .clone()
+                .unwrap_or_else(|| path_bucket_id(&canonical_root));
+            let seal_bucket = bucket_dir(&dir, &canonical_root, &seal_bucket_id, true)?;
+            let _ = ensure_trust_anchor_key_in_bucket(&seal_bucket)?;
             Ok((canonical_key, key_id, key))
         }
     }
@@ -364,6 +552,8 @@ impl KetWorkspaceServer {
                 (id, dest)
             };
 
+            let connected_bucket = bucket_dir(&dir, &canonical_root, &bucket_id, true)?;
+            let _ = ensure_trust_anchor_key_in_bucket(&connected_bucket)?;
             ws.key_id = Some(bucket_id);
             Ok((key.actor_id, connected_path))
         })

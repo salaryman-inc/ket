@@ -9,15 +9,17 @@ use crate::storage::{
     RepoRecord, StorageError, SyncCommit, TenantTokenRecord,
 };
 use ket_core::{
-    validate_preview_url, EnvironmentManager, KetRepo, PreviewApprovalRecord, PreviewDeployStatus,
-    PreviewEnvironment, SemanticGraph, SemanticNode, TelemetryCollector,
+    validate_preview_url, CausalPatch, EnvironmentManager, GraphOp, KetRepo, NodeKind,
+    PreviewApprovalRecord, PreviewDeployStatus, PreviewEnvironment, SemanticGraph, SemanticNode,
+    TelemetryCollector,
 };
 use ket_crypto::{
-    allows_pattern, build_slsa_provenance_bundle, canonical_preview_approval_payload,
-    verify_cert_pop_request, verify_lms_release_against_pinned_roots, verify_patch_signature,
-    verify_release_rotation_attestation, ActorKeyPair, KeyRegistry, LmsReleaseAttestation,
-    LogEntry, OrgCapabilityPolicy, PatchLogStore, ProvenanceBuildInput, ReleaseTrustRoot,
-    ReleaseTrustRootStatus, RepoCapabilityOverride, ShortLivedCert, SignedCrl,
+    allows_pattern, authorize_cosigner_with_context, authorize_patch_with_context,
+    build_slsa_provenance_bundle, canonical_preview_approval_payload, verify_cert_pop_request,
+    verify_landing_approval, verify_lms_release_against_pinned_roots, verify_patch_signature,
+    verify_release_rotation_attestation, ActorKeyPair, AuthDecision, CapabilityPolicy, KeyRegistry,
+    LmsReleaseAttestation, LogEntry, OrgCapabilityPolicy, PatchLogStore, ProvenanceBuildInput,
+    ReleaseTrustRoot, ReleaseTrustRootStatus, RepoCapabilityOverride, ShortLivedCert, SignedCrl,
     SlsaProvenanceBundle,
 };
 use ket_daemon::object_store::FrontierCheckpoint;
@@ -294,6 +296,8 @@ impl TenantManager {
             release_attestations: Vec::new(),
             env_state: EnvironmentManager::new(SemanticGraph::default()).export_persisted_state(),
             github_repository_id: None,
+            enrolled_keys: BTreeMap::new(),
+            enrolled_policies: BTreeMap::new(),
             created_at: unix_now(),
         };
         if !self
@@ -345,6 +349,77 @@ impl TenantManager {
             return Err(TenantError::Forbidden(err));
         }
         repo.repo_override = repo_override;
+        self.metadata
+            .compare_and_swap_repo(expected_version, repo)
+            .map_err(map_storage_error)
+    }
+
+    /// Enroll an actor's public ML-DSA-87 key (and optional attenuated capability policy)
+    /// into `<org>/<repo>` so synced heads, patches, and co-signatures from that actor
+    /// are cryptographically trusted without relying on self-supplied keys.
+    pub fn enroll_repo_actor(
+        &self,
+        org_id: &str,
+        repo_name: &str,
+        actor_id: &str,
+        public_key_b64: &str,
+        policy: Option<CapabilityPolicy>,
+    ) -> Result<RepoRecord, TenantError> {
+        validate_identifier(org_id, "org")?;
+        validate_identifier(repo_name, "repo")?;
+        if actor_id.trim().is_empty() {
+            return Err(TenantError::BadRequest("actorId must not be empty".into()));
+        }
+        let check = ActorKeyPair {
+            actor_id: actor_id.to_string(),
+            algorithm: "ML-DSA-87".to_string(),
+            public_key_b64: public_key_b64.to_string(),
+            private_key_b64: None,
+        };
+        check
+            .validate_public()
+            .map_err(|e| TenantError::BadRequest(format!("invalid ML-DSA-87 public key: {e}")))?;
+
+        let ns = format!("{org_id}/{repo_name}");
+        let org_lock = self.org_lock(org_id);
+        let _org_guard = org_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let repo_lock = self.repo_lock(&ns);
+        let _repo_guard = repo_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let org = self
+            .metadata
+            .get_org(org_id)?
+            .ok_or_else(|| TenantError::NotFound(format!("org '{org_id}' not found")))?;
+        let mut repo = self
+            .metadata
+            .get_repo(org_id, repo_name)?
+            .ok_or_else(|| TenantError::NotFound(format!("repo '{ns}' not found")))?;
+        let expected_version = repo.version;
+
+        if let Some(existing_pk) = repo.enrolled_keys.get(actor_id) {
+            if existing_pk != public_key_b64 {
+                return Err(TenantError::Conflict(format!(
+                    "actor '{actor_id}' is already enrolled in '{ns}' with a different public key"
+                )));
+            }
+        }
+        let (repo_policy, _) = org
+            .policy
+            .merge_repo_override(repo_name, &repo.repo_override)
+            .map_err(TenantError::Forbidden)?;
+        if let Some(actor_policy) = policy {
+            if let Err(err) = org.policy.merge_policy(repo_name, &actor_policy, false) {
+                self.record_security_denial("capability_escalation", actor_id, &err, Some(ns));
+                return Err(TenantError::Forbidden(err));
+            }
+            let effective = intersect_policies(&repo_policy, &actor_policy);
+            repo.enrolled_policies.insert(actor_id.to_string(), effective);
+        }
+        repo.enrolled_keys
+            .insert(actor_id.to_string(), public_key_b64.to_string());
         self.metadata
             .compare_and_swap_repo(expected_version, repo)
             .map_err(map_storage_error)
@@ -748,12 +823,34 @@ impl TenantManager {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
+        if !caller.is_admin && caller.actor_id != req.head.signer {
+            let msg = format!(
+                "Push caller '{}' does not match HEAD signer '{}'",
+                caller.actor_id, req.head.signer
+            );
+            self.record_security_denial("invalid_signature", &caller.actor_id, &msg, Some(ns));
+            return Err(TenantError::Forbidden(msg));
+        }
+
+        let org = self
+            .metadata
+            .get_org(&caller.org)?
+            .ok_or_else(|| TenantError::NotFound(format!("org '{}' not found", caller.org)))?;
         let mut repo = self
             .metadata
             .get_repo(&caller.org, &caller.repo)?
             .ok_or_else(|| TenantError::NotFound(format!("repo '{ns}' not found")))?;
         let expected_version = repo.version;
         let expected_head_manifest = repo.head.as_ref().map(|h| h.manifest.clone());
+
+        let (repo_policy, repo_require_approval) = org
+            .policy
+            .merge_repo_override(&caller.repo, &repo.repo_override)
+            .map_err(TenantError::Forbidden)?;
+        let (allowed_envs, allowed_modules) = org
+            .policy
+            .effective_scope_bounds(&caller.repo, &repo.repo_override)
+            .map_err(TenantError::Forbidden)?;
 
         let crl = self.ca.current_crl();
         let now = unix_now();
@@ -765,11 +862,29 @@ impl TenantManager {
                 return Err(TenantError::Forbidden(msg.into()));
             }
         }
+
+        let mut all_certs_by_id: BTreeMap<String, ShortLivedCert> = BTreeMap::new();
+        for c in caller
+            .cert
+            .iter()
+            .chain(caller.cert_chain.iter())
+            .chain(req.signer_cert.iter())
+            .chain(req.signer_cert_chain.iter())
+            .chain(req.actor_certs.iter())
+            .chain(req.inventory.certs.iter())
+        {
+            all_certs_by_id.insert(c.cert_id.clone(), c.clone());
+        }
+        let all_certs_vec: Vec<ShortLivedCert> = all_certs_by_id.values().cloned().collect();
+
         if let Some(cert) = req.signer_cert.as_ref().or(caller.cert.as_ref()) {
-            let mut chain = caller.cert_chain.clone();
-            chain.extend(req.signer_cert_chain.iter().cloned());
-            if let Err(err) = self.ca.verify_cert_with_chain(cert, &chain, now, Some(&ns)) {
-                let cat = if err.to_string().contains("revoked") || err.to_string().contains("stale_crl") {
+            if let Err(err) = self
+                .ca
+                .verify_cert_with_chain(cert, &all_certs_vec, now, Some(&ns))
+            {
+                let cat = if err.to_string().contains("revoked")
+                    || err.to_string().contains("stale_crl")
+                {
                     "revoked_crl"
                 } else {
                     "invalid_signature"
@@ -790,12 +905,47 @@ impl TenantManager {
                 self.record_security_denial("invalid_signature", &cert.actor_id, msg, Some(ns));
                 return Err(TenantError::Forbidden(msg.into()));
             }
-            if req.inventory.public_keys.get(&req.head.signer).map(String::as_str)
+            if req
+                .inventory
+                .public_keys
+                .get(&req.head.signer)
+                .map(String::as_str)
                 != Some(cert.subject_public_key_b64.as_str())
             {
                 let msg = "HEAD signer public key does not match certificate subject public key";
                 self.record_security_denial("invalid_signature", &cert.actor_id, msg, Some(ns));
                 return Err(TenantError::Forbidden(msg.into()));
+            }
+        }
+
+        let mut verified_certs: BTreeMap<String, ShortLivedCert> = BTreeMap::new();
+        for cert in &all_certs_vec {
+            if self
+                .ca
+                .verify_cert_with_chain(cert, &all_certs_vec, now, Some(&ns))
+                .is_ok()
+            {
+                if let Some(existing_pk) = repo.enrolled_keys.get(&cert.actor_id) {
+                    if existing_pk != &cert.subject_public_key_b64 {
+                        let msg = format!(
+                            "Certificate public key for '{}' conflicts with enrolled repo key",
+                            cert.actor_id
+                        );
+                        self.record_security_denial("invalid_signature", &cert.actor_id, &msg, Some(ns));
+                        return Err(TenantError::Conflict(msg));
+                    }
+                }
+                if let Some(prev_cert) = verified_certs.get(&cert.actor_id) {
+                    if prev_cert.subject_public_key_b64 != cert.subject_public_key_b64 {
+                        let msg = format!(
+                            "Conflicting certificates supplied for actor '{}'",
+                            cert.actor_id
+                        );
+                        self.record_security_denial("invalid_signature", &cert.actor_id, &msg, Some(ns));
+                        return Err(TenantError::Forbidden(msg));
+                    }
+                }
+                verified_certs.insert(cert.actor_id.clone(), cert.clone());
             }
         }
 
@@ -821,7 +971,23 @@ impl TenantManager {
             ));
         }
 
-        let mut key_registry = KeyRegistry::default();
+        let mut trusted_keys = KeyRegistry::default();
+        for (actor, pk) in &repo.enrolled_keys {
+            trusted_keys.register_public_key(actor, pk);
+        }
+        for (actor, cert) in &verified_certs {
+            trusted_keys.register_public_key(actor, &cert.subject_public_key_b64);
+        }
+
+        let mut historical_keys = trusted_keys.clone();
+        if let Some(ref prev_inv) = repo.inventory {
+            for (actor, pk) in &prev_inv.public_keys {
+                if historical_keys.get(actor).is_none() {
+                    historical_keys.register_public_key(actor, pk);
+                }
+            }
+        }
+
         for (actor, pk) in &req.inventory.public_keys {
             let check = ActorKeyPair {
                 actor_id: actor.clone(),
@@ -835,18 +1001,64 @@ impl TenantManager {
                     "invalid ML-DSA-87 public key for '{actor}': {err}"
                 )));
             }
-            key_registry.register_public_key(actor, pk);
+            if let Some(expected_kp) = trusted_keys.get(actor) {
+                if expected_kp.public_key_b64 != *pk {
+                    let msg = format!(
+                        "inventory public key for '{actor}' does not match enrolled/certified key"
+                    );
+                    self.record_security_denial("invalid_signature", actor, &msg, Some(ns));
+                    return Err(TenantError::Conflict(msg));
+                }
+            } else if let Some(prev_pk) = repo
+                .inventory
+                .as_ref()
+                .and_then(|inv| inv.public_keys.get(actor))
+            {
+                if prev_pk != pk {
+                    let msg = format!("push attempted to mutate audit public key for '{actor}'");
+                    self.record_security_denial("invalid_signature", actor, &msg, Some(ns));
+                    return Err(TenantError::Conflict(msg));
+                }
+            } else {
+                let msg = format!(
+                    "Untrusted actor '{actor}' in push inventory: not enrolled in '{ns}' or backed by a valid CA certificate"
+                );
+                self.record_security_denial("invalid_signature", actor, &msg, Some(ns));
+                return Err(TenantError::Unauthorized(msg));
+            }
         }
 
-        let signer_key = key_registry.get(&req.head.signer).ok_or_else(|| {
-            self.record_security_denial(
-                "invalid_signature",
-                &req.head.signer,
-                "HEAD signer public key missing from inventory",
-                Some(ns.clone()),
+        if self.ca.has_issued_cert_for_actor(&req.head.signer)
+            && !verified_certs.contains_key(&req.head.signer)
+        {
+            let msg = format!(
+                "HEAD signer '{}' is certificate-scoped and must present a valid certificate",
+                req.head.signer
             );
-            TenantError::Unauthorized("HEAD signer missing from inventory public keys".into())
+            self.record_security_denial("capability_escalation", &req.head.signer, &msg, Some(ns));
+            return Err(TenantError::Forbidden(msg));
+        }
+        let signer_key = trusted_keys.get(&req.head.signer).ok_or_else(|| {
+            let msg = format!(
+                "HEAD signer '{}' is not enrolled in '{ns}' or backed by a valid CA certificate",
+                req.head.signer
+            );
+            self.record_security_denial("invalid_signature", &req.head.signer, &msg, Some(ns.clone()));
+            TenantError::Unauthorized(msg)
         })?;
+        let signer_policy = effective_sync_actor_policy(
+            &repo_policy,
+            repo.enrolled_policies.get(&req.head.signer),
+            verified_certs.get(&req.head.signer),
+        );
+        if !signer_policy.can_sync_remote {
+            let msg = format!(
+                "HEAD signer '{}' lacks remote sync capability (canSyncRemote) on '{ns}'",
+                req.head.signer
+            );
+            self.record_security_denial("capability_escalation", &req.head.signer, &msg, Some(ns));
+            return Err(TenantError::Forbidden(msg));
+        }
         if !signer_key.verify_bytes(
             format!("ket-sync-v1:{}", req.head.manifest).as_bytes(),
             &req.head.signature,
@@ -893,8 +1105,10 @@ impl TenantManager {
             0
         };
 
-        let genesis_cp: FrontierCheckpoint = self.load_verified_json_object(&ns, &req.inventory.genesis)?;
-        let latest_cp: FrontierCheckpoint = self.load_verified_json_object(&ns, &req.inventory.latest)?;
+        let genesis_cp: FrontierCheckpoint =
+            self.load_verified_json_object(&ns, &req.inventory.genesis)?;
+        let latest_cp: FrontierCheckpoint =
+            self.load_verified_json_object(&ns, &req.inventory.latest)?;
         if genesis_cp.frontier_id != "F0"
             || genesis_cp.log_entry_count != 0
             || latest_cp.log_entry_count != req.inventory.audit.len()
@@ -917,6 +1131,27 @@ impl TenantManager {
         let mut unique_ids = BTreeSet::new();
         for (idx, hash) in req.inventory.audit.iter().enumerate() {
             let entry: LogEntry = self.load_verified_json_object(&ns, hash)?;
+            if entry
+                .patch
+                .principal
+                .as_ref()
+                .is_some_and(|p| p.actor_id != entry.patch.author)
+            {
+                let msg = format!(
+                    "Patch '{}' principal.actor_id disagrees with patch.author",
+                    entry.patch.id
+                );
+                self.record_security_denial("invalid_signature", &entry.patch.author, &msg, Some(ns));
+                return Err(TenantError::Unauthorized(msg));
+            }
+            if entry.patch.co_signed && entry.patch.authorization.is_none() {
+                let msg = format!(
+                    "Patch '{}' sets co_signed without a LandingAuthorization envelope",
+                    entry.patch.id
+                );
+                self.record_security_denial("capability_escalation", &entry.patch.author, &msg, Some(ns));
+                return Err(TenantError::Forbidden(msg));
+            }
             let is_historical = idx < prev_audit_len;
             let principal_actor = entry
                 .patch
@@ -929,15 +1164,25 @@ impl TenantManager {
                 .as_ref()
                 .map(|p| p.delegated_by.as_str())
                 .filter(|s| !s.is_empty());
+            let cosigner_actor = entry
+                .patch
+                .authorization
+                .as_ref()
+                .and_then(|a| a.cosigner_id.as_deref());
             for crl_entry in &crl.entries {
-                let matches_author = crl_entry.actor_id.as_deref().is_some_and(|revoked| {
+                let matches_actor = crl_entry.actor_id.as_deref().is_some_and(|revoked| {
                     revoked == entry.patch.author.as_str()
                         || principal_actor == Some(revoked)
                         || principal_delegator == Some(revoked)
+                        || cosigner_actor == Some(revoked)
                 });
-                if !matches_author {
+                if !matches_actor {
                     continue;
                 }
+                let matched_id = crl_entry
+                    .actor_id
+                    .as_deref()
+                    .unwrap_or(entry.patch.author.as_str());
                 if is_historical {
                     let recorded_at = recorded_at_by_index
                         .get(&idx)
@@ -945,41 +1190,26 @@ impl TenantManager {
                         .unwrap_or(repo.created_at);
                     if crl_entry.excise_history {
                         let msg = format!(
-                            "Historical patch '{}' authored by excised actor '{}' requires excision",
-                            entry.patch.id, entry.patch.author
+                            "Historical patch '{}' involving excised actor '{}' requires excision",
+                            entry.patch.id, matched_id
                         );
-                        self.record_security_denial(
-                            "revoked_crl",
-                            &entry.patch.author,
-                            &msg,
-                            Some(ns),
-                        );
+                        self.record_security_denial("revoked_crl", matched_id, &msg, Some(ns));
                         return Err(TenantError::Unauthorized(msg));
                     }
                     if recorded_at > crl_entry.revoked_at {
                         let msg = format!(
-                            "Patch '{}' authored by '{}' was recorded after revocation at {}",
-                            entry.patch.id, entry.patch.author, crl_entry.revoked_at
+                            "Patch '{}' involving '{}' was recorded after revocation at {}",
+                            entry.patch.id, matched_id, crl_entry.revoked_at
                         );
-                        self.record_security_denial(
-                            "revoked_crl",
-                            &entry.patch.author,
-                            &msg,
-                            Some(ns),
-                        );
+                        self.record_security_denial("revoked_crl", matched_id, &msg, Some(ns));
                         return Err(TenantError::Unauthorized(msg));
                     }
                 } else if now >= crl_entry.revoked_at {
                     let msg = format!(
-                        "New patch '{}' authored by CRL-revoked actor '{}'",
-                        entry.patch.id, entry.patch.author
+                        "New patch '{}' signed or co-signed by CRL-revoked actor '{}'",
+                        entry.patch.id, matched_id
                     );
-                    self.record_security_denial(
-                        "revoked_crl",
-                        &entry.patch.author,
-                        &msg,
-                        Some(ns),
-                    );
+                    self.record_security_denial("revoked_crl", matched_id, &msg, Some(ns));
                     return Err(TenantError::Unauthorized(msg));
                 }
             }
@@ -989,9 +1219,37 @@ impl TenantManager {
                     entry.patch.id
                 )));
             }
-            let author_kp = key_registry.get(&entry.patch.author).ok_or_else(|| {
-                let msg = format!("missing public key for patch author '{}'", entry.patch.author);
-                self.record_security_denial("invalid_signature", &entry.patch.author, &msg, Some(ns.clone()));
+            let author_registry = if is_historical {
+                &historical_keys
+            } else {
+                if self.ca.has_issued_cert_for_actor(&entry.patch.author)
+                    && !verified_certs.contains_key(&entry.patch.author)
+                {
+                    let msg = format!(
+                        "Patch '{}' author '{}' is certificate-scoped and must present a valid certificate",
+                        entry.patch.id, entry.patch.author
+                    );
+                    self.record_security_denial(
+                        "capability_escalation",
+                        &entry.patch.author,
+                        &msg,
+                        Some(ns),
+                    );
+                    return Err(TenantError::Forbidden(msg));
+                }
+                &trusted_keys
+            };
+            let author_kp = author_registry.get(&entry.patch.author).ok_or_else(|| {
+                let msg = format!(
+                    "Untrusted patch author '{}': not enrolled in '{ns}' or backed by a valid CA certificate",
+                    entry.patch.author
+                );
+                self.record_security_denial(
+                    "invalid_signature",
+                    &entry.patch.author,
+                    &msg,
+                    Some(ns.clone()),
+                );
                 TenantError::Unauthorized(msg)
             })?;
             if !verify_patch_signature(&entry.patch, author_kp) {
@@ -1002,11 +1260,79 @@ impl TenantManager {
                 self.record_security_denial("invalid_signature", &entry.patch.author, &msg, Some(ns));
                 return Err(TenantError::Unauthorized(msg));
             }
+            if !is_historical {
+                let needs_cosign = entry.patch.co_signed
+                    || entry.patch.authorization.as_ref().is_some_and(|a| {
+                        a.cosigner_id.is_some() || a.cosignature.is_some()
+                    });
+                if needs_cosign {
+                    let auth = entry.patch.authorization.as_ref().ok_or_else(|| {
+                        let msg = format!(
+                            "Co-signed patch '{}' missing LandingAuthorization envelope",
+                            entry.patch.id
+                        );
+                        self.record_security_denial(
+                            "capability_escalation",
+                            &entry.patch.author,
+                            &msg,
+                            Some(ns.clone()),
+                        );
+                        TenantError::Forbidden(msg)
+                    })?;
+                    let cid = auth.cosigner_id.as_deref().ok_or_else(|| {
+                        let msg = format!(
+                            "Co-signed patch '{}' missing cosignerId",
+                            entry.patch.id
+                        );
+                        self.record_security_denial(
+                            "capability_escalation",
+                            &entry.patch.author,
+                            &msg,
+                            Some(ns.clone()),
+                        );
+                        TenantError::Forbidden(msg)
+                    })?;
+                    if self.ca.has_issued_cert_for_actor(cid) && !verified_certs.contains_key(cid) {
+                        let msg = format!(
+                            "Co-signer '{cid}' for patch '{}' is certificate-scoped and must present a valid certificate",
+                            entry.patch.id
+                        );
+                        self.record_security_denial(
+                            "capability_escalation",
+                            cid,
+                            &msg,
+                            Some(ns),
+                        );
+                        return Err(TenantError::Forbidden(msg));
+                    }
+                    let cosigner_kp = trusted_keys.get(cid).ok_or_else(|| {
+                        let msg = format!(
+                            "Untrusted co-signer '{cid}' on patch '{}': not enrolled in '{ns}' or backed by a valid CA certificate",
+                            entry.patch.id
+                        );
+                        self.record_security_denial(
+                            "invalid_signature",
+                            cid,
+                            &msg,
+                            Some(ns.clone()),
+                        );
+                        TenantError::Unauthorized(msg)
+                    })?;
+                    if !verify_landing_approval(auth, cosigner_kp) {
+                        let msg = format!(
+                            "Invalid ML-DSA-87 co-signature on patch '{}' by '{cid}'",
+                            entry.patch.id
+                        );
+                        self.record_security_denial("invalid_signature", cid, &msg, Some(ns));
+                        return Err(TenantError::Unauthorized(msg));
+                    }
+                }
+            }
             all_entries.push(entry);
         }
 
         let log_store = PatchLogStore::from_entries(std::path::PathBuf::new(), all_entries.clone());
-        let integrity = log_store.verify_integrity(Some(&key_registry));
+        let integrity = log_store.verify_integrity(Some(&historical_keys));
         if !integrity.ok {
             let msg = format!("audit log integrity failed: {}", integrity.errors.join("; "));
             self.record_security_denial("invalid_signature", &req.head.signer, &msg, Some(ns));
@@ -1017,7 +1343,7 @@ impl TenantManager {
         let latest_graph = self.hydrate_checkpoint_graph(&ns, &latest_cp)?;
 
         let mut replay_repo = KetRepo::new(genesis_graph.clone(), vec![]);
-        let mut iter = all_entries.iter();
+        let mut iter = all_entries.iter().enumerate();
         for index in 1..=latest_cp.frontier_index {
             let fid = format!("F{index}");
             let tips = req
@@ -1027,10 +1353,30 @@ impl TenantManager {
                 .filter(|t| !t.is_empty())
                 .ok_or_else(|| TenantError::BadRequest(format!("missing frontier tips for {fid}")))?;
             for pid in tips {
-                let entry = iter
+                let (entry_idx, entry) = iter
                     .next()
-                    .filter(|e| e.patch.id == *pid)
+                    .filter(|(_, e)| e.patch.id == *pid)
                     .ok_or_else(|| TenantError::BadRequest(format!("inconsistent frontier {fid}")))?;
+                if entry_idx >= prev_audit_len {
+                    if let Err(err) = authorize_hosted_synced_patch(
+                        &repo,
+                        &repo_policy,
+                        repo_require_approval,
+                        &allowed_envs,
+                        &allowed_modules,
+                        &verified_certs,
+                        &replay_repo.graph,
+                        &entry.patch,
+                    ) {
+                        self.record_security_denial(
+                            "capability_escalation",
+                            &entry.patch.author,
+                            &err,
+                            Some(ns),
+                        );
+                        return Err(TenantError::Forbidden(err));
+                    }
+                }
                 replay_repo.frontier_index = index - 1;
                 replay_repo
                     .replay_committed_patch(entry.patch.clone())
@@ -1038,7 +1384,9 @@ impl TenantManager {
             }
             replay_repo.frontier_tips.insert(fid, tips.clone());
         }
-        if iter.next().is_some() || replay_repo.graph.merkle_root_hex() != latest_graph.merkle_root_hex() {
+        if iter.next().is_some()
+            || replay_repo.graph.merkle_root_hex() != latest_graph.merkle_root_hex()
+        {
             return Err(TenantError::BadRequest(
                 "signed audit history does not reproduce pushed checkpoint Merkle root".into(),
             ));
@@ -1466,9 +1814,13 @@ impl TenantManager {
                 return Err(TenantError::Forbidden(msg));
             }
             let pk = repo
-                .inventory
-                .as_ref()
-                .and_then(|inv| inv.public_keys.get(&req.approver_id))
+                .enrolled_keys
+                .get(&req.approver_id)
+                .or_else(|| {
+                    repo.inventory
+                        .as_ref()
+                        .and_then(|inv| inv.public_keys.get(&req.approver_id))
+                })
                 .ok_or_else(|| {
                     TenantError::Unauthorized(format!(
                         "unknown approver '{}' in repo '{ns}'",
@@ -2403,6 +2755,264 @@ fn validate_sha384(hash: &str) -> Result<(), TenantError> {
 
 fn sha384_hex(data: &[u8]) -> String {
     hex::encode(Sha384::digest(data))
+}
+
+fn intersect_patterns(a: &[String], b: &[String]) -> Vec<String> {
+    if a.iter().any(|p| p == "*") {
+        return b.to_vec();
+    }
+    if b.iter().any(|p| p == "*") {
+        return a.to_vec();
+    }
+    a.iter()
+        .filter(|p| b.iter().any(|q| q == *p))
+        .cloned()
+        .collect()
+}
+
+fn intersect_policies(a: &CapabilityPolicy, b: &CapabilityPolicy) -> CapabilityPolicy {
+    let mut protected: BTreeSet<String> = a.protected_witnesses.iter().cloned().collect();
+    protected.extend(b.protected_witnesses.iter().cloned());
+    CapabilityPolicy {
+        allowed_nodes: intersect_patterns(&a.allowed_nodes, &b.allowed_nodes),
+        allow_new_network_effect: a.allow_new_network_effect && b.allow_new_network_effect,
+        allow_new_db_effect: a.allow_new_db_effect && b.allow_new_db_effect,
+        protected_witnesses: protected.into_iter().collect(),
+        allow_protected_witness_edits: a.allow_protected_witness_edits
+            && b.allow_protected_witness_edits,
+        can_approve_effects: a.can_approve_effects && b.can_approve_effects,
+        can_approve_protected_witnesses: a.can_approve_protected_witnesses
+            && b.can_approve_protected_witnesses,
+        can_approve_previews: a.can_approve_previews && b.can_approve_previews,
+        can_approve_envs: intersect_patterns(&a.can_approve_envs, &b.can_approve_envs),
+        can_issue_certs: a.can_issue_certs && b.can_issue_certs,
+        can_land_lens: a.can_land_lens && b.can_land_lens,
+        can_sync_remote: a.can_sync_remote && b.can_sync_remote,
+        can_excise_actors: a.can_excise_actors && b.can_excise_actors,
+        can_manage_policy: a.can_manage_policy && b.can_manage_policy,
+    }
+}
+
+fn policy_from_cert(cert: &ShortLivedCert) -> CapabilityPolicy {
+    if let Some(ref scope) = cert.scope {
+        CapabilityPolicy {
+            allowed_nodes: if cert.allowed_nodes.is_empty() {
+                vec!["*".to_string()]
+            } else {
+                cert.allowed_nodes.clone()
+            },
+            allow_new_network_effect: scope.allow_network_effects,
+            allow_new_db_effect: scope.allow_db_effects,
+            protected_witnesses: vec![],
+            allow_protected_witness_edits: scope.allow_protected_witness_edits,
+            can_approve_effects: scope.can_approve_effects,
+            can_approve_protected_witnesses: scope.can_approve_protected_witnesses,
+            can_approve_previews: scope.can_approve_previews,
+            can_approve_envs: scope.can_approve_envs.clone(),
+            can_issue_certs: scope.can_issue_certs,
+            can_land_lens: scope.can_land_lens,
+            can_sync_remote: scope.can_sync_remote,
+            can_excise_actors: scope.can_excise_actors,
+            can_manage_policy: false,
+        }
+    } else {
+        CapabilityPolicy {
+            allowed_nodes: if cert.allowed_nodes.is_empty() {
+                vec!["*".to_string()]
+            } else {
+                cert.allowed_nodes.clone()
+            },
+            ..CapabilityPolicy::default()
+        }
+    }
+}
+
+fn effective_sync_actor_policy(
+    repo_policy: &CapabilityPolicy,
+    enrolled_policy: Option<&CapabilityPolicy>,
+    cert: Option<&ShortLivedCert>,
+) -> CapabilityPolicy {
+    let mut pol = repo_policy.clone();
+    if let Some(enrolled) = enrolled_policy {
+        pol = intersect_policies(&pol, enrolled);
+    }
+    if let Some(c) = cert {
+        pol = intersect_policies(&pol, &policy_from_cert(c));
+    }
+    pol
+}
+
+fn touched_targets_in_graph(graph: &SemanticGraph, patch: &CausalPatch) -> Vec<String> {
+    let mut out = BTreeSet::new();
+    for op in &patch.mutates {
+        let target_id = op.target_node_id();
+        out.insert(target_id.to_string());
+        if let GraphOp::AddNode { node } = op {
+            if let Some(ref fp) = node.file_path {
+                out.insert(fp.clone());
+                out.insert(format!("suite:{fp}"));
+            }
+            if node.kind == NodeKind::Asset {
+                out.insert(node.name.clone());
+                out.insert(format!("suite:{}", node.name));
+            }
+        }
+        if let Some(node) = graph.get_node(target_id) {
+            if let Some(ref fp) = node.file_path {
+                out.insert(fp.clone());
+                out.insert(format!("suite:{fp}"));
+            }
+            if node.kind == NodeKind::Asset {
+                out.insert(node.name.clone());
+                out.insert(format!("suite:{}", node.name));
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
+fn modules_covered(graph: &SemanticGraph, allowed_modules: &[String], patch: &CausalPatch) -> bool {
+    let allowed = |module: &str| allows_pattern(allowed_modules, module);
+    for op in &patch.mutates {
+        let in_scope = match op {
+            GraphOp::AddNode { node } => allowed(&node.module),
+            _ => graph
+                .get_node(op.target_node_id())
+                .is_some_and(|node| allowed(&node.module)),
+        };
+        if !in_scope
+            || matches!(op, GraphOp::MoveNode { target_module, .. } if !allowed(target_module))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn authorize_hosted_synced_patch(
+    repo: &RepoRecord,
+    repo_policy: &CapabilityPolicy,
+    repo_require_approval: bool,
+    allowed_envs: &[String],
+    allowed_modules: &[String],
+    verified_certs: &BTreeMap<String, ShortLivedCert>,
+    graph: &SemanticGraph,
+    patch: &CausalPatch,
+) -> Result<(), String> {
+    let target_env = patch
+        .authorization
+        .as_ref()
+        .map_or("dev", |a| a.target_env.as_str());
+    if !allows_pattern(allowed_envs, target_env) {
+        return Err(format!(
+            "Patch '{}' targets environment '{target_env}' outside org/repo allowedEnvs",
+            patch.id
+        ));
+    }
+    if !modules_covered(graph, allowed_modules, patch) {
+        return Err(format!(
+            "Patch '{}' mutates module outside org/repo allowedModules",
+            patch.id
+        ));
+    }
+
+    let author_cert = verified_certs.get(&patch.author);
+    if let Some(scope) = author_cert.and_then(|c| c.scope.as_ref()) {
+        if !allows_pattern(&scope.allowed_envs, target_env) {
+            return Err(format!(
+                "Patch '{}' targets environment '{target_env}' outside author certificate scope",
+                patch.id
+            ));
+        }
+        if !modules_covered(graph, &scope.allowed_modules, patch) {
+            return Err(format!(
+                "Patch '{}' mutates module outside author certificate scope",
+                patch.id
+            ));
+        }
+    }
+
+    let author_policy = effective_sync_actor_policy(
+        repo_policy,
+        repo.enrolled_policies.get(&patch.author),
+        author_cert,
+    );
+    let author_requires_approval = repo_require_approval
+        || author_cert
+            .and_then(|c| c.scope.as_ref())
+            .is_some_and(|s| s.require_approval);
+    let env_requires_approval = repo
+        .env_state
+        .environments
+        .get(target_env)
+        .is_some_and(|e| e.require_approval);
+
+    if (author_requires_approval || env_requires_approval) && !patch.co_signed {
+        return Err(format!(
+            "Patch '{}' requires independent co-signer approval",
+            patch.id
+        ));
+    }
+
+    let touched = touched_targets_in_graph(graph, patch);
+    let decision = authorize_patch_with_context(&author_policy, patch, &[], &touched);
+    if decision != AuthDecision::Allowed {
+        return Err(format!(
+            "Capability policy rejected synced patch '{}': {decision:?}",
+            patch.id
+        ));
+    }
+
+    let needs_cosign = patch.co_signed
+        || patch
+            .authorization
+            .as_ref()
+            .is_some_and(|a| a.cosigner_id.is_some() || a.cosignature.is_some());
+    if needs_cosign {
+        let auth = patch.authorization.as_ref().ok_or_else(|| {
+            format!(
+                "Co-signed patch '{}' missing LandingAuthorization envelope",
+                patch.id
+            )
+        })?;
+        let cosigner_id = auth.cosigner_id.as_deref().ok_or_else(|| {
+            format!("Co-signed patch '{}' missing cosignerId", patch.id)
+        })?;
+        let cosigner_cert = verified_certs.get(cosigner_id);
+        if let Some(scope) = cosigner_cert.and_then(|c| c.scope.as_ref()) {
+            if !modules_covered(graph, &scope.allowed_modules, patch) {
+                return Err(format!(
+                    "Co-signer '{cosigner_id}' certificate module scope does not cover patch '{}'",
+                    patch.id
+                ));
+            }
+            if !allows_pattern(&scope.allowed_envs, target_env) {
+                return Err(format!(
+                    "Co-signer '{cosigner_id}' certificate env scope does not cover '{target_env}' for patch '{}'",
+                    patch.id
+                ));
+            }
+        }
+        let cosigner_policy = effective_sync_actor_policy(
+            repo_policy,
+            repo.enrolled_policies.get(cosigner_id),
+            cosigner_cert,
+        );
+        authorize_cosigner_with_context(
+            &author_policy,
+            author_requires_approval,
+            cosigner_id,
+            &cosigner_policy,
+            patch,
+            target_env,
+            env_requires_approval,
+            &[],
+            &touched,
+        )?;
+    }
+
+    Ok(())
 }
 
 fn unix_now() -> u64 {

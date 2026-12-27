@@ -3,7 +3,9 @@ use crate::FrontierCheckpoint;
 use ket_core::{
     apply_patch_set, CausalPatch, EnvironmentManager, GraphOp, SemanticGraph,
 };
-use ket_crypto::{canonical_preview_approval_payload, verify_patch_signature};
+use ket_crypto::{
+    canonical_preview_approval_payload, verify_landing_approval, verify_patch_signature,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn check(
@@ -18,6 +20,12 @@ pub(super) fn check(
     let mut committed = BTreeSet::new();
     for entry in &log.entries {
         let patch = &entry.patch;
+        if patch.co_signed && patch.authorization.is_none() {
+            return Err(format!(
+                "Co-signed patch {} missing LandingAuthorization envelope",
+                patch.id
+            ));
+        }
         if let Some(ref auth) = patch.authorization {
             if auth.version != 1 || auth.workspace_id != expected_workspace_id {
                 return Err(format!(
@@ -134,6 +142,26 @@ fn verify_catalog_patch(patch: &CausalPatch, keys: &KeyRegistry) -> Result<()> {
             .is_some_and(|key| verify_patch_signature(patch, key))
     {
         return Err(format!("Invalid catalog signature for {}", patch.id));
+    }
+    let needs_cosign = patch.co_signed
+        || patch
+            .authorization
+            .as_ref()
+            .is_some_and(|a| a.cosigner_id.is_some() || a.cosignature.is_some());
+    if needs_cosign {
+        let valid_cosign = patch.authorization.as_ref().is_some_and(|auth| {
+            auth.cosigner_id
+                .as_deref()
+                .filter(|id| *id != actor.as_str())
+                .and_then(|id| keys.get(id))
+                .is_some_and(|cosigner| verify_landing_approval(auth, cosigner))
+        });
+        if !valid_cosign {
+            return Err(format!(
+                "Invalid catalog landing authorization co-signature for {}",
+                patch.id
+            ));
+        }
     }
     Ok(())
 }

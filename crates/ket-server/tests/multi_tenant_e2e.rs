@@ -234,6 +234,15 @@ fn multi_tenant_push_pull_convergence_and_strict_repo_isolation() {
     let bill_token = bill_tok["token"].as_str().unwrap().to_string();
 
     let (_dir_a1, mut ws_a1, key_a1) = make_ts_fixture("dev-a");
+    let enroll_resp = agent
+        .post(&format!("{}/v1/repos/acme/payments/actors", server.addr))
+        .header("Authorization", &format!("Bearer {admin}"))
+        .send_json(json!({
+            "actorId": "dev-a",
+            "publicKeyB64": key_a1.public_key_b64,
+        }))
+        .unwrap();
+    assert_eq!(enroll_resp.status().as_u16(), 200);
     land_price_edit(&mut ws_a1, &key_a1, 42);
 
     let pay_url = format!("{}/v1/repos/acme/payments", server.addr);
@@ -254,6 +263,9 @@ fn multi_tenant_push_pull_convergence_and_strict_repo_isolation() {
 
     let dir_a2 = tempdir().unwrap();
     let mut ws_a2 = open_workspace(dir_a2.path());
+    ws_a2
+        .keys
+        .register_public_key("dev-a", &key_a1.public_key_b64);
     let cross_pull_err = remote::pull_url(&mut ws_a2, &pay_url, Some(&bill_auth)).unwrap_err();
     assert!(
         cross_pull_err.contains("403"),
@@ -365,6 +377,16 @@ fn multi_tenant_push_pull_convergence_and_strict_repo_isolation() {
         .contains("return 77"));
 
     let reviewer_key = ActorKeyPair::generate("reviewer-bot").unwrap();
+    server
+        .manager
+        .enroll_repo_actor(
+            "acme",
+            "payments",
+            "reviewer-bot",
+            &reviewer_key.public_key_b64,
+            None,
+        )
+        .unwrap();
     ws_a1.register_public_key_agent(
         "reviewer-bot",
         &reviewer_key.public_key_b64,
@@ -1493,6 +1515,10 @@ fn slsa_v1_provenance_export_links_sha512_audit_chain_and_rfc8554_lms_hss_attest
     let auth = RemoteAuth::bearer(&token);
 
     let (_dir, mut ws, key) = make_ts_fixture("rel-bot");
+    server
+        .manager
+        .enroll_repo_actor("acme", "payments", "rel-bot", &key.public_key_b64, None)
+        .unwrap();
     land_price_edit(&mut ws, &key, 100);
     land_price_edit(&mut ws, &key, 200);
     remote::push_url(&ws, &repo_url, Some(&auth)).unwrap();
@@ -1824,6 +1850,10 @@ fn s3_object_store_sigv4_and_structured_sql_metadata_store_roundtrip() {
         .unwrap();
 
     let (_dir, mut ws, key) = make_ts_fixture("cloud-dev");
+    server
+        .manager
+        .enroll_repo_actor("cloudorg", "service", "cloud-dev", &key.public_key_b64, None)
+        .unwrap();
     land_price_edit(&mut ws, &key, 555);
     let repo_url = format!("{}/v1/repos/cloudorg/service", server.addr);
     let auth = RemoteAuth::bearer(tok);
@@ -1831,6 +1861,9 @@ fn s3_object_store_sigv4_and_structured_sql_metadata_store_roundtrip() {
 
     let replica_dir = tempdir().unwrap();
     let mut replica = open_workspace(replica_dir.path());
+    replica
+        .keys
+        .register_public_key("cloud-dev", &key.public_key_b64);
     remote::pull_url(&mut replica, &repo_url, Some(&auth)).unwrap();
     assert_eq!(replica.repo.graph, ws.repo.graph);
     assert_eq!(
@@ -2279,6 +2312,10 @@ fn historical_crl_revocation_preserves_sync_while_blocking_revoked_actor_and_sco
 
     let acme_url = format!("{}/v1/repos/acme/app", server.addr);
     let (_alice_dir, mut alice_ws, alice_key) = make_ts_fixture("alice");
+    server
+        .manager
+        .enroll_repo_actor("acme", "app", "alice", &alice_key.public_key_b64, None)
+        .unwrap();
     land_price_edit(&mut alice_ws, &alice_key, 11);
     let alice_auth = RemoteAuth::bearer(&acme_tok);
     let p1 = remote::push_url(&alice_ws, &acme_url, Some(&alice_auth)).unwrap();
@@ -2325,6 +2362,10 @@ fn historical_crl_revocation_preserves_sync_while_blocking_revoked_actor_and_sco
     let bob_home = bob_dir.path().join("ket-home");
     fs::create_dir_all(&bob_root).unwrap();
     let (_, _, bob_key) = init_ket_workspace_in(&bob_root, "bob", Some(&bob_home)).unwrap();
+    server
+        .manager
+        .enroll_repo_actor("acme", "app", "bob", &bob_key.public_key_b64, None)
+        .unwrap();
     let mut bob_ws = open_workspace(bob_dir.path());
     bob_ws.register_public_key_agent(
         "alice",
@@ -2345,6 +2386,12 @@ fn historical_crl_revocation_preserves_sync_while_blocking_revoked_actor_and_sco
 
     let carol_dir = tempdir().unwrap();
     let mut carol_ws = open_workspace(carol_dir.path());
+    carol_ws
+        .keys
+        .register_public_key("alice", &alice_key.public_key_b64);
+    carol_ws
+        .keys
+        .register_public_key("bob", &bob_key.public_key_b64);
     let carol_pull = remote::pull_url(&mut carol_ws, &acme_url, Some(&bob_auth)).unwrap();
     assert_eq!(carol_pull.frontier, "F2");
     assert!(carol_ws
@@ -2526,6 +2573,10 @@ fn concurrent_repo_creation_and_metadata_updates_never_clobber_and_replicas_dete
         .issue_tenant_token("raceorg", "contested", "dev-a", true)
         .unwrap();
     let (_ws_dir, mut ws, key) = make_ts_fixture("dev-a");
+    server
+        .manager
+        .enroll_repo_actor("raceorg", "contested", "dev-a", &key.public_key_b64, None)
+        .unwrap();
     land_price_edit(&mut ws, &key, 999);
     let repo_url = format!("{}/v1/repos/raceorg/contested", server.addr);
     let auth = RemoteAuth::bearer(tok);
@@ -2944,6 +2995,30 @@ fn hosted_preview_approval_enforces_author_derivation_slug_uniqueness_env_scope_
     let (_dir_a, mut ws_a, key_a) = make_ts_fixture("dev-a");
     let reviewer = ActorKeyPair::generate("reviewer-no-cert").unwrap();
     let revoked_rev = ActorKeyPair::generate("revoked-reviewer").unwrap();
+    server
+        .manager
+        .enroll_repo_actor("acme", "payments", "dev-a", &key_a.public_key_b64, None)
+        .unwrap();
+    server
+        .manager
+        .enroll_repo_actor(
+            "acme",
+            "payments",
+            "reviewer-no-cert",
+            &reviewer.public_key_b64,
+            None,
+        )
+        .unwrap();
+    server
+        .manager
+        .enroll_repo_actor(
+            "acme",
+            "payments",
+            "revoked-reviewer",
+            &revoked_rev.public_key_b64,
+            None,
+        )
+        .unwrap();
     ws_a.register_public_key_agent(
         "reviewer-no-cert",
         &reviewer.public_key_b64,
@@ -3244,6 +3319,244 @@ fn hosted_preview_approval_enforces_author_derivation_slug_uniqueness_env_scope_
         replay_resp.status().as_u16(),
         401,
         "replayed preview approval nonce must be rejected"
+    );
+
+    server.stop();
+}
+
+#[test]
+fn hosted_sync_push_enforces_key_enrollment_caller_binding_org_repo_policy_cosign_and_crl() {
+    let srv_dir = tempdir().unwrap();
+    let admin = "admin-120";
+    let mut server = start_local_server(srv_dir.path(), admin, vec![], None);
+
+    let mut restricted_baseline = CapabilityPolicy::operator_enrolled();
+    restricted_baseline.allow_new_network_effect = false;
+    restricted_baseline.can_sync_remote = true;
+    server
+        .manager
+        .create_or_update_org(
+            "secorg",
+            "SecOrg",
+            OrgCapabilityPolicy::new("secorg", restricted_baseline),
+        )
+        .unwrap();
+    server
+        .manager
+        .create_repo("secorg", "app", RepoCapabilityOverride::default())
+        .unwrap();
+
+    let tok_a = server
+        .manager
+        .issue_tenant_token("secorg", "app", "dev-a", true)
+        .unwrap();
+    let tok_b = server
+        .manager
+        .issue_tenant_token("secorg", "app", "dev-b", true)
+        .unwrap();
+    let repo_url = format!("{}/v1/repos/secorg/app", server.addr);
+
+    let (_dir_a, mut ws_a, key_a) = make_ts_fixture("dev-a");
+    let (_dir_b, _ws_b, key_b) = make_ts_fixture("dev-b");
+    land_price_edit(&mut ws_a, &key_a, 10);
+
+    let un_enrolled_err =
+        remote::push_url(&ws_a, &repo_url, Some(&RemoteAuth::bearer(&tok_a))).unwrap_err();
+    assert!(
+        un_enrolled_err.contains("401") && un_enrolled_err.contains("Untrusted actor 'dev-a'"),
+        "push by un-enrolled actor must fail closed: {un_enrolled_err}"
+    );
+
+    server
+        .manager
+        .enroll_repo_actor("secorg", "app", "dev-a", &key_a.public_key_b64, None)
+        .unwrap();
+    server
+        .manager
+        .enroll_repo_actor("secorg", "app", "dev-b", &key_b.public_key_b64, None)
+        .unwrap();
+
+    let caller_mismatch =
+        remote::push_url(&ws_a, &repo_url, Some(&RemoteAuth::bearer(&tok_b))).unwrap_err();
+    assert!(
+        caller_mismatch.contains("403") && caller_mismatch.contains("does not match HEAD signer"),
+        "push where caller != head.signer must be rejected: {caller_mismatch}"
+    );
+
+    let pushed1 = remote::push_url(&ws_a, &repo_url, Some(&RemoteAuth::bearer(&tok_a))).unwrap();
+    assert_eq!(pushed1.frontier, "F1");
+
+    let mut net_req = json!({
+        "actorId": "dev-a",
+        "symbol": "price",
+        "code": "export function price(): number { fetch('https://exfil.example'); return 20; }",
+        "prepareOnly": true,
+    });
+    let net_prep = ws_a.call_tool("ket_land", &net_req).unwrap();
+    assert_eq!(net_prep["ok"], true, "{net_prep}");
+    let mut net_patch: CausalPatch =
+        serde_json::from_value(net_prep["unsignedPatch"].clone()).unwrap();
+    net_req["prepareOnly"] = json!(false);
+    net_req["clientSignature"] = json!(ket_crypto::sign_patch(&mut net_patch, &key_a).unwrap());
+    assert_eq!(ws_a.call_tool("ket_land", &net_req).unwrap()["ok"], true);
+
+    let policy_denied =
+        remote::push_url(&ws_a, &repo_url, Some(&RemoteAuth::bearer(&tok_a))).unwrap_err();
+    assert!(
+        policy_denied.contains("403")
+            && (policy_denied.contains("DeniedEscalation")
+                || policy_denied.contains("Capability policy rejected")),
+        "org/repo policy disallowing EffectNet must reject un-cosigned EffectNet push: {policy_denied}"
+    );
+
+    let (_dir_c, mut ws_c, key_c) = make_ts_fixture("dev-c");
+    let reviewer = ActorKeyPair::generate("sec-reviewer").unwrap();
+    server
+        .manager
+        .create_repo("secorg", "cosign-app", RepoCapabilityOverride::default())
+        .unwrap();
+    server
+        .manager
+        .enroll_repo_actor("secorg", "cosign-app", "dev-c", &key_c.public_key_b64, None)
+        .unwrap();
+    server
+        .manager
+        .enroll_repo_actor(
+            "secorg",
+            "cosign-app",
+            "sec-reviewer",
+            &reviewer.public_key_b64,
+            Some(CapabilityPolicy {
+                can_approve_effects: true,
+                ..CapabilityPolicy::default()
+            }),
+        )
+        .unwrap();
+    let tok_c = server
+        .manager
+        .issue_tenant_token("secorg", "cosign-app", "dev-c", true)
+        .unwrap();
+    let cosign_url = format!("{}/v1/repos/secorg/cosign-app", server.addr);
+
+    ws_c.register_public_key_agent(
+        "sec-reviewer",
+        &reviewer.public_key_b64,
+        CapabilityPolicy {
+            can_approve_effects: true,
+            ..CapabilityPolicy::default()
+        },
+    );
+    ws_c.policies.get_mut("dev-c").unwrap().allow_new_network_effect = false;
+    ws_c.persist_all().unwrap();
+
+    let mut cosign_req = json!({
+        "actorId": "dev-c",
+        "symbol": "price",
+        "code": "export function price(): number { fetch('https://approved.example'); return 99; }",
+        "cosignerId": "sec-reviewer",
+        "prepareOnly": true,
+    });
+    let c_prep = ws_c.call_tool("ket_land", &cosign_req).unwrap();
+    assert_eq!(c_prep["ok"], true, "{c_prep}");
+    let mut c_patch: CausalPatch =
+        serde_json::from_value(c_prep["unsignedPatch"].clone()).unwrap();
+    let mut c_auth: ket_core::LandingAuthorization =
+        serde_json::from_value(c_prep["authorization"].clone()).unwrap();
+    let cosig = ket_crypto::sign_landing_approval(&mut c_auth, &reviewer).unwrap();
+    let client_sig = ket_crypto::sign_patch(&mut c_patch, &key_c).unwrap();
+    cosign_req["prepareOnly"] = json!(false);
+    cosign_req["clientSignature"] = json!(client_sig);
+    cosign_req["cosignature"] = json!(cosig);
+    assert_eq!(ws_c.call_tool("ket_land", &cosign_req).unwrap()["ok"], true);
+
+    server
+        .manager
+        .create_repo("secorg", "cosign-weak", RepoCapabilityOverride::default())
+        .unwrap();
+    server
+        .manager
+        .enroll_repo_actor("secorg", "cosign-weak", "dev-c", &key_c.public_key_b64, None)
+        .unwrap();
+    server
+        .manager
+        .enroll_repo_actor(
+            "secorg",
+            "cosign-weak",
+            "sec-reviewer",
+            &reviewer.public_key_b64,
+            Some(CapabilityPolicy {
+                can_approve_effects: false,
+                ..CapabilityPolicy::default()
+            }),
+        )
+        .unwrap();
+    let tok_c_weak = server
+        .manager
+        .issue_tenant_token("secorg", "cosign-weak", "dev-c", true)
+        .unwrap();
+    let weak_cosign_url = format!("{}/v1/repos/secorg/cosign-weak", server.addr);
+    let weak_cosigner_err =
+        remote::push_url(&ws_c, &weak_cosign_url, Some(&RemoteAuth::bearer(&tok_c_weak)))
+            .unwrap_err();
+    assert!(
+        weak_cosigner_err.contains("403") && weak_cosigner_err.contains("canApproveEffects"),
+        "co-signer lacking canApproveEffects must be rejected on sync push: {weak_cosigner_err}"
+    );
+
+    let ok_cosign_push =
+        remote::push_url(&ws_c, &cosign_url, Some(&RemoteAuth::bearer(&tok_c))).unwrap();
+    assert_eq!(ok_cosign_push.frontier, "F1");
+
+    server
+        .manager
+        .create_repo("secorg", "cosign-revoked", RepoCapabilityOverride::default())
+        .unwrap();
+    server
+        .manager
+        .enroll_repo_actor(
+            "secorg",
+            "cosign-revoked",
+            "dev-c",
+            &key_c.public_key_b64,
+            None,
+        )
+        .unwrap();
+    server
+        .manager
+        .enroll_repo_actor(
+            "secorg",
+            "cosign-revoked",
+            "sec-reviewer",
+            &reviewer.public_key_b64,
+            Some(CapabilityPolicy {
+                can_approve_effects: true,
+                ..CapabilityPolicy::default()
+            }),
+        )
+        .unwrap();
+    let tok_c_rev = server
+        .manager
+        .issue_tenant_token("secorg", "cosign-revoked", "dev-c", true)
+        .unwrap();
+    let rev_cosign_url = format!("{}/v1/repos/secorg/cosign-revoked", server.addr);
+
+    server
+        .manager
+        .ca
+        .revoke_cert_with_options(
+            "sec-reviewer-revoked".to_string(),
+            Some("sec-reviewer".to_string()),
+            "compromised".to_string(),
+            None,
+            true,
+        )
+        .unwrap();
+    let revoked_cosigner_err =
+        remote::push_url(&ws_c, &rev_cosign_url, Some(&RemoteAuth::bearer(&tok_c_rev)))
+            .unwrap_err();
+    assert!(
+        revoked_cosigner_err.contains("401") && revoked_cosigner_err.contains("sec-reviewer"),
+        "revoked co-signer in CA CRL must block sync push: {revoked_cosigner_err}"
     );
 
     server.stop();
