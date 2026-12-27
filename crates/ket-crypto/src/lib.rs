@@ -1061,9 +1061,14 @@ pub fn verify_cert_attenuation(
         if child_scope.can_excise_actors && !issuer_policy.can_excise_actors {
             return Err("Child certificate cannot grant canExciseActors beyond issuer policy".to_string());
         }
-        if issuer_requires_approval && !child_scope.require_approval {
-            return Err("Approval-gated issuer cannot mint an ungated child certificate".to_string());
-        }
+    }
+    if issuer_requires_approval
+        && !child_cert
+            .scope
+            .as_ref()
+            .is_some_and(|child_scope| child_scope.require_approval)
+    {
+        return Err("Approval-gated issuer cannot mint an ungated child certificate".to_string());
     }
 
     if let Some(parent) = issuer_cert {

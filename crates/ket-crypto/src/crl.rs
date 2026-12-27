@@ -128,6 +128,12 @@ pub fn verify_crl_offline_at(
             crl.sequence, crl.issuer_id
         ));
     }
+    if now < crl.issued_at {
+        return Err(format!(
+            "CRL sequence {} from '{}' not yet valid until {} (now={})",
+            crl.sequence, crl.issuer_id, crl.issued_at, now
+        ));
+    }
     if now > crl.next_update {
         return Err(format!(
             "CRL sequence {} from '{}' expired at {} (now={})",
@@ -176,7 +182,7 @@ fn check_cert_against_crls(
     let mut revoked = Vec::new();
     let latest = latest_trusted_crls(trusted_cas, crls);
     for crl in latest.values() {
-        if crl.next_update < crl.issued_at || now > crl.next_update {
+        if crl.next_update < crl.issued_at || now < crl.issued_at || now > crl.next_update {
             return Err(CertDecision::DeniedStaleCrl {
                 issuer_id: crl.issuer_id.clone(),
                 now,

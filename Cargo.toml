@@ -85,6 +85,8 @@ ket-lang = { path = "crates/ket-lang" }
 ket-daemon = { path = "crates/ket-daemon" }
 ket-lsp = { path = "crates/ket-lsp" }
 ket-server = { path = "crates/ket-server" }
+proptest = "1"
+stateright = "0.31"
 
 # Tuned for fast incremental iteration:
 # - Workspace crates compile unoptimized with incremental compilation & minimal line-table debuginfo
