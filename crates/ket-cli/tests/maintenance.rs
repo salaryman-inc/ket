@@ -307,9 +307,9 @@ fn persistence_doctor_reports_missing_tools_busy_lock_and_stale_daemon_without_s
     assert!(report.contains("chmod 600"));
     assert!(!report.contains("never-display"));
 
-    for sub in ["check", "land", "serve", "serve-http"] {
+    for sub in ["check", "land", "serve", "daemon start"] {
         let help = Command::new(env!("CARGO_BIN_EXE_ket"))
-            .args([sub, "--help"])
+            .args(sub.split_whitespace()).arg("--help")
             .output()
             .unwrap();
         assert!(help.status.success(), "{sub} --help failed");

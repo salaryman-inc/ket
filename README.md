@@ -70,19 +70,48 @@ cargo build --release --locked -p ket-cli
 ### Onboarding guides
 
 - [Quickstart on an Existing Git Repo](docs/quickstart-existing-repo.md) — adopt `ket` on an existing repo in under 5 minutes
-- [Connecting Coding Agents](docs/connecting-coding-agents.md) — configure Claude Code, Cursor, and Codex via MCP (`ket serve-http` + `ket agent-proxy`) and attenuated capability delegation
+- [Connecting Coding Agents](docs/connecting-coding-agents.md) — configure Claude Code, Cursor, and Codex via MCP (`ket daemon start` + `ket agent-proxy`) and attenuated capability delegation
 - [Security & Capability Policy Playbook](docs/security-capability-policy-guide.md) — `.ket/config.json`, separation of duties (`approver != author`), OS witness sandboxing, excision, and release verification
 
 ### Explore a repository (TypeScript, Rust, Svelte, or Python)
 
 ```sh
 ./target/release/ket ingest sample-app/src
-./target/release/ket serve-http sample-app/src --port 4173
+./target/release/ket daemon start sample-app/src --port 4173
 ```
 
 `ket ingest` automatically detects the languages in the directory (TypeScript/TSX via `oxc_parser`, Rust, Svelte SFC, Python, plus cross-language Tauri `#[tauri::command]` ↔ `invoke()` edges) and lazily loads only the adapters needed.
 
-`ket serve-http` starts the shared multi-agent daemon on loopback at `http://127.0.0.1:4173`. Press Ctrl+C to stop it. Use `--port 0` to select an available port or `--store <root>` to use a separate store.
+The example pins port 4173. By default, `ket daemon start` detaches and chooses an available loopback port. Use `--foreground` to stay in the terminal and stop with Ctrl+C. Use `--store <root>` for a separate store.
+
+### Manage the workspace daemon and origin
+
+In an initialized workspace, `ket land`, `ket sync`, `ket watch`, `ket lens spawn`, `ket lsp` and `ket agent-proxy` discover or start one daemon per store. From the workspace or a bound lens, use these commands.
+
+```sh
+ket daemon status
+ket daemon ui
+ket daemon logs
+ket daemon stop
+ket daemon start --profile agent --idle-timeout-secs 900
+```
+
+`ui` starts the daemon if needed and prints a private URL with the bearer token in its fragment. Keep the link out of logs and chat. `logs` prints the latest background session from `.ket/daemon.log`. Background daemons exit after 20 idle minutes. Active requests and SSE streams, including MCP and LSP streams, keep them alive. Set `KET_DAEMON_IDLE_TIMEOUT_SECS` for automatic starts. Use `--idle-timeout-secs 0` or `--foreground` to disable idle shutdown.
+
+```sh
+ket remote add origin https://ket.example.com/v1/repos/acme/app
+ket remote add backup ../shared-store
+ket remote list
+ket sync
+ket sync --remote backup
+ket sync --local
+ket remote set-url origin https://ket.example.com/v1/repos/acme/renamed
+ket remote remove backup
+```
+
+Remote URLs live in the authenticated `.ket/config.json` under `remotes.origin.url` or the chosen name. Filesystem paths become absolute. Use HTTPS or loopback HTTP and keep credentials out of URLs. Supply `KET_REMOTE_TOKEN` or `KET_REMOTE_CERT` and `KET_REMOTE_KEY` (optionally `KET_REMOTE_CERT_CHAIN`) through the environment. Restart the daemon after changing origin or its credentials.
+
+With a hosted origin, the daemon subscribes to the repository’s `/events` stream at startup. Use `ket daemon start --offline` to skip the subscription. The daemon publishes `upstream.frontier` notifications on local `/events` and exposes the latest notice in `/api/snapshot`. Notifications leave files and lens bases untouched. Run `ket sync` to pull, reconcile and push to origin, preserving local edits. With no origin, bare `ket sync` updates only the local lens. `ket sync --local` and explicit source/lens paths retain that local behavior. An explicit remote URL or `--remote` overrides origin.
 
 ### Connect to the HTTP daemon
 
@@ -179,7 +208,7 @@ Sync updates clean symbols in a locally edited file and leaves overlapping edits
 
 `ket watch` reports local saves and incoming Frontiers once per second. Add `--sync` to apply incoming changes automatically, `--interval-ms 2000` to change the polling interval, or `--once` for a single check. Watching never lands your edits.
 
-For live inline IDE awareness in **VS Code, Cursor, or any LSP editor**, run `ket lsp` (or the standalone `ket-lsp` binary) alongside `ket serve-http`. `ket-lsp` auto-discovers `.ket/daemon.json`, subscribes to `/events` over SSE for zero-polling push diagnostics (`textDocument/publishDiagnostics`) on active superpositions and causal/contract conflicts, provides `NodeId` + Frontier + provenance on hover, emits one-click `Open Superposition Diff` / `ket resolve` CodeLenses and CodeActions, and pushes `ket/status` updates (`Ket: F<n> | <k> conflicts`) for the status bar. See [editors/vscode/README.md](editors/vscode/README.md) for the VS Code / Cursor extension.
+For live inline IDE awareness in **VS Code, Cursor, or any LSP editor**, run `ket lsp` to start or reuse the local daemon, or use the standalone `ket-lsp` binary with a running daemon. `ket-lsp` auto-discovers `.ket/daemon.json`, subscribes to `/events` over SSE for zero-polling push diagnostics (`textDocument/publishDiagnostics`) on active superpositions and causal/contract conflicts, provides `NodeId` + Frontier + provenance on hover, emits one-click `Open Superposition Diff` / `ket resolve` CodeLenses and CodeActions, and pushes `ket/status` updates (`Ket: F<n> | <k> conflicts`) for the status bar. See [editors/vscode/README.md](editors/vscode/README.md) for the VS Code / Cursor extension.
 
 ### Format projected files
 
@@ -226,7 +255,7 @@ Project commands are disabled by default. After `ket init`, add a `tests` object
 
 For Jest use `"jest": ["node", "node_modules/jest/bin/jest.js", "--runInBand", "--runTestsByPath"]` in place of Vitest. Ket appends one selected file path or Cargo test filter to each runner invocation. Use Cargo's normal test output so Ket can confirm a test ran. Probe commands receive no extra arguments. The timeout defaults to 60 seconds per invocation and is bounded to 1 to 3600 seconds.
 
-**Only trust reviewed projects, commands and contributors.** Set `KET_TRUST_PROJECT_RUNNERS=1` in the process running `ket check .`, `ket land`, `ket serve` or `ket serve-http`. Configured commands require this separate opt-in. Both inline witnesses and project runners execute inside Ket's OS-level sandbox (`bwrap`/`unshare` + `prlimit` on Linux, Seatbelt `sandbox-exec` + `ulimit` on macOS, Win32 AppContainer + Job Objects on Windows) with a scrubbed environment, memory/process/CPU caps, wall-clock timeout, filesystem containment to the scratch verification directory, and outbound network denied by default unless `EffectNet` is explicitly authorized by capability policy or an independent co-signer. If host OS sandbox primitives are unavailable (for example, inside a container without unprivileged user namespaces), Ket fails closed unless you explicitly opt in via `--unsafe-unsandboxed-witnesses` or `KET_UNSAFE_UNSANDBOXED_WITNESSES=1`. Run `ket doctor` to inspect live sandbox primitive availability. Install dependencies first and use an absolute interpreter path if the required Python environment is outside `PATH`.
+**Only trust reviewed projects, commands and contributors.** Set `KET_TRUST_PROJECT_RUNNERS=1` in the process running `ket check .`, `ket land`, `ket serve` or `ket daemon start`. Configured commands require this separate opt-in. Both inline witnesses and project runners execute inside Ket's OS-level sandbox (`bwrap`/`unshare` + `prlimit` on Linux, Seatbelt `sandbox-exec` + `ulimit` on macOS, Win32 AppContainer + Job Objects on Windows) with a scrubbed environment, memory/process/CPU caps, wall-clock timeout, filesystem containment to the scratch verification directory, and outbound network denied by default unless `EffectNet` is explicitly authorized by capability policy or an independent co-signer. If host OS sandbox primitives are unavailable (for example, inside a container without unprivileged user namespaces), Ket fails closed unless you explicitly opt in via `--unsafe-unsandboxed-witnesses` or `KET_UNSAFE_UNSANDBOXED_WITNESSES=1`. Run `ket doctor` to inspect live sandbox primitive availability. Install dependencies first and use an absolute interpreter path if the required Python environment is outside `PATH`.
 
 - `ket check .` in an initialized workspace compares local files with the stored frontier. `ket_check` and signed landings check the candidate. Ket runs only affected suites. With runners enabled, `ket land` groups file edits into one signed candidate so a new test can accompany its fix.
 - `redToGreen` requires each new inline witness and each new or changed test case to fail against the base and pass on the candidate. Ket transplants the changed test file onto the base and collects per-case machine-readable reports from Vitest (`--reporter=json --outputFile`), Jest (`--json --outputFile`), and pytest (`--junitxml`), using stable case IDs while retaining file-level selection when `redToGreen` is disabled. Setup errors, skipped cases, collection failures, missing reports, missing commands and timeouts fail verification.
@@ -271,7 +300,7 @@ Ket syncs sibling temporary files before replacing state and syncs parent direct
 
 ## Working with ket
 
-- **Connect an agent.** Use `ket serve <src-dir> --profile agent` over stdio or connect to `ket serve-http` at `/mcp` with Streamable HTTP. [The agent guide](AGENTS-MCP.md) covers resource subscriptions, local signing with `ket agent-proxy`, and the Rust and TypeScript clients. The agent profile lists `ket_explore`, `ket_read`, `ket_check`, `ket_land`, and `ket_resolve`.
+- **Connect an agent.** Use `ket serve <src-dir> --profile agent` over stdio or connect to the daemon at `/mcp` with Streamable HTTP. [The agent guide](AGENTS-MCP.md) covers resource subscriptions, local signing with `ket agent-proxy`, and the Rust and TypeScript clients. The agent profile lists `ket_explore`, `ket_read`, `ket_check`, `ket_land`, and `ket_resolve`.
 - **Polyglot & Tauri-aware.** ket unifies TypeScript/TSX (Next.js App Router directives, `tsconfig.json` paths, opaque assets), Rust (`#[tauri::command]` + `rustc` witness runner), Svelte SFC (lossless markup & `<style>` CST), and Python into one semantic graph — catching cross-language Rust ↔ Svelte IPC breaks before `cargo tauri build`.
 - **Review changes together.** Auto-rebasing Proposals (`proposal:<slug>`) request integration into a destination Track, refresh automatically when that Track advances, emit vendor-neutral lifecycle webhooks (`--webhook-url`) and versioned `KetEvent` SSE updates (`proposal.*`, including `proposal.integrated`), and integrate cleanly once approved and verified.
 - **Manage access.** [Keys and certificates](ACCESS.md) covers user-scoped private keys, actor enrollment, short-lived agent certificates, revocation and policy gates.

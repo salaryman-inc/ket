@@ -515,6 +515,7 @@ fn spawn(args: SpawnArgs) -> Result<(), String> {
         return Err("Workspace is not initialized. Run 'ket init' first".into());
     }
 
+    crate::daemon::ensure(&src_dir, &ws.store_root)?;
     let abs_dir = absolutize(&args.dir)?;
     let canon_source = ws
         .source_dir

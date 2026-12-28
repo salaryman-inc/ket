@@ -13,8 +13,9 @@ use std::time::Duration;
 
 #[derive(clap::Args)]
 pub(super) struct Options {
+    /// Explicit loopback origin. Omit to discover or start the workspace daemon.
     #[arg(long)]
-    daemon: String,
+    daemon: Option<String>,
     #[arg(long)]
     cert: PathBuf,
     #[arg(long)]
@@ -238,8 +239,14 @@ impl Options {
     }
 
     pub(super) fn run(self) -> Result<(), String> {
-        let origin = self.daemon.trim_end_matches('/').trim_end_matches("/mcp");
-        let token = if let Ok(token) = std::env::var("KET_DAEMON_TOKEN") {
+        let discovered = self.daemon.is_none().then(crate::daemon::local).transpose()?;
+        let daemon = self.daemon.as_deref()
+            .or_else(|| discovered.as_ref().map(DaemonClient::addr))
+            .ok_or("Missing daemon")?;
+        let origin = daemon.trim_end_matches('/').trim_end_matches("/mcp");
+        let token = if let Some(client) = &discovered {
+            client.token_for(origin).ok_or("Daemon origin mismatch")?.to_owned()
+        } else if let Ok(token) = std::env::var("KET_DAEMON_TOKEN") {
             token
         } else {
             DaemonClient::discover(Path::new("."))?
@@ -257,7 +264,7 @@ impl Options {
         if let Some((renewer, config)) = renewal {
             signer = signer.with_cert_renewal(renewer, config);
         }
-        let mut client = AgentClient::new(&self.daemon, &token, signer, |message| {
+        let mut client = AgentClient::new(daemon, &token, signer, |message| {
             let _ = emit(&message);
         })?;
         for line in io::stdin().lock().lines() {

@@ -51,7 +51,7 @@ test("signed SDK edits notify subscribers of settlement and rollback", {
   config.tests = { probes: [["python", "-c", "from m import price; assert price() >= 0"]] };
   writeFileSync(configPath, JSON.stringify(config));
   env.KET_TRUST_PROJECT_RUNNERS = "1";
-  daemon = spawn(ket, ["serve-http", ".", "--port", "0", "--profile", "agent"], { cwd, env });
+  daemon = spawn(ket, ["daemon", "start", "--foreground", ".", "--port", "0", "--profile", "agent"], { cwd, env });
   let descriptor;
   for (let i = 0; i < 200 && !descriptor; i++) {
     try {

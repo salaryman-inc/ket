@@ -6,7 +6,7 @@ A **Track** is a named line of development with its own advancing Frontier and p
 
 > **Implementing M1–M2 Roadmap Issues?** Several remaining lifecycle upgrades are tracked on `main` (clean breaks, no deprecated aliases):
 > - Automatic Proposal integration once the final required gate passes ([#230](https://github.com/salaryman-inc/ket/issues/230)) and structured revision history / immediate failure feedback ([#231](https://github.com/salaryman-inc/ket/issues/231)).
-> - `ket serve-http` → auto-managed **`ket daemon`** + `remotes.origin` ([#194](https://github.com/salaryman-inc/ket/issues/194)) and `ket clone` / `ket login` ([#212](https://github.com/salaryman-inc/ket/issues/212)).
+> - Auto-managed **`ket daemon`** + `remotes.origin` ([#194](https://github.com/salaryman-inc/ket/issues/194)) and `ket clone` / `ket login` ([#212](https://github.com/salaryman-inc/ket/issues/212)).
 > - First-class stored/synced **`Goal`** lifecycle (`open` → explicit `complete` → `integrated`, automatic safety regressions to `open`/`degraded`, and `ket goal abort` whole-goal excision) ([#209](https://github.com/salaryman-inc/ket/issues/209)).
 >
 > See [VISION.md](VISION.md) for the full target architecture.
@@ -142,7 +142,7 @@ Subscribe to `ket://tracks` over Streamable HTTP (`/mcp`) to react to `proposal.
 Ket supports two distinct multi-agent setups over the exact same live Frontier:
 
 ### Setup A: Pure-MCP Stateless Agents (Stateless Workers, Remote Bots, Zero-Shell Security)
-Agents connect to the shared local daemon (`ket serve-http` → `ket daemon` #194) via `ket agent-proxy` or Streamable HTTP (`/mcp`) with zero local filesystem checkout or shell:
+Agents connect to the shared local daemon (`ket daemon`) via `ket agent-proxy` or Streamable HTTP (`/mcp`) with zero local filesystem checkout or shell:
 - **Loopback security & bearer auth:** Binds on `127.0.0.1`, writes private `.ket/daemon.json` (`0600` / current-user ACL), enforces exact loopback `Origin` checks, and uses `.ket/daemon.lock`.
 - **Two MCP profiles:** `--profile agent` (focused agent toolset: `ket_explore`, `ket_search`, `ket_read`, `ket_check`, `ket_land`, `ket_resolve`) and `--profile full` (full workspace administration including `ket_tracks`, `ket_track_*`, `ket_proposal_*`, and `ket_integrate`).
 - **Zero-trust `ket agent-proxy`:** Keeps the agent's `ML-DSA-87` private key strictly local, verifies each prepared edit against a compact frontier-cached `bindingContext`, signs locally, and submits.
@@ -204,4 +204,4 @@ Before opening a pre-Track store with an upgraded `ket` binary, back up `.ket/` 
 | SSE / webhook event `proposal.promoted` | `proposal.integrated` (in versioned `KetEvent` envelope) |
 | Benchmark CLI `ket bench --track a\|b` (`## Track A/B`) | `ket bench --suite a\|b` (`## Suite A/B`, `BENCHMARKS.md`) |
 
-After migrating `.ket/config.json`, reissue any short-lived agent certificates with `--allowed-tracks` / `--can-approve-tracks`, run `ket fsck` to confirm full offline audit verification, and restart `ket serve-http` / `ket-server`.
+After migrating `.ket/config.json`, reissue any short-lived agent certificates with `--allowed-tracks` / `--can-approve-tracks`, run `ket fsck` to confirm full offline audit verification, and restart `ket daemon` / `ket-server`.

@@ -468,6 +468,7 @@ impl LspServer {
         msg: &Value,
         tx: &mpsc::Sender<ServerEvent>,
         out: &mut impl io::Write,
+        prepare_workspace: &impl Fn(&Path) -> Result<(), String>,
     ) -> io::Result<bool> {
         let method = msg["method"].as_str().unwrap_or_default();
         let id = msg.get("id").cloned();
@@ -477,6 +478,7 @@ impl LspServer {
             "initialize" => {
                 self.resolve_root_from_init(&params);
                 if let Some(root) = self.workspace_root.clone() {
+                    prepare_workspace(&root).map_err(io::Error::other)?;
                     let (initial_state, local_cache) = load_initial_state(&root);
                     self.state = initial_state;
                     if !self.watcher_started {
@@ -632,6 +634,14 @@ impl LspServer {
 
 /// Run the `ket-lsp` JSON-RPC 2.0 server over stdin/stdout until `exit` or EOF.
 pub fn run_stdio(workspace_override: Option<PathBuf>) -> Result<(), String> {
+    run_stdio_with_workspace(workspace_override, |_| Ok(()))
+}
+
+/// Prepare the editor-selected workspace before discovering its daemon.
+pub fn run_stdio_with_workspace(
+    workspace_override: Option<PathBuf>,
+    prepare_workspace: impl Fn(&Path) -> Result<(), String>,
+) -> Result<(), String> {
     let (tx, rx) = mpsc::channel::<ServerEvent>();
     let stdin_tx = tx.clone();
     thread::Builder::new()
@@ -674,7 +684,7 @@ pub fn run_stdio(workspace_override: Option<PathBuf>) -> Result<(), String> {
         match event {
             ServerEvent::ClientMessage(msg) => {
                 let should_exit = server
-                    .handle_message(&msg, &tx, &mut out)
+                    .handle_message(&msg, &tx, &mut out, &prepare_workspace)
                     .map_err(|e| format!("LSP write failed: {e}"))?;
                 if should_exit {
                     if !server.shutdown_requested {

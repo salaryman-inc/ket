@@ -261,6 +261,7 @@ fn record_read_commutes_on_body_only_change_and_signs_read_deps_through_live_htt
     let lens_a = h.spawn_lens("agent-a", "agent-a");
     let lens_b = h.spawn_lens("agent-b", "agent-b");
 
+    h.ket(&h.root, &["daemon", "stop"]);
     let ws_arc = Arc::new(Mutex::new(h.server()));
     let daemon = KetHttpDaemon::start(ws_arc, 0).unwrap();
     let start = Instant::now();

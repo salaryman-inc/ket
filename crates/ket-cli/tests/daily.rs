@@ -1164,6 +1164,7 @@ fn cli_full_conflict_loop_check_land_diff_and_resolve_from_lens_direct_and_daemo
     fs::write(lens_b.path().join("m.py"), &unified_source).unwrap();
 
     let shared = Arc::new(Mutex::new(server(&root)));
+    ket(&root, &["daemon", "stop"]);
     let mut daemon = KetHttpDaemon::start(shared, 0).unwrap();
 
     let resolved_out = Command::new(env!("CARGO_BIN_EXE_ket"))

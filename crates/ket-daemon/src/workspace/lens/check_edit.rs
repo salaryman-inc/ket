@@ -1231,7 +1231,7 @@ where
 }
 
 /// Evaluate a single-file lens edit strictly read-only against `.ket/` on disk without acquiring
-/// `.ket/lock` or mutating `.ket/` state (offline fallback when no `ket serve-http` daemon runs).
+/// `.ket/lock` or mutating `.ket/` state (offline fallback when no `ket daemon` runs).
 pub fn check_lens_edit_offline(
     store_root: &Path,
     req: &LensCheckEditRequest,

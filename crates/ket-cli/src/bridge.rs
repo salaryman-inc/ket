@@ -17,7 +17,7 @@ impl Workspace {
     }
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
 pub(super) struct RemoteAuthArgs {
     /// Optional bearer token for hosted HTTP(S) ket-server remotes (or `KET_REMOTE_TOKEN`)
     #[arg(long)]

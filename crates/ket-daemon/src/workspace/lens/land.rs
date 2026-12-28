@@ -1769,7 +1769,7 @@ pub fn land_human_lens_with_daemon(
 }
 
 /// Land local lens edits with optional `goalId`, client signing key, and short-lived certificate,
-/// working both directly against `.ket/` and through a live `ket serve-http` daemon.
+/// working both directly against `.ket/` and through a live `ket daemon`.
 pub fn land_human_lens_with_options(
     work_dir: &Path,
     server: &mut KetWorkspaceServer,
@@ -1778,6 +1778,18 @@ pub fn land_human_lens_with_options(
     daemon: Option<&crate::server::DaemonClient>,
     options: &LensLandOptions,
 ) -> Result<LensLandReport, String> {
+    let _submission = if daemon.is_some() {
+        let file = fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(server.store_root.join(".ket/daemon.land.lock"))
+            .map_err(|e| format!("Open daemon submission lock: {e}"))?;
+        file.lock().map_err(|e| format!("Serialize daemon submissions: {e}"))?;
+        Some(file)
+    } else {
+        None
+    };
     let mut lock = server.lock_current()?;
     let manifest = LocalLensManifest::load(work_dir)?;
     manifest.validate_bindings(work_dir, &[&server.source_dir, &server.store_root])?;

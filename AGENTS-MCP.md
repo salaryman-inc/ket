@@ -1,6 +1,6 @@
 # Connecting coding agents to Ket
 
-Use one `ket serve-http` process per workspace. Give each agent its own key pair and short-lived certificate. A standard MCP host can launch `ket agent-proxy` as a stdio server. The proxy connects to the daemon and signs edits locally.
+From an initialized workspace, `ket agent-proxy --cert <cert> --key <key>` starts or discovers the shared daemon. Omit `--daemon` for automatic discovery. The examples below pin a port and profile explicitly. Give each agent its own key pair and short-lived certificate. A standard MCP host can launch `ket agent-proxy` as a stdio server. The proxy connects to the daemon and signs edits locally.
 
 ## Provision a client
 
@@ -15,7 +15,7 @@ The workspace operator (or an orchestrator agent granted `--can-issue-certs`) is
 ```sh
 ket cert issue alice --public-key "$HOME/alice.pub" --out "$HOME/alice.cert" \
   --allowed-modules pricing --allowed-tracks dev --ttl 3600
-ket serve-http . --profile agent --port 4173
+ket daemon start . --profile agent --port 4173
 ```
 
 Give the agent the signed certificate. Run the proxy from the workspace root or provide the matching bearer token via `KET_DAEMON_TOKEN` in its environment. Keep that token private. The proxy accepts a numeric IPv4 loopback origin, ignores ambient HTTP proxies and disables redirects.

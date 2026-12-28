@@ -13,7 +13,7 @@ export interface ConnectionStateEvent {
 }
 
 export interface AgentOptions {
-  /** Loopback origin printed by ket serve-http. */
+  /** Loopback origin printed by ket daemon start. */
   daemon: string;
   cert: string;
   key: string;

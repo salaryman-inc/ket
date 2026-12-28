@@ -3,6 +3,7 @@
 //! `HEAD` authenticates an immutable inventory. Each signed audit entry is also
 //! its DAG node (patch ID, parent IDs, and operations), addressed once by `SHA-384`.
 
+use crate::workspace::RemoteConfig;
 use crate::{write_atomic, ContentObjectStore, FrontierCheckpoint, KetWorkspaceServer};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
@@ -218,7 +219,7 @@ impl RemoteAuth {
         self
     }
 
-    fn apply_headers<B>(
+    pub(crate) fn apply_headers<B>(
         &self,
         method: &str,
         url: &str,
@@ -436,6 +437,43 @@ pub fn build_remote_http_agent(
         .timeout_global(Some(request_timeout))
         .build()
         .into()
+}
+
+pub fn valid_remote_name(name: &str) -> bool {
+    !matches!(name, "" | "." | "..")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+
+/// Normalize a credential-free repository target before persisting it in workspace config.
+pub fn remote_config(url: String) -> Result<RemoteConfig> {
+    let invalid =
+        "Expected a credential-free HTTPS repository URL, loopback HTTP URL or filesystem path";
+    if url.trim().is_empty() || url.contains(['?', '#', '@']) || url.chars().any(char::is_control) {
+        return Err(invalid.into());
+    }
+    let url = if is_http_remote(&url) {
+        let url = url.trim_end_matches('/');
+        validate_remote_http_url(url, false).map_err(|_| invalid)?;
+        let uri = url.parse::<ureq::http::Uri>().map_err(|_| invalid)?;
+        let parts: Vec<_> = uri.path().split('/').collect();
+        if !matches!(parts.as_slice(), ["", "v1", "repos", org, repo] if valid_remote_name(org) && valid_remote_name(repo))
+        {
+            return Err(invalid.into());
+        }
+        url.to_owned()
+    } else {
+        if url.contains("://") || url.starts_with("http:") || url.starts_with("https:") {
+            return Err(invalid.into());
+        }
+        std::path::absolute(url)
+            .map_err(|e| e.to_string())?
+            .to_str()
+            .ok_or(invalid)?
+            .to_owned()
+    };
+    Ok(RemoteConfig { url })
 }
 
 /// Returns `true` when `target` refers to an HTTP(S) hosted `ket-server` repository URL.

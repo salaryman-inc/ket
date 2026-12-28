@@ -15,7 +15,7 @@ A Ket workspace keeps all repository state under `.ket/` (always kept out of Git
 | `.ket/checkpoints/` | Frontier checkpoint manifests, packed node bundles (`.pack`), delta-packed checkpoints, and verified prefix cache metadata for fast startup. |
 | `.ket/transaction.json` | Crash-recovery publication journal used to commit `config.json`, `state.json`, `log.jsonl`, and `metrics.jsonl` atomically. |
 | `.ket/lock` | OS advisory lock shared across CLI commands and the running daemon (30s busy timeout; released automatically by the OS if a process crashes). |
-| `.ket/daemon.json` & `.ket/daemon.lock` | Ephemeral loopback address, PID, and bearer token for `ket serve-http`, paired with a lifetime lock so stale descriptors from crashed daemons are ignored. |
+| `.ket/daemon.json` & `.ket/daemon.lock` | Ephemeral loopback address, PID, and bearer token for `ket daemon start`, paired with a lifetime lock so stale descriptors from crashed daemons are ignored. |
 
 ## 2. Crash-Safe Atomic Publication & Fast Startup
 

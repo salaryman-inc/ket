@@ -107,6 +107,7 @@ fn check_edit_clean_emits_zero_output_and_stays_strictly_readonly_without_daemon
     let h = Harness::new();
     let lens_a = h.spawn_lens("agent-a", "agent-a");
 
+    h.ket(&h.root, &["daemon", "stop"]);
     let lock_path = h.root.join(".ket/lock");
     let _ = fs::remove_file(&lock_path);
     assert!(!lock_path.exists());
