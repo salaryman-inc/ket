@@ -91,6 +91,18 @@ The [repository lock](https://github.com/salaryman-inc/ket/issues/242) travels w
 
 After parity and migration tests, [official language packages](https://github.com/salaryman-inc/ket/issues/207) and [structured data and prose packages](https://github.com/salaryman-inc/ket/issues/241) will use the public interface. Existing prose assignments such as `.txt` remain in effect until explicitly changed.
 
+#### Merging inside a declaration
+
+[Planned reconciliation](https://github.com/salaryman-inc/ket/issues/247) lets official and third-party adapters offer the same optional, versioned structural merge capability. For example, when a class occupies one node, an adapter can compare its syntax trees to combine edits to different methods without assigning persistent IDs to every statement.
+
+| Adapter outcome | Host action |
+| --- | --- |
+| Proposes a combined body | Reparse and verify it under the repository’s semantic rules. |
+| Lacks the optional capability or explicitly abstains | Try the [shared text engine](https://github.com/salaryman-inc/ket/issues/245) on eligible source, then apply the same semantic checks. |
+| Reports an incompatibility, fails or returns invalid output | Preserve the variants and report the reason. A text merge cannot override the failure. |
+
+The file keeps its assigned handler throughout. Ket controls [acceptance and replay](semantic-graph-and-patch-algebra.md#planned-reconciliation-within-one-node). A plugin proposal alone cannot resolve competing edits.
+
 #### Adopting a Go adapter
 
 1. **Preview** the [migration](https://github.com/salaryman-inc/ket/issues/243) at a fixed Frontier. Parse recoverable source with the target adapter and verify unchanged projection byte for byte. Distinguish original bytes from reconstructed source. Report unsupported syntax and allow explicit exclusions only where policy permits.
