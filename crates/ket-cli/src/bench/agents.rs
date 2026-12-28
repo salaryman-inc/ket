@@ -1,5 +1,5 @@
 use super::vcs::{checked, History, Repo};
-use super::{body, micros, node, patch, Report, Result, Track};
+use super::{body, micros, node, patch, Report, Result, Suite};
 use ket_core::{CausalPatch, Edge, EdgeKind, GraphOp, KetRepo, SemanticGraph, TrackManager};
 use ket_crypto::partition_for_excision;
 use ket_daemon::{ContentObjectStore, KetWorkspaceServer, McpProfile};
@@ -268,7 +268,7 @@ fn swarm(report: &mut Report<'_>, n: usize, system: System) -> Result<()> {
         blocked += usize::from(interventions > before);
     }
     report.row(
-        Track::A,
+        Suite::A,
         "Concurrent agents",
         n,
         system.label(),
@@ -336,7 +336,7 @@ fn silent(report: &mut Report<'_>, system: System) -> Result<()> {
         (clean && !compile(&repo.path(), None)?, None)
     };
     report.row(
-        Track::A,
+        Suite::A,
         "Stale caller",
         2,
         system.label(),
@@ -393,7 +393,7 @@ fn excision(report: &mut Report<'_>, system: System) -> Result<()> {
         (us, usize::from(conflict))
     };
     report.row(
-        Track::A,
+        Suite::A,
         "Actor excision",
         56,
         system.label(),
@@ -508,7 +508,7 @@ fn proposals(report: &mut Report<'_>, system: System) -> Result<()> {
         return Err(format!("expected 200 refreshes, got {refreshes}").into());
     }
     report.row(
-        Track::A,
+        Suite::A,
         "Proposal drift",
         10,
         system.label(),

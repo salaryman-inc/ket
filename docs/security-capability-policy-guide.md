@@ -10,10 +10,10 @@ Ket authorizes actions by **explicit capabilities**, never by hardcoded human-on
 
 | Principal | Suggested Capabilities | What It Can Do |
 | --- | --- | --- |
-| **Coding agent** (`coder-*`) | `--allowed-modules <mod>`, `--allowed-envs dev`, effect/approval gates closed | Read, check, and land pure changes inside its module scope; cannot add `EffectNet`/`EffectDb` or touch protected witnesses without an independent co-signer. |
+| **Coding agent** (`coder-*`) | `--allowed-modules <mod>`, `--allowed-tracks dev`, effect/approval gates closed | Read, check, and land pure changes inside its module scope; cannot add `EffectNet`/`EffectDb` or touch protected witnesses without an independent co-signer. |
 | **Orchestrator agent** (`orch-*`) | `--allowed-modules <subset>`, `--can-issue-certs` | Mint strictly attenuated, shorter-TTL certificates for ephemeral coding workers within its own scope. |
 | **Security/policy reviewer** (`sec-reviewer`) | `--can-approve-effects`, `--can-approve-protected-witnesses` | Audit and co-sign another actor's `EffectNet`/`EffectDb` additions or protected-witness changes within its scope. |
-| **QA / release agent** (`release-bot`) | `--can-approve-proposals`, `--can-approve-envs staging,prod` | Approve another actor's verified proposal (`ket proposal approve`) and promote across `staging` → `prod`. |
+| **QA / release agent** (`release-bot`) | `--can-approve-proposals`, `--can-approve-tracks staging,prod` | Approve another actor's verified proposal (`ket proposal approve`) and integrate across `staging` → `prod`. |
 | **Bootstrap / team admin** | Full capabilities (initially created by `ket init`) | Enroll principals, manage policies, rotate keys, and revoke/excise compromised actors. |
 
 ### Configuring Policies via CLI
@@ -35,13 +35,13 @@ ket actor keygen release-bot --key ~/.ket/release-bot.key --public-out release-b
 ket actor add release-bot --role ci --public-key release-bot.pub
 ket policy set release-bot \
   --can-approve-proposals true \
-  --can-approve-envs staging,prod
+  --can-approve-tracks staging,prod
 
-# Require an independent approver before promoting into prod (enabled by default)
-ket env set-approval prod true
+# Require an independent approver before integrating into prod (enabled by default)
+ket track update prod --require-approval true
 ```
 
-Co-signing never widens a proposer's `allowedNodes`, `allowedModules`, or `allowedEnvs`. Pending patches and co-signer approvals are re-verified against live policies and revocations right before solving.
+Co-signing never widens a proposer's `allowedNodes`, `allowedModules`, or `allowedTracks`. Pending patches and co-signer approvals are re-verified against live policies and revocations right before solving.
 
 ## 2. Configuring `.ket/config.json` Test Runners & Probes
 

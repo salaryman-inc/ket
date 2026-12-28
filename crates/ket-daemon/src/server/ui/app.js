@@ -284,7 +284,7 @@
       : "Integrity Alert";
     dagBadge.className = "pill " + (integ.ok ? "pill-ok" : "pill-danger");
 
-    renderEnvironments();
+    renderTracks();
     renderProposals();
     renderSuperpositions();
     renderAuditDag();
@@ -305,13 +305,13 @@
     }
   }
 
-  function renderEnvironments() {
+  function renderTracks() {
     const tracks = (state.tracks && state.tracks.tracks) || [];
     const defaultLanding = (state.tracks && state.tracks.defaultLanding) || (tracks[0] && tracks[0].name) || "";
     const defaultProposalBase = (state.tracks && state.tracks.defaultProposalBase) || defaultLanding;
-    populateTrackSelect($("apr-env"), tracks, defaultProposalBase);
-    populateTrackSelect($("cos-env"), tracks, defaultLanding);
-    const el = $("envs-list");
+    populateTrackSelect($("apr-track"), tracks, defaultProposalBase);
+    populateTrackSelect($("cos-track"), tracks, defaultLanding);
+    const el = $("tracks-list");
     if (!tracks.length) {
       el.innerHTML = '<p class="hint">No tracks configured.</p>';
       return;
@@ -326,10 +326,10 @@
           ? ' &bull; from: ' + escapeHtml(t.integrateFrom.join(", "))
           : "";
         return (
-          '<div class="env-card">' +
-          '<div class="env-name">' + escapeHtml(label) + "</div>" +
-          '<div class="env-meta">Patches: ' + ((t.patchIds || []).length) + upstreams + "</div>" +
-          '<div class="env-gate">' + gate + "</div>" +
+          '<div class="track-card">' +
+          '<div class="track-name">' + escapeHtml(label) + "</div>" +
+          '<div class="track-meta">Patches: ' + ((t.patchIds || []).length) + upstreams + "</div>" +
+          '<div class="track-gate">' + gate + "</div>" +
           "</div>"
         );
       })
@@ -378,7 +378,7 @@
       btn.addEventListener("click", () => {
         $("apr-slug").value = btn.getAttribute("data-approve-slug");
         $("apr-kind").value = "proposal_approve";
-        $("apr-env").value = btn.getAttribute("data-target-track") || defaultProposalBase;
+        $("apr-track").value = btn.getAttribute("data-target-track") || defaultProposalBase;
         activateTab("approvals");
       });
     });
@@ -386,7 +386,7 @@
       btn.addEventListener("click", () => {
         $("apr-slug").value = btn.getAttribute("data-integrate-slug");
         $("apr-kind").value = "integrate_proposal";
-        $("apr-env").value = btn.getAttribute("data-target-track") || defaultProposalBase;
+        $("apr-track").value = btn.getAttribute("data-target-track") || defaultProposalBase;
         activateTab("approvals");
       });
     });
@@ -427,7 +427,7 @@
     } else {
       cList.innerHTML = conflicts
         .map((c) => (
-          '<div class="env-card">' +
+          '<div class="track-card">' +
           '<div class="mono"><strong>' + escapeHtml(c.patchId || "conflict") + "</strong></div>" +
           '<div class="hint">' + escapeHtml(c.reason || JSON.stringify(c)) + "</div>" +
           "</div>"
@@ -792,14 +792,14 @@
                 kind,
                 slug: $("apr-slug").value.trim(),
                 approverId: $("apr-actor").value.trim(),
-                targetTrack: $("apr-env").value,
+                targetTrack: $("apr-track").value,
                 approverCert: parseOptionalJson($("apr-cert").value),
               }
             : {
                 kind,
                 slug: $("apr-slug").value.trim(),
                 actorId: $("apr-actor").value.trim(),
-                toTrack: $("apr-env").value,
+                toTrack: $("apr-track").value,
                 cert: parseOptionalJson($("apr-cert").value),
               };
         const res = await apiFetch("/api/ui/prepare-approve", {
@@ -838,7 +838,7 @@
                 slug: $("apr-slug").value.trim(),
                 approverId: $("apr-actor").value.trim(),
                 approverSignature: $("apr-sig").value.trim(),
-                targetTrack: $("apr-env").value,
+                targetTrack: $("apr-track").value,
                 approverCert: parseOptionalJson($("apr-cert").value),
                 nonce,
                 timestamp,
@@ -847,7 +847,7 @@
                 kind,
                 slug: $("apr-slug").value.trim(),
                 actorId: $("apr-actor").value.trim(),
-                toTrack: $("apr-env").value,
+                toTrack: $("apr-track").value,
                 signature: $("apr-sig").value.trim(),
                 cert: parseOptionalJson($("apr-cert").value),
                 nonce,
@@ -879,7 +879,7 @@
             actorId: $("cos-author").value.trim(),
             cosignerId: $("cos-cosigner").value.trim(),
             symbol: $("cos-symbol").value.trim(),
-            targetTrack: $("cos-env").value,
+            targetTrack: $("cos-track").value,
             code: $("cos-code").value,
           }),
         });
@@ -908,7 +908,7 @@
             actorId: $("cos-author").value.trim(),
             cosignerId: $("cos-cosigner").value.trim(),
             symbol: $("cos-symbol").value.trim(),
-            targetTrack: $("cos-env").value,
+            targetTrack: $("cos-track").value,
             code: $("cos-code").value,
             clientSignature: $("cos-author-sig").value.trim(),
             cosignature: $("cos-cosigner-sig").value.trim(),

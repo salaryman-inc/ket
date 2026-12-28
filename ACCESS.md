@@ -31,7 +31,7 @@ The roles are `human`, `agent` and `ci`. Authorization is governed by **explicit
 - Newly enrolled `agent` and `ci` principals start with all nodes in scope, local lens landing enabled, and effect/approval/delegation gates closed until granted via `ket policy set` or a scoped certificate.
 - Newly enrolled `human` principals start with operator approval/delegation capabilities enabled and effect gates closed on their own patches.
 - The initial operator created by `ket init` starts with full bootstrap capabilities and can delegate narrow permissions to any human, agent, or CI principal.
-- Any independent active principal holding the matching capability (`canApproveEffects`, `canApproveProtectedWitnesses`, `canApproveProposals`, `canApproveEnvs`) can co-sign patches or approve proposals—whether it is a human or a dedicated reviewer, security, QA, or release agent. Self-cosigning and self-approval are always rejected.
+- Any independent active principal holding the matching capability (`canApproveEffects`, `canApproveProtectedWitnesses`, `canApproveProposals`, `canApproveTracks`) can co-sign patches or approve proposals—whether it is a human or a dedicated reviewer, security, QA, or release agent. Self-cosigning and self-approval are always rejected.
 
 ## Issue a scoped certificate and sub-delegate
 
@@ -40,14 +40,14 @@ Generate the private key on the principal's host. Transfer its public key to an 
 ```sh
 ket actor keygen bot --key ~/.ket/bot.key --public-out bot.pub
 ket cert issue bot --public-key bot.pub --out bot.cert --ttl 900 \
-  --allowed-modules pricing,checkout --allowed-envs dev --allowed-nodes fn_pricing_computeTax
+  --allowed-modules pricing,checkout --allowed-tracks dev --allowed-nodes fn_pricing_computeTax
 ket cert inspect bot.cert
 ket cert verify bot.cert
 ```
 
-Issuing a certificate registers the issuer's public key as a trusted CA and pins the subject's public key. The signed JSON uses `ShortLivedCert` with a signed `scope` for module, environment, effect, approval, and delegation limits. Existing unscoped certificates retain their original signature encoding. Inspection only decodes the claims. Verification checks issuer trust, signature, time window, revocation, pinned identity, and any ancestor certificate chain.
+Issuing a certificate registers the issuer's public key as a trusted CA and pins the subject's public key. The signed JSON uses `ShortLivedCert` with a signed `scope` for module, track, effect, approval, and delegation limits. Existing unscoped certificates retain their original signature encoding. Inspection only decodes the claims. Verification checks issuer trust, signature, time window, revocation, pinned identity, and any ancestor certificate chain.
 
-TTL is measured in seconds and defaults to 3600, with a maximum of 86400. Node and module lists default to `*`. The default environment is `dev`. Use comma-separated exact IDs or module names. Scope flags include `--allow-network-effects`, `--allow-db-effects`, `--require-approval`, `--allow-protected-witness-edits`, `--can-approve-effects`, `--can-approve-protected-witnesses`, `--can-approve-proposals`, `--can-approve-envs`, `--can-issue-certs`, `--can-land-lens`, `--can-sync-remote`, and `--can-excise-actors`. A certificate cannot widen the repository policy or its issuer's authority.
+TTL is measured in seconds and defaults to 3600, with a maximum of 86400. Node and module lists default to `*`. The default track is the workspace's configured `tracks.defaultLanding` (for example `dev` or `main`). Use comma-separated exact IDs or module names. Scope flags include `--allow-network-effects`, `--allow-db-effects`, `--require-approval`, `--allow-protected-witness-edits`, `--can-approve-effects`, `--can-approve-protected-witnesses`, `--can-approve-proposals`, `--can-approve-tracks`, `--can-issue-certs`, `--can-land-lens`, `--can-sync-remote`, and `--can-excise-actors`. A certificate cannot widen the repository policy or its issuer's authority.
 
 ### Attenuated agent sub-delegation
 
@@ -56,27 +56,27 @@ An orchestrator agent granted `--can-issue-certs` can mint narrower, shorter-TTL
 ```sh
 ket cert issue worker-1 --public-key worker-1.pub --out worker-1.cert --ttl 300 \
   --issuer-key orchestrator.key --issuer-cert orchestrator.cert \
-  --allowed-modules pricing --allowed-envs dev
+  --allowed-modules pricing --allowed-tracks dev
 ```
 
-Attempts to widen nodes, modules, environments, permissions, or TTL beyond the issuer's own policy or certificate fail closed. Revoking the issuer immediately cascades to all certificates it issued.
+Attempts to widen nodes, modules, tracks, permissions, or TTL beyond the issuer's own policy or certificate fail closed. Revoking the issuer immediately cascades to all certificates it issued.
 
 Send the certificate with both steps of [client signing](README.md#signing-an-edit-or-conflict-resolution). The private key stays with the client. Once a certificate has been issued, even a previously enrolled principal must present the current certificate. Renew with `ket cert issue <actor> --out <actor>.cert` and repeat all desired scope flags. Renewal immediately invalidates the previous certificate. Withdraw any outstanding patches signed under an expired or superseded certificate and submit a fresh signed proposal.
 
-## Policy, environment gates, and revocation
+## Policy, track gates, and revocation
 
 ```sh
 ket policy show
 ket policy set bot --allow-network-effects false --allow-db-effects false --require-approval true
-ket policy set reviewer-bot --can-approve-effects true --can-approve-proposals true --can-approve-envs staging,prod
+ket policy set reviewer-bot --can-approve-effects true --can-approve-proposals true --can-approve-tracks staging,prod
 ket policy show reviewer-bot
-ket env set-approval prod true
+ket track update prod --require-approval true
 ket actor revoke bot
 ```
 
-Only the supplied gates change. `--allowed-nodes` accepts comma-separated IDs or a quoted `"*"`. Closed effect gates require a verified co-signature from an independent principal holding `canApproveEffects` covering the mutated nodes. Removing a protected witness requires either direct `allowProtectedWitnessEdits` or a verified co-signature from an independent principal holding `canApproveProtectedWitnesses`. Requiring approval (`--require-approval true`, legacy alias `--require-human-approval`) applies to every patch by that actor. Co-signing never overrides node, module, or environment scope.
+Only the supplied gates change. `--allowed-nodes` accepts comma-separated IDs or a quoted `"*"`. Closed effect gates require a verified co-signature from an independent principal holding `canApproveEffects` covering the mutated nodes. Removing a protected witness requires either direct `allowProtectedWitnessEdits` or a verified co-signature from an independent principal holding `canApproveProtectedWitnesses`. Requiring approval (`--require-approval true`, legacy alias `--require-human-approval`) applies to every patch by that actor. Co-signing never overrides node, module, or track scope.
 
-Environment approval gates default to `requireApproval: true` on `prod` and `false` on `dev`/`staging`, and can be adjusted per environment with `ket env set-approval <env> <true|false>`.
+Track approval gates, `integrateFrom` source restrictions, minimum verification tiers, and secret scopes are declared under `tracks.definitions` in `.ket/config.json` and updated with `ket track create` / `ket track update <track> ...` (for example `ket track update prod --require-approval true --integrate-from staging`). Unsupported legacy policy keys such as `canApproveEnvs` or `allowedEnvs` are rejected fail-closed rather than silently ignored.
 
 Revocation disables the actor ID, removes its active policy, invalidates issuer trust, cascade-revokes any delegated certificates it issued, withdraws its pending work, and removes its proposal approvals. The public audit key remains available for historical signatures. Enroll a new ID for a replacement key. Use `ket excise` separately if you need to remove compromised changes from the Frontier.
 

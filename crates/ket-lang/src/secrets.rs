@@ -1,4 +1,4 @@
-//! Live code <-> `.env` contract linking, client-bundle/promotion validation,
+//! Live code <-> `.env` contract linking, client-bundle/integration validation,
 //! safe schema-only `.env` projection, and deterministic Loop-1 secret-scanner witness.
 
 use crate::registry::PolyglotResourceLinkResult;
@@ -34,7 +34,7 @@ pub struct EnvVarReference {
 pub enum EnvContractViolationKind {
     UndeclaredKey,
     ClientBundleSecretRead,
-    MissingTargetEnvValue,
+    MissingTargetTrackValue,
     InvalidSecretSchema,
 }
 
@@ -46,7 +46,7 @@ pub struct EnvContractViolation {
     pub node_id: NodeId,
     pub key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target_env: Option<String>,
+    pub target_track: Option<String>,
     pub message: String,
 }
 
@@ -678,7 +678,7 @@ pub fn validate_env_contracts_with_context(
     graph: &SemanticGraph,
     ctx: &TrackSecretCheckContext<'_>,
 ) -> Vec<EnvContractViolation> {
-    let target_env = ctx.target_track;
+    let target_track = ctx.target_track;
     let mut violations = Vec::new();
     let (declared, _) = collect_declared_env_contracts(graph);
 
@@ -691,7 +691,7 @@ pub fn validate_env_contracts_with_context(
                             kind: EnvContractViolationKind::InvalidSecretSchema,
                             node_id: node.id.clone(),
                             key: meta.key_name.clone(),
-                            target_env: target_env.map(String::from),
+                            target_track: target_track.map(String::from),
                             message: err,
                         });
                     }
@@ -701,7 +701,7 @@ pub fn validate_env_contracts_with_context(
                         kind: EnvContractViolationKind::InvalidSecretSchema,
                         node_id: node.id.clone(),
                         key: node.name.clone(),
-                        target_env: target_env.map(String::from),
+                        target_track: target_track.map(String::from),
                         message: format!("Secret node '{}' is missing secretMetadata", node.id),
                     });
                 }
@@ -732,7 +732,7 @@ pub fn validate_env_contracts_with_context(
                         kind: EnvContractViolationKind::UndeclaredKey,
                         node_id: node.id.clone(),
                         key: env_ref.key.clone(),
-                        target_env: target_env.map(String::from),
+                        target_track: target_track.map(String::from),
                         message: format!(
                             "Undeclared environment key '{}' read via `{}` in node '{}'",
                             env_ref.key, env_ref.expression, node.id
@@ -748,7 +748,7 @@ pub fn validate_env_contracts_with_context(
                             kind: EnvContractViolationKind::ClientBundleSecretRead,
                             node_id: node.id.clone(),
                             key: decl.key_name.clone(),
-                            target_env: target_env.map(String::from),
+                            target_track: target_track.map(String::from),
                             message: format!(
                                 "Client-bundle node '{}' reads restricted secret/env key '{}' (scope '{}', clientExposed={})",
                                 node.id, decl.key_name, decl.scope_id, decl.client_exposed
@@ -760,7 +760,7 @@ pub fn validate_env_contracts_with_context(
         }
     }
 
-    if let Some(track_name) = target_env {
+    if let Some(track_name) = target_track {
         if !ctx.secret_scope_disabled {
             let enforce_implicit = ctx.enforce_referenced_secrets;
             for decl in declared.values() {
@@ -783,10 +783,10 @@ pub fn validate_env_contracts_with_context(
                 if !has_encrypted && !has_non_secret_default {
                     let expected_scope = ctx.secret_scope.unwrap_or(&decl.scope_id);
                     violations.push(EnvContractViolation {
-                        kind: EnvContractViolationKind::MissingTargetEnvValue,
+                        kind: EnvContractViolationKind::MissingTargetTrackValue,
                         node_id: decl.node_id.clone(),
                         key: decl.key_name.clone(),
-                        target_env: Some(track_name.to_string()),
+                        target_track: Some(track_name.to_string()),
                         message: format!(
                             "Secret '{}' (scope '{expected_scope}') is missing an encrypted value for target track '{track_name}'",
                             decl.key_name
@@ -1213,7 +1213,7 @@ mod tests {
     }
 
     #[test]
-    fn links_ts_svelte_rust_python_env_reads_and_validates_client_and_promotion_gates() {
+    fn links_ts_svelte_rust_python_env_reads_and_validates_client_and_integration_gates() {
         let db_secret = secret_node(
             "DATABASE_URL",
             SecretValueKind::Secret,
@@ -1316,9 +1316,9 @@ mod tests {
         }));
         assert!(!violations.iter().any(|v| v.node_id == "fn_client_ok"));
         assert!(violations.iter().any(|v| {
-            v.kind == EnvContractViolationKind::MissingTargetEnvValue
+            v.kind == EnvContractViolationKind::MissingTargetTrackValue
                 && v.key == "DATABASE_URL"
-                && v.target_env.as_deref() == Some("prod")
+                && v.target_track.as_deref() == Some("prod")
         }));
     }
 

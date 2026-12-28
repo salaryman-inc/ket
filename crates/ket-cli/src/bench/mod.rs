@@ -18,7 +18,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Debug, Clone, Copy, Serialize, ValueEnum, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-enum Track {
+enum Suite {
     All,
     A,
     B,
@@ -27,7 +27,7 @@ enum Track {
 #[derive(Debug, Args, Serialize)]
 pub(super) struct Options {
     #[arg(long, value_enum, default_value = "all")]
-    track: Track,
+    suite: Suite,
     /// Node ladder ceiling, including an exact final tier
     #[arg(long, default_value = "100000")]
     max_nodes: NonZeroUsize,
@@ -37,7 +37,7 @@ pub(super) struct Options {
     /// Timed samples per node tier
     #[arg(long, default_value = "100")]
     samples: NonZeroUsize,
-    /// Include jj with Mergiraf for Track A (requires both on PATH)
+    /// Include jj with Mergiraf for Suite A (requires both on PATH)
     #[arg(long)]
     jj: bool,
     /// Write both bench.json and bench.md to this directory
@@ -60,7 +60,7 @@ struct Report<'a> {
 
 #[derive(Debug, Serialize)]
 struct Row {
-    track: Track,
+    suite: Suite,
     workload: &'static str,
     size: usize,
     system: &'static str,
@@ -70,14 +70,14 @@ struct Row {
 impl Report<'_> {
     fn row(
         &mut self,
-        track: Track,
+        suite: Suite,
         workload: &'static str,
         size: usize,
         system: &'static str,
         metrics: Value,
     ) {
         self.rows.push(Row {
-            track,
+            suite,
             workload,
             size,
             system,
@@ -91,13 +91,13 @@ impl Report<'_> {
             writeln!(md, "- {name} = {value}")?;
         }
         writeln!(md, "- Samples per node tier = {}", self.options.samples)?;
-        for track in [Track::A, Track::B] {
-            let mut rows: Vec<_> = self.rows.iter().filter(|r| r.track == track).collect();
+        for suite in [Suite::A, Suite::B] {
+            let mut rows: Vec<_> = self.rows.iter().filter(|r| r.suite == suite).collect();
             if rows.is_empty() {
                 continue;
             }
             rows.sort_by_key(|r| r.workload);
-            writeln!(md, "\n## Track {track:?}\n")?;
+            writeln!(md, "\n## Suite {suite:?}\n")?;
             for group in rows.chunk_by(|a, b| a.workload == b.workload) {
                 let columns = group
                     .iter()
@@ -142,7 +142,7 @@ impl Options {
             ("debug assertions", cfg!(debug_assertions).to_string()),
             ("git", version("git")?),
         ]);
-        if self.track != Track::B {
+        if self.suite != Suite::B {
             environment.insert("rustc", version("rustc")?);
             if self.jj {
                 environment.insert("jj", version("jj")?);
@@ -157,10 +157,10 @@ impl Options {
             environment,
             rows: vec![],
         };
-        if self.track != Track::B {
+        if self.suite != Suite::B {
             agents::run(&mut report)?;
         }
-        if self.track != Track::A {
+        if self.suite != Suite::A {
             scale::run(&mut report)?;
         }
         let json = serde_json::to_string_pretty(&report)?;

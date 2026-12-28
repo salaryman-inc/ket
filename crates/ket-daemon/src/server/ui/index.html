@@ -25,7 +25,7 @@
   </header>
 
   <nav class="tabs" role="tablist" aria-label="Review sections">
-    <button class="tab active" data-tab="overview" role="tab" aria-selected="true" type="button">Frontier &amp; Environments</button>
+    <button class="tab active" data-tab="overview" role="tab" aria-selected="true" type="button">Frontier &amp; Tracks</button>
     <button class="tab" data-tab="superpositions" role="tab" aria-selected="false" type="button">
       Superpositions <span id="tab-sup-count" class="badge">0</span>
     </button>
@@ -61,10 +61,10 @@
       <div class="split-2">
         <div class="card">
           <div class="card-head">
-            <h2>Environments (dev / staging / prod)</h2>
+            <h2>Tracks</h2>
             <button id="refresh-btn" class="btn btn-sm" type="button">Refresh</button>
           </div>
-          <div id="envs-list" class="env-grid"></div>
+          <div id="tracks-list" class="track-grid"></div>
         </div>
         <div class="card">
           <div class="card-head">
@@ -78,7 +78,7 @@
       <div class="card">
         <div class="card-head">
           <h2>Active Proposals (proposal:&lt;slug&gt;)</h2>
-          <span class="hint">Auto-rebasing, composable promotion candidates with independent cryptographic approval</span>
+          <span class="hint">Auto-rebasing, composable integration candidates with independent cryptographic approval</span>
         </div>
         <div id="proposals-list" class="proposal-list"></div>
       </div>
@@ -281,7 +281,7 @@
             </label>
             <label>
               <span>Target Track</span>
-              <select id="apr-env"></select>
+              <select id="apr-track"></select>
             </label>
           </div>
           <label>
@@ -318,7 +318,7 @@
             </label>
             <label>
               <span>Target Track</span>
-              <select id="cos-env"></select>
+              <select id="cos-track"></select>
             </label>
           </div>
           <label>
@@ -353,7 +353,7 @@
                 <th>Status</th>
                 <th>Approve Proposals</th>
                 <th>Approve Effects</th>
-                <th>Approve Envs</th>
+                <th>Approve Tracks</th>
                 <th>Excise Actors</th>
                 <th>Allowed Nodes</th>
               </tr>

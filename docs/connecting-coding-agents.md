@@ -17,7 +17,7 @@ ket cert issue coder-1 \
   --public-key "$HOME/.ket/agents/coder-1.pub" \
   --out "$HOME/.ket/agents/coder-1.cert" \
   --allowed-modules pricing \
-  --allowed-envs dev \
+  --allowed-tracks dev \
   --ttl 3600
 ```
 
@@ -120,7 +120,7 @@ On Windows, use forward slashes or escaped backslashes in paths (e.g. `C:/Users/
 
 ## 5. Multi-Agent Scoping & Delegated Autonomy
 
-Ket has **zero hardcoded human-only gates**. Any workflow—sub-delegating worker certificates, co-signing network/DB effects, approving proposals, or promoting to `prod`—can be delegated to dedicated principals while enforcing **separation of duties (`approver != author`)**:
+Ket has **zero hardcoded human-only gates**. Any workflow—sub-delegating worker certificates, co-signing network/DB effects, approving proposals, or integrating into `prod`—can be delegated to dedicated principals while enforcing **separation of duties (`approver != author`)**:
 
 ```sh
 # 1. Grant an orchestrator agent narrow certificate-issuance authority over pricing & checkout
@@ -129,7 +129,7 @@ ket cert issue orchestrator \
   --public-key "$HOME/.ket/agents/orch.pub" \
   --out "$HOME/.ket/agents/orch.cert" \
   --allowed-modules pricing,checkout \
-  --allowed-envs dev \
+  --allowed-tracks dev \
   --can-issue-certs \
   --ttl 7200
 
@@ -141,10 +141,10 @@ ket cert issue worker-a \
   --issuer-key "$HOME/.ket/agents/orch.key" \
   --issuer-cert "$HOME/.ket/agents/orch.cert" \
   --allowed-modules pricing \
-  --allowed-envs dev \
+  --allowed-tracks dev \
   --ttl 300
 ```
 
-Attempts to widen modules, nodes, environments, permissions, or TTL beyond the issuer's own authority fail closed. Revoking `orchestrator` (`ket actor revoke orchestrator`) immediately cascades to every certificate it minted.
+Attempts to widen modules, nodes, tracks, permissions, or TTL beyond the issuer's own authority fail closed. Revoking `orchestrator` (`ket actor revoke orchestrator`) immediately cascades to every certificate it minted.
 
 For specialized reviewer, security, and release agent setups, see the [Security & Capability Policy Guide](security-capability-policy-guide.md). For full MCP Streamable HTTP headers and Rust/TypeScript SDK examples, see [AGENTS-MCP.md](../AGENTS-MCP.md).

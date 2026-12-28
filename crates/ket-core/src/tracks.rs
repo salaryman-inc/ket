@@ -154,7 +154,7 @@ pub fn validate_track_name(name: &str) -> Result<(), String> {
 
 /// Declarative per-track definition stored under `.ket/config.json`'s `tracks.definitions`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TrackDefinition {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub integrate_from: Vec<String>,
@@ -177,7 +177,7 @@ impl TrackDefinition {
 
 /// Declarative project track topology stored in `.ket/config.json` and synced across remotes.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TracksConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_landing: Option<String>,
@@ -387,7 +387,7 @@ pub trait ProposalHook: Send + Sync {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TrackState {
     pub name: String,
     pub frontier_index: usize,

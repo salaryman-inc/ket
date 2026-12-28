@@ -30,7 +30,7 @@ In [ket-core](crates/ket-core/src/algebra.rs), ket combines all five edits in on
 | **Silent broken merges** — Agent A changes a function's contract while Agent B writes a new caller against the old version; Git merges both files cleanly and breaks the build. | **Assumption tracking.** Every edit records the signatures and behavior it relied on, flagging contract breaks automatically before bad code lands. |
 | **Conflicts stall the queue** — `<<<<<<<` markers halt rebases and force a serial merge queue while dozens of agents wait. | **Side-by-side conflicts.** True same-function collisions stay isolated for review while all unrelated edits keep landing; merged fixes are verified against both sides' tests. |
 | **Silent logic regressions** — An edit compiles and passes a weak test, but subtly breaks edge-case behavior. | **Project tests and background probes.** Opt into a red-to-green gate and run integration or property checks asynchronously. A failing probe rolls back the tentative change. |
-| **Stale branches and merge queues** — Open PRs drift out of date every time `main` moves, and testing two PRs together requires a throwaway integration branch. | **Live auto-rebasing proposals.** Proposals (`proposal:<slug>`) re-evaluate automatically whenever the base environment moves, can be combined to test features together, and promote straight to `prod`. |
+| **Stale branches and merge queues** — Open PRs drift out of date every time `main` moves, and testing two PRs together requires a throwaway integration branch. | **Live auto-rebasing proposals.** Proposals (`proposal:<slug>`) request integration into a destination Track, re-evaluate automatically whenever that Track advances, can be combined to test features together, and integrate cleanly once authorized. |
 | **Coarse agent permissions and messy reverts** — Git guards whole repos/branches and spoofs author names easily; reverting one compromised agent causes conflict cascades. | **Scoped agent keys + surgical removal.** Every change is signed client-side, checked against module/effect permissions, and a bad actor's changes (and anything tainted by them) can be excised cleanly without disturbing unrelated work. |
 
 ## Install & Quick Start
@@ -100,11 +100,11 @@ curl -fsS -H "$auth" -H 'Content-Type: application/json' "$addr/rpc" \
 curl -fsSN -H "$auth" "$addr/events"
 ```
 
-The dashboard (`GET /`), snapshot, UI API (`/api/ui/*`), RPC, lens and event endpoints require the bearer token. `GET /` serves the self-contained, zero-CDN **Interactive Local Web Review UI** with live SSE updates (`/events`), environment and `proposal:<slug>` views, side-by-side **Superposition Collapse** (with live non-mutating `ket_check`), a **Causal DAG & Audit Log** explorer (per-entry ML-DSA-87 verification badges, `ket_story` timelines, and causal taint preview), and a **Cryptographic Approval & Co-Sign** console for any independent authorized principal (human or permissioned agent). Every state-mutating UI action uses the prepare-sign-submit API (`/api/ui/prepare-resolve`, `/api/ui/prepare-approve`, `/api/ui/submit-signed`) and fails closed without an explicit client-side ML-DSA-87 signature — generate one locally with `ket sign --payload-b64 <payload>` without ever giving private keys to the daemon. During verification, `ket_read`, `ket_status`, `ket_explore`, `ket_envs` and the dashboard use the last committed snapshot. The event stream starts with `connected` and publishes `frontier` (a Frontier ID), `superposition`, `proposal.*` (`proposal.created`, `proposal.refreshed`, `proposal.approved`, `proposal.promoted`), and `excision` updates. The daemon retains at most 128 updates in the broadcast buffer. Fetch a fresh snapshot on reconnect or a `reset` event, which reports the number of skipped updates.
+The dashboard (`GET /`), snapshot, UI API (`/api/ui/*`), RPC, lens and event endpoints require the bearer token. `GET /` serves the self-contained, zero-CDN **Interactive Local Web Review UI** with live SSE updates (`/events`), Track and `proposal:<slug>` views (gate status, approval state, and conflict feedback), side-by-side **Superposition Collapse** (with live non-mutating `ket_check`), a **Causal DAG & Audit Log** explorer (per-entry ML-DSA-87 verification badges, `ket_story` timelines, and causal taint preview), and a **Cryptographic Approval & Co-Sign** console for any independent authorized principal (human or permissioned agent). Every state-mutating UI action uses the prepare-sign-submit API (`/api/ui/prepare-resolve`, `/api/ui/prepare-approve`, `/api/ui/submit-signed`) and fails closed without an explicit client-side ML-DSA-87 signature — generate one locally with `ket sign --payload-b64 <payload>` without ever giving private keys to the daemon. During verification, `ket_read`, `ket_status`, `ket_explore`, `ket_tracks` and the dashboard use the last committed snapshot. The event stream starts with `stream.connected` and publishes versioned `KetEvent` envelopes (`frontier.advanced`, `superposition.*`, `finality.*`, `proposal.created`, `proposal.refreshed`, `proposal.approved`, `proposal.integrated`, `proposal.deleted`, `security.excision`, `crl.*`) with `Last-Event-ID` / `?since=<seq>` cursor replay. Fetch a fresh snapshot on reconnect or a `stream.reset` event.
 
 `ket land` signs each lens patch locally and submits it to the running daemon for verification and commit. `ket sync` asks the daemon for the current store revision and checks it under the workspace lock before projecting files locally. Use the same store root for both commands. A stale or unauthenticated submission fails without retrying the write. Inspect `ket log` after a lost response. Without a live daemon, both commands work directly on disk. The lifetime lock on `.ket/daemon.lock` lets the CLI ignore a descriptor left by a crashed process. The daemon also checks for external commits every half second.
 
-Use `--webhook-url` (and optional `--webhook-secret` or `KET_WEBHOOK_SECRET`) to emit outbound HTTPS/HTTP proposal lifecycle notifications (`proposal.created`, `proposal.refreshed`, `proposal.approved`, `proposal.promoted`) signed with HMAC-SHA256 in `X-Ket-Signature: sha256=<hex>` so KetHub, Vercel, Cloudflare, or CI can trigger external builds and track deployment URLs outside Ket core.
+Use `--webhook-url` (and optional `--webhook-secret` or `KET_WEBHOOK_SECRET`) to emit outbound HTTPS/HTTP proposal lifecycle notifications (`proposal.created`, `proposal.refreshed`, `proposal.approved`, `proposal.integrated`) signed with HMAC-SHA256 in `X-Ket-Signature: sha256=<hex>` so KetHub, Vercel, Cloudflare, or CI can trigger external builds and track deployment URLs outside Ket core.
 
 ### Check a project
 
@@ -147,16 +147,20 @@ When agents disagree, `ket status` lists the pending patches and conflicts. Run 
 
 `ket checkout F0` inspects the initial snapshot. Add `--out ../old-snapshot` to export into a **new** directory. `ket revert <patch-id>` lands a signed inverse and refuses overlapping edits or a failed verification. Use `ket excise <actor>` only for a compromised actor. This also removes causally tainted work. After a resolution, revert or excision, run `ket sync` to bring the frontier into your working files.
 
-Use `ket env` or `ket env list` to inspect environment frontiers and proposals, or `ket proposal list` for active proposals. `ket proposal` and `ket promote` are also available under `ket env`.
+Use `ket track` or `ket track list` to inspect declared Track frontiers, `integrateFrom` source rules, approval gates, and active proposals (or `ket init --tracks main` / `--tracks dev,qa,prod` to choose a topology at initialization). Submitting a Proposal requests integration into its destination Track, and independent approval authorizes that revision against the Track's gates:
 
 ```sh
-ket env promote dev staging
+ket track list
+ket integrate dev staging
 ket proposal create checkout p_1_operator-local --base prod
-ket proposal list
-# An independent authorized reviewer (human or permissioned agent) signs the approval.
+ket proposal list                    # shows clean/conflict gate status and approvals
+# An independent authorized reviewer (human or permissioned agent) authorizes integration:
 ket proposal approve checkout --key-file /path/to/reviewer-key.json
-ket promote proposal:checkout prod
+# Today, explicitly invoke integration (automatic integration once the final gate passes is tracked in #230/#231):
+ket integrate proposal:checkout prod
 ```
+
+See [Tracks, Proposals & Workflows](docs/tracks-proposals-and-workflows.md) for single-Track, staged, and branching Track DAG topologies, selective backports, automatic Proposal integration, and upgrading from pre-Track `environments`/`promote` configs.
 
 For a separate IDE directory, the explicit lens workflow remains available.
 
@@ -205,7 +209,7 @@ For Jest use `"jest": ["node", "node_modules/jest/bin/jest.js", "--runInBand", "
 - `ket check .` in an initialized workspace compares local files with the stored frontier. `ket_check` and signed landings check the candidate. Ket runs only affected suites. With runners enabled, `ket land` groups file edits into one signed candidate so a new test can accompany its fix.
 - `redToGreen` requires each new inline witness and each new or changed test case to fail against the base and pass on the candidate. Ket transplants the changed test file onto the base and collects per-case machine-readable reports from Vitest (`--reporter=json --outputFile`), Jest (`--json --outputFile`), and pytest (`--junitxml`), using stable case IDs while retaining file-level selection when `redToGreen` is disabled. Setup errors, skipped cases, collection failures, missing reports, missing commands and timeouts fail verification.
 - With probes configured, Loop 1 returns `tentative`. A worker processes the signed log in order outside the workspace lock. Exit zero settles the patch after all probes pass. A nonzero exit excises the failing patch, replays surviving changes, and excises later tentative changes only if they cannot be replayed. The signed audit log stays intact. A missing executable or timeout leaves the patch tentative for retry on the next trusted open.
-- Inspect `finality` in `ket_status` / `ket_explore` or read `finality` SSE events with `patchId`, `state` and `reason`. Rollback updates the stored frontier and environment patch lists. Run `ket sync` to update working files while preserving local edits. Without probes, successful Loop 1 verification settles immediately.
+- Inspect `finality` in `ket_status` / `ket_explore` or read `finality.*` SSE events with `patchId`, `state` and `reason`. Rollback updates the stored frontier and Track patch lists. Run `ket sync` to update working files while preserving local edits. Without probes, successful Loop 1 verification settles immediately.
 
 ### Workspace durability
 
@@ -217,7 +221,7 @@ Ket syncs sibling temporary files before replacing state and syncs parent direct
 
 - **Connect an agent.** Use `ket serve <src-dir> --profile agent` over stdio or connect to `ket serve-http` at `/mcp` with Streamable HTTP. [The agent guide](AGENTS-MCP.md) covers resource subscriptions, local signing with `ket agent-proxy`, and the Rust and TypeScript clients. The agent profile lists `ket_explore`, `ket_read`, `ket_check`, `ket_land`, and `ket_resolve`.
 - **Polyglot & Tauri-aware.** ket unifies TypeScript/TSX (Next.js App Router directives, `tsconfig.json` paths, opaque assets), Rust (`#[tauri::command]` + `rustc` witness runner), Svelte SFC (lossless markup & `<style>` CST), and Python into one semantic graph — catching cross-language Rust ↔ Svelte IPC breaks before `cargo tauri build`.
-- **Review changes together.** Auto-rebasing Proposals (`proposal:<slug>`) refresh automatically when their base environment advances, emit vendor-neutral lifecycle webhooks (`--webhook-url`) and SSE events (`proposal.*`), and promote cleanly from `Goal → Proposal → Approve → Promote`.
+- **Review changes together.** Auto-rebasing Proposals (`proposal:<slug>`) request integration into a destination Track, refresh automatically when that Track advances, emit vendor-neutral lifecycle webhooks (`--webhook-url`) and versioned `KetEvent` SSE updates (`proposal.*`, including `proposal.integrated`), and integrate cleanly once approved and verified.
 - **Manage access.** [Keys and certificates](ACCESS.md) covers user-scoped private keys, actor enrollment, short-lived agent certificates, revocation and policy gates.
 - **Sign & verify releases offline.** `ket release keygen --pin`, `ket release status`, `ket release sign`, `ket release verify`, `ket release rotate`, and `ket release revoke` attest frozen Frontier snapshots using standards-compliant **RFC 8554 / NIST SP 800-208 LMS/HSS** keypairs with pinned `.ket/config.json` trust roots and atomic WAL-journaled leaf reservation. Keep the key and its reservation journal together outside the workspace.
 - **Work with Git.** `ket git-export <src-dir> <git-dir>` exports any verified Frontier into a standard Git commit.
@@ -239,7 +243,7 @@ Legacy signatures over just the actor, module and code are rejected. Withdraw an
 | Path | What you’ll find |
 | --- | --- |
 | [docs/](docs/README.md) | Plain-English architecture & design docs for the current system plus the [North Star Vision](docs/VISION.md) |
-| [crates/ket-core/](crates/ket-core/) | Semantic graph, Patch Algebra, Superpositions, Frontier Solver, Environments/Proposals & 600-trace Lean 4 oracle verifier |
+| [crates/ket-core/](crates/ket-core/) | Semantic graph, Patch Algebra, Superpositions, Frontier Solver, Tracks/Proposals & 600-trace Lean 4 oracle verifier |
 | [crates/ket-crypto/](crates/ket-crypto/) | `ML-DSA-87` (FIPS 204), `SHA-512` hash-chained log with tip attestations, capability gate, taint excision, short-lived cert TTL/CRL & persistent stateful **RFC 8554 / SP 800-208 LMS/HSS** release signing |
 | [crates/ket-lang/](crates/ket-lang/) | Pluggable lazy `LanguageRegistry`, `oxc_parser` TS/TSX + Next.js, Rust (`rustc`), Svelte SFC, Python & Tauri IPC bridge |
 | [crates/ket-daemon/](crates/ket-daemon/) | Shared HTTP/SSE/MCP daemon, offline Interactive Web Review UI (`GET /`, `/api/ui/*`), 5-verb agent profile, outbound proposal lifecycle webhooks, durable `.ket/` store, IDE workspace loop, Git bridge & local/HTTP(S) sync |

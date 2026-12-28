@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 /// Org-wide guardrail rule matched by glob pattern (e.g. `"prod*"`, `"*-prod"`) against custom
 /// repository track names.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OrgTrackPolicyRule {
     pub track_pattern: String,
     #[serde(default)]
@@ -37,7 +37,7 @@ fn default_star_patterns() -> Vec<String> {
 
 /// Organization-level capability policy baseline and guardrails inherited by all org repositories.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OrgCapabilityPolicy {
     pub org_id: String,
     pub baseline: CapabilityPolicy,
@@ -494,7 +494,7 @@ fn check_bool_override(
 
 /// Optional per-repository overrides merged onto an [`OrgCapabilityPolicy`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RepoCapabilityOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_nodes: Option<Vec<NodeId>>,

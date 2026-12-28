@@ -25,7 +25,7 @@ Running an entire repository's test suite on every small edit does not scale to 
 
 ## 2. Warm Incremental Verification & Content-Addressed Verification Cache
 
-Cold-compiling a whole project from scratch on every agent edit adds seconds of unnecessary overhead, and agents frequently retry edits, rebase proposals over unrelated advances, or promote already-checked changes. Ket combines two complementary acceleration layers:
+Cold-compiling a whole project from scratch on every agent edit adds seconds of unnecessary overhead, and agents frequently retry edits, rebase proposals over unrelated advances, or integrate already-checked changes. Ket combines two complementary acceleration layers:
 
 1. **Warm incremental overlays (`WarmVerificationPool`, `crates/ket-lang/src/warm.rs`):**
    - Instead of exporting the entire repository to a brand-new temp directory every time, Ket keeps a warm overlay directory per workspace.
@@ -37,7 +37,7 @@ Cold-compiling a whole project from scratch on every agent edit adds seconds of 
      - **Witness / suite definition & runner config:** Inline witness body/targets or selected test suite source, selector, and runner argv.
      - **Config & lockfile assets:** Content digests of `tsconfig.json`, `Cargo.toml`, `Cargo.lock`, `package.json`, `pyproject.toml`, type definitions, and other non-test assets.
      - **Verifier & sandbox fingerprint:** Compiler/interpreter/runner binary digest and `--version` output (e.g. `tsc`, `rustc`, `cargo`, `python`, or configured test runner scripts) plus determinism/sandbox tier.
-   - **Positive and negative caching:** Exact hits skip redundant typecheck, inline witness, and selected test-suite execution across `ket_check`, `ket_land`, proposal auto-rebase, and promotion gates — returning both passing verdicts and cached compiler/test failure diagnostics immediately when an agent regenerates a semantically identical subgraph.
+   - **Positive and negative caching:** Exact hits skip redundant typecheck, inline witness, and selected test-suite execution across `ket_check`, `ket_land`, proposal auto-rebase, and integration gates — returning both passing verdicts and cached compiler/test failure diagnostics immediately when an agent regenerates a semantically identical subgraph.
    - **Strict safety & determinism boundaries:**
      - **Red-to-green stays strictly sound:** Base-Frontier and candidate-Frontier outcomes are cached separately under their exact subgraph digests, and per-case red-on-base / green-on-candidate evaluation always runs on the reports.
      - **Determinism tier scoping:** Caches deterministic typechecks and sandboxed local unit witnesses/suites by default, supports seed-keyed bounded-TTL entries, and **never** caches across external-network effects (`EffectNet`), unsandboxed witness runs (`--unsafe-unsandboxed-witnesses`), transient infrastructure errors/timeouts, or Loop-2 behavioral probes.
@@ -69,7 +69,7 @@ Loop 1 passes ──► Patch lands as Tentative
               │ All probes pass    │ Any probe exits non-zero
               ▼                    ▼
           Settled             RolledBack / Excised
-                              - Bad patch excised from Frontier & envs
+                              - Bad patch excised from Frontier & tracks
                               - Surviving unrelated patches replayed cleanly
                               - Later tentative patches only excised if they
                                 can no longer replay cleanly
@@ -85,10 +85,10 @@ Loop 1 passes ──► Patch lands as Tentative
 - **Property-based & stateful fuzzing suites:** `fast-check`, `hypothesis`, `proptest`, `kani`
 - **Custom structured adapters:** `json` (structured `{ "passed": false, "counterexample": { ... } }` output) and `command` (auto-detecting counterexample parser)
 
-Each profile supports explicit `id`, `kind`, `command`, `timeoutMs`, `seed`, `maxExamples`, `maxSteps`, `targetPaths`, `specFiles`, `runAsBackgroundProbe` (default `true`), `requireOnPromoteEnvs` (e.g. `["staging", "prod"]`), and `allowCache` (default `false`).
+Each profile supports explicit `id`, `kind`, `command`, `timeoutMs`, `seed`, `maxExamples`, `maxSteps`, `targetPaths`, `specFiles`, `runAsBackgroundProbe` (default `true`), `requireOnIntegrateTracks` (e.g. `["staging", "prod"]`), and `allowCache` (default `false`).
 
-- **Fast Loop-1 + Asynchronous Loop-2 + Synchronous Promotion Gates:** Routine `ket_land` calls stay fast by running Loop-1 unit/contract checks synchronously while executing heavier model-checking and property probes asynchronously in Loop 2. Setting `requireOnPromoteEnvs: ["staging", "prod"]` additionally executes those probes **synchronously** during `ket_promote` / `ket promote`, blocking promotion with the structured counterexample trace whenever an invariant is violated.
-- **OS sandbox & cache discipline:** Every behavioral probe executes inside Ket's OS-level sandbox (`crates/ket-lang/src/sandbox.rs`) with scrubbed host environment variables and safe `KET_PROBE_*` configuration variables. Loop-2 background probes and unseeded probabilistic probes **never** read or write `.ket/cache/`; synchronous promotion-gate probes may opt into bounded-TTL `SeededBounded` caching only when `allowCache: true`, an explicit `seed` is set, and execution is sandboxed without `EffectNet`.
+- **Fast Loop-1 + Asynchronous Loop-2 + Synchronous Integration Gates:** Routine `ket_land` calls stay fast by running Loop-1 unit/contract checks synchronously while executing heavier model-checking and property probes asynchronously in Loop 2. Setting `requireOnIntegrateTracks: ["staging", "prod"]` additionally executes those probes **synchronously** during `ket_integrate` / `ket integrate`, blocking integration with the structured counterexample trace whenever an invariant is violated.
+- **OS sandbox & cache discipline:** Every behavioral probe executes inside Ket's OS-level sandbox (`crates/ket-lang/src/sandbox.rs`) with scrubbed host environment variables and safe `KET_PROBE_*` configuration variables. Loop-2 background probes and unseeded probabilistic probes **never** read or write `.ket/cache/`; synchronous integration-gate probes may opt into bounded-TTL `SeededBounded` caching only when `allowCache: true`, an explicit `seed` is set, and execution is sandboxed without `EffectNet`.
 - **Shortest counterexample traces (`CounterexampleTrace`):** When a structured behavioral probe fails, Ket parses the minimal/shrunk failing input and state-transition steps (Quint `[State N]`, TLA+ `State N:`, `hypothesis` `Falsifying example:`, `proptest` `minimal failing input:`, `fast-check` `Counterexample:` + `Shrunk N time(s)`, `kani` concrete playback, or structured JSON), transitions the tentative patch to `FinalityState::RolledBack` (`"rolled_back"`), persists the `CounterexampleTrace` durably in finality state, and surfaces it in `ket_status`, `ket status`, and `finality` SSE events.
 - **No silent loss on tool errors:** If a probe executable is missing or times out, the patch stays `Tentative` for retry on the next trusted open rather than silently settling or falsely rolling back.
 - **Instant settlement when no background probes are configured:** Without background probes, passing Loop 1 settles the patch immediately.

@@ -134,7 +134,10 @@ fn cli_single_track_init_and_custom_dag_lifecycle_with_secret_run_wiring() {
         ],
     );
     let scratch_show = ket_ok(&root, &key_home, &["track", "show", "scratch"]);
-    assert!(scratch_show.contains("secretScope:         disabled"), "{scratch_show}");
+    assert!(
+        scratch_show.contains("secretScope:         disabled"),
+        "{scratch_show}"
+    );
 
     let set_secret = ket_cmd(
         &root,
@@ -259,4 +262,30 @@ fn cli_single_track_init_and_custom_dag_lifecycle_with_secret_run_wiring() {
         !unpriv_create.status.success(),
         "actor without canManagePolicy must not create tracks"
     );
+}
+
+#[test]
+fn cli_rejects_legacy_env_and_promote_commands_and_help_uses_track_and_integrate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+
+    for legacy_args in [
+        vec!["env", "list"],
+        vec!["promote", "dev", "prod"],
+        vec!["cert", "issue", "bot", "--allowed-envs", "dev"],
+        vec!["policy", "set", "bot", "--can-approve-envs", "prod"],
+    ] {
+        let out = ket_cmd(tmp.path(), &home, &legacy_args, None);
+        assert!(
+            !out.status.success(),
+            "legacy CLI invocation {legacy_args:?} must fail closed"
+        );
+    }
+
+    let help = ket_ok(tmp.path(), &home, &["--help"]);
+    assert!(help.contains("track"), "{help}");
+    assert!(help.contains("integrate"), "{help}");
+    assert!(!help.contains("\n  env "), "{help}");
+    assert!(!help.contains("\n  promote "), "{help}");
 }

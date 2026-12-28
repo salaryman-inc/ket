@@ -144,7 +144,7 @@ fn attach_counting_verifier(ws: &mut KetWorkspaceServer) -> Arc<AtomicUsize> {
 }
 
 #[test]
-fn repeated_check_land_proposal_rebase_and_promote_hit_cache_for_pass_and_fail() {
+fn repeated_check_land_proposal_rebase_and_integrate_hit_cache_for_pass_and_fail() {
     let dir = make_py_repo();
     let mut ws = KetWorkspaceServer::new(dir.path(), None, McpProfile::Full).unwrap();
     let key_a = ActorKeyPair::generate("agent-a").unwrap();

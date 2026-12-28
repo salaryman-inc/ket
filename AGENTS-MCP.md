@@ -14,7 +14,7 @@ The workspace operator (or an orchestrator agent granted `--can-issue-certs`) is
 
 ```sh
 ket cert issue alice --public-key "$HOME/alice.pub" --out "$HOME/alice.cert" \
-  --allowed-modules pricing --allowed-envs dev --ttl 3600
+  --allowed-modules pricing --allowed-tracks dev --ttl 3600
 ket serve-http . --profile agent --port 4173
 ```
 
@@ -62,7 +62,7 @@ Direct clients can run `ket serve . --profile agent` over newline-delimited stdi
 | `ket://status` | Nodes, pending patches, conflicts, test witnesses, patch finality and audit integrity |
 | `ket://superpositions` | Active superpositions and causal conflicts |
 | `ket://node/{id}` | Semantic node and rendered code, without changing tracked reads |
-| `ket://envs` | Environments, active proposals, and proposal lifecycle events |
+| `ket://tracks` | Tracks, `integrateFrom` graph, active proposals, gate status, and proposal lifecycle events |
 
 Each HTTP session supports one live GET stream. At most 256 sessions are retained. Idle sessions with no stream are eligible for cleanup after 30 minutes. Direct stdio checks for external commits every half second while subscribed. The legacy `POST /rpc` endpoint supports one-shot reads and tool calls. Use `/mcp` for subscriptions.
 

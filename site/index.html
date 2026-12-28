@@ -167,15 +167,15 @@
             <small>Live proposals</small>
             <h3>See what would ship today</h3>
             <p>
-              A Git branch stays at its current commit when production moves. A ket proposal groups
-              selected patches on top of a target environment. When that environment advances, ket reapplies those
-              patches and reports new conflicts. An independent reviewer can approve a clean proposal for
-              promotion.
+              A Git branch stays at its current commit when <code>main</code> moves. A ket proposal groups
+              selected patches as an integration request against a destination Track. When that Track advances, ket reapplies those
+              patches and reports gate status and any new conflicts. An independent reviewer can authorize a clean proposal for
+              integration.
             </p>
             <p>
               <a
-                href="https://github.com/salaryman-inc/ket/blob/main/docs/environments-proposals-and-workflows.md"
-                >Environments, proposals &amp; workflows ↗</a
+                href="https://github.com/salaryman-inc/ket/blob/main/docs/tracks-proposals-and-workflows.md"
+                >Tracks, proposals &amp; workflows ↗</a
               >
             </p>
           </div>
@@ -227,7 +227,7 @@
             <p>
               A signed Git commit identifies a signer. ket also checks what that signer can do. Each
               agent signs its patch locally. Its policy can limit edits to specific functions, modules
-              and environments, and require review when a patch introduces a tracked network or
+              and tracks, and require review when a patch introduces a tracked network or
               database operation. These rules govern which changes can land. They do not sandbox
               the agent’s process.
             </p>

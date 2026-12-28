@@ -429,7 +429,7 @@ fn agent_signer_rejects_invalid_and_self_referencing_parents() {
 }
 
 #[test]
-fn agent_signer_rejects_altered_target_env_or_solve_mode_during_preparation() {
+fn agent_signer_rejects_altered_target_track_or_solve_mode_during_preparation() {
     let (_root, mut ws, signer, _secret, request) = signer_fixture();
     for (field, value) in [("targetTrack", "prod"), ("solveMode", "queue")] {
         let err = signer

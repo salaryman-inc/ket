@@ -2000,7 +2000,7 @@ pub fn push_target(
 /// Pull verified updates from a local filesystem remote.
 ///
 /// Bootstraps an empty store, fast-forwards a verified prefix, or algebraically reconciles
-/// diverged local patches. No private keys, policies, webhooks, environment configuration,
+/// diverged local patches. No private keys, policies, webhooks, track configuration,
 /// or working files are accepted.
 pub fn pull(ws: &mut KetWorkspaceServer, remote: &Path) -> Result<Transfer> {
     let remote_key = remote_anchor_key_path(remote);

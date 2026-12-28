@@ -1,5 +1,5 @@
 use super::vcs::{bytes, History, Repo};
-use super::{body, micros, node, patch, Report, Result, Track};
+use super::{body, micros, node, patch, Report, Result, Suite};
 use ket_agent::AgentSigner;
 use ket_core::{
     apply_patch_set, BindingContext, CausalPatch, Contract, Edge, EdgeKind, GraphOp, KetRepo,
@@ -137,7 +137,7 @@ fn nodes(report: &mut Report<'_>, size: usize) -> Result<()> {
     let [multi_p50, multi_p99] = percentiles(multi);
     let [diff_p50, diff_p99] = percentiles(diffs);
     report.row(
-        Track::B,
+        Suite::B,
         "Nodes",
         size,
         "ket",
@@ -173,7 +173,7 @@ fn nodes(report: &mut Report<'_>, size: usize) -> Result<()> {
         return Err("incremental projection wrote unexpected files".into());
     }
     report.row(
-        Track::B,
+        Suite::B,
         "Merkle diff and projection",
         size,
         "ket",
@@ -265,7 +265,7 @@ fn nodes(report: &mut Report<'_>, size: usize) -> Result<()> {
     }
     let [p50, p99] = percentiles(selections);
     report.row(
-        Track::B,
+        Suite::B,
         "Dirty cone",
         size,
         "ket",
@@ -376,7 +376,7 @@ fn checkpoint_storage(report: &mut Report<'_>, size: usize, graph: &SemanticGrap
     let [delta_p50, delta_p99] = percentiles(delta_writes);
     let bytes_reduction_ratio = full_stats.bytes_written as f64 / delta_bytes.max(1) as f64;
     report.row(
-        Track::B,
+        Suite::B,
         "Checkpoint storage",
         size,
         "ket",
@@ -576,7 +576,7 @@ fn measure_verification_lang(
     let speedup = cold_ms / warm_p50_ms.max(0.001);
     let cache_hit_speedup = cold_ms / cache_hit_p50_ms.max(0.001);
     report.row(
-        Track::B,
+        Suite::B,
         "Incremental verification",
         size,
         system,
@@ -778,7 +778,7 @@ fn signer_preparation(report: &mut Report<'_>, size: usize, graph: &SemanticGrap
     let [cached_p50, cached_p99] = percentiles(cached_times);
     let reduction_ratio = full_graph_bytes as f64 / cold_bytes.max(1) as f64;
     report.row(
-        Track::B,
+        Suite::B,
         "Signer preparation",
         size,
         "ket",
@@ -888,7 +888,7 @@ fn history(report: &mut Report<'_>, count: usize) -> Result<()> {
     let objects = bytes(&store.join("objects"))?;
     let checkpoints = bytes(&store.join("checkpoints"))?;
     report.row(
-        Track::B,
+        Suite::B,
         "History",
         count,
         "ket",
@@ -914,7 +914,7 @@ fn history(report: &mut Report<'_>, count: usize) -> Result<()> {
         return Err("incomplete Git pack history".into());
     }
     report.row(
-        Track::B,
+        Suite::B,
         "History",
         count,
         "Git",

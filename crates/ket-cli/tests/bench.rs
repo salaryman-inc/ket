@@ -39,7 +39,7 @@ fn metrics<'a>(report: &'a Value, name: &str, system: &str, size: usize) -> &'a 
 #[test]
 fn scale_ceiling_projection_witnesses_and_checkpoint() {
     let (report, md) = run(&[
-        "--track",
+        "--suite",
         "b",
         "--max-nodes",
         "1001",
@@ -48,7 +48,14 @@ fn scale_ceiling_projection_witnesses_and_checkpoint() {
         "--max-patches",
         "9",
     ]);
-    assert!(md.contains("## Track B") && !md.contains("## Track A"));
+    assert!(md.contains("## Suite B") && !md.contains("## Suite A"));
+    assert!(!md.contains("## Track A") && !md.contains("## Track B"));
+    assert_eq!(report["options"]["suite"], "b");
+    assert!(report["options"].get("track").is_none());
+    for row in report["rows"].as_array().unwrap() {
+        assert_eq!(row["suite"], "b");
+        assert!(row.get("track").is_none());
+    }
     assert_eq!(md.matches("### Nodes\n").count(), 1);
     assert_eq!(report["schema_version"], 1);
     assert!(report["rows"].as_array().unwrap().len() >= 16);
@@ -129,13 +136,39 @@ fn zero_workloads_are_invalid() {
 }
 
 #[test]
+fn legacy_bench_track_flag_is_rejected_and_help_uses_suite() {
+    let home = tempfile::tempdir().unwrap();
+    let legacy = Command::new(env!("CARGO_BIN_EXE_ket"))
+        .env("KET_HOME", home.path())
+        .env_remove("KET_SIGNING_KEY")
+        .args(["bench", "--track", "b"])
+        .output()
+        .unwrap();
+    assert_eq!(legacy.status.code(), Some(2));
+    let help = Command::new(env!("CARGO_BIN_EXE_ket"))
+        .env("KET_HOME", home.path())
+        .env_remove("KET_SIGNING_KEY")
+        .args(["bench", "--help"])
+        .output()
+        .unwrap();
+    assert!(help.status.success());
+    let stdout = String::from_utf8(help.stdout).unwrap();
+    assert!(stdout.contains("--suite"), "{stdout}");
+    assert!(stdout.contains("Suite A"), "{stdout}");
+    assert!(!stdout.contains("--track"), "{stdout}");
+    assert!(!stdout.contains("Track A"), "{stdout}");
+}
+
+#[test]
 #[cfg_attr(
     debug_assertions,
     ignore = "run the full comparison with cargo test --release"
 )]
-fn two_track_comparison() {
+fn two_suite_comparison() {
     let (report, md) = run(&[]);
-    assert!(md.contains("## Track A") && md.contains("## Track B"));
+    assert!(md.contains("## Suite A") && md.contains("## Suite B"));
+    assert!(!md.contains("## Track A") && !md.contains("## Track B"));
+    assert_eq!(report["options"]["suite"], "all");
     assert!(md.contains("skipped (enable with --jj)"));
     for size in [5, 20, 50] {
         assert_eq!(

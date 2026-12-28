@@ -1115,7 +1115,7 @@ mod tests {
     }
 
     #[test]
-    fn dev_checkpoint_recovery_never_leaks_unpromoted_edits_into_prod() {
+    fn dev_checkpoint_recovery_never_leaks_unintegrated_edits_into_prod() {
         let src_dir = tempfile::tempdir().unwrap();
         let store_dir = tempfile::tempdir().unwrap();
         fs::write(src_dir.path().join("m.ts"), "export function f() { return 0; }\n").unwrap();

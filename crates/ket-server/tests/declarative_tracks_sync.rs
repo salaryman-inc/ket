@@ -176,13 +176,9 @@ fn ket_server_syncs_custom_dag_topology_and_enforces_org_glob_ceilings() {
     let tok_body: Value = tok_resp.body_mut().read_json().unwrap();
     let bearer = tok_body["token"].as_str().unwrap().to_string();
 
-    let mut bad_ws = KetWorkspaceServer::new_with_key_home(
-        &bad_root,
-        None,
-        McpProfile::Full,
-        Some(bad_home),
-    )
-    .unwrap();
+    let mut bad_ws =
+        KetWorkspaceServer::new_with_key_home(&bad_root, None, McpProfile::Full, Some(bad_home))
+            .unwrap();
     attach_fast_ts_verifier(&mut bad_ws);
     let landed_a = signed_tool(
         &mut bad_ws,
@@ -353,4 +349,106 @@ fn ket_server_syncs_custom_dag_topology_and_enforces_org_glob_ceilings() {
     assert_eq!(ws_c.default_proposal_base(), "eu-prod");
     assert_eq!(ws_c.tracks.tracks["qa"].patch_ids, vec![pid_a]);
     assert!(ws_c.tracks.tracks["eu-prod"].patch_ids.is_empty());
+}
+
+#[test]
+fn ket_server_syncs_single_track_and_staged_topologies_and_rejects_legacy_fields() {
+    let legacy_oidc = serde_json::from_value::<ket_server::oidc::OidcClaimPolicyRule>(json!({
+        "claimKey": "role",
+        "claimValue": "ci",
+        "policyCeiling": CapabilityPolicy::default(),
+        "allowedEnvs": ["dev"]
+    }));
+    assert!(
+        legacy_oidc.is_err(),
+        "OidcClaimPolicyRule must fail closed on legacy allowedEnvs"
+    );
+
+    let data_dir = tempdir().unwrap();
+    let admin_token = "admin-tok-staged-221";
+    let srv_cfg = KetServerConfig::local(data_dir.path(), "127.0.0.1:0", admin_token).unwrap();
+    let server = KetServerHandle::start(srv_cfg).unwrap();
+    let base = server.addr.clone();
+    let agent = http_agent();
+
+    let org_resp = agent
+        .post(&format!("{base}/v1/orgs"))
+        .header("Authorization", &format!("Bearer {admin_token}"))
+        .send_json(json!({
+            "orgId": "solo",
+            "displayName": "Solo Org",
+            "policy": OrgCapabilityPolicy::new("solo", CapabilityPolicy::operator_full()),
+        }))
+        .unwrap();
+    assert_eq!(org_resp.status().as_u16(), 201);
+
+    let single_cfg = TracksConfig::from_track_names(&["main"], false).unwrap();
+    let create_single = agent
+        .post(&format!("{base}/v1/orgs/solo/repos"))
+        .header("Authorization", &format!("Bearer {admin_token}"))
+        .send_json(json!({
+            "repo": "app",
+            "tracks": single_cfg,
+        }))
+        .unwrap();
+    assert_eq!(create_single.status().as_u16(), 201);
+
+    let legacy_put = agent
+        .put(&format!("{base}/v1/repos/solo/app/tracks"))
+        .header("Authorization", &format!("Bearer {admin_token}"))
+        .send_json(json!({
+            "defaultLanding": "dev",
+            "defaultProposalBase": "prod",
+            "definitions": {
+                "dev": {},
+                "prod": { "promotesFrom": ["dev"], "requireApproval": true }
+            }
+        }))
+        .unwrap();
+    assert!(
+        legacy_put.status().as_u16() == 400 || legacy_put.status().as_u16() == 422,
+        "ket-server PUT /tracks must fail closed on legacy promotesFrom: {}",
+        legacy_put.status()
+    );
+
+    let staged_cfg = TracksConfig::from_track_names(&["dev", "qa", "prod"], true).unwrap();
+    let create_staged = agent
+        .post(&format!("{base}/v1/orgs/solo/repos"))
+        .header("Authorization", &format!("Bearer {admin_token}"))
+        .send_json(json!({
+            "repo": "staged",
+            "tracks": staged_cfg,
+        }))
+        .unwrap();
+    assert_eq!(create_staged.status().as_u16(), 201);
+
+    let mut get_single = agent
+        .get(&format!("{base}/v1/repos/solo/app/tracks"))
+        .header("Authorization", &format!("Bearer {admin_token}"))
+        .call()
+        .unwrap();
+    assert_eq!(get_single.status().as_u16(), 200);
+    let single_body: Value = get_single.body_mut().read_json().unwrap();
+    assert_eq!(single_body["config"]["defaultLanding"], "main");
+    assert_eq!(single_body["config"]["defaultProposalBase"], "main");
+    assert!(single_body["tracks"].get("main").is_some());
+    assert!(single_body["tracks"].get("dev").is_none());
+
+    let mut get_staged = agent
+        .get(&format!("{base}/v1/repos/solo/staged/tracks"))
+        .header("Authorization", &format!("Bearer {admin_token}"))
+        .call()
+        .unwrap();
+    assert_eq!(get_staged.status().as_u16(), 200);
+    let staged_body: Value = get_staged.body_mut().read_json().unwrap();
+    assert_eq!(staged_body["config"]["defaultLanding"], "dev");
+    assert_eq!(staged_body["config"]["defaultProposalBase"], "prod");
+    assert_eq!(
+        staged_body["config"]["definitions"]["qa"]["integrateFrom"],
+        json!(["dev"])
+    );
+    assert_eq!(
+        staged_body["config"]["definitions"]["prod"]["integrateFrom"],
+        json!(["qa"])
+    );
 }

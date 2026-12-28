@@ -889,7 +889,7 @@ fn read_tracking_requires_signed_authentication_and_enforces_bounded_lru_evictio
 }
 
 #[test]
-fn proposal_approvals_bind_workspace_env_frontier_digest_derive_authors_reject_overwrite_and_invalidate() {
+fn proposal_approvals_bind_workspace_track_frontier_digest_derive_authors_reject_overwrite_and_invalidate() {
     let dir = tempfile::tempdir().unwrap();
     let key_home = tempfile::tempdir().unwrap();
     fs::write(
@@ -1928,7 +1928,7 @@ fn solve_repo_quarantines_stale_and_revoked_pending_patches_without_blocking_val
 }
 
 #[test]
-fn fail_closed_on_land_in_env_errors_malformed_witnesses_and_missing_ket_check_module() {
+fn fail_closed_on_land_in_track_errors_malformed_witnesses_and_missing_ket_check_module() {
     let dir = tempfile::tempdir().unwrap();
     let key_home = tempfile::tempdir().unwrap();
     let root = dir.path();
