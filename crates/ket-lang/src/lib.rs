@@ -3,6 +3,7 @@ pub mod cache;
 pub mod chunk_store;
 pub mod contracts;
 mod files;
+mod formatters;
 pub mod storage_codec;
 pub use assets::{
     asset_bytes, asset_bytes_with_store, asset_node, asset_node_from_blob_ref, binary_asset_digest,
@@ -37,6 +38,7 @@ pub mod resource_markdown;
 pub mod resource_structured;
 pub mod rust_lang;
 pub(crate) mod rust_scope;
+pub use formatters::ProjectionFormatters;
 pub mod sandbox;
 pub mod secrets;
 pub mod stubs;
