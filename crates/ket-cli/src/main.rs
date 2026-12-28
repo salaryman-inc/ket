@@ -183,10 +183,79 @@ struct CheckArgs {
     unsafe_unsandboxed_witnesses: bool,
 }
 
+#[derive(clap::Args)]
+struct GitExportArgs {
+    src_dir: PathBuf,
+    git_dir: PathBuf,
+    /// Override `BodyOnly` export policy (`contract-stubs` or `omit`)
+    #[arg(long)]
+    body_only_policy: Option<String>,
+    /// Override maximum `BlobRef` size in bytes exported inline to Git (default 50 MiB)
+    #[arg(long)]
+    max_blob_bytes: Option<u64>,
+    /// Override oversized `BlobRef` policy (`fail-closed`, `skip-with-manifest`, or `git-lfs-pointer`)
+    #[arg(long)]
+    oversized_blob_mode: Option<String>,
+}
+
+#[derive(clap::Args)]
+struct SignArgs {
+    #[arg(long)]
+    payload_b64: String,
+    #[arg(long)]
+    key_file: Option<PathBuf>,
+    #[arg(long)]
+    store: Option<PathBuf>,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(clap::Args)]
+struct InitArgs {
+    #[arg(default_value = ".")]
+    src_dir: PathBuf,
+    #[arg(long)]
+    store: Option<PathBuf>,
+    #[arg(long)]
+    actor: Option<String>,
+    /// Generate a fresh key in a new bucket without disturbing an existing key at this path
+    #[arg(long, conflicts_with = "recover_key")]
+    new_identity: bool,
+    /// Recover an interrupted init by verifying and enrolling an existing private key file
+    #[arg(long, conflicts_with = "new_identity")]
+    recover_key: Option<PathBuf>,
+    /// Comma-separated declarative track topology (e.g. `main` or `dev,staging,prod`)
+    #[arg(long, value_delimiter = ',')]
+    tracks: Option<Vec<String>>,
+}
+
+#[derive(clap::Args)]
+struct OpenArgs {
+    src_dir: PathBuf,
+    work_dir: PathBuf,
+    #[arg(long)]
+    store: Option<PathBuf>,
+}
+
+#[derive(clap::Args)]
+struct ServeArgs {
+    src_dir: PathBuf,
+    #[arg(long, default_value = "full")]
+    profile: String,
+    /// Allow witnesses to execute without full OS-level isolation if host primitives are unavailable
+    #[arg(long)]
+    unsafe_unsandboxed_witnesses: bool,
+}
+
+#[derive(clap::Args)]
+struct DeriveArgs {
+    sidecar: String,
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Reproduce a pinned binary output and update its .ket-derived lock
-    Derive { sidecar: String },
+    Derive(Box<DeriveArgs>),
     /// Replace the workspace superposition policy and update the config trust anchor
     SuperpositionPolicy(Box<SuperpositionPolicyArgs>),
     /// Inspect or refresh local dependency environments
@@ -216,30 +285,9 @@ enum Commands {
     /// Verify and project an existing Ket repository
     Clone(Box<onboarding::CloneArgs>),
     /// Initialize durable .ket/ workspace config & local ML-DSA-87 signing keypair
-    Init {
-        #[arg(default_value = ".")]
-        src_dir: PathBuf,
-        #[arg(long)]
-        store: Option<PathBuf>,
-        #[arg(long)]
-        actor: Option<String>,
-        /// Generate a fresh key in a new bucket without disturbing an existing key at this path
-        #[arg(long, conflicts_with = "recover_key")]
-        new_identity: bool,
-        /// Recover an interrupted init by verifying and enrolling an existing private key file
-        #[arg(long, conflicts_with = "new_identity")]
-        recover_key: Option<PathBuf>,
-        /// Comma-separated declarative track topology (e.g. `main` or `dev,staging,prod`)
-        #[arg(long, value_delimiter = ',')]
-        tracks: Option<Vec<String>>,
-    },
+    Init(Box<InitArgs>),
     /// Open a local IDE Lens workspace from the active Frontier
-    Open {
-        src_dir: PathBuf,
-        work_dir: PathBuf,
-        #[arg(long)]
-        store: Option<PathBuf>,
-    },
+    Open(Box<OpenArgs>),
     /// Land local IDE edits back into the Semantic Frontier
     Land(Box<LandArgs>),
     /// Sync local IDE Lens with latest Frontier, or pull -> algebraically reconcile -> push with a Ket remote
@@ -253,19 +301,7 @@ enum Commands {
     /// Export unified `SemanticGraph` to disk
     Export { src_dir: PathBuf, out_dir: PathBuf },
     /// Export verified public-surface Frontier to a Git commit
-    GitExport {
-        src_dir: PathBuf,
-        git_dir: PathBuf,
-        /// Override `BodyOnly` export policy (`contract-stubs` or `omit`)
-        #[arg(long)]
-        body_only_policy: Option<String>,
-        /// Override maximum `BlobRef` size in bytes exported inline to Git (default 50 MiB)
-        #[arg(long)]
-        max_blob_bytes: Option<u64>,
-        /// Override oversized `BlobRef` policy (`fail-closed`, `skip-with-manifest`, or `git-lfs-pointer`)
-        #[arg(long)]
-        oversized_blob_mode: Option<String>,
-    },
+    GitExport(Box<GitExportArgs>),
     /// Print dogfood telemetry summary
     Metrics { store_dir: PathBuf },
     /// Benchmark agent workflows and Frontier scaling in temporary repositories
@@ -290,14 +326,7 @@ enum Commands {
     /// Manage hosted `ket-server` orgs, repos, actors, policies, tokens, and release trust roots
     Server(Box<server::ServerCommand>),
     /// Run JSON-RPC 2.0 MCP server over stdio
-    Serve {
-        src_dir: PathBuf,
-        #[arg(long, default_value = "full")]
-        profile: String,
-        /// Allow witnesses to execute without full OS-level isolation if host primitives are unavailable
-        #[arg(long)]
-        unsafe_unsandboxed_witnesses: bool,
-    },
+    Serve(Box<ServeArgs>),
     /// Connect a stdio MCP host to a loopback daemon and sign edits locally
     AgentProxy(Box<agent_proxy::Options>),
     /// Run Language Server Protocol (`ket-lsp`) over stdio for live IDE diagnostics
@@ -306,16 +335,7 @@ enum Commands {
         workspace: Option<PathBuf>,
     },
     /// Sign a base64-encoded canonical payload locally with an ML-DSA-87 private key
-    Sign {
-        #[arg(long)]
-        payload_b64: String,
-        #[arg(long)]
-        key_file: Option<PathBuf>,
-        #[arg(long)]
-        store: Option<PathBuf>,
-        #[arg(long)]
-        json: bool,
-    },
+    Sign(Box<SignArgs>),
     /// Manage the shared local workspace daemon
     Daemon(Box<daemon::Options>),
     /// Configure named repository URLs and filesystem remotes
@@ -404,7 +424,7 @@ fn main() {
 fn run(cli: Cli) -> Result<(), String> {
     if !matches!(
         cli.command,
-        Commands::Serve { .. } | Commands::Daemon(_) | Commands::ProbeWorker { .. }
+        Commands::Serve(_) | Commands::Daemon(_) | Commands::ProbeWorker { .. }
     ) {
         ket_daemon::workspace::use_probe_process()?;
     }
@@ -440,14 +460,15 @@ fn run(cli: Cli) -> Result<(), String> {
             ensure_workspace(workspace.as_deref().unwrap_or_else(|| Path::new(".")))?;
             return ket_lsp::run_stdio_with_workspace(workspace, ensure_workspace);
         }
-        Commands::Sign {
-            payload_b64,
-            key_file,
-            store,
-            json,
-        } => {
+        Commands::Sign(args) => {
             use base64::engine::general_purpose::STANDARD as B64;
             use base64::Engine;
+            let SignArgs {
+                payload_b64,
+                key_file,
+                store,
+                json,
+            } = *args;
             let bytes = B64
                 .decode(payload_b64.trim())
                 .map_err(|e| format!("Invalid --payload-b64: {e}"))?;
@@ -479,14 +500,15 @@ fn run(cli: Cli) -> Result<(), String> {
         Commands::Clone(args) => return args.run(),
         Commands::Whoami { server } => return onboarding::whoami(server),
         Commands::Logout { server } => return onboarding::logout(&server),
-        Commands::Init {
-            src_dir,
-            store,
-            actor,
-            new_identity,
-            recover_key,
-            tracks,
-        } => {
+        Commands::Init(args) => {
+            let InitArgs {
+                src_dir,
+                store,
+                actor,
+                new_identity,
+                recover_key,
+                tracks,
+            } = *args;
             let store_root = store.as_ref().unwrap_or(&src_dir);
             if store_root.join(".ket/config.json").exists() {
                 return Err(
@@ -520,11 +542,12 @@ fn run(cli: Cli) -> Result<(), String> {
             println!("  keypair: {} (ML-DSA-87 local private key)", key.display());
             println!("  actorId: {}", kp.actor_id);
         }
-        Commands::Open {
-            src_dir,
-            work_dir,
-            store,
-        } => {
+        Commands::Open(args) => {
+            let OpenArgs {
+                src_dir,
+                work_dir,
+                store,
+            } = *args;
             let mut ws = KetWorkspaceServer::new(&src_dir, store, McpProfile::Full)?;
             let manifest = ws.with_snapshot(|ws| {
                 let mut manifest = open_human_lens(
@@ -878,7 +901,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 serde_json::to_string_pretty(&status).map_err(|e| e.to_string())?
             );
         }
-        Commands::Derive { sidecar } => ket_lang::derived::regenerate(Path::new("."), &sidecar)?,
+        Commands::Derive(args) => ket_lang::derived::regenerate(Path::new("."), &args.sidecar)?,
         Commands::Check(args) => {
             let CheckArgs {
                 dir,
@@ -1043,13 +1066,14 @@ fn run(cli: Cli) -> Result<(), String> {
                 out_dir.display()
             );
         }
-        Commands::GitExport {
-            src_dir,
-            git_dir,
-            body_only_policy,
-            max_blob_bytes,
-            oversized_blob_mode,
-        } => {
+        Commands::GitExport(args) => {
+            let GitExportArgs {
+                src_dir,
+                git_dir,
+                body_only_policy,
+                max_blob_bytes,
+                oversized_blob_mode,
+            } = *args;
             let ws = KetWorkspaceServer::new(&src_dir, None, McpProfile::Full)?;
             let mut policy = ws.git_export_policy.clone();
             if let Some(ref raw) = body_only_policy {
@@ -1082,11 +1106,12 @@ fn run(cli: Cli) -> Result<(), String> {
         Commands::Runner(r) => return r.run(),
         Commands::Provenance { action } => return provenance::run(*action),
         Commands::Secret { action } => return secret::run(*action),
-        Commands::Serve {
-            src_dir,
-            profile,
-            unsafe_unsandboxed_witnesses,
-        } => {
+        Commands::Serve(args) => {
+            let ServeArgs {
+                src_dir,
+                profile,
+                unsafe_unsandboxed_witnesses,
+            } = *args;
             let mut ws = KetWorkspaceServer::new(&src_dir, None, parse_profile(&profile))?
                 .with_unsafe_unsandboxed_witnesses(
                     unsafe_unsandboxed_witnesses || unsafe_unsandboxed_env_enabled(),
@@ -1122,7 +1147,7 @@ mod tests {
             .spawn(|| -> Result<(), String> {
                 let parsed = Cli::try_parse_from(["ket", "init", "--tracks", "main"])
                     .map_err(|e| e.to_string())?;
-                assert!(matches!(parsed.command, Commands::Init { .. }));
+                assert!(matches!(parsed.command, Commands::Init(_)));
 
                 let tmp = std::env::temp_dir().join(format!(
                     "ket_1mib_stack_{}_{}",
