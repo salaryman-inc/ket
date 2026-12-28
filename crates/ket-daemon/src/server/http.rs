@@ -1,5 +1,6 @@
 use super::descriptor::{random_token, Registration};
 use super::state::Dispatcher;
+use crate::workspace::LensPatchOutcome;
 use crate::KetWorkspaceServer;
 use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{header, HeaderValue, Method, StatusCode};
@@ -111,7 +112,7 @@ async fn rpc(
 async fn land(
     State(state): State<Shared>,
     Json(patch): Json<CausalPatch>,
-) -> Json<Result<Option<String>, String>> {
+) -> Json<Result<LensPatchOutcome, String>> {
     Json(state.land_lens(patch).await)
 }
 

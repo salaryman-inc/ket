@@ -17,9 +17,18 @@ pub(super) use tree::{after_land, ensure_lens, initialize, prepare_land};
 #[derive(Subcommand)]
 pub(super) enum Command {
     /// Inspect local edits, pending patches and conflicts
-    Status,
+    Status {
+        /// Emit structured JSON output
+        #[arg(long)]
+        json: bool,
+    },
     /// Show semantic and unified changes, optionally for a file or symbol
-    Diff { target: Option<String> },
+    Diff {
+        target: Option<String>,
+        /// Output format for superposition diffs (defaults to stacked when non-TTY, side-by-side in a TTY)
+        #[arg(long, value_enum)]
+        format: Option<resolve::DiffFormat>,
+    },
     /// List signed audit entries and causal parents
     Log,
     /// Inspect one patch or frontier (e.g. F2)
@@ -122,16 +131,21 @@ pub(crate) fn call_signed_tool(
 }
 
 pub(super) fn run(command: Command) -> Result<(), String> {
+    if let Command::Resolve(args) = command {
+        let root = work_dir(args.src.clone())?;
+        let mut ws = KetWorkspaceServer::new(root, args.store.clone(), McpProfile::Full)?;
+        return resolve::run(&mut ws, &args);
+    }
     let root = work_dir(None)?;
     let mut ws = KetWorkspaceServer::new(root, None, McpProfile::Full)?;
     match command {
-        Command::Status => tree::inspect(&ws, false, None),
-        Command::Diff { target } => tree::inspect(&ws, true, target.as_deref()),
+        Command::Status { json } => tree::inspect(&ws, false, None, json, None),
+        Command::Diff { target, format } => tree::inspect(&ws, true, target.as_deref(), false, format),
         Command::Log => history::print(&ws, None),
         Command::Show { revision } => history::print(&ws, Some(&revision)),
         Command::Checkout { frontier, out } => history::checkout(&ws, &frontier, out.as_deref()),
         Command::Revert { patch } => history::revert(&mut ws, &patch),
-        Command::Resolve(args) => resolve::run(&mut ws, &args),
+        Command::Resolve(_) => unreachable!(),
         Command::Env { action } => env::run(&mut ws, action.unwrap_or(env::Action::List)),
         Command::Promote(args) => env::run(&mut ws, env::Action::Promote(args)),
         Command::Proposal { action } => env::run(&mut ws, env::Action::Proposal { action }),

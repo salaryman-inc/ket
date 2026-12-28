@@ -1626,7 +1626,9 @@ fn enforces_cosign_envelope_log_reload_signatures_trust_anchor_seals_and_lens_ef
         .send_json(&clean_lens_patch)
         .unwrap();
     let ok_body: Value = ok_resp.body_mut().read_json().unwrap();
-    assert_eq!(ok_body["Ok"], json!("p_1_narrow-lens"), "{ok_body}");
+    assert_eq!(ok_body["Ok"]["outcome"], json!("landed"), "{ok_body}");
+    assert_eq!(ok_body["Ok"]["patchId"], json!("p_1_narrow-lens"), "{ok_body}");
+    assert_eq!(ok_body["Ok"]["frontier"], json!("F1"), "{ok_body}");
 
     drop(daemon);
     drop(shared);

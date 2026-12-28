@@ -1,6 +1,10 @@
 use super::{history, resolve};
 use ket_core::{GraphOp, SemanticGraph};
-use ket_daemon::{open_human_lens, KetWorkspaceServer, LocalLensManifest};
+use ket_daemon::{
+    open_human_lens, CausalConflictDetail, KetWorkspaceServer, LocalLensManifest,
+    SuperpositionDetail,
+};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha512};
 use similar::TextDiff;
 use std::collections::BTreeSet;
@@ -85,7 +89,8 @@ pub(crate) fn after_land(dir: &Path, files: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn summarize(base: &SemanticGraph, ops: &[GraphOp]) {
+fn summarize_entries(base: &SemanticGraph, ops: &[GraphOp]) -> Vec<(String, Value)> {
+    let mut lines = Vec::new();
     let mut paired = BTreeSet::new();
     for op in ops {
         if let GraphOp::AddNode { node } = op {
@@ -114,13 +119,29 @@ fn summarize(base: &SemanticGraph, ops: &[GraphOp]) {
             if let Some(old) = candidates.next() {
                 if candidates.next().is_none() && !paired.contains(&old.id) {
                     if old.module != node.module {
-                        println!("  MoveNode {}::{} -> {}", old.module, old.name, node.module);
+                        lines.push((
+                            format!("  MoveNode {}::{} -> {}", old.module, old.name, node.module),
+                            json!({
+                                "kind": "MoveNode",
+                                "symbol": format!("{}::{}", old.module, old.name),
+                                "nodeId": old.id,
+                                "targetModule": node.module,
+                            }),
+                        ));
                     }
                     if old.name != node.name {
-                        println!(
-                            "  RenameSymbol {}::{} -> {}",
-                            old.module, old.name, node.name
-                        );
+                        lines.push((
+                            format!(
+                                "  RenameSymbol {}::{} -> {}",
+                                old.module, old.name, node.name
+                            ),
+                            json!({
+                                "kind": "RenameSymbol",
+                                "symbol": format!("{}::{}", old.module, old.name),
+                                "nodeId": old.id,
+                                "newName": node.name,
+                            }),
+                        ));
                     }
                     paired.insert(old.id.clone());
                     paired.insert(node.id.clone());
@@ -137,32 +158,40 @@ fn summarize(base: &SemanticGraph, ops: &[GraphOp]) {
             _ => base.get_node(op.target_node_id()),
         };
         if let Some(node) = symbol {
-            println!(
-                "  {} {}::{} ({})",
-                history::operation(op),
-                node.module,
-                node.name,
-                node.id
-            );
+            let kind = history::operation(op);
+            lines.push((
+                format!("  {kind} {}::{} ({})", node.module, node.name, node.id),
+                json!({
+                    "kind": kind,
+                    "symbol": format!("{}::{}", node.module, node.name),
+                    "nodeId": node.id,
+                }),
+            ));
         }
     }
+    lines
 }
 
 pub(super) fn inspect(
     ws: &KetWorkspaceServer,
     diff: bool,
     target: Option<&str>,
+    json_status: bool,
+    diff_format: Option<resolve::DiffFormat>,
 ) -> Result<(), String> {
+    let effective_format = resolve::resolve_diff_format(diff_format);
+    let emit_json = json_status || (diff && effective_format == resolve::DiffFormat::Json);
     let root = &ws.source_dir;
     let m = if root.join(MANIFEST).exists() {
         LocalLensManifest::load(root)?
     } else {
         projected(ws)?
     };
+    let mut excision_warning = false;
     let mut base = match history::graph_at(ws, &m.base_frontier) {
         Ok(graph) => graph,
         Err(_) if !ws.excised_patch_ids.is_empty() => {
-            println!("Working base predates excision. Run 'ket sync' to refresh it.");
+            excision_warning = true;
             ws.repo.graph.clone()
         }
         Err(e) => return Err(e),
@@ -187,11 +216,16 @@ pub(super) fn inspect(
             }
         }
     }
-    println!(
-        "Frontier {}  working base {}",
-        ws.repo.frontier_id(),
-        m.base_frontier
-    );
+    if !emit_json {
+        if excision_warning {
+            println!("Working base predates excision. Run 'ket sync' to refresh it.");
+        }
+        println!(
+            "Frontier {}  working base {}",
+            ws.repo.frontier_id(),
+            m.base_frontier
+        );
+    }
     let files = m.changes(root)?;
     let mut ops = vec![];
     let mut changed = 0;
@@ -204,6 +238,7 @@ pub(super) fn inspect(
                 .ok()
                 .map(|p| p.to_string_lossy().replace('\\', "/"))
         });
+    let mut json_files: Vec<Value> = Vec::new();
     for (rel, current) in files {
         if target.is_some_and(|s| {
             s.replace('\\', "/") != rel
@@ -225,9 +260,13 @@ pub(super) fn inspect(
         } else {
             "M"
         };
-        println!("{change} {rel}");
+        if !emit_json {
+            println!("{change} {rel}");
+        }
         let text = current.as_deref().map(std::str::from_utf8).transpose();
         ops.extend(m.file_ops(&ws.registry, &base, &rel, current.as_deref())?);
+        let mut unified_diff_text: Option<String> = None;
+        let mut is_binary = false;
         if diff {
             let bytes = if let Some(digest) = old {
                 if digest.len() != 128 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -248,20 +287,132 @@ pub(super) fn inspect(
                 vec![]
             };
             if bytes.contains(&0) || current.as_ref().is_some_and(|data| data.contains(&0)) {
-                println!("Binary files differ");
+                is_binary = true;
+                if !emit_json {
+                    println!("Binary files differ");
+                }
             } else if let (Ok(before), Ok(after)) = (std::str::from_utf8(&bytes), text) {
-                print!(
-                    "{}",
-                    TextDiff::from_lines(before, after.unwrap_or_default())
-                        .unified_diff()
-                        .header(&format!("a/{rel}"), &format!("b/{rel}"))
-                );
+                let rendered = TextDiff::from_lines(before, after.unwrap_or_default())
+                    .unified_diff()
+                    .header(&format!("a/{rel}"), &format!("b/{rel}"))
+                    .to_string();
+                if emit_json {
+                    unified_diff_text = Some(rendered);
+                } else {
+                    print!("{rendered}");
+                }
             } else {
-                println!("  Binary files differ");
+                is_binary = true;
+                if !emit_json {
+                    println!("  Binary files differ");
+                }
             }
         }
+        if emit_json {
+            let mut item = json!({
+                "path": rel,
+                "status": change,
+            });
+            if m.has_preserved_for(&rel) {
+                item["preservedBaseFrontier"] = json!(m.effective_file_base_frontier(&rel));
+            }
+            if diff {
+                item["binary"] = json!(is_binary);
+                if let Some(d) = unified_diff_text {
+                    item["unifiedDiff"] = json!(d);
+                }
+            }
+            json_files.push(item);
+        }
     }
-    summarize(&base, &ops);
+    let summary_entries = summarize_entries(&base, &ops);
+    if emit_json {
+        let semantic_ops: Vec<Value> = summary_entries.into_iter().map(|(_, v)| v).collect();
+        let causal_conflicts: Vec<CausalConflictDetail> = ws
+            .repo
+            .active_causal_conflicts
+            .iter()
+            .map(|c| CausalConflictDetail::from_conflict(c, &ws.repo.graph))
+            .collect();
+        if diff {
+            let mut superpositions = Vec::new();
+            for s in &ws.repo.active_superpositions {
+                if target.is_none_or(|t| {
+                    resolve::matches(s, t) || s.base.file_path.as_deref() == Some(t)
+                }) {
+                    superpositions.push(resolve::superposition_json(ws, s)?);
+                }
+            }
+            let payload = json!({
+                "frontier": ws.repo.frontier_id(),
+                "workingBase": m.base_frontier,
+                "files": json_files,
+                "semanticOps": semantic_ops,
+                "superpositions": superpositions,
+                "causalConflicts": causal_conflicts,
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+            );
+            return Ok(());
+        }
+        let superpositions: Vec<SuperpositionDetail> = ws
+            .repo
+            .active_superpositions
+            .iter()
+            .map(SuperpositionDetail::from_node)
+            .collect();
+        let pending_patches: Vec<Value> = ws
+            .repo
+            .pending_patches
+            .iter()
+            .map(|p| {
+                json!({
+                    "id": p.id,
+                    "author": p.author,
+                    "intent": p.intent,
+                    "baseFrontier": p.base_frontier,
+                })
+            })
+            .collect();
+        let finality: Vec<&ket_core::FinalityRecord> = ws
+            .finality
+            .records
+            .values()
+            .filter(|r| r.state != ket_core::FinalityState::Settled)
+            .collect();
+        let secrets_needing_rotation = ws
+            .audit_secrets()
+            .map_or_default(|a| a.needs_rotation);
+        let clean = changed == 0
+            && pending_patches.is_empty()
+            && superpositions.is_empty()
+            && causal_conflicts.is_empty();
+        let payload = json!({
+            "frontier": ws.repo.frontier_id(),
+            "workingBase": m.base_frontier,
+            "clean": clean,
+            "excisionWarning": excision_warning,
+            "files": json_files,
+            "semanticOps": semantic_ops,
+            "preservedNodeBases": m.preserved_node_bases,
+            "preservedFileBases": m.preserved_file_bases,
+            "pendingPatches": pending_patches,
+            "superpositions": superpositions,
+            "causalConflicts": causal_conflicts,
+            "finality": finality,
+            "secretsNeedingRotation": secrets_needing_rotation,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+    for (line, _) in summary_entries {
+        println!("{line}");
+    }
     if changed == 0 && target.is_none() {
         println!("Working tree clean");
     }
@@ -278,7 +429,7 @@ pub(super) fn inspect(
     }
     for s in &ws.repo.active_superpositions {
         if target.is_none_or(|t| resolve::matches(s, t) || s.base.file_path.as_deref() == Some(t)) {
-            resolve::display(ws, s, diff)?;
+            resolve::display_with_format(ws, s, diff, effective_format)?;
         }
     }
     for rec in ws.finality.records.values() {
