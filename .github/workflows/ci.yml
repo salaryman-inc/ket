@@ -84,6 +84,7 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
       RUSTFLAGS: "-D warnings"
       KET_REQUIRE_LEAN_ORACLE: "1"
     steps:
@@ -133,19 +134,11 @@ jobs:
         with:
           tool: nextest
 
-      - name: Cache Cargo registry and build artifacts
+      - name: Cache Cargo dependencies
         if: needs.workflow-security.outputs.code_changed == 'true'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          path: |
-            ~/.cargo/bin/
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            cargo-${{ runner.os }}-
+          shared-key: linux-ci
 
       - name: Setup Node.js 24
         if: needs.workflow-security.outputs.code_changed == 'true'
@@ -209,6 +202,7 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
       RUSTFLAGS: "-D warnings"
     steps:
       - name: Skip heavy checks on docs-only PR
@@ -234,19 +228,11 @@ jobs:
         with:
           tool: nextest
 
-      - name: Cache Cargo registry and build artifacts
+      - name: Cache Cargo dependencies
         if: needs.workflow-security.outputs.code_changed == 'true'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          path: |
-            ~/.cargo/bin/
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            cargo-${{ runner.os }}-
+          shared-key: macos-ci
 
       - name: Setup Node.js 24
         if: needs.workflow-security.outputs.code_changed == 'true'
@@ -275,10 +261,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo nextest run --locked -p ket-lang --test sandbox --test path_safety
-          cargo nextest run --locked -p ket-daemon --test http --test sandbox_policy
-          cargo nextest run --locked -p ket-cli --test persistence --test access --test maintenance --test packaging_and_ci
-          cargo nextest run --locked -p ket-lsp --test lsp_integration
+          cargo nextest run --locked --no-fail-fast \
+            -p ket-lang --test sandbox --test path_safety \
+            -p ket-daemon --test http --test sandbox_policy \
+            -p ket-cli --test persistence --test access --test maintenance --test packaging_and_ci \
+            -p ket-lsp --test lsp_integration
 
   windows-ci:
     name: Windows CI (Clippy & OS Tests)
@@ -290,6 +277,7 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
       RUSTFLAGS: "-D warnings"
     steps:
       - name: Skip heavy checks on docs-only PR
@@ -321,19 +309,11 @@ jobs:
         with:
           tool: nextest
 
-      - name: Cache Cargo registry and build artifacts
+      - name: Cache Cargo dependencies
         if: needs.workflow-security.outputs.code_changed == 'true'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          path: |
-            ~/.cargo/bin/
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            cargo-${{ runner.os }}-
+          shared-key: windows-ci
 
       - name: Setup Node.js 24
         if: needs.workflow-security.outputs.code_changed == 'true'
@@ -470,11 +450,9 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          cargo nextest run --locked -p ket-lang --test sandbox --test path_safety
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo nextest run --locked -p ket-daemon --test http --test sandbox_policy
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo nextest run --locked -p ket-cli --test persistence --test access --test maintenance --test packaging_and_ci
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo nextest run --locked -p ket-lsp --test lsp_integration
+          cargo nextest run --locked --no-fail-fast `
+            -p ket-lang --test sandbox --test path_safety `
+            -p ket-daemon --test http --test sandbox_policy `
+            -p ket-cli --test persistence --test access --test maintenance --test packaging_and_ci `
+            -p ket-lsp --test lsp_integration
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
