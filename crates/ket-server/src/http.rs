@@ -2045,6 +2045,41 @@ async fn repo_mcp_delete(
     }
 }
 
+async fn range_diff(
+    State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    Path((org, repo)): Path<(String, String)>,
+    Query(query): Query<ket_core::diff::DiffQuery>,
+) -> Response {
+    let state_clone = state.clone();
+    match run_blocking(&state, move || {
+        let caller = match authenticate_repo(
+            &state_clone,
+            &org,
+            &repo,
+            &method,
+            &uri,
+            &headers,
+            &[],
+            false,
+        ) {
+            Ok(c) => c,
+            Err(err) => return error_response(&err),
+        };
+        match state_clone.manager.range_diff(&caller, &query) {
+            Ok(diff) => (StatusCode::OK, Json(diff)).into_response(),
+            Err(err) => error_response(&err),
+        }
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(err) => error_response(&err),
+    }
+}
+
 async fn list_proposals(
     State(state): State<AppState>,
     method: Method,
@@ -2517,6 +2552,7 @@ fn build_router(state: AppState) -> Router {
             delete(revoke_repo_actor),
         )
         .route("/v1/repos/{org}/{repo}/policy", put(update_repo_policy))
+        .route("/v1/repos/{org}/{repo}/diff", get(range_diff))
         .route(
             "/v1/repos/{org}/{repo}/tracks",
             get(get_repo_tracks).put(update_repo_tracks),

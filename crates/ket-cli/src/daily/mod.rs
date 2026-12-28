@@ -1,4 +1,5 @@
 mod history;
+mod range;
 mod resolve;
 mod track;
 mod tree;
@@ -24,13 +25,8 @@ pub(super) enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Show semantic and unified changes, optionally for a file or symbol
-    Diff {
-        target: Option<String>,
-        /// Output format for superposition diffs (defaults to stacked when non-TTY, side-by-side in a TTY)
-        #[arg(long, value_enum)]
-        format: Option<resolve::DiffFormat>,
-    },
+    /// Show local edits or compare two exact refs (e.g. F1..F3 or prod..dev)
+    Diff(Box<range::Args>),
     /// List signed audit entries and causal parents
     Log,
     /// Inspect one patch or frontier (e.g. F2)
@@ -345,9 +341,7 @@ pub(super) fn run(command: Command) -> Result<(), String> {
             ws.refresh_superpositions()?;
             tree::inspect(&ws, &lens_dir, false, None, json, None)
         }
-        Command::Diff { target, format } => {
-            tree::inspect(&ws, &lens_dir, true, target.as_deref(), false, format)
-        }
+        Command::Diff(args) => range::run(&ws, &lens_dir, &args),
         Command::Log => history::print(&ws, None),
         Command::Show { revision } => history::print(&ws, Some(&revision)),
         Command::Checkout { frontier, out } => history::checkout(&ws, &frontier, out.as_deref()),

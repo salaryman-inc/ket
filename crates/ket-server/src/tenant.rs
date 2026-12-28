@@ -3162,6 +3162,63 @@ impl TenantManager {
         }
     }
 
+    pub fn range_diff(
+        &self,
+        caller: &TenantCaller,
+        query: &ket_core::diff::DiffQuery,
+    ) -> Result<ket_daemon::range::RangeDiff, TenantError> {
+        let policy = self.effective_read_policy(caller)?;
+        let repo = self
+            .metadata
+            .get_repo(&caller.org, &caller.repo)?
+            .ok_or_else(|| TenantError::NotFound("Repository not found".into()))?;
+        let ns = format!("{}/{}", caller.org, caller.repo);
+        let genesis = self.load_repo_genesis_graph(&ns, &repo)?;
+        let entries = self.load_repo_audit_entries(&ns, &repo)?;
+        let mut tracks = TrackManager::new(genesis.clone());
+        tracks.restore_persisted_state(repo.track_state);
+        let mut excised = BTreeSet::new();
+        let (latest, tips, opaque) = if let Some(inv) = repo.inventory {
+            let cp: FrontierCheckpoint = self.load_verified_json_object(&ns, &inv.latest)?;
+            for record in &inv.excision_records {
+                excised.extend(record.excised_patch_ids.iter().cloned());
+            }
+            (cp.frontier_index, inv.frontier_tips, inv.opaque_path_hashes)
+        } else {
+            (0, BTreeMap::new(), BTreeSet::new())
+        };
+        let history = ket_daemon::range::History {
+            registry: &self.registry,
+            tracks: &tracks,
+            genesis: &genesis,
+            entries: &entries,
+            latest,
+            tips: &tips,
+            excised: &excised,
+        };
+        let resolver = ObjectStoreChunkResolver {
+            objects: &self.objects,
+            ns: &ns,
+        };
+        history
+            .compare(
+                query,
+                |_| None,
+                |node| {
+                    classify_tenant_node_access(node, &policy) == TenantNodeReadAccess::Full
+                        && policy.allows_read_module(&node.module)
+                },
+                &|node| {
+                    let path = node.file_path.as_deref().ok_or("opaque")?;
+                    if opaque.contains(&sha512_hex(path.as_bytes())) {
+                        return Err("opaque");
+                    }
+                    ket_daemon::range::read_text(&self.registry, &resolver, node)
+                },
+            )
+            .map_err(TenantError::BadRequest)
+    }
+
     /// List shared proposals for `<org>/<repo>`.
     pub fn list_proposals(&self, caller: &TenantCaller) -> Result<Vec<Proposal>, TenantError> {
         let repo = self

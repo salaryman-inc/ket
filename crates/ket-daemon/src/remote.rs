@@ -117,6 +117,9 @@ pub struct SyncInventory {
     pub track_heads: BTreeMap<String, Vec<String>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub required_plugins: BTreeMap<String, String>,
+    /// Suppress range hunks for explicitly opaque paths without publishing path names.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub opaque_path_hashes: BTreeSet<String>,
 }
 
 /// Response returned by `GET /v1/repos/{org}/{repo}/sync/refs` and `POST /v1/repos/{org}/{repo}/sync/pull`.
@@ -1829,6 +1832,8 @@ fn build_push_bundle(
         excision_records: ws.excision_records.clone(),
         tracks: Some(ws.effective_tracks_config()),
         track_heads,
+        opaque_path_hashes: ws.superposition_policy.opaque_paths.iter()
+            .map(|path| ket_lang::sha512_hex(path.as_bytes())).collect(),
         required_plugins: ws.external_plugins.iter()
             .map(|pin| (pin.id.clone(), pin.expected_sha512.clone())).collect(),
     };

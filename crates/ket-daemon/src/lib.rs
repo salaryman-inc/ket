@@ -1,6 +1,7 @@
 pub mod gc;
 pub mod git;
 pub mod object_store;
+pub mod range;
 pub mod remote;
 pub mod server;
 mod transaction;

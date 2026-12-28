@@ -197,11 +197,16 @@ Run `ket init` once at the project root. It captures the initial graph and file 
 ket status
 ket diff                    # semantic changes and a unified diff
 ket diff checkout.ts        # filter by file or symbol
+ket diff F1..F3             # compare committed graphs
+ket diff prod..dev --stat
+ket diff F1..proposal:checkout --json
 ket land -m "Fix checkout tax rounding"
 ket log
 ket show F1                 # or a patch ID printed by land
 ket sync
 ```
+
+See [semantic range diffs](docs/range-diffs.md) for exact refs, authenticated HTTP queries, filters, and text limits.
 
 When agents disagree, `ket status` lists the pending patches and conflicts. Run `ket diff <symbol>` to compare variants, then `ket resolve <symbol>` to choose one interactively. You can also use `--take 2`, `--file path/to/definition` or `--editor` (set `VISUAL` or `EDITOR` to an executable). Use the node ID or `module::symbol` to disambiguate names. Ket signs the resolution locally with the active enrolled signing key.
 
