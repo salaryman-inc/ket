@@ -292,3 +292,92 @@ fn cli_secret_lifecycle_zero_disk_run_honest_revocation_and_zero_key_fsck() {
         "zero-key fsck must fail closed on tampered keyring manifest"
     );
 }
+
+#[test]
+fn cli_recovers_with_sealed_approvals_and_no_original_decapsulation_key() {
+    use ket_crypto::{ActorEncryptionKeyPair, ActorKeyPair};
+    use ket_daemon::workspace::ActorRole;
+    use ket_daemon::{init_ket_workspace_in, KetWorkspaceServer, McpProfile};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let home = tmp.path().join("keys");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/app.py"), "x = 1\n").unwrap();
+    let (_, _, alice) = init_ket_workspace_in(&repo, "alice", Some(&home)).unwrap();
+    let cmd = || ket_cmd(&repo, &home);
+    let scope = "secrets/prod";
+    let set = run_with_stdin(
+        cmd().args(["secret", "set", scope, "FIXTURE"]),
+        b"synthetic-value\n",
+    );
+    assert!(
+        set.status.success(),
+        "{}",
+        String::from_utf8_lossy(&set.stderr)
+    );
+    let mut ws = KetWorkspaceServer::new(&repo, None, McpProfile::Full)
+        .unwrap()
+        .with_key_home(home.clone());
+    let replacement = ActorEncryptionKeyPair::generate_bound(&alice).unwrap();
+    let target = home.join("target.json");
+    let private = home.join("replacement.json");
+    fs::write(
+        &target,
+        serde_json::to_vec(&replacement.public_only()).unwrap(),
+    )
+    .unwrap();
+    fs::write(&private, serde_json::to_vec(&replacement).unwrap()).unwrap();
+    let mut custodians = Vec::new();
+    for actor in ["bob", "carol", "dave"] {
+        let signer = ActorKeyPair::generate(actor).unwrap();
+        let key = ActorEncryptionKeyPair::generate_bound(&signer).unwrap();
+        ws.enroll_actor(&signer.public_only(), ActorRole::Agent)
+            .unwrap();
+        ws.register_actor_encryption_key(&key.public_only(), Some(&alice))
+            .unwrap();
+        let signing = home.join(format!("{actor}.sign"));
+        let encryption = home.join(format!("{actor}.enc"));
+        fs::write(&signing, serde_json::to_vec(&signer).unwrap()).unwrap();
+        fs::write(&encryption, serde_json::to_vec(&key).unwrap()).unwrap();
+        custodians.push((signing, encryption, home.join(format!("{actor}.approval"))));
+    }
+    run_ok(cmd().args([
+        "secret",
+        "configure-recovery",
+        scope,
+        "--threshold",
+        "2",
+        "--custodian",
+        "bob,carol,dave",
+    ]));
+    fs::remove_file(ws.default_encryption_key_path(false).unwrap()).unwrap();
+    for (signing, encryption, approval) in &custodians[..2] {
+        run_ok(
+            cmd()
+                .args(["secret", "approve-recovery", scope, "--key-file"])
+                .arg(signing)
+                .arg("--encryption-key")
+                .arg(encryption)
+                .arg("--target-public-key")
+                .arg(&target)
+                .arg("--out")
+                .arg(approval),
+        );
+    }
+    let mut recover = cmd();
+    recover
+        .args(["secret", "recover", scope, "--encryption-key"])
+        .arg(&private)
+        .arg("--approval")
+        .arg(&custodians[0].2);
+    assert!(!recover.output().unwrap().status.success());
+    recover.arg("--approval").arg(&custodians[1].2);
+    assert!(run_ok(&mut recover).contains("DEK_v2"));
+    assert!(!recover.output().unwrap().status.success());
+    let audit = run_ok(cmd().args(["secret", "audit", "--json"]));
+    assert!(audit.contains("\"recover\""));
+    assert!(!audit.contains("sealedShare"));
+    assert!(!tree_contains_substring(&repo, "synthetic-value"));
+    run_ok(ket_cmd(&repo, &tmp.path().join("empty")).arg("fsck"));
+}

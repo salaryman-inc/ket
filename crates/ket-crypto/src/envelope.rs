@@ -4,9 +4,11 @@
 //! encryption keypairs, manages named confidentiality scopes with versioned 256-bit DEKs inside
 //! a signed [`KeyringManifest`], and encrypts per-object secret envelopes with strict AAD binding.
 
+pub mod custody;
 use crate::{canonical_domain_payload, ActorKeyPair, KeyRegistry};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
+use custody::{ExternalWrap, KeyEvent, RecoveryGroup};
 use fips203::ml_kem_1024;
 use fips203::traits::{Decaps, Encaps, KeyGen, SerDes};
 use ket_core::{
@@ -53,7 +55,7 @@ impl fmt::Debug for ScopeDek {
 
 impl Drop for ScopeDek {
     fn drop(&mut self) {
-        self.bytes.fill(0);
+        zeroize::Zeroize::zeroize(&mut self.bytes);
     }
 }
 
@@ -268,6 +270,10 @@ pub struct ScopeKeyringEpoch {
     pub epoch: u64,
     pub created_at_unix: u64,
     pub created_by: ActorId,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub external: BTreeMap<String, ExternalWrap>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<RecoveryGroup>,
     pub wrapped_deks: BTreeMap<ActorId, WrappedDekEntry>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub revoked_actors: Vec<ActorId>,
@@ -307,10 +313,14 @@ pub struct KeyringManifest {
     pub workspace_id: String,
     #[serde(default)]
     pub encryption_keys: BTreeMap<ActorId, ActorEncryptionKeyPair>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub previous_keys: BTreeMap<String, ActorEncryptionKeyPair>,
     #[serde(default)]
     pub scopes: BTreeMap<String, ScopeKeyring>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub shredded_scopes: BTreeMap<String, ShreddedScopeRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lifecycle: Vec<KeyEvent>,
     pub updated_at_unix: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signer_id: Option<ActorId>,
@@ -485,8 +495,10 @@ impl KeyringManifest {
             version: 1,
             workspace_id: workspace_id.into(),
             encryption_keys: BTreeMap::new(),
+            previous_keys: BTreeMap::new(),
             scopes: BTreeMap::new(),
             shredded_scopes: BTreeMap::new(),
+            lifecycle: vec![],
             updated_at_unix: now_unix,
             signer_id: None,
             signature: None,
@@ -538,6 +550,20 @@ impl KeyringManifest {
                 "Invalid ML-DSA-87 signature on keyring manifest for signer '{signer_id}'"
             ));
         }
+        KeyEvent::verify_chain(&self.lifecycle, registry)?;
+        if self
+            .lifecycle
+            .first()
+            .is_some_and(|e| e.workspace_id != self.workspace_id)
+        {
+            return Err("Wrong lifecycle workspace".into());
+        }
+        for (fingerprint, key) in &self.previous_keys {
+            if key.decapsulation_key_b64.is_some() || &key.encapsulation_key_sha512()? != fingerprint {
+                return Err("Invalid historic encryption key".into());
+            }
+            key.verify_binding(registry.get(&key.actor_id).ok_or("Unknown historic actor")?)?;
+        }
         for (actor_id, enc_kp) in &self.encryption_keys {
             if enc_kp.decapsulation_key_b64.is_some() {
                 return Err(format!(
@@ -570,7 +596,8 @@ impl KeyringManifest {
                 ));
             }
             for (ep_num, ep) in &scope.epochs {
-                if ep.epoch != *ep_num {
+                self.verify_recipients(scope_id, ep, ep.epoch == scope.current_epoch)?;
+                if ep.epoch != *ep_num || ep.epoch > scope.current_epoch {
                     return Err(format!(
                         "Keyring scope '{scope_id}' epoch key {ep_num} disagrees with entry {}",
                         ep.epoch
@@ -602,6 +629,11 @@ impl KeyringManifest {
         signer_kp: &ActorKeyPair,
     ) -> Result<(), String> {
         enc_key.verify_binding(signer_kp)?;
+        if let Some(old) = self.encryption_keys.get(&enc_key.actor_id) {
+            if old.encapsulation_key_b64 != enc_key.encapsulation_key_b64 {
+                self.previous_keys.insert(old.encapsulation_key_sha512()?, old.public_only());
+            }
+        }
         self.encryption_keys
             .insert(enc_key.actor_id.clone(), enc_key.public_only());
         Ok(())
@@ -658,9 +690,28 @@ impl KeyringManifest {
             ));
         }
         let next_epoch = self
-            .scopes
-            .get(scope_id)
-            .map_or(1, |s| s.current_epoch.saturating_add(1));
+            .current_epoch(scope_id)
+            .unwrap_or_default()
+            .checked_add(1)
+            .ok_or("Epoch overflow")?;
+        let recovery = if next_epoch > 1 {
+            let old = self.active_epoch(scope_id)?;
+            if !old.external.is_empty() {
+                return Err("External recipients require provider-aware rotation".into());
+            }
+            old.recovery.as_ref().map(|g| {
+                (
+                    g.threshold,
+                    g.shares
+                        .keys()
+                        .filter(|id| !revoked_actors.contains(id))
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                )
+            })
+        } else {
+            None
+        };
         let dek = ScopeDek::generate()?;
         let mut wrapped_deks = BTreeMap::new();
         for actor_id in authorized_actors {
@@ -681,6 +732,8 @@ impl KeyringManifest {
             epoch: next_epoch,
             created_at_unix: now_unix,
             created_by: created_by.to_string(),
+            external: BTreeMap::new(),
+            recovery: None,
             wrapped_deks,
             revoked_actors,
         };
@@ -692,8 +745,17 @@ impl KeyringManifest {
                 current_epoch: next_epoch,
                 epochs: BTreeMap::new(),
             });
+        let previous = scope.current_epoch;
         scope.current_epoch = next_epoch;
         scope.epochs.insert(next_epoch, epoch_record);
+        if let Some((threshold, members)) = recovery {
+            if let Err(err) = self.configure_recovery(scope_id, threshold, &members, &dek) {
+                let scope = self.scopes.get_mut(scope_id).ok_or("Missing scope")?;
+                scope.epochs.remove(&next_epoch);
+                scope.current_epoch = previous;
+                return Err(err);
+            }
+        }
         self.updated_at_unix = now_unix;
         Ok((next_epoch, dek))
     }
@@ -731,6 +793,7 @@ impl KeyringManifest {
             .epochs
             .get_mut(&epoch)
             .ok_or_else(|| format!("Missing epoch {epoch} for scope '{scope_id}'"))?;
+        ep.revoked_actors.retain(|id| id != actor_id);
         ep.wrapped_deks.insert(actor_id.to_string(), wrapped);
         self.updated_at_unix = now_unix;
         Ok(epoch)

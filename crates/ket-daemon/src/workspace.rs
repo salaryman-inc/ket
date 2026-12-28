@@ -76,15 +76,14 @@ pub use ket_core::TracksConfig;
 use ket_crypto::persistence::{read_json_lines_with_bytes, WorkspaceLock};
 use ket_crypto::schema;
 use ket_crypto::{
-    allows_pattern, authorize_cosigner_with_context, build_signed_slsa_provenance_bundle,
-    build_slsa_provenance_bundle, canonical_release_root_recovery_bytes,
-    partition_entries_for_excision, patch_digest_sha512, sign_patch, verify_crl_offline,
-    verify_landing_approval, verify_patch_signature, verify_release_rotation_attestation,
-    ActorKeyPair, AuthDecision, CapabilityPolicy, ExcisionPartition, KeyRegistry,
-    LmsReleaseAttestation, LmsReleaseKeyPair, LmsReleasePublicKey, PatchLogStore,
-    ProvenanceBuildInput, ReleaseManifest, ReleaseRootRecoveryAuthorization,
-    ReleaseRotationAttestation, ReleaseTrustRoot, ReleaseTrustRootStatus, ShortLivedCert,
-    SignedCrl, SlsaProvenanceBundle,
+    allows_pattern, authorize_cosigner_with_context, build_slsa_provenance_bundle,
+    canonical_release_root_recovery_bytes, partition_entries_for_excision, patch_digest_sha512,
+    sign_patch, sign_slsa_provenance_bundle, verify_crl_offline, verify_landing_approval,
+    verify_patch_signature, verify_release_rotation_attestation, ActorKeyPair, AuthDecision,
+    CapabilityPolicy, ExcisionPartition, KeyRegistry, LmsReleaseAttestation, LmsReleaseKeyPair,
+    LmsReleasePublicKey, PatchLogStore, ProvenanceBuildInput, ReleaseManifest,
+    ReleaseRootRecoveryAuthorization, ReleaseRotationAttestation, ReleaseTrustRoot,
+    ReleaseTrustRootStatus, ShortLivedCert, SignedCrl, SlsaProvenanceBundle,
 };
 use ket_lang::cache::{
     config_and_asset_digest, expand_local_closure_with_completeness, hash_witness_batch,
@@ -5262,45 +5261,37 @@ impl KetWorkspaceServer {
             .map_or(0, |d| d.as_secs());
         let frontier_id = self.repo.frontier_id();
         let merkle_root_hex = self.repo.graph.merkle_root_hex();
-        match self.local_signer() {
-            Ok(signer) => {
-                let tip_attestation = Some(self.log.sign_tip(&signer)?);
-                build_signed_slsa_provenance_bundle(
-                    ProvenanceBuildInput {
-                        builder_id,
-                        repo_uri,
-                        frontier_id: &frontier_id,
-                        frontier_index: self.repo.frontier_index,
-                        merkle_root_hex: &merkle_root_hex,
-                        node_count: self.repo.graph.nodes.len(),
-                        generated_at_unix,
-                        entries,
-                        registry: Some(&self.keys),
-                        tip_attestation,
-                        release_attestations,
-                    },
-                    &signer,
-                )
+        let signer = self.local_signer();
+        if let Err(err) = &signer {
+            if release_attestations.is_empty() {
+                return Err(format!("Cannot export unsigned SLSA provenance bundle without a local signing key or release attestation: {err}"));
             }
-            Err(_) if !release_attestations.is_empty() => Ok(build_slsa_provenance_bundle(
-                ProvenanceBuildInput {
-                    builder_id,
-                    repo_uri,
-                    frontier_id: &frontier_id,
-                    frontier_index: self.repo.frontier_index,
-                    merkle_root_hex: &merkle_root_hex,
-                    node_count: self.repo.graph.nodes.len(),
-                    generated_at_unix,
-                    entries,
-                    registry: Some(&self.keys),
-                    tip_attestation: None,
-                    release_attestations,
-                },
-            )),
-            Err(err) => Err(format!(
-                "Cannot export unsigned SLSA provenance bundle without a local signing key or release attestation: {err}"
-            )),
         }
+        let tip_attestation = signer
+            .as_ref()
+            .ok()
+            .map(|s| self.log.sign_tip(s))
+            .transpose()?;
+        let mut bundle = build_slsa_provenance_bundle(ProvenanceBuildInput {
+            builder_id,
+            repo_uri,
+            frontier_id: &frontier_id,
+            frontier_index: self.repo.frontier_index,
+            merkle_root_hex: &merkle_root_hex,
+            node_count: self.repo.graph.nodes.len(),
+            generated_at_unix,
+            entries,
+            registry: Some(&self.keys),
+            tip_attestation,
+            release_attestations,
+        });
+        if let Some(manifest) = self.load_verified_keyring()? {
+            bundle.ket_audit.key_lifecycle = manifest.lifecycle;
+        }
+        if let Ok(signer) = signer {
+            sign_slsa_provenance_bundle(&mut bundle, &signer)?;
+        }
+        Ok(bundle)
     }
 
     fn reject(&mut self, actor: &str, reason: &str) -> Value {

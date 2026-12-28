@@ -68,6 +68,8 @@ pub struct StatementSignature {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KetAuditProvenance {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub key_lifecycle: Vec<crate::envelope::custody::KeyEvent>,
     pub genesis_hash_sha512: String,
     pub tip_hash_sha512: String,
     pub entry_count: usize,
@@ -334,6 +336,7 @@ pub fn build_slsa_provenance_bundle(input: ProvenanceBuildInput<'_>) -> SlsaProv
             },
         },
         ket_audit: KetAuditProvenance {
+            key_lifecycle: vec![],
             genesis_hash_sha512: genesis_hash,
             tip_hash_sha512: tip_hash,
             entry_count: input.entries.len(),
@@ -384,6 +387,19 @@ pub fn verify_slsa_provenance_bundle(
     release_trust_roots: &[ReleaseTrustRoot],
 ) -> ProvenanceVerificationReport {
     let mut errors = Vec::new();
+    if !bundle.ket_audit.key_lifecycle.is_empty() {
+        if let Err(err) = key_registry
+            .ok_or_else(|| "Missing lifecycle trust registry".to_string())
+            .and_then(|keys| {
+                crate::envelope::custody::KeyEvent::verify_chain(
+                    &bundle.ket_audit.key_lifecycle,
+                    keys,
+                )
+            })
+        {
+            errors.push(err);
+        }
+    }
     if bundle.statement_type != IN_TOTO_STATEMENT_V1 {
         errors.push(format!(
             "Unsupported statement type '{}'",

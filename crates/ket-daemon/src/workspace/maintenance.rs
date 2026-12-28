@@ -238,6 +238,7 @@ fn inspect(root: &Path, mut plan: Plan, tip: Option<&Path>) -> Result<String> {
         registry.register_external_plugin(pin.clone(), policy)?;
     }
     plan.lines::<MetricEvent>(&dir.join("metrics.jsonl"))?;
+    let mut keyring_workspace = None;
     for path in children(&dir)? {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         match name.as_ref() {
@@ -256,6 +257,7 @@ fn inspect(root: &Path, mut plan: Plan, tip: Option<&Path>) -> Result<String> {
             "keyring.json" => {
                 let manifest: ket_crypto::KeyringManifest = plan.record(&path)?;
                 manifest.verify(&keys)?;
+                keyring_workspace = Some(manifest.workspace_id);
             }
             n if n.starts_with("git-") && path.extension().is_some_and(|ext| ext == "json") => {
                 plan.record::<crate::git::Cursor>(&path)?;
@@ -276,8 +278,11 @@ fn inspect(root: &Path, mut plan: Plan, tip: Option<&Path>) -> Result<String> {
             }
         }
     }
-    let (objects, checkpoints) =
+    let (objects, checkpoints, workspace_id) =
         objects::inspect(root, &mut plan, &log, state.as_ref(), &keys, &registry)?;
+    if keyring_workspace.is_some_and(|id| id != workspace_id) {
+        return Err("Keyring workspace mismatch".into());
+    }
     let result = plan.publish(root)?;
     let tip_status = if attested { "verified" } else { "not supplied" };
     let cache_note = if plan.migrate {
