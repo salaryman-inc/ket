@@ -149,6 +149,7 @@ fn resolve_cert_policy_from_maps(
         policy = intersect_policies(&policy, &CapabilityPolicy::default());
     }
     policy.can_manage_policy = false;
+    policy.can_declassify = false;
     policy
 }
 
@@ -894,6 +895,7 @@ impl KetWorkspaceServer {
             policy = intersect_policies(&policy, &CapabilityPolicy::default());
         }
         policy.can_manage_policy = false;
+        policy.can_declassify = false;
         policy
     }
 

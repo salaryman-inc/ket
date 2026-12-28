@@ -145,3 +145,80 @@ Rotate underlying credentials and set their new values promptly. Existing cipher
 `ket fsck` and `ket doctor` check the signed manifest, genesis workspace, public key bindings, recipient consistency, recovery parameters and lifecycle signatures without invoking an adapter. Offline checks cannot establish that a hardware key is available or that an encrypted share decrypts. Test recovery in an isolated synthetic workspace.
 
 `ket secret audit --json` includes `lifecycle`. Workspace SLSA exports include the same signed events under `ketAudit.keyLifecycle`. Events record scope creation, grants, revocations, rotations, recovery configuration, recovery, external unwrap references and shredding. They contain public identifiers and signatures, with no shares, provider credentials or DEKs. Older changes are not backfilled. Archive signed exports independently to detect rollback of an entire local store.
+
+## Private hosted lenses and proposals
+
+A private lens is a proposal with a random `lenses/<id>` handle. The title,
+intent, paths, code and Frontier bases live inside signed AES-256-GCM
+checkpoints. Keep local drafts, private keys and checkout directories outside
+public source trees. Anyone with access to the local plaintext can copy it.
+
+1. Enroll the participants' ML-DSA-87 public keys and policies locally and on
+   the hosted repository. Give the creator `canManageScopes` and, for agent
+   grants, `canIssueCerts`. Configure a repository token in `KET_REMOTE_TOKEN`.
+   Use a separate identity, read-only repository token and fresh key pair for
+   each agent assignment. Restrict the agent's readable modules and nodes.
+2. On each recipient's host, use `ket secret keygen bob --signing-key bob.key
+   --key bob.kem --public-out bob.kem.pub` with that recipient's own identity.
+   Share only the public file. Use `--kem bob.kem` before the subcommand on
+   Bob's client. The creator can use the checkout's default encryption key.
+3. Prepare a local draft using the same text changes as `ket_check`. For example,
+   save the following as `../draft.json` for a project containing `a.py`.
+
+```json
+{
+  "name": "Pricing review",
+  "intent": "Check rounding before launch",
+  "changes": [{"file":"a.py","code":"def price():\n    return 42\n"}]
+}
+```
+
+Run these commands from a synced store. Replace the shell variables with the
+scope and revision returned by the corresponding command.
+
+```sh
+url=https://ket.example/v1/repos/acme/app
+ket private-lens --url "$url" create ../draft.json --recipient bob.kem.pub --agent qa.kem.pub --ttl 900
+ket private-lens --url "$url" list
+ket private-lens --url "$url" show "$scope"
+ket private-lens --url "$url" --kem qa.kem checkout "$scope" ../qa-view
+ket private-lens --url "$url" --kem qa.kem checkpoint "$scope" ../qa-view
+ket pull . "$url"
+ket private-lens --url "$url" rebase "$scope"
+ket private-lens --url "$url" integrate "$scope" --expected "$revision" --cosigner-key ../reviewer.key
+ket push . "$url"
+```
+
+Each command uses the current participant's credentials. Edit the text files
+between checkout and checkpoint. The checkout uses the actor's filtered graph,
+interface stubs and redacted environment schema. Ordinary lens landing rejects
+private checkouts. For surgical or multi-file edits, submit the complete revised
+draft with `rebase "$scope" --draft ../draft.json --expected "$revision"`.
+Creation and rebase run local `ket_check`. Repeat pull and rebase after each
+public advance. Conflicting public targets, stale private revisions and failed
+checks stop publication. Reconcile conflicts against the latest public source
+before creating a replacement proposal. The text workflow excludes deletion-only
+drafts and direct changes to secret or confidential nodes.
+
+Integration requires an active permanent recipient with `canDeclassify` and
+ordinary landing permissions. Use `ket policy set alice --can-declassify true`
+and grant the corresponding hosted policy within the organization ceiling.
+Older policies default to denied. An independent co-signature is mandatory when
+approval policy requires it. Omit `--cosigner-key` when approval is optional.
+Use a trusted signing environment for co-signing. The default releases one
+verified patch. `--no-squash` releases each independent final change in order,
+so a later verification failure can leave earlier changes landed locally.
+Both modes keep exploratory checkpoints encrypted. The public signature covers
+the terminal envelope digest, which links to the signed author history.
+
+The dedicated `GET/POST /v1/repos/{org}/{repo}/private-lenses` endpoint transfers
+the signed chain and its single-scope keyring. The host sees random handles,
+participants, public keys, wrapped keys, sizes and timing. It verifies the
+issuer, recipient bindings, expiration, signatures, tenant and parent digests.
+Public sync, object indexes, proposals, MCP and SSE omit these records.
+Agent certificates use the issuer-signed keyring to bind the tenant, scope,
+ML-DSA and ML-KEM keys and deadlines. They convey no general repository or
+secret-scope authority. TTL is capped by organization policy and 24 hours.
+A successful public sync seals the encrypted archive and ends hosted agent
+access atomically. Permanent recipients retain audit access. Expiry cannot
+recall copies of keys or plaintext previously obtained by an authorized client.

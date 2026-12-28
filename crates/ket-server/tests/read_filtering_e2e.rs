@@ -242,6 +242,31 @@ fn ket_server_enforces_read_filtering_on_sync_mcp_and_sse() {
     let push_res = remote::push_url(&ws, &repo_url, Some(&alice_auth)).unwrap();
     assert!(push_res.new_entries > 0);
 
+    let private = ws.create_private_lens(
+        "ket-tenant-v1:acme/vault",
+        &alice_kp,
+        &[alice_enc.public_only()],
+        &std::collections::BTreeMap::new(),
+        ket_daemon::workspace::private_lens::PrivateDraft {
+            name: "hidden-proposal-title".into(),
+            intent: "confidential-rationale".into(),
+            changes: vec![json!({"file":"public_api.ts","code":"export function publicGreet(): string { return 'private-replacement'; }"})],
+        },
+    ).unwrap();
+    remote::sync_private_lenses(&repo_url, &alice_auth, Some(&private)).unwrap();
+    let assert_private_absent = |wire: &str| {
+        for marker in [
+            "hidden-proposal-title",
+            "confidential-rationale",
+            "private-replacement",
+            &private.certificate.scope,
+            private.tip().unwrap(),
+            &private.revisions[0].ciphertext_b64,
+        ] {
+            assert!(!wire.contains(marker));
+        }
+    };
+
     let limited_kp = ActorKeyPair::generate("reader-limited").unwrap();
     let limited_cert = sign_cert(
         &ca_kp,
@@ -285,7 +310,9 @@ fn ket_server_enforces_read_filtering_on_sync_mcp_and_sse() {
     .send(b"{}")
     .unwrap();
     assert_eq!(limited_pull_resp.status().as_u16(), 200);
-    let limited_refs: SyncRefsResponse = limited_pull_resp.body_mut().read_json().unwrap();
+    let pull_wire = limited_pull_resp.body_mut().read_to_string().unwrap();
+    assert_private_absent(&pull_wire);
+    let limited_refs: SyncRefsResponse = serde_json::from_str(&pull_wire).unwrap();
     assert_eq!(limited_refs.filtered, Some(true));
     let filtered_nodes = limited_refs.filtered_nodes.as_ref().unwrap();
     assert!(filtered_nodes.iter().any(|n| n.module == "public_api"));
@@ -428,6 +455,7 @@ fn ket_server_enforces_read_filtering_on_sync_mcp_and_sse() {
     let explore = mcp_call("ket_explore", json!({}), "nonce-mcp-explore");
     assert_eq!(explore["filtered"], true);
     let explore_str = explore.to_string();
+    assert_private_absent(&explore_str);
     assert!(explore_str.contains("public_api"));
     assert!(explore_str.contains("proprietary_algo"));
     assert!(!explore_str.contains("internal_billing"));
@@ -652,6 +680,7 @@ fn ket_server_enforces_read_filtering_on_sync_mcp_and_sse() {
                         if trimmed.is_empty() {
                             if !data_lines.is_empty() {
                                 let raw = data_lines.join("\n");
+                                assert_private_absent(&raw);
                                 let ev: ket_core::KetEvent = serde_json::from_str(&raw).unwrap();
                                 return Some((id, event_name, ev));
                             }

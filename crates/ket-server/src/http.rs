@@ -987,6 +987,12 @@ async fn update_org_policy(
     }
 }
 
+fn public_record(mut repo: crate::storage::RepoRecord) -> crate::storage::RepoRecord {
+    repo.private_lenses.clear();
+    repo.retired_lenses.clear();
+    repo
+}
+
 async fn list_repos(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -997,7 +1003,7 @@ async fn list_repos(
     }
     let state_clone = state.clone();
     match run_blocking(&state, move || match state_clone.manager.list_repos(&org) {
-        Ok(repos) => (StatusCode::OK, Json(json!({ "org": org, "repos": repos }))).into_response(),
+        Ok(repos) => (StatusCode::OK, Json(json!({ "org": org, "repos": repos.into_iter().map(public_record).collect::<Vec<_>>() }))).into_response(),
         Err(err) => error_response(&err),
     })
     .await
@@ -1024,7 +1030,7 @@ async fn create_repo(
             body.repo_override,
             body.tracks.as_ref(),
         ) {
-            Ok(record) => (StatusCode::CREATED, Json(record)).into_response(),
+            Ok(record) => (StatusCode::CREATED, Json(public_record(record))).into_response(),
             Err(err) => error_response(&err),
         }
     })
@@ -1062,7 +1068,7 @@ async fn enroll_repo_actor(
             &body.public_key_b64,
             body.policy,
         ) {
-            Ok(record) => (StatusCode::OK, Json(record)).into_response(),
+            Ok(record) => (StatusCode::OK, Json(public_record(record))).into_response(),
             Err(err) => error_response(&err),
         }
     })
@@ -1087,7 +1093,7 @@ async fn revoke_repo_actor(
             .manager
             .revoke_repo_actor(&org, &repo, &actor_id)
         {
-            Ok(record) => (StatusCode::OK, Json(record)).into_response(),
+            Ok(record) => (StatusCode::OK, Json(public_record(record))).into_response(),
             Err(err) => error_response(&err),
         }
     })
@@ -1113,7 +1119,7 @@ async fn update_repo_policy(
             .manager
             .update_repo_policy(&org, &repo, repo_override)
         {
-            Ok(record) => (StatusCode::OK, Json(record)).into_response(),
+            Ok(record) => (StatusCode::OK, Json(public_record(record))).into_response(),
             Err(err) => error_response(&err),
         }
     })
@@ -1164,11 +1170,8 @@ async fn update_repo_tracks(
     }
     let state_clone = state.clone();
     match run_blocking(&state, move || {
-        match state_clone
-            .manager
-            .update_repo_tracks(&org, &repo, &tracks)
-        {
-            Ok(record) => (StatusCode::OK, Json(record)).into_response(),
+        match state_clone.manager.update_repo_tracks(&org, &repo, &tracks) {
+            Ok(record) => (StatusCode::OK, Json(public_record(record))).into_response(),
             Err(err) => error_response(&err),
         }
     })
@@ -2447,6 +2450,39 @@ async fn range_diff(
     }
 }
 
+async fn private_lenses(
+    State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    Path((org, repo)): Path<(String, String)>,
+    body: Bytes,
+) -> Response {
+    let shared = state.clone();
+    run_blocking(&state, move || {
+        let write = method == Method::POST;
+        let caller =
+            match authenticate_repo(&shared, &org, &repo, &method, &uri, &headers, &body, false) {
+                Ok(c) => c,
+                Err(e) => return error_response(&e),
+            };
+        let update = if write {
+            match parse_json_body(&body) {
+                Ok(lens) => Some(lens),
+                Err(e) => return error_response(&e),
+            }
+        } else {
+            None
+        };
+        match shared.manager.private_lenses(&caller, update) {
+            Ok(lenses) => Json(lenses).into_response(),
+            Err(e) => error_response(&e),
+        }
+    })
+    .await
+    .unwrap_or_else(|e| error_response(&e))
+}
+
 async fn list_proposals(
     State(state): State<AppState>,
     method: Method,
@@ -2991,6 +3027,10 @@ fn build_router(state: AppState) -> Router {
             delete(sync_release_lease),
         )
         .route("/v1/repos/{org}/{repo}/sync/push", post(sync_push))
+        .route(
+            "/v1/repos/{org}/{repo}/private-lenses",
+            get(private_lenses).post(private_lenses),
+        )
         .route("/v1/repos/{org}/{repo}/sync/pull", post(sync_pull))
         .route(
             "/v1/repos/{org}/{repo}/mcp",

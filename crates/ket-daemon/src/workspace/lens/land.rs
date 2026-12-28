@@ -1822,6 +1822,9 @@ pub fn land_human_lens_with_options(
     let mut lock = server.lock_current()?;
     let manifest = LocalLensManifest::load(work_dir)?;
     manifest.validate_bindings(work_dir, &[&server.source_dir, &server.store_root])?;
+    if manifest.metadata.contains_key("privateRevision") {
+        return Err("Use ket private-lens checkpoint or integrate for private work".into());
+    }
     let correlation = manifest.patch_correlation(ket_core::PatchCorrelation {
         goal_id: options.goal_id.clone(),
         session_id: options.session_id.clone(),

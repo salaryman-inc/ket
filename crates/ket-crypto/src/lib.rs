@@ -584,6 +584,9 @@ pub struct CapabilityPolicy {
     /// Permission to rotate scope Data Encryption Keys (`DEK_vN -> DEK_v{N+1}`).
     #[serde(default)]
     pub can_rotate_deks: bool,
+    /// May release a private lens into public history.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub can_declassify: bool,
 }
 
 impl Default for CapabilityPolicy {
@@ -608,6 +611,7 @@ impl Default for CapabilityPolicy {
             can_attest_verification: false,
             can_manage_scopes: false,
             can_rotate_deks: false,
+            can_declassify: false,
         }
     }
 }
@@ -635,6 +639,7 @@ impl CapabilityPolicy {
             can_attest_verification: false,
             can_manage_scopes: true,
             can_rotate_deks: true,
+            can_declassify: true,
         }
     }
 
@@ -660,6 +665,7 @@ impl CapabilityPolicy {
             can_attest_verification: false,
             can_manage_scopes: true,
             can_rotate_deks: true,
+            can_declassify: false,
         }
     }
 
@@ -738,6 +744,7 @@ impl CapabilityPolicy {
             && (!self.can_attest_verification || parent.can_attest_verification)
             && (!self.can_manage_policy || parent.can_manage_policy)
             && (!self.can_manage_scopes || parent.can_manage_scopes)
+            && (!self.can_declassify || parent.can_declassify)
             && (!self.can_rotate_deks || parent.can_rotate_deks)
     }
 }
@@ -852,6 +859,7 @@ pub fn intersect_capability_policies(a: &CapabilityPolicy, b: &CapabilityPolicy)
         can_attest_verification: a.can_attest_verification && b.can_attest_verification,
         can_manage_policy: a.can_manage_policy && b.can_manage_policy,
         can_manage_scopes: a.can_manage_scopes && b.can_manage_scopes,
+        can_declassify: a.can_declassify && b.can_declassify,
         can_rotate_deks: a.can_rotate_deks && b.can_rotate_deks,
     }
 }
@@ -1066,6 +1074,11 @@ pub fn authorize_patch_with_context(
     extra_protected_patterns: &[String],
     touched_targets: &[String],
 ) -> AuthDecision {
+    if patch.metadata.contains_key("declassification") && !policy.can_declassify {
+        return AuthDecision::DeniedEscalation {
+            reason: "canDeclassify required".into(),
+        };
+    }
     for op in &patch.mutates {
         let target = op.target_node_id();
         if !node_allowed(policy, target) {

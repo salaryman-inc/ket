@@ -10,6 +10,7 @@ use crate::storage::{
     RepoGcState, RepoRecord, RepoRetentionQuotaOverride, RepoTipVerificationState,
     RetentionQuotaPolicy, StorageError, SyncCommit, TenantTokenRecord,
 };
+use ket_daemon::workspace::private_lens::PrivateLens;
 use ket_core::{
     event_types, BlobRef, CausalPatch, ConfidentialityEnvelope, ConfidentialityMode,
     EventReplayBuffer, GraphOp, KetEvent, KetRepo, NodeKind, PersistedTrackState, Proposal,
@@ -794,6 +795,8 @@ impl TenantManager {
             TrackManager::new(SemanticGraph::default())
         };
         let record = RepoRecord {
+            private_lenses: BTreeMap::new(),
+            retired_lenses: std::collections::BTreeSet::new(),
             restrictions: ket_daemon::security::Restrictions::default(),
             org: org_id.to_string(),
             repo: repo_name.to_string(),
@@ -3034,6 +3037,38 @@ impl TenantManager {
         }
         repo.track_state = track_mgr.into_persisted_state();
 
+        for entry in &new_entries {
+            let patch = &entry.patch;
+            if let Some(tip) = patch.metadata.get("declassification") {
+                let (scope, lens) = repo
+                    .private_lenses
+                    .iter()
+                    .find(|(_, l)| l.tip().ok() == Some(tip.as_str()))
+                    .ok_or_else(|| {
+                        TenantError::Conflict("Unknown or stale private revision".into())
+                    })?;
+                if !repo
+                    .enrolled_policies
+                    .get(&patch.author)
+                    .is_some_and(|p| p.can_declassify)
+                    || patch
+                        .authorization
+                        .as_ref()
+                        .and_then(|a| a.cosigner_id.as_ref())
+                        .is_some_and(|id| {
+                            repo.enrolled_keys.get(id) == repo.enrolled_keys.get(&patch.author)
+                        })
+                    || !lens.certificate.permits(&patch.author, commit_now)
+                    || lens.certificate.expires.contains_key(&patch.author)
+                    || repo.retired_lenses.contains(scope)
+                {
+                    return Err(TenantError::Forbidden("Invalid release principal".into()));
+                }
+                if patch.metadata.get("released").is_some_and(|v| v == "true") {
+                    repo.retired_lenses.insert(scope.clone());
+                }
+            }
+        }
         let new_entries_count = new_entries.len();
         let new_index_rows: Vec<AuditIndexEntry> = new_entries
             .iter()
@@ -3619,6 +3654,133 @@ impl TenantManager {
         Ok(records
             .values()
             .map(|r| r.summary(&repo.release_trust_roots))
+            .collect())
+    }
+
+    /// Sync opaque proposals separately from public objects, notifications and indexes.
+    pub fn private_lenses(
+        &self,
+        caller: &TenantCaller,
+        update: Option<PrivateLens>,
+    ) -> Result<Vec<PrivateLens>, TenantError> {
+        let ns = format!("{}/{}", caller.org, caller.repo);
+        let lock = self.write_lock(&ns)?;
+        let _guard = lock.enter();
+        let mut repo = self
+            .metadata
+            .get_repo(&caller.org, &caller.repo)?
+            .ok_or_else(|| TenantError::NotFound("Repository".into()))?;
+        let mut keys = ket_crypto::KeyRegistry::default();
+        for (actor, pk) in &repo.enrolled_keys {
+            keys.register_public_key(actor, pk);
+        }
+        let now = unix_now();
+        let actor = &caller.actor_id;
+        let tenant = hosted_workspace_id(&caller.org, &caller.repo);
+        let denied = || TenantError::NotFound("Private proposal unavailable".into());
+        if !keys.keys.contains_key(actor)
+            || caller
+                .cert
+                .as_ref()
+                .is_some_and(|c| repo.enrolled_keys.get(actor) != Some(&c.subject_public_key_b64))
+        {
+            return Err(denied());
+        }
+        let covers = |scope: &str| {
+            caller.cert.as_ref().is_none_or(|c| {
+                c.scope
+                    .as_ref()
+                    .is_some_and(|s| allows_pattern(&s.allowed_secret_scopes, scope))
+            })
+        };
+        if let Some(lens) = update {
+            let scope = &lens.certificate.scope;
+            let head = lens.revisions.last().ok_or_else(denied)?;
+            if !covers(scope)
+                || &head.author != actor
+                || !lens.certificate.permits(actor, now)
+                || repo.retired_lenses.contains(scope)
+                || head.updated_at_unix.abs_diff(now) > 300
+            {
+                return Err(denied());
+            }
+            lens.verify(&tenant, &keys).map_err(|_| denied())?;
+            let policy = self.effective_read_policy(caller)?;
+            let org_ttl = self
+                .metadata
+                .get_org(&caller.org)?
+                .ok_or_else(denied)?
+                .policy
+                .max_cert_ttl_secs;
+            if let Some(old) = repo.private_lenses.get(scope) {
+                if (!caller.can_write && !old.certificate.expires.contains_key(actor))
+                    || !old.certificate.permits(actor, now)
+                    || old.certificate != lens.certificate
+                {
+                    return Err(denied());
+                }
+                if lens.revisions.len() != old.revisions.len() + 1
+                    || !lens.revisions.starts_with(&old.revisions)
+                {
+                    return Err(TenantError::Conflict("Private revision changed".into()));
+                }
+            } else if !caller.can_write
+                || lens.revisions.len() != 1
+                || !policy.can_manage_scopes
+                || !repo
+                    .enrolled_policies
+                    .get(actor)
+                    .is_some_and(|p| p.can_manage_scopes)
+                || lens.certificate.ring.updated_at_unix.abs_diff(now) > 300
+                || lens.certificate.expires.values().any(|t| *t <= now)
+                || (!lens.certificate.expires.is_empty()
+                    && lens
+                        .certificate
+                        .expires
+                        .values()
+                        .any(|t| t.saturating_sub(lens.certificate.ring.updated_at_unix) > org_ttl))
+                || (!lens.certificate.expires.is_empty() && !policy.can_issue_certs)
+                || lens.certificate.ring.encryption_keys.iter().any(|(a, k)| {
+                    repo.private_lenses.values().any(|other| {
+                        (lens.certificate.expires.contains_key(a)
+                            || other.certificate.expires.contains_key(a))
+                            && other
+                                .certificate
+                                .ring
+                                .encryption_keys
+                                .get(a)
+                                .is_some_and(|old| {
+                                    old.encapsulation_key_b64 == k.encapsulation_key_b64
+                                })
+                    })
+                })
+            {
+                return Err(denied());
+            }
+            repo.private_lenses.insert(scope.clone(), lens);
+            self.metadata
+                .compare_and_swap_repo(repo.version, repo)
+                .map_err(map_storage_error)?;
+            return Ok(vec![]);
+        }
+        Ok(repo
+            .private_lenses
+            .into_iter()
+            .filter_map(|(scope, lens)| {
+                let allowed = covers(&scope)
+                    && lens.certificate.permits(actor, now)
+                    && (!repo.retired_lenses.contains(&scope)
+                        || !lens.certificate.expires.contains_key(actor))
+                    && lens
+                        .certificate
+                        .ring
+                        .encryption_keys
+                        .get(actor)
+                        .is_some_and(|k| {
+                            repo.enrolled_keys.get(actor) == Some(&k.signer_public_key_b64)
+                        });
+                allowed.then_some(lens)
+            })
             .collect())
     }
 
@@ -5277,6 +5439,7 @@ fn policy_from_cert(cert: &ShortLivedCert) -> CapabilityPolicy {
             can_manage_policy: false,
             can_attest_verification: false,
             can_manage_scopes: scope.can_manage_scopes,
+            can_declassify: false,
             can_rotate_deks: scope.can_rotate_deks,
         }
     } else {
