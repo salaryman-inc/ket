@@ -21,13 +21,15 @@ A classic subtle bug in naive refactoring tools is **variable capture**: imagine
 
 Across all four Tier-1 adapters (`ts_scope.rs`, `svelte.rs`, `rust_scope.rs`, and `py_scope.rs`), `SemanticNode.body` stores lossless original source bytes alongside a typed `Vec<SymbolSpanRef>` span table (`symbol_spans`, plus `contract.signature_spans`). Untouched nodes round-trip byte-for-byte with zero `@{...}` template escaping, while renames and concurrent edits alpha-rename any colliding local bindings (`fee` → `fee_1`) strictly over typed spans so lexical identity is always preserved. Legacy pre-#39 persisted `@{self}` / `@{nodeId}` snapshots remain backward-compatible on deserialization.
 
-## 2. Files, Assets & Ignore Rules
+## 2. Files, Structured Resources, Assets & Ignore Rules
 
-Real repositories contain much more than source code. Ket handles the full tree cleanly (`crates/ket-lang/src/files.rs`, `assets.rs`):
+Real repositories contain much more than source code. Ket handles the full tree cleanly (`crates/ket-lang/src/files.rs`, `assets.rs`, `resource.rs`, `storage_codec.rs`):
 
 - **Ignore rules:** Respects nested `.gitignore` and `.ketignore` files (reading `.ketignore` last within each directory). Always ignores `.git`, `.ket`, `.ket-lens`, `node_modules`, `target`, `.venv`, common build output directories, and symlinks.
-- **Opaque assets:** Everything else — `package.json`, `Cargo.lock`, CSS, SQL, OpenAPI, Prisma, GraphQL schemas, images, fixtures, and standalone test files — is stored as content-addressed assets so checkouts, cross-language contract linkers, and verifications have the exact files they need. Binary assets of at least 1 MiB are deduplicated by `SHA-384` digest across checkpoints.
-- **No-op preservation:** Untouched modules and files preserve their exact paths, declaration ordering, and assets.
+- **First-class structured data & Markdown (`ResourceAdapter`, #161):** `.json`, `.yaml`/`.yml`, `.toml`, `.csv`, and `.md`/`.mdx`/`.txt` files are parsed through Ket's pluggable `ResourceRegistry` into key-path / heading-tree semantic nodes so concurrent edits to disjoint keys in `package.json`, `Cargo.toml`, or `i18n/*.json`—or separate Markdown sections—commute cleanly with zero false conflicts.
+- **First-class typed `.env` & `SecretNode`s (#166):** Environment variables store public schema contracts alongside per-environment `ML-KEM-1024`-encrypted values, linking directly to `process.env`, `import.meta.env`, `std::env::var`, and `os.environ` references.
+- **Pointer-only `BlobRef` & `StorageCodec` binary assets (#160):** Unknown binary assets and large media files are stored as content-addressed `BlobRef` pointers backed by FastCDC + causal Zstd chunk stores (`chunk_store.rs`) with streaming sync and concurrent mark-and-sweep GC (#171).
+- **No-op preservation & post-projection formatting:** Untouched modules and files preserve their exact paths, declaration ordering, and byte-for-byte contents. Inside modified modules, untouched symbol bodies stay lossless while module-level glue (synthesized imports and inter-node spacing) uses Ket's default projection—or, under [#196](https://github.com/salaryman-inc/ket/issues/196), runs the repo's configured formatter (Prettier, Biome, `rustfmt`, `ruff`) post-projection on modified files only while keeping canonical `SemanticGraph` Merkle roots 100% formatter-independent.
 
 ## 3. Live Incremental Cross-Language (Polyglot) Linking
 
@@ -63,7 +65,13 @@ Each invocation writes one JSON-RPC 2.0 request line to plugin `stdin` and reads
 | `plugin/verify` | `{ "files": [{ "moduleName", "filePath", "code" }], "witnesses": [ Witness... ] }` | `{ "ok": true, "typeErrors": [...], "witnessResults": [ WitnessResult... ] }`. Ket attaches OS sandbox telemetry to `VerificationResult.sandbox`. |
 | `plugin/extract_resources` | `{ "nodes": [ SemanticNode... ] }` | `{ "addedNodes": [...], "addedEdges": [{ "from", "edge" }], "addedAssumptions": [{ "nodeId", "assumption" }] }` (invoked when `supportsResources: true`). |
 
-This protocol enables external adapters for Go, Java, C#, Ruby, and [Blood (`blood-lang`)](https://blood-lang.org/) (#100) before promoting mature ecosystems to built-in Tier-1 adapters (#101).
+This protocol enables external adapters for Go, Java, C#, Ruby, and [Blood (`blood-lang`)](https://blood-lang.org/) (#100) without forking Ket.
+
+### Roadmap: First-Class Installable Plugin Ecosystem (#206, #207)
+
+To make external languages true first-class citizens (the Terraform-provider model) and keep core `ket` lightweight:
+- **[#206](https://github.com/salaryman-inc/ket/issues/206):** Replaces hardcoded extension checks in `ket-daemon/src/workspace/lens.rs` with dynamic `LanguageRegistry` lookup, adds persistent warm sandboxed plugin sessions + batched RPC (`parse_files`, `project_files`), adds optional `plugin/discover_tests` for `redToGreen` parity, and introduces signed official & custom/private plugin sources with `~/.ket/plugins/` caching and `ket plugin {source,install,sync,list,verify,remove,bundle,test}`.
+- **[#207](https://github.com/salaryman-inc/ket/issues/207):** Once `#206` is proven, extracts Ket's four first-party Rust adapters (`ts`, `rust`, `python`, `svelte`) into standalone official Rust plugin binaries (`ket-lang-*`) auto-detected on `ket init`—keeping `ket-server` completely plugin-free during algebraic `sync/push` replay.
 
 ## 5. Bilingual Migration Workflow (`BilingualMigrationTracker`)
 
