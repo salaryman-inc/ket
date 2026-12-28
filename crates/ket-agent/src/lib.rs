@@ -45,8 +45,23 @@ const PROXY_MANAGED_FIELDS: &[&str] = &[
 ];
 
 fn rewrite_proxy_tool(tool: &mut Value) {
+    let signed_proposal = matches!(
+        tool["name"].as_str(),
+        Some(
+            "ket_proposal_create"
+                | "ket_proposal_inspect"
+                | "ket_proposal_revise"
+                | "ket_proposal_verify"
+                | "ket_proposal_review"
+                | "ket_proposal_withdraw"
+        )
+    );
     if let Some(schema) = tool.get_mut("inputSchema").and_then(Value::as_object_mut) {
         if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+            if signed_proposal {
+                properties.remove("nonce");
+                properties.remove("signature");
+            }
             for field in PROXY_MANAGED_FIELDS {
                 properties.remove(*field);
             }
@@ -408,12 +423,22 @@ impl AgentSigner {
             return send(&request);
         }
         let name = request["params"]["name"].as_str().unwrap_or_default();
+        let proposal = matches!(
+            name,
+            "ket_proposal_create"
+                | "ket_proposal_inspect"
+                | "ket_proposal_revise"
+                | "ket_proposal_verify"
+                | "ket_proposal_review"
+                | "ket_proposal_withdraw"
+        );
+        let action = name.to_owned();
         let resolve = matches!(name, "ket_resolve" | "ket_resolve_superposition");
         let edit = matches!(name, "ket_land" | "ket_edit");
         let read = name == "ket_read";
         let discovery = matches!(name, "ket_explore" | "ket_search");
         let check = name == "ket_check";
-        if !edit && !resolve && !read && !discovery && !check {
+        if !edit && !resolve && !read && !discovery && !check && !proposal {
             return send(&request);
         }
         let active_cert = self.credentials.active_cert_for_request()?;
@@ -440,6 +465,64 @@ impl AgentSigner {
             );
         }
         args["cert"] = json!(active_cert);
+        if proposal {
+            if !args["signature"].is_null() || !args["nonce"].is_null() {
+                return Err("The proxy manages proposal signatures".into());
+            }
+            let mut target = args.clone();
+            for field in PROXY_MANAGED_FIELDS {
+                target.as_object_mut().unwrap().remove(*field);
+            }
+            target
+                .as_object_mut()
+                .unwrap()
+                .retain(|_, value| !value.is_null());
+            args["prepareOnly"] = json!(true);
+            let response = send(&request)?;
+            if !response["error"].is_null() || response["result"]["isError"] == true {
+                return Ok(response);
+            }
+            let prepared = tool_result(&response)?;
+            if prepared["ok"] != true {
+                return Ok(response);
+            }
+            if action == "ket_proposal_create" {
+                if target["baseTrack"].is_null() {
+                    target["baseTrack"] = prepared["target"]["baseTrack"].clone();
+                }
+                if target["patchIds"].is_null() {
+                    target["patchIds"] = json!([]);
+                }
+            }
+            if matches!(
+                action.as_str(),
+                "ket_proposal_revise" | "ket_proposal_create"
+            ) && target["goalId"].is_string()
+                && (target["patchIds"].is_null() || target["patchIds"] == json!([]))
+            {
+                target["patchIds"] = prepared["target"]["patchIds"].clone();
+            }
+            if target != prepared["target"] {
+                return Err("Proposal action changed during preparation".into());
+            }
+            let payload = ket_crypto::canonical_rpc_action_payload(
+                &action,
+                prepared["workspaceId"]
+                    .as_str()
+                    .ok_or("Missing workspace")?,
+                prepared["frontier"].as_str().ok_or("Missing Frontier")?,
+                &active_cert.actor_id,
+                &target,
+                prepared["nonce"].as_str().ok_or("Missing nonce")?,
+                prepared["timestamp"].as_u64().ok_or("Missing timestamp")?,
+            )?;
+            let args = &mut request["params"]["arguments"];
+            args["signature"] = json!(self.key.sign_bytes(&payload)?);
+            args["nonce"] = prepared["nonce"].clone();
+            args["timestamp"] = prepared["timestamp"].clone();
+            args["prepareOnly"] = json!(false);
+            return send(&request);
+        }
         if read {
             let target = if let Some(id) = args["nodeId"]
                 .as_str()

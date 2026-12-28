@@ -346,6 +346,7 @@ pub struct TrackUpdate {
 #[serde(rename_all = "snake_case")]
 pub enum ProposalEventKind {
     Created,
+    Revised,
     Refreshed,
     Approved,
     Integrated,
@@ -356,6 +357,7 @@ impl ProposalEventKind {
     pub const fn as_event_name(&self) -> &'static str {
         match self {
             Self::Created => "proposal.created",
+            Self::Revised => "proposal.revised",
             Self::Refreshed => "proposal.refreshed",
             Self::Approved => "proposal.approved",
             Self::Integrated => "proposal.integrated",
@@ -478,6 +480,8 @@ pub struct ProposalApprovalRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Proposal {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
     pub slug: String,
     pub author: String,
     #[serde(default)]
@@ -496,7 +500,17 @@ pub struct Proposal {
 impl Proposal {
     /// Return the canonical SHA-512 digest of this proposal's ordered patch list.
     pub fn patch_ids_digest(&self) -> String {
-        proposal_patch_ids_digest(&self.patch_ids)
+        let digest = proposal_patch_ids_digest(&self.patch_ids);
+        match self.revision {
+            None => digest,
+            Some(number) => {
+                let mut hash = Sha512::new();
+                hash.update(b"ket-proposal-revision-v1:");
+                hash.update(number.to_le_bytes());
+                hash.update(digest.as_bytes());
+                hex::encode(hash.finalize())
+            }
+        }
     }
 
     /// Return the deduplicated set of all authors associated with this proposal.
@@ -1249,12 +1263,28 @@ impl TrackManager {
         base_track: &str,
         patch_ids: Vec<PatchId>,
     ) -> Result<Proposal, String> {
+        self.submit_proposal(slug, authors, base_track, patch_ids, None)
+    }
+
+    pub fn submit_proposal(
+        &mut self,
+        slug: &str,
+        authors: Vec<String>,
+        base_track: &str,
+        patch_ids: Vec<PatchId>,
+        expected_revision: Option<u64>,
+    ) -> Result<Proposal, String> {
         if slug.trim().is_empty() {
             return Err("Proposal slug cannot be empty".into());
         }
-        if self.proposals.contains_key(slug) {
-            return Err(format!("Proposal {slug} already exists"));
-        }
+        let revision = match (self.proposals.get(slug), expected_revision) {
+            (None, None) => None,
+            (Some(_), None) => return Err(format!("Proposal {slug} already exists")),
+            (Some(p), Some(expected)) if p.revision.unwrap_or(1) == expected => {
+                Some(expected.checked_add(1).ok_or("Revision overflow")?)
+            }
+            _ => return Err("Stale proposal revision".into()),
+        };
         let track = self
             .tracks
             .get(base_track)
@@ -1282,6 +1312,7 @@ impl TrackManager {
         let primary_author = normalized_authors.first().cloned().unwrap_or_default();
 
         let prop = Proposal {
+            revision,
             slug: slug.to_string(),
             author: primary_author,
             authors: normalized_authors,
@@ -1296,7 +1327,11 @@ impl TrackManager {
         };
         self.proposals.insert(slug.to_string(), prop.clone());
         self.emit_event(ProposalEvent {
-            kind: ProposalEventKind::Created,
+            kind: if revision.is_some() {
+                ProposalEventKind::Revised
+            } else {
+                ProposalEventKind::Created
+            },
             slug: prop.slug.clone(),
             base_track: prop.base_track.clone(),
             base_frontier: prop.base_frontier.clone(),
@@ -1414,6 +1449,7 @@ impl TrackManager {
         let primary_author = derived_authors.first().cloned().unwrap_or_default();
 
         let prop = Proposal {
+            revision: None,
             slug: slug.to_string(),
             author: primary_author,
             authors: derived_authors,
@@ -1464,7 +1500,7 @@ impl TrackManager {
         ))
     }
 
-    fn check_proposal_integrate_from(
+    pub fn check_proposal_integrate_from(
         &self,
         prop: &Proposal,
         target: &TrackState,

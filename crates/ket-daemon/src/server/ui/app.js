@@ -360,7 +360,7 @@
           '<div class="proposal-item">' +
           "<div>" +
           '<div><strong class="mono">proposal:' + escapeHtml(p.slug) + "</strong> " +
-          cleanPill + " " +
+          "revision " + (p.revision || 1) + " " + cleanPill + " " +
           '<span class="pill pill-muted">base ' + escapeHtml(p.baseFrontier || targetTrack) + "</span> " +
           '<span class="pill pill-muted">rebases: ' + escapeHtml(p.rebaseCount || 0) + "</span></div>" +
           '<div class="hint">Author: <code>' + escapeHtml(propAuthors) + "</code> &bull; " + approved + "</div>" +
@@ -796,6 +796,7 @@
             ? {
                 kind,
                 slug: $("apr-slug").value.trim(),
+                expectedRevision: state.tracks.proposals.find(p => p.slug === $("apr-slug").value.trim())?.revision || 1,
                 approverId: $("apr-actor").value.trim(),
                 targetTrack: $("apr-track").value,
                 approverCert: parseOptionalJson($("apr-cert").value),
@@ -819,6 +820,7 @@
         }
         lastPreparedApr = {
           kind,
+          expectedRevision: payload.expectedRevision,
           nonce: res.body.nonce,
           timestamp: res.body.timestamp,
         };
@@ -842,6 +844,7 @@
                 kind,
                 slug: $("apr-slug").value.trim(),
                 approverId: $("apr-actor").value.trim(),
+                expectedRevision: lastPreparedApr?.expectedRevision,
                 approverSignature: $("apr-sig").value.trim(),
                 targetTrack: $("apr-track").value,
                 approverCert: parseOptionalJson($("apr-cert").value),

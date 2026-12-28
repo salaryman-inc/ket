@@ -1,0 +1,733 @@
+use super::{
+    access, allows_pattern, classify_node_read_access, diagnostics, json, unix_now_secs, BTreeMap,
+    BTreeSet, Deserialize, GraphOp, KetWorkspaceServer, NodeReadAccess, Proposal,
+    ProposalApprovalRecord, Serialize, Value, VerificationResult,
+};
+use ket_core::events::KetEvent;
+
+pub(crate) type ProposalJournal = BTreeMap<String, History>;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct History {
+    proposer: String,
+    outcome: String,
+    revisions: Vec<Submission>,
+    events: Vec<KetEvent>,
+    approvals: Vec<(u64, ProposalApprovalRecord)>,
+    frontier: String,
+    verification: String,
+    attempt: u64,
+    changes_requested: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Submission {
+    pub(super) revision: u64,
+    pub(super) patch_ids: Vec<String>,
+    pub(super) patch_digests: BTreeMap<String, String>,
+    pub(super) authors: BTreeSet<String>,
+    pub(super) base_track: String,
+    pub(super) base_frontier: String,
+    pub(super) goal_id: Option<String>,
+    pub(super) submitted_at: u64,
+}
+
+impl History {
+    fn current(&self) -> &Submission {
+        self.revisions.last().expect("submitted proposal")
+    }
+}
+
+impl KetWorkspaceServer {
+    /// Immutable inputs and signed review evidence for a decision. Each signature
+    /// must still be checked against current policy and its original Frontier.
+    pub(super) fn revision_evidence(
+        &self,
+        slug: &str,
+    ) -> Option<(&Submission, impl Iterator<Item = &ProposalApprovalRecord>)> {
+        let history = self.proposal_journal.get(slug)?;
+        let current = history.current();
+        Some((
+            current,
+            history
+                .approvals
+                .iter()
+                .filter_map(move |(number, record)| {
+                    (*number == current.revision).then_some(record)
+                }),
+        ))
+    }
+
+    fn patch_digests(&self, ids: &[String]) -> BTreeMap<String, String> {
+        ids.iter()
+            .filter_map(|id| {
+                let patch = self.tracks.patch_catalog.get(id)?;
+                Some((id.clone(), ket_crypto::patch_digest_sha512(patch).ok()?))
+            })
+            .collect()
+    }
+
+    fn selection_matches(&self, revision: &Submission) -> bool {
+        revision.patch_ids.len() == revision.patch_digests.len()
+            && revision.patch_digests == self.patch_digests(&revision.patch_ids)
+    }
+
+    pub(super) fn may_review_revision(&self, p: &Proposal, eff: &access::EffectivePolicy) -> bool {
+        self.revision_evidence(&p.slug)
+            .is_none_or(|(current, _)| self.may_read_submission(current, eff))
+    }
+
+    pub(super) fn submission_patches(
+        &self,
+        args: &Value,
+    ) -> Result<(Vec<String>, Option<String>), String> {
+        let goal = args["goalId"].as_str().map(str::to_owned);
+        if goal
+            .as_ref()
+            .is_some_and(|g| g.trim().is_empty() || g.len() > 256)
+        {
+            return Err("Invalid goalId".into());
+        }
+        let mut ids: Vec<String> = if args["patchIds"].is_null() {
+            vec![]
+        } else {
+            serde_json::from_value(args["patchIds"].clone()).map_err(|_| "Invalid patchIds")?
+        };
+        if let Some(g) = &goal {
+            if ids.is_empty() {
+                ids = self
+                    .log
+                    .entries
+                    .iter()
+                    .filter(|e| {
+                        e.patch.goal_id.as_ref() == Some(g)
+                            && !self.excised_patch_ids.contains(&e.patch.id)
+                    })
+                    .map(|e| e.patch.id.clone())
+                    .collect();
+            }
+            if ids.is_empty()
+                || ids.iter().any(|id| {
+                    self.tracks
+                        .patch_catalog
+                        .get(id)
+                        .and_then(|p| p.goal_id.as_ref())
+                        != Some(g)
+                })
+            {
+                return Err("Select landed patches belonging to the Goal".into());
+            }
+        }
+        if ids.iter().collect::<BTreeSet<_>>().len() != ids.len() {
+            return Err("Duplicate proposal patch".into());
+        }
+        Ok((ids, goal))
+    }
+
+    pub(crate) fn proposal_feedback_count(&self) -> usize {
+        self.proposal_journal.values().map(|h| h.events.len()).sum()
+    }
+
+    pub(super) fn capture_legacy_proposals(&mut self) {
+        let legacy: Vec<_> = self
+            .tracks
+            .proposals
+            .values()
+            .filter(|p| !self.proposal_journal.contains_key(&p.slug))
+            .cloned()
+            .collect();
+        for p in legacy {
+            self.submit_revision(&p, &p.author, None);
+            for record in &p.approvals {
+                self.record_approval(&p.slug, record.clone());
+            }
+        }
+    }
+
+    pub(super) fn submit_revision(
+        &mut self,
+        p: &Proposal,
+        proposer: &str,
+        goal_id: Option<String>,
+    ) {
+        let patch_digests = self.patch_digests(&p.patch_ids);
+        let h = self
+            .proposal_journal
+            .entry(p.slug.clone())
+            .or_insert_with(|| History {
+                proposer: proposer.into(),
+                outcome: "open".into(),
+                revisions: vec![],
+                events: vec![],
+                approvals: vec![],
+                frontier: String::new(),
+                verification: String::new(),
+                attempt: 0,
+                changes_requested: false,
+            });
+        let revision = p.revision.unwrap_or(1);
+        h.revisions.push(Submission {
+            revision,
+            patch_ids: p.patch_ids.clone(),
+            patch_digests,
+            authors: p.all_authors(),
+            base_track: p.base_track.clone(),
+            base_frontier: p.base_frontier.clone(),
+            goal_id,
+            submitted_at: unix_now_secs(),
+        });
+        h.frontier.clone_from(&p.base_frontier);
+        h.verification = "pending".into();
+        h.changes_requested = false;
+        self.feedback(
+            &p.slug,
+            if revision == 1 { "created" } else { "revised" },
+            json!({"actorId":proposer}),
+        );
+        if !p.clean {
+            self.conflict_feedback(p);
+        }
+    }
+
+    fn feedback(&mut self, slug: &str, kind: &str, mut data: Value) {
+        let tenant = self.workspace_id();
+        let redaction = self.redaction_snapshot();
+        let h = self
+            .proposal_journal
+            .get_mut(slug)
+            .expect("submitted proposal");
+        let r = h.current();
+        data["slug"] = json!(slug);
+        data["revision"] = json!(r.revision);
+        data["targetTrack"] = json!(r.base_track);
+        data["targetFrontier"] = json!(h.frontier);
+        data["goalId"] = json!(r.goal_id);
+        data["recordedAtMs"] = json!(std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64));
+        redaction.redact_json_value(&mut data);
+        for key in [
+            "expected",
+            "actual",
+            "summary",
+            "instructions",
+            "check",
+            "actorId",
+            "slug",
+            "targetTrack",
+            "targetFrontier",
+            "reviewedTrack",
+            "reviewedFrontier",
+            "goalId",
+        ] {
+            if let Some(text) = data[key].as_str() {
+                data[key] = json!(text.chars().take(2048).collect::<String>());
+            }
+        }
+        for key in ["locations", "affectedSymbols"] {
+            if let Some(values) = data[key].as_array_mut() {
+                for value in values {
+                    if let Some(text) = value.as_str() {
+                        *value = json!(text.chars().take(256).collect::<String>());
+                    }
+                }
+            }
+        }
+        let mut event = KetEvent::new(
+            h.events.len() as u64 + 1,
+            format!("proposal.{kind}"),
+            tenant,
+            data,
+        );
+        event.goal_id = event.payload["goalId"].as_str().map(String::from);
+        event.actor_id = event.payload["actorId"].as_str().map(String::from);
+        h.events.push(event);
+    }
+
+    fn conflict_feedback(&mut self, p: &Proposal) {
+        self.feedback(&p.slug,"conflict",json!({"gate":"compatibility","conflicts":p.conflict_count,"retryGuidance":"Resolve conflicts and revise the proposal"}));
+    }
+
+    pub(super) fn record_proposal_refreshes(&mut self) {
+        let changed: Vec<_> = self
+            .tracks
+            .proposals
+            .values()
+            .filter(|p| {
+                self.proposal_journal.get(&p.slug).is_some_and(|h| {
+                    h.frontier != p.base_frontier
+                        || (h.current().patch_ids != p.patch_ids && h.verification != "invalidated")
+                })
+            })
+            .cloned()
+            .collect();
+        for p in changed {
+            let h = self.proposal_journal.get_mut(&p.slug).unwrap();
+            h.frontier.clone_from(&p.base_frontier);
+            h.verification = if h.current().patch_ids == p.patch_ids {
+                "pending"
+            } else {
+                "invalidated"
+            }
+            .into();
+            self.feedback(
+                &p.slug,
+                "refreshed",
+                json!({"gate":"compatibility","clean":p.clean}),
+            );
+            if !p.clean {
+                self.conflict_feedback(&p);
+            }
+        }
+    }
+
+    pub(super) fn record_approval(&mut self, slug: &str, record: ProposalApprovalRecord) {
+        self.feedback(slug,"approved",json!({"gate":"review","actorId":record.approver_id,"reviewedTrack":record.target_track,"reviewedFrontier":record.base_frontier}));
+        let h = self.proposal_journal.get_mut(slug).unwrap();
+        h.approvals.push((h.current().revision, record));
+    }
+
+    pub(super) fn finish_proposal(
+        &mut self,
+        slug: &str,
+        outcome: &str,
+        actor: &str,
+        instructions: &str,
+    ) {
+        self.proposal_journal.get_mut(slug).unwrap().outcome = outcome.into();
+        self.tracks.proposals.remove(slug);
+        self.feedback(
+            slug,
+            outcome,
+            json!({"actorId":actor,"instructions":instructions}),
+        );
+    }
+
+    pub(super) fn check_expected_revision(&self, p: &Proposal, args: &Value) -> Result<(), String> {
+        if self
+            .proposal_journal
+            .get(&p.slug)
+            .is_some_and(|h| h.changes_requested || h.current().patch_ids != p.patch_ids)
+        {
+            return Err("Revise the proposal before approving".into());
+        }
+        if (p.revision.is_some() || !args["expectedRevision"].is_null())
+            && args["expectedRevision"].as_u64() != Some(p.revision.unwrap_or(1))
+        {
+            return Err("Stale proposal revision. Inspect before retrying".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_integration_revision(
+        &self,
+        p: &Proposal,
+        target: &str,
+    ) -> Result<(), String> {
+        if let Some(h) = self.proposal_journal.get(&p.slug) {
+            if h.changes_requested
+                || h.current().patch_ids != p.patch_ids
+                || !self.selection_matches(h.current())
+                || h.current().base_track != target
+                || h.outcome != "open"
+            {
+                return Err("Proposal requires a new revision before integration".into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn record_verification(
+        &mut self,
+        checked: &Proposal,
+        result: &VerificationResult,
+        infrastructure: bool,
+    ) -> Result<(), String> {
+        let slug = checked.slug.as_str();
+        let p = self.tracks.proposals.get(slug).ok_or("Proposal closed")?;
+        self.check_integration_revision(p, &p.base_track)?;
+        let h = self
+            .proposal_journal
+            .get_mut(slug)
+            .ok_or("Unknown proposal")?;
+        if h.current().revision != p.revision.unwrap_or(1) || h.frontier != p.base_frontier {
+            return Err("Stale verification".into());
+        }
+        if checked.revision != p.revision
+            || checked.base_frontier != p.base_frontier
+            || checked.base_track != p.base_track
+            || checked.patch_ids != p.patch_ids
+        {
+            return Err("Stale proposal verification".into());
+        }
+        h.attempt += 1;
+        let status = if result.ok {
+            "passed"
+        } else if infrastructure {
+            "infrastructure_unavailable"
+        } else {
+            "checks_failed"
+        };
+        h.verification = status.into();
+        let failed = result.witness_results.iter().find(|w| !w.passed);
+        let summary = diagnostics::format_verification_summary(
+            result.ok,
+            Some(result),
+            &[],
+            &[],
+            &[],
+            diagnostics::SummaryOptions::default(),
+        );
+        let mut symbols = BTreeSet::new();
+        for id in &p.patch_ids {
+            if let Some(patch) = self.tracks.patch_catalog.get(id) {
+                symbols.extend(ket_lang::collect_touched_node_ids(std::slice::from_ref(
+                    patch,
+                )));
+            }
+        }
+        let locations: Vec<_> = symbols
+            .iter()
+            .filter_map(|id| self.repo.graph.get_node(id)?.file_path.as_deref())
+            .take(16)
+            .collect();
+        let checks: Vec<_> = result.witness_results.iter().take(32).map(|w|{
+            json!({"id":w.witness_id.chars().take(128).collect::<String>(), "passed":w.passed})
+        }).collect();
+        let check = if infrastructure {
+            "runner"
+        } else {
+            failed.map_or("typecheck", |w| w.witness_id.as_str())
+        };
+        let data = json!({"gate":"verification","status":status,"retryable":infrastructure,
+            "retryGuidance":if infrastructure{"Restore the runner and verify this revision again"}else if result.ok{""}else{"Correct the failure and revise the proposal"},
+            "check":check,"summary":summary,"checks":checks,"checkCount":result.witness_results.len(),
+            "locations":locations,"affectedSymbols":symbols.iter().take(16).collect::<Vec<_>>(),
+            "expected":failed.map(|w|&w.description),"actual":failed.and_then(|w|w.error.as_deref()).or_else(||result.type_errors.first().map(String::as_str)),
+            "durationMs":result.timings.total_ms});
+        self.feedback(slug, "verification", data);
+        Ok(())
+    }
+
+    fn may_read_submission(&self, r: &Submission, eff: &access::EffectivePolicy) -> bool {
+        if !self.selection_matches(r)
+            || eff.policy.allowed_read_modules.is_empty()
+            || eff
+                .cert
+                .as_ref()
+                .and_then(|c| c.scope.as_ref())
+                .is_some_and(|s| !allows_pattern(&s.allowed_tracks, &r.base_track))
+        {
+            return false;
+        }
+        r.patch_ids.iter().all(|id| {
+            if self.excised_patch_ids.contains(id) {
+                return false;
+            }
+            self.tracks.patch_catalog.get(id).is_some_and(|patch| {
+                eff.covers_patch_modules(self, patch)
+                    && patch.mutates.iter().all(|op| match op {
+                        GraphOp::AddNode { node } => {
+                            classify_node_read_access(node, Some(&eff.policy))
+                                == NodeReadAccess::Full
+                        }
+                        GraphOp::MoveNode { target_module, .. } => {
+                            eff.policy.allows_read_module(target_module)
+                        }
+                        _ => true,
+                    })
+                    && ket_lang::collect_touched_node_ids(std::slice::from_ref(patch))
+                        .iter()
+                        .chain(&patch.read_deps)
+                        .all(|node| {
+                            self.repo
+                                .graph
+                                .get_node(node)
+                                .or_else(|| self.genesis_graph.get_node(node))
+                                .is_some_and(|n| {
+                                    classify_node_read_access(n, Some(&eff.policy))
+                                        == NodeReadAccess::Full
+                                })
+                        })
+            })
+        })
+    }
+
+    fn inspect_history(&self, slug: &str, after: u64) -> Value {
+        let h = &self.proposal_journal[slug];
+        let current = h.current();
+        let mut gates = vec![];
+        let state = if let Some(p) = self.tracks.proposals.get(slug) {
+            let track = &self.tracks.tracks[&p.base_track];
+            if !p.clean
+                || p.patch_ids != current.patch_ids
+                || self.tracks.check_proposal_integrate_from(p, track).is_err()
+            {
+                gates.push("compatibility");
+            }
+            if h.changes_requested
+                || (track.require_approval
+                    && !p
+                        .approvals
+                        .iter()
+                        .any(|a| self.verify_stored_proposal_approval(p, &p.base_track, a)))
+            {
+                gates.push("review");
+            }
+            if h.verification != "passed" {
+                gates.push("verification");
+            }
+            if h.changes_requested {
+                "changes_requested"
+            } else if gates.contains(&"compatibility") {
+                "blocked"
+            } else if matches!(
+                h.verification.as_str(),
+                "checks_failed" | "infrastructure_unavailable"
+            ) {
+                &h.verification
+            } else if gates.is_empty() {
+                "ready"
+            } else {
+                "pending"
+            }
+        } else {
+            h.outcome.as_str()
+        };
+        let offset = usize::try_from(after)
+            .unwrap_or(usize::MAX)
+            .min(h.events.len());
+        let events: Vec<_> = h.events[offset..].iter().take(64).collect();
+        let cursor = events.last().map_or(offset as u64, |e| e.seq);
+        let mut value = json!({
+            "ok":true, "slug":slug, "outcome":h.outcome, "state":state,
+            "currentRevision":current.revision, "targetFrontier":h.frontier,
+            "outstandingGates":gates, "verification":h.verification, "revisions":h.revisions,
+            "events":events, "cursor":cursor, "hasMore":cursor<h.events.len() as u64
+        });
+        self.redaction_snapshot().redact_json_value(&mut value);
+        value
+    }
+
+    pub(super) fn verify_revision(&mut self, args: &Value) -> Result<Value, String> {
+        let start = self.mutate(false, |ws| ws.proposal_action("ket_proposal_verify", args))?;
+        if start["ok"] != true {
+            return Ok(start);
+        }
+        let slug = args["slug"].as_str().ok_or("slug required")?;
+        let actor = args["actorId"].as_str().ok_or("actorId required")?;
+        let checked = self.tracks.proposals[slug].clone();
+        let track = self.tracks.tracks[&checked.base_track].clone();
+        let tests = self.tests.clone();
+        let policies = self.policies.clone();
+        let (result, unavailable) = self.evaluate_proposal(slug)?;
+        self.mutate(false, |ws| {
+            let (_, eff) = match ws.actor_credentials(actor, args) {
+                Ok(pair) => pair,
+                Err(e) => return Ok(e),
+            };
+            let h = ws.proposal_journal.get(slug).ok_or("Unknown proposal")?;
+            if start["attempt"] != h.attempt
+                || ws.tracks.tracks.get(&checked.base_track) != Some(&track)
+                || ws.tests != tests
+                || ws.policies != policies
+                || !h.revisions.iter().all(|r| ws.may_read_submission(r, &eff))
+            {
+                return Err("Stale proposal verification".into());
+            }
+            ws.record_verification(&checked, &result, unavailable)?;
+            let after = args["after"].as_u64().unwrap_or_else(|| {
+                ws.proposal_journal[slug].events.len().saturating_sub(64) as u64
+            });
+            Ok(ws.inspect_history(slug, after))
+        })
+    }
+
+    pub(crate) fn proposal_worker(
+        &self,
+        args: Value,
+    ) -> impl FnOnce() -> Result<Value, String> + Send + 'static {
+        let source = self.source_dir.clone();
+        let store = self.store_root.clone();
+        let home = self.key_home_override.clone();
+        let profile = self.profile;
+        let custom = self.custom_verifier.clone();
+        let fingerprint = self.custom_verifier_fingerprint.clone();
+        let redaction = self.redaction.clone();
+        move || {
+            let mut worker = Self::new_with_key_home(source, Some(store), profile, home)?;
+            worker.custom_verifier = custom;
+            worker.custom_verifier_fingerprint = fingerprint;
+            worker.redaction = redaction;
+            worker.call_tool("ket_proposal_verify", &args)
+        }
+    }
+
+    pub(super) fn proposal_action(&mut self, name: &str, args: &Value) -> Result<Value, String> {
+        let slug = args["slug"].as_str().ok_or("slug required")?;
+        let actor = args["actorId"].as_str().ok_or("actorId required")?;
+        let (key, eff) = match self.actor_credentials(actor, args) {
+            Ok(pair) => pair,
+            Err(e) => return Ok(e),
+        };
+        let mut target = json!({"slug":slug});
+        for field in [
+            "expectedRevision",
+            "after",
+            "instructions",
+            "decision",
+            "goalId",
+            "baseTrack",
+            "patchIds",
+            "diffRevision",
+        ] {
+            if !args[field].is_null() {
+                target[field] = args[field].clone();
+            }
+        }
+        let selection = if name == "ket_proposal_revise" {
+            let selection = self.submission_patches(args)?;
+            target["patchIds"] = json!(selection.0);
+            Some(selection)
+        } else {
+            None
+        };
+        match self.prepare_or_verify_rpc_action(
+            name,
+            actor,
+            &key,
+            &target,
+            args,
+            args["signature"].as_str(),
+        ) {
+            Ok(Some(prep)) => return Ok(prep),
+            Err(rejection) => return Ok(rejection),
+            Ok(None) => {}
+        }
+        let h = self.proposal_journal.get(slug).ok_or("Unknown proposal")?;
+        if !h
+            .revisions
+            .iter()
+            .all(|r| self.may_read_submission(r, &eff))
+        {
+            return Ok(self.reject(actor, "Proposal read access denied"));
+        }
+        let after = args["after"].as_u64().unwrap_or_else(|| {
+            if name == "ket_proposal_inspect" {
+                0
+            } else {
+                h.events.len().saturating_sub(62) as u64
+            }
+        });
+        if name == "ket_proposal_inspect" {
+            let mut view = self.inspect_history(slug, after);
+            if let Some(number) = args["diffRevision"].as_u64() {
+                let r = h
+                    .revisions
+                    .iter()
+                    .find(|r| r.revision == number)
+                    .ok_or("Unknown revision")?;
+                let mut diff = json!(r
+                    .patch_ids
+                    .iter()
+                    .map(|id| &self.tracks.patch_catalog[id].mutates)
+                    .collect::<Vec<_>>());
+                self.redaction_snapshot().redact_json_value(&mut diff);
+                view["diff"] = diff;
+            }
+            return Ok(view);
+        }
+        let p = self
+            .tracks
+            .proposals
+            .get(slug)
+            .cloned()
+            .ok_or("Proposal closed")?;
+        let number = h.current().revision;
+        if args["expectedRevision"].as_u64() != Some(number) {
+            return Err("Stale proposal revision. Inspect before retrying".into());
+        }
+        let owner = actor == h.proposer;
+        let reviewer = eff.policy.can_approve_proposals
+            && allows_pattern(&eff.policy.can_approve_tracks, &p.base_track)
+            && !p.all_authors().contains(actor)
+            && !owner;
+        let instructions = args["instructions"].as_str().unwrap_or_default();
+        if instructions.len() > 2048 {
+            return Err("Instructions exceed 2048 bytes".into());
+        }
+        match name {
+            "ket_proposal_withdraw" if owner => {
+                self.finish_proposal(slug, "withdrawn", actor, instructions);
+            }
+            "ket_proposal_review" if reviewer => match args["decision"].as_str() {
+                Some("reject") => self.finish_proposal(slug, "rejected", actor, instructions),
+                Some("request_changes") if !instructions.trim().is_empty() => {
+                    self.proposal_journal
+                        .get_mut(slug)
+                        .unwrap()
+                        .changes_requested = true;
+                    self.tracks
+                        .proposals
+                        .get_mut(slug)
+                        .unwrap()
+                        .clear_approvals();
+                    self.feedback(slug,"changes_requested",json!({"gate":"review","actorId":actor,"instructions":instructions,"retryGuidance":"Address instructions and revise"}));
+                }
+                _ => return Err("Expected reject or request_changes with instructions".into()),
+            },
+            "ket_proposal_revise" if owner => {
+                let (ids, goal) = selection.unwrap();
+                let track = args["baseTrack"].as_str().unwrap_or(&p.base_track);
+                if ids.is_empty()
+                    || ids
+                        .iter()
+                        .any(|id| !self.log.entries.iter().any(|e| &e.patch.id == id))
+                {
+                    return Err("Select accepted, landed patches for the revision".into());
+                }
+                let authors = self.derive_verified_patch_authors(&ids)?;
+                let candidate = Submission {
+                    revision: number + 1,
+                    patch_ids: ids.clone(),
+                    patch_digests: self.patch_digests(&ids),
+                    authors: authors.clone(),
+                    base_track: track.into(),
+                    base_frontier: String::new(),
+                    goal_id: goal.clone(),
+                    submitted_at: 0,
+                };
+                if !self.may_read_submission(&candidate, &eff) {
+                    return Ok(self.reject(actor, "Proposal revision out of scope"));
+                }
+                let revised = self.tracks.submit_proposal(
+                    slug,
+                    authors.into_iter().collect(),
+                    track,
+                    ids,
+                    Some(number),
+                )?;
+                self.submit_revision(&revised, actor, goal);
+            }
+            "ket_proposal_verify"
+                if owner
+                    || reviewer
+                    || allows_pattern(&eff.policy.can_approve_tracks, &p.base_track) =>
+            {
+                self.check_integration_revision(&p, &p.base_track)?;
+                if !p.clean {
+                    return Err("Resolve proposal conflicts first".into());
+                }
+                self.derive_verified_patch_authors(&p.patch_ids)?;
+                let h = self.proposal_journal.get_mut(slug).unwrap();
+                h.attempt += 1;
+                h.verification = "pending".into();
+                return Ok(json!({"ok":true,"attempt":h.attempt}));
+            }
+            _ => return Ok(self.reject(actor, "Proposal action not authorized")),
+        }
+        Ok(self.inspect_history(slug, after))
+    }
+}

@@ -2113,3 +2113,198 @@ fn fail_closed_on_land_in_track_errors_malformed_witnesses_and_missing_ket_check
         "prod track must remain clean after failed land_in_track"
     );
 }
+
+#[test]
+fn proposal_revision_races_and_feedback_authority() {
+    let root = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("m.py"), "def value():\n    return 1\n").unwrap();
+    let (_, _, owner) = init_ket_workspace_in(root.path(), "owner", Some(home.path())).unwrap();
+    let open = || {
+        KetWorkspaceServer::new_with_key_home(
+            root.path(),
+            None,
+            McpProfile::Full,
+            Some(home.path().into()),
+        )
+        .unwrap()
+    };
+    let mut ws = open();
+    let reviewer = ActorKeyPair::generate("reviewer").unwrap();
+    ws.register_public_key_agent(
+        "reviewer",
+        &reviewer.public_key_b64,
+        CapabilityPolicy::operator_full(),
+    );
+    let patch = signed_call(
+        &mut ws,
+        "ket_land",
+        json!({"actorId":"owner","symbol":"value","code":"def value():\n    return 2\n","goalId":"repair"}),
+        &owner,
+    );
+    assert_eq!(patch["ok"], true, "{patch}");
+    for slug in ["rates", "declined"] {
+        let created = signed_call(
+            &mut ws,
+            "ket_proposal_create",
+            json!({"slug":slug,"actorId":"owner","goalId":"repair"}),
+            &owner,
+        );
+        assert_eq!(created["ok"], true);
+    }
+    let prepare = |ws: &mut KetWorkspaceServer, name: &str, mut args: Value, key: &ActorKeyPair| {
+        args["prepareOnly"] = json!(true);
+        let prepared = ws.call_tool(name, &args).unwrap();
+        let payload = B64
+            .decode(prepared["canonicalPayloadB64"].as_str().unwrap())
+            .unwrap();
+        args["signature"] = json!(key.sign_bytes(&payload).unwrap());
+        args["nonce"] = prepared["nonce"].clone();
+        args["timestamp"] = prepared["timestamp"].clone();
+        args["prepareOnly"] = json!(false);
+        args
+    };
+    let first = ws.tracks.proposals["rates"].patch_ids_digest();
+    let edit = json!({"slug":"rates","actorId":"owner","expectedRevision":1,"patchIds":[patch["patchId"]]});
+    let a = prepare(&mut ws, "ket_proposal_revise", edit.clone(), &owner);
+    let b = prepare(&mut ws, "ket_proposal_revise", edit, &owner);
+    let stale_review = prepare(
+        &mut ws,
+        "ket_proposal_review",
+        json!({"slug":"rates","actorId":"reviewer","expectedRevision":1,"decision":"reject"}),
+        &reviewer,
+    );
+    let stale_check = prepare(
+        &mut ws,
+        "ket_proposal_verify",
+        json!({"slug":"rates","actorId":"owner","expectedRevision":1}),
+        &owner,
+    );
+    let mut other = open();
+    let (left, right) = std::thread::scope(|scope| {
+        let left = scope.spawn(|| ws.call_tool("ket_proposal_revise", &a));
+        let right = other.call_tool("ket_proposal_revise", &b);
+        (left.join().unwrap(), right)
+    });
+    assert_ne!(left.is_ok(), right.is_ok(), "{left:?} {right:?}");
+    let mut ws = open();
+    assert_ne!(first, ws.tracks.proposals["rates"].patch_ids_digest());
+    assert!(ws.call_tool("ket_proposal_review", &stale_review).is_err());
+    assert!(ws.call_tool("ket_proposal_verify", &stale_check).is_err());
+    let view = signed_call(
+        &mut ws,
+        "ket_proposal_inspect",
+        json!({"slug":"rates","actorId":"reviewer"}),
+        &reviewer,
+    );
+    assert_eq!(view["currentRevision"], 2);
+    assert_eq!(view["events"].as_array().unwrap().len(), 2);
+    let denied = signed_call(
+        &mut ws,
+        "ket_proposal_withdraw",
+        json!({"slug":"rates","actorId":"reviewer","expectedRevision":2}),
+        &reviewer,
+    );
+    assert_eq!(denied["status"], "security_rejected");
+    let mut slow = open();
+    let (started, waiting) = std::sync::mpsc::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let wait = Mutex::new(wait);
+    slow.set_custom_verifier_fingerprint("slow-revision-check");
+    slow.set_custom_verifier(Some(Arc::new(move |_, _| {
+        started.send(()).unwrap();
+        wait.lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(15))
+            .unwrap();
+        VerificationResult {
+            ok: true,
+            type_errors: vec![],
+            witness_results: vec![],
+            timings: VerificationTimings::default(),
+            sandbox: None,
+        }
+    })));
+    let request = prepare(
+        &mut slow,
+        "ket_proposal_verify",
+        json!({"slug":"rates","actorId":"owner","expectedRevision":2}),
+        &owner,
+    );
+    std::thread::scope(|scope| {
+        let running = scope.spawn(|| slow.call_tool("ket_proposal_verify", &request));
+        waiting.recv_timeout(Duration::from_secs(10)).unwrap();
+        let mut fast = open();
+        fast.set_custom_verifier_fingerprint("required-type-check");
+        fast.set_custom_verifier(Some(Arc::new(|_, _| VerificationResult {
+            ok: false,
+            type_errors: vec!["m.py(2,3): expected int, got string".into()],
+            witness_results: vec![],
+            timings: VerificationTimings::default(),
+            sandbox: None,
+        })));
+        let failure = signed_call(
+            &mut fast,
+            "ket_proposal_verify",
+            json!({"slug":"rates","actorId":"owner","expectedRevision":2}),
+            &owner,
+        );
+        assert_eq!(failure["state"], "checks_failed", "{failure}");
+        let replay = signed_call(
+            &mut ws,
+            "ket_proposal_inspect",
+            json!({"slug":"rates","actorId":"owner","after":2}),
+            &owner,
+        );
+        assert_eq!(replay["events"][0], failure["events"][2]);
+        assert!(replay["events"][0]["payload"]["summary"]
+            .as_str()
+            .unwrap()
+            .contains("m.py:2:3"));
+        let repaired = signed_call(
+            &mut ws,
+            "ket_proposal_revise",
+            json!({"slug":"rates","actorId":"owner","expectedRevision":2,"baseTrack":"staging","goalId":"repair"}),
+            &owner,
+        );
+        assert_eq!(repaired["verification"], "pending");
+        release.send(()).unwrap();
+        assert!(running.join().unwrap().unwrap_err().contains("Stale"));
+    });
+    let withdrawn = signed_call(
+        &mut ws,
+        "ket_proposal_withdraw",
+        json!({"slug":"rates","actorId":"owner","expectedRevision":3}),
+        &owner,
+    );
+    assert_eq!(withdrawn["outcome"], "withdrawn");
+    ws.register_redaction_secret(b"private-instruction-token");
+    let rejected = signed_call(
+        &mut ws,
+        "ket_proposal_review",
+        json!({"slug":"declined","actorId":"reviewer","expectedRevision":1,"decision":"reject","instructions":"Fix private-instruction-token"}),
+        &reviewer,
+    );
+    assert_eq!(rejected["outcome"], "rejected");
+    assert!(!rejected.to_string().contains("private-instruction-token"));
+    let mut ws = open();
+    let view = signed_call(
+        &mut ws,
+        "ket_proposal_inspect",
+        json!({"slug":"declined","actorId":"reviewer"}),
+        &reviewer,
+    );
+    assert_eq!(view["events"], rejected["events"]);
+    ws.policies
+        .get_mut("reviewer")
+        .unwrap()
+        .allowed_read_modules = vec!["unrelated".into()];
+    let denied = signed_call(
+        &mut ws,
+        "ket_proposal_inspect",
+        json!({"slug":"declined","actorId":"reviewer","diffRevision":1}),
+        &reviewer,
+    );
+    assert_eq!(denied["status"], "security_rejected");
+    assert!(denied["events"].is_null() && denied["diff"].is_null());
+}

@@ -1148,6 +1148,9 @@ impl TestPolicy {
             }
             result.ok &= check.passed;
             result.witness_results.push(check);
+            if !result.ok {
+                break;
+            }
         }
         let ms = start.elapsed().as_secs_f64() * 1000.0;
         result.timings.witnesses_ms += ms;

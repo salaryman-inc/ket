@@ -3,6 +3,8 @@ mod check;
 mod deps;
 pub use deps::DependencyConfig;
 mod diagnostics;
+mod revisions;
+use revisions::ProposalJournal;
 mod discovery;
 mod edit;
 mod mcp_tools;
@@ -139,6 +141,11 @@ impl McpProfile {
                     | "ket_track_update"
                     | "ket_track_set_default"
                     | "ket_track_delete"
+                    | "ket_proposal_inspect"
+                    | "ket_proposal_revise"
+                    | "ket_proposal_review"
+                    | "ket_proposal_withdraw"
+                    | "ket_proposal_verify"
                     | "ket_proposal_create"
                     | "ket_proposal_combine"
                     | "ket_proposal_approve"
@@ -412,6 +419,7 @@ pub(crate) struct WorkspaceState {
     pub(crate) quarantined_patches: Vec<QuarantinedPatch>,
     pub(crate) superpositions: Vec<ket_core::SuperpositionNode>,
     pub(crate) conflicts: Vec<ket_core::CausalConflict>,
+    pub(crate) proposal_journal: ProposalJournal,
     pub(crate) consumed_action_nonces: Vec<ConsumedActionNonce>,
     pub(crate) excision_records: Vec<ExcisionSyncRecord>,
     pub(crate) remote_sync_anchors: BTreeMap<String, RemoteSyncAnchor>,
@@ -458,6 +466,8 @@ struct WorkspaceStateWire {
     superpositions: Vec<ket_core::SuperpositionNode>,
     #[serde(default)]
     conflicts: Vec<ket_core::CausalConflict>,
+    #[serde(default)]
+    proposal_journal: ProposalJournal,
     #[serde(default)]
     consumed_action_nonces: Vec<ConsumedActionNonce>,
     #[serde(default)]
@@ -506,6 +516,8 @@ pub struct ConsumedActionNonce {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct WorkspaceStateRef<'a> {
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    proposal_journal: &'a ProposalJournal,
     tracks: &'a BTreeMap<String, TrackState>,
     proposals: &'a BTreeMap<String, Proposal>,
     patch_catalog: &'a BTreeMap<PatchId, CausalPatch>,
@@ -558,6 +570,7 @@ impl Serialize for WorkspaceState {
             quarantined_patches: &self.quarantined_patches,
             superpositions: &self.superpositions,
             conflicts: &self.conflicts,
+            proposal_journal: &self.proposal_journal,
             consumed_action_nonces: &self.consumed_action_nonces,
             excision_records: &self.excision_records,
             remote_sync_anchors: &self.remote_sync_anchors,
@@ -590,6 +603,7 @@ impl<'de> Deserialize<'de> for WorkspaceState {
             quarantined_patches: wire.quarantined_patches,
             superpositions: wire.superpositions,
             conflicts: wire.conflicts,
+            proposal_journal: wire.proposal_journal,
             consumed_action_nonces: wire.consumed_action_nonces,
             excision_records: wire.excision_records,
             remote_sync_anchors: wire.remote_sync_anchors,
@@ -1820,6 +1834,7 @@ fn parse_witnesses_arg(args: &Value) -> Result<Vec<Witness>, String> {
 
 #[derive(Debug)]
 pub struct KetWorkspaceServer {
+    proposal_journal: ProposalJournal,
     pub source_dir: PathBuf,
     pub store_root: PathBuf,
     pub profile: McpProfile,
@@ -2201,6 +2216,7 @@ impl KetWorkspaceServer {
             tracks_config: None,
             superposition_policy: SuperpositionPolicy::default(),
             staged_escalations: RefCell::default(),
+            proposal_journal: BTreeMap::new(),
             consumed_action_nonces: Vec::new(),
             persisted_actors: RefCell::default(),
             last_persisted_log: RefCell::new(last_persisted_log),
@@ -3658,6 +3674,10 @@ impl KetWorkspaceServer {
 
     /// Verify a Proposal (including after auto-rebase) against its current base track.
     pub fn verify_proposal(&self, slug: &str) -> Result<VerificationResult, String> {
+        self.evaluate_proposal(slug).map(|(result, _)| result)
+    }
+
+    fn evaluate_proposal(&self, slug: &str) -> Result<(VerificationResult, bool), String> {
         let prop = self
             .tracks
             .proposals
@@ -3674,15 +3694,11 @@ impl KetWorkspaceServer {
                 merged_ids.push(pid.clone());
             }
         }
-        self.verify_track_transition(&base_track.patch_ids, &merged_ids)
-    }
-
-    fn verify_track_transition(
-        &self,
-        base_ids: &[String],
-        merged_ids: &[String],
-    ) -> Result<VerificationResult, String> {
-        self.verify_track_transition_for_track(base_ids, merged_ids, None)
+        self.verify_track_transition_for_track(
+            &base_track.patch_ids,
+            &merged_ids,
+            Some(&prop.base_track),
+        )
     }
 
     fn verify_track_transition_for_track(
@@ -3690,7 +3706,7 @@ impl KetWorkspaceServer {
         base_ids: &[String],
         merged_ids: &[String],
         target_track: Option<&str>,
-    ) -> Result<VerificationResult, String> {
+    ) -> Result<(VerificationResult, bool), String> {
         let relink_step = |graph: &mut SemanticGraph, patch: &CausalPatch| {
             let touched = ket_lang::collect_touched_node_ids(std::slice::from_ref(patch));
             self.registry.relink_incremental(graph, &touched).map(|_| ())
@@ -3765,6 +3781,10 @@ impl KetWorkspaceServer {
             &affected,
             &policy,
         );
+        let mut unavailable = result
+            .type_errors
+            .iter()
+            .any(|e| e.starts_with("Verification failed (fail-closed):"));
         if result.ok && !self.tests.runners.is_empty() {
             if let Err(err) = self.tests.verify_suites_cached_with_sandbox(
                 &self.registry,
@@ -3776,6 +3796,7 @@ impl KetWorkspaceServer {
                 &mut result,
             ) {
                 result.ok = false;
+                unavailable = true;
                 result.type_errors.push(err);
             }
         }
@@ -3790,6 +3811,7 @@ impl KetWorkspaceServer {
                     &mut result,
                 ) {
                     result.ok = false;
+                    unavailable = true;
                     result.type_errors.push(err);
                 }
             }
@@ -3860,7 +3882,10 @@ impl KetWorkspaceServer {
                 candidate_graph.merkle_root_hex(),
             );
         }
-        Ok(result)
+        let mut redaction = self.redaction_snapshot();
+        redaction.register_graph_opaque_nodes(&candidate_graph);
+        redaction.redact_verification_result(&mut result);
+        Ok((result, unavailable))
     }
 
     fn validate_pending_patch_authority(&self, patch: &CausalPatch) -> Result<(), String> {
@@ -5408,6 +5433,7 @@ impl KetWorkspaceServer {
         let before = self.log.entries.len();
         self.clear_staged_webhooks();
         self.disk_revision.set(None);
+        self.capture_legacy_proposals();
         let value = match operation(self) {
             Ok(v) => v,
             Err(err) => {
@@ -5415,6 +5441,7 @@ impl KetWorkspaceServer {
                 return Err(err);
             }
         };
+        self.record_proposal_refreshes();
         self.enforce_metrics_bounds();
         if let Err(err) = self.persist_metadata() {
             self.clear_staged_webhooks();
@@ -5507,6 +5534,7 @@ impl KetWorkspaceServer {
             quarantined_patches: self.quarantined_patches.clone(),
             superpositions: self.repo.active_superpositions.clone(),
             conflicts: self.repo.active_causal_conflicts.clone(),
+            proposal_journal: self.proposal_journal.clone(),
             consumed_action_nonces: self.consumed_action_nonces.clone(),
             excision_records: self.excision_records.clone(),
             remote_sync_anchors: self.remote_sync_anchors.clone(),
@@ -5900,6 +5928,7 @@ impl KetWorkspaceServer {
         self.quarantined_patches = st.quarantined_patches;
         self.repo.active_superpositions = st.superpositions;
         self.repo.active_causal_conflicts = st.conflicts;
+        self.proposal_journal = st.proposal_journal;
         self.consumed_action_nonces = st.consumed_action_nonces;
         Ok(())
     }
@@ -6234,6 +6263,12 @@ impl KetWorkspaceServer {
         to_track: &str,
         rec: &ProposalApprovalRecord,
     ) -> bool {
+        if self
+            .revision_evidence(&prop.slug)
+            .is_some_and(|(_, mut reviews)| !reviews.any(|review| review == rec))
+        {
+            return false;
+        }
         if rec.workspace_id != self.workspace_id()
             || rec.slug != prop.slug
             || rec.target_track != to_track
@@ -6268,6 +6303,7 @@ impl KetWorkspaceServer {
             return false;
         }
         if !eff.policy.can_approve_proposals
+            || !self.may_review_revision(prop, &eff)
             || !allows_pattern(&eff.policy.can_approve_tracks, to_track)
         {
             return false;
@@ -6464,6 +6500,11 @@ impl KetWorkspaceServer {
                     | "ket_track_update"
                     | "ket_track_set_default"
                     | "ket_track_delete"
+                    | "ket_proposal_inspect"
+                    | "ket_proposal_revise"
+                    | "ket_proposal_review"
+                    | "ket_proposal_withdraw"
+                    | "ket_proposal_verify"
                     | "ket_proposal_create"
                     | "ket_proposal_combine"
                     | "ket_proposal_approve"
@@ -6478,6 +6519,7 @@ impl KetWorkspaceServer {
             return self.call_tool_locked(name, args);
         }
         match name {
+            "ket_proposal_verify" => self.verify_revision(args),
             "ket_check" => {
                 let prepared = {
                     let _lock = self.lock_current()?;
@@ -8101,13 +8143,20 @@ impl KetWorkspaceServer {
                     "defaultProposalBase": self.default_proposal_base(),
                 }))
             }
+            "ket_proposal_inspect"
+            | "ket_proposal_revise"
+            | "ket_proposal_verify"
+            | "ket_proposal_review"
+            | "ket_proposal_withdraw" => self.proposal_action(name, args),
             "ket_proposal_create" => {
                 let slug = args["slug"]
                     .as_str()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or("slug required")?;
-                if self.tracks.proposals.contains_key(slug) {
+                if self.tracks.proposals.contains_key(slug)
+                    || self.proposal_journal.contains_key(slug)
+                {
                     return Err(format!("Proposal {slug} already exists"));
                 }
                 let actor_opt = args["actorId"].as_str().map(str::trim).filter(|s| !s.is_empty());
@@ -8140,22 +8189,19 @@ impl KetWorkspaceServer {
                         ));
                     }
                 }
-                let patch_ids: Vec<String> = if let Some(a) = args["patchIds"].as_array() {
-                    a.iter()
-                        .filter_map(|v| v.as_str().map(String::from))
-                        .collect()
-                } else {
-                    Vec::new()
-                };
+                let (patch_ids, goal) = self.submission_patches(args)?;
                 let mut derived_authors = self.derive_verified_patch_authors(&patch_ids)?;
                 if derived_authors.is_empty() {
                     derived_authors.insert(creator.clone());
                 }
-                let target = json!({
+                let mut target = json!({
                     "slug": slug,
                     "baseTrack": base_track,
                     "patchIds": patch_ids,
                 });
+                if goal.is_some() {
+                    target["goalId"] = json!(goal);
+                }
                 let sig = args["signature"]
                     .as_str()
                     .or_else(|| args["clientSignature"].as_str());
@@ -8178,7 +8224,8 @@ impl KetWorkspaceServer {
                     &base_track,
                     patch_ids,
                 )?;
-                Ok(json!({ "ok": true, "proposal": prop }))
+                self.submit_revision(&prop, &creator, goal);
+                Ok(json!({ "ok": true, "proposal": prop, "revision": 1 }))
             }
             "ket_proposal_combine" => {
                 let slug = args["slug"]
@@ -8186,7 +8233,9 @@ impl KetWorkspaceServer {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or("slug required")?;
-                if self.tracks.proposals.contains_key(slug) {
+                if self.tracks.proposals.contains_key(slug)
+                    || self.proposal_journal.contains_key(slug)
+                {
                     return Err(format!("Proposal {slug} already exists"));
                 }
                 let actor_opt = args["actorId"].as_str().map(str::trim).filter(|s| !s.is_empty());
@@ -8269,6 +8318,7 @@ impl KetWorkspaceServer {
                     &source_slugs,
                     base_track,
                 )?;
+                self.submit_revision(&composed.proposal, &creator, None);
                 let verification = if composed.proposal.clean {
                     let base_ids = self
                         .tracks
@@ -8281,7 +8331,13 @@ impl KetWorkspaceServer {
                             combined.push(pid.clone());
                         }
                     }
-                    Some(self.verify_track_transition(&base_ids, &combined)?)
+                    let (result, unavailable) = self.verify_track_transition_for_track(
+                        &base_ids,
+                        &combined,
+                        Some(&composed.proposal.base_track),
+                    )?;
+                    self.record_verification(&composed.proposal, &result, unavailable)?;
+                    Some(result)
                 } else {
                     None
                 };
@@ -8315,6 +8371,7 @@ impl KetWorkspaceServer {
                     .get(slug)
                     .cloned()
                     .ok_or_else(|| format!("Unknown proposal: {slug}"))?;
+                self.check_expected_revision(&prop_snapshot, args)?;
                 let target_track = args["targetTrack"]
                     .as_str()
                     .map(str::trim)
@@ -8350,6 +8407,9 @@ impl KetWorkspaceServer {
                         return Ok(rej);
                     }
                 };
+                if !self.may_review_revision(&prop_snapshot, &approver_eff) {
+                    return Ok(self.reject(&approver, "Proposal read access denied"));
+                }
                 if !approver_eff.policy.can_approve_proposals {
                     return Ok(self.reject(
                         &approver,
@@ -8524,7 +8584,8 @@ impl KetWorkspaceServer {
                     timestamp,
                     signature: sig.to_string(),
                 };
-                let prop = self.tracks.record_proposal_approval(slug, record)?;
+                let prop = self.tracks.record_proposal_approval(slug, record.clone())?;
+                self.record_approval(slug, record);
                 Ok(json!({ "ok": true, "proposal": prop }))
             }
             "ket_integrate" => {
@@ -8585,6 +8646,12 @@ impl KetWorkspaceServer {
                         .proposals
                         .get(slug)
                         .ok_or_else(|| format!("Unknown proposal: {slug}"))?;
+                    if prop.base_track != to_track {
+                        return Err("Destination changed. Revise the proposal first".into());
+                    }
+                    if let Err(reason) = self.check_integration_revision(prop, &to_track) {
+                        return Ok(self.reject(&by, &reason));
+                    }
                     json!({
                         "proposalSlug": slug,
                         "toTrack": to_track,
@@ -8651,8 +8718,15 @@ impl KetWorkspaceServer {
                 } else {
                     self.tracks.track_integration_plan(from_track, &to_track)?
                 };
-                let verification =
-                    self.verify_track_transition_for_track(&base_ids, &merged_ids, Some(&to_track))?;
+                let (verification, unavailable) = self.verify_track_transition_for_track(
+                    &base_ids,
+                    &merged_ids,
+                    Some(&to_track),
+                )?;
+                if let Some(slug) = proposal_slug {
+                    let checked = self.tracks.proposals[slug].clone();
+                    self.record_verification(&checked, &verification, unavailable)?;
+                }
                 if !verification.ok {
                     let mut reasons = verification.type_errors.clone();
                     for wr in verification.witness_results.iter().filter(|w| !w.passed) {
@@ -8672,13 +8746,16 @@ impl KetWorkspaceServer {
                     };
                     return Ok(json!({
                         "ok": false,
-                        "status": "verification_failed",
+                        "status": if unavailable { "infrastructure_unavailable" } else { "verification_failed" },
+                        "retryable": unavailable,
                         "reason": reason,
                         "verification": verification,
                     }));
                 }
                 let track_state = if let Some(slug) = proposal_slug {
-                    self.tracks.integrate_proposal(slug, &to_track, &by)?
+                    let integrated = self.tracks.integrate_proposal(slug, &to_track, &by)?;
+                    self.finish_proposal(slug, "integrated", &by, "");
+                    integrated
                 } else {
                     self.tracks.integrate_track(from_track, &to_track)?
                 };

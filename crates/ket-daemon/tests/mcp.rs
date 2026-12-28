@@ -360,6 +360,20 @@ fn http_mcp_tools_list_schemas_and_builtin_prompts() {
             assert!(tools
                 .iter()
                 .all(|t| t["name"] != "ket_preview_set_deployment"));
+            for action in ["inspect", "revise", "verify", "review", "withdraw"] {
+                let tool = tools
+                    .iter()
+                    .find(|t| t["name"] == format!("ket_proposal_{action}"))
+                    .unwrap();
+                let schema = &tool["inputSchema"];
+                assert_eq!(schema["properties"]["signature"]["type"], "string");
+                if action != "inspect" {
+                    assert!(schema["required"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&json!("expectedRevision")));
+                }
+            }
             let prop_create = tools
                 .iter()
                 .find(|t| t["name"] == "ket_proposal_create")

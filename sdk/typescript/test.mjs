@@ -523,3 +523,66 @@ test("agent-proxy and TypeScript SDK surface connection state and reconnect afte
     assert.equal(agent.connectionState, "disconnected");
   }
 });
+
+test("CLI and replacement SDK signer replay the same signed proposal history", {
+  skip: !process.env.KET_BIN, timeout: 45000,
+}, async t => {
+  const ket = resolve(process.env.KET_BIN);
+  const dir = mkdtempSync(join(tmpdir(), "ket-revision-"));
+  const cwd = join(dir, "repo");
+  mkdirSync(cwd);
+  const env = { ...process.env, KET_HOME: join(dir, "home") };
+  delete env.KET_SIGNING_KEY;
+  delete env.KET_DAEMON_TOKEN;
+  const run = (...args) => execFileSync(ket, args, { cwd, env }).toString();
+  const key = join(dir, "worker.key");
+  const cert = join(dir, "worker.cert");
+  const pub = join(dir, "worker.pub");
+  writeFileSync(join(cwd,"m.py"), "def price():\n    return 0\n");
+  run("init");
+  run("actor", "keygen", "worker", "--key", key, "--public-out", pub);
+  run("cert", "issue", "worker", "--public-key", pub, "--out", cert);
+  const daemon = spawn(ket, ["daemon", "start", "--foreground", ".", "--port", "0", "--profile", "full"], { cwd, env });
+  let agent;
+  t.after(async () => {
+    agent?.close();
+    if (daemon.exitCode === null && daemon.signalCode === null) {
+      const exited = once(daemon, "exit");
+      daemon.kill();
+      await exited;
+    }
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+  });
+  let descriptor;
+  for (let i = 0; i < 200 && !descriptor; i++) {
+    try {
+      descriptor = JSON.parse(readFileSync(join(cwd, ".ket/daemon.json"), "utf8"));
+    } catch (err) {
+      if (err.code !== "ENOENT") throw err;
+      await delay(25);
+    }
+  }
+  assert.ok(descriptor);
+  const connect = () => connectAgent({ ket, daemon: descriptor.addr, token: descriptor.token, key, cert });
+  agent = await connect();
+  const edit = await agent.call("ket_land", { symbol: "price", code: "def price():\n    return 2\n", goalId: "repair" });
+  assert.equal(edit.ok, true, JSON.stringify(edit));
+  const slug = "repair-price";
+  const created = await agent.call("ket_proposal_create", {slug, baseTrack: "dev", patchIds:[edit.patchId]});
+  assert.equal(created.ok, true, JSON.stringify(created));
+  const first = await agent.inspectProposal(slug);
+  assert.equal(first.currentRevision, 1, JSON.stringify(first));
+  const revised = await agent.reviseProposal(slug, 1, {goalId: "repair"});
+  assert.equal(revised.currentRevision, 2, JSON.stringify(revised));
+  const checked = await agent.call("ket_proposal_verify", { slug, expectedRevision: 2 });
+  assert.equal(checked.verification, "passed", JSON.stringify(checked));
+  agent.close();
+  agent = await connect();
+  const replay = await agent.inspectProposal(slug, first.cursor);
+  const cli = JSON.parse(run("proposal","inspect",slug,"--after",String(first.cursor)));
+  assert.deepEqual(replay.events,cli.events);
+  assert.equal(replay.events[0].type,"proposal.revised");
+  assert.equal(replay.events[0].payload.revision,2);
+  assert.equal(replay.events[1].type, "proposal.verification");
+  assert.deepEqual((await agent.inspectProposal(slug,replay.cursor)).events,[]);
+});
