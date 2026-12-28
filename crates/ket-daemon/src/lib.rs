@@ -1,3 +1,4 @@
+pub mod gc;
 pub mod git;
 pub mod object_store;
 pub mod remote;
@@ -5,6 +6,14 @@ pub mod server;
 mod transaction;
 pub mod workspace;
 
+pub use gc::{
+    acquire_upload_lease, list_upload_leases, pin_provenance_bundle_for_gc,
+    pin_release_attestation_for_gc, record_retired_preview, record_scope_ciphertext_refs,
+    release_upload_lease, run_local_gc, write_upload_lease, GcCategory, GcCategoryBreakdown,
+    GcCategorySummary, GcOptions, GcReport, RetiredPreviewRecord, ScopeCiphertextIndex,
+    ScopeCiphertextRefs, UploadLease, UploadLeaseGuard, DEFAULT_GC_GRACE_SECS,
+    DEFAULT_RETIRED_PREVIEW_RETENTION_SECS, DEFAULT_UPLOAD_LEASE_TTL_SECS,
+};
 pub use ket_crypto::persistence::write_atomic;
 pub use object_store::{
     CheckpointDeltaPack, CheckpointPrefixCache, CheckpointWriteStats, ContentObjectStore,
@@ -24,9 +33,9 @@ pub use workspace::{
     InitKeyMode, KetWorkspaceServer, LensMaterializationMode, LocalLensManifest, McpProfile,
     PersistedKetConfig, QuarantinedPatch, ReadOnlyWorkspaceSnapshot, RevokeScopeReport,
     ScopeAuditEntry, SecretAuditReport, SecretKeyAuditEntry, SecretNeedsRotationEntry,
-    SetSecretReport, SetSecretRequest, StartupTimings, WebhookConfig, WebhookFlushReport,
-    WebhookOutbox,
-    WebhookOutboxEntry, WebhookOutboxStatus, WorkspaceDirFingerprint,
+    SetSecretReport, SetSecretRequest, ShredScopeReport, StartupTimings, WebhookConfig,
+    WebhookFlushReport, WebhookOutbox, WebhookOutboxEntry, WebhookOutboxStatus,
+    WorkspaceDirFingerprint,
 };
 
 #[cfg(test)]

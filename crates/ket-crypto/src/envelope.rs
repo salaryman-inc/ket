@@ -281,6 +281,21 @@ pub struct ScopeKeyring {
     pub epochs: BTreeMap<u64, ScopeKeyringEpoch>,
 }
 
+/// Cryptographic erasure tombstone proving that all wrapped DEK entries for a retired
+/// or excised confidentiality scope have been permanently destroyed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShreddedScopeRecord {
+    pub scope_id: String,
+    pub last_epoch: u64,
+    #[serde(default)]
+    pub destroyed_epochs: Vec<u64>,
+    pub shredded_at_unix: u64,
+    pub shredded_by: ActorId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// Signed repository keyring manifest mapping principals' verified `ML-KEM-1024` public keys
 /// and named confidentiality scopes to epoch-versioned wrapped DEKs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -292,6 +307,8 @@ pub struct KeyringManifest {
     pub encryption_keys: BTreeMap<ActorId, ActorEncryptionKeyPair>,
     #[serde(default)]
     pub scopes: BTreeMap<String, ScopeKeyring>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub shredded_scopes: BTreeMap<String, ShreddedScopeRecord>,
     pub updated_at_unix: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signer_id: Option<ActorId>,
@@ -467,6 +484,7 @@ impl KeyringManifest {
             workspace_id: workspace_id.into(),
             encryption_keys: BTreeMap::new(),
             scopes: BTreeMap::new(),
+            shredded_scopes: BTreeMap::new(),
             updated_at_unix: now_unix,
             signer_id: None,
             signature: None,
@@ -558,6 +576,20 @@ impl KeyringManifest {
                 }
             }
         }
+        for (scope_id, record) in &self.shredded_scopes {
+            validate_scope_id(scope_id)?;
+            if &record.scope_id != scope_id {
+                return Err(format!(
+                    "Shredded scope key mismatch: '{scope_id}' vs '{}'",
+                    record.scope_id
+                ));
+            }
+            if self.scopes.contains_key(scope_id) {
+                return Err(format!(
+                    "Crypto-shredded scope '{scope_id}' must not retain live wrapped DEKs"
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -594,6 +626,11 @@ impl KeyringManifest {
             .is_some_and(|ep| ep.wrapped_deks.contains_key(actor_id))
     }
 
+    /// Return `true` if `scope_id` has been crypto-shredded and all wrapped DEK entries destroyed.
+    pub fn is_scope_shredded(&self, scope_id: &str) -> bool {
+        self.shredded_scopes.contains_key(scope_id)
+    }
+
     /// Create a confidentiality scope at epoch 1 or rotate an existing scope to `epoch + 1`,
     /// wrapping a fresh 256-bit DEK exclusively to `authorized_actors` after verifying every
     /// recipient's `ML-KEM-1024` binding against `registry`.
@@ -608,6 +645,11 @@ impl KeyringManifest {
         registry: &KeyRegistry,
     ) -> Result<(u64, ScopeDek), String> {
         validate_scope_id(scope_id)?;
+        if self.shredded_scopes.contains_key(scope_id) {
+            return Err(format!(
+                "Cannot create or rotate crypto-shredded scope '{scope_id}'"
+            ));
+        }
         if authorized_actors.is_empty() {
             return Err(format!(
                 "Cannot create or rotate scope '{scope_id}' with zero authorized actors"
@@ -728,6 +770,67 @@ impl KeyringManifest {
         )
     }
 
+    /// Immediately crypto-shred `scope_id` by destroying all wrapped DEK entries across every
+    /// epoch in this keyring manifest so all ciphertexts under `scope_id` become cryptographically
+    /// unrecoverable immediately, and record a signed tombstone in `shredded_scopes`.
+    pub fn shred_scope(
+        &mut self,
+        scope_id: &str,
+        shredded_by: &str,
+        reason: Option<String>,
+        now_unix: u64,
+    ) -> Result<ShreddedScopeRecord, String> {
+        validate_scope_id(scope_id)?;
+        if shredded_by.trim().is_empty() {
+            return Err("shredded_by actor must not be empty".into());
+        }
+        if let Some(existing) = self.shredded_scopes.get(scope_id) {
+            return Ok(existing.clone());
+        }
+        let scope = self
+            .scopes
+            .remove(scope_id)
+            .ok_or_else(|| format!("Unknown confidentiality scope '{scope_id}'"))?;
+        let destroyed_epochs: Vec<u64> = scope.epochs.keys().copied().collect();
+        let record = ShreddedScopeRecord {
+            scope_id: scope_id.to_string(),
+            last_epoch: scope.current_epoch,
+            destroyed_epochs,
+            shredded_at_unix: now_unix,
+            shredded_by: shredded_by.to_string(),
+            reason,
+        };
+        self.shredded_scopes
+            .insert(scope_id.to_string(), record.clone());
+        self.updated_at_unix = now_unix;
+        Ok(record)
+    }
+
+    /// Destroy all wrapped DEK entries for a single superseded epoch (`epoch < current_epoch`)
+    /// inside `scope_id` so retired epoch ciphertexts become cryptographically unrecoverable.
+    pub fn shred_scope_epoch(
+        &mut self,
+        scope_id: &str,
+        epoch: u64,
+        now_unix: u64,
+    ) -> Result<bool, String> {
+        validate_scope_id(scope_id)?;
+        let scope = self
+            .scopes
+            .get_mut(scope_id)
+            .ok_or_else(|| format!("Unknown confidentiality scope '{scope_id}'"))?;
+        if epoch == scope.current_epoch {
+            return Err(format!(
+                "Cannot shred active epoch {epoch} of scope '{scope_id}'; rotate or shred the entire scope"
+            ));
+        }
+        let removed = scope.epochs.remove(&epoch).is_some();
+        if removed {
+            self.updated_at_unix = now_unix;
+        }
+        Ok(removed)
+    }
+
     /// Unwrap the 256-bit DEK for `(scope_id, epoch)` using `recipient_kp`'s `ML-KEM-1024` private key.
     pub fn unwrap_dek(
         &self,
@@ -735,6 +838,11 @@ impl KeyringManifest {
         epoch: u64,
         recipient_kp: &ActorEncryptionKeyPair,
     ) -> Result<ScopeDek, String> {
+        if self.shredded_scopes.contains_key(scope_id) {
+            return Err(format!(
+                "Confidentiality scope '{scope_id}' has been crypto-shredded; DEK destroyed"
+            ));
+        }
         let scope = self
             .scopes
             .get(scope_id)

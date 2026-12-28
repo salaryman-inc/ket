@@ -9,7 +9,7 @@ pub(crate) use read::ReadTracking;
 pub use readonly::{FileMetadataStamp, ReadOnlyWorkspaceSnapshot, WorkspaceDirFingerprint};
 pub use secrets::{
     GrantScopeReport, RevokeScopeReport, ScopeAuditEntry, SecretAuditReport, SecretKeyAuditEntry,
-    SecretNeedsRotationEntry, SetSecretReport, SetSecretRequest,
+    SecretNeedsRotationEntry, SetSecretReport, SetSecretRequest, ShredScopeReport,
 };
 pub use ket_crypto::{
     canonical_preview_approval_payload, canonical_read_payload, canonical_rpc_action_payload,

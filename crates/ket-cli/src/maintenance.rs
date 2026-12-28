@@ -1,6 +1,11 @@
 use crate::daily;
 use clap::Subcommand;
+use ket_daemon::gc::{
+    run_local_gc, GcOptions, GcReport, DEFAULT_GC_GRACE_SECS,
+    DEFAULT_RETIRED_PREVIEW_RETENTION_SECS,
+};
 use ket_daemon::workspace::maintenance;
+use ket_daemon::{KetWorkspaceServer, McpProfile};
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
@@ -19,6 +24,28 @@ pub(super) enum Commands {
         /// Also require a detached signed log tip from this file
         #[arg(long)]
         tip: Option<PathBuf>,
+    },
+    /// Reclaim unreachable chunks/blobs via safe two-phase mark-and-sweep GC and optional DEK crypto-shredding
+    Gc {
+        root: Option<PathBuf>,
+        /// Report reclaimable objects and bytes by category without deleting or updating marks
+        #[arg(long)]
+        dry_run: bool,
+        /// Two-phase grace window in seconds before marked objects are physically swept (0 sweeps immediately)
+        #[arg(long, default_value_t = DEFAULT_GC_GRACE_SECS)]
+        grace_secs: u64,
+        /// Immediately crypto-shred one or more confidentiality scope DEKs before sweeping
+        #[arg(long = "shred-scope")]
+        shred_scopes: Vec<String>,
+        /// Optional audit reason recorded on crypto-shredded scope tombstones
+        #[arg(long)]
+        reason: Option<String>,
+        /// Retention window in seconds for retired previews before expiration
+        #[arg(long, default_value_t = DEFAULT_RETIRED_PREVIEW_RETENTION_SECS)]
+        retired_preview_retention_secs: u64,
+        /// Output full JSON GC report
+        #[arg(long)]
+        json: bool,
     },
     /// Diagnose tools, isolation, private keys, workspace lock and daemon
     Doctor { root: Option<PathBuf> },
@@ -65,6 +92,36 @@ pub(super) fn run(command: Commands) -> Result<(), String> {
         Commands::Migrate { root } => maintenance::migrate(&daily::work_dir(root)?)?,
         Commands::Fsck { root, repair, tip } => {
             maintenance::fsck(&daily::work_dir(root)?, repair, tip.as_deref())?
+        }
+        Commands::Gc {
+            root,
+            dry_run,
+            grace_secs,
+            shred_scopes,
+            reason,
+            retired_preview_retention_secs,
+            json,
+        } => {
+            let root = daily::work_dir(root)?;
+            let options = GcOptions {
+                dry_run,
+                grace_secs,
+                shred_scopes,
+                shred_reason: reason,
+                retired_preview_retention_secs,
+                now_unix: None,
+            };
+            let report = if !options.dry_run && !options.shred_scopes.is_empty() {
+                let mut ws = KetWorkspaceServer::new(&root, None, McpProfile::Full)?;
+                ws.run_gc(&options, None)?
+            } else {
+                run_local_gc(&root, &options)?
+            };
+            if json {
+                serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+            } else {
+                format_gc_report(&report)
+            }
         }
         Commands::Doctor { root } => {
             let root = daily::work_dir(root)
@@ -142,6 +199,41 @@ fn format_legacy_report(report: &maintenance::LegacyInspectionReport) -> String 
         );
     } else {
         out.push_str("All entries pass full-patch signature verification.\n");
+    }
+    out
+}
+
+fn format_gc_report(report: &GcReport) -> String {
+    let mode = if report.dry_run { "dry-run" } else { "sweep" };
+    let mut out = format!(
+        "ket gc ({mode}, grace={}s)\n  live: {} object(s), {} bytes\n  reclaimable: {} object(s), {} bytes\n    abandoned_uploads: {} object(s), {} bytes\n    orphaned_chunks: {} object(s), {} bytes\n    expired_previews: {} object(s), {} bytes\n    excised_patches: {} object(s), {} bytes\n  swept: {} object(s), {} bytes\n  marked_pending_grace: {} object(s), {} bytes\n  active_leases: {}, expired_leases_cleaned: {}",
+        report.grace_secs,
+        report.live_objects,
+        report.live_bytes,
+        report.reclaimable.total_objects(),
+        report.reclaimable.total_bytes(),
+        report.reclaimable.abandoned_uploads.objects,
+        report.reclaimable.abandoned_uploads.bytes,
+        report.reclaimable.orphaned_chunks.objects,
+        report.reclaimable.orphaned_chunks.bytes,
+        report.reclaimable.expired_previews.objects,
+        report.reclaimable.expired_previews.bytes,
+        report.reclaimable.excised_patches.objects,
+        report.reclaimable.excised_patches.bytes,
+        report.swept_objects,
+        report.swept_bytes,
+        report.pending_grace_objects,
+        report.pending_grace_bytes,
+        report.active_leases,
+        report.expired_leases_cleaned,
+    );
+    if !report.shredded_scopes.is_empty() {
+        let names: Vec<&str> = report
+            .shredded_scopes
+            .iter()
+            .map(|s| s.scope_id.as_str())
+            .collect();
+        let _ = write!(out, "\n  shredded_scopes: [{}]", names.join(", "));
     }
     out
 }

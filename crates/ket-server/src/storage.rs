@@ -7,12 +7,18 @@
 //!   table-oriented [`StructuredSqlMetadataStore`] adapter ([`SqlTableBackend`]) so
 //!   SQLite/Postgres deployments plug in directly without changing server core logic.
 
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine as _;
 use hmac::{Hmac, Mac};
 use ket_core::PersistedEnvState;
 use ket_crypto::persistence::{ensure_directory, write_atomic, WorkspaceLock};
 use ket_crypto::{
     CapabilityPolicy, LmsReleaseAttestation, OrgCapabilityPolicy, ReleaseTrustRoot,
-    RepoCapabilityOverride, ShortLivedCert, SignedCrl,
+    RepoCapabilityOverride, ShortLivedCert, ShreddedScopeRecord, SignedCrl,
+};
+use ket_daemon::gc::{
+    GcCategory, DEFAULT_GC_GRACE_SECS, DEFAULT_RETIRED_PREVIEW_RETENTION_SECS,
+    DEFAULT_UPLOAD_LEASE_TTL_SECS,
 };
 use ket_daemon::remote::{SyncHead, SyncInventory};
 use serde::{Deserialize, Serialize};
@@ -175,6 +181,24 @@ pub fn validate_namespace(namespace: &str) -> Result<(String, String), StorageEr
     Ok((org.to_string(), repo.to_string()))
 }
 
+/// Per-key error reported during a batch object deletion (`DeleteObjects`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchDeleteError {
+    pub key: String,
+    pub code: String,
+    pub message: String,
+}
+
+/// Result returned by [`ObjectStore::delete_objects`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchDeleteResult {
+    pub deleted: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<BatchDeleteError>,
+}
+
 /// Pluggable content-addressed object store for blobs, patches, checkpoints, and manifests.
 pub trait ObjectStore: Send + Sync + fmt::Debug {
     /// Store `bytes` under `(namespace, key)`. Returns `true` if newly written, `false` if already present.
@@ -186,11 +210,50 @@ pub trait ObjectStore: Send + Sync + fmt::Debug {
     /// Check whether `(namespace, key)` exists.
     fn has_object(&self, namespace: &str, key: &str) -> Result<bool, StorageError>;
 
+    /// Return stored byte size of `(namespace, key)` if present.
+    fn object_size(&self, namespace: &str, key: &str) -> Result<Option<u64>, StorageError> {
+        Ok(self.get_object(namespace, key)?.map(|b| b.len() as u64))
+    }
+
     /// List object keys matching `prefix` inside `namespace`.
     fn list_objects(&self, namespace: &str, prefix: &str) -> Result<Vec<String>, StorageError>;
 
+    /// List `(key, byte_len)` pairs matching `prefix` inside `namespace`.
+    fn list_objects_with_sizes(
+        &self,
+        namespace: &str,
+        prefix: &str,
+    ) -> Result<Vec<(String, u64)>, StorageError> {
+        let mut out = Vec::new();
+        for key in self.list_objects(namespace, prefix)? {
+            let size = self.object_size(namespace, &key)?.unwrap_or(0);
+            out.push((key, size));
+        }
+        Ok(out)
+    }
+
     /// Delete `(namespace, key)` if present.
     fn delete_object(&self, namespace: &str, key: &str) -> Result<(), StorageError>;
+
+    /// Batch-delete multiple keys in `namespace` (uses S3 `DeleteObjects` for [`S3ObjectStore`]).
+    fn delete_objects(
+        &self,
+        namespace: &str,
+        keys: &[String],
+    ) -> Result<BatchDeleteResult, StorageError> {
+        let mut result = BatchDeleteResult::default();
+        for key in keys {
+            match self.delete_object(namespace, key) {
+                Ok(()) => result.deleted.push(key.clone()),
+                Err(err) => result.errors.push(BatchDeleteError {
+                    key: key.clone(),
+                    code: "DeleteFailed".to_string(),
+                    message: err.to_string(),
+                }),
+            }
+        }
+        Ok(result)
+    }
 }
 
 /// Durable local filesystem [`ObjectStore`] using atomic temp-file writes and per-namespace locks.
@@ -269,12 +332,33 @@ impl ObjectStore for LocalFsObjectStore {
         path.try_exists().map_err(|e| StorageError::Io(e.to_string()))
     }
 
+    fn object_size(&self, namespace: &str, key: &str) -> Result<Option<u64>, StorageError> {
+        let path = self.object_path(namespace, key)?;
+        match fs::metadata(&path) {
+            Ok(meta) => Ok(Some(meta.len())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(StorageError::Io(e.to_string())),
+        }
+    }
+
     fn list_objects(&self, namespace: &str, prefix: &str) -> Result<Vec<String>, StorageError> {
+        Ok(self
+            .list_objects_with_sizes(namespace, prefix)?
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect())
+    }
+
+    fn list_objects_with_sizes(
+        &self,
+        namespace: &str,
+        prefix: &str,
+    ) -> Result<Vec<(String, u64)>, StorageError> {
         let dir = self.namespace_objects_dir(namespace)?;
         if !dir.try_exists().map_err(|e| StorageError::Io(e.to_string()))? {
             return Ok(Vec::new());
         }
-        let mut keys = Vec::new();
+        let mut entries = Vec::new();
         for shard in fs::read_dir(&dir).map_err(|e| StorageError::Io(e.to_string()))? {
             let shard = shard.map_err(|e| StorageError::Io(e.to_string()))?;
             if !shard
@@ -287,14 +371,24 @@ impl ObjectStore for LocalFsObjectStore {
             for entry in fs::read_dir(shard.path()).map_err(|e| StorageError::Io(e.to_string()))? {
                 let entry = entry.map_err(|e| StorageError::Io(e.to_string()))?;
                 if let Some(name) = entry.file_name().to_str() {
+                    if name.starts_with('.') || validate_object_key(name, "object key").is_err() {
+                        continue;
+                    }
                     if name.starts_with(prefix) {
-                        keys.push(name.to_string());
+                        match entry.metadata() {
+                            Ok(meta) if meta.is_file() => {
+                                entries.push((name.to_string(), meta.len()));
+                            }
+                            Ok(_) => {}
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(e) => return Err(StorageError::Io(e.to_string())),
+                        }
                     }
                 }
             }
         }
-        keys.sort();
-        Ok(keys)
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(entries)
     }
 
     fn delete_object(&self, namespace: &str, key: &str) -> Result<(), StorageError> {
@@ -310,6 +404,42 @@ impl ObjectStore for LocalFsObjectStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(StorageError::Io(e.to_string())),
         }
+    }
+
+    fn delete_objects(
+        &self,
+        namespace: &str,
+        keys: &[String],
+    ) -> Result<BatchDeleteResult, StorageError> {
+        if keys.is_empty() {
+            return Ok(BatchDeleteResult::default());
+        }
+        let ns_dir = self.namespace_dir(namespace)?;
+        let mut targets = Vec::with_capacity(keys.len());
+        let mut seen = BTreeSet::new();
+        for key in keys {
+            if seen.insert(key.as_str()) {
+                targets.push((key.clone(), self.object_path(namespace, key)?));
+            }
+        }
+        let in_proc_lock = self.namespace_lock(namespace);
+        let _in_proc = in_proc_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _lock = WorkspaceLock::acquire(&ns_dir).map_err(StorageError::Io)?;
+        let mut result = BatchDeleteResult::default();
+        for (key, path) in targets {
+            match fs::remove_file(&path) {
+                Ok(()) => result.deleted.push(key),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => result.deleted.push(key),
+                Err(e) => result.errors.push(BatchDeleteError {
+                    key,
+                    code: "IoError".to_string(),
+                    message: e.to_string(),
+                }),
+            }
+        }
+        Ok(result)
     }
 }
 
@@ -360,20 +490,43 @@ impl ObjectStore for InMemoryObjectStore {
         Ok(guard.contains_key(&(ns, key.to_string())))
     }
 
+    fn object_size(&self, namespace: &str, key: &str) -> Result<Option<u64>, StorageError> {
+        let (org, repo) = validate_namespace(namespace)?;
+        validate_object_key(key, "object key")?;
+        let ns = format!("{org}/{repo}");
+        let guard = self
+            .objects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(guard.get(&(ns, key.to_string())).map(|v| v.len() as u64))
+    }
+
     fn list_objects(&self, namespace: &str, prefix: &str) -> Result<Vec<String>, StorageError> {
+        Ok(self
+            .list_objects_with_sizes(namespace, prefix)?
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect())
+    }
+
+    fn list_objects_with_sizes(
+        &self,
+        namespace: &str,
+        prefix: &str,
+    ) -> Result<Vec<(String, u64)>, StorageError> {
         let (org, repo) = validate_namespace(namespace)?;
         let ns = format!("{org}/{repo}");
         let guard = self
             .objects
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut keys: Vec<String> = guard
-            .keys()
-            .filter(|(n, k)| n == &ns && k.starts_with(prefix))
-            .map(|(_, k)| k.clone())
+        let mut entries: Vec<(String, u64)> = guard
+            .iter()
+            .filter(|((n, k), _)| n == &ns && k.starts_with(prefix))
+            .map(|((_, k), v)| (k.clone(), v.len() as u64))
             .collect();
-        keys.sort();
-        Ok(keys)
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(entries)
     }
 
     fn delete_object(&self, namespace: &str, key: &str) -> Result<(), StorageError> {
@@ -386,6 +539,31 @@ impl ObjectStore for InMemoryObjectStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.remove(&(ns, key.to_string()));
         Ok(())
+    }
+
+    fn delete_objects(
+        &self,
+        namespace: &str,
+        keys: &[String],
+    ) -> Result<BatchDeleteResult, StorageError> {
+        let (org, repo) = validate_namespace(namespace)?;
+        let ns = format!("{org}/{repo}");
+        for key in keys {
+            validate_object_key(key, "object key")?;
+        }
+        let mut guard = self
+            .objects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut seen = BTreeSet::new();
+        let mut result = BatchDeleteResult::default();
+        for key in keys {
+            if seen.insert(key.as_str()) {
+                guard.remove(&(ns.clone(), key.clone()));
+                result.deleted.push(key.clone());
+            }
+        }
+        Ok(result)
     }
 }
 
@@ -642,6 +820,10 @@ impl ObjectStore for S3ObjectStore {
     }
 
     fn has_object(&self, namespace: &str, key: &str) -> Result<bool, StorageError> {
+        Ok(self.object_size(namespace, key)?.is_some())
+    }
+
+    fn object_size(&self, namespace: &str, key: &str) -> Result<Option<u64>, StorageError> {
         let full_key = self.full_key(namespace, key)?;
         let (url, uri, host) = self.build_url_and_uri(&full_key)?;
         let headers = self.sign_sigv4_headers("HEAD", &uri, "", &host, &[], unix_now())?;
@@ -654,10 +836,16 @@ impl ObjectStore for S3ObjectStore {
             .map_err(|e| StorageError::Remote(format!("S3 HEAD {url}: {e}")))?;
         let status = resp.status().as_u16();
         if status == 404 {
-            return Ok(false);
+            return Ok(None);
         }
         if (200..300).contains(&status) {
-            return Ok(true);
+            let size = resp
+                .headers()
+                .get("content-length")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            return Ok(Some(size));
         }
         Err(StorageError::Remote(format!(
             "S3 HEAD {url} returned HTTP {status}"
@@ -665,6 +853,18 @@ impl ObjectStore for S3ObjectStore {
     }
 
     fn list_objects(&self, namespace: &str, prefix: &str) -> Result<Vec<String>, StorageError> {
+        Ok(self
+            .list_objects_with_sizes(namespace, prefix)?
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect())
+    }
+
+    fn list_objects_with_sizes(
+        &self,
+        namespace: &str,
+        prefix: &str,
+    ) -> Result<Vec<(String, u64)>, StorageError> {
         let (org, repo) = validate_namespace(namespace)?;
         let trimmed = self.config.prefix.trim_matches('/');
         let full_prefix = if trimmed.is_empty() {
@@ -681,7 +881,7 @@ impl ObjectStore for S3ObjectStore {
         let base = self.config.endpoint.trim_end_matches('/');
         let host = self.endpoint_host()?;
 
-        let mut out = Vec::new();
+        let mut out_map: BTreeMap<String, u64> = BTreeMap::new();
         let mut continuation_token: Option<String> = None;
         let mut seen_tokens = BTreeSet::new();
 
@@ -725,9 +925,9 @@ impl ObjectStore for S3ObjectStore {
                 .read_to_string()
                 .map_err(|e| StorageError::Remote(format!("S3 LIST body: {e}")))?;
             let page = parse_s3_list_bucket_result(&body)?;
-            for raw_key in page.keys {
+            for (raw_key, size) in page.items {
                 if let Some(local) = raw_key.strip_prefix(&strip_base) {
-                    out.push(local.to_string());
+                    out_map.insert(local.to_string(), size);
                 }
             }
             if page.is_truncated {
@@ -750,9 +950,7 @@ impl ObjectStore for S3ObjectStore {
                 break;
             }
         }
-        out.sort();
-        out.dedup();
-        Ok(out)
+        Ok(out_map.into_iter().collect())
     }
 
     fn delete_object(&self, namespace: &str, key: &str) -> Result<(), StorageError> {
@@ -775,11 +973,103 @@ impl ObjectStore for S3ObjectStore {
             )))
         }
     }
+
+    fn delete_objects(
+        &self,
+        namespace: &str,
+        keys: &[String],
+    ) -> Result<BatchDeleteResult, StorageError> {
+        if keys.is_empty() {
+            return Ok(BatchDeleteResult::default());
+        }
+        let (org, repo) = validate_namespace(namespace)?;
+        let trimmed = self.config.prefix.trim_matches('/');
+        let strip_base = if trimmed.is_empty() {
+            format!("{org}/{repo}/")
+        } else {
+            format!("{trimmed}/{org}/{repo}/")
+        };
+        let mut full_keys = Vec::with_capacity(keys.len());
+        let mut seen = BTreeSet::new();
+        for key in keys {
+            if seen.insert(key.as_str()) {
+                full_keys.push(self.full_key(namespace, key)?);
+            }
+        }
+
+        let base = self.config.endpoint.trim_end_matches('/');
+        let host = self.endpoint_host()?;
+        let (url, uri, signed_host) = if self.config.path_style {
+            let uri = format!("/{}", self.config.bucket);
+            (format!("{base}{uri}?delete"), uri, host)
+        } else {
+            let vhost = format!("{}.{host}", self.config.bucket);
+            let scheme = if base.starts_with("https://") {
+                "https"
+            } else {
+                "http"
+            };
+            (format!("{scheme}://{vhost}/?delete"), "/".to_string(), vhost)
+        };
+
+        let mut aggregated = BatchDeleteResult::default();
+        for chunk in full_keys.chunks(1000) {
+            let xml_body = build_s3_delete_objects_xml(chunk);
+            let xml_bytes = xml_body.as_bytes();
+            let content_md5 = content_md5_b64(xml_bytes);
+            let headers = self.sign_sigv4_headers_with_extra(
+                "POST",
+                &uri,
+                "delete=",
+                &signed_host,
+                xml_bytes,
+                unix_now(),
+                &[
+                    ("Content-MD5", &content_md5),
+                    ("Content-Type", "application/xml"),
+                ],
+            )?;
+            let mut req = self.agent.post(&url);
+            for (k, v) in &headers {
+                req = req.header(k, v);
+            }
+            let mut resp = req
+                .send(xml_bytes)
+                .map_err(|e| StorageError::Remote(format!("S3 DeleteObjects {url}: {e}")))?;
+            let status = resp.status().as_u16();
+            let resp_body = resp
+                .body_mut()
+                .read_to_string()
+                .map_err(|e| StorageError::Remote(format!("S3 DeleteObjects body: {e}")))?;
+            if !(200..300).contains(&status) {
+                return Err(StorageError::Remote(format!(
+                    "S3 DeleteObjects {url} returned HTTP {status}: {resp_body}"
+                )));
+            }
+            let parsed = parse_s3_delete_result(&resp_body)?;
+            for raw_key in parsed.deleted {
+                let local = raw_key
+                    .strip_prefix(&strip_base)
+                    .unwrap_or(&raw_key)
+                    .to_string();
+                aggregated.deleted.push(local);
+            }
+            for mut err_item in parsed.errors {
+                err_item.key = err_item
+                    .key
+                    .strip_prefix(&strip_base)
+                    .unwrap_or(&err_item.key)
+                    .to_string();
+                aggregated.errors.push(err_item);
+            }
+        }
+        Ok(aggregated)
+    }
 }
 
 #[derive(Debug, Default)]
 struct S3ListPage {
-    keys: Vec<String>,
+    items: Vec<(String, u64)>,
     is_truncated: bool,
     next_continuation_token: Option<String>,
     encoding_type_url: bool,
@@ -892,6 +1182,8 @@ fn parse_s3_list_bucket_result(xml: &str) -> Result<S3ListPage, StorageError> {
     let mut text_buf = String::new();
     let mut saw_root = false;
     let mut page = S3ListPage::default();
+    let mut cur_key: Option<String> = None;
+    let mut cur_size: u64 = 0;
 
     while !rest.is_empty() {
         if let Some(lt) = rest.find('<') {
@@ -973,7 +1265,18 @@ fn parse_s3_list_bucket_result(xml: &str) -> Result<S3ListPage, StorageError> {
             let path: Vec<&str> = stack.iter().map(String::as_str).collect();
             match path.as_slice() {
                 ["ListBucketResult", "Contents", "Key"] => {
-                    page.keys.push(std::mem::take(&mut text_buf));
+                    cur_key = Some(std::mem::take(&mut text_buf));
+                }
+                ["ListBucketResult", "Contents", "Size"] => {
+                    cur_size = text_buf.trim().parse::<u64>().unwrap_or(0);
+                    text_buf.clear();
+                }
+                ["ListBucketResult", "Contents"] => {
+                    if let Some(k) = cur_key.take() {
+                        page.items.push((k, cur_size));
+                    }
+                    cur_size = 0;
+                    text_buf.clear();
                 }
                 ["ListBucketResult", "IsTruncated"] => {
                     let val = text_buf.trim();
@@ -1023,6 +1326,10 @@ fn parse_s3_list_bucket_result(xml: &str) -> Result<S3ListPage, StorageError> {
             if stack.is_empty() && local == "ListBucketResult" {
                 saw_root = true;
             }
+            if stack.len() == 1 && stack[0] == "ListBucketResult" && local == "Contents" {
+                cur_key = None;
+                cur_size = 0;
+            }
             text_buf.clear();
             if !self_closing {
                 stack.push(local);
@@ -1042,11 +1349,254 @@ fn parse_s3_list_bucket_result(xml: &str) -> Result<S3ListPage, StorageError> {
         )));
     }
     if page.encoding_type_url {
-        for key in &mut page.keys {
+        for (key, _) in &mut page.items {
             *key = percent_decode_s3_url(key)?;
         }
     }
     Ok(page)
+}
+
+fn escape_xml_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Build an AWS S3 `DeleteObjects` XML request payload for `full_keys`.
+pub fn build_s3_delete_objects_xml(full_keys: &[String]) -> String {
+    let mut xml = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Delete xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">",
+    );
+    for key in full_keys {
+        xml.push_str("<Object><Key>");
+        xml.push_str(&escape_xml_text(key));
+        xml.push_str("</Key></Object>");
+    }
+    xml.push_str("</Delete>");
+    xml
+}
+
+/// Pure-Rust RFC 1321 MD5 digest used strictly for S3 `DeleteObjects` `Content-MD5` integrity headers.
+pub fn md5_digest(input: &[u8]) -> [u8; 16] {
+    const SHIFTS: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
+        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
+        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const TABLE: [u32; 64] = [
+        0xd76a_a478, 0xe8c7_b756, 0x2420_70db, 0xc1bd_ceee, 0xf57c_0faf, 0x4787_c62a, 0xa830_4613,
+        0xfd46_9501, 0x6980_98d8, 0x8b44_f7af, 0xffff_5bb1, 0x895c_d7be, 0x6b90_1122, 0xfd98_7193,
+        0xa679_438e, 0x49b4_0821, 0xf61e_2562, 0xc040_b340, 0x265e_5a51, 0xe9b6_c7aa, 0xd62f_105d,
+        0x0244_1453, 0xd8a1_e681, 0xe7d3_fbc8, 0x21e1_cde6, 0xc337_07d6, 0xf4d5_0d87, 0x455a_14ed,
+        0xa9e3_e905, 0xfcef_a3f8, 0x676f_02d9, 0x8d2a_4c8a, 0xfffa_3942, 0x8771_f681, 0x6d9d_6122,
+        0xfde5_380c, 0xa4be_ea44, 0x4bde_cfa9, 0xf6bb_4b60, 0xbebf_bc70, 0x289b_7ec6, 0xeaa1_27fa,
+        0xd4ef_3085, 0x0488_1d05, 0xd9d4_d039, 0xe6db_99e5, 0x1fa2_7cf8, 0xc4ac_5665, 0xf429_2244,
+        0x432a_ff97, 0xab94_23a7, 0xfc93_a039, 0x655b_59c3, 0x8f0c_cc92, 0xffef_f47d, 0x8584_5dd1,
+        0x6fa8_7e4f, 0xfe2c_e6e0, 0xa301_4314, 0x4e08_11a1, 0xf753_7e82, 0xbd3a_f235, 0x2ad7_d2bb,
+        0xeb86_d391,
+    ];
+
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity(((input.len() + 8) / 64 + 1) * 64);
+    padded.extend_from_slice(input);
+    padded.push(0x80);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_le_bytes());
+
+    let mut a0: u32 = 0x6745_2301;
+    let mut b0: u32 = 0xefcd_ab89;
+    let mut c0: u32 = 0x98ba_dcfe;
+    let mut d0: u32 = 0x1032_5476;
+
+    for block in padded.as_chunks::<64>().0 {
+        let mut words = [0u32; 16];
+        for (idx, word) in words.iter_mut().enumerate() {
+            let off = idx * 4;
+            *word = u32::from_le_bytes([
+                block[off],
+                block[off + 1],
+                block[off + 2],
+                block[off + 3],
+            ]);
+        }
+        let mut reg_a = a0;
+        let mut reg_b = b0;
+        let mut reg_c = c0;
+        let mut reg_d = d0;
+        for round in 0..64 {
+            let (func_val, word_idx) = match round {
+                0..=15 => ((reg_b & reg_c) | ((!reg_b) & reg_d), round),
+                16..=31 => ((reg_d & reg_b) | ((!reg_d) & reg_c), (5 * round + 1) % 16),
+                32..=47 => (reg_b ^ reg_c ^ reg_d, (3 * round + 5) % 16),
+                _ => (reg_c ^ (reg_b | (!reg_d)), (7 * round) % 16),
+            };
+            let next_a = reg_d;
+            let sum = reg_a
+                .wrapping_add(func_val)
+                .wrapping_add(TABLE[round])
+                .wrapping_add(words[word_idx]);
+            reg_d = reg_c;
+            reg_c = reg_b;
+            reg_b = reg_b.wrapping_add(sum.rotate_left(SHIFTS[round]));
+            reg_a = next_a;
+        }
+        a0 = a0.wrapping_add(reg_a);
+        b0 = b0.wrapping_add(reg_b);
+        c0 = c0.wrapping_add(reg_c);
+        d0 = d0.wrapping_add(reg_d);
+    }
+
+    let mut out = [0u8; 16];
+    out[0..4].copy_from_slice(&a0.to_le_bytes());
+    out[4..8].copy_from_slice(&b0.to_le_bytes());
+    out[8..12].copy_from_slice(&c0.to_le_bytes());
+    out[12..16].copy_from_slice(&d0.to_le_bytes());
+    out
+}
+
+/// Compute the Base64-encoded RFC 1864 `Content-MD5` header value for S3 `DeleteObjects`.
+pub fn content_md5_b64(input: &[u8]) -> String {
+    B64.encode(md5_digest(input))
+}
+
+fn parse_s3_delete_result(xml: &str) -> Result<BatchDeleteResult, StorageError> {
+    let mut rest = xml.trim_start_matches('\u{feff}');
+    let mut stack: Vec<String> = Vec::new();
+    let mut text_buf = String::new();
+    let mut saw_root = false;
+    let mut result = BatchDeleteResult::default();
+    let mut err_key = String::new();
+    let mut err_code = String::new();
+    let mut err_message = String::new();
+
+    while !rest.is_empty() {
+        if let Some(lt) = rest.find('<') {
+            if lt > 0 {
+                let decoded = decode_xml_entities(&rest[..lt])?;
+                if !stack.is_empty() {
+                    text_buf.push_str(&decoded);
+                }
+                rest = &rest[lt..];
+            }
+        } else {
+            break;
+        }
+        if let Some(after) = rest.strip_prefix("<!--") {
+            let Some(end) = after.find("-->") else {
+                return Err(StorageError::Remote(
+                    "Malformed S3 DeleteResult XML: unterminated comment".into(),
+                ));
+            };
+            rest = &after[end + 3..];
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix("<?") {
+            let Some(end) = after.find("?>") else {
+                return Err(StorageError::Remote(
+                    "Malformed S3 DeleteResult XML: unterminated processing instruction".into(),
+                ));
+            };
+            rest = &after[end + 2..];
+            continue;
+        }
+        let Some(gt) = find_xml_tag_end(&rest[1..]) else {
+            return Err(StorageError::Remote(
+                "Malformed S3 DeleteResult XML: unterminated tag".into(),
+            ));
+        };
+        let raw_tag = rest[1..=gt].trim();
+        rest = &rest[gt + 2..];
+
+        if let Some(closing) = raw_tag.strip_prefix('/') {
+            let local = xml_local_name(closing.trim());
+            let Some(open) = stack.last() else {
+                return Err(StorageError::Remote(format!(
+                    "Malformed S3 DeleteResult XML: unexpected closing tag '</{local}>'"
+                )));
+            };
+            if open != local {
+                return Err(StorageError::Remote(format!(
+                    "Malformed S3 DeleteResult XML: mismatched closing tag '</{local}>'"
+                )));
+            }
+            let path: Vec<&str> = stack.iter().map(String::as_str).collect();
+            match path.as_slice() {
+                ["DeleteResult", "Deleted", "Key"] => {
+                    result.deleted.push(std::mem::take(&mut text_buf));
+                }
+                ["DeleteResult", "Error", "Key"] => {
+                    err_key = std::mem::take(&mut text_buf);
+                }
+                ["DeleteResult", "Error", "Code"] => {
+                    err_code = std::mem::take(&mut text_buf);
+                }
+                ["DeleteResult", "Error", "Message"] => {
+                    err_message = std::mem::take(&mut text_buf);
+                }
+                ["DeleteResult", "Error"] => {
+                    result.errors.push(BatchDeleteError {
+                        key: std::mem::take(&mut err_key),
+                        code: std::mem::take(&mut err_code),
+                        message: std::mem::take(&mut err_message),
+                    });
+                    text_buf.clear();
+                }
+                _ => {
+                    text_buf.clear();
+                }
+            }
+            stack.pop();
+        } else {
+            let (tag_body, self_closing) = match raw_tag.strip_suffix('/') {
+                Some(body) => (body.trim(), true),
+                None => (raw_tag, false),
+            };
+            let name = tag_body
+                .split(|c: char| c.is_ascii_whitespace())
+                .next()
+                .unwrap_or_default();
+            if name.is_empty() {
+                return Err(StorageError::Remote(
+                    "Malformed S3 DeleteResult XML: empty element tag".into(),
+                ));
+            }
+            let local = xml_local_name(name).to_string();
+            if stack.is_empty() && local == "DeleteResult" {
+                saw_root = true;
+            }
+            if stack.len() == 1 && stack[0] == "DeleteResult" && local == "Error" {
+                err_key.clear();
+                err_code.clear();
+                err_message.clear();
+            }
+            text_buf.clear();
+            if !self_closing {
+                stack.push(local);
+            }
+        }
+    }
+    if !saw_root {
+        return Err(StorageError::Remote(
+            "Malformed S3 DeleteResult XML: missing DeleteResult root element".into(),
+        ));
+    }
+    if !stack.is_empty() {
+        return Err(StorageError::Remote(
+            "Malformed S3 DeleteResult XML: unclosed element".into(),
+        ));
+    }
+    Ok(result)
 }
 
 fn hmac_sha256(key: &[u8], data: &[u8]) -> Result<Vec<u8>, StorageError> {
@@ -1098,6 +1648,152 @@ fn unix_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+const fn default_abandoned_upload_ttl_secs() -> u64 {
+    DEFAULT_UPLOAD_LEASE_TTL_SECS
+}
+
+const fn default_gc_grace_secs() -> u64 {
+    DEFAULT_GC_GRACE_SECS
+}
+
+const fn default_retired_preview_retention_secs() -> u64 {
+    DEFAULT_RETIRED_PREVIEW_RETENTION_SECS
+}
+
+/// Organization-wide or effective repository retention and storage quota policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RetentionQuotaPolicy {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_storage_bytes: Option<u64>,
+    #[serde(default = "default_abandoned_upload_ttl_secs")]
+    pub abandoned_upload_ttl_secs: u64,
+    #[serde(default = "default_gc_grace_secs")]
+    pub gc_grace_secs: u64,
+    #[serde(default = "default_retired_preview_retention_secs")]
+    pub retired_preview_retention_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retained_audit_entries: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_compaction_interval_secs: Option<u64>,
+}
+
+impl Default for RetentionQuotaPolicy {
+    fn default() -> Self {
+        Self {
+            max_storage_bytes: None,
+            abandoned_upload_ttl_secs: DEFAULT_UPLOAD_LEASE_TTL_SECS,
+            gc_grace_secs: DEFAULT_GC_GRACE_SECS,
+            retired_preview_retention_secs: DEFAULT_RETIRED_PREVIEW_RETENTION_SECS,
+            retained_audit_entries: None,
+            checkpoint_compaction_interval_secs: None,
+        }
+    }
+}
+
+/// Per-repository overrides to an organization's [`RetentionQuotaPolicy`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoRetentionQuotaOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_storage_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abandoned_upload_ttl_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gc_grace_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retired_preview_retention_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retained_audit_entries: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_compaction_interval_secs: Option<u64>,
+}
+
+impl RepoRetentionQuotaOverride {
+    /// Merge this repository override with `org_policy`, failing closed if the repository attempts
+    /// to exceed the organization's `max_storage_bytes` ceiling.
+    pub fn merge_with_org(
+        &self,
+        org_policy: &RetentionQuotaPolicy,
+    ) -> Result<RetentionQuotaPolicy, String> {
+        let max_storage_bytes = match (org_policy.max_storage_bytes, self.max_storage_bytes) {
+            (Some(org_cap), Some(repo_cap)) if repo_cap > org_cap => {
+                return Err(format!(
+                    "repo maxStorageBytes ({repo_cap}) cannot exceed org maxStorageBytes ceiling ({org_cap})"
+                ));
+            }
+            (Some(org_cap), None) => Some(org_cap),
+            (_, Some(repo_cap)) => Some(repo_cap),
+            (None, None) => None,
+        };
+        Ok(RetentionQuotaPolicy {
+            max_storage_bytes,
+            abandoned_upload_ttl_secs: self
+                .abandoned_upload_ttl_secs
+                .unwrap_or(org_policy.abandoned_upload_ttl_secs),
+            gc_grace_secs: self.gc_grace_secs.unwrap_or(org_policy.gc_grace_secs),
+            retired_preview_retention_secs: self
+                .retired_preview_retention_secs
+                .unwrap_or(org_policy.retired_preview_retention_secs),
+            retained_audit_entries: self
+                .retained_audit_entries
+                .or(org_policy.retained_audit_entries),
+            checkpoint_compaction_interval_secs: self
+                .checkpoint_compaction_interval_secs
+                .or(org_policy.checkpoint_compaction_interval_secs),
+        })
+    }
+}
+
+/// Persisted mark entry for an unreachable object awaiting GC grace-window expiration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerGcMarkEntry {
+    pub marked_at_unix: u64,
+    pub category: GcCategory,
+    pub byte_len: u64,
+}
+
+/// Persisted upload-in-progress lease pinning uploaded keys against concurrent server GC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerUploadLease {
+    pub lease_id: String,
+    pub owner: String,
+    pub created_at_unix: u64,
+    pub expires_at_unix: u64,
+    #[serde(default)]
+    pub keys: BTreeSet<String>,
+}
+
+/// Retired preview record retained until `retired_preview_retention_secs` expires.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerRetiredPreview {
+    pub slug: String,
+    pub retired_at_unix: u64,
+    #[serde(default)]
+    pub patch_ids: Vec<String>,
+    #[serde(default)]
+    pub keys: BTreeSet<String>,
+}
+
+/// Persisted per-repository GC marks, active upload leases, retired previews, and shredded scopes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoGcState {
+    #[serde(default)]
+    pub marks: BTreeMap<String, ServerGcMarkEntry>,
+    #[serde(default)]
+    pub upload_leases: BTreeMap<String, ServerUploadLease>,
+    #[serde(default)]
+    pub retired_previews: Vec<ServerRetiredPreview>,
+    #[serde(default)]
+    pub shredded_scopes: BTreeMap<String, ShreddedScopeRecord>,
+    #[serde(default)]
+    pub scope_object_keys: BTreeMap<String, BTreeSet<String>>,
+}
+
 /// Organization metadata record stored in [`MetadataStore`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1105,6 +1801,8 @@ pub struct OrgRecord {
     pub org_id: String,
     pub display_name: String,
     pub policy: OrgCapabilityPolicy,
+    #[serde(default)]
+    pub retention_policy: RetentionQuotaPolicy,
     pub created_at: u64,
 }
 
@@ -1133,6 +1831,10 @@ pub struct RepoRecord {
     #[serde(default)]
     pub version: u64,
     pub repo_override: RepoCapabilityOverride,
+    #[serde(default)]
+    pub retention_override: RepoRetentionQuotaOverride,
+    #[serde(default)]
+    pub gc_state: RepoGcState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<SyncHead>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2474,6 +3176,8 @@ mod tests {
             repo: repo.to_string(),
             version: 0,
             repo_override: RepoCapabilityOverride::default(),
+            retention_override: RepoRetentionQuotaOverride::default(),
+            gc_state: RepoGcState::default(),
             head: None,
             inventory: None,
             latest_frontier: None,
@@ -2589,6 +3293,7 @@ mod tests {
                         org_id: org.to_string(),
                         display_name: org.to_string(),
                         policy: OrgCapabilityPolicy::new(org, CapabilityPolicy::operator_full()),
+                        retention_policy: RetentionQuotaPolicy::default(),
                         created_at: 1,
                     })
                     .unwrap();
@@ -2923,26 +3628,29 @@ mod tests {
             <IsTruncated>true</IsTruncated>
             <NextContinuationToken>next&amp;tok=1</NextContinuationToken>
             <CommonPrefixes><Key>must/not/be/collected</Key></CommonPrefixes>
-            <Contents><Key>acme/app/a&amp;b&lt;c&gt;&quot;d&apos;&#x2E;json</Key></Contents>
-            <Contents><Key><![CDATA[acme/app/raw&key.bin]]></Key></Contents>
+            <Contents><Key>acme/app/a&amp;b&lt;c&gt;&quot;d&apos;&#x2E;json</Key><Size>128</Size></Contents>
+            <Contents><Key><![CDATA[acme/app/raw&key.bin]]></Key><Size>256</Size></Contents>
         </ListBucketResult>"#;
         let page = parse_s3_list_bucket_result(xml).unwrap();
         assert!(page.is_truncated);
         assert_eq!(page.next_continuation_token.as_deref(), Some("next&tok=1"));
         assert_eq!(
-            page.keys,
+            page.items,
             vec![
-                "acme/app/a&b<c>\"d'.json".to_string(),
-                "acme/app/raw&key.bin".to_string(),
+                ("acme/app/a&b<c>\"d'.json".to_string(), 128),
+                ("acme/app/raw&key.bin".to_string(), 256),
             ]
         );
 
         let url_encoded_xml = r"<ListBucketResult>
             <EncodingType>url</EncodingType>
-            <Contents><Key>acme/app/hello%20world+1.json</Key></Contents>
+            <Contents><Key>acme/app/hello%20world+1.json</Key><Size>42</Size></Contents>
         </ListBucketResult>";
         let url_page = parse_s3_list_bucket_result(url_encoded_xml).unwrap();
-        assert_eq!(url_page.keys, vec!["acme/app/hello world 1.json".to_string()]);
+        assert_eq!(
+            url_page.items,
+            vec![("acme/app/hello world 1.json".to_string(), 42)]
+        );
 
         assert!(parse_s3_list_bucket_result("<ListBucketResult><Contents><Key>unclosed").is_err());
         assert!(parse_s3_list_bucket_result("<Error><Message>denied</Message></Error>").is_err());
@@ -3094,6 +3802,7 @@ mod tests {
                 org_id: "legacyorg".into(),
                 display_name: "Legacy Org".into(),
                 policy: OrgCapabilityPolicy::new("legacyorg", CapabilityPolicy::operator_full()),
+                retention_policy: RetentionQuotaPolicy::default(),
                 created_at: 42,
             },
         );

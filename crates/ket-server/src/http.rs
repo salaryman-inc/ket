@@ -5,12 +5,14 @@
 //! live SSE, shared preview environments, SLSA v1.0 provenance export, and
 //! Prometheus/JSON metrics.
 
+use crate::gc::{AcquireUploadLeaseRequest, ServerGcRequest, ServerShredScopeRequest};
 use crate::oidc::{
     CaError, CaService, OidcIssueRequest, OidcProviderConfig, RevokeCertRequest,
     SubDelegateRequest,
 };
 use crate::storage::{
-    LocalFsObjectStore, LocalJsonMetadataStore, MetadataStore, ObjectStore, StorageError,
+    LocalFsObjectStore, LocalJsonMetadataStore, MetadataStore, ObjectStore,
+    RepoRetentionQuotaOverride, RetentionQuotaPolicy, StorageError,
 };
 use crate::tenant::{
     ApprovePreviewRequest, AttachReleaseRequest, CertPopAuth, CreatePreviewRequest,
@@ -638,6 +640,7 @@ fn error_response(err: &TenantError) -> Response {
         TenantError::Conflict(_) | TenantError::Storage(StorageError::Conflict(_)) => {
             StatusCode::CONFLICT
         }
+        TenantError::QuotaExceeded(_) => StatusCode::INSUFFICIENT_STORAGE,
         TenantError::Ca(ca_err) => match ca_err {
             CaError::InvalidToken(_) | CaError::InvalidCert(_) => StatusCode::UNAUTHORIZED,
             CaError::UntrustedIssuer(_) | CaError::Forbidden(_) => StatusCode::FORBIDDEN,
@@ -646,7 +649,11 @@ fn error_response(err: &TenantError) -> Response {
         },
         TenantError::Storage(_) | TenantError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
-    (status, Json(json!({ "ok": false, "error": err.to_string() }))).into_response()
+    let mut payload = json!({ "ok": false, "error": err.to_string() });
+    if matches!(err, TenantError::QuotaExceeded(_)) {
+        payload["code"] = json!("QuotaExceeded");
+    }
+    (status, Json(payload)).into_response()
 }
 
 fn ca_error_response(err: &CaError) -> Response {
@@ -2173,6 +2180,266 @@ async fn export_provenance(
     }
 }
 
+async fn get_org_retention(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(org): Path<String>,
+) -> Response {
+    if let Err(err) = require_admin(&state, &headers) {
+        return error_response(&err);
+    }
+    let state_clone = state.clone();
+    match run_blocking(&state, move || {
+        match state_clone.manager.get_org_retention_policy(&org) {
+            Ok(policy) => (StatusCode::OK, Json(policy)).into_response(),
+            Err(err) => error_response(&err),
+        }
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(err) => error_response(&err),
+    }
+}
+
+async fn update_org_retention(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(org): Path<String>,
+    Json(policy): Json<RetentionQuotaPolicy>,
+) -> Response {
+    if let Err(err) = require_admin(&state, &headers) {
+        return error_response(&err);
+    }
+    let state_clone = state.clone();
+    match run_blocking(&state, move || {
+        match state_clone.manager.update_org_retention_policy(&org, policy) {
+            Ok(record) => (StatusCode::OK, Json(record)).into_response(),
+            Err(err) => error_response(&err),
+        }
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(err) => error_response(&err),
+    }
+}
+
+async fn get_repo_retention(
+    State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    Path((org, repo)): Path<(String, String)>,
+) -> Response {
+    let is_admin = require_admin(&state, &headers).is_ok();
+    let state_clone = state.clone();
+    match run_blocking(&state, move || {
+        if !is_admin {
+            if let Err(err) = authenticate_repo(
+                &state_clone,
+                &org,
+                &repo,
+                &method,
+                &uri,
+                &headers,
+                &[],
+                false,
+            ) {
+                return error_response(&err);
+            }
+        }
+        match state_clone.manager.get_repo_retention_status(&org, &repo) {
+            Ok(status) => (StatusCode::OK, Json(status)).into_response(),
+            Err(err) => error_response(&err),
+        }
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(err) => error_response(&err),
+    }
+}
+
+async fn update_repo_retention(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org, repo)): Path<(String, String)>,
+    Json(retention_override): Json<RepoRetentionQuotaOverride>,
+) -> Response {
+    if let Err(err) = require_admin(&state, &headers) {
+        return error_response(&err);
+    }
+    let state_clone = state.clone();
+    match run_blocking(&state, move || {
+        match state_clone
+            .manager
+            .update_repo_retention_override(&org, &repo, retention_override)
+        {
+            Ok(status) => (StatusCode::OK, Json(status)).into_response(),
+            Err(err) => error_response(&err),
+        }
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(err) => error_response(&err),
+    }
+}
+
+async fn run_repo_gc(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org, repo)): Path<(String, String)>,
+    Json(req): Json<ServerGcRequest>,
+) -> Response {
+    if let Err(err) = require_admin(&state, &headers) {
+        return error_response(&err);
+    }
+    let state_clone = state.clone();
+    match run_blocking(&state, move || {
+        match state_clone.manager.run_repo_gc(&org, &repo, &req) {
+            Ok(report) => (StatusCode::OK, Json(report)).into_response(),
+            Err(err) => error_response(&err),
+        }
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(err) => error_response(&err),
+    }
+}
+
+async fn shred_repo_scope(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org, repo)): Path<(String, String)>,
+    Json(req): Json<ServerShredScopeRequest>,
+) -> Response {
+    if let Err(err) = require_admin(&state, &headers) {
+        return error_response(&err);
+    }
+    let state_clone = state.clone();
+    match run_blocking(&state, move || {
+        match state_clone.manager.shred_repo_scope(&org, &repo, req) {
+            Ok(report) => (StatusCode::OK, Json(report)).into_response(),
+            Err(err) => error_response(&err),
+        }
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(err) => error_response(&err),
+    }
+}
+
+async fn sync_acquire_lease(
+    State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    Path((org, repo)): Path<(String, String)>,
+    body: Bytes,
+) -> Response {
+    let state_clone = state.clone();
+    match run_blocking(&state, move || {
+        let caller = match authenticate_repo(
+            &state_clone,
+            &org,
+            &repo,
+            &method,
+            &uri,
+            &headers,
+            &body,
+            true,
+        ) {
+            Ok(c) => c,
+            Err(err) => return error_response(&err),
+        };
+        let req: AcquireUploadLeaseRequest = match parse_json_body(&body) {
+            Ok(r) => r,
+            Err(err) => return error_response(&err),
+        };
+        match state_clone.manager.acquire_upload_lease(&caller, req) {
+            Ok(resp) => (StatusCode::CREATED, Json(resp)).into_response(),
+            Err(err) => error_response(&err),
+        }
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(err) => error_response(&err),
+    }
+}
+
+async fn sync_release_lease(
+    State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    Path((org, repo, lease_id)): Path<(String, String, String)>,
+) -> Response {
+    let state_clone = state.clone();
+    match run_blocking(&state, move || {
+        let caller = match authenticate_repo(
+            &state_clone,
+            &org,
+            &repo,
+            &method,
+            &uri,
+            &headers,
+            &[],
+            true,
+        ) {
+            Ok(c) => c,
+            Err(err) => return error_response(&err),
+        };
+        match state_clone.manager.release_upload_lease(&caller, &lease_id) {
+            Ok(released) => (StatusCode::OK, Json(json!({ "ok": true, "released": released }))).into_response(),
+            Err(err) => error_response(&err),
+        }
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(err) => error_response(&err),
+    }
+}
+
+async fn retire_preview(
+    State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    Path((org, repo, slug)): Path<(String, String, String)>,
+) -> Response {
+    let state_clone = state.clone();
+    match run_blocking(&state, move || {
+        let caller = match authenticate_repo(
+            &state_clone,
+            &org,
+            &repo,
+            &method,
+            &uri,
+            &headers,
+            &[],
+            true,
+        ) {
+            Ok(c) => c,
+            Err(err) => return error_response(&err),
+        };
+        match state_clone.manager.retire_preview(&caller, &slug, None) {
+            Ok(retired) => (StatusCode::OK, Json(retired)).into_response(),
+            Err(err) => error_response(&err),
+        }
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(err) => error_response(&err),
+    }
+}
+
 fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
@@ -2185,6 +2452,10 @@ fn build_router(state: AppState) -> Router {
         .route("/v1/orgs", post(create_org))
         .route("/v1/orgs/{org}", get(get_org))
         .route("/v1/orgs/{org}/policy", put(update_org_policy))
+        .route(
+            "/v1/orgs/{org}/retention",
+            get(get_org_retention).put(update_org_retention),
+        )
         .route("/v1/orgs/{org}/repos", get(list_repos).post(create_repo))
         .route("/v1/repos/{org}/{repo}/actors", post(enroll_repo_actor))
         .route(
@@ -2192,6 +2463,15 @@ fn build_router(state: AppState) -> Router {
             delete(revoke_repo_actor),
         )
         .route("/v1/repos/{org}/{repo}/policy", put(update_repo_policy))
+        .route(
+            "/v1/repos/{org}/{repo}/retention",
+            get(get_repo_retention).put(update_repo_retention),
+        )
+        .route("/v1/repos/{org}/{repo}/gc", post(run_repo_gc))
+        .route(
+            "/v1/repos/{org}/{repo}/gc/shred-scope",
+            post(shred_repo_scope),
+        )
         .route("/v1/repos/{org}/{repo}/tokens", post(issue_repo_token))
         .route(
             "/v1/repos/{org}/{repo}/tokens/revoke",
@@ -2235,6 +2515,14 @@ fn build_router(state: AppState) -> Router {
             "/v1/repos/{org}/{repo}/sync/blobs/{manifest_sha512}",
             get(sync_stream_blob),
         )
+        .route(
+            "/v1/repos/{org}/{repo}/sync/leases",
+            post(sync_acquire_lease),
+        )
+        .route(
+            "/v1/repos/{org}/{repo}/sync/leases/{lease_id}",
+            delete(sync_release_lease),
+        )
         .route("/v1/repos/{org}/{repo}/sync/push", post(sync_push))
         .route("/v1/repos/{org}/{repo}/sync/pull", post(sync_pull))
         .route(
@@ -2245,6 +2533,10 @@ fn build_router(state: AppState) -> Router {
         .route(
             "/v1/repos/{org}/{repo}/previews",
             get(list_previews).post(create_preview),
+        )
+        .route(
+            "/v1/repos/{org}/{repo}/previews/{slug}",
+            delete(retire_preview),
         )
         .route(
             "/v1/repos/{org}/{repo}/previews/{slug}/approve",
