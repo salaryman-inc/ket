@@ -6,7 +6,8 @@
 use crate::oidc::{CaError, CaService};
 use crate::storage::{
     hash_bearer_token, validate_identifier, AuditIndexEntry, MetadataStore, ObjectStore, OrgRecord,
-    RepoRecord, RepoTipVerificationState, StorageError, SyncCommit, TenantTokenRecord,
+    RepoGcState, RepoRecord, RepoRetentionQuotaOverride, RepoTipVerificationState,
+    RetentionQuotaPolicy, StorageError, SyncCommit, TenantTokenRecord,
 };
 use ket_core::{
     validate_preview_url, BlobRef, CausalPatch, ConfidentialityEnvelope, ConfidentialityMode,
@@ -64,6 +65,8 @@ pub enum TenantError {
     BadRequest(String),
     #[error("conflict: {0}")]
     Conflict(String),
+    #[error("quota exceeded: {0}")]
+    QuotaExceeded(String),
     #[error("storage error: {0}")]
     Storage(#[from] StorageError),
     #[error("ca error: {0}")]
@@ -307,6 +310,7 @@ pub struct TenantManager {
     repo_write_locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
     pop_nonces: Mutex<BTreeMap<(String, String), u64>>,
     tip_cache: Mutex<BTreeMap<String, CachedRepoTip>>,
+    auto_upload_leases: Mutex<BTreeMap<String, BTreeMap<String, u64>>>,
     incremental_push_count: AtomicU64,
     full_replay_push_count: AtomicU64,
 }
@@ -340,6 +344,7 @@ impl TenantManager {
             repo_write_locks: Mutex::new(BTreeMap::new()),
             pop_nonces: Mutex::new(BTreeMap::new()),
             tip_cache: Mutex::new(BTreeMap::new()),
+            auto_upload_leases: Mutex::new(BTreeMap::new()),
             incremental_push_count: AtomicU64::new(0),
             full_replay_push_count: AtomicU64::new(0),
         }
@@ -400,14 +405,17 @@ impl TenantManager {
             }
         }
         let now = unix_now();
+        let existing_org = self.metadata.get_org(org_id)?;
         let record = OrgRecord {
             org_id: org_id.to_string(),
             display_name: display_name.to_string(),
             policy,
-            created_at: self
-                .metadata
-                .get_org(org_id)?
-                .map_or(now, |existing| existing.created_at),
+            retention_policy: existing_org
+                .as_ref()
+                .map_or_else(RetentionQuotaPolicy::default, |e| {
+                    e.retention_policy.clone()
+                }),
+            created_at: existing_org.map_or(now, |existing| existing.created_at),
         };
         self.metadata.upsert_org(record.clone())?;
         Ok(record)
@@ -445,6 +453,8 @@ impl TenantManager {
             repo: repo_name.to_string(),
             version: 0,
             repo_override,
+            retention_override: RepoRetentionQuotaOverride::default(),
+            gc_state: RepoGcState::default(),
             head: None,
             inventory: None,
             latest_frontier: None,
@@ -956,9 +966,8 @@ impl TenantManager {
                 "SHA-384 digest mismatch for object {hash}"
             )));
         }
-        let ns = format!("{}/{}", caller.org, caller.repo);
         let key = format!("{hash}.{ext}");
-        Ok(self.objects.put_object(&ns, &key, bytes)?)
+        self.put_object_with_quota_and_lease(caller, &key, bytes)
     }
 
     /// Compute the effective read [`CapabilityPolicy`] for `caller` within `<org>/<repo>`,
@@ -1175,9 +1184,8 @@ impl TenantManager {
                 "SHA-512 digest mismatch for chunk {sha512}"
             )));
         }
-        let ns = format!("{}/{}", caller.org, caller.repo);
         let key = format!("chunk-{sha512}.bin");
-        Ok(self.objects.put_object(&ns, &key, bytes)?)
+        self.put_object_with_quota_and_lease(caller, &key, bytes)
     }
 
     /// Retrieve and verify a content-addressed `SHA-512` chunk from `<org>/<repo>`.
@@ -1226,9 +1234,8 @@ impl TenantManager {
         manifest
             .validate_structure()
             .map_err(TenantError::BadRequest)?;
-        let ns = format!("{}/{}", caller.org, caller.repo);
         let key = format!("manifest-{sha512}.json");
-        Ok(self.objects.put_object(&ns, &key, bytes)?)
+        self.put_object_with_quota_and_lease(caller, &key, bytes)
     }
 
     /// Retrieve and verify a content-addressed `SHA-512` [`ChunkManifest`] from `<org>/<repo>`.
@@ -3839,6 +3846,57 @@ impl TenantManager {
                 "error": { "code": -32601, "message": format!("Unsupported MCP method '{method}'") }
             })),
         }
+    }
+
+    pub(crate) fn record_security_denial_metric(
+        &self,
+        category: &str,
+        actor: &str,
+        reason: &str,
+        tenant: Option<String>,
+    ) {
+        self.record_security_denial(category, actor, reason, tenant);
+    }
+
+    pub(crate) fn org_lock_handle(&self, org: &str) -> Arc<Mutex<()>> {
+        self.org_lock(org)
+    }
+
+    pub(crate) fn repo_lock_handle(&self, ns: &str) -> Arc<Mutex<()>> {
+        self.repo_lock(ns)
+    }
+
+    pub(crate) fn record_auto_upload_lease(&self, ns: &str, key: &str, expires_at_unix: u64) {
+        let mut guard = self
+            .auto_upload_leases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .entry(ns.to_string())
+            .or_default()
+            .insert(key.to_string(), expires_at_unix);
+    }
+
+    pub(crate) fn snapshot_auto_upload_leases(&self, ns: &str) -> BTreeMap<String, u64> {
+        self.auto_upload_leases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(ns)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn prune_expired_auto_upload_leases(&self, ns: &str, now_unix: u64) -> usize {
+        let mut guard = self
+            .auto_upload_leases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(entries) = guard.get_mut(ns) else {
+            return 0;
+        };
+        let before = entries.len();
+        entries.retain(|_, exp| *exp > now_unix);
+        before.saturating_sub(entries.len())
     }
 
     fn record_security_denial(

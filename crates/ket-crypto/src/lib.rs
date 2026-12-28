@@ -33,7 +33,7 @@ pub use envelope::{
     derive_object_key, encrypt_body_only_node, encrypt_opaque_node, encrypt_secret_value,
     verify_confidential_node_envelope, verify_secret_envelope, verify_secret_node_envelopes,
     ActorEncryptionKeyPair, KeyringManifest, ScopeDek, ScopeKeyring, ScopeKeyringEpoch,
-    SecretEncryptParams, WrappedDekEntry, DEK_LEN, ML_KEM_1024_ALGORITHM,
+    SecretEncryptParams, ShreddedScopeRecord, WrappedDekEntry, DEK_LEN, ML_KEM_1024_ALGORITHM,
 };
 pub use lms::{
     canonical_release_manifest_bytes, canonical_release_root_recovery_bytes,

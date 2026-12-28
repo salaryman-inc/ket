@@ -1230,7 +1230,12 @@ pub fn infer_media_type(relative_path: &str, bytes: &[u8]) -> String {
         Some("ttf") => "font/ttf",
         Some("otf") => "font/otf",
         Some("json") => "application/json",
-        Some("txt" | "md") => "text/plain",
+        Some("yaml" | "yml") => "application/yaml",
+        Some("toml") => "application/toml",
+        Some("csv") => "text/csv",
+        Some("md") => "text/markdown",
+        Some("mdx") => "text/mdx",
+        Some("txt") => "text/plain",
         _ => "application/octet-stream",
     }
     .to_string()

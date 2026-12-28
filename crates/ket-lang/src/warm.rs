@@ -415,6 +415,7 @@ fn compute_graph_delta(prev: &SemanticGraph, next: &SemanticGraph) -> GraphDelta
             if !node.kind.is_polyglot_resource()
                 && !node.kind.is_secret()
                 && !node.is_opaque_scope()
+                && !node.kind.is_resource_semantic()
             {
                 dirty_lang_modules
                     .entry(node.language.clone())
@@ -440,6 +441,7 @@ fn compute_graph_delta(prev: &SemanticGraph, next: &SemanticGraph) -> GraphDelta
                         && !ref_node.kind.is_polyglot_resource()
                         && !ref_node.kind.is_secret()
                         && !ref_node.is_opaque_scope()
+                        && !ref_node.kind.is_resource_semantic()
                     {
                         dirty_lang_modules
                             .entry(ref_node.language.clone())
@@ -2317,6 +2319,7 @@ impl WarmVerifier {
                         && !old.kind.is_polyglot_resource()
                         && !old.kind.is_secret()
                         && !old.is_opaque_scope()
+                        && !old.kind.is_resource_semantic()
                     {
                         if let Some(count) = self.lang_counts.get_mut(&old.language) {
                             *count = count.saturating_sub(1);
@@ -2331,6 +2334,7 @@ impl WarmVerifier {
                         && !new.kind.is_polyglot_resource()
                         && !new.kind.is_secret()
                         && !new.is_opaque_scope()
+                        && !new.kind.is_resource_semantic()
                     {
                         *self.lang_counts.entry(new.language.clone()).or_insert(0) += 1;
                     }
@@ -2343,6 +2347,7 @@ impl WarmVerifier {
                     && !node.kind.is_polyglot_resource()
                     && !node.kind.is_secret()
                     && !node.is_opaque_scope()
+                    && !node.kind.is_resource_semantic()
                 {
                     *self.lang_counts.entry(node.language.clone()).or_insert(0) += 1;
                 }
@@ -3366,6 +3371,7 @@ pub fn is_graph_typecheck_cached_clean(graph: &SemanticGraph, cache: &Verificati
         if node.kind == NodeKind::Asset
             || node.kind.is_polyglot_resource()
             || node.kind.is_secret()
+            || node.kind.is_resource_semantic()
         {
             continue;
         }

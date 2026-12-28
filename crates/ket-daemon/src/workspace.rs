@@ -13,7 +13,7 @@ pub use readonly::{FileMetadataStamp, ReadOnlyWorkspaceSnapshot, WorkspaceDirFin
 pub use secrets::{
     DecryptedGraphView, GrantScopeReport, RevokeScopeReport, ScopeAuditEntry, SecretAuditReport,
     SecretKeyAuditEntry, SecretNeedsRotationEntry, SetConfidentialityReport, SetSecretReport,
-    SetSecretRequest,
+    SetSecretRequest, ShredScopeReport,
 };
 pub use ket_crypto::{
     canonical_preview_approval_payload, canonical_read_payload, canonical_rpc_action_payload,
@@ -1230,6 +1230,19 @@ impl Checks<'_> {
             }
             result.witness_results.push(w);
         }
+        let resource_witnesses = ket_lang::evaluate_resource_witnesses(graph);
+        for w in resource_witnesses {
+            if !result
+                .witness_results
+                .iter()
+                .any(|existing| existing.witness_id == w.witness_id)
+            {
+                if !w.passed {
+                    result.ok = false;
+                }
+                result.witness_results.push(w);
+            }
+        }
         if !policy.secret_redaction_values.is_empty() {
             ket_lang::scrub_verification_result(&mut result, &policy.secret_redaction_values);
         }
@@ -2106,6 +2119,8 @@ impl KetWorkspaceServer {
             );
         let bound = if lang == "asset" {
             self.bind_asset_edit(&self.repo.graph, target_node_id.as_deref(), &module, &code)?
+        } else if lang.starts_with(ket_lang::RESOURCE_LANGUAGE_PREFIX) {
+            self.bind_resource_edit(&self.repo.graph, target_node_id.as_deref(), &module, &code)?
         } else {
             let adapter = self.registry.get_adapter(&lang)?;
             adapter.bind_edit(
@@ -2343,6 +2358,14 @@ impl KetWorkspaceServer {
                     .ok()?;
                 let bound = if lang == "asset" {
                     self.bind_asset_edit(
+                        &bind_graph,
+                        target_node_id.as_deref(),
+                        &module,
+                        &code,
+                    )
+                    .ok()?
+                } else if lang.starts_with(ket_lang::RESOURCE_LANGUAGE_PREFIX) {
+                    self.bind_resource_edit(
                         &bind_graph,
                         target_node_id.as_deref(),
                         &module,
@@ -2915,6 +2938,19 @@ impl KetWorkspaceServer {
             }
             result.witness_results.push(w);
         }
+        let resource_witnesses = ket_lang::evaluate_resource_witnesses(&candidate_graph);
+        for w in resource_witnesses {
+            if !result
+                .witness_results
+                .iter()
+                .any(|existing| existing.witness_id == w.witness_id)
+            {
+                if !w.passed {
+                    result.ok = false;
+                }
+                result.witness_results.push(w);
+            }
+        }
         if result.ok {
             record_verified_clean_root(
                 &self.verified_clean_roots,
@@ -3139,6 +3175,33 @@ impl KetWorkspaceServer {
             ops: vec![GraphOp::AddNode { node }],
             assumes: vec![],
             bound_symbols: vec![],
+        })
+    }
+
+    fn bind_resource_edit(
+        &self,
+        graph: &SemanticGraph,
+        target_node_id: Option<&str>,
+        module: &str,
+        code: &str,
+    ) -> Result<LanguageBindResult, String> {
+        let file_path = target_node_id
+            .and_then(|id| graph.get_node(id))
+            .and_then(|n| n.file_path.as_deref())
+            .unwrap_or(module);
+        let codecs = StorageCodecRegistry::default();
+        let reg = ket_lang::create_default_resource_registry();
+        let bound = reg.bind_edit(
+            graph,
+            file_path,
+            code.as_bytes(),
+            Some(self.object_store.chunk_store()),
+            &codecs,
+        )?;
+        Ok(LanguageBindResult {
+            ops: bound.ops,
+            assumes: bound.assumes,
+            bound_symbols: Vec::new(),
         })
     }
 
@@ -5791,6 +5854,13 @@ impl KetWorkspaceServer {
 
                 let bound = if lang == "asset" {
                     self.bind_asset_edit(&bind_graph, target_node_id.as_deref(), &module, &code)?
+                } else if lang.starts_with(ket_lang::RESOURCE_LANGUAGE_PREFIX) {
+                    self.bind_resource_edit(
+                        &bind_graph,
+                        target_node_id.as_deref(),
+                        &module,
+                        &code,
+                    )?
                 } else {
                     let adapter = self.registry.get_adapter(&lang)?;
                     adapter.bind_edit(

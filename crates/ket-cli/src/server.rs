@@ -57,6 +57,23 @@ enum ServerAction {
         #[command(subcommand)]
         action: ReleaseRootAction,
     },
+    /// Run reachability-based two-phase GC and optional scope crypto-shredding on a hosted repository
+    Gc {
+        org: String,
+        repo: String,
+        /// Report reclaimable objects and bytes by category without deleting or updating marks
+        #[arg(long)]
+        dry_run: bool,
+        /// Override two-phase grace window in seconds (0 sweeps immediately)
+        #[arg(long)]
+        grace_secs: Option<u64>,
+        /// Immediately crypto-shred one or more confidentiality scopes before sweeping
+        #[arg(long = "shred-scope")]
+        shred_scopes: Vec<String>,
+        /// Optional audit reason recorded on crypto-shredded scope tombstones
+        #[arg(long)]
+        reason: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -81,6 +98,20 @@ enum OrgAction {
         #[arg(long)]
         policy_file: PathBuf,
     },
+    /// Inspect or update an organization's retention and storage quota policy
+    Retention {
+        org_id: String,
+        #[arg(long)]
+        max_storage_bytes: Option<u64>,
+        #[arg(long)]
+        abandoned_upload_ttl_secs: Option<u64>,
+        #[arg(long)]
+        gc_grace_secs: Option<u64>,
+        #[arg(long)]
+        retired_preview_retention_secs: Option<u64>,
+        #[arg(long)]
+        retained_audit_entries: Option<usize>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -101,6 +132,21 @@ enum RepoAction {
         repo: String,
         #[arg(long)]
         override_file: PathBuf,
+    },
+    /// Inspect or update a repository's retention and storage quota override
+    Retention {
+        org: String,
+        repo: String,
+        #[arg(long)]
+        max_storage_bytes: Option<u64>,
+        #[arg(long)]
+        abandoned_upload_ttl_secs: Option<u64>,
+        #[arg(long)]
+        gc_grace_secs: Option<u64>,
+        #[arg(long)]
+        retired_preview_retention_secs: Option<u64>,
+        #[arg(long)]
+        retained_audit_entries: Option<usize>,
     },
 }
 
@@ -335,6 +381,41 @@ pub(super) fn run(cmd: ServerCommand) -> Result<(), String> {
                 let body = serde_json::to_value(policy).map_err(|e| e.to_string())?;
                 client.put_json(&format!("/v1/orgs/{org_id}/policy"), &body)?
             }
+            OrgAction::Retention {
+                org_id,
+                max_storage_bytes,
+                abandoned_upload_ttl_secs,
+                gc_grace_secs,
+                retired_preview_retention_secs,
+                retained_audit_entries,
+            } => {
+                let has_updates = max_storage_bytes.is_some()
+                    || abandoned_upload_ttl_secs.is_some()
+                    || gc_grace_secs.is_some()
+                    || retired_preview_retention_secs.is_some()
+                    || retained_audit_entries.is_some();
+                if has_updates {
+                    let mut current = client.get(&format!("/v1/orgs/{org_id}/retention"), true)?;
+                    if let Some(v) = max_storage_bytes {
+                        current["maxStorageBytes"] = json!(v);
+                    }
+                    if let Some(v) = abandoned_upload_ttl_secs {
+                        current["abandonedUploadTtlSecs"] = json!(v);
+                    }
+                    if let Some(v) = gc_grace_secs {
+                        current["gcGraceSecs"] = json!(v);
+                    }
+                    if let Some(v) = retired_preview_retention_secs {
+                        current["retiredPreviewRetentionSecs"] = json!(v);
+                    }
+                    if let Some(v) = retained_audit_entries {
+                        current["retainedAuditEntries"] = json!(v);
+                    }
+                    client.put_json(&format!("/v1/orgs/{org_id}/retention"), &current)?
+                } else {
+                    client.get(&format!("/v1/orgs/{org_id}/retention"), true)?
+                }
+            }
         },
         ServerAction::Repo { action } => match action {
             RepoAction::Create {
@@ -362,6 +443,33 @@ pub(super) fn run(cmd: ServerCommand) -> Result<(), String> {
                     read_json_file::<RepoCapabilityOverride>(&override_file, "repo override")?;
                 let body = serde_json::to_value(repo_override).map_err(|e| e.to_string())?;
                 client.put_json(&format!("/v1/repos/{org}/{repo}/policy"), &body)?
+            }
+            RepoAction::Retention {
+                org,
+                repo,
+                max_storage_bytes,
+                abandoned_upload_ttl_secs,
+                gc_grace_secs,
+                retired_preview_retention_secs,
+                retained_audit_entries,
+            } => {
+                let has_updates = max_storage_bytes.is_some()
+                    || abandoned_upload_ttl_secs.is_some()
+                    || gc_grace_secs.is_some()
+                    || retired_preview_retention_secs.is_some()
+                    || retained_audit_entries.is_some();
+                if has_updates {
+                    let body = json!({
+                        "maxStorageBytes": max_storage_bytes,
+                        "abandonedUploadTtlSecs": abandoned_upload_ttl_secs,
+                        "gcGraceSecs": gc_grace_secs,
+                        "retiredPreviewRetentionSecs": retired_preview_retention_secs,
+                        "retainedAuditEntries": retained_audit_entries,
+                    });
+                    client.put_json(&format!("/v1/repos/{org}/{repo}/retention"), &body)?
+                } else {
+                    client.get(&format!("/v1/repos/{org}/{repo}/retention"), true)?
+                }
             }
         },
         ServerAction::Actor { action } => match action {
@@ -460,6 +568,22 @@ pub(super) fn run(cmd: ServerCommand) -> Result<(), String> {
                 &json!({}),
             )?,
         },
+        ServerAction::Gc {
+            org,
+            repo,
+            dry_run,
+            grace_secs,
+            shred_scopes,
+            reason,
+        } => {
+            let body = json!({
+                "dryRun": dry_run,
+                "graceSecs": grace_secs,
+                "shredScopes": shred_scopes,
+                "shredReason": reason,
+            });
+            client.post_json(&format!("/v1/repos/{org}/{repo}/gc"), &body)?
+        }
     };
     println!(
         "{}",

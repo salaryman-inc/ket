@@ -46,6 +46,29 @@ pub struct SecurityDenialEvent {
     pub tenant: Option<String>,
 }
 
+/// Per-tenant object storage usage snapshot exposed via telemetry and Prometheus metrics.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TenantStorageMetrics {
+    pub used_bytes: u64,
+    pub object_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_bytes: Option<u64>,
+}
+
+/// Per-tenant garbage collection sweep and crypto-shredding telemetry counters.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TenantGcMetrics {
+    pub sweeps_total: u64,
+    pub dry_runs_total: u64,
+    pub reclaimed_objects_total: u64,
+    pub reclaimed_bytes_total: u64,
+    pub marked_objects: u64,
+    pub marked_bytes: u64,
+    pub shredded_scopes_total: u64,
+}
+
 /// Aggregated observability snapshot across solving, verification, conflicts, and security.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -75,6 +98,10 @@ pub struct TelemetrySnapshot {
     pub security_denials_by_category: BTreeMap<String, u64>,
     pub recent_security_denials: Vec<SecurityDenialEvent>,
     pub recorded_span_count: usize,
+    #[serde(default)]
+    pub storage_usage_by_tenant: BTreeMap<String, TenantStorageMetrics>,
+    #[serde(default)]
+    pub gc_metrics_by_tenant: BTreeMap<String, TenantGcMetrics>,
 }
 
 #[derive(Debug, Default)]
@@ -97,6 +124,8 @@ struct TelemetryInner {
     security_denials_by_category: BTreeMap<String, u64>,
     recent_security_denials: Vec<SecurityDenialEvent>,
     spans: Vec<OtlpSpanRecord>,
+    storage_usage_by_tenant: BTreeMap<String, TenantStorageMetrics>,
+    gc_metrics_by_tenant: BTreeMap<String, TenantGcMetrics>,
 }
 
 const MAX_RETAINED_SPANS: usize = 2048;
@@ -197,6 +226,62 @@ impl TelemetryCollector {
         });
     }
 
+    /// Record point-in-time object storage usage and optional quota for a `<org>/<repo>` tenant.
+    pub fn record_storage_usage(
+        &self,
+        tenant: impl Into<String>,
+        used_bytes: u64,
+        object_count: u64,
+        quota_bytes: Option<u64>,
+    ) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.storage_usage_by_tenant.insert(
+            tenant.into(),
+            TenantStorageMetrics {
+                used_bytes,
+                object_count,
+                quota_bytes,
+            },
+        );
+    }
+
+    /// Record a completed GC pass (dry-run or sweep) and any crypto-shredded scopes for a tenant.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_gc_sweep(
+        &self,
+        tenant: impl Into<String>,
+        dry_run: bool,
+        reclaimed_objects: u64,
+        reclaimed_bytes: u64,
+        marked_objects: u64,
+        marked_bytes: u64,
+        shredded_scopes: u64,
+    ) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = guard.gc_metrics_by_tenant.entry(tenant.into()).or_default();
+        if dry_run {
+            entry.dry_runs_total = entry.dry_runs_total.saturating_add(1);
+        } else {
+            entry.sweeps_total = entry.sweeps_total.saturating_add(1);
+            entry.reclaimed_objects_total = entry
+                .reclaimed_objects_total
+                .saturating_add(reclaimed_objects);
+            entry.reclaimed_bytes_total =
+                entry.reclaimed_bytes_total.saturating_add(reclaimed_bytes);
+        }
+        entry.marked_objects = marked_objects;
+        entry.marked_bytes = marked_bytes;
+        entry.shredded_scopes_total = entry
+            .shredded_scopes_total
+            .saturating_add(shredded_scopes);
+    }
+
     /// Record a finished OpenTelemetry span.
     pub fn record_span(&self, span: OtlpSpanRecord) {
         let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -273,6 +358,8 @@ impl TelemetryCollector {
             security_denials_by_category: guard.security_denials_by_category.clone(),
             recent_security_denials: guard.recent_security_denials.clone(),
             recorded_span_count: guard.spans.len(),
+            storage_usage_by_tenant: guard.storage_usage_by_tenant.clone(),
+            gc_metrics_by_tenant: guard.gc_metrics_by_tenant.clone(),
         }
     }
 
@@ -435,6 +522,133 @@ impl TelemetryCollector {
             let _ = writeln!(
                 out,
                 "ket_security_denials_total{{category=\"{escaped}\"}} {count}"
+            );
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP ket_storage_used_bytes Current object storage bytes used per repository tenant."
+        );
+        let _ = writeln!(out, "# TYPE ket_storage_used_bytes gauge");
+        for (tenant, usage) in &snap.storage_usage_by_tenant {
+            let escaped = tenant.replace('\\', "\\\\").replace('"', "\\\"");
+            let _ = writeln!(
+                out,
+                "ket_storage_used_bytes{{tenant=\"{escaped}\"}} {}",
+                usage.used_bytes
+            );
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP ket_storage_objects_total Current stored object count per repository tenant."
+        );
+        let _ = writeln!(out, "# TYPE ket_storage_objects_total gauge");
+        for (tenant, usage) in &snap.storage_usage_by_tenant {
+            let escaped = tenant.replace('\\', "\\\\").replace('"', "\\\"");
+            let _ = writeln!(
+                out,
+                "ket_storage_objects_total{{tenant=\"{escaped}\"}} {}",
+                usage.object_count
+            );
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP ket_storage_quota_bytes Configured maximum object storage bytes per repository tenant."
+        );
+        let _ = writeln!(out, "# TYPE ket_storage_quota_bytes gauge");
+        for (tenant, usage) in &snap.storage_usage_by_tenant {
+            if let Some(quota) = usage.quota_bytes {
+                let escaped = tenant.replace('\\', "\\\\").replace('"', "\\\"");
+                let _ = writeln!(
+                    out,
+                    "ket_storage_quota_bytes{{tenant=\"{escaped}\"}} {quota}"
+                );
+            }
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP ket_gc_sweeps_total Total non-dry-run garbage collection sweeps per tenant."
+        );
+        let _ = writeln!(out, "# TYPE ket_gc_sweeps_total counter");
+        for (tenant, gc) in &snap.gc_metrics_by_tenant {
+            let escaped = tenant.replace('\\', "\\\\").replace('"', "\\\"");
+            let _ = writeln!(
+                out,
+                "ket_gc_sweeps_total{{tenant=\"{escaped}\"}} {}",
+                gc.sweeps_total
+            );
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP ket_gc_reclaimed_objects_total Total objects physically purged by GC per tenant."
+        );
+        let _ = writeln!(out, "# TYPE ket_gc_reclaimed_objects_total counter");
+        for (tenant, gc) in &snap.gc_metrics_by_tenant {
+            let escaped = tenant.replace('\\', "\\\\").replace('"', "\\\"");
+            let _ = writeln!(
+                out,
+                "ket_gc_reclaimed_objects_total{{tenant=\"{escaped}\"}} {}",
+                gc.reclaimed_objects_total
+            );
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP ket_gc_reclaimed_bytes_total Total bytes physically reclaimed by GC per tenant."
+        );
+        let _ = writeln!(out, "# TYPE ket_gc_reclaimed_bytes_total counter");
+        for (tenant, gc) in &snap.gc_metrics_by_tenant {
+            let escaped = tenant.replace('\\', "\\\\").replace('"', "\\\"");
+            let _ = writeln!(
+                out,
+                "ket_gc_reclaimed_bytes_total{{tenant=\"{escaped}\"}} {}",
+                gc.reclaimed_bytes_total
+            );
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP ket_gc_marked_objects Objects currently marked awaiting grace-window sweep per tenant."
+        );
+        let _ = writeln!(out, "# TYPE ket_gc_marked_objects gauge");
+        for (tenant, gc) in &snap.gc_metrics_by_tenant {
+            let escaped = tenant.replace('\\', "\\\\").replace('"', "\\\"");
+            let _ = writeln!(
+                out,
+                "ket_gc_marked_objects{{tenant=\"{escaped}\"}} {}",
+                gc.marked_objects
+            );
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP ket_gc_marked_bytes Bytes currently marked awaiting grace-window sweep per tenant."
+        );
+        let _ = writeln!(out, "# TYPE ket_gc_marked_bytes gauge");
+        for (tenant, gc) in &snap.gc_metrics_by_tenant {
+            let escaped = tenant.replace('\\', "\\\\").replace('"', "\\\"");
+            let _ = writeln!(
+                out,
+                "ket_gc_marked_bytes{{tenant=\"{escaped}\"}} {}",
+                gc.marked_bytes
+            );
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP ket_gc_shredded_scopes_total Total confidentiality scopes crypto-shredded per tenant."
+        );
+        let _ = writeln!(out, "# TYPE ket_gc_shredded_scopes_total counter");
+        for (tenant, gc) in &snap.gc_metrics_by_tenant {
+            let escaped = tenant.replace('\\', "\\\\").replace('"', "\\\"");
+            let _ = writeln!(
+                out,
+                "ket_gc_shredded_scopes_total{{tenant=\"{escaped}\"}} {}",
+                gc.shredded_scopes_total
             );
         }
         out

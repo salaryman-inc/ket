@@ -13,7 +13,7 @@ use ket_crypto::{
     authorize_dek_rotation, authorize_scope_management, decrypt_body_only_node,
     decrypt_opaque_node, decrypt_secret_value, encrypt_body_only_node, encrypt_opaque_node,
     encrypt_secret_value, schema, verify_secret_node_envelopes, ActorEncryptionKeyPair,
-    ActorKeyPair, CapabilityPolicy, KeyringManifest, SecretEncryptParams,
+    ActorKeyPair, CapabilityPolicy, KeyringManifest, SecretEncryptParams, ShreddedScopeRecord,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -73,6 +73,14 @@ pub struct RevokeScopeReport {
     pub new_epoch: u64,
     pub remaining_actors: Vec<ActorId>,
     pub needs_rotation: Vec<SecretNeedsRotationEntry>,
+}
+
+/// Summary returned after immediately crypto-shredding a confidentiality scope's DEK(s).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShredScopeReport {
+    pub shredded: ShreddedScopeRecord,
+    pub affected_secret_nodes: Vec<NodeId>,
 }
 
 /// Audit summary for a single named confidentiality scope.
@@ -1237,6 +1245,63 @@ impl KetWorkspaceServer {
             }
         }
         Ok(decrypted)
+    }
+
+    /// Immediately crypto-shred `scope_id` by destroying all wrapped DEK entries across every
+    /// epoch in `.ket/keyring.json` so all ciphertexts under `scope_id` become cryptographically
+    /// unrecoverable immediately, prior to asynchronous physical chunk purge during GC sweep.
+    pub fn shred_secret_scope(
+        &mut self,
+        scope_id: &str,
+        reason: Option<String>,
+        signer: Option<&ActorKeyPair>,
+    ) -> Result<ShredScopeReport, String> {
+        validate_scope_id(scope_id)?;
+        let signer_kp = self.resolve_secret_signer(signer)?;
+        let can_shred = self.policies.get(&signer_kp.actor_id).is_some_and(|p| {
+            p.can_manage_policy || p.can_excise_actors || p.can_rotate_deks
+        }) || self
+            .load_verified_keyring()?
+            .is_some_and(|m| m.is_actor_authorized(scope_id, &signer_kp.actor_id));
+        if !can_shred {
+            return Err(format!(
+                "Actor '{}' lacks authorization to crypto-shred scope '{scope_id}'",
+                signer_kp.actor_id
+            ));
+        }
+
+        let _lock = self.lock_current()?;
+        let now = unix_now_secs();
+        let mut manifest = self
+            .load_verified_keyring()?
+            .ok_or_else(|| "No keyring manifest found".to_string())?;
+        let shredded = manifest.shred_scope(scope_id, &signer_kp.actor_id, reason, now)?;
+        self.save_signed_keyring(&mut manifest, &signer_kp)?;
+
+        let affected_secret_nodes: Vec<NodeId> = self
+            .repo
+            .graph
+            .nodes
+            .values()
+            .filter(|n| {
+                n.secret_metadata.as_ref().is_some_and(|meta| {
+                    meta.scope_id == scope_id
+                        || meta
+                            .encrypted_values
+                            .values()
+                            .any(|env| env.scope_id == scope_id)
+                }) || n
+                    .confidentiality
+                    .as_ref()
+                    .is_some_and(|conf| conf.scope_id == scope_id)
+            })
+            .map(|n| n.id.clone())
+            .collect();
+
+        Ok(ShredScopeReport {
+            shredded,
+            affected_secret_nodes,
+        })
     }
 
     /// Perform a zero-key cryptographic and rotation audit of the keyring and all `NodeKind::Secret` nodes.
