@@ -2218,6 +2218,7 @@ fn proposal_revision_races_and_feedback_authority() {
     assert_eq!(view["currentRevision"], 2);
     assert_eq!(view["events"].as_array().unwrap().len(), 4);
     assert_eq!(view["events"][3]["type"], "proposal.verification");
+    assert!(view["events"][3]["payload"]["cacheHits"].is_u64());
     let denied = signed_call(
         &mut ws,
         "ket_proposal_withdraw",
