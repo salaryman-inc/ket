@@ -526,6 +526,8 @@ impl KetWorkspaceServer {
                 vec![op],
                 Some(&signer_kp),
             )?
+            .landed_patch_id()
+            .map(str::to_owned)
             .ok_or_else(|| "Secret patch did not advance the Frontier".to_string())?;
         self.persist_metadata()?;
         self.persist_checkpoint()?;
@@ -891,6 +893,8 @@ impl KetWorkspaceServer {
                 ops,
                 Some(&signer_kp),
             )?
+            .landed_patch_id()
+            .map(str::to_owned)
             .ok_or_else(|| "Confidentiality patch did not advance the Frontier".to_string())?;
         self.persist_metadata()?;
         self.persist_checkpoint()?;
@@ -1014,6 +1018,8 @@ impl KetWorkspaceServer {
                 vec![GraphOp::AddNode { node: encrypted }],
                 Some(&signer_kp),
             )?
+            .landed_patch_id()
+            .map(str::to_owned)
             .ok_or_else(|| "Confidential node patch did not advance the Frontier".to_string())?;
         self.persist_metadata()?;
         self.persist_checkpoint()?;

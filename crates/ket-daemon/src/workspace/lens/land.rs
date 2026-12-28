@@ -2,14 +2,600 @@ use super::{
     digest, language, merge, reconcile, FrontierId, Hashes, KetWorkspaceServer,
     LensMaterializationMode, LocalLensManifest, NodeKind, SemanticGraph,
 };
-use ket_core::{Assumption, GraphOp, NodeId, SemanticNode};
+use ket_core::{
+    ActorId, ActorType, Assumption, CausalConflict, CausalPatch, ComponentOutcome, GraphOp,
+    NodeId, PatchId, Principal, SemanticNode, SolveReport, StructuralConflict,
+    StructuralConflictKind, SuperpositionNode, VerificationResult, WitnessResult,
+};
 use ket_lang::{
     try_asset_node, try_asset_node_from_file, try_asset_node_with_store, ChunkStore,
     LanguageBindRequest, LanguageRegistry, StorageCodecRegistry, BINARY_INLINE_THRESHOLD,
 };
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
+
+/// Compact summary of one competing variant inside a [`SuperpositionDetail`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SuperpositionVariantSummary {
+    pub patch_id: PatchId,
+    pub author: ActorId,
+    pub intent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_frontier: Option<FrontierId>,
+    pub signature: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub witness_ids: Vec<String>,
+}
+
+/// Structured summary of an active or prospective superposition on a symbol or file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SuperpositionDetail {
+    pub node_id: NodeId,
+    pub module: String,
+    pub name: String,
+    pub symbol: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
+    pub variants: Vec<SuperpositionVariantSummary>,
+}
+
+impl SuperpositionDetail {
+    /// Construct structured superposition details from a core [`SuperpositionNode`].
+    pub fn from_node(node: &SuperpositionNode) -> Self {
+        let symbol = if node.base.module.is_empty() {
+            node.base.name.clone()
+        } else {
+            format!("{}::{}", node.base.module, node.base.name)
+        };
+        let variants = node
+            .variants
+            .iter()
+            .map(|v| SuperpositionVariantSummary {
+                patch_id: v.patch_id.clone(),
+                author: v.author.clone(),
+                intent: v.intent.clone(),
+                base_frontier: v.base_frontier.clone(),
+                signature: v.contract.signature.clone(),
+                witness_ids: v.witnesses.iter().map(|w| w.id.clone()).collect(),
+            })
+            .collect();
+        Self {
+            node_id: node.node_id.clone(),
+            module: node.base.module.clone(),
+            name: node.base.name.clone(),
+            symbol,
+            file_path: node.base.file_path.clone(),
+            variants,
+        }
+    }
+
+    fn cli_target(&self) -> &str {
+        if self.name.is_empty() {
+            &self.node_id
+        } else {
+            &self.name
+        }
+    }
+}
+
+/// Structured summary of a causal assumption conflict.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CausalConflictDetail {
+    pub patch_id: PatchId,
+    pub caused_by_patch_ids: Vec<PatchId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<NodeId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+    pub reason: String,
+    pub old_reality: String,
+    pub new_reality: String,
+    pub assumption: Assumption,
+}
+
+impl CausalConflictDetail {
+    /// Construct structured causal conflict details with resolved symbol name when available.
+    pub fn from_conflict(conflict: &CausalConflict, graph: &SemanticGraph) -> Self {
+        let node_id = match &conflict.assumption {
+            Assumption::Contract { node_id, .. } | Assumption::BehaviorTag { node_id, .. } => {
+                Some(node_id.clone())
+            }
+            Assumption::Query { target, .. } => graph.get_node(target).map(|n| n.id.clone()),
+        };
+        let symbol = node_id
+            .as_deref()
+            .and_then(|id| graph.get_node(id))
+            .map(|n| {
+                if n.module.is_empty() {
+                    n.name.clone()
+                } else {
+                    format!("{}::{}", n.module, n.name)
+                }
+            });
+        Self {
+            patch_id: conflict.patch_id.clone(),
+            caused_by_patch_ids: conflict.caused_by_patch_ids.clone(),
+            node_id,
+            symbol,
+            reason: conflict.reason.clone(),
+            old_reality: conflict.old_reality.clone(),
+            new_reality: conflict.new_reality.clone(),
+            assumption: conflict.assumption.clone(),
+        }
+    }
+}
+
+/// Structured summary of a structural conflict (concurrent rename/move, delete vs modify, etc.).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StructuralConflictDetail {
+    pub kind: StructuralConflictKind,
+    pub node_id: NodeId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+    pub patch_ids: Vec<PatchId>,
+    pub reason: String,
+}
+
+impl StructuralConflictDetail {
+    /// Construct structured structural conflict details with resolved symbol name when available.
+    pub fn from_conflict(conflict: &StructuralConflict, graph: &SemanticGraph) -> Self {
+        let symbol = graph.get_node(&conflict.node_id).map(|n| {
+            if n.module.is_empty() {
+                n.name.clone()
+            } else {
+                format!("{}::{}", n.module, n.name)
+            }
+        });
+        Self {
+            kind: conflict.kind.clone(),
+            node_id: conflict.node_id.clone(),
+            symbol,
+            patch_ids: conflict.patch_ids.clone(),
+            reason: conflict.reason.clone(),
+        }
+    }
+}
+
+/// Structured verification failure diagnostics captured during landing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerificationFailureDetail {
+    pub type_errors: Vec<String>,
+    pub witness_results: Vec<WitnessResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl VerificationFailureDetail {
+    /// Build verification failure details from a failed [`VerificationResult`].
+    pub fn from_result(res: &VerificationResult) -> Self {
+        let detail = res.sandbox.as_ref().and_then(|s| s.detail.clone());
+        Self {
+            type_errors: res.type_errors.clone(),
+            witness_results: res.witness_results.clone(),
+            detail,
+        }
+    }
+
+    /// Render a human-readable summary of type errors, failed witnesses, and sandbox details.
+    pub fn format_lines(&self) -> Vec<String> {
+        let mut errors = self.type_errors.clone();
+        for check in self.witness_results.iter().filter(|w| !w.passed) {
+            errors.push(format!(
+                "{}: {}",
+                check.witness_id,
+                check.error.as_deref().unwrap_or("failed")
+            ));
+        }
+        if errors.is_empty() {
+            if let Some(ref detail) = self.detail {
+                errors.push(detail.clone());
+            }
+        }
+        errors
+    }
+}
+
+/// Typed solver outcome returned by lens patch submission and `/api/lens/land`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum LensPatchOutcome {
+    /// No operations were submitted.
+    NoOp { frontier: FrontierId },
+    /// The patch verified and collapsed cleanly into the Frontier.
+    Landed {
+        #[serde(rename = "patchId")]
+        patch_id: PatchId,
+        frontier: FrontierId,
+    },
+    /// The patch collided with a concurrent edit on the same symbol and formed a superposition.
+    Superposition {
+        #[serde(rename = "patchId")]
+        patch_id: PatchId,
+        frontier: FrontierId,
+        superpositions: Vec<SuperpositionDetail>,
+    },
+    /// The patch's causal assumptions were invalidated by a competing Frontier change.
+    CausalConflict {
+        #[serde(rename = "patchId")]
+        patch_id: PatchId,
+        frontier: FrontierId,
+        #[serde(rename = "causalConflicts")]
+        causal_conflicts: Vec<CausalConflictDetail>,
+    },
+    /// The patch encountered a structural conflict (delete vs modify, concurrent rename/move, etc.).
+    StructuralConflict {
+        #[serde(rename = "patchId")]
+        patch_id: PatchId,
+        frontier: FrontierId,
+        #[serde(rename = "structuralConflicts")]
+        structural_conflicts: Vec<StructuralConflictDetail>,
+    },
+    /// The patch failed typechecking, behavioral witness execution, or sandbox verification.
+    VerificationFailed {
+        #[serde(rename = "patchId")]
+        patch_id: PatchId,
+        frontier: FrontierId,
+        #[serde(rename = "typeErrors")]
+        type_errors: Vec<String>,
+        #[serde(rename = "witnessResults")]
+        witness_results: Vec<WitnessResult>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
+}
+
+impl LensPatchOutcome {
+    /// Classify a [`SolveReport`] for `patch_id` into a typed [`LensPatchOutcome`].
+    pub fn from_solve_report(
+        patch_id: &str,
+        report: &SolveReport,
+        graph: &SemanticGraph,
+    ) -> Self {
+        if report.advanced_patch_ids.iter().any(|id| id == patch_id) {
+            return Self::Landed {
+                patch_id: patch_id.to_owned(),
+                frontier: report.new_frontier.clone(),
+            };
+        }
+        let component = report
+            .components
+            .iter()
+            .find(|c| c.patch_ids.iter().any(|id| id == patch_id));
+        if let Some(comp) = component {
+            if !comp.superpositions.is_empty() || comp.outcome == ComponentOutcome::Superposition {
+                let sups = if comp.superpositions.is_empty() {
+                    &report.active_superpositions
+                } else {
+                    &comp.superpositions
+                };
+                return Self::Superposition {
+                    patch_id: patch_id.to_owned(),
+                    frontier: report.new_frontier.clone(),
+                    superpositions: sups.iter().map(SuperpositionDetail::from_node).collect(),
+                };
+            }
+            if !comp.causal_conflicts.is_empty()
+                || comp.outcome == ComponentOutcome::CausalConflict
+            {
+                let conflicts = if comp.causal_conflicts.is_empty() {
+                    &report.active_causal_conflicts
+                } else {
+                    &comp.causal_conflicts
+                };
+                return Self::CausalConflict {
+                    patch_id: patch_id.to_owned(),
+                    frontier: report.new_frontier.clone(),
+                    causal_conflicts: conflicts
+                        .iter()
+                        .map(|c| CausalConflictDetail::from_conflict(c, graph))
+                        .collect(),
+                };
+            }
+            if !comp.structural_conflicts.is_empty()
+                || comp.outcome == ComponentOutcome::StructuralConflict
+            {
+                return Self::StructuralConflict {
+                    patch_id: patch_id.to_owned(),
+                    frontier: report.new_frontier.clone(),
+                    structural_conflicts: comp
+                        .structural_conflicts
+                        .iter()
+                        .map(|sc| StructuralConflictDetail::from_conflict(sc, graph))
+                        .collect(),
+                };
+            }
+            if comp.outcome == ComponentOutcome::VerificationFailed
+                || comp.verification.as_ref().is_some_and(|v| !v.ok)
+            {
+                let (type_errors, witness_results, detail) =
+                    comp.verification.as_ref().map_or_else(
+                        || {
+                            (
+                                Vec::new(),
+                                Vec::new(),
+                                (!comp.notes.is_empty()).then(|| comp.notes.join("; ")),
+                            )
+                        },
+                        |v| {
+                            let vf = VerificationFailureDetail::from_result(v);
+                            (vf.type_errors, vf.witness_results, vf.detail)
+                        },
+                    );
+                return Self::VerificationFailed {
+                    patch_id: patch_id.to_owned(),
+                    frontier: report.new_frontier.clone(),
+                    type_errors,
+                    witness_results,
+                    detail,
+                };
+            }
+        }
+        if !report.active_superpositions.is_empty() {
+            return Self::Superposition {
+                patch_id: patch_id.to_owned(),
+                frontier: report.new_frontier.clone(),
+                superpositions: report
+                    .active_superpositions
+                    .iter()
+                    .map(SuperpositionDetail::from_node)
+                    .collect(),
+            };
+        }
+        if !report.active_causal_conflicts.is_empty() {
+            return Self::CausalConflict {
+                patch_id: patch_id.to_owned(),
+                frontier: report.new_frontier.clone(),
+                causal_conflicts: report
+                    .active_causal_conflicts
+                    .iter()
+                    .map(|c| CausalConflictDetail::from_conflict(c, graph))
+                    .collect(),
+            };
+        }
+        let detail = component
+            .filter(|c| !c.notes.is_empty())
+            .map(|c| c.notes.join("; "));
+        Self::VerificationFailed {
+            patch_id: patch_id.to_owned(),
+            frontier: report.new_frontier.clone(),
+            type_errors: Vec::new(),
+            witness_results: Vec::new(),
+            detail,
+        }
+    }
+
+    /// Return the landed patch ID if this outcome advanced the Frontier.
+    pub const fn landed_patch_id(&self) -> Option<&str> {
+        match self {
+            Self::Landed { patch_id, .. } => Some(patch_id.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` when this outcome advanced the Frontier.
+    pub const fn is_landed(&self) -> bool {
+        matches!(self, Self::Landed { .. })
+    }
+}
+
+/// Top-level status classification for [`LensLandReport`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LensLandStatus {
+    Landed,
+    Superposition,
+    CausalConflict,
+    StructuralConflict,
+    VerificationFailed,
+}
+
+/// Structured result of landing all local edits from a human/agent lens.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LensLandReport {
+    pub ok: bool,
+    pub status: LensLandStatus,
+    pub partial: bool,
+    pub frontier: FrontierId,
+    pub landed_patches: Vec<PatchId>,
+    pub files: Vec<String>,
+    pub outcomes: Vec<LensPatchOutcome>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub superpositions: Vec<SuperpositionDetail>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub causal_conflicts: Vec<CausalConflictDetail>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub structural_conflicts: Vec<StructuralConflictDetail>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verification_failures: Vec<VerificationFailureDetail>,
+}
+
+fn format_superpositions_human(out: &mut String, superpositions: &[SuperpositionDetail], label: &str) {
+    for sup in superpositions {
+        let loc = sup
+            .file_path
+            .as_deref()
+            .map_or_else(String::new, |p| format!(" in {p}"));
+        let _ = writeln!(out, "{label} on {} ({}){loc}:", sup.symbol, sup.node_id);
+        for (idx, v) in sup.variants.iter().enumerate() {
+            let base = v
+                .base_frontier
+                .as_deref()
+                .map_or_else(String::new, |f| format!(" @ {f}"));
+            let _ = writeln!(
+                out,
+                "  [{}] {} by {}{base}: {}",
+                idx + 1,
+                v.patch_id,
+                v.author,
+                v.intent
+            );
+        }
+        let target = sup.cli_target();
+        let _ = writeln!(out, "  Next:");
+        let _ = writeln!(out, "    ket diff {target}");
+        let _ = writeln!(out, "    ket resolve {target} --from-lens");
+    }
+}
+
+fn format_causal_conflicts_human(
+    out: &mut String,
+    conflicts: &[CausalConflictDetail],
+    label: &str,
+) {
+    for c in conflicts {
+        let subject = c
+            .symbol
+            .as_deref()
+            .or(c.node_id.as_deref())
+            .unwrap_or(&c.patch_id);
+        let caused_by = if c.caused_by_patch_ids.is_empty() {
+            "live frontier".to_string()
+        } else {
+            c.caused_by_patch_ids.join(", ")
+        };
+        let _ = writeln!(out, "{label} on {subject} (caused by [{caused_by}]):");
+        let _ = writeln!(out, "  reason:   {}", c.reason);
+        let _ = writeln!(out, "  expected: {}", c.old_reality);
+        let _ = writeln!(out, "  actual:   {}", c.new_reality);
+        let _ = writeln!(
+            out,
+            "  Next: run `ket sync` to pull updated contracts, update callers, then re-run `ket check` / `ket land`."
+        );
+    }
+}
+
+fn format_structural_conflicts_human(
+    out: &mut String,
+    conflicts: &[StructuralConflictDetail],
+    label: &str,
+) {
+    for sc in conflicts {
+        let subject = sc.symbol.as_deref().unwrap_or(&sc.node_id);
+        let _ = writeln!(
+            out,
+            "{label} ({:?}) on {subject} (patches: [{}]):",
+            sc.kind,
+            sc.patch_ids.join(", ")
+        );
+        let _ = writeln!(out, "  reason: {}", sc.reason);
+        let _ = writeln!(
+            out,
+            "  Next: run `ket sync` to reconcile structural changes, then re-run `ket check` / `ket land`."
+        );
+    }
+}
+
+impl LensLandReport {
+    /// Render actionable, concise human-readable diagnostics for conflicts or verification failures.
+    pub fn format_human(&self) -> String {
+        if self.ok {
+            return format!(
+                "Landed {} patch(es) from {} file(s) -> {}",
+                self.landed_patches.len(),
+                self.files.len(),
+                self.frontier
+            );
+        }
+        let mut out = String::new();
+        if self.partial {
+            let _ = writeln!(
+                out,
+                "Partially landed {} patch(es) ({}) -> {}; unresolved conflict(s) remain:",
+                self.landed_patches.len(),
+                self.landed_patches.join(", "),
+                self.frontier
+            );
+        }
+        format_superpositions_human(&mut out, &self.superpositions, "Superposition");
+        format_causal_conflicts_human(&mut out, &self.causal_conflicts, "Causal conflict");
+        format_structural_conflicts_human(
+            &mut out,
+            &self.structural_conflicts,
+            "Structural conflict",
+        );
+        for vf in &self.verification_failures {
+            let lines = vf.format_lines();
+            if lines.is_empty() {
+                let _ = writeln!(out, "Lens verification failed");
+            } else {
+                let _ = writeln!(out, "Lens verification failed: {}", lines.join("\n"));
+            }
+        }
+        out.trim_end().to_owned()
+    }
+}
+
+/// Structured non-mutating check result combining local verification and live-Frontier dry-solve.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LensCheckReport {
+    pub ok: bool,
+    pub dry_run: bool,
+    pub checked_against_frontier: bool,
+    pub frontier: FrontierId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_base: Option<FrontierId>,
+    pub clean: bool,
+    pub files: Vec<String>,
+    pub verification: VerificationResult,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prospective_superpositions: Vec<SuperpositionDetail>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_superpositions: Vec<SuperpositionDetail>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prospective_causal_conflicts: Vec<CausalConflictDetail>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_causal_conflicts: Vec<CausalConflictDetail>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub structural_conflicts: Vec<StructuralConflictDetail>,
+}
+
+impl LensCheckReport {
+    /// Returns `true` if any active or prospective frontier conflict was detected.
+    pub const fn has_conflicts(&self) -> bool {
+        !self.prospective_superpositions.is_empty()
+            || !self.active_superpositions.is_empty()
+            || !self.prospective_causal_conflicts.is_empty()
+            || !self.active_causal_conflicts.is_empty()
+            || !self.structural_conflicts.is_empty()
+    }
+
+    /// Format detected active and prospective conflicts for human-readable CLI output.
+    pub fn format_conflicts_human(&self) -> String {
+        let mut out = String::new();
+        format_superpositions_human(
+            &mut out,
+            &self.prospective_superpositions,
+            "Prospective superposition",
+        );
+        format_superpositions_human(&mut out, &self.active_superpositions, "Active superposition");
+        format_causal_conflicts_human(
+            &mut out,
+            &self.prospective_causal_conflicts,
+            "Prospective causal conflict",
+        );
+        format_causal_conflicts_human(
+            &mut out,
+            &self.active_causal_conflicts,
+            "Active causal conflict",
+        );
+        format_structural_conflicts_human(
+            &mut out,
+            &self.structural_conflicts,
+            "Prospective structural conflict",
+        );
+        out.trim_end().to_owned()
+    }
+}
 
 #[derive(Default)]
 struct Edit {
@@ -336,7 +922,7 @@ fn plan_lens_path_streaming(
     work_dir: &Path,
     rel: &str,
     exists_on_disk: bool,
-    chunk_store: &ChunkStore,
+    chunk_store: Option<&ChunkStore>,
     codecs: &StorageCodecRegistry,
 ) -> Result<Edit, String> {
     if !exists_on_disk {
@@ -347,7 +933,7 @@ fn plan_lens_path_streaming(
             manifest,
             rel,
             None,
-            Some(chunk_store),
+            chunk_store,
             codecs,
         );
     }
@@ -368,7 +954,7 @@ fn plan_lens_path_streaming(
         let node = try_asset_node_from_file(
             &path,
             rel,
-            Some(chunk_store),
+            chunk_store,
             first.and_then(|n| n.blob_ref.as_ref()),
             codecs,
         )?;
@@ -389,7 +975,7 @@ fn plan_lens_path_streaming(
         manifest,
         rel,
         Some(&bytes),
-        Some(chunk_store),
+        chunk_store,
         codecs,
     )
 }
@@ -713,6 +1299,21 @@ pub fn land_human_lens(
     actor_id: &str,
     intent: &str,
 ) -> Result<(Vec<String>, Vec<String>, FrontierId), String> {
+    let report = land_human_lens_with_daemon(work_dir, server, actor_id, intent, None)?;
+    if report.ok {
+        Ok((report.landed_patches, report.files, report.frontier))
+    } else {
+        Err(report.format_human())
+    }
+}
+
+/// Land local lens edits directly into `server` and return the structured [`LensLandReport`].
+pub fn land_human_lens_detailed(
+    work_dir: &Path,
+    server: &mut KetWorkspaceServer,
+    actor_id: &str,
+    intent: &str,
+) -> Result<LensLandReport, String> {
     land_human_lens_with_daemon(work_dir, server, actor_id, intent, None)
 }
 
@@ -722,7 +1323,7 @@ pub fn land_human_lens_with_daemon(
     actor_id: &str,
     intent: &str,
     daemon: Option<&crate::server::DaemonClient>,
-) -> Result<(Vec<String>, Vec<String>, FrontierId), String> {
+) -> Result<LensLandReport, String> {
     let mut lock = server.lock_current()?;
     let manifest = LocalLensManifest::load(work_dir)?;
     let mut frontier_graphs: BTreeMap<FrontierId, SemanticGraph> = BTreeMap::new();
@@ -757,7 +1358,7 @@ pub fn land_human_lens_with_daemon(
             work_dir,
             &rel,
             file_hash.is_some(),
-            server.object_store.chunk_store(),
+            Some(server.object_store.chunk_store()),
             &codecs,
         )?;
         if !edit.ops.is_empty() {
@@ -792,7 +1393,13 @@ pub fn land_human_lens_with_daemon(
     };
     let mut landed = Vec::new();
     let mut landed_nodes = BTreeSet::new();
-    let mut had_unadvanced = false;
+    let mut outcomes = Vec::new();
+    let mut superpositions_by_node: BTreeMap<NodeId, SuperpositionDetail> = BTreeMap::new();
+    let mut causal_conflicts = Vec::new();
+    let mut structural_conflicts = Vec::new();
+    let mut verification_failures = Vec::new();
+    let mut unresolved_status: Option<LensLandStatus> = None;
+
     for batch in batches {
         let parent = batch
             .base_frontier
@@ -823,19 +1430,62 @@ pub fn land_human_lens_with_daemon(
                 batch.ops,
                 signer.as_ref(),
             );
-            if result.is_ok() {
+            if matches!(
+                &result,
+                Ok(outcome)
+                    if !matches!(
+                        outcome,
+                        LensPatchOutcome::NoOp { .. } | LensPatchOutcome::VerificationFailed { .. }
+                    )
+            ) {
                 server.persist_metadata()?;
                 server.persist_checkpoint()?;
             }
             result
         };
         match result {
-            Ok(Some(id)) => {
-                landed.push(id);
-                landed_nodes.extend(batch_node_ids);
-            }
-            Ok(None) => {
-                had_unadvanced = true;
+            Ok(outcome) => {
+                match &outcome {
+                    LensPatchOutcome::NoOp { .. } => {}
+                    LensPatchOutcome::Landed { patch_id, .. } => {
+                        landed.push(patch_id.clone());
+                        landed_nodes.extend(batch_node_ids);
+                    }
+                    LensPatchOutcome::Superposition { superpositions, .. } => {
+                        unresolved_status.get_or_insert(LensLandStatus::Superposition);
+                        for sup in superpositions {
+                            superpositions_by_node.insert(sup.node_id.clone(), sup.clone());
+                        }
+                    }
+                    LensPatchOutcome::CausalConflict {
+                        causal_conflicts: cc,
+                        ..
+                    } => {
+                        unresolved_status.get_or_insert(LensLandStatus::CausalConflict);
+                        causal_conflicts.extend(cc.iter().cloned());
+                    }
+                    LensPatchOutcome::StructuralConflict {
+                        structural_conflicts: sc,
+                        ..
+                    } => {
+                        unresolved_status.get_or_insert(LensLandStatus::StructuralConflict);
+                        structural_conflicts.extend(sc.iter().cloned());
+                    }
+                    LensPatchOutcome::VerificationFailed {
+                        type_errors,
+                        witness_results,
+                        detail,
+                        ..
+                    } => {
+                        unresolved_status.get_or_insert(LensLandStatus::VerificationFailed);
+                        verification_failures.push(VerificationFailureDetail {
+                            type_errors: type_errors.clone(),
+                            witness_results: witness_results.clone(),
+                            detail: detail.clone(),
+                        });
+                    }
+                }
+                outcomes.push(outcome);
             }
             Err(err) => {
                 if !landed.is_empty() {
@@ -852,8 +1502,10 @@ pub fn land_human_lens_with_daemon(
             }
         }
     }
-    if had_unadvanced {
-        if !landed.is_empty() {
+    let frontier = server.repo.frontier_id();
+    let ok = unresolved_status.is_none();
+    if ok {
+        if !landed.is_empty() || !current || manifest.has_preserved_bases() {
             reconcile_after_land(
                 server,
                 work_dir,
@@ -863,10 +1515,7 @@ pub fn land_human_lens_with_daemon(
                 &landed_nodes,
             )?;
         }
-        return Err("Lens patch did not advance the Frontier".into());
-    }
-    let frontier = server.repo.frontier_id();
-    if !landed.is_empty() || !current || manifest.has_preserved_bases() {
+    } else if !landed.is_empty() {
         reconcile_after_land(
             server,
             work_dir,
@@ -876,5 +1525,232 @@ pub fn land_human_lens_with_daemon(
             &landed_nodes,
         )?;
     }
-    Ok((landed, processed, frontier))
+    Ok(LensLandReport {
+        ok,
+        status: unresolved_status.unwrap_or(LensLandStatus::Landed),
+        partial: !ok && !landed.is_empty(),
+        frontier,
+        landed_patches: landed,
+        files: processed,
+        outcomes,
+        superpositions: superpositions_by_node.into_values().collect(),
+        causal_conflicts,
+        structural_conflicts,
+        verification_failures,
+    })
+}
+
+/// Bind local lens edits (respecting preserved per-symbol base frontiers) and run a
+/// non-mutating `KetRepo` dry-solve plus local verification without modifying `.ket/`.
+pub fn dry_check_human_lens(
+    work_dir: &Path,
+    server: &KetWorkspaceServer,
+    actor_id: Option<&str>,
+    against_frontier: bool,
+) -> Result<LensCheckReport, String> {
+    let manifest_path = work_dir.join(".ket-lens/manifest.json");
+    let has_manifest = manifest_path.try_exists().map_err(|e| e.to_string())?;
+    let verification = server.check_dir_readonly(work_dir)?;
+    let frontier = server.repo.frontier_id();
+    if !against_frontier || !has_manifest {
+        let active_superpositions: Vec<SuperpositionDetail> = if against_frontier {
+            server
+                .repo
+                .active_superpositions
+                .iter()
+                .map(SuperpositionDetail::from_node)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let active_causal_conflicts: Vec<CausalConflictDetail> = if against_frontier {
+            server
+                .repo
+                .active_causal_conflicts
+                .iter()
+                .map(|c| CausalConflictDetail::from_conflict(c, &server.repo.graph))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let ok = verification.ok
+            && active_superpositions.is_empty()
+            && active_causal_conflicts.is_empty();
+        return Ok(LensCheckReport {
+            ok,
+            dry_run: true,
+            checked_against_frontier: against_frontier,
+            frontier,
+            working_base: None,
+            clean: true,
+            files: Vec::new(),
+            verification,
+            prospective_superpositions: Vec::new(),
+            active_superpositions,
+            prospective_causal_conflicts: Vec::new(),
+            active_causal_conflicts,
+            structural_conflicts: Vec::new(),
+        });
+    }
+
+    let manifest = LocalLensManifest::load(work_dir)?;
+    let working_base = Some(manifest.base_frontier.clone());
+    let mut frontier_graphs: BTreeMap<FrontierId, SemanticGraph> = BTreeMap::new();
+    for fid in manifest.referenced_base_frontiers() {
+        if let Some(graph) = server.load_frontier_snapshot_readonly(&fid)? {
+            frontier_graphs.insert(fid, graph);
+        }
+    }
+    let mut planning_graph = frontier_graphs
+        .get(&manifest.base_frontier)
+        .cloned()
+        .unwrap_or_else(|| server.repo.graph.clone());
+    for (node_id, pb) in &manifest.preserved_node_bases {
+        if let Some(pb_node) = frontier_graphs
+            .get(&pb.base_frontier)
+            .and_then(|g| g.get_node(node_id))
+        {
+            planning_graph.upsert_node(pb_node.clone());
+        }
+    }
+    let codecs = StorageCodecRegistry::default();
+    let mut edits = Vec::new();
+    let mut processed = Vec::new();
+    for (rel, file_hash) in manifest.changed_paths(work_dir)? {
+        let edit = plan_lens_path_streaming(
+            &server.registry,
+            &planning_graph,
+            &server.repo.graph,
+            &manifest,
+            work_dir,
+            &rel,
+            file_hash.is_some(),
+            None,
+            &codecs,
+        )?;
+        if !edit.ops.is_empty() {
+            processed.push(rel);
+            edits.push(edit);
+        }
+    }
+    detect_moves(&mut edits, &planning_graph);
+    let batches = build_planned_batches(
+        edits,
+        &manifest,
+        &frontier_graphs,
+        &server.repo.graph,
+        !server.tests.runners.is_empty(),
+    );
+    let active_superpositions: Vec<SuperpositionDetail> = server
+        .repo
+        .active_superpositions
+        .iter()
+        .map(SuperpositionDetail::from_node)
+        .collect();
+    let active_causal_conflicts: Vec<CausalConflictDetail> = server
+        .repo
+        .active_causal_conflicts
+        .iter()
+        .map(|c| CausalConflictDetail::from_conflict(c, &server.repo.graph))
+        .collect();
+    let existing_sup_nodes: BTreeSet<NodeId> = active_superpositions
+        .iter()
+        .map(|s| s.node_id.clone())
+        .collect();
+
+    let mut dry_repo = server.repo.clone();
+    for (fid, g) in frontier_graphs {
+        dry_repo.frontier_snapshots.entry(fid).or_insert(g);
+    }
+
+    let dry_actor = actor_id.unwrap_or("local-lens");
+    let mut prospective_sups: BTreeMap<NodeId, SuperpositionDetail> = BTreeMap::new();
+    let mut prospective_causal: Vec<CausalConflictDetail> = Vec::new();
+    let mut structural: Vec<StructuralConflictDetail> = Vec::new();
+
+    for (idx, batch) in batches.into_iter().enumerate() {
+        let parent = batch
+            .base_frontier
+            .unwrap_or_else(|| dry_repo.frontier_id());
+        let dry_patch_id = format!("__ket_check_dry_run_{}__", idx + 1);
+        let parents = dry_repo.tip_patch_ids_at(&parent);
+        let dry_patch = CausalPatch {
+            id: dry_patch_id.clone(),
+            author: dry_actor.to_owned(),
+            intent: "Local lens dry-run check".to_owned(),
+            goal_id: None,
+            base_frontier: parent,
+            parents,
+            assumes: batch.assumes,
+            mutates: batch.ops,
+            witnesses: vec![],
+            principal: Some(Principal {
+                actor_id: dry_actor.to_owned(),
+                actor_type: ActorType::Human,
+                delegated_by: "ket-operator".to_owned(),
+                session_id: None,
+            }),
+            signature: None,
+            read_deps: vec![],
+            removed_witnesses: vec![],
+            co_signed: false,
+            authorization: None,
+        };
+        dry_repo.submit_patch(dry_patch);
+        let report = dry_repo.solve(None);
+        match LensPatchOutcome::from_solve_report(&dry_patch_id, &report, &dry_repo.graph) {
+            LensPatchOutcome::Superposition { superpositions, .. } => {
+                for sup in superpositions {
+                    if !existing_sup_nodes.contains(&sup.node_id)
+                        || sup.variants.iter().any(|v| v.patch_id == dry_patch_id)
+                    {
+                        prospective_sups.insert(sup.node_id.clone(), sup);
+                    }
+                }
+            }
+            LensPatchOutcome::CausalConflict {
+                causal_conflicts, ..
+            } => {
+                for cc in causal_conflicts {
+                    if cc.patch_id == dry_patch_id {
+                        prospective_causal.push(cc);
+                    }
+                }
+            }
+            LensPatchOutcome::StructuralConflict {
+                structural_conflicts,
+                ..
+            } => {
+                structural.extend(structural_conflicts);
+            }
+            LensPatchOutcome::Landed { .. }
+            | LensPatchOutcome::NoOp { .. }
+            | LensPatchOutcome::VerificationFailed { .. } => {}
+        }
+    }
+
+    let prospective_superpositions: Vec<SuperpositionDetail> =
+        prospective_sups.into_values().collect();
+    let ok = verification.ok
+        && prospective_superpositions.is_empty()
+        && active_superpositions.is_empty()
+        && prospective_causal.is_empty()
+        && active_causal_conflicts.is_empty()
+        && structural.is_empty();
+
+    Ok(LensCheckReport {
+        ok,
+        dry_run: true,
+        checked_against_frontier: true,
+        frontier,
+        working_base,
+        clean: processed.is_empty(),
+        files: processed,
+        verification,
+        prospective_superpositions,
+        active_superpositions,
+        prospective_causal_conflicts: prospective_causal,
+        active_causal_conflicts,
+        structural_conflicts: structural,
+    })
 }

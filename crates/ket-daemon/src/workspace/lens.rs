@@ -13,7 +13,12 @@ use std::path::Path;
 mod land;
 mod merge;
 
-pub use land::{land_human_lens, land_human_lens_with_daemon};
+pub use land::{
+    dry_check_human_lens, land_human_lens, land_human_lens_detailed, land_human_lens_with_daemon,
+    CausalConflictDetail, LensCheckReport, LensLandReport, LensLandStatus, LensPatchOutcome,
+    StructuralConflictDetail, SuperpositionDetail, SuperpositionVariantSummary,
+    VerificationFailureDetail,
+};
 
 type Hashes = BTreeMap<String, String>;
 type Files = BTreeMap<String, Vec<u8>>;
@@ -736,6 +741,69 @@ pub fn sync_human_lens_with_mode(
         &Hashes::new(),
         &BTreeSet::new(),
         mode,
+    )
+}
+
+/// Refresh `.ket-lens/manifest.json` after resolving a superposition on `resolved_node_id`,
+/// clearing its preserved base state while retaining any unrelated dirty local edits.
+pub fn refresh_lens_after_resolve(
+    registry: &LanguageRegistry,
+    graph: &SemanticGraph,
+    work_dir: &Path,
+    frontier: &str,
+    resolved_node_id: &str,
+) -> Result<(Vec<String>, Vec<String>), String> {
+    let old = LocalLensManifest::load(work_dir)?;
+    let mode = if old.lazy_assets.is_empty() {
+        LensMaterializationMode::Eager
+    } else {
+        let mut hydrate_paths = BTreeSet::new();
+        for rel in old.file_hashes.keys() {
+            if !old.lazy_assets.contains_key(rel) {
+                hydrate_paths.insert(rel.clone());
+            }
+        }
+        LensMaterializationMode::Selective {
+            hydrate_node_ids: BTreeSet::new(),
+            hydrate_paths,
+        }
+    };
+    let mut landed_nodes = BTreeSet::new();
+    landed_nodes.insert(resolved_node_id.to_owned());
+    let mut accepted = Hashes::new();
+    let target_rel = graph
+        .get_node(resolved_node_id)
+        .and_then(|n| n.file_path.as_deref())
+        .or_else(|| {
+            old.preserved_node_bases
+                .get(resolved_node_id)
+                .and_then(|pb| pb.file_path.as_deref())
+        })
+        .or_else(|| {
+            old.base_file_nodes
+                .iter()
+                .find_map(|(rel, nodes)| nodes.contains_key(resolved_node_id).then_some(rel.as_str()))
+        });
+    if let Some(rel) = target_rel {
+        let other_preserved = old
+            .preserved_node_bases
+            .iter()
+            .any(|(nid, pb)| nid != resolved_node_id && pb.file_path.as_deref() == Some(rel));
+        if !other_preserved {
+            if let Some(hash) = file_sha512_streaming(work_dir, rel)? {
+                accepted.insert(rel.to_owned(), hash);
+            }
+        }
+    }
+    reconcile(
+        registry,
+        graph,
+        work_dir,
+        frontier,
+        &old,
+        &accepted,
+        &landed_nodes,
+        &mode,
     )
 }
 

@@ -414,8 +414,32 @@ fn resolve_agent_conflict_across_processes_with_enrolled_human() {
     );
     let diff = ket(&sub, &["diff", "tax"]);
     assert!(
-        diff.contains("return 5") && diff.contains("return 8") && diff.contains(" | "),
+        diff.contains("### Base")
+            && diff.contains("### Variant 1")
+            && diff.contains("### Variant 2")
+            && diff.contains("return 5")
+            && diff.contains("return 8")
+            && diff.contains("Witness Status:")
+            && diff.contains("ket resolve tax --from-lens"),
         "{diff}"
+    );
+    let side_by_side = ket(&sub, &["diff", "tax", "--format", "side-by-side"]);
+    assert!(
+        side_by_side.contains("return 5")
+            && side_by_side.contains("return 8")
+            && side_by_side.contains(" | "),
+        "{side_by_side}"
+    );
+    let diff_json: serde_json::Value =
+        serde_json::from_str(&ket(&sub, &["diff", "tax", "--format", "json"])).unwrap();
+    assert_eq!(diff_json["superpositions"].as_array().unwrap().len(), 1);
+    assert_eq!(diff_json["superpositions"][0]["name"], "tax");
+    assert_eq!(
+        diff_json["superpositions"][0]["variants"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
     );
     fails(&sub, &["resolve", "tax", "--take", "0"]);
     let answer = tempfile::NamedTempFile::new().unwrap();
@@ -807,7 +831,14 @@ fn watch_sync_subscribes_to_daemon_sse_preserves_dirty_bases_and_falls_back_to_p
             "agent B concurrent foo edit",
         ],
     );
-    assert!(land_err.contains("did not advance"), "{land_err}");
+    assert!(
+        land_err.contains("Superposition")
+            && land_err.contains("m::foo")
+            && land_err.contains("ket diff foo")
+            && land_err.contains("ket resolve foo --from-lens"),
+        "{land_err}"
+    );
+    assert!(!land_err.contains("did not advance"), "{land_err}");
     {
         let ws = server(&root);
         assert_eq!(ws.repo.frontier_id(), "F1");
@@ -886,4 +917,439 @@ fn watch_sync_subscribes_to_daemon_sse_preserves_dirty_bases_and_falls_back_to_p
             .map(|p| p.base_frontier.as_str()),
         Some("F0")
     );
+}
+
+fn snapshot_ket_dir(ket_dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    fn walk(root: &Path, dir: &Path, out: &mut std::collections::BTreeMap<PathBuf, Vec<u8>>) {
+        let Ok(rd) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                walk(root, &p, out);
+            } else if p.is_file() {
+                let rel = p.strip_prefix(root).unwrap().to_path_buf();
+                if rel == Path::new("lock") {
+                    continue;
+                }
+                out.insert(rel, fs::read(&p).unwrap());
+            }
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    walk(ket_dir, ket_dir, &mut out);
+    out
+}
+
+#[test]
+fn cli_full_conflict_loop_check_land_diff_and_resolve_from_lens_direct_and_daemon() {
+    use ket_daemon::{open_human_lens, KetHttpDaemon, LocalLensManifest};
+    use std::sync::{Arc, Mutex};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("project");
+    fs::create_dir_all(&root).unwrap();
+    let initial = "def foo(x):\n    return x + 1\n\ndef bar():\n    return 2\n";
+    fs::write(root.join("m.py"), initial).unwrap();
+    ket(&root, &["init", "--actor", "alice"]);
+
+    let lens_a = tempfile::tempdir().unwrap();
+    let lens_b = tempfile::tempdir().unwrap();
+    {
+        let ws = server(&root);
+        open_human_lens(&ws.registry, &ws.repo.graph, lens_a.path(), &ws.repo.frontier_id())
+            .unwrap();
+        open_human_lens(&ws.registry, &ws.repo.graph, lens_b.path(), &ws.repo.frontier_id())
+            .unwrap();
+    }
+
+    fs::write(
+        lens_a.path().join("m.py"),
+        initial
+            .replace("return x + 1", "return x + 10")
+            .replace("return 2", "return 22"),
+    )
+    .unwrap();
+    let land_a_json: serde_json::Value = serde_json::from_str(&ket(
+        &root,
+        &[
+            "land",
+            lens_a.path().to_str().unwrap(),
+            "--src",
+            root.to_str().unwrap(),
+            "-m",
+            "agent A updates foo and bar",
+            "--json",
+        ],
+    ))
+    .unwrap();
+    assert_eq!(land_a_json["ok"], true, "{land_a_json}");
+    assert_eq!(land_a_json["status"], "landed");
+    assert_eq!(land_a_json["frontier"], "F1");
+
+    fs::write(
+        lens_b.path().join("m.py"),
+        initial.replace("return x + 1", "return x + 20"),
+    )
+    .unwrap();
+    ket(
+        &root,
+        &[
+            "sync",
+            root.to_str().unwrap(),
+            lens_b.path().to_str().unwrap(),
+        ],
+    );
+
+    let ket_before_check = snapshot_ket_dir(&root.join(".ket"));
+    let manifest_before_check = fs::read(lens_b.path().join(".ket-lens/manifest.json")).unwrap();
+
+    let check_out = invoke(
+        &root,
+        &[
+            "check",
+            lens_b.path().to_str().unwrap(),
+            "--src",
+            root.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert!(!check_out.status.success(), "{check_out:?}");
+    let check_json: serde_json::Value =
+        serde_json::from_slice(&check_out.stdout).expect("valid ket check --json");
+    assert_eq!(check_json["ok"], false, "{check_json}");
+    assert_eq!(check_json["dryRun"], true);
+    assert_eq!(check_json["checkedAgainstFrontier"], true);
+    assert_eq!(
+        check_json["prospectiveSuperpositions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "{check_json}"
+    );
+    assert_eq!(check_json["prospectiveSuperpositions"][0]["symbol"], "m::foo");
+    assert_eq!(
+        snapshot_ket_dir(&root.join(".ket")),
+        ket_before_check,
+        "ket check must not mutate .ket/"
+    );
+    assert_eq!(
+        fs::read(lens_b.path().join(".ket-lens/manifest.json")).unwrap(),
+        manifest_before_check,
+        "ket check must not mutate .ket-lens/manifest.json"
+    );
+
+    ket(
+        &root,
+        &[
+            "check",
+            lens_b.path().to_str().unwrap(),
+            "--src",
+            root.to_str().unwrap(),
+            "--no-against-frontier",
+        ],
+    );
+    assert_eq!(snapshot_ket_dir(&root.join(".ket")), ket_before_check);
+
+    let land_b_out = invoke(
+        &root,
+        &[
+            "land",
+            lens_b.path().to_str().unwrap(),
+            "--src",
+            root.to_str().unwrap(),
+            "-m",
+            "agent B concurrent foo",
+            "--json",
+        ],
+    );
+    assert!(!land_b_out.status.success(), "{land_b_out:?}");
+    let second_land_json: serde_json::Value =
+        serde_json::from_slice(&land_b_out.stdout).expect("valid ket land --json");
+    assert_eq!(second_land_json["ok"], false, "{second_land_json}");
+    assert_eq!(second_land_json["status"], "superposition");
+    assert_eq!(second_land_json["superpositions"][0]["symbol"], "m::foo");
+    assert_eq!(
+        second_land_json["superpositions"][0]["variants"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    let status_json: serde_json::Value =
+        serde_json::from_str(&ket(&root, &["status", "--json"])).unwrap();
+    assert_eq!(status_json["clean"], false, "{status_json}");
+    assert_eq!(status_json["superpositions"].as_array().unwrap().len(), 1);
+    assert_eq!(status_json["superpositions"][0]["symbol"], "m::foo");
+
+    let diff_stacked = ket(&root, &["diff", "foo"]);
+    assert!(
+        diff_stacked.contains("### Base")
+            && diff_stacked.contains("return x + 1")
+            && diff_stacked.contains("### Variant 1")
+            && diff_stacked.contains("return x + 10")
+            && diff_stacked.contains("### Variant 2")
+            && diff_stacked.contains("return x + 20")
+            && diff_stacked.contains("agent A updates foo and bar")
+            && diff_stacked.contains("agent B concurrent foo"),
+        "{diff_stacked}"
+    );
+
+    let dup_file = tempfile::NamedTempFile::new().unwrap();
+    fs::write(
+        dup_file.path(),
+        "def foo(x):\n    return x + 1\n\ndef foo(x):\n    return x + 2\n",
+    )
+    .unwrap();
+    assert!(fails(
+        &root,
+        &["resolve", "foo", "--from-file", dup_file.path().to_str().unwrap()]
+    )
+    .contains("Ambiguous"));
+
+    let missing_file = tempfile::NamedTempFile::new().unwrap();
+    fs::write(missing_file.path(), "def bar():\n    return 22\n").unwrap();
+    assert!(fails(
+        &root,
+        &[
+            "resolve",
+            "foo",
+            "--from-file",
+            missing_file.path().to_str().unwrap()
+        ]
+    )
+    .contains("was not found"));
+
+    let unified_source = fs::read_to_string(lens_b.path().join("m.py"))
+        .unwrap()
+        .replace("return x + 20", "return x + 30");
+    fs::write(lens_b.path().join("m.py"), &unified_source).unwrap();
+
+    let shared = Arc::new(Mutex::new(server(&root)));
+    let mut daemon = KetHttpDaemon::start(shared, 0).unwrap();
+
+    let resolved_out = Command::new(env!("CARGO_BIN_EXE_ket"))
+        .current_dir(lens_b.path())
+        .env("KET_HOME", key_home(&root))
+        .env_remove("KET_SIGNING_KEY")
+        .args([
+            "resolve",
+            "foo",
+            "--from-lens",
+            "--src",
+            root.to_str().unwrap(),
+            "-m",
+            "unify foo from lens",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(resolved_out.status.success(), "{resolved_out:?}");
+    let resolved_json: serde_json::Value = serde_json::from_slice(&resolved_out.stdout).unwrap();
+    assert_eq!(resolved_json["ok"], true, "{resolved_json}");
+    assert_eq!(resolved_json["remainingSuperpositions"], 0);
+    assert_eq!(resolved_json["lensRefreshed"], true);
+    assert_eq!(resolved_json["frontier"], "F2");
+
+    daemon.stop();
+
+    let ws_after = server(&root);
+    assert_eq!(ws_after.repo.frontier_id(), "F2");
+    assert!(ws_after.repo.active_superpositions.is_empty());
+    assert!(ws_after.repo.graph.find_by_name("foo")[0]
+        .body
+        .contains("return x + 30"));
+    assert!(ws_after.repo.graph.find_by_name("bar")[0]
+        .body
+        .contains("return 22"));
+    assert!(ws_after.log.verify_integrity(Some(&ws_after.keys)).ok);
+
+    let m_after = LocalLensManifest::load(lens_b.path()).unwrap();
+    assert_eq!(m_after.base_frontier, "F2");
+    assert!(
+        m_after.preserved_node_bases.is_empty(),
+        "preserved base for resolved symbol must be cleared: {:?}",
+        m_after.preserved_node_bases
+    );
+
+    let clean_status: serde_json::Value =
+        serde_json::from_str(&ket(&root, &["status", "--json"])).unwrap();
+    assert_eq!(clean_status["superpositions"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn cli_check_and_land_report_causal_conflicts_without_mutating_store() {
+    use ket_daemon::open_human_lens;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("project");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("a.py"), "def price():\n    return 1\n").unwrap();
+    fs::write(root.join("b.py"), "def tax():\n    return 2\n").unwrap();
+    ket(&root, &["init", "--actor", "alice"]);
+
+    let lens_a = tempfile::tempdir().unwrap();
+    let lens_b = tempfile::tempdir().unwrap();
+    {
+        let ws = server(&root);
+        open_human_lens(&ws.registry, &ws.repo.graph, lens_a.path(), &ws.repo.frontier_id())
+            .unwrap();
+        open_human_lens(&ws.registry, &ws.repo.graph, lens_b.path(), &ws.repo.frontier_id())
+            .unwrap();
+    }
+
+    fs::write(lens_a.path().join("b.py"), "def tax(rate):\n    return rate\n").unwrap();
+    ket(
+        &root,
+        &[
+            "land",
+            lens_a.path().to_str().unwrap(),
+            "--src",
+            root.to_str().unwrap(),
+            "-m",
+            "change tax signature",
+        ],
+    );
+
+    fs::write(lens_b.path().join("a.py"), "def price():\n    return tax()\n").unwrap();
+    let ket_before = snapshot_ket_dir(&root.join(".ket"));
+
+    let check_out = invoke(
+        &root,
+        &[
+            "check",
+            lens_b.path().to_str().unwrap(),
+            "--src",
+            root.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert!(!check_out.status.success(), "{check_out:?}");
+    let check_json: serde_json::Value = serde_json::from_slice(&check_out.stdout).unwrap();
+    assert_eq!(check_json["ok"], false, "{check_json}");
+    assert_eq!(
+        check_json["prospectiveCausalConflicts"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "{check_json}"
+    );
+    assert_eq!(snapshot_ket_dir(&root.join(".ket")), ket_before);
+
+    let land_err = fails(
+        &root,
+        &[
+            "land",
+            lens_b.path().to_str().unwrap(),
+            "--src",
+            root.to_str().unwrap(),
+            "-m",
+            "call old tax",
+        ],
+    );
+    assert!(
+        land_err.contains("Causal conflict") && land_err.contains("ket sync"),
+        "{land_err}"
+    );
+    assert!(!land_err.contains("did not advance"), "{land_err}");
+}
+
+#[test]
+fn resolve_from_lens_enforces_both_competing_variants_witnesses() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("project");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(
+        root.join("m.py"),
+        "def calc(x):\n    return x\n\ndef helper():\n    return 1\n",
+    )
+    .unwrap();
+    ket(&root, &["init", "--actor", "alice"]);
+
+    let mut ws = server(&root);
+    let calc_id = ws.repo.graph.find_by_name("calc")[0].id.clone();
+    let kp_a = ket_crypto::ActorKeyPair::generate("agent-a").unwrap();
+    let kp_b = ket_crypto::ActorKeyPair::generate("agent-b").unwrap();
+    ws.register_public_key_agent(
+        "agent-a",
+        &kp_a.public_key_b64,
+        ket_crypto::CapabilityPolicy::default(),
+    );
+    ws.register_public_key_agent(
+        "agent-b",
+        &kp_b.public_key_b64,
+        ket_crypto::CapabilityPolicy::default(),
+    );
+
+    let res_a = signed_tool(
+        &mut ws,
+        "ket_land",
+        json!({
+            "actorId": "agent-a",
+            "symbol": "calc",
+            "baseFrontier": "F0",
+            "intent": "floor at 10",
+            "code": "def calc(x):\n    return max(x, 10)\n",
+            "witnesses": [{
+                "id": "w_min_10",
+                "description": "calc(1) >= 10",
+                "targetNodes": [calc_id],
+                "code": "assert calc(1) >= 10"
+            }]
+        }),
+        &kp_a,
+    )
+    .unwrap();
+    assert_eq!(res_a["status"], "collapsed", "{res_a}");
+
+    let res_b = signed_tool(
+        &mut ws,
+        "ket_land",
+        json!({
+            "actorId": "agent-b",
+            "symbol": "calc",
+            "baseFrontier": "F0",
+            "intent": "cap at 100",
+            "code": "def calc(x):\n    return min(x, 100)\n",
+            "witnesses": [{
+                "id": "w_max_100",
+                "description": "calc(500) <= 100",
+                "targetNodes": [calc_id],
+                "code": "assert calc(500) <= 100"
+            }]
+        }),
+        &kp_b,
+    )
+    .unwrap();
+    assert_eq!(res_b["status"], "superposition", "{res_b}");
+    ws.persist_all().unwrap();
+    drop(ws);
+
+    fs::write(
+        root.join("m.py"),
+        "def calc(x):\n    return min(x, 100)\n\ndef helper():\n    return 1\n",
+    )
+    .unwrap();
+    let fail_err = fails(&root, &["resolve", "calc", "--from-lens"]);
+    assert!(
+        fail_err.contains("w_min_10") || fail_err.contains("verification"),
+        "{fail_err}"
+    );
+
+    fs::write(
+        root.join("m.py"),
+        "def calc(x):\n    return min(max(x, 10), 100)\n\ndef helper():\n    return 1\n",
+    )
+    .unwrap();
+    let ok_out = ket(&root, &["resolve", "calc", "--from-lens"]);
+    assert!(ok_out.contains("Resolved with"), "{ok_out}");
+    let ws_after = server(&root);
+    assert!(ws_after.repo.active_superpositions.is_empty());
+    assert!(ws_after.repo.graph.find_by_name("calc")[0]
+        .body
+        .contains("min(max(x, 10), 100)"));
 }

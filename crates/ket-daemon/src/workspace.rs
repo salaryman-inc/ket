@@ -2923,6 +2923,50 @@ impl KetWorkspaceServer {
         Ok(self.verify_graph(&candidate, &witnesses))
     }
 
+    /// Typecheck and verify `dir` without writing chunks or cache entries into `.ket/`.
+    pub fn check_dir_readonly(&self, dir: &Path) -> Result<VerificationResult, String> {
+        let codecs = StorageCodecRegistry::default();
+        let project = self
+            .registry
+            .ingest_polyglot_repo_with_store(dir, None, &codecs)?;
+        let candidate = crate::git::align(&self.repo.graph, &project.graph, &BTreeSet::new())
+            .with_project_root(dir)
+            .with_store_root(&self.store_root);
+        let changed = self.repo.graph.diff_node_ids(&candidate);
+        let witnesses: Vec<_> = self
+            .repo
+            .select_affected_witnesses(&candidate, &changed)
+            .witnesses
+            .into_iter()
+            .cloned()
+            .collect();
+        if !witnesses.is_empty() {
+            let audit = self.log.verify_integrity(Some(&self.keys));
+            if !audit.ok {
+                return Err(audit.errors.join(", "));
+            }
+        }
+        let redaction = self.redaction_snapshot();
+        Ok(Checks {
+            registry: &self.registry,
+            warm: &self.warm_verifiers,
+            cache: &self.verification_cache,
+            verified_clean_roots: &self.verified_clean_roots,
+            scope: "repo",
+            custom: self.custom_verifier.as_ref(),
+            custom_fp: &self.custom_verifier_fingerprint,
+            tests: &self.tests,
+            policies: &self.policies,
+            pending_certs: &self.pending_certs,
+            override_allow_network: None,
+            unsafe_unsandboxed: self.unsafe_unsandboxed_witnesses,
+            bypass_cache: true,
+            injected_secrets: None,
+            redaction: Some(&redaction),
+        }
+        .verify(&self.repo, &candidate, &witnesses, &[]))
+    }
+
     pub fn verify_graph(&self, graph: &SemanticGraph, witnesses: &[Witness]) -> VerificationResult {
         let redaction = self.redaction_snapshot();
         Checks {
@@ -3479,9 +3523,34 @@ impl KetWorkspaceServer {
         mutates: Vec<GraphOp>,
         local_signer: Option<&ActorKeyPair>,
     ) -> Result<Option<String>, String> {
-        self.mutate(false, |ws| {
+        let outcome = self.mutate(false, |ws| {
             ws.land_ops_locked(actor_id, intent, base_frontier, assumes, mutates, local_signer)
-        })
+        })?;
+        match outcome {
+            LensPatchOutcome::Landed { patch_id, .. } => Ok(Some(patch_id)),
+            LensPatchOutcome::VerificationFailed {
+                type_errors,
+                witness_results,
+                detail,
+                ..
+            } => {
+                let vf = VerificationFailureDetail {
+                    type_errors,
+                    witness_results,
+                    detail,
+                };
+                let lines = vf.format_lines();
+                if lines.is_empty() {
+                    Ok(None)
+                } else {
+                    Err(format!("Lens verification failed: {}", lines.join("\n")))
+                }
+            }
+            LensPatchOutcome::NoOp { .. }
+            | LensPatchOutcome::Superposition { .. }
+            | LensPatchOutcome::CausalConflict { .. }
+            | LensPatchOutcome::StructuralConflict { .. } => Ok(None),
+        }
     }
 
     pub(crate) fn land_ops_locked(
@@ -3492,9 +3561,11 @@ impl KetWorkspaceServer {
         assumes: Vec<Assumption>,
         mutates: Vec<GraphOp>,
         local_signer: Option<&ActorKeyPair>,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<LensPatchOutcome, String> {
         if mutates.is_empty() {
-            return Ok(None);
+            return Ok(LensPatchOutcome::NoOp {
+                frontier: self.repo.frontier_id(),
+            });
         }
         let mut patch = self.lens_patch(actor_id, intent, base_frontier, assumes, mutates)?;
         let signer = local_signer.or_else(|| self.keys.get(actor_id))
@@ -3755,7 +3826,10 @@ impl KetWorkspaceServer {
     /// Rebuild all server-controlled fields, including the next patch ID and
     /// parents, before verifying a locally signed lens edit. Reject stale IDs
     /// and re-derive semantic effect edges server-side before authorization.
-    pub(crate) fn land_signed_lens(&mut self, patch: CausalPatch) -> Result<Option<String>, String> {
+    pub(crate) fn land_signed_lens(
+        &mut self,
+        patch: CausalPatch,
+    ) -> Result<LensPatchOutcome, String> {
         self.mutate(true, |ws| {
             if patch.mutates.is_empty() {
                 return Err("Expected a signed lens edit from an authorized principal".into());
@@ -3784,7 +3858,7 @@ impl KetWorkspaceServer {
         })
     }
 
-    fn submit_lens_patch(&mut self, patch: CausalPatch) -> Result<Option<String>, String> {
+    fn submit_lens_patch(&mut self, patch: CausalPatch) -> Result<LensPatchOutcome, String> {
         let actor_id = &patch.author;
         let (key, eff) = self
             .resolve_actor_authority(actor_id, &Value::Null)
@@ -3823,43 +3897,26 @@ impl KetWorkspaceServer {
             return Err(format!("Security policy rejected lens patch: {decision:?}"));
         }
 
+        let repo_before = self.repo.clone();
+        let counter_before = self.patch_counter;
+        let had_env_patch = self.envs.patch_catalog.contains_key(&patch_id);
         self.patch_counter += 1;
         self.envs.record_patch(patch.clone());
         self.repo.submit_patch(patch);
         let (report, _) = self.solve_and_commit_repo("dev", Some(patch_id.as_str()), Some("dev"))?;
-        let landed = report.advanced_patch_ids.contains(&patch_id);
-        if landed {
-            return Ok(Some(patch_id));
-        }
-        if let Some(failure) = report
-            .components
-            .iter()
-            .find(|component| component.patch_ids.contains(&patch_id))
-            .and_then(|component| component.verification.as_ref())
-            .filter(|result| !result.ok)
-        {
-            let mut errors = failure.type_errors.clone();
-            for check in failure.witness_results.iter().filter(|check| !check.passed) {
-                errors.push(format!(
-                    "{}: {}",
-                    check.witness_id,
-                    check.error.as_deref().unwrap_or("failed")
-                ));
+        let outcome = LensPatchOutcome::from_solve_report(&patch_id, &report, &self.repo.graph);
+        if matches!(outcome, LensPatchOutcome::VerificationFailed { .. }) {
+            if !had_env_patch {
+                self.envs.patch_catalog.remove(&patch_id);
             }
-            if errors.is_empty() {
-                if let Some(detail) = failure
-                    .sandbox
-                    .as_ref()
-                    .and_then(|s| s.detail.as_deref())
-                {
-                    errors.push(detail.to_string());
-                }
-            }
-            if !errors.is_empty() {
-                return Err(format!("Lens verification failed: {}", errors.join("\n")));
+            if report.advanced_patch_ids.is_empty() {
+                self.repo = repo_before;
+                self.patch_counter = counter_before;
+            } else {
+                self.repo.withdraw_patch(&patch_id);
             }
         }
-        Ok(None)
+        Ok(outcome)
     }
 
     fn has_committed_patch(&self, id: &str) -> bool {
@@ -5079,6 +5136,61 @@ impl KetWorkspaceServer {
         Ok(())
     }
 
+    /// Read-only variant of [`Self::ensure_frontier_snapshot`] for non-mutating dry checks.
+    pub(crate) fn load_frontier_snapshot_readonly(
+        &self,
+        frontier: &str,
+    ) -> Result<Option<SemanticGraph>, String> {
+        if let Some(graph) = self.repo.graph_at_frontier(frontier) {
+            return Ok(Some(graph.clone()));
+        }
+        if frontier == self.repo.frontier_id() {
+            return Ok(Some(self.repo.graph.clone()));
+        }
+        let Some(target_idx) = frontier
+            .strip_prefix('F')
+            .and_then(|s| s.parse::<usize>().ok())
+        else {
+            return Ok(None);
+        };
+        if target_idx > self.repo.frontier_index {
+            return Ok(None);
+        }
+        if target_idx == 0 {
+            return Ok(Some(
+                self.genesis_graph.clone().with_store_root(&self.store_root),
+            ));
+        }
+        let all_entries = self.log.entries_from(0)?;
+        let mut patches = all_entries
+            .iter()
+            .map(|entry| &entry.patch)
+            .filter(|patch| !self.excised_patch_ids.contains(&patch.id))
+            .peekable();
+        let mut graph = self.genesis_graph.clone().with_store_root(&self.store_root);
+        for step in 1..=target_idx {
+            let Some(first) = patches.peek() else {
+                return Ok(None);
+            };
+            let next = format!("F{step}");
+            let mut tips = self.repo.tip_patch_ids_at(&next);
+            if tips.is_empty() {
+                tips.push(first.id.clone());
+            }
+            let mut batch = Vec::with_capacity(tips.len());
+            for id in &tips {
+                let Some(patch) = patches.next().filter(|patch| &patch.id == id) else {
+                    return Ok(None);
+                };
+                batch.push(patch.clone());
+            }
+            let (next_graph, _) =
+                ket_lang::replay_frontier_batch_on_graph(&self.registry, &graph, &batch)?;
+            graph = next_graph.with_store_root(&self.store_root);
+        }
+        Ok(Some(graph))
+    }
+
     /// Ensure `frontier` is materialized in `self.repo.frontier_snapshots`, replaying from
     /// genesis through the signed audit log on demand when an intermediate snapshot was not
     /// cached at startup.
@@ -6217,16 +6329,32 @@ impl KetWorkspaceServer {
 
                 let prepare_only = args["prepareOnly"].as_bool() == Some(true);
                 let lang = sup.base.language.clone();
-                let adapter = self.registry.get_adapter(&lang)?;
-                let bound = adapter.bind_edit(
-                    &self.repo.graph,
-                    &LanguageBindRequest {
-                        module: sup.base.module.clone(),
-                        code: code.clone(),
-                        target_node_id: Some(node_id.clone()),
-                        behavior_tags: vec![],
-                    },
-                )?;
+                let bound = if lang == "asset" {
+                    self.bind_asset_edit(
+                        &self.repo.graph,
+                        Some(node_id.as_str()),
+                        &sup.base.module,
+                        &code,
+                    )?
+                } else if lang.starts_with(ket_lang::RESOURCE_LANGUAGE_PREFIX) {
+                    self.bind_resource_edit(
+                        &self.repo.graph,
+                        Some(node_id.as_str()),
+                        &sup.base.module,
+                        &code,
+                    )?
+                } else {
+                    let adapter = self.registry.get_adapter(&lang)?;
+                    adapter.bind_edit(
+                        &self.repo.graph,
+                        &LanguageBindRequest {
+                            module: sup.base.module.clone(),
+                            code: code.clone(),
+                            target_node_id: Some(node_id.clone()),
+                            behavior_tags: vec![],
+                        },
+                    )?
+                };
 
                 let (
                     unified_body,
@@ -6376,6 +6504,8 @@ impl KetWorkspaceServer {
                     rejection["retryPreparation"] = json!(true);
                     return Ok(rejection);
                 }
+                let repo_before = self.repo.clone();
+                let counter_before = self.patch_counter;
                 self.patch_counter += 1;
                 self.remember_signer(&key);
                 if let Some((cosigner_kp, cosigner_cert)) = cosigner_grant {
@@ -6391,15 +6521,41 @@ impl KetWorkspaceServer {
                 let ok = report.advanced_patch_ids.contains(&synth_id);
                 if ok {
                     self.metrics.record("superposition_resolved", None, &synth_id);
+                } else {
+                    self.pending_certs.remove(&synth_id);
+                    self.pending_cosigner_certs.remove(&synth_id);
+                    if report.advanced_patch_ids.is_empty() {
+                        self.repo = repo_before;
+                        self.patch_counter = counter_before;
+                    } else {
+                        self.repo.withdraw_patch(&synth_id);
+                        if !self
+                            .repo
+                            .active_superpositions
+                            .iter()
+                            .any(|s| s.node_id == node_id)
+                        {
+                            self.repo.active_superpositions.push(sup);
+                        }
+                    }
                 }
-                Ok(json!({
+                let verification = report
+                    .components
+                    .iter()
+                    .find(|c| c.patch_ids.contains(&synth_id))
+                    .and_then(|c| c.verification.clone());
+                let mut payload = json!({
                     "ok": ok,
                     "resolutionPatchId": synth_id,
                     "resolvedNodeId": if ok { Some(node_id) } else { None },
-                    "frontier": report.new_frontier,
-                    "remainingSuperpositions": report.active_superpositions.len(),
+                    "frontier": self.repo.frontier_id(),
+                    "remainingSuperpositions": self.repo.active_superpositions.len(),
                     "quarantinedPatches": quarantined,
-                }))
+                });
+                if let Some(ver) = verification {
+                    payload["verification"] = json!(ver);
+                }
+                Ok(payload)
             }
             "ket_withdraw" => {
                 let pid = args["patchId"]
@@ -8696,10 +8852,13 @@ pub(crate) mod identity;
 pub use identity::InitKeyMode;
 mod lens;
 pub use lens::{
-    human_lens_status, hydrate_lens_asset, hydrate_lens_cone, land_human_lens,
-    land_human_lens_with_daemon, open_agent_lens, open_human_lens, open_human_lens_with_mode,
-    open_lens_for_actor, sync_human_lens, sync_human_lens_with_mode, LensMaterializationMode,
-    LocalLensManifest, PreservedBase,
+    dry_check_human_lens, human_lens_status, hydrate_lens_asset, hydrate_lens_cone,
+    land_human_lens, land_human_lens_detailed, land_human_lens_with_daemon, open_agent_lens,
+    open_human_lens, open_human_lens_with_mode, open_lens_for_actor, refresh_lens_after_resolve,
+    sync_human_lens, sync_human_lens_with_mode, CausalConflictDetail, LensCheckReport,
+    LensLandReport, LensLandStatus, LensMaterializationMode, LensPatchOutcome, LocalLensManifest,
+    PreservedBase, StructuralConflictDetail, SuperpositionDetail, SuperpositionVariantSummary,
+    VerificationFailureDetail,
 };
 
 pub fn init_ket_workspace(

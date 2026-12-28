@@ -13,7 +13,7 @@ mod witness;
 
 use clap::{Parser, Subcommand};
 use ket_daemon::server::DaemonClient;
-use ket_daemon::workspace::land_human_lens_with_daemon;
+use ket_daemon::workspace::{dry_check_human_lens, land_human_lens_with_daemon};
 use ket_daemon::{
     export_frontier_to_git_with_options, init_ket_workspace_with_mode, open_human_lens,
     serve_stdio, sync_human_lens, GitExportOptions, InitKeyMode, KetHttpDaemon,
@@ -22,7 +22,7 @@ use ket_daemon::{
 use ket_lang::{
     create_default_language_registry, unsafe_unsandboxed_env_enabled, SandboxPolicy,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 mod watch;
@@ -85,6 +85,9 @@ enum Commands {
         message: String,
         #[arg(long)]
         actor: Option<String>,
+        /// Emit structured JSON output matching the typed land report
+        #[arg(long)]
+        json: bool,
         /// Allow witnesses to execute without full OS-level isolation if host primitives are unavailable
         #[arg(long)]
         unsafe_unsandboxed_witnesses: bool,
@@ -115,9 +118,23 @@ enum Commands {
     Ingest { dir: PathBuf },
     #[command(hide = true)]
     ProbeWorker { source: PathBuf, store: PathBuf },
-    /// Typecheck the projected project, including its installed dependencies
+    /// Typecheck the projected project and dry-solve local lens edits against the live Frontier
     Check {
+        #[arg(default_value = ".")]
         dir: PathBuf,
+        #[arg(long)]
+        src: Option<PathBuf>,
+        #[arg(long)]
+        store: Option<PathBuf>,
+        /// Dry-solve local lens edits against the live Frontier (default inside an initialized lens)
+        #[arg(long, conflicts_with = "no_against_frontier")]
+        against_frontier: bool,
+        /// Skip live-Frontier conflict dry-solving and run local verification only
+        #[arg(long, conflicts_with = "against_frontier")]
+        no_against_frontier: bool,
+        /// Emit structured JSON output
+        #[arg(long)]
+        json: bool,
         /// Allow witnesses to execute without full OS-level isolation if host primitives are unavailable
         #[arg(long)]
         unsafe_unsandboxed_witnesses: bool,
@@ -213,6 +230,28 @@ fn parse_profile(s: &str) -> McpProfile {
     } else {
         McpProfile::Full
     }
+}
+
+fn find_ket_workspace_root(start: &Path) -> Option<PathBuf> {
+    let resolved = if start.is_absolute() {
+        start.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(start)
+    };
+    let anchor = if resolved.is_file() {
+        resolved.parent()?.to_path_buf()
+    } else {
+        resolved
+    };
+    anchor
+        .ancestors()
+        .find(|p| {
+            let store = p.join(".ket");
+            ["config.json", "state.json", "transaction.json"]
+                .iter()
+                .any(|marker| store.join(marker).is_file())
+        })
+        .map(PathBuf::from)
 }
 
 fn main() {
@@ -346,31 +385,73 @@ fn run(cli: Cli) -> Result<(), String> {
             store,
             message,
             actor,
+            json,
             unsafe_unsandboxed_witnesses,
         } => {
-            let work_dir = daily::work_dir(work_dir.or_else(|| src.clone()))?;
-            let src_dir = src.unwrap_or_else(|| work_dir.clone());
-            let mut ws = KetWorkspaceServer::new(&src_dir, store, McpProfile::Full)?
-                .with_unsafe_unsandboxed_witnesses(
-                    unsafe_unsandboxed_witnesses || unsafe_unsandboxed_env_enabled(),
-                );
-            let actor = match actor {
-                Some(id) => id,
-                None => daily::signer(&ws)?.actor_id,
-            };
-            daily::prepare_land(&mut ws, &work_dir)?;
-            let client = DaemonClient::discover(&ws.store_root)?;
-            let (patches, files, frontier) = land_human_lens_with_daemon(
-                &work_dir, &mut ws, &actor, &message, client.as_ref(),
-            )?;
-            daily::after_land(&work_dir, &files)?;
-            println!(
-                "Landed {} patch(es) from {} file(s) -> {frontier}",
-                patches.len(),
-                files.len()
-            );
-            for id in patches {
-                println!("  {id}");
+            let land_result = (|| -> Result<ket_daemon::LensLandReport, String> {
+                let work_dir = daily::work_dir(work_dir.or_else(|| src.clone()))?;
+                let src_dir = src.unwrap_or_else(|| work_dir.clone());
+                let mut ws = KetWorkspaceServer::new(&src_dir, store, McpProfile::Full)?
+                    .with_unsafe_unsandboxed_witnesses(
+                        unsafe_unsandboxed_witnesses || unsafe_unsandboxed_env_enabled(),
+                    );
+                let actor = match actor {
+                    Some(id) => id,
+                    None => daily::signer(&ws)?.actor_id,
+                };
+                daily::prepare_land(&mut ws, &work_dir)?;
+                let client = DaemonClient::discover(&ws.store_root)?;
+                let report = land_human_lens_with_daemon(
+                    &work_dir,
+                    &mut ws,
+                    &actor,
+                    &message,
+                    client.as_ref(),
+                )?;
+                if report.ok || !report.landed_patches.is_empty() {
+                    daily::after_land(&work_dir, &report.files)?;
+                }
+                Ok(report)
+            })();
+            match land_result {
+                Ok(report) => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                        );
+                        if !report.ok {
+                            std::process::exit(1);
+                        }
+                    } else if !report.ok {
+                        return Err(report.format_human());
+                    } else {
+                        println!(
+                            "Landed {} patch(es) from {} file(s) -> {}",
+                            report.landed_patches.len(),
+                            report.files.len(),
+                            report.frontier
+                        );
+                        for id in report.landed_patches {
+                            println!("  {id}");
+                        }
+                    }
+                }
+                Err(err) => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "ok": false,
+                                "status": "error",
+                                "error": err,
+                            }))
+                            .map_err(|e| e.to_string())?
+                        );
+                        std::process::exit(1);
+                    }
+                    return Err(err);
+                }
             }
         }
         Commands::Sync {
@@ -461,32 +542,114 @@ fn run(cli: Cli) -> Result<(), String> {
         }
         Commands::Check {
             dir,
+            src,
+            store,
+            against_frontier,
+            no_against_frontier,
+            json,
             unsafe_unsandboxed_witnesses,
         } => {
             let allow_unsandboxed =
                 unsafe_unsandboxed_witnesses || unsafe_unsandboxed_env_enabled();
-            let result = if dir.join(".ket/config.json").is_file() {
-                let mut ws = KetWorkspaceServer::new(&dir, None, McpProfile::Full)?
+            let ws_root = src
+                .or_else(|| store.clone())
+                .or_else(|| find_ket_workspace_root(&dir));
+            if let Some(root) = ws_root {
+                let lens_dir: &Path = if dir.join(".ket-lens/manifest.json").is_file() {
+                    &dir
+                } else if root.join(".ket-lens/manifest.json").is_file() {
+                    &root
+                } else {
+                    &dir
+                };
+                let has_lens = lens_dir.join(".ket-lens/manifest.json").is_file();
+                let run_against_frontier = if no_against_frontier {
+                    false
+                } else if against_frontier {
+                    true
+                } else {
+                    has_lens
+                };
+                let mut ws = KetWorkspaceServer::new(&root, store, McpProfile::Full)?
                     .with_unsafe_unsandboxed_witnesses(allow_unsandboxed);
-                ws.with_snapshot(KetWorkspaceServer::check_project)?
+                let actor = daily::signer(&ws).ok().map(|kp| kp.actor_id);
+                let report = ws.with_snapshot(|ws| {
+                    dry_check_human_lens(lens_dir, ws, actor.as_deref(), run_against_frontier)
+                })?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                    );
+                    if !report.ok {
+                        std::process::exit(1);
+                    }
+                    return Ok(());
+                }
+                for witness in &report.verification.witness_results {
+                    println!(
+                        "{} {}",
+                        if witness.passed { "PASS" } else { "FAIL" },
+                        witness.witness_id
+                    );
+                }
+                if !report.ok {
+                    let mut errors = report.verification.type_errors.clone();
+                    errors.extend(
+                        report
+                            .verification
+                            .witness_results
+                            .iter()
+                            .filter(|w| !w.passed)
+                            .filter_map(|w| w.error.clone()),
+                    );
+                    let conflicts = report.format_conflicts_human();
+                    if !conflicts.is_empty() {
+                        errors.push(conflicts);
+                    }
+                    return Err(errors.join("\n"));
+                }
             } else {
+                if against_frontier {
+                    return Err(
+                        "No .ket workspace found for --against-frontier. Pass --src <workspace> or run inside a ket workspace."
+                            .into(),
+                    );
+                }
                 let registry = create_default_language_registry();
                 let project = registry.ingest_polyglot_repo(&dir)?;
                 let policy = SandboxPolicy::default()
                     .with_unsafe_allow_unsandboxed(allow_unsandboxed);
-                registry.verify_polyglot_graph_with_sandbox(&project.graph, &[], &policy)?
-            };
-            for witness in &result.witness_results {
-                println!(
-                    "{} {}",
-                    if witness.passed { "PASS" } else { "FAIL" },
-                    witness.witness_id
-                );
-            }
-            if !result.ok {
-                let mut errors = result.type_errors;
-                errors.extend(result.witness_results.into_iter().filter_map(|w| w.error));
-                return Err(errors.join("\n"));
+                let result =
+                    registry.verify_polyglot_graph_with_sandbox(&project.graph, &[], &policy)?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "ok": result.ok,
+                            "dryRun": true,
+                            "checkedAgainstFrontier": false,
+                            "verification": result,
+                        }))
+                        .map_err(|e| e.to_string())?
+                    );
+                    if !result.ok {
+                        std::process::exit(1);
+                    }
+                    return Ok(());
+                }
+                for witness in &result.witness_results {
+                    println!(
+                        "{} {}",
+                        if witness.passed { "PASS" } else { "FAIL" },
+                        witness.witness_id
+                    );
+                }
+                if !result.ok {
+                    let mut errors = result.type_errors;
+                    errors.extend(result.witness_results.into_iter().filter_map(|w| w.error));
+                    return Err(errors.join("\n"));
+                }
             }
             println!("Checked {}", dir.display());
         }

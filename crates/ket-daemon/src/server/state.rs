@@ -1,8 +1,8 @@
 use super::handle_json_rpc;
 use crate::workspace::{
     build_explore_response, check_tool_profile, execute_search, filter_status_payload_for_policy,
-    reject_read, render_safe_node_code, unix_now_secs, KetWorkspaceServer, McpProfile,
-    PreparedCheck, ReadAuthoritySnapshot, ReadContextData, ReadTracking,
+    reject_read, render_safe_node_code, unix_now_secs, KetWorkspaceServer, LensPatchOutcome,
+    McpProfile, PreparedCheck, ReadAuthoritySnapshot, ReadContextData, ReadTracking,
 };
 use ket_core::{CausalPatch, EdgeKind, GraphOp, SemanticGraph};
 use ket_crypto::{verify_landing_approval, verify_patch_signature};
@@ -604,7 +604,7 @@ impl Dispatcher {
     pub(super) async fn land_lens(
         self: &Arc<Self>,
         patch: CausalPatch,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<LensPatchOutcome, String> {
         for _ in 0..MAX_OPTIMISTIC_VERIFICATION_RETRIES {
             let state = self.clone();
             let patch_for_prep = patch.clone();
@@ -630,26 +630,27 @@ impl Dispatcher {
             let permit = self.writer.clone().lock_owned().await;
             let state = self.clone();
             let patch_for_commit = patch.clone();
-            let committed = tokio::task::spawn_blocking(move || -> Result<Option<Option<String>>, String> {
-                let _permit = permit;
-                let (mut ws, recovered) = state.lock_workspace_recovered()?;
-                let lock = ws.lock_current()?;
-                if recovered {
-                    state.publish_snapshot_if_needed(&mut ws, true)?;
-                }
-                if !ws.matches_preverified(&preverified) {
-                    return Ok(None);
-                }
-                drop(lock);
-                let res = ws.with_preverified_results(preverified.results, |ws| {
-                    ws.land_signed_lens(patch_for_commit)
-                });
-                let _lock = ws.lock_current()?;
-                state.publish_snapshot_if_needed(&mut ws, recovered)?;
-                res.map(Some)
-            })
-            .await
-            .map_err(|e| format!("Lens commit task failed: {e}"))??;
+            let committed =
+                tokio::task::spawn_blocking(move || -> Result<Option<LensPatchOutcome>, String> {
+                    let _permit = permit;
+                    let (mut ws, recovered) = state.lock_workspace_recovered()?;
+                    let lock = ws.lock_current()?;
+                    if recovered {
+                        state.publish_snapshot_if_needed(&mut ws, true)?;
+                    }
+                    if !ws.matches_preverified(&preverified) {
+                        return Ok(None);
+                    }
+                    drop(lock);
+                    let res = ws.with_preverified_results(preverified.results, |ws| {
+                        ws.land_signed_lens(patch_for_commit)
+                    });
+                    let _lock = ws.lock_current()?;
+                    state.publish_snapshot_if_needed(&mut ws, recovered)?;
+                    res.map(Some)
+                })
+                .await
+                .map_err(|e| format!("Lens commit task failed: {e}"))??;
 
             if let Some(outcome) = committed {
                 return Ok(outcome);

@@ -1,7 +1,8 @@
 use ket_core::{GraphOp, NodeKind};
 use ket_daemon::{
-    human_lens_status, init_ket_workspace_in, land_human_lens, open_human_lens, sync_human_lens,
-    KetWorkspaceServer, LocalLensManifest, McpProfile,
+    dry_check_human_lens, human_lens_status, init_ket_workspace_in, land_human_lens,
+    land_human_lens_detailed, open_human_lens, sync_human_lens, KetWorkspaceServer, LensLandStatus,
+    LocalLensManifest, McpProfile,
 };
 use ket_lang::verify_ts_syntax_and_witnesses;
 use std::fs;
@@ -456,8 +457,23 @@ fn overlapping_lens_sync_preserves_symbol_base_and_raises_superposition_on_land(
     assert!(!m.preserved_node_bases.contains_key("fn_m_b"));
     assert!(m.preserved_file_bases.is_empty());
 
+    let dry = dry_check_human_lens(lens_b.path(), &ws, Some("dev"), true).unwrap();
+    assert!(!dry.ok);
+    assert_eq!(dry.prospective_superpositions.len(), 1);
+    assert_eq!(dry.prospective_superpositions[0].node_id, "fn_m_a");
+    assert_eq!(dry.prospective_superpositions[0].symbol, "m::a");
+    assert!(ws.repo.active_superpositions.is_empty());
+
     let err = land_human_lens(lens_b.path(), &mut ws, "dev", "concurrent edit on a").unwrap_err();
-    assert!(err.contains("did not advance"), "{err}");
+    assert!(
+        err.contains("Superposition")
+            && err.contains("m::a")
+            && err.contains("fn_m_a")
+            && err.contains("ket diff a")
+            && err.contains("ket resolve a --from-lens"),
+        "{err}"
+    );
+    assert!(!err.contains("did not advance"), "{err}");
     assert_eq!(ws.repo.frontier_id(), "F1");
     assert_eq!(ws.repo.active_superpositions.len(), 1);
     let sup = &ws.repo.active_superpositions[0];
@@ -520,8 +536,18 @@ fn repeated_syncs_retain_original_f0_base_across_restart_and_mixed_land() {
     drop(ws);
     let mut ws = server(root.path());
 
-    let err = land_human_lens(lens_b.path(), &mut ws, "dev", "mixed land").unwrap_err();
-    assert!(err.contains("did not advance"), "{err}");
+    let report = land_human_lens_detailed(lens_b.path(), &mut ws, "dev", "mixed land").unwrap();
+    assert!(!report.ok);
+    assert!(report.partial);
+    assert_eq!(report.status, LensLandStatus::Superposition);
+    assert_eq!(report.landed_patches.len(), 1);
+    assert_eq!(report.superpositions.len(), 1);
+    assert_eq!(report.superpositions[0].node_id, "fn_m_a");
+    let formatted = report.format_human();
+    assert!(
+        formatted.contains("Partially landed") && formatted.contains("Superposition on m::a"),
+        "{formatted}"
+    );
     assert_eq!(ws.repo.frontier_id(), "F3");
     assert!(ws
         .repo
@@ -643,7 +669,11 @@ fn overlapping_asset_sync_preserves_file_base_and_raises_superposition() {
     );
 
     let err = land_human_lens(lens_b.path(), &mut ws, "dev", "concurrent asset edit").unwrap_err();
-    assert!(err.contains("did not advance"), "{err}");
+    assert!(
+        err.contains("Superposition") && err.contains("notes.md"),
+        "{err}"
+    );
+    assert!(!err.contains("did not advance"), "{err}");
     assert_eq!(ws.repo.active_superpositions.len(), 1);
     assert_eq!(ws.repo.active_superpositions[0].variants.len(), 2);
 }

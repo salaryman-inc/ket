@@ -701,7 +701,7 @@ fn reconcile_commit(ws: &mut KetWorkspaceServer, git: &Git<'_>, sha: String) -> 
         }
         let frontier = ws.repo.frontier_id();
         if !delta.clean.is_empty()
-            && ws
+            && !ws
                 .land_ops_locked(
                     &signer.actor_id,
                     &intent,
@@ -710,7 +710,7 @@ fn reconcile_commit(ws: &mut KetWorkspaceServer, git: &Git<'_>, sha: String) -> 
                     delta.clean,
                     Some(&signer),
                 )?
-                .is_none()
+                .is_landed()
         {
             ws.publish_locked()?;
             return Err(format!(
