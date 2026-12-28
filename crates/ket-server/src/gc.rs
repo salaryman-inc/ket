@@ -644,6 +644,11 @@ impl TenantManager {
             .get_repo(&caller.org, &caller.repo)?
             .ok_or_else(|| TenantError::NotFound(format!("repo '{ns}' not found")))?;
         let expected_version = repo.version;
+        if repo.intake.items.contains_key(slug) {
+            return Err(TenantError::Forbidden(
+                "Use revision-bound intake rejection".into(),
+            ));
+        }
         let proposal = repo
             .track_state
             .proposals
@@ -823,6 +828,7 @@ impl TenantManager {
 
         let mut shredded_records = Vec::new();
         if !req.dry_run {
+            repo.expire_submissions(now_unix);
             for scope_id in &req.shred_scopes {
                 validate_scope_id(scope_id).map_err(TenantError::BadRequest)?;
                 let (keyring_rec, _) = shred_keyring_object_if_present(

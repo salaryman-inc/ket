@@ -205,11 +205,24 @@ pub(crate) struct Admit {
     expected_revision: Option<u64>,
 }
 
+#[derive(Args)]
+pub(crate) struct Submit {
+    slug: String,
+    /// Configured remote name or hosted URL ending in /v1/repos/ORG/REPO
+    #[arg(long)]
+    to: String,
+    #[arg(long)]
+    target: String,
+    #[command(flatten)]
+    auth: crate::bridge::RemoteAuthArgs,
+}
+
 impl Proposal {
     pub(super) const fn inert(&self) -> bool {
         matches!(
             self,
-            Self::Import(_)
+            Self::Submit(_)
+                | Self::Import(_)
                 | Self::ReviewBundle(_)
                 | Self::RejectBundle(_)
                 | Self::Export(_)
@@ -220,6 +233,8 @@ impl Proposal {
 
 #[derive(Subcommand)]
 pub(crate) enum Proposal {
+    /// Send a signed public revision for upstream admission
+    Submit(Box<Submit>),
     /// Write a signed, public offline submission
     Export(Box<Export>),
     /// Validate and stage a submission without running checks
@@ -452,6 +467,19 @@ fn revision_action(
 
 fn proposal(ws: &mut KetWorkspaceServer, action: Proposal) -> Result<Option<Value>, String> {
     match action {
+        Proposal::Submit(args) => {
+            let url = ws
+                .remotes
+                .get(&args.to)
+                .map_or(args.to.as_str(), |r| &r.url);
+            let auth = args
+                .auth
+                .resolve_for(url)?
+                .ok_or("Authentication required")?;
+            let (data, _) = ws.signed_proposal(&args.slug)?;
+            let bundle = std::str::from_utf8(&data).map_err(|e| e.to_string())?;
+            ket_daemon::remote::submit_proposal(url, &auth, &args.target, bundle).map(Some)
+        }
         Proposal::Export(args) => Ok(Some(ws.export_proposal(&args.slug, &args.out)?)),
         Proposal::Import(args) => Ok(Some(ws.import_proposal(&args.file, &args.target)?)),
         Proposal::ReviewBundle(args) => Ok(Some(ws.review_staged(
@@ -762,7 +790,10 @@ pub(super) fn run(ws: &mut KetWorkspaceServer, action: Action) -> Result<(), Str
             .unwrap_or("Track update rejected")
             .into());
     }
-    if result.get("currentRevision").is_some() || result.get("bundle").is_some() {
+    if result.get("currentRevision").is_some()
+        || result.get("bundle").is_some()
+        || result.get("cursor").is_some()
+    {
         println!("{result}");
     } else {
         list(ws);

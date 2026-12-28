@@ -988,6 +988,7 @@ async fn update_org_policy(
 }
 
 fn public_record(mut repo: crate::storage::RepoRecord) -> crate::storage::RepoRecord {
+    repo.intake = crate::tenant::intake::Intake::default();
     repo.private_lenses.clear();
     repo.retired_lenses.clear();
     repo
@@ -2517,6 +2518,115 @@ async fn list_proposals(
     }
 }
 
+/// A submission has a separate replay cursor and a redacted event log. Revalidate
+/// both the transport identity and the repository grant before each new batch.
+async fn intake_events(
+    State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    Path((org, repo, slug)): Path<(String, String, String)>,
+) -> Response {
+    let after = headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| extract_since_query_param(uri.query()))
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    let current = state.clone();
+    let (identity, first, permit) = match run_blocking(&state, move || {
+        let caller = authenticate_repo(&current, &org, &repo, &method, &uri, &headers, &[], false)?;
+        let first =
+            current
+                .manager
+                .intake_rpc(&caller, "events", &json!({"slug":slug,"after":after}))?;
+        let permit = current.manager.intake_stream(&format!("{org}/{repo}"))?;
+        let identity = StreamIdentity {
+            state: current,
+            caller,
+            token_digest: extract_bearer(&headers).map(crate::storage::hash_bearer_token),
+        };
+        Ok((Arc::new(identity), first, permit))
+    })
+    .await
+    {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(err)) | Err(err) => return error_response(&err),
+    };
+    let updates = stream::unfold(
+        (identity, first, 0usize, permit),
+        |(identity, mut batch, mut index, permit)| async move {
+            loop {
+                if let Some(event) = batch["events"].get(index) {
+                    let sse = Event::default()
+                        .id(event["seq"].to_string())
+                        .event(event["type"].as_str()?)
+                        .data(event.to_string());
+                    return Some((Ok::<_, Infallible>(sse), (identity, batch, index + 1, permit)));
+                }
+                if matches!(batch["status"].as_str(), Some("integrated" | "rejected")) {
+                    return None;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                let args = json!({"slug":batch["slug"],"after":batch["cursor"]});
+                let auth = identity.clone();
+                batch = run_blocking(&identity.state, move || {
+                    auth.policy()?;
+                    auth.state
+                        .manager
+                        .intake_rpc(&auth.caller, "events", &args)
+                        .ok()
+                })
+                .await
+                .ok()??;
+                index = 0;
+            }
+        },
+    );
+    Sse::new(updates)
+        .keep_alive(KeepAlive::default())
+        .into_response()
+}
+
+async fn intake(
+    State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    Path((org, repo, action)): Path<(String, String, String)>,
+    body: Bytes,
+) -> Response {
+    let state_clone = state.clone();
+    match run_blocking(&state, move || {
+        let caller = match authenticate_repo(
+            &state_clone,
+            &org,
+            &repo,
+            &method,
+            &uri,
+            &headers,
+            &body,
+            false,
+        ) {
+            Ok(c) => c,
+            Err(err) => return error_response(&err),
+        };
+        let req: Value = match parse_json_body(&body) {
+            Ok(r) => r,
+            Err(err) => return error_response(&err),
+        };
+        match state_clone.manager.intake_rpc(&caller, &action, &req) {
+            Ok(prop) => (StatusCode::OK, Json(prop)).into_response(),
+            Err(err) => error_response(&err),
+        }
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(err) => error_response(&err),
+    }
+}
+
 async fn create_proposal(
     State(state): State<AppState>,
     method: Method,
@@ -3042,6 +3152,14 @@ fn build_router(state: AppState) -> Router {
         )
         .route("/v1/repos/{org}/{repo}/security", post(security_response))
         .route("/v1/repos/{org}/{repo}/events", get(repo_events))
+        .route(
+            "/v1/repos/{org}/{repo}/intake/{slug}/events",
+            get(intake_events),
+        )
+        .route(
+            "/v1/repos/{org}/{repo}/intake/{action}",
+            post(intake).layer(DefaultBodyLimit::max(12 * 1024 * 1024)),
+        )
         .route(
             "/v1/repos/{org}/{repo}/proposals",
             get(list_proposals).post(create_proposal),

@@ -3592,6 +3592,39 @@ fn pull_from_store_locked(
     Ok(stats)
 }
 
+/// Submit an offline bundle through the same authenticated transport as hosted sync.
+pub fn submit_proposal(
+    repo_url: &str,
+    auth: &RemoteAuth,
+    target: &str,
+    bundle: &str,
+) -> Result<serde_json::Value> {
+    let config = remote_config(repo_url.into())?;
+    let repo_url = config.url;
+    if !is_http_remote(&repo_url) {
+        return Err("Expected hosted repository URL".into());
+    }
+    let (_, repository) = repo_url
+        .rsplit_once("/v1/repos/")
+        .ok_or("Expected hosted repository URL")?;
+    let url = format!("{repo_url}/intake/submit");
+    let body = serde_json::to_vec(
+        &serde_json::json!({"repository":repository,"target":target,"bundle":bundle}),
+    )
+    .map_err(err)?;
+    let agent = build_remote_http_agent(
+        DEFAULT_REMOTE_CONNECT_TIMEOUT,
+        DEFAULT_REMOTE_REQUEST_TIMEOUT,
+    );
+    let mut response = auth
+        .apply_headers("POST", &url, &body, agent.post(&url))?
+        .header("Content-Type", "application/json")
+        .send(&body[..])
+        .map_err(err)?;
+    HttpStore::check_status(&mut response, "proposal submission")?;
+    response.body_mut().read_json().map_err(err)
+}
+
 /// Transfer only opaque proposals using the pinned remote transport and authentication.
 pub fn sync_private_lenses(
     repo_url: &str,

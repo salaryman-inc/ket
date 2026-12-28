@@ -51,6 +51,29 @@ fn registry(repo: &RepoRecord) -> KeyRegistry {
     keys
 }
 
+impl Queue {
+    pub(super) fn forget_submission(&mut self, slug: &str) {
+        self.jobs.retain(|_, e| e.proposal.as_deref() != Some(slug));
+    }
+}
+
+/// These keys establish independence only. Never enroll them for upstream operations.
+fn proposal_keys(repo: &RepoRecord, slug: &str) -> KeyRegistry {
+    let mut keys = registry(repo);
+    for (id, key) in repo.intake.integrated_keys.iter().chain(
+        repo.intake
+            .items
+            .get(slug)
+            .into_iter()
+            .flat_map(|item| &item.keys),
+    ) {
+        if keys.get(id).is_none() {
+            keys.register_public_key(id, key);
+        }
+    }
+    keys
+}
+
 fn witnesses<'a>(patches: impl Iterator<Item = &'a CausalPatch>) -> Vec<ket_core::Witness> {
     let mut active = BTreeMap::new();
     for p in patches {
@@ -95,6 +118,13 @@ impl TenantManager {
         a: &VerificationAttestation,
         keys: &KeyRegistry,
     ) -> Result<VerificationTier, TenantError> {
+        let scoped;
+        let keys = if let Some(slug) = &e.proposal {
+            scoped = proposal_keys(repo, slug);
+            &scoped
+        } else {
+            keys
+        };
         let s = &a.statement;
         let builders = repo
             .track_state
@@ -145,6 +175,21 @@ impl TenantManager {
         job: Job,
         proposal: Option<String>,
     ) -> Result<Value, TenantError> {
+        let response = self.queue_job(&mut repo, job, proposal)?;
+        if response["status"] == "pending" {
+            self.metadata
+                .compare_and_swap_repo(repo.version, repo)
+                .map_err(map_storage_error)?;
+        }
+        Ok(response)
+    }
+
+    pub(super) fn queue_job(
+        &self,
+        repo: &mut RepoRecord,
+        job: Job,
+        proposal: Option<String>,
+    ) -> Result<Value, TenantError> {
         job.validate().map_err(TenantError::Forbidden)?;
         let parent = repo.head.as_ref().map(|h| h.manifest.clone());
         let id = digest(&(
@@ -157,7 +202,7 @@ impl TenantManager {
             .as_ref()
             .and_then(|_| repo.track_state.tracks.get(&job.track).cloned());
         if let Some(slug) = &proposal {
-            if let Some((previous, proof)) = self.proposal_evidence(&repo, slug, &job) {
+            if let Some((previous, proof)) = self.proposal_evidence(repo, slug, &job) {
                 return Ok(
                     json!({"status":"passed","id":previous,"evaluatedFrontier":proof.statement.subject.frontier_id,"result":proof.statement.verification_result}),
                 );
@@ -166,15 +211,14 @@ impl TenantManager {
         let now = unix_now();
         let mut live = false;
         for (actor, until) in &repo.verifier.workers {
-            if *until > now && self.enrolled(&repo, actor)? && !job.subject.authors.contains(actor)
-            {
+            if *until > now && self.enrolled(repo, actor)? && !job.subject.authors.contains(actor) {
                 live = true;
                 break;
             }
         }
         if let Some(e) = repo.verifier.jobs.get(&id) {
             if let Some(a) = &e.proof {
-                if self.tier(&repo, e, a, &registry(&repo)).is_ok()
+                if self.tier(repo, e, a, &registry(repo)).is_ok()
                     && (!a.statement.verification_result.infrastructure_unavailable
                         || now < e.created + 60)
                 {
@@ -216,9 +260,6 @@ impl TenantManager {
                 proof: None,
             },
         );
-        self.metadata
-            .compare_and_swap_repo(repo.version, repo)
-            .map_err(map_storage_error)?;
         Ok(json!({"id":id,"status":"pending"}))
     }
 
@@ -287,12 +328,15 @@ impl TenantManager {
                 if repo.verifier.workers.get(actor).is_none_or(|t| *t <= now) {
                     return Err(denied());
                 }
-                let keys = registry(&repo);
                 let selected = repo
                     .verifier
                     .jobs
                     .iter()
                     .find(|(_, e)| {
+                        let keys = e
+                            .proposal
+                            .as_ref()
+                            .map_or_else(|| registry(&repo), |s| proposal_keys(&repo, s));
                         e.proof.is_none()
                             && e.expires <= now
                             && e.created + 3600 > now
@@ -343,6 +387,7 @@ impl TenantManager {
                 let slug = e.proposal.clone();
                 repo.verifier.jobs.get_mut(id).unwrap().proof = Some(a);
                 if let Some(slug) = slug {
+                    repo.intake.feedback(&slug, status);
                     if self.finish_verified_proposal(&mut repo, &slug)? {
                         integrated = Some(slug);
                     }
@@ -383,7 +428,7 @@ impl TenantManager {
         Ok(response)
     }
 
-    fn proposal_job(&self, repo: &RepoRecord, slug: &str) -> Result<Job, TenantError> {
+    pub(super) fn proposal_job(&self, repo: &RepoRecord, slug: &str) -> Result<Job, TenantError> {
         let ns = format!("{}/{}", repo.org, repo.repo);
         let p = repo.track_state.proposals.get(slug).ok_or_else(stale)?;
         let track = &repo.track_state.tracks[&p.base_track];
@@ -398,6 +443,14 @@ impl TenantManager {
         }
         let mut mgr = TrackManager::new(self.load_repo_genesis_graph(&ns, repo)?);
         mgr.restore_persisted_state(repo.track_state.clone());
+        if let Some(item) = repo.intake.items.get(slug) {
+            if !item.current(repo) {
+                return Err(stale());
+            }
+            for patch in &item.patches {
+                mgr.record_patch(patch.clone());
+            }
+        }
         mgr.tracks.get_mut(&p.base_track).unwrap().require_approval = false;
         let (base, ids) = mgr
             .proposal_integration_plan(slug, &p.base_track)
@@ -416,7 +469,7 @@ impl TenantManager {
             state_sha512: digest(&(
                 slug,
                 p.revision,
-                &p.patch_ids,
+                p.patch_ids_digest(),
                 track.definition(),
                 &base,
                 &ws,
@@ -464,7 +517,7 @@ impl TenantManager {
                     != digest(&(
                         slug,
                         p.revision,
-                        &p.patch_ids,
+                        p.patch_ids_digest(),
                         old.definition(),
                         &old.patch_ids,
                         &job.witnesses,
@@ -790,13 +843,18 @@ impl TenantManager {
         let track = &repo.track_state.tracks[&p.base_track];
         if p.approvals.is_empty()
             || repo.verifier.jobs.is_empty()
-            || track.min_verification_tier.is_none()
+            || (track.min_verification_tier.is_none() && !repo.intake.items.contains_key(slug))
         {
             return Ok(false);
         }
         let Ok(job) = self.proposal_job(repo, slug) else {
             return Ok(false);
         };
+        if let Some(item) = repo.intake.items.get(slug) {
+            if !item.admission_authorized(self, repo, &job.base)? {
+                return Ok(false);
+            }
+        }
         if self.proposal_evidence(repo, slug, &job).is_none() {
             return Ok(false);
         }
@@ -823,7 +881,7 @@ impl TenantManager {
             .merge_repo_override(&repo.repo, &repo.repo_override)
             .map_err(TenantError::Forbidden)?;
         let crl = self.ca.checked_crl()?;
-        let keys = registry(repo);
+        let keys = proposal_keys(repo, slug);
         let workspace = super::hosted_workspace_id(&repo.org, &repo.repo);
         for r in &p.approvals {
             let who = &r.approver_id;
@@ -836,6 +894,8 @@ impl TenantManager {
             if r.cert_id.is_some()
                 || !repo.enrolled_keys.contains_key(who)
                 || crl.entries.iter().any(|e| e.actor_id.as_ref() == Some(who))
+                || (repo.intake.items.contains_key(slug)
+                    && !super::policy_is_unrestricted_for_reads(&eff))
                 || !eff.can_approve_proposals
                 || !allows_pattern(&eff.can_approve_tracks, &p.base_track)
                 || p.all_authors().iter().any(|id| {
@@ -864,9 +924,16 @@ impl TenantManager {
             }
             let mut mgr = TrackManager::new(genesis);
             mgr.restore_persisted_state(repo.track_state.clone());
+            if let Some(item) = repo.intake.items.get(slug) {
+                for patch in &item.patches {
+                    mgr.record_patch(patch.clone());
+                }
+            }
             mgr.integrate_proposal(slug, &p.base_track, who)
                 .map_err(TenantError::Conflict)?;
             repo.track_state = mgr.into_persisted_state();
+            repo.intake.feedback(slug, "integrated");
+            repo.invalidate_changed_submissions();
             return Ok(true);
         }
         Ok(false)

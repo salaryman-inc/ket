@@ -489,6 +489,9 @@ pub struct ProposalApprovalRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Proposal {
+    /// Hosted admission binds the signed bundle and full target state to this review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<u64>,
     pub slug: String,
@@ -517,6 +520,10 @@ impl Proposal {
                 hash.update(b"ket-proposal-revision-v1:");
                 hash.update(number.to_le_bytes());
                 hash.update(digest.as_bytes());
+                if let Some(admission) = &self.admission_digest {
+                    hash.update(b"ket-hosted-admission-v1:");
+                    hash.update(admission.as_bytes());
+                }
                 hex::encode(hash.finalize())
             }
         }
@@ -1321,6 +1328,7 @@ impl TrackManager {
         let primary_author = normalized_authors.first().cloned().unwrap_or_default();
 
         let prop = Proposal {
+            admission_digest: None,
             revision,
             slug: slug.to_string(),
             author: primary_author,
@@ -1458,6 +1466,7 @@ impl TrackManager {
         let primary_author = derived_authors.first().cloned().unwrap_or_default();
 
         let prop = Proposal {
+            admission_digest: None,
             revision: None,
             slug: slug.to_string(),
             author: primary_author,

@@ -1,6 +1,7 @@
 mod attest;
 mod binding;
 mod bundles;
+pub use bundles::ReviewedOffer;
 mod check;
 mod deps;
 pub use deps::fingerprints as dependency_fingerprints;

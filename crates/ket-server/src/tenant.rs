@@ -3,6 +3,7 @@
 //! Provides zero-trust sync verification, per-repo shared proposals,
 //! MCP Streamable HTTP dispatch, live SSE fanout, and SLSA v1.0 provenance export.
 
+pub(crate) mod intake;
 pub mod verifier;
 use crate::oidc::{CaError, CaService};
 use crate::storage::{
@@ -207,6 +208,13 @@ impl RepoSseEvent {
     /// Return whether `policy` is permitted to receive this SSE event without leaking
     /// restricted `OpaqueScope`, secret-scope, or disallowed-module activity.
     pub fn is_permitted_for(&self, policy: &CapabilityPolicy) -> bool {
+        if self.event.event_type.starts_with("proposal.")
+            && self.event.payload["slug"]
+                .as_str()
+                .is_some_and(|slug| slug.starts_with("external-"))
+        {
+            return false;
+        }
         if (self.event.event_type == event_types::FINALITY_EXCISED
             || self.event.event_type == "goal.updated"
             || self.event.event_type == "proposal.verification"
@@ -252,6 +260,7 @@ struct RepoEventHubInner {
 
 /// Per-repository monotonic `KetEvent` hub with bounded replay ring buffer and live broadcast.
 pub struct RepoEventHub {
+    intake_streams: Arc<tokio::sync::Semaphore>,
     metadata: Arc<dyn MetadataStore>,
     tenant: String,
     inner: Mutex<RepoEventHubInner>,
@@ -292,6 +301,7 @@ impl RepoEventHub {
         Self {
             metadata,
             tenant: tenant.into(),
+            intake_streams: Arc::new(tokio::sync::Semaphore::new(32)),
             inner: Mutex::new(RepoEventHubInner {
                 buffer: EventReplayBuffer::new(capacity),
                 tx,
@@ -795,6 +805,7 @@ impl TenantManager {
             TrackManager::new(SemanticGraph::default())
         };
         let record = RepoRecord {
+            intake: crate::tenant::intake::Intake::default(),
             private_lenses: BTreeMap::new(),
             retired_lenses: std::collections::BTreeSet::new(),
             restrictions: ket_daemon::security::Restrictions::default(),
@@ -892,6 +903,7 @@ impl TenantManager {
         mgr.restore_persisted_state(repo.track_state.clone());
         mgr.apply_config(tracks).map_err(TenantError::BadRequest)?;
         repo.track_state = mgr.export_persisted_state();
+        repo.invalidate_changed_submissions();
         self.metadata
             .compare_and_swap_repo(expected_version, repo)
             .map_err(map_storage_error)
@@ -2921,6 +2933,14 @@ impl TenantManager {
 
         let mut track_mgr = TrackManager::new(genesis_for_tracks);
         track_mgr.restore_persisted_state(std::mem::take(&mut repo.track_state));
+        if new_entries
+            .iter()
+            .any(|entry| track_mgr.patch_catalog.contains_key(&entry.patch.id))
+        {
+            return Err(TenantError::Conflict(
+                "Patch ID already present in hosted history".into(),
+            ));
+        }
         if let Some(ref pushed_tracks) = req.inventory.tracks {
             if !pushed_tracks.definitions.is_empty() {
                 track_mgr
@@ -2974,6 +2994,24 @@ impl TenantManager {
                     let _ = track_mgr
                         .materialize_graph(head_ids)
                         .map_err(TenantError::BadRequest)?;
+                }
+                if previous_tracks.get(track_name).is_some_and(|track| {
+                    track
+                        .patch_ids
+                        .iter()
+                        .any(|pid| !committed_ids_for_cache.contains(pid))
+                }) {
+                    let previous = repo
+                        .inventory
+                        .as_ref()
+                        .and_then(|i| i.track_heads.get(track_name))
+                        .map_or(&[][..], Vec::as_slice);
+                    if previous != head_ids {
+                        return Err(TenantError::Conflict(
+                            "Hosted Track has advanced independently".into(),
+                        ));
+                    }
+                    continue;
                 }
                 if let Some(track_state) = track_mgr.tracks.get_mut(track_name) {
                     if track_state.patch_ids != *head_ids {
@@ -3036,6 +3074,7 @@ impl TenantManager {
             });
         }
         repo.track_state = track_mgr.into_persisted_state();
+        repo.invalidate_changed_submissions();
 
         for entry in &new_entries {
             let patch = &entry.patch;
@@ -3792,7 +3831,16 @@ impl TenantManager {
             .ok_or_else(|| {
                 TenantError::NotFound(format!("repo '{}/{}' not found", caller.org, caller.repo))
             })?;
-        Ok(repo.track_state.proposals.into_values().collect())
+        let policy = self.effective_read_policy(caller)?;
+        Ok(repo
+            .track_state
+            .proposals
+            .into_values()
+            .filter(|p| {
+                !repo.intake.items.contains_key(&p.slug)
+                    || intake::reviewer(caller, &policy, &p.base_track)
+            })
+            .collect())
     }
 
     /// Create a shared proposal inside `<org>/<repo>`, deriving authors from
@@ -3816,7 +3864,7 @@ impl TenantManager {
             .get_repo(&caller.org, &caller.repo)?
             .ok_or_else(|| TenantError::NotFound(format!("repo '{ns}' not found")))?;
         let expected_version = repo.version;
-        if repo.track_state.proposals.contains_key(&req.slug) {
+        if req.slug.starts_with("external-") || repo.track_state.proposals.contains_key(&req.slug) {
             return Err(TenantError::Conflict(format!(
                 "Proposal '{}' already exists in '{ns}'",
                 req.slug
@@ -3901,6 +3949,7 @@ impl TenantManager {
             )
             .map_err(TenantError::BadRequest)?;
         repo.track_state = mgr.export_persisted_state();
+        repo.invalidate_changed_submissions();
         self.metadata
             .compare_and_swap_repo(expected_version, repo)
             .map_err(map_storage_error)?;
@@ -3964,6 +4013,9 @@ impl TenantManager {
             .get(slug)
             .cloned()
             .ok_or_else(|| TenantError::NotFound(format!("Unknown proposal: {slug}")))?;
+        if let Some(item) = repo.intake.items.get(slug) {
+            item.authorize_review(caller, req, &repo, &self.effective_read_policy(caller)?)?;
+        }
         if proposal
             .patch_ids
             .iter()
@@ -4254,6 +4306,7 @@ impl TenantManager {
             .record_proposal_approval(slug, record)
             .map_err(TenantError::Forbidden)?;
         repo.track_state = mgr.export_persisted_state();
+        repo.intake.feedback(slug, "approved");
         let integrated = self.finish_verified_proposal(&mut repo, slug)?;
         self.metadata
             .compare_and_swap_repo(expected_version, repo)
@@ -4742,6 +4795,12 @@ impl TenantManager {
                             }
                         },
                         {
+                            "name":"ket_proposal_submit","description":"Submit a canonical signed bundle for upstream admission","inputSchema":{"type":"object","required":["repository","target","bundle"],"properties":{"repository":{"type":"string"},"target":{"type":"string"},"bundle":{"type":"string"}}}
+                        },
+                        {
+                            "name":"ket_proposal_status","description":"Replay authorized revision feedback after an exclusive cursor","inputSchema":{"type":"object","required":["slug"],"properties":{"slug":{"type":"string"},"after":{"type":"integer","minimum":0}}}
+                        },
+                        {
                             "name":"ket_check","description":"Check a Frontier, admitted proposal or signed push on an enrolled runner","inputSchema":{"type":"object","properties":{"slug":{"type":"string"},"push":{"type":"object"}}}
                         },
                         {"name":"ket_land","description":"Publish a checked signed push","inputSchema":{"type":"object","required":["push"],"properties":{"push":{"type":"object"}}}},
@@ -4769,6 +4828,8 @@ impl TenantManager {
                 let args = &req["params"]["arguments"];
                 let policy = self.effective_read_policy(caller)?;
                 let payload = match name {
+                    "ket_proposal_submit" => self.intake_rpc(caller, "submit", args)?,
+                    "ket_proposal_status" => self.intake_rpc(caller, "status", args)?,
                     "ket_check" | "ket_land" | "ket_resolve" => {
                         self.delegate(caller, name, args, &policy)?
                     }
@@ -4797,7 +4858,8 @@ impl TenantManager {
                             "merkleRoot": repo.latest_merkle_root,
                             "auditEntryCount": repo.audit_entry_count,
                             "auditTipHash": repo.audit_tip_hash,
-                            "proposalCount": repo.track_state.proposals.len(),
+                            "proposalCount": repo.track_state.proposals.iter().filter(|(slug,p)|
+                                !repo.intake.items.contains_key(*slug) || intake::reviewer(caller,&policy,&p.base_track)).count(),
                             "visibleNodeCount": visible_node_count,
                             "filtered": filtered,
                         })
@@ -4966,12 +5028,17 @@ impl TenantManager {
                             .get_repo(&caller.org, &caller.repo)?
                             .ok_or_else(|| TenantError::NotFound(format!("repo '{ns}' not found")))?;
                         let cfg = repo.track_state.to_config();
+                        let mut proposals = repo.track_state.proposals;
+                        proposals.retain(|slug, p| {
+                            !repo.intake.items.contains_key(slug)
+                                || intake::reviewer(caller, &policy, &p.base_track)
+                        });
                         json!({
                             "tenant": ns,
                             "defaultLanding": cfg.default_landing,
                             "defaultProposalBase": cfg.default_proposal_base,
                             "tracks": repo.track_state.tracks,
-                            "proposals": repo.track_state.proposals,
+                            "proposals": proposals,
                         })
                     }
                     "ket_provenance" => serde_json::to_value(self.export_provenance(caller)?)
@@ -5147,6 +5214,11 @@ impl TenantManager {
         Ok(WriteLock::Local(
             locks.entry(resource.to_owned()).or_default().clone(),
         ))
+    }
+
+    pub(crate) fn intake_stream(&self, ns: &str) -> Result<tokio::sync::OwnedSemaphorePermit, TenantError> {
+        self.repo_event_hub(ns).intake_streams.clone().try_acquire_owned()
+            .map_err(|_| TenantError::QuotaExceeded("Proposal stream limit reached".into()))
     }
 
     fn repo_event_hub(&self, ns: &str) -> Arc<RepoEventHub> {
