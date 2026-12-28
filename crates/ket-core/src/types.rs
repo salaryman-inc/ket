@@ -329,6 +329,8 @@ pub struct Witness {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SuperpositionVariant {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_id: Option<String>,
     pub patch_id: PatchId,
     pub author: ActorId,
     pub intent: String,
@@ -347,10 +349,51 @@ pub struct SuperpositionVariant {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ResolutionOwnership {
+    pub owner_actor_id: ActorId,
+    pub created_at: u64,
+    pub attempt_count: u32,
+    pub can_self_resolve: bool,
+    pub escalated: bool,
+    pub escalation_reason: Option<String>,
+    pub target_track: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SuperpositionNode {
+    #[serde(flatten, default)]
+    pub resolution: Option<ResolutionOwnership>,
     pub node_id: NodeId,
     pub base: SemanticNode,
     pub variants: Vec<SuperpositionVariant>,
+}
+
+impl ResolutionOwnership {
+    pub fn escalate(&mut self, reason: &str) {
+        self.escalated = true;
+        self.can_self_resolve = false;
+        self.escalation_reason = Some(reason.into());
+    }
+}
+
+impl std::fmt::Display for ResolutionOwnership {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let age = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+            .saturating_sub(self.created_at);
+        write!(
+            f,
+            "Owner {} · age {age}s · {} failed attempts · canSelfResolve={} · escalated={}",
+            self.owner_actor_id, self.attempt_count, self.can_self_resolve, self.escalated
+        )?;
+        if let Some(reason) = &self.escalation_reason {
+            write!(f, " ({reason})")?;
+        }
+        Ok(())
+    }
 }
 
 /// Source layout and import metadata that must survive signed patch replay.

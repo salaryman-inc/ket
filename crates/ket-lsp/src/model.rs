@@ -241,6 +241,7 @@ pub(crate) struct VariantSummary {
 
 #[derive(Debug, Clone)]
 pub(crate) struct SuperpositionRecord {
+    pub(crate) resolution: Option<ket_core::ResolutionOwnership>,
     pub(crate) node_id: String,
     pub(crate) symbol: String,
     pub(crate) module: String,
@@ -383,6 +384,7 @@ impl LspWorkspaceState {
                             .collect()
                     });
                     Some(SuperpositionRecord {
+                        resolution: serde_json::from_value(s.clone()).ok(),
                         node_id: s["nodeId"].as_str()?.to_string(),
                         symbol: redaction.redact_text(s["symbol"].as_str().unwrap_or_default()),
                         module: module.to_string(),
@@ -499,6 +501,7 @@ impl LspWorkspaceState {
             .iter()
             .filter(|s| !node_confidentiality_level(&s.base).is_restricted_target())
             .map(|s| SuperpositionRecord {
+                resolution: s.resolution.clone(),
                 node_id: s.node_id.clone(),
                 symbol: redaction.redact_text(&format!("{}::{}", s.base.module, s.base.name)),
                 module: s.base.module.clone(),

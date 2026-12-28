@@ -433,6 +433,9 @@ pub(super) fn inspect(
     }
     for s in &ws.repo.active_superpositions {
         if target.is_none_or(|t| resolve::matches(s, t) || s.base.file_path.as_deref() == Some(t)) {
+            if let Some(state) = &s.resolution {
+                println!("{state}");
+            }
             resolve::display_with_format(ws, s, diff, effective_format)?;
         }
     }

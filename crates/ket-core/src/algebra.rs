@@ -492,6 +492,7 @@ pub fn apply_patch_set(base: &SemanticGraph, patches: &[CausalPatch]) -> ApplyPa
                     ..
                 } => {
                     variants.push(SuperpositionVariant {
+                        goal_id: p.goal_id.clone(),
                         patch_id: p.id.clone(),
                         author: p.author.clone(),
                         intent: p.intent.clone(),
@@ -513,6 +514,7 @@ pub fn apply_patch_set(base: &SemanticGraph, patches: &[CausalPatch]) -> ApplyPa
                     ..
                 } => {
                     variants.push(SuperpositionVariant {
+                        goal_id: p.goal_id.clone(),
                         patch_id: p.id.clone(),
                         author: p.author.clone(),
                         intent: p.intent.clone(),
@@ -534,6 +536,7 @@ pub fn apply_patch_set(base: &SemanticGraph, patches: &[CausalPatch]) -> ApplyPa
                     ..
                 } => {
                     variants.push(SuperpositionVariant {
+                        goal_id: p.goal_id.clone(),
                         patch_id: p.id.clone(),
                         author: p.author.clone(),
                         intent: p.intent.clone(),
@@ -551,6 +554,7 @@ pub fn apply_patch_set(base: &SemanticGraph, patches: &[CausalPatch]) -> ApplyPa
         }
         if variants.len() >= 2 {
             superpositions.push(SuperpositionNode {
+                resolution: None,
                 node_id: node_id.to_string(),
                 base: base_node,
                 variants,

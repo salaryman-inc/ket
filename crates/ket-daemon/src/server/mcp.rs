@@ -16,7 +16,7 @@ use axum::routing::post;
 use axum::{Extension, Json, Router};
 use futures_util::stream;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -30,6 +30,7 @@ struct Session {
     subscriptions: Mutex<Subscriptions>,
     receiver: Arc<AsyncMutex<broadcast::Receiver<Update>>>,
     watermark: Mutex<SessionWatermark>,
+    owned_patches: Mutex<BTreeSet<String>>,
     closed: Notify,
 }
 
@@ -55,6 +56,7 @@ impl Sessions {
             subscriptions: Mutex::default(),
             receiver: Arc::new(AsyncMutex::new(dispatcher.events.subscribe_live())),
             watermark: Mutex::new(initial_watermark),
+            owned_patches: Mutex::default(),
             closed: Notify::new(),
         };
         sessions.insert(id.clone(), (Instant::now(), Arc::new(session)));
@@ -155,6 +157,28 @@ async fn request(
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
             if !prepare_only && response_allows_notice(&rpc_resp) {
                 let post_snapshot = state.snapshot();
+                if matches!(tool_name.as_str(), "ket_land" | "ket_edit") {
+                    if let Some(result) = rpc_resp
+                        .pointer("/result/content/0/text")
+                        .and_then(Value::as_str)
+                        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                        .filter(|r| r["status"] == "superposition" && r["canSelfResolve"] == true)
+                    {
+                        if let Some(id) = result["patchId"].as_str() {
+                            let mut owned = session
+                                .owned_patches
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            owned.retain(|pid| {
+                                post_snapshot
+                                    .active_superpositions
+                                    .iter()
+                                    .any(|s| s.variants.iter().any(|v| &v.patch_id == pid))
+                            });
+                            owned.insert(id.to_owned());
+                        }
+                    }
+                }
                 let post_watermark = post_snapshot.watermark();
                 let last_observed = {
                     let mut guard = session
@@ -242,10 +266,23 @@ fn resolve_caller_policy(snapshot: &Snapshot, args: &Value) -> CallerReadPolicy 
 }
 
 async fn terminate(
+    State(state): State<Arc<Dispatcher>>,
     Extension(sessions): Extension<Arc<Sessions>>,
     headers: HeaderMap,
 ) -> Result<StatusCode, StatusCode> {
-    sessions.get(&headers, true)?.closed.notify_one();
+    let session = sessions.get(&headers, true)?;
+    session.closed.notify_one();
+    let owned = session
+        .owned_patches
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if !owned.is_empty() {
+        state
+            .write(move |ws| ws.escalate_closed_session(&owned))
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

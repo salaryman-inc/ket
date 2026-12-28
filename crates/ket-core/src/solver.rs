@@ -345,7 +345,23 @@ impl KetRepo {
             .select_affected_witnesses_indexed(&changed_ids, &self.registered_witnesses);
 
         let has_removed = patches.iter().any(|p| !p.removed_witnesses.is_empty());
-        let has_added = patches.iter().any(|p| !p.witnesses.is_empty());
+        let resolution_witnesses: Vec<_> = patches
+            .iter()
+            .flat_map(|p| &p.mutates)
+            .filter_map(|op| match op {
+                GraphOp::ResolveSuperposition { node_id, .. } => Some(node_id),
+                _ => None,
+            })
+            .flat_map(|id| {
+                self.active_superpositions
+                    .iter()
+                    .filter(move |s| &s.node_id == id)
+            })
+            .flat_map(|s| &s.variants)
+            .flat_map(|v| &v.witnesses)
+            .collect();
+        let has_added =
+            !resolution_witnesses.is_empty() || patches.iter().any(|p| !p.witnesses.is_empty());
 
         if !has_removed && !has_added {
             return selection.witnesses.into_iter().cloned().collect();
@@ -377,6 +393,11 @@ impl KetRepo {
                         targeted.push(w.clone());
                     }
                 }
+            }
+        }
+        for witness in resolution_witnesses {
+            if !targeted.contains(witness) {
+                targeted.push(witness.clone());
             }
         }
         targeted
@@ -1178,10 +1199,12 @@ impl KetRepo {
                                     dag_head.or_else(|| self.last_writer_by_node.get(node_id));
                                 let base_for_sup = base_node.unwrap_or(cur_node);
                                 stale_superpositions.push(SuperpositionNode {
+                                    resolution: None,
                                     node_id: node_id.clone(),
                                     base: base_for_sup.clone(),
                                     variants: vec![
                                         SuperpositionVariant {
+                                            goal_id: head_writer.and_then(|w| w.goal_id.clone()),
                                             patch_id: head_writer.map_or_else(
                                                 || format!("frontier:{current_frontier}"),
                                                 |w| w.id.clone(),
@@ -1198,13 +1221,15 @@ impl KetRepo {
                                             contract: cur_node.contract.clone(),
                                             body: cur_node.body.clone(),
                                             edges: cur_node.edges.clone(),
-                                            witnesses: vec![],
+                                            witnesses: head_writer
+                                                .map_or_default(|w| w.witnesses.clone()),
                                             symbol_spans: cur_node
                                                 .is_span_indexed()
                                                 .then(|| cur_node.symbol_spans.clone()),
                                             blob_ref: cur_node.blob_ref.clone(),
                                         },
                                         SuperpositionVariant {
+                                            goal_id: p.goal_id.clone(),
                                             patch_id: p.id.clone(),
                                             author: p.author.clone(),
                                             intent: p.intent.clone(),
@@ -1246,10 +1271,12 @@ impl KetRepo {
                                     dag_head.or_else(|| self.last_writer_by_node.get(node_id));
                                 let base_for_sup = base_node.unwrap_or(cur_node);
                                 stale_superpositions.push(SuperpositionNode {
+                                    resolution: None,
                                     node_id: node_id.clone(),
                                     base: base_for_sup.clone(),
                                     variants: vec![
                                         SuperpositionVariant {
+                                            goal_id: head_writer.and_then(|w| w.goal_id.clone()),
                                             patch_id: head_writer.map_or_else(
                                                 || format!("frontier:{current_frontier}"),
                                                 |w| w.id.clone(),
@@ -1266,13 +1293,15 @@ impl KetRepo {
                                             contract: cur_node.contract.clone(),
                                             body: cur_node.body.clone(),
                                             edges: cur_node.edges.clone(),
-                                            witnesses: vec![],
+                                            witnesses: head_writer
+                                                .map_or_default(|w| w.witnesses.clone()),
                                             symbol_spans: cur_node
                                                 .is_span_indexed()
                                                 .then(|| cur_node.symbol_spans.clone()),
                                             blob_ref: cur_node.blob_ref.clone(),
                                         },
                                         SuperpositionVariant {
+                                            goal_id: p.goal_id.clone(),
                                             patch_id: p.id.clone(),
                                             author: p.author.clone(),
                                             intent: p.intent.clone(),
@@ -1412,14 +1441,30 @@ impl KetRepo {
         }
 
         if !stale_superpositions.is_empty() {
-            next_superpositions.extend(stale_superpositions.clone());
+            let mut merged: Vec<SuperpositionNode> = Vec::new();
+            for conflict in stale_superpositions {
+                if let Some(current) = merged.iter_mut().find(|s| s.node_id == conflict.node_id) {
+                    for variant in conflict.variants {
+                        if !current
+                            .variants
+                            .iter()
+                            .any(|v| v.patch_id == variant.patch_id)
+                        {
+                            current.variants.push(variant);
+                        }
+                    }
+                } else {
+                    merged.push(conflict);
+                }
+            }
+            next_superpositions.extend(merged.clone());
             still_pending.extend(comp);
             component_reports.push(ComponentReport {
                 patch_ids: comp_ids.clone(),
                 outcome: ComponentOutcome::Superposition,
                 advanced_patch_ids: vec![],
                 held_patch_ids: comp_ids,
-                superpositions: stale_superpositions,
+                superpositions: merged,
                 causal_conflicts: stale_causal,
                 structural_conflicts: vec![],
                 verification: None,
