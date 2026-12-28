@@ -1692,16 +1692,11 @@ fn ready(ws: &KetWorkspaceServer) -> Result<()> {
     Ok(())
 }
 
-fn build_push_bundle(
+/// Validate the push identity before contacting a remote for its existing history.
+fn authorized_push_signer(
     ws: &KetWorkspaceServer,
     auth: Option<&RemoteAuth>,
-    previous: &[ShortLivedCert],
-) -> Result<(
-    FrontierCheckpoint,
-    FrontierCheckpoint,
-    SyncInventory,
-    SyncHead,
-)> {
+) -> Result<ActorKeyPair> {
     ensure_settled_for_sync(ws)?;
     let (signer, cert_val) = if let Some(cert) = auth.and_then(|a| a.cert.as_ref()) {
         let key = if let Some(cert_key) = auth.and_then(|a| a.cert_key.as_ref()) {
@@ -1733,6 +1728,20 @@ fn build_push_bundle(
             signer.actor_id
         ));
     }
+    Ok(signer)
+}
+
+fn build_push_bundle(
+    ws: &KetWorkspaceServer,
+    auth: Option<&RemoteAuth>,
+    signer: ActorKeyPair,
+    previous: &[ShortLivedCert],
+) -> Result<(
+    FrontierCheckpoint,
+    FrontierCheckpoint,
+    SyncInventory,
+    SyncHead,
+)> {
     ws.publish_locked()?;
     let initial = ws
         .object_store
@@ -1851,7 +1860,8 @@ pub fn push_with_lock_ttl(
 ) -> Result<Transfer> {
     let _lock = ws.lock_snapshot()?;
     ready(ws)?;
-    let (initial, checkpoint, inventory, head) = build_push_bundle(ws, None, &[])?;
+    let signer = authorized_push_signer(ws, None)?;
+    let (initial, checkpoint, inventory, head) = build_push_bundle(ws, None, signer, &[])?;
     if !inventory.excision_records.is_empty() || inventory.excision_epoch > 0 {
         let entries = ws.log.entries.try_as_slice()?;
         let verified_excised = verify_excision_sync_records(
@@ -1973,6 +1983,7 @@ pub fn push_url_with_timeouts(
     )?;
     let _lock = ws.lock_snapshot()?;
     ready(ws)?;
+    let signer = authorized_push_signer(ws, resolved_auth.as_ref())?;
     let refs = store.fetch_refs()?;
     let previous = refs.head.zip(refs.inventory)
         .map(|(head, inventory)| {
@@ -1982,7 +1993,7 @@ pub fn push_url_with_timeouts(
         .transpose()?;
     let previous_certs = previous.as_ref().map_or(&[][..], |inv| inv.certs.as_slice());
     let (initial, checkpoint, inventory, head) =
-        build_push_bundle(ws, resolved_auth.as_ref(), previous_certs)?;
+        build_push_bundle(ws, resolved_auth.as_ref(), signer, previous_certs)?;
     let mut stats = Transfer {
         frontier: ws.repo.frontier_id(),
         ..Transfer::default()
