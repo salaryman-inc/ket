@@ -472,6 +472,7 @@ impl KetWorkspaceServer {
             "check":check,"summary":summary,"checks":checks,"checkCount":result.witness_results.len(),
             "locations":locations,"affectedSymbols":symbols.iter().take(16).collect::<Vec<_>>(),
             "expected":failed.map(|w|&w.description),"actual":failed.and_then(|w|w.error.as_deref()).or_else(||result.type_errors.first().map(String::as_str)),
+            "cacheHits":result.timings.cache_hits,
             "durationMs":result.timings.total_ms.round() as u64,
             "durationUs":(result.timings.total_ms * 1_000.0).round() as u64});
         self.feedback(slug, "verification", data);

@@ -10,11 +10,15 @@ target/release/ket bench --suite b --max-nodes 1000000 --max-patches 100000 --sa
 cargo test --release --locked -p ket-cli --test bench -- --nocapture
 ```
 
-The default runs both suites with Git, up to 100,000 nodes and 10,000 patches. The release comparison test prints both formats. For a quick systems check use `--suite b --max-nodes 1000 --max-patches 10 --samples 3`. Reserve several GiB for the full ladder. Suite A launches hundreds of local processes and can take several minutes.
+The default CLI invocation runs Suites A and B with Git, up to 100,000 nodes and 10,000 patches. The release comparison test prints both formats. For a quick systems check use `--suite b --max-nodes 1000 --max-patches 10 --samples 3`. Reserve several GiB for the full ladder. Suite A launches hundreds of local processes and can take several minutes.
 
 `--out DIR` writes or replaces `bench.json` and `bench.md` from the same observations. Stdout defaults to Markdown. Use `--json` for machine-readable stdout. JSON schema 1 includes options, environment, and rows keyed by suite, workload, size and system. Times are wall-clock microseconds, sizes are bytes and percentages use a 0–100 scale. A dash in Markdown or a missing/null JSON metric means unavailable or inapplicable. Tool failures and invalid results fail the command. The optional `--jj` comparison requires jj with the built-in Mergiraf configuration and a separate `mergiraf` executable (tested with jj 0.48 and Mergiraf 0.20).
 
 Use the same commit, machine, power settings, tool versions and options for repeat runs. Record the git revision alongside the output and run on an idle machine. Fixtures have fixed order, identities, values and edit sets. Timings, process memory and compressed sizes can vary. Use several independent runs before drawing conclusions. The tests check results and counts without setting wall-clock thresholds.
+
+## Suite C
+
+[Live swarm instructions and metric definitions](benchmarks/live-swarm/README.md) cover the separate Node runner for Git worktrees, disk lenses and signed MCP workers. To exercise the entire comparison offline after installing the SDK dependencies and building the debug CLI, run `node benchmarks/live-swarm/run.mjs --mock` followed by `node benchmarks/live-swarm/verify.mjs`. The runner includes a disjoint control, a private acceptance oracle and a separate automatic Proposal gate experiment. Mock results measure orchestration only.
 
 ## Suite A
 

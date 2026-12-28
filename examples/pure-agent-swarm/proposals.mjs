@@ -5,7 +5,7 @@ import { tool } from "./model.mjs";
 import { checked } from "./workspace.mjs";
 
 // Approval uses a dedicated payload rather than the proxy's generic RPC signature.
-async function approve(workspace, state, reviewedEndpoint) {
+export async function approve(workspace, state, reviewedEndpoint) {
   const { cli, clients, reviewer } = workspace;
   const { slug, currentRevision, targetFrontier } = state;
   const targetTrack = state.revisions.at(-1).baseTrack;

@@ -199,6 +199,15 @@ jobs:
           node --test examples/pure-agent-swarm/model.test.mjs
           examples/pure-agent-swarm/run --mock
 
+      - name: Verify offline Suite C across all arms and workloads
+        if: needs.workflow-security.outputs.code_changed == 'true'
+        env:
+          KET_BIN: target/debug/ket
+        run: |
+          node --test benchmarks/live-swarm/suite.test.mjs
+          node benchmarks/live-swarm/run.mjs --mock
+          node benchmarks/live-swarm/verify.mjs
+
   macos-ci:
     name: macOS CI (Clippy & OS Tests)
     needs: [workflow-security]
