@@ -249,6 +249,7 @@ const fn edge_kind_code(kind: &EdgeKind) -> u8 {
         EdgeKind::EffectFs => 8,
         EdgeKind::EffectEnv => 9,
         EdgeKind::References => 10,
+        EdgeKind::DerivedFrom => 11,
     }
 }
 

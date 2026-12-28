@@ -1576,6 +1576,11 @@ impl Checks<'_> {
         {
             return deps::failure("Verification failed (fail-closed): isolated runner unavailable".into());
         }
+        if let Err(reason) =
+            ket_lang::derived::verify(graph, self.registry.resource_registry().map(AsRef::as_ref))
+        {
+            return deps::failure(reason);
+        }
         let authorized = || {
             if let Some((server, actor)) = self.local {
                 return server.local_deps_allowed(actor);
@@ -1724,6 +1729,11 @@ impl Checks<'_> {
         target_track: Option<&str>,
     ) -> VerificationResult {
         let graph = &repo.graph;
+        if let Err(reason) =
+            ket_lang::derived::verify(graph, self.registry.resource_registry().map(AsRef::as_ref))
+        {
+            return deps::failure(reason);
+        }
         let mut policy = self.sandbox_policy(graph, &[]);
         let prepared = match self.deps.prepare(
             graph,

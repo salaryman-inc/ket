@@ -230,6 +230,7 @@ pub fn effects(graph: &SemanticGraph, sensitive: &BTreeSet<String>) -> EffectSna
                 EdgeKind::Calls
                 | EdgeKind::Reads
                 | EdgeKind::UsesResource
+                | EdgeKind::DerivedFrom
                 | EdgeKind::References => reverse.entry(&e.to).or_default().push(id),
                 _ => {}
             }
@@ -252,6 +253,7 @@ pub fn effects(graph: &SemanticGraph, sensitive: &BTreeSet<String>) -> EffectSna
                         EdgeKind::Calls
                             | EdgeKind::Reads
                             | EdgeKind::UsesResource
+                            | EdgeKind::DerivedFrom
                             | EdgeKind::References
                     ) {
                         stack.push(&edge.to);

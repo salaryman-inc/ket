@@ -174,7 +174,7 @@ Run `ket check <project-dir>` from a trusted checkout after installing its depen
 - Rust projects run `cargo check --workspace` with `--locked` when a lockfile exists. Standalone Rust fixtures still use `rustc`.
 - Python checks use the project's `.venv` for compilation, top-level package discovery and witnesses. Use `KET_PYTHON_CMD` for an interpreter managed elsewhere.
 
-Nested `.gitignore` and `.ketignore` files use Git-style patterns. Within each directory ket reads `.ketignore` last. It always skips `.git`, `.ket`, `.ket-lens`, `node_modules`, `target`, `.venv`, common generated directories and symlinks. Other files, including lockfiles and images, pass through as assets. Checkpoints deduplicate binary files and assets of at least 1 MiB by SHA-384 digest.
+Nested `.gitignore` and `.ketignore` files use Git-style patterns. Within each directory ket reads `.ketignore` last. It always skips `.git`, `.ket`, `.ket-lens`, `node_modules`, `target`, `.venv`, common generated directories and symlinks. Other files, including lockfiles and images, pass through as assets. Ket stores binary assets as content-addressed `BlobRef` pointers. [Derived resources](docs/derived-resources.md) let you pin an exporter and block stale generated files during check and land.
 
 ### Check or upgrade a workspace
 

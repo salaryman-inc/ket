@@ -190,6 +190,7 @@ pub enum EdgeKind {
     EffectFs,
     EffectEnv,
     References,
+    DerivedFrom,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]

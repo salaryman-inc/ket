@@ -647,6 +647,12 @@ impl ResourceRegistry {
                 .map_err(|e| e.to_string())?
                 .to_string_lossy()
                 .replace('\\', "/");
+            if crate::derived::has_sidecar(&path) {
+                all_nodes.push(crate::try_asset_node_from_file(
+                    &path, &rel, chunk_store, None, codecs,
+                )?);
+                continue;
+            }
             let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
             let out = self.ingest_file(&rel, &bytes, chunk_store, codecs)?;
             all_nodes.extend(out.nodes);
@@ -658,6 +664,7 @@ impl ResourceRegistry {
         }
         let contracts = self.extract_contracts(&graph)?;
         apply_resource_link_result(&mut graph, contracts);
+        crate::derived::relink(&mut graph)?;
         Ok(graph)
     }
 
