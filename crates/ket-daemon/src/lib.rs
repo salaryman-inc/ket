@@ -236,7 +236,14 @@ mod tests {
             .collect();
         assert_eq!(
             tool_names,
-            vec!["ket_explore", "ket_read", "ket_check", "ket_land", "ket_resolve"]
+            vec![
+                "ket_explore",
+                "ket_search",
+                "ket_read",
+                "ket_check",
+                "ket_land",
+                "ket_resolve"
+            ]
         );
 
         open_human_lens(&ws.registry, &ws.repo.graph, ide_tmp.path(), "F0").unwrap();

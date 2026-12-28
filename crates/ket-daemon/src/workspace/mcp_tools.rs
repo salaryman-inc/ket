@@ -78,12 +78,51 @@ fn status_like_schema() -> Value {
     })
 }
 
+fn explore_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "module": { "type": "string", "description": "Optional module prefix or glob filter (e.g. 'pricing', 'src/*')" },
+            "file": { "type": "string", "description": "Optional workspace-relative file path, directory prefix, or glob filter (e.g. 'src/pricing.ts', 'src/*.ts')" },
+            "kind": { "type": "string", "description": "Optional node kind filter (e.g. 'function', 'struct', 'class', 'type', 'const', 'test', 'resource', 'secret'; comma-separated allowed)" },
+            "query": { "type": "string", "description": "Optional case-insensitive substring match against symbol name, signature, module, or file path" },
+            "limit": { "type": "integer", "minimum": 1, "description": "Maximum number of nodes to return per page for deterministic pagination" },
+            "cursor": { "type": "string", "description": "Pagination cursor returned in nextCursor from a previous ket_explore call" },
+            "summaryOnly": { "type": "boolean", "description": "When true, return a compact module tree, node counts per module/kind, and active conflict counts without dumping every node" },
+            "actorId": { "type": "string", "description": "Optional actor ID for capability-filtered exploration" },
+            "cert": cert_prop("Optional short-lived ML-DSA-87 actor certificate")
+        }
+    })
+}
+
+fn search_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "query": { "type": "string", "description": "Substring or regex pattern to search across rendered code bodies, symbol names, and signatures" },
+            "regex": { "type": "boolean", "description": "When true, interpret query as a bounded regular expression (defaults to false)" },
+            "caseSensitive": { "type": "boolean", "description": "When true, match case-sensitively (defaults to false)" },
+            "callersOf": { "type": "string", "description": "Find direct and cross-language polyglot callers referencing this symbol alias (module::name) or nodeId" },
+            "calleesOf": { "type": "string", "description": "Find direct and cross-language polyglot callees referenced by this symbol alias (module::name) or nodeId" },
+            "module": { "type": "string", "description": "Optional module prefix or glob filter" },
+            "file": { "type": "string", "description": "Optional file path, prefix, or glob filter" },
+            "kind": { "type": "string", "description": "Optional node kind filter (e.g. 'function', 'struct', 'class', 'test', 'resource')" },
+            "limit": { "type": "integer", "minimum": 1, "description": "Maximum number of matching nodes to return (defaults to 50)" },
+            "actorId": { "type": "string", "description": "Optional actor ID for capability-filtered search" },
+            "cert": cert_prop("Optional short-lived ML-DSA-87 actor certificate")
+        }
+    })
+}
+
 fn read_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "nodeId": { "type": "string", "description": "Semantic node ID to read (provide nodeId or symbol)" },
-            "symbol": { "type": "string", "description": "Symbol alias (name or module::name) to read (provide nodeId or symbol)" },
+            "nodeId": { "type": "string", "description": "Semantic node ID to read (provide nodeId, symbol, file, or module)" },
+            "symbol": { "type": "string", "description": "Symbol alias (name or module::name) to read (provide nodeId, symbol, file, or module)" },
+            "file": { "type": "string", "description": "Workspace-relative file path to read as a line-numbered projected file with symbol map" },
+            "module": { "type": "string", "description": "Module name to read as a line-numbered projected module with symbol map" },
+            "includeContext": { "type": "boolean", "description": "When reading a single symbol, include direct caller/callee signatures, module imports/types, linked witnesses, and superposition status (defaults to true)" },
             "actorId": { "type": "string", "description": "Optional actor ID for capability-filtered or tracked reads" },
             "cert": cert_prop("Optional short-lived ML-DSA-87 actor certificate"),
             "timestamp": { "type": "integer", "description": "Unix timestamp in seconds required when readSignature is supplied" },
@@ -207,12 +246,17 @@ pub(super) fn tool_definitions(profile: McpProfile) -> Vec<Value> {
         return vec![
             json!({
                 "name": "ket_explore",
-                "description": "Explore semantic graph nodes, Frontier status & active superpositions",
-                "inputSchema": status_like_schema()
+                "description": "Explore semantic graph nodes, Frontier status & active superpositions with optional filters, pagination, or summaryOnly view",
+                "inputSchema": explore_schema()
+            }),
+            json!({
+                "name": "ket_search",
+                "description": "Search rendered code bodies, symbols, and signatures by substring/regex or traverse direct and polyglot callers/callees",
+                "inputSchema": search_schema()
             }),
             json!({
                 "name": "ket_read",
-                "description": "Read a semantic node by nodeId or module::name symbol alias",
+                "description": "Read a semantic node with neighborhood context (nodeId/symbol) or a line-numbered projected file/module view (file/module)",
                 "inputSchema": read_schema()
             }),
             json!({
@@ -251,8 +295,13 @@ pub(super) fn tool_definitions(profile: McpProfile) -> Vec<Value> {
             }
         }),
         json!({
+            "name": "ket_search",
+            "description": "Search rendered code bodies, symbols, and signatures by substring/regex or traverse direct and polyglot callers/callees",
+            "inputSchema": search_schema()
+        }),
+        json!({
             "name": "ket_read",
-            "description": "Read a node by nodeId or module::name alias",
+            "description": "Read a semantic node with neighborhood context (nodeId/symbol) or a line-numbered projected file/module view (file/module)",
             "inputSchema": read_schema()
         }),
         json!({

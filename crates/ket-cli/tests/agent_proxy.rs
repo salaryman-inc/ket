@@ -1452,7 +1452,13 @@ fn agent_proxy_and_stdio_expose_clean_schemas_descriptions_and_prompts() {
         .as_array()
         .unwrap()
         .clone();
-    assert_eq!(proxy_tools.len(), 5);
+    assert_eq!(proxy_tools.len(), 6);
+    assert!(proxy_tools.iter().any(|t| t["name"] == "ket_search"));
+    let proxy_read = proxy_tools.iter().find(|t| t["name"] == "ket_read").unwrap();
+    let proxy_read_props = proxy_read["inputSchema"]["properties"].as_object().unwrap();
+    for expected in ["nodeId", "symbol", "file", "module", "includeContext"] {
+        assert!(proxy_read_props.contains_key(expected));
+    }
     for tool in &proxy_tools {
         let name = tool["name"].as_str().unwrap();
         let desc = tool["description"].as_str().unwrap();
@@ -1601,4 +1607,182 @@ fn agent_proxy_and_stdio_expose_clean_schemas_descriptions_and_prompts() {
             }
         }
     }
+}
+
+#[test]
+fn agent_proxy_filtered_explore_search_and_projected_file_read_deps() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("repo");
+    fs::create_dir(&root).unwrap();
+    fs::write(
+        root.join("pricing.py"),
+        "def tax(cents: int) -> int:\n    return int(cents * 825 // 10000)\n\ndef total(cents: int) -> int:\n    return cents + tax(cents)\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("secret_ops.py"),
+        "def margin_formula(cents: int) -> int:\n    return cents * 421337\n",
+    )
+    .unwrap();
+    run(&root, &["init"]);
+
+    for actor in ["alice", "bob"] {
+        run(
+            &root,
+            &[
+                "actor",
+                "keygen",
+                actor,
+                "--key",
+                &format!("../{actor}.key"),
+                "--public-out",
+                &format!("../{actor}.pub"),
+            ],
+        );
+    }
+    run(
+        &root,
+        &[
+            "cert",
+            "issue",
+            "alice",
+            "--public-key",
+            "../alice.pub",
+            "--out",
+            "../alice.cert",
+            "--allowed-modules",
+            "*",
+        ],
+    );
+    run(
+        &root,
+        &[
+            "cert",
+            "issue",
+            "bob",
+            "--public-key",
+            "../bob.pub",
+            "--out",
+            "../bob.cert",
+            "--allowed-modules",
+            "pricing",
+            "--allowed-read-modules",
+            "pricing",
+        ],
+    );
+
+    let mut daemon = Process(
+        ket(&root)
+            .args(["serve-http", ".", "--profile", "agent", "--port", "0"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let start = Instant::now();
+    let descriptor: Value = loop {
+        if let Ok(raw) = fs::read(root.join(".ket/daemon.json")) {
+            break serde_json::from_slice(&raw).unwrap();
+        }
+        assert!(
+            daemon.0.try_wait().unwrap().is_none() && start.elapsed() < Duration::from_secs(20)
+        );
+        thread::sleep(Duration::from_millis(25));
+    };
+
+    let mut alice = Peer::start(
+        &root,
+        &[
+            "agent-proxy",
+            "--daemon",
+            descriptor["addr"].as_str().unwrap(),
+            "--cert",
+            "../alice.cert",
+            "--key",
+            "../alice.key",
+        ],
+    );
+    let mut bob = Peer::start(
+        &root,
+        &[
+            "agent-proxy",
+            "--daemon",
+            descriptor["addr"].as_str().unwrap(),
+            "--cert",
+            "../bob.cert",
+            "--key",
+            "../bob.key",
+        ],
+    );
+
+    let summary = alice.tool("ket_explore", &json!({ "summaryOnly": true }));
+    assert_eq!(summary["ok"], true, "{summary}");
+    assert_eq!(summary["summaryOnly"], true);
+    assert!(summary.get("nodes").is_none());
+    assert_eq!(summary["moduleCount"], 2);
+
+    let bob_explore = bob.tool("ket_explore", &json!({ "summaryOnly": true }));
+    assert_eq!(bob_explore["ok"], true, "{bob_explore}");
+    assert_eq!(bob_explore["filtered"], true);
+    assert_eq!(bob_explore["moduleCount"], 1);
+    assert_eq!(bob_explore["modules"][0]["module"], "pricing");
+
+    let search_hit = alice.tool("ket_search", &json!({ "query": "825" }));
+    assert_eq!(search_hit["ok"], true, "{search_hit}");
+    assert_eq!(search_hit["count"], 1);
+    assert_eq!(search_hit["matches"][0]["symbol"], "pricing::tax");
+
+    let callers = alice.tool("ket_search", &json!({ "callersOf": "pricing::tax" }));
+    assert_eq!(callers["ok"], true, "{callers}");
+    assert!(callers["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["symbol"] == "pricing::total"));
+
+    let bob_secret_search = bob.tool("ket_search", &json!({ "query": "421337" }));
+    assert_eq!(bob_secret_search["ok"], true, "{bob_secret_search}");
+    assert_eq!(bob_secret_search["count"], 0);
+    assert_eq!(bob_secret_search["filtered"], true);
+
+    let bob_denied_file = bob.tool("ket_read", &json!({ "file": "secret_ops.py" }));
+    assert_eq!(bob_denied_file["ok"], false, "{bob_denied_file}");
+    assert_eq!(bob_denied_file["status"], "security_rejected");
+    assert_eq!(bob_denied_file["reason"], "read_module_denied");
+
+    let alice_file = alice.tool("ket_read", &json!({ "file": "pricing.py" }));
+    assert_eq!(alice_file["ok"], true, "{alice_file}");
+    assert_eq!(alice_file["view"], "file");
+    assert_eq!(alice_file["readTracked"], true);
+    assert_eq!(alice_file["trackedCount"], 2);
+    assert!(alice_file["code"].as_str().unwrap().starts_with("1: "));
+    assert_eq!(alice_file["symbols"].as_array().unwrap().len(), 2);
+
+    let bob_mod = bob.tool("ket_read", &json!({ "module": "pricing" }));
+    assert_eq!(bob_mod["ok"], true, "{bob_mod}");
+    assert_eq!(bob_mod["view"], "module");
+    assert_eq!(bob_mod["readTracked"], true);
+    assert_eq!(bob_mod["trackedCount"], 2);
+
+    let land_a = alice.tool(
+        "ket_land",
+        &json!({
+            "symbol": "pricing::tax",
+            "intent": "Adjust tax rate to 9%",
+            "code": "def tax(cents: int) -> int:\n    return int(cents * 900 // 10000)\n"
+        }),
+    );
+    assert_eq!(land_a["ok"], true, "{land_a}");
+
+    let land_b = bob.tool(
+        "ket_land",
+        &json!({
+            "symbol": "pricing::tax",
+            "intent": "Adjust tax rate to 10%",
+            "code": "def tax(cents: int) -> int:\n    return int(cents * 1000 // 10000)\n"
+        }),
+    );
+    assert_eq!(
+        land_b["status"], "superposition",
+        "projected module read via proxy must track base frontier for concurrent conflict detection: {land_b}"
+    );
 }

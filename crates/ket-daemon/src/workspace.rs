@@ -1,4 +1,5 @@
 mod binding;
+mod discovery;
 mod mcp_tools;
 mod probes;
 mod read;
@@ -6,9 +7,11 @@ mod readonly;
 mod secrets;
 mod webhook;
 pub(crate) use access::ReadAuthoritySnapshot;
+pub(crate) use discovery::{build_explore_response, execute_search};
 pub(crate) use read::{
     classify_node_read_access, filter_status_payload_for_policy, filter_ui_state_for_policy,
-    reject_read, render_safe_node_code, NodeReadAccess, ReadTracking,
+    reject_read, render_safe_node_code, NodeReadAccess, ReadContextData, ReadTracking,
+    WitnessSummary,
 };
 pub use readonly::{FileMetadataStamp, ReadOnlyWorkspaceSnapshot, WorkspaceDirFingerprint};
 pub use secrets::{
@@ -101,12 +104,13 @@ impl McpProfile {
         match self {
             Self::Agent => matches!(
                 name,
-                "ket_explore" | "ket_read" | "ket_check" | "ket_land" | "ket_resolve"
+                "ket_explore" | "ket_search" | "ket_read" | "ket_check" | "ket_land" | "ket_resolve"
             ),
             Self::Full => matches!(
                 name,
                 "ket_status"
                     | "ket_explore"
+                    | "ket_search"
                     | "ket_list_nodes"
                     | "ket_read"
                     | "ket_diff"
@@ -190,11 +194,33 @@ pub fn sign_read_args(
     mut args: Value,
     cert: Option<&ShortLivedCert>,
 ) -> Result<Value, String> {
-    let target = args["nodeId"]
+    let target = if let Some(id) = args["nodeId"]
         .as_str()
-        .or_else(|| args["symbol"].as_str())
-        .ok_or_else(|| "ket_read requires nodeId or symbol".to_string())?
-        .to_string();
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        id.to_string()
+    } else if let Some(sym) = args["symbol"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        sym.to_string()
+    } else if let Some(file) = args["file"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        format!("file:{file}")
+    } else if let Some(module) = args["module"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        format!("module:{module}")
+    } else {
+        return Err("ket_read requires nodeId, symbol, file, or module".to_string());
+    };
     let timestamp = unix_now_secs();
     let payload = canonical_read_payload(&signer.actor_id, &target, timestamp)?;
     let sig = signer.sign_bytes(&payload)?;
@@ -5479,6 +5505,7 @@ impl KetWorkspaceServer {
             }
             "ket_status"
             | "ket_explore"
+            | "ket_search"
             | "ket_read"
             | "ket_diff"
             | "ket_story"
@@ -5491,6 +5518,35 @@ impl KetWorkspaceServer {
             }
             _ => self.mutate(name == "ket_excise_actor", |ws| ws.call_tool_locked(name, args)),
         }
+    }
+
+    pub(crate) fn build_read_context_data(&self) -> Result<ReadContextData, String> {
+        let mut witnesses: Vec<WitnessSummary> = self
+            .repo
+            .registered_witnesses
+            .iter()
+            .map(|w| WitnessSummary {
+                id: w.id.clone(),
+                description: w.description.clone(),
+                target_nodes: w.target_nodes.clone(),
+                kind: "registered",
+                status: "verified",
+            })
+            .collect();
+        for w in ket_lang::suites::discover_witnesses(&self.repo.graph)? {
+            witnesses.push(WitnessSummary {
+                id: w.id,
+                description: w.description,
+                target_nodes: w.target_nodes,
+                kind: "discovered",
+                status: "discovered",
+            });
+        }
+        Ok(ReadContextData {
+            active_superpositions: self.repo.active_superpositions.clone(),
+            active_causal_conflicts: self.repo.active_causal_conflicts.clone(),
+            witnesses,
+        })
     }
 
     pub(crate) fn call_tool_locked(&mut self, name: &str, args: &Value) -> Result<Value, String> {
@@ -5526,6 +5582,7 @@ impl KetWorkspaceServer {
                             "name": n.name,
                             "kind": n.kind,
                             "language": n.language,
+                            "filePath": discovery::effective_file_path(n),
                             "signature": n.contract.signature,
                         });
                         if n.is_confidential() {
@@ -5567,10 +5624,47 @@ impl KetWorkspaceServer {
                     "testWitnesses": ket_lang::suites::discover_witnesses(&self.repo.graph)?
                         .iter().map(|w| json!({"id": w.id, "targetNodes": w.target_nodes})).collect::<Vec<_>>(),
                 });
+                if name == "ket_explore" {
+                    return discovery::build_explore_response(
+                        &raw,
+                        &self.repo.graph,
+                        actor_policy.as_ref(),
+                        args,
+                    );
+                }
                 Ok(match actor_policy {
                     Some(ref pol) => filter_status_payload_for_policy(&raw, &self.repo.graph, pol),
                     None => raw,
                 })
+            }
+            "ket_search" => {
+                let actor_policy = if let Some(actor_id) = args["actorId"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    match self.resolve_actor_authority(actor_id, &args["cert"]) {
+                        Ok((_, eff)) => Some(eff.policy),
+                        Err((reason, cert_decision)) => {
+                            self.metrics.record("security_rejected", None, actor_id);
+                            return Ok(reject_read(&reason, cert_decision));
+                        }
+                    }
+                } else {
+                    None
+                };
+                let frontier = self.repo.frontier_id();
+                let res = discovery::execute_search(
+                    &self.repo.graph,
+                    &frontier,
+                    actor_policy.as_ref(),
+                    args,
+                )?;
+                if res["status"] == "security_rejected" {
+                    let actor = args["actorId"].as_str().unwrap_or("");
+                    self.metrics.record("security_rejected", None, actor);
+                }
+                Ok(res)
             }
             "ket_list_nodes" => {
                 let actor_policy = if let Some(actor_id) = args["actorId"]
@@ -5622,11 +5716,13 @@ impl KetWorkspaceServer {
             }
             "ket_read" => {
                 let frontier = self.repo.frontier_id();
+                let context_data = self.build_read_context_data()?;
                 let res = self.read_tracking.read_authenticated(
                     &self.repo.graph,
                     &frontier,
                     args,
                     unix_now_secs(),
+                    &context_data,
                     |actor, cert| {
                         self.resolve_actor_authority(actor, cert)
                             .map(|(kp, eff)| (kp, eff.policy))

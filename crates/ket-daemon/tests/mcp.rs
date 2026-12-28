@@ -229,8 +229,55 @@ fn http_mcp_tools_list_schemas_and_builtin_prompts() {
             let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
             assert_eq!(
                 names,
-                vec!["ket_explore", "ket_read", "ket_check", "ket_land", "ket_resolve"]
+                vec![
+                    "ket_explore",
+                    "ket_search",
+                    "ket_read",
+                    "ket_check",
+                    "ket_land",
+                    "ket_resolve"
+                ]
             );
+            let explore = tools.iter().find(|t| t["name"] == "ket_explore").unwrap();
+            let explore_props = explore["inputSchema"]["properties"].as_object().unwrap();
+            for expected in [
+                "module",
+                "file",
+                "kind",
+                "query",
+                "limit",
+                "cursor",
+                "summaryOnly",
+                "actorId",
+                "cert",
+            ] {
+                assert!(
+                    explore_props.contains_key(expected),
+                    "direct ket_explore missing property {expected}"
+                );
+            }
+
+            let search = tools.iter().find(|t| t["name"] == "ket_search").unwrap();
+            let search_props = search["inputSchema"]["properties"].as_object().unwrap();
+            for expected in [
+                "query",
+                "regex",
+                "caseSensitive",
+                "callersOf",
+                "calleesOf",
+                "module",
+                "file",
+                "kind",
+                "limit",
+                "actorId",
+                "cert",
+            ] {
+                assert!(
+                    search_props.contains_key(expected),
+                    "direct ket_search missing property {expected}"
+                );
+            }
+
             let land = tools.iter().find(|t| t["name"] == "ket_land").unwrap();
             let land_props = land["inputSchema"]["properties"].as_object().unwrap();
             for expected in [
@@ -268,6 +315,9 @@ fn http_mcp_tools_list_schemas_and_builtin_prompts() {
             for expected in [
                 "nodeId",
                 "symbol",
+                "file",
+                "module",
+                "includeContext",
                 "actorId",
                 "cert",
                 "timestamp",
@@ -279,7 +329,8 @@ fn http_mcp_tools_list_schemas_and_builtin_prompts() {
                 );
             }
         } else {
-            assert!(tools.len() >= 21);
+            assert!(tools.len() >= 22);
+            assert!(tools.iter().any(|t| t["name"] == "ket_search"));
             assert!(tools
                 .iter()
                 .all(|t| t["name"] != "ket_preview_set_deployment"));
@@ -338,6 +389,7 @@ fn http_mcp_tools_list_schemas_and_builtin_prompts() {
             .as_str()
             .unwrap();
         assert!(wf_text.contains("ket_explore"));
+        assert!(wf_text.contains("ket_search"));
         assert!(wf_text.contains("ket_read"));
         assert!(wf_text.contains("ket_check"));
         assert!(wf_text.contains("ket_land"));
