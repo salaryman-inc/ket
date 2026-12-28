@@ -5,9 +5,12 @@ use crate::{
 use std::fmt::Write;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+#[cfg(windows)]
+use win_custody::Launch as Command;
 
 #[derive(clap::Args)]
 pub(super) struct Options {
@@ -77,6 +80,8 @@ pub(super) fn local() -> Result<DaemonClient, String> {
     ensure(&src, &root)?.ok_or_else(|| "Run ket init first".into())
 }
 
+/// Windows must inherit only the log and null handles. Inheriting the caller's
+/// capture pipes keeps CLI clients waiting for EOF until the daemon exits.
 fn background(src: &Path, root: &Path, options: Option<&Start>) -> Result<DaemonClient, String> {
     let dir = root.join(".ket");
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -104,8 +109,9 @@ fn background(src: &Path, root: &Path, options: Option<&Start>) -> Result<Daemon
     cmd.args(["daemon", "start", "--managed"])
         .arg(src)
         .arg("--store")
-        .arg(root)
-        .stdin(Stdio::null())
+        .arg(root);
+    #[cfg(not(windows))]
+    cmd.stdin(Stdio::null())
         .stdout(out.try_clone().map_err(|e| e.to_string())?)
         .stderr(out);
     if let Some(opts) = options {
@@ -135,18 +141,27 @@ fn background(src: &Path, root: &Path, options: Option<&Start>) -> Result<Daemon
         cmd.process_group(0);
     }
     #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0000_0008 | 0x0000_0200);
-    }
-    let mut child = cmd.spawn().map_err(|e| format!("Spawn daemon: {e}"))?;
+    let input = win_custody::null_device().map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    cmd.stdin(&input)
+        .stdout(&out)
+        .stderr(&out)
+        .creation_flags(0x0000_0200);
+    let child = cmd.spawn().map_err(|e| format!("Spawn daemon: {e}"))?;
+    #[cfg(not(windows))]
+    let mut child = child;
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        if child.try_wait().map_err(|e| e.to_string())?.is_some() {
+        #[cfg(windows)]
+        let status = child.exit_code();
+        #[cfg(not(windows))]
+        let status = child.try_wait();
+        if status.map_err(|e| e.to_string())?.is_some() {
             return Err("Daemon startup failed. See ket daemon logs".into());
         }
         if let Ok(Some(client)) = DaemonClient::discover(root) {
             if client.ping().is_ok() {
+                #[cfg(not(windows))]
                 std::thread::spawn(move || {
                     let _ = child.wait();
                 });
@@ -154,8 +169,16 @@ fn background(src: &Path, root: &Path, options: Option<&Start>) -> Result<Daemon
             }
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
+            #[cfg(not(windows))]
+            {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            #[cfg(windows)]
+            {
+                let _ = child.terminate(1);
+                let _ = child.wait(Some(Duration::from_secs(2)));
+            }
             return Err("Timed out waiting for daemon. See ket daemon logs".into());
         }
         std::thread::sleep(Duration::from_millis(40));
