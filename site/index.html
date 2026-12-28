@@ -3,10 +3,10 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>ket — Version control for AI agents</title>
+    <title>ket — Version control for people and agents</title>
     <meta
       name="description"
-      content="See how ket tracks functions, combines parallel edits and keeps conflicting versions side by side. Build the Rust CLI and try the sample app."
+      content="Explore Ket’s design for people and coding agents working together. Combine independent edits, verify changes and choose what ships."
     />
     <link rel="icon" href="./ket.svg" />
     <link rel="stylesheet" href="./style.css" />
@@ -19,9 +19,9 @@
         <a class="brand" href="#top"><img src="./ket.svg" alt="" />ket</a>
         <nav aria-label="Main">
           <a href="#concepts">How it works</a>
-          <a href="#workflows">Beyond Git</a>
-          <a href="#start">Quick start</a>
-          <a href="https://github.com/salaryman-inc/ket/tree/main/docs">Docs ↗</a>
+          <a href="#workflows">Workflow</a>
+          <a href="./docs/#roadmap">Roadmap</a>
+          <a href="./docs/">Docs</a>
         </nav>
         <a class="github" href="https://github.com/salaryman-inc/ket" aria-label="ket on GitHub">
           <svg viewBox="0 0 24 24" width="19" fill="currentColor" aria-hidden="true">
@@ -37,15 +37,14 @@
       <section class="hero">
         <div class="wrap">
           <div class="intro">
-            <div class="badge">Active prototype</div>
-            <h1>Version control<br />for <span>AI agents.</span></h1>
+            <div class="badge">Product vision</div>
+            <h1>Version control<br />for <span>people</span><br />and <span>agents.</span></h1>
             <p>
-              Let multiple agents edit the same code at once. ket combines compatible changes and keeps
-              conflicting versions side by side. Give each agent precise permissions and verify its work
-              before it lands.
+              Work on the same code at the same time. ket combines independent edits, checks how
+              they work together and keeps disagreements open for review. You choose what ships.
             </p>
             <div class="actions">
-              <a class="primary" href="#start">Get started <span>→</span></a>
+              <a class="primary" href="./docs/">Read the docs <span>→</span></a>
               <a href="#concepts"
                 ><svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
                   <path
@@ -80,7 +79,7 @@
             </svg>
             <h3>Semantic graph</h3>
             <p>
-              ket gives each function and type a stable ID. Rename a function and its callers follow that
+              ket tracks declarations by stable ID. Rename a function and its callers follow that
               ID to the new name.
             </p>
           </article>
@@ -121,7 +120,7 @@
             </p>
           </article>
         </div>
-        <div class="demo">
+        <div class="demo" id="payments">
           <div>
             <small>Interactive example</small>
             <h3>Two agents, one function</h3>
@@ -135,16 +134,16 @@
           </div>
         </div>
         <aside>
-          In quantum physics, a ket <b>|ψ⟩</b> describes a state that can hold multiple possibilities. In
-          ket, resolving a conflict collapses the alternatives into one implementation.
+          Two edits inside one function can work together, too. ket can combine a validation check
+          at the top with logging at the end, then check the result.
+          <a href="./docs/#merging">How merging works inside a function →</a>
         </aside>
       </section>
       <section id="workflows" class="wrap block">
-        <h2>Beyond a clean Git merge</h2>
+        <h2>From an edit to a release</h2>
         <p class="lead">
-          A Git merge can succeed even if checkout now calls a function with the wrong arguments. Git
-          teams often catch that in CI. ket checks the assumptions behind each patch as it decides which
-          edits can land together.
+          Working alone? Edit a file and land it locally. Working together? Share a Track,
+          review changes as they arrive and release the work that’s ready.
         </p>
 
         <div class="comparison">
@@ -158,8 +157,8 @@
             </p>
             <p>
               <a
-                href="https://github.com/salaryman-inc/ket/blob/main/docs/semantic-graph-and-patch-algebra.md"
-                >How ket selects compatible patches ↗</a
+                href="./docs/#concurrency"
+                >How ket selects compatible patches →</a
               >
             </p>
           </div>
@@ -167,20 +166,36 @@
             <small>Live proposals</small>
             <h3>See what would ship today</h3>
             <p>
-              A Git branch stays at its current commit when <code>main</code> moves. A ket proposal groups
-              selected patches as an integration request against a destination Track. When that Track advances, ket reapplies those
-              patches and reports gate status and any new conflicts. An independent reviewer can authorize a clean proposal for
-              integration.
+              A Proposal names the changes you want to integrate. Review and verification run
+              together. When the destination moves, ket checks the new combination. Once all
+              requirements pass, the approved revision integrates automatically.
             </p>
             <p>
               <a
-                href="https://github.com/salaryman-inc/ket/blob/main/docs/tracks-proposals-and-workflows.md"
-                >Tracks, proposals &amp; workflows ↗</a
+                href="./docs/#workflow"
+                >Tracks, proposals &amp; workflows →</a
               >
             </p>
           </div>
         </div>
 
+        <div class="comparison">
+          <div>
+            <small>Selective releases</small>
+            <h3>Ship the fix while the redesign continues</h3>
+            <p>Group the payment limit, checkout change and tests into one Goal. Bring that complete
+              Goal into the release Track with its dependencies. Sign the exact state you ship.</p>
+            <p><a href="./docs/#workflow">From Goals to Releases →</a></p>
+          </div>
+          <div>
+            <small>Language and file plugins</small>
+            <h3>Start with text. Add structure later.</h3>
+            <p>Merge ordinary text by line. When a language or file plugin becomes available, preview
+              the upgrade once for the repository. Contributors fetch the approved packages they
+              need, and earlier revisions stay intact.</p>
+            <p><a href="./docs/#plugins">Explore plugins and history →</a></p>
+          </div>
+        </div>
         <div class="experiment" id="verification">
           <div>
             <small>01 / Verification</small>
@@ -210,16 +225,6 @@
             <div class="trace" aria-live="polite"></div>
           </div>
         </div>
-        <details>
-          <summary>What runs by default?</summary>
-          <p>
-            ket checks the proposed graph and runs applicable language checks. Project test commands and
-            probes are off by default. Configure them in <code>.ket/config.json</code> and set
-            <code>KET_TRUST_PROJECT_RUNNERS=1</code> for the process running ket. Only enable this for
-            trusted code. Commands run with your filesystem and network access. Dynamic imports and
-            generated tests can escape selective checks, so consider a full-suite probe.
-          </p>
-        </details>
         <div class="experiment" id="permissions">
           <div>
             <small>02 / Permissions</small>
@@ -265,8 +270,8 @@
               stays intact. Run <code>ket sync</code> to bring the rebuilt state into your files.
             </p>
             <p>
-              <a href="https://github.com/salaryman-inc/ket/blob/main/docs/security-and-delegation.md"
-                >How ket traces dependencies ↗</a
+              <a href="./docs/#recovery"
+                >How ket traces dependencies →</a
               >
             </p>
           </div>
@@ -293,7 +298,9 @@
       </section>
       <section id="start">
         <div class="wrap block">
-          <h2>Quick start</h2>
+          <h2>Try the prototype</h2>
+          <p class="lead">The examples above describe the design. Try the local edit and verification
+            workflow in the TypeScript sample, or <a href="./docs/#roadmap">explore the roadmap →</a></p>
           <div class="step">
             <div>
               <h3>1. Build the CLI</h3>
@@ -341,6 +348,16 @@ ket log
 ket sync</code></pre>
           </div>
           <details>
+            <summary>Which checks run by default in the prototype?</summary>
+            <p>
+              ket checks the proposed graph and runs applicable language checks. Project test commands and
+              probes are off by default. Configure them in <code>.ket/config.json</code> and set
+              <code>KET_TRUST_PROJECT_RUNNERS=1</code> for the process running ket. Only enable this for
+              trusted code. Commands run with your filesystem and network access. Dynamic imports and
+              generated tests can escape selective checks, so consider a full-suite probe.
+            </p>
+          </details>
+          <details>
             <summary>How do I resolve a superposition?</summary>
             <p>
               Run <code>ket status</code> to find the disputed symbol. For example, if two agents changed
@@ -372,7 +389,7 @@ ket sync</code></pre>
     </main>
     <footer class="wrap">
       <a class="brand" href="#top"><img src="./ket.svg" alt="" />ket</a
-      ><a href="https://github.com/salaryman-inc/ket/tree/main/docs">Documentation ↗</a
+      ><a href="./docs/">Documentation</a
       ><a href="#top">Back to top ↑</a>
     </footer>
   </body>

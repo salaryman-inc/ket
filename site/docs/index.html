@@ -1,0 +1,451 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>How Ket works · Ket documentation</title>
+    <meta
+      name="description"
+      content="A practical guide to Ket for developers and coding agents. Follow a payment change through semantic patches, conflicts, verification and review, then explore the roadmap."
+    />
+    <link rel="icon" href="../ket.svg" />
+    <link rel="stylesheet" href="../style.css" />
+    <link rel="stylesheet" href="guide.css" />
+  </head>
+  <body id="top">
+    <a href="#overview" class="skip">Skip to content</a>
+    <header>
+      <div class="wrap">
+        <a class="brand" href="../"><img src="../ket.svg" alt="" />ket</a>
+        <a href="../#start">Try Ket</a>
+        <a class="github" href="https://github.com/salaryman-inc/ket">GitHub ↗</a>
+      </div>
+    </header>
+    <main class="wrap">
+      <nav aria-label="Guide chapters">
+        <strong>Documentation</strong>
+        <a href="#overview">Overview</a>
+        <a href="#first-edit">From edit to land</a>
+        <a href="#graph">The semantic graph</a>
+        <a href="#concurrency">Parallel edits</a>
+        <a href="#verification">Verification</a>
+        <a href="#workflow">Tracks and review</a>
+        <a href="#agents">Working with agents</a>
+        <a href="#architecture">How Ket runs</a>
+        <a href="#roadmap">Roadmap</a>
+        <a href="#reference">Further reading</a>
+      </nav>
+      <div class="guide">
+        <section id="overview">
+          <div class="badge">Product vision</div>
+          <h1>How <span>Ket works</span></h1>
+          <p class="intro-text">
+            Ket is version control for people and coding agents working on the same software at the
+            same time. Its goal is to let independent work land while the team sorts out the changes
+            that disagree.
+          </p>
+          <p>
+            Imagine you’re renaming a payment function. One agent adds a spending limit to it.
+            Another updates the receipt. Should everyone wait for the rename? Ket answers by
+            tracking <strong>what each edit changes and what it assumes</strong>.
+          </p>
+          <p>
+            This guide describes the system we’re building. Follow the
+            <a href="#concurrency">payment example</a>, explore the
+            <a href="#roadmap">roadmap</a> or <a href="../#start">try the prototype</a>.
+          </p>
+        </section>
+        <section id="first-edit">
+          <h2>From edit to land</h2>
+          <p>
+            Working alone? Open a project, change a file and land the edit locally. You can do this
+            offline. A server, reviewer and release process are all optional.
+          </p>
+          <ol>
+            <li>
+              <strong>Edit.</strong> Your <strong>Lens</strong> is your working view of the project.
+              Change the payment function in your usual editor. Other contributors can keep working
+              in their own views.
+            </li>
+            <li>
+              <strong>Check.</strong> Inspect the proposed change and see which callers and tests it
+              affects. Correct a failing check before submitting.
+            </li>
+            <li>
+              <strong>Land.</strong> Submit a signed change. Ket checks it against the latest state
+              and the destination’s rules. If someone else changed checkout while you worked, Ket
+              checks the combined result.
+            </li>
+          </ol>
+          <p>
+            Each exact repository state is a <strong>Frontier</strong>. Two developers can point to
+            the same Frontier to reproduce a test, even after their team has moved on. Sync brings
+            accepted changes into your Lens while protecting unfinished edits.
+          </p>
+          <p>
+            For an existing project, keep <code>.ket/</code> and <code>.ket-lens/</code> out of Git.
+            See
+            <a
+              href="https://github.com/salaryman-inc/ket/blob/main/docs/quickstart-existing-repo.md"
+              >setup and Git interoperability ↗</a
+            >.
+          </p>
+        </section>
+        <section id="graph">
+          <h2>The semantic graph</h2>
+          <p>
+            You keep editing ordinary source files. A language adapter reads declarations into a
+            graph. A <strong>node</strong> represents something like a function, class or type. An
+            <strong>edge</strong> records a relationship such as a call. A stable ID lets Ket follow
+            a declaration across a rename.
+          </p>
+          <figure>
+            <div class="call">
+              <code>checkout()</code><span>calls →</span><code>pay(amount)</code>
+            </div>
+            <div class="call">
+              <code>checkout()</code><span>calls →</span><code>authorize(amount)</code>
+            </div>
+            <figcaption>
+              Before and after a rename. The payment function keeps its identity, so Ket can update
+              the caller it has linked.
+            </figcaption>
+          </figure>
+          <p>
+            Going from graph to files is called <strong>projection</strong>. The adapter renders the
+            current names at the source locations it recognizes. Calls assembled dynamically may
+            escape that analysis.
+          </p>
+          <h3>What a patch carries</h3>
+          <p>
+            A <strong>patch</strong> is a signed change based on a particular Frontier. It describes
+            the operations to apply, the assumptions they rely on and any evidence supplied to check
+            the result.
+          </p>
+          <dl>
+            <dt>Operation</dt>
+            <dd>Add a spending limit to the body of the payment function.</dd>
+            <dt>Assumption</dt>
+            <dd>
+              The caller expects the function to accept one amount. Its signature is part of its
+              <strong>contract</strong>.
+            </dd>
+            <dt>Witness</dt>
+            <dd>A test checks that a $501 payment fails when the limit is $500.</dd>
+          </dl>
+        </section>
+        <section id="concurrency">
+          <h2>Parallel edits</h2>
+          <p>
+            Start two edits from the same version of <code>pay</code>. What happens depends on the
+            operations and their assumptions, even when the edits touch different files.
+          </p>
+          <h3>A rename and a spending limit</h3>
+          <p>
+            You rename <code>pay</code> to <code>authorize</code>. An agent edits the body to reject
+            payments above $500. The two operations <strong>commute</strong> when applying them in
+            either order yields the same graph. Ket can check the combined result.
+          </p>
+          <h3>Two different limits</h3>
+          <p>
+            Two agents replace the same limit with $750 and $900. Ket keeps the common base,
+            competing versions and their witnesses together in a <strong>superposition</strong>. An
+            independent receipt fix can still land.
+            <a href="../#payments">Try both outcomes on the homepage →</a>
+          </p>
+          <p>
+            Inspect the base and each version, then select one or compose a new implementation. If
+            $750 is a legal ceiling, raising it to $900 just to satisfy a competing test would be a
+            mistake. The team needs to settle the requirement.
+          </p>
+          <p>
+            The signed resolution must cover every current variant. If another edit arrives, review
+            it too. The combined implementation must satisfy the applicable checks from both sides.
+          </p>
+          <h3>A new argument breaks checkout</h3>
+          <p>
+            One agent changes the signature to <code>pay(amount, currency)</code>. Another adds
+            <code>pay(50)</code> in a different file. That caller depends on the previous contract.
+            Ket can flag this as a <strong>causal conflict</strong>. A delete competing with an edit
+            to the deleted function is a <strong>structural conflict</strong>.
+          </p>
+          <h3 id="merging">Two changes inside one function</h3>
+          <p>
+            Suppose one editor adds validation at the start of <code>pay</code> and another adds
+            logging near the return. The function keeps one identity. Ket can still compare smaller
+            regions inside it.
+          </p>
+          <ol>
+            <li>
+              Find the shared base and all competing edits. Ask the language adapter to combine
+              independent structures, such as methods within one class.
+            </li>
+            <li>
+              If the adapter has no structural merge or abstains, try a three-way line merge on the
+              source. A known incompatibility or failed handler blocks this fallback.
+            </li>
+            <li>
+              Parse the candidate again, rebuild its references and check the combined behavior. If
+              policy permits, record a signed resolution preserving both contributions. Keep the
+              alternatives when the result is ambiguous.
+            </li>
+          </ol>
+        </section>
+        <section id="verification">
+          <h2>Verification</h2>
+          <p>
+            A clean merge can still charge the wrong price. Suppose two edits apply the same
+            discount at different points in checkout. A test for the final amount can catch the
+            double discount even when the types still agree.
+          </p>
+          <p>
+            Ket checks the proposed graph and runs applicable language checks. Teams can configure
+            project tests and slower background checks called <strong>probes</strong>. With
+            red-to-green checking enabled, a changed test has to fail on the original and pass on
+            the fix.
+          </p>
+          <dl>
+            <dt>Tentative</dt>
+            <dd>
+              Fast checks passed and probes are pending. A timeout leaves the patch here for retry.
+            </dd>
+            <dt>Settled</dt>
+            <dd>Required checks passed. Without background probes this can happen immediately.</dd>
+            <dt>Rolled back</dt>
+            <dd>
+              A probe failed. Ket removes the failing change from the accepted state and replays
+              surviving independent work.
+            </dd>
+          </dl>
+          <p>
+            Only enable project commands for code you trust. Selective checks may miss dynamic
+            dependencies. <a href="../#verification">Explore the test scenarios</a> or read about
+            <a
+              href="https://github.com/salaryman-inc/ket/blob/main/docs/verification-and-finality.md"
+              >verification and finality ↗</a
+            >.
+          </p>
+        </section>
+        <section id="workflow">
+          <h2>Tracks and review</h2>
+          <p>
+            A <strong>Track</strong> names an advancing Frontier. For example, <code>main</code> can
+            move as changes land while a reviewer can still refer to the exact state they tested.
+          </p>
+          <p>
+            For a change that needs review, a <strong>Proposal</strong> selects patches for a
+            destination Track. When the destination advances, Ket reapplies the proposed changes and
+            reports new conflicts. A reviewer can see whether the change still works with what
+            landed in the meantime.
+          </p>
+          <p>
+            Suppose the limit change is under review. A receipt fix can leave it ready for approval.
+            A currency change may invalidate its assumptions. Approval authorizes a candidate under
+            policy. Integration brings the selected changes into the destination while keeping its
+            independent work.
+          </p>
+          <p>
+            Review and verification run in parallel. The first failure goes back to the author
+            immediately. A correction creates a new revision, so a late pass from the old revision
+            cannot authorize it. When the last requirement passes, Ket rechecks the destination and
+            integrates the eligible revision once.
+          </p>
+          <h3>Ship the limit change without the redesign</h3>
+          <p>
+            Group the limit, its tests and the checkout update into one <strong>Goal</strong>.
+            Complete it explicitly and select it for a release Track while the payment screen
+            redesign continues. Ket checks for missing dependencies before integrating the group as
+            a unit. A Goal groups work. Separate Tracks isolate alternative implementations.
+          </p>
+          <p>
+            A signed <strong>Release</strong> identifies the exact Frontier to ship. Deployment
+            stays with external tools. See the
+            <a href="https://github.com/salaryman-inc/ket/blob/main/docs/VISION.md"
+              >workflow roadmap ↗</a
+            >.
+          </p>
+        </section>
+        <section id="agents">
+          <h2>Working with agents</h2>
+          <p>
+            Give each agent an identity and a narrow task. A pricing agent might change the limit
+            and its tests, while a second agent reviews the behavior. Neither needs permission to
+            change the database schema.
+          </p>
+          <h3>Two ways to work</h3>
+          <p>
+            <strong>Through files.</strong> Give a coding agent a separate Lens. It uses familiar
+            editor and shell tools, inspects the diff and lands its own signed patch. A developer
+            can work alongside it without sharing an unfinished file.
+          </p>
+          <p>
+            <strong>Through the graph.</strong> An agent using the Model Context Protocol (MCP) can
+            discover symbols, read dependencies, check an edit, land it and resolve competing
+            changes without a checkout. The agent can finish its task and disconnect. A replacement
+            can pick up feedback from the recorded events.
+          </p>
+          <p>
+            For an outside contribution, grant permission to submit a Proposal without granting
+            upstream write access. Review the proposed changes in isolation. The original author and
+            the person who approves integration each retain their own identity.
+          </p>
+          <h3 id="recovery">When a key leaks</h3>
+          <p>
+            Revoke the compromised authority. An authorized operator can trace the signed patches it
+            produced and later work that depended on them. <strong>Excision</strong> rebuilds the
+            accepted state from surviving contributions. The recorded history still explains what
+            happened. Use a normal correction for an ordinary bug.
+          </p>
+          <p>
+            Permissions govern what Ket accepts. Use a separate process sandbox to limit what an
+            agent can read or run. <a href="../#permissions">Try the permissions example →</a>
+          </p>
+        </section>
+        <section id="architecture">
+          <h2>How Ket runs</h2>
+          <p>
+            Start locally and add services when you need to share work or move expensive checks off
+            a laptop. The same signed changes travel between these environments.
+          </p>
+          <dl>
+            <dt>Client</dt>
+            <dd>
+              The CLI, editor or agent works through a local store and daemon. Signing happens under
+              the contributor’s authority. Offline work can sync later.
+            </dd>
+            <dt>Ket core</dt>
+            <dd>
+              Checks identities, patch relationships and permissions. Replaying accepted operations
+              reconstructs the graph without asking a model or a plugin to make the decision again.
+            </dd>
+            <dt>ket-server</dt>
+            <dd>
+              Shares history, enforces access policy and distributes repository settings. It can
+              mirror packages without executing them during replay.
+            </dd>
+            <dt>Runner</dt>
+            <dd>
+              Runs authorized checks in isolation and reports which inputs it tested. A reviewer can
+              distinguish a contributor’s own result from independent verification.
+            </dd>
+            <dt>KetHub</dt>
+            <dd>
+              An optional hosted interface for coordinating work, reviewing changes and managing
+              plugins. Self-hosted clients can use the same repository interfaces.
+            </dd>
+          </dl>
+          <h3 id="plugins">When a new language arrives</h3>
+          <p>
+            Imagine tracking Go source before your team has a Go adapter. You can still review line
+            diffs and merge independent hunks against a common base. Files that cannot safely be
+            interpreted as text remain recoverable as bytes.
+          </p>
+          <p>
+            Later, a maintainer proposes a Go plugin. A preview shows which declarations it
+            discovers, how existing identities carry forward and which files it cannot parse. Check
+            that the source survives byte for byte. Apply the mapping, graph changes and version
+            lock together, or leave the repository untouched.
+          </p>
+          <p>
+            On sync, clients fetch the approved packages needed for their files and checks. A local
+            installation alone cannot change a repository’s interpretation. If a required verifier
+            is missing, the affected operation waits. Reading a plain diff cannot satisfy that
+            requirement.
+          </p>
+          <p>
+            The same model lets a studio add layer comparisons for artwork or a data team track
+            changes to a table schema. A viewer can add a useful diff without taking over storage.
+            Original files must remain recoverable even if the viewer disappears.
+          </p>
+          <h3>What happens to history?</h3>
+          <p>
+            Ask when a Go function appeared. Ket can interpret older text revisions on demand and
+            label inferred renames. Compare both versions under one schema when possible, or inspect
+            the recorded content. Rebuilding that index leaves signed history, attribution and
+            original verification results intact.
+          </p>
+        </section>
+        <section id="roadmap">
+          <h2>Roadmap</h2>
+          <p>
+            These milestones explain the order of work. Follow the linked issues for delivery
+            status.
+          </p>
+          <ol class="milestones">
+            <li>
+              <a href="https://github.com/salaryman-inc/ket/milestone/1"
+                >M1 · Local development ↗</a
+              >
+              <p>
+                Make everyday editing predictable for people and agents. Give ordinary text files
+                built-in diffs and three-way merging.
+              </p>
+            </li>
+            <li>
+              <a href="https://github.com/salaryman-inc/ket/milestone/2">M2 · Parallel work ↗</a>
+              <p>
+                Reconcile edits within declarations, test teams of agents against shared workloads
+                and let maintainers select complete Goals for a Release.
+              </p>
+            </li>
+            <li>
+              <a href="https://github.com/salaryman-inc/ket/milestone/3"
+                >M3 · Shared infrastructure ↗</a
+              >
+              <p>
+                Move verification to independent runners, limit access to sensitive data and keep
+                shared repositories available across server replicas.
+              </p>
+            </li>
+            <li>
+              <a href="https://github.com/salaryman-inc/ket/milestone/4"
+                >M4 · Plugins and file formats ↗</a
+              >
+              <p>
+                Distribute trusted language and resource packages on demand, migrate schemas safely
+                and interpret earlier revisions with new adapters.
+              </p>
+            </li>
+          </ol>
+        </section>
+        <section id="reference">
+          <h2>Further reading</h2>
+          <p>For implementation details, explore the project guides on GitHub.</p>
+          <ul>
+            <li>
+              <a
+                href="https://github.com/salaryman-inc/ket/blob/main/docs/semantic-graph-and-patch-algebra.md"
+                >Semantic graph and patch algebra ↗</a
+              >
+            </li>
+            <li>
+              <a
+                href="https://github.com/salaryman-inc/ket/blob/main/docs/tracks-proposals-and-workflows.md"
+                >Tracks, Proposals and workflows ↗</a
+              >
+            </li>
+            <li>
+              <a
+                href="https://github.com/salaryman-inc/ket/blob/main/docs/connecting-coding-agents.md"
+                >Connecting coding agents ↗</a
+              >
+            </li>
+            <li>
+              <a
+                href="https://github.com/salaryman-inc/ket/blob/main/docs/languages-and-polyglot.md"
+                >Languages and plugin design ↗</a
+              >
+            </li>
+            <li>
+              <a
+                href="https://github.com/salaryman-inc/ket/blob/main/docs/self-hosting-ket-server.md"
+                >Self-hosting ket-server ↗</a
+              >
+            </li>
+          </ul>
+        </section>
+      </div>
+    </main>
+    <footer class="wrap"><a href="../">← Ket home</a><a href="#top">Back to top ↑</a></footer>
+  </body>
+</html>
