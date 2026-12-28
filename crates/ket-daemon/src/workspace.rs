@@ -1,7 +1,9 @@
+mod attest;
 mod binding;
 mod bundles;
 mod check;
 mod deps;
+pub use deps::fingerprints as dependency_fingerprints;
 pub use deps::DependencyConfig;
 mod diagnostics;
 mod goals;
@@ -2536,6 +2538,7 @@ impl KetWorkspaceServer {
             "integrateFrom": track.integrate_from,
             "downstreamTracks": self.tracks.downstream_tracks(&track.name),
             "minVerificationTier": track.min_verification_tier,
+            "allowedBuilderIds": track.allowed_builder_ids,
             "secretScope": track.secret_scope,
             "resolvedSecretScope": track.resolved_secret_scope(),
             "protected": track.protected,
@@ -3899,6 +3902,11 @@ impl KetWorkspaceServer {
                 result.type_errors
             ));
         }
+        if let Some(track) = snapshot.track.as_deref() {
+            self.attestation_gate(track, &ids, None, Some(&result))?;
+        } else {
+            self.check_frontier_release()?;
+        }
         Ok(())
     }
 
@@ -3978,14 +3986,20 @@ impl KetWorkspaceServer {
         {
             return Ok((deps::failure("Verification failed (fail-closed): isolated runner unavailable".into()), true));
         }
-        let policy = compute_sandbox_policy(
-            candidate_graph,
-            &track_patches,
-            &self.policies,
-            &self.pending_certs,
-            None,
-            self.unsafe_unsandboxed_witnesses,
-        );
+        let policy = if bundles::external(&track_patches) {
+            ket_lang::SandboxPolicy::default()
+                .with_unsafe_allow_unsandboxed(false)
+                .with_bypass_verification_cache(true)
+        } else {
+            compute_sandbox_policy(
+                candidate_graph,
+                &track_patches,
+                &self.policies,
+                &self.pending_certs,
+                None,
+                self.unsafe_unsandboxed_witnesses,
+            )
+        };
         let mut result = run_verifier(
             &self.registry,
             &self.warm_verifiers,
@@ -8251,6 +8265,7 @@ impl KetWorkspaceServer {
                 let protected = args["protected"].as_bool().unwrap_or(false);
                 let init_secret_scope = args["initSecretScope"].as_bool().unwrap_or(false);
                 let def = TrackDefinition {
+                    allowed_builder_ids: vec![],
                     integrate_from,
                     require_approval,
                     min_verification_tier,
@@ -9201,11 +9216,13 @@ impl KetWorkspaceServer {
                         "verification": verification,
                     }));
                 }
-                if !self.tracks.tracks[&to_track]
-                    .min_verification_tier
-                    .is_none()
-                {
-                    return Ok(self.reject(&by, "Missing verification attestation for this Track"));
+                if let Err(reason) = self.attestation_gate(
+                    &to_track,
+                    &merged_ids,
+                    proposal_slug,
+                    Some(&verification),
+                ) {
+                    return Ok(self.reject(&by, &reason));
                 }
                 let track_state = if let Some(slug) = proposal_slug {
                     if let Err(reason) = self.check_manual_gates(&self.tracks.proposals[slug]) {
@@ -10605,6 +10622,7 @@ impl KetWorkspaceServer {
         lms_keys: &mut LmsReleaseKeyPair,
         release_tag: &str,
     ) -> Result<LmsReleaseAttestation, String> {
+        self.check_frontier_release()?;
         let manifest = self.release_manifest(release_tag, None);
         lms_keys.sign_release_persisted(state_path, manifest)
     }

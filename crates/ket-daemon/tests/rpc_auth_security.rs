@@ -3295,3 +3295,53 @@ fn offline_proposal_exchange() {
     assert!(src.export_proposal("prices", &private).is_err());
     assert!(!private.exists());
 }
+
+#[test]
+fn self_attested_proposal_integrates_only_under_matching_builder_policy() {
+    let root = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("m.py"), "def value():\n    return 0\n").unwrap();
+    let (_, _, owner) = init_ket_workspace_in(root.path(), "owner", Some(home.path())).unwrap();
+    let mut ws = KetWorkspaceServer::new_with_key_home(
+        root.path(),
+        None,
+        McpProfile::Full,
+        Some(home.path().into()),
+    )
+    .unwrap();
+    let landing = signed_call(
+        &mut ws,
+        "ket_land",
+        json!({"actorId":"owner","symbol":"value","code":"def value():\n    return 1\n"}),
+        &owner,
+    );
+    let target = ws.tracks.tracks.get_mut("staging").unwrap();
+    target.min_verification_tier = ket_core::VerificationTier::SelfAttested;
+    target.allowed_builder_ids = vec!["ket-local://different".into()];
+    ws.tracks_config = Some(ws.tracks.to_config());
+    ws.persist_all().unwrap();
+    let created = signed_call(
+        &mut ws,
+        "ket_proposal_create",
+        json!({"slug":"gate","actorId":"owner","baseTrack":"staging","patchIds":[landing["patchId"]]}),
+        &owner,
+    );
+    assert_eq!(created["ok"], true, "{created}");
+    assert_eq!(ws.tracks.tracks["staging"].frontier_index, 0);
+    ws.tracks
+        .tracks
+        .get_mut("staging")
+        .unwrap()
+        .allowed_builder_ids = vec!["ket-local://owner".into()];
+    ws.tracks_config = Some(ws.tracks.to_config());
+    ws.persist_all().unwrap();
+    drop(ws);
+    let ws = KetWorkspaceServer::new_with_key_home(
+        root.path(),
+        None,
+        McpProfile::Full,
+        Some(home.path().into()),
+    )
+    .unwrap();
+    assert_eq!(ws.tracks.tracks["staging"].frontier_index, 1);
+}

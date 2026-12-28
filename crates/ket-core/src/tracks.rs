@@ -162,6 +162,8 @@ pub struct TrackDefinition {
     pub require_approval: bool,
     #[serde(default, skip_serializing_if = "VerificationTier::is_none")]
     pub min_verification_tier: VerificationTier,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_builder_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "SecretScopeConfig::is_default")]
     pub secret_scope: SecretScopeConfig,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -234,6 +236,7 @@ impl TracksConfig {
                     integrate_from,
                     require_approval: ordered.len() > 1 && is_last,
                     min_verification_tier: VerificationTier::None,
+                    allowed_builder_ids: vec![],
                     secret_scope: SecretScopeConfig::Default,
                     protected: is_last,
                 },
@@ -400,6 +403,8 @@ pub struct TrackState {
     pub integrate_from: Vec<String>,
     #[serde(default, skip_serializing_if = "VerificationTier::is_none")]
     pub min_verification_tier: VerificationTier,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_builder_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "SecretScopeConfig::is_default")]
     pub secret_scope: SecretScopeConfig,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -420,6 +425,7 @@ impl TrackState {
             require_approval: def.require_approval,
             integrate_from: def.integrate_from.clone(),
             min_verification_tier: def.min_verification_tier,
+            allowed_builder_ids: def.allowed_builder_ids.clone(),
             secret_scope: def.secret_scope.clone(),
             protected: def.protected,
         }
@@ -431,6 +437,7 @@ impl TrackState {
             integrate_from: self.integrate_from.clone(),
             require_approval: self.require_approval,
             min_verification_tier: self.min_verification_tier,
+            allowed_builder_ids: self.allowed_builder_ids.clone(),
             secret_scope: self.secret_scope.clone(),
             protected: self.protected,
         }
@@ -441,6 +448,8 @@ impl TrackState {
         self.integrate_from.clone_from(&def.integrate_from);
         self.require_approval = def.require_approval;
         self.min_verification_tier = def.min_verification_tier;
+        self.allowed_builder_ids
+            .clone_from(&def.allowed_builder_ids);
         self.secret_scope = def.secret_scope.clone();
         self.protected = def.protected;
     }

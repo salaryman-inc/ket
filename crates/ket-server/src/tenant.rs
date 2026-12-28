@@ -3,6 +3,7 @@
 //! Provides zero-trust sync verification, per-repo shared proposals,
 //! MCP Streamable HTTP dispatch, live SSE fanout, and SLSA v1.0 provenance export.
 
+pub mod verifier;
 use crate::oidc::{CaError, CaService};
 use crate::storage::{
     hash_bearer_token, validate_identifier, AuditIndexEntry, MetadataStore, ObjectStore, OrgRecord,
@@ -207,6 +208,7 @@ impl RepoSseEvent {
     pub fn is_permitted_for(&self, policy: &CapabilityPolicy) -> bool {
         if (self.event.event_type == event_types::FINALITY_EXCISED
             || self.event.event_type == "goal.updated"
+            || self.event.event_type == "proposal.verification"
             || self.event.event_type.starts_with("release."))
             && !policy_is_unrestricted_for_reads(policy)
         {
@@ -812,6 +814,7 @@ impl TenantManager {
             github_repository_id: None,
             enrolled_keys: BTreeMap::new(),
             enrolled_policies: BTreeMap::new(),
+            verifier: crate::tenant::verifier::Queue::default(),
             created_at: unix_now(),
         };
         if !self
@@ -1895,6 +1898,16 @@ impl TenantManager {
         req: SyncPushRequest,
         mode: SyncVerificationMode,
     ) -> Result<SyncPushResponse, TenantError> {
+        self.checked_push(caller, req, mode, None)
+    }
+
+    fn checked_push(
+        &self,
+        caller: &TenantCaller,
+        req: SyncPushRequest,
+        mode: SyncVerificationMode,
+        remote: Option<(bool, &mut Value)>,
+    ) -> Result<SyncPushResponse, TenantError> {
         let ns = format!("{}/{}", caller.org, caller.repo);
         let push_span = tracing::info_span!(
             "ket.server.sync_push",
@@ -2276,7 +2289,30 @@ impl TenantManager {
             ));
         }
 
-        let can_incremental = release_events.is_empty()
+        let gated = |t: &ket_core::TrackState| {
+            !t.min_verification_tier.is_none() || !t.allowed_builder_ids.is_empty()
+        };
+        for (name, t) in repo.track_state.tracks.iter().filter(|(_, t)| gated(t)) {
+            if let Some(cfg) = &req.inventory.tracks {
+                if cfg.definitions.get(name).is_none_or(|d| {
+                    d.min_verification_tier < t.min_verification_tier
+                        || d.allowed_builder_ids != t.allowed_builder_ids
+                }) {
+                    return Err(TenantError::Forbidden(
+                        "Use policy administration to change verification gates".into(),
+                    ));
+                }
+            }
+        }
+        let previous_tracks = repo.track_state.tracks.clone();
+        let can_incremental = !previous_tracks.values().any(gated)
+            && remote.is_none()
+            && req.inventory.tracks.as_ref().is_none_or(|c| {
+                c.definitions
+                    .values()
+                    .all(|t| t.min_verification_tier.is_none() && t.allowed_builder_ids.is_empty())
+            })
+            && release_events.is_empty()
             && mode == SyncVerificationMode::Auto
             && repo.inventory.as_ref().is_some_and(|prev_inv| {
                 req.inventory.excision_epoch == prev_inv.excision_epoch
@@ -2978,6 +3014,23 @@ impl TenantManager {
                     &genesis.merkle_root_hex,
                 )
                 .map_err(TenantError::BadRequest)?;
+        }
+        if self.push_gate(
+            &repo,
+            &track_mgr,
+            &req,
+            &new_tip_graph,
+            &latest_cp.frontier_id,
+            &new_tip_hash,
+            remote,
+            &previous_tracks,
+        )? {
+            return Ok(SyncPushResponse {
+                ok: true,
+                frontier: latest_cp.frontier_id,
+                new_entries: 0,
+                unchanged: true,
+            });
         }
         repo.track_state = track_mgr.into_persisted_state();
 
@@ -4039,9 +4092,13 @@ impl TenantManager {
             .record_proposal_approval(slug, record)
             .map_err(TenantError::Forbidden)?;
         repo.track_state = mgr.export_persisted_state();
+        let integrated = self.finish_verified_proposal(&mut repo, slug)?;
         self.metadata
             .compare_and_swap_repo(expected_version, repo)
             .map_err(map_storage_error)?;
+        if integrated {
+            self.integration_event(&ns, slug);
+        }
         self.broadcast_repo_event(
             &ns,
             event_types::PROPOSAL_APPROVED,
@@ -4236,6 +4293,25 @@ impl TenantManager {
                 );
             })?;
 
+        for track in repo
+            .track_state
+            .tracks
+            .values()
+            .filter(|t| !t.min_verification_tier.is_none() || !t.allowed_builder_ids.is_empty())
+        {
+            let job = self.frontier_job(&repo)?;
+            let local = track.min_verification_tier == ket_core::VerificationTier::SelfAttested
+                && self
+                    .local_evidence(&repo, &job.subject, &track.allowed_builder_ids)
+                    .is_some();
+            if job.subject.state_sha512 != req.attestation.manifest.log_tip_sha512
+                || (!local && self.evidence(&repo, &job.subject, Some(track)).is_none())
+            {
+                return Err(TenantError::Forbidden(
+                    "Release requires verification evidence for this Frontier".into(),
+                ));
+            }
+        }
         let attestation_frontier = req.attestation.manifest.frontier_id.clone();
         let attestation_key_id = req.attestation.key_id.clone();
         repo.release_attestations.push(req.attestation);
@@ -4416,8 +4492,27 @@ impl TenantManager {
             entries: &entries,
             registry: Some(&registry),
             tip_attestation: Some(tip_attestation),
-            release_attestations: repo.release_attestations,
+            release_attestations: repo.release_attestations.clone(),
         });
+        if let Some(a) = self.evidence(
+            &repo,
+            &bundle
+                .verification_subject()
+                .map_err(TenantError::Internal)?,
+            None,
+        ) {
+            bundle.verification_tier = "runner_attested".into();
+            bundle.verification_attestation = Some(a);
+        } else if let Some(a) = self.local_evidence(
+            &repo,
+            &bundle
+                .verification_subject()
+                .map_err(TenantError::Internal)?,
+            &[],
+        ) {
+            bundle.verification_tier = "self_attested".into();
+            bundle.verification_attestation = Some(a);
+        }
         self.ca.sign_provenance_bundle(&mut bundle)?;
         Ok(bundle)
     }
@@ -4485,6 +4580,11 @@ impl TenantManager {
                             }
                         },
                         {
+                            "name":"ket_check","description":"Check a Frontier, admitted proposal or signed push on an enrolled runner","inputSchema":{"type":"object","properties":{"slug":{"type":"string"},"push":{"type":"object"}}}
+                        },
+                        {"name":"ket_land","description":"Publish a checked signed push","inputSchema":{"type":"object","required":["push"],"properties":{"push":{"type":"object"}}}},
+                        {"name":"ket_resolve","description":"Verify a signed resolution candidate","inputSchema":{"type":"object","required":["push"],"properties":{"push":{"type":"object"}}}},
+                        {
                             "name":"ket_releases",
                             "description":"List signed releases or inspect a label",
                             "inputSchema":{"type":"object","properties":{"label":{"type":"string","description":"Exact release label"}}}
@@ -4507,6 +4607,9 @@ impl TenantManager {
                 let args = &req["params"]["arguments"];
                 let policy = self.effective_read_policy(caller)?;
                 let payload = match name {
+                    "ket_check" | "ket_land" | "ket_resolve" => {
+                        self.delegate(caller, name, args, &policy)?
+                    }
                     "ket_status" => {
                         let repo = self
                             .metadata
@@ -5172,6 +5275,7 @@ fn policy_from_cert(cert: &ShortLivedCert) -> CapabilityPolicy {
             can_sync_remote: scope.can_sync_remote,
             can_excise_actors: scope.can_excise_actors,
             can_manage_policy: false,
+            can_attest_verification: false,
             can_manage_scopes: scope.can_manage_scopes,
             can_rotate_deks: scope.can_rotate_deks,
         }

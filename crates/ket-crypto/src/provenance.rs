@@ -3,11 +3,41 @@
 //! Derives verifiable provenance from Ket's `SHA-512` hash-chained audit log and links
 //! standards-compliant RFC 8554 / NIST SP 800-208 LMS/HSS release attestations.
 
+use crate::verification::{Subject, VerificationAttestation};
 use crate::{
     verify_lms_release_against_pinned_roots, ActorKeyPair, KeyRegistry, LmsReleaseAttestation,
     LogEntry, LogTipAttestation, PatchLogStore, ReleaseTrustRoot,
 };
-use ket_core::ActorId;
+use ket_core::{ActorId, VerificationTier};
+
+fn unattested() -> String {
+    "unattested".into()
+}
+impl SlsaProvenanceBundle {
+    pub fn verification_subject(&self) -> Result<Subject, String> {
+        let params = &self.predicate.build_definition.external_parameters;
+        Ok(Subject {
+            repository: params
+                .get("repository")
+                .ok_or("Missing repository")?
+                .clone(),
+            frontier_id: params.get("frontierId").ok_or("Missing Frontier")?.clone(),
+            merkle_root_hex: self
+                .subject
+                .first()
+                .and_then(|s| s.digest.get("merkle_sha512"))
+                .ok_or("Missing Merkle root")?
+                .clone(),
+            authors: self
+                .ket_audit
+                .log_entries
+                .iter()
+                .map(|e| e.patch.author.clone())
+                .collect(),
+            state_sha512: self.ket_audit.tip_hash_sha512.clone(),
+        })
+    }
+}
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha512};
 use std::collections::{BTreeMap, BTreeSet};
@@ -140,6 +170,10 @@ pub struct SlsaProvenanceBundle {
     pub release_attestations: Vec<LmsReleaseAttestation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub statement_signature: Option<StatementSignature>,
+    #[serde(default = "unattested")]
+    pub verification_tier: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_attestation: Option<VerificationAttestation>,
 }
 
 /// Parameters for building a [`SlsaProvenanceBundle`].
@@ -169,6 +203,7 @@ pub struct ProvenanceVerificationReport {
     pub tip_attestation_verified: bool,
     pub checked_audit_entries: usize,
     pub verified_release_attestations: usize,
+    pub verification_tier: String,
     pub errors: Vec<String>,
 }
 
@@ -182,6 +217,8 @@ struct CanonicalSlsaStatement<'a> {
     predicate: &'a SlsaPredicate,
     ket_audit: &'a KetAuditProvenance,
     release_attestations: &'a [LmsReleaseAttestation],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verification: Option<(&'a str, &'a VerificationAttestation)>,
 }
 
 /// Serialize the canonical in-toto Statement bytes covered by [`StatementSignature`].
@@ -193,6 +230,10 @@ pub fn canonical_slsa_statement_payload(bundle: &SlsaProvenanceBundle) -> Result
         predicate: &bundle.predicate,
         ket_audit: &bundle.ket_audit,
         release_attestations: &bundle.release_attestations,
+        verification: bundle
+            .verification_attestation
+            .as_ref()
+            .map(|a| (bundle.verification_tier.as_str(), a)),
     };
     serde_json::to_vec(&canonical)
         .map_err(|e| format!("Failed to serialize canonical SLSA statement: {e}"))
@@ -347,6 +388,8 @@ pub fn build_slsa_provenance_bundle(input: ProvenanceBuildInput<'_>) -> SlsaProv
         },
         release_attestations: input.release_attestations,
         statement_signature: None,
+        verification_tier: unattested(),
+        verification_attestation: None,
     }
 }
 
@@ -385,6 +428,15 @@ pub fn verify_slsa_provenance_bundle(
     bundle: &SlsaProvenanceBundle,
     key_registry: Option<&KeyRegistry>,
     release_trust_roots: &[ReleaseTrustRoot],
+) -> ProvenanceVerificationReport {
+    verify_with_runners(bundle, key_registry, release_trust_roots, &BTreeSet::new())
+}
+
+pub fn verify_with_runners(
+    bundle: &SlsaProvenanceBundle,
+    key_registry: Option<&KeyRegistry>,
+    release_trust_roots: &[ReleaseTrustRoot],
+    runners: &BTreeSet<String>,
 ) -> ProvenanceVerificationReport {
     let mut errors = Vec::new();
     if !bundle.ket_audit.key_lifecycle.is_empty() {
@@ -717,7 +769,33 @@ pub fn verify_slsa_provenance_bundle(
         && log_entries_integrity_ok
         && audit_chain_valid;
 
+    let mut tier = unattested();
+    if let Some(a) = &bundle.verification_attestation {
+        let checked = bundle.verification_subject().and_then(|s| {
+            a.verify(
+                &s,
+                key_registry.ok_or("Missing verifier keys")?,
+                runners.contains(&a.statement.verifier),
+                &[],
+            )
+        });
+        match checked {
+            Ok(t)
+                if t != VerificationTier::None
+                    && statement_signature_verified
+                    && (audit_signatures_verified || bundle.ket_audit.entry_count == 0)
+                    && a.statement.verification_result.success() =>
+            {
+                tier = t.as_str().into();
+            }
+            _ => errors.push("Invalid or untrusted verification attestation".into()),
+        }
+    }
+    if bundle.verification_tier != tier {
+        errors.push("Verification tier mismatch".into());
+    }
     ProvenanceVerificationReport {
+        verification_tier: tier,
         ok: errors.is_empty(),
         audit_chain_valid,
         audit_signatures_verified,

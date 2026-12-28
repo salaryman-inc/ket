@@ -335,11 +335,6 @@ impl KetWorkspaceServer {
             }
             let actor = ws.release_authority()?;
             let (snapshot, graph, frontier) = ws.history()?.freeze(source, details)?;
-            if let Some(track) = &snapshot.track {
-                if !ws.tracks.tracks[track].min_verification_tier.is_none() {
-                    return Err("Missing verification attestation for this Track".into());
-                }
-            }
             ws.check_release_gates(&snapshot, &graph)?;
             let mut m = ws.release_manifest(label, sums);
             m.frontier_id = frontier;

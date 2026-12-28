@@ -9,6 +9,7 @@ mod maintenance;
 mod migration;
 mod onboarding;
 mod provenance;
+mod runner;
 mod release;
 mod remotes;
 mod secret;
@@ -279,6 +280,8 @@ enum Commands {
         #[command(subcommand)]
         action: Box<secret::SecretAction>,
     },
+    /// Run an isolated ket.verifier/v1 worker
+    Runner(Box<runner::Runner>),
     /// Manage hosted `ket-server` orgs, repos, actors, policies, tokens, and release trust roots
     Server(Box<server::ServerCommand>),
     /// Run JSON-RPC 2.0 MCP server over stdio
@@ -1058,6 +1061,7 @@ fn run(cli: Cli) -> Result<(), String> {
         }
         Commands::Bench(options) => return options.run(),
         Commands::Release { action } => return release::run(*action),
+        Commands::Runner(r) => return r.run(),
         Commands::Provenance { action } => return provenance::run(*action),
         Commands::Secret { action } => return secret::run(*action),
         Commands::Serve {

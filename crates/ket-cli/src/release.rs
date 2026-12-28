@@ -794,6 +794,7 @@ pub(crate) fn run(action: ReleaseAction) -> Result<(), String> {
                         state_path.display()
                     ));
                 };
+                ws.check_frontier_release()?;
                 let manifest = ws.release_manifest(&tag, sums_digest);
                 let att = lms.sign_release_persisted(&state_path, manifest)?;
                 write_atomic(

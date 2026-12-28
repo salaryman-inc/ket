@@ -2246,6 +2246,45 @@ async fn repo_events(
         .into_response()
 }
 
+async fn repo_verifier(
+    State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    Path((org, repo, action)): Path<(String, String, String)>,
+    body: Bytes,
+) -> Response {
+    let state_clone = state.clone();
+    match run_blocking(&state, move || {
+        let caller = match authenticate_repo(
+            &state_clone,
+            &org,
+            &repo,
+            &method,
+            &uri,
+            &headers,
+            &body,
+            false,
+        ) {
+            Ok(c) => c,
+            Err(err) => return error_response(&err),
+        };
+        let req: Value = match parse_json_body(&body) {
+            Ok(r) => r,
+            Err(err) => return error_response(&err),
+        };
+        match state_clone.manager.verifier_rpc(&caller, &action, &req) {
+            Ok(v) => Json(v).into_response(),
+            Err(err) => error_response(&err),
+        }
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(err) => error_response(&err),
+    }
+}
+
 async fn repo_mcp_post(
     State(state): State<AppState>,
     method: Method,
@@ -2956,6 +2995,10 @@ fn build_router(state: AppState) -> Router {
         .route(
             "/v1/repos/{org}/{repo}/mcp",
             post(repo_mcp_post).get(repo_events).delete(repo_mcp_delete),
+        )
+        .route(
+            "/v1/repos/{org}/{repo}/verifier/v1/{action}",
+            post(repo_verifier),
         )
         .route("/v1/repos/{org}/{repo}/security", post(security_response))
         .route("/v1/repos/{org}/{repo}/events", get(repo_events))

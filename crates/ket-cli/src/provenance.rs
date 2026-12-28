@@ -2,7 +2,7 @@
 
 use clap::Subcommand;
 use ket_crypto::{
-    verify_slsa_provenance_bundle, ActorKeyPair, KeyRegistry, LmsReleaseAttestation,
+    provenance::verify_with_runners, ActorKeyPair, KeyRegistry, LmsReleaseAttestation,
     ReleaseTrustRoot, ShortLivedCert, SlsaProvenanceBundle,
 };
 use ket_daemon::{
@@ -38,6 +38,9 @@ pub(crate) enum ProvenanceAction {
         /// Optional RFC 8554 LMS/HSS release attestation JSON file(s) to link into local exports
         #[arg(long = "release-attestation")]
         release_attestations: Vec<PathBuf>,
+        /// Run local checks and sign their result as an author
+        #[arg(long, conflicts_with = "remote")]
+        self_attest: bool,
         /// Optional repository URI label for local exports
         #[arg(long)]
         repo_uri: Option<String>,
@@ -53,6 +56,9 @@ pub(crate) enum ProvenanceAction {
         /// Optional out-of-band trusted ML-DSA-87 public key JSON file(s) (e.g. from `/v1/ca/public-key`)
         #[arg(long = "trusted-key")]
         trusted_keys: Vec<PathBuf>,
+        /// Independently pinned verifier public keys with canAttestVerification
+        #[arg(long = "trusted-runner")]
+        trusted_runners: Vec<PathBuf>,
         /// Optional out-of-band pinned LMS/HSS release trust-roots JSON file (array of `ReleaseTrustRoot` or config object)
         #[arg(long)]
         trust_roots: Option<PathBuf>,
@@ -124,6 +130,7 @@ pub(crate) fn run(action: ProvenanceAction) -> Result<(), String> {
             cert_chain,
             release_attestations,
             repo_uri,
+            self_attest,
             out,
         } => {
             let bundle = if let Some(url) = remote_url {
@@ -178,7 +185,11 @@ pub(crate) fn run(action: ProvenanceAction) -> Result<(), String> {
                     atts.push(att);
                 }
                 let uri = repo_uri.unwrap_or_else(|| format!("ket://local/{}", ws.workspace_id()));
-                ws.export_provenance_bundle("ket-cli/slsa-v1", &uri, atts)?
+                let mut bundle = ws.export_provenance_bundle("ket-cli/slsa-v1", &uri, atts)?;
+                if self_attest {
+                    ws.attest_provenance(&mut bundle)?;
+                }
+                bundle
             };
             let encoded = serde_json::to_string_pretty(&bundle).map_err(|e| e.to_string())?;
             if let Some(out_path) = out {
@@ -192,6 +203,7 @@ pub(crate) fn run(action: ProvenanceAction) -> Result<(), String> {
             bundle,
             repo,
             trusted_keys,
+            trusted_runners,
             trust_roots,
         } => {
             let raw = fs::read(&bundle)
@@ -216,6 +228,13 @@ pub(crate) fn run(action: ProvenanceAction) -> Result<(), String> {
                 }
             }
 
+            let mut runners = std::collections::BTreeSet::new();
+            for path in trusted_runners {
+                for kp in load_trusted_key_file(&path)? {
+                    register_trusted_key(&mut registry, &kp)?;
+                    runners.insert(kp.actor_id);
+                }
+            }
             let resolved_trust_roots = match trust_roots {
                 Some(path) => load_external_trust_roots(&path)?,
                 None if has_ket_repo => load_pinned_release_trust_roots(&repo).unwrap_or_default(),
@@ -224,7 +243,7 @@ pub(crate) fn run(action: ProvenanceAction) -> Result<(), String> {
 
             let key_registry = (!registry.keys.is_empty()).then_some(&registry);
             let report =
-                verify_slsa_provenance_bundle(&parsed, key_registry, &resolved_trust_roots);
+                verify_with_runners(&parsed, key_registry, &resolved_trust_roots, &runners);
             println!(
                 "{}",
                 serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
