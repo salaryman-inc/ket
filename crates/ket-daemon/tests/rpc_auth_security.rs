@@ -3104,3 +3104,193 @@ fn whole_goal_actor_excision_includes_independent_coauthors_and_syncs() {
     let remote = tempfile::tempdir().unwrap();
     remote::push(&ws, remote.path()).unwrap();
 }
+
+#[test]
+fn offline_proposal_exchange() {
+    let home = tempfile::tempdir().unwrap();
+    let store = |name: &str, code: &str| {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("m.py"), code).unwrap();
+        let (_, _, key) = init_ket_workspace_in(root.path(), name, Some(home.path())).unwrap();
+        let ws = KetWorkspaceServer::new_with_key_home(
+            root.path(),
+            None,
+            McpProfile::Full,
+            Some(home.path().into()),
+        )
+        .unwrap();
+        (root, key, ws)
+    };
+    let code =
+        "def price():\n    return 0\n\ndef tax():\n    return 0\n\ndef fee():\n    return 0\n";
+    let (_src, author, mut src) = store("contributor", code);
+    let (root, owner, mut dst) = store("owner", code);
+    let (_other, _, other) = store("other", "def price():\n    return 76\n");
+    src.set_track_require_approval("staging", true).unwrap();
+    dst.set_track_require_approval("staging", true).unwrap();
+    let reviewer = ActorKeyPair::generate("reviewer").unwrap();
+    dst.register_human_public_key(
+        "reviewer",
+        &reviewer.public_key_b64,
+        CapabilityPolicy::operator_full(),
+    );
+    let agent = ActorKeyPair::generate("agent").unwrap();
+    src.register_public_key_agent(
+        "agent",
+        &agent.public_key_b64,
+        CapabilityPolicy::operator_full(),
+    );
+    let land = |ws: &mut KetWorkspaceServer,
+                key: &ActorKeyPair,
+                symbol: &str,
+                value: u32,
+                goal: Option<&str>| {
+        let change = signed_call(
+            ws,
+            "ket_land",
+            json!({"actorId":key.actor_id,"symbol":symbol,"goalId":goal,
+            "code":format!("def {symbol}():\n    return {value}\n")}),
+            key,
+        );
+        assert_eq!(change["ok"], true, "{change}");
+        change["patchId"].as_str().unwrap().to_owned()
+    };
+    let price = land(&mut src, &author, "price", 1, Some("rates"));
+    let tax = land(&mut src, &agent, "tax", 2, Some("rates"));
+    let created = signed_call(
+        &mut src,
+        "ket_proposal_create",
+        json!({"actorId":"contributor","slug":"prices","goalId":"rates","complete":true}),
+        &author,
+    );
+    assert_eq!(created["ok"], true, "{created}");
+    let file = home.path().join("first");
+    src.export_proposal("prices", &file).unwrap();
+    let bytes = fs::read(&file).unwrap();
+    assert!(!String::from_utf8_lossy(&bytes).contains("privateKey"));
+    assert!(other.review_bundle(&bytes, "staging", &[]).is_err());
+    let mut corrupted = bytes;
+    let i = corrupted.windows(6).position(|v| v == b"prices").unwrap();
+    corrupted[i] = b'x';
+    assert!(dst.review_bundle(&corrupted, "staging", &[]).is_err());
+    assert!(dst
+        .review_bundle(&vec![0; 8 * 1024 * 1024 + 1], "staging", &[])
+        .is_err());
+    let tracks = dst.tracks.tracks.clone();
+    let policies = dst.policies.clone();
+    dst.set_custom_verifier(Some(Arc::new(|_, _| panic!("untrusted bundle executed"))));
+    let initial = dst.import_proposal(&file, "staging").unwrap();
+    assert_eq!(dst.import_proposal(&file, "staging").unwrap(), initial);
+    assert_eq!(initial["diff"]["changes"].as_array().unwrap().len(), 2);
+    assert_eq!(initial["authors"][1]["author"], "agent");
+    let slug = initial["slug"].as_str().unwrap();
+    let id = initial["bundle"].as_str().unwrap();
+    assert!(dst.review_staged(id, "prod", &[]).is_err());
+    assert!(dst
+        .review_staged(id, "staging", std::slice::from_ref(&price))
+        .is_err());
+    assert!(!dst.tracks.proposals.contains_key(slug));
+    assert!(!dst.policies.contains_key("contributor"));
+    let rejected = dst.import_proposal(&file, "prod").unwrap();
+    let declined = rejected["bundle"].as_str().unwrap();
+    dst.reject_bundle(declined, "prod").unwrap();
+    assert!(dst.admit_bundle(declined, "prod", &[], None).is_err());
+    assert_eq!(dst.tracks.tracks, tracks);
+    assert_eq!(dst.policies, policies);
+    assert!(dst
+        .admit_bundle(id, "staging", &[], None)
+        .unwrap_err()
+        .contains("unavailable"));
+    assert_eq!(dst.tracks.tracks, tracks);
+    dst.set_custom_verifier(None);
+    let admitted = dst.admit_bundle(id, "staging", &[], None).unwrap();
+    assert_eq!(admitted["currentRevision"], 1);
+    assert!(dst.tracks.tracks["staging"].patch_ids.is_empty());
+    for (name, key) in [("contributor", &author), ("owner", &owner)] {
+        let denied = signed_call(
+            &mut dst,
+            "ket_proposal_approve",
+            json!({"slug":slug,"approverId":name}),
+            key,
+        );
+        assert_eq!(denied["status"], "security_rejected", "{denied}");
+    }
+    let fee = land(&mut src, &author, "fee", 3, None);
+    let revised = signed_call(
+        &mut src,
+        "ket_proposal_revise",
+        json!({"actorId":"contributor","slug":"prices","expectedRevision":1,"patchIds":[price,tax,fee]}),
+        &author,
+    );
+    assert_eq!(revised["currentRevision"], 2, "{revised}");
+    let second = home.path().join("second");
+    src.export_proposal("prices", &second).unwrap();
+    let view = dst.import_proposal(&second, "staging").unwrap();
+    assert_eq!(view["slug"], slug);
+    let next = view["bundle"].as_str().unwrap();
+    assert!(dst.review_staged(next, "staging", &[fee]).is_err());
+    let selected = vec![price, tax];
+    assert!(dst.admit_bundle(next, "staging", &selected, None).is_err());
+    let accepted = dst
+        .admit_bundle(next, "staging", &selected, Some(1))
+        .unwrap();
+    assert_eq!(accepted["currentRevision"], 2);
+    assert!(dst
+        .call_tool(
+            "ket_proposal_approve",
+            &json!({"slug":slug,"expectedRevision":1,"approverId":"reviewer","prepareOnly":true})
+        )
+        .is_err());
+    let approved = signed_call(
+        &mut dst,
+        "ket_proposal_approve",
+        json!({"slug":slug,"expectedRevision":2,"approverId":"reviewer"}),
+        &reviewer,
+    );
+    assert_eq!(approved["ok"], true, "{approved}");
+    let mut reopened = KetWorkspaceServer::new_with_key_home(
+        root.path(),
+        None,
+        McpProfile::Full,
+        Some(home.path().into()),
+    )
+    .unwrap();
+    let history = signed_call(
+        &mut reopened,
+        "ket_proposal_inspect",
+        json!({"actorId":"owner","slug":slug}),
+        &owner,
+    );
+    assert_eq!(history["outcome"], "integrated", "{history}");
+    assert_eq!(history["revisions"][1]["origin"]["admittedBy"], "owner");
+    assert_eq!(
+        history["revisions"][1]["origin"]["authors"][1]["author"],
+        "agent"
+    );
+    assert_eq!(
+        history["revisions"][1]["origin"]["selection"],
+        json!(selected)
+    );
+    assert_eq!(reopened.tracks.tracks["staging"].patch_ids.len(), 1);
+    assert_eq!(reopened.policies, policies);
+    assert!(
+        history["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["type"] == "proposal.integrated" && e["payload"]["actorId"] == "reviewer"),
+        "{history}"
+    );
+    let private = home.path().join("private");
+    src.set_module_confidentiality(
+        "code/hidden",
+        "m",
+        ket_core::ConfidentialityMode::BodyOnly,
+        Some(&author),
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(src.export_proposal("prices", &private).is_err());
+    assert!(!private.exists());
+}

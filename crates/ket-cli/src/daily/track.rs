@@ -168,8 +168,68 @@ pub(crate) struct InspectArgs {
     diff_revision: Option<u64>,
 }
 
+#[derive(Args)]
+pub(crate) struct Export {
+    slug: String,
+    #[arg(long)]
+    out: PathBuf,
+}
+
+#[derive(Args)]
+pub(crate) struct Import {
+    file: PathBuf,
+    #[arg(long)]
+    target: String,
+}
+
+#[derive(Args)]
+pub(crate) struct Staged {
+    bundle: String,
+    #[arg(long)]
+    target: String,
+}
+
+#[derive(Args)]
+pub(crate) struct Selection {
+    #[command(flatten)]
+    staged: Staged,
+    #[arg(long = "patch")]
+    patches: Vec<String>,
+}
+
+#[derive(Args)]
+pub(crate) struct Admit {
+    #[command(flatten)]
+    selection: Selection,
+    #[arg(long)]
+    expected_revision: Option<u64>,
+}
+
+impl Proposal {
+    pub(super) const fn inert(&self) -> bool {
+        matches!(
+            self,
+            Self::Import(_)
+                | Self::ReviewBundle(_)
+                | Self::RejectBundle(_)
+                | Self::Export(_)
+                | Self::Inspect(_)
+        )
+    }
+}
+
 #[derive(Subcommand)]
 pub(crate) enum Proposal {
+    /// Write a signed, public offline submission
+    Export(Box<Export>),
+    /// Validate and stage a submission without running checks
+    Import(Box<Import>),
+    /// Inspect the selected changes against the current destination
+    ReviewBundle(Box<Selection>),
+    /// Decline a staged bundle before admission
+    RejectBundle(Box<Staged>),
+    /// Sign and land the reviewed selection locally, then submit for integration
+    Admit(Box<Admit>),
     /// Inspect history and replay feedback after an exclusive cursor
     Inspect(Box<InspectArgs>),
     /// Submit a replacement selection of landed patches
@@ -392,6 +452,28 @@ fn revision_action(
 
 fn proposal(ws: &mut KetWorkspaceServer, action: Proposal) -> Result<Option<Value>, String> {
     match action {
+        Proposal::Export(args) => Ok(Some(ws.export_proposal(&args.slug, &args.out)?)),
+        Proposal::Import(args) => Ok(Some(ws.import_proposal(&args.file, &args.target)?)),
+        Proposal::ReviewBundle(args) => Ok(Some(ws.review_staged(
+            &args.staged.bundle,
+            &args.staged.target,
+            &args.patches,
+        )?)),
+        Proposal::RejectBundle(args) => {
+            ws.reject_bundle(&args.bundle, &args.target)?;
+            Ok(Some(
+                json!({"ok":true,"bundle":args.bundle,"rejected":true}),
+            ))
+        }
+        Proposal::Admit(args) => {
+            let selection = &args.selection;
+            Ok(Some(ws.admit_bundle(
+                &selection.staged.bundle,
+                &selection.staged.target,
+                &selection.patches,
+                args.expected_revision,
+            )?))
+        }
         Proposal::Inspect(args) => {
             let key = signer(ws)?;
             call_signed_tool(ws, "ket_proposal_inspect", json!({"slug":args.slug,"actorId":key.actor_id,"after":args.after,"diffRevision":args.diff_revision}), &key, None).map(Some)
@@ -680,7 +762,7 @@ pub(super) fn run(ws: &mut KetWorkspaceServer, action: Action) -> Result<(), Str
             .unwrap_or("Track update rejected")
             .into());
     }
-    if result.get("currentRevision").is_some() {
+    if result.get("currentRevision").is_some() || result.get("bundle").is_some() {
         println!("{result}");
     } else {
         list(ws);

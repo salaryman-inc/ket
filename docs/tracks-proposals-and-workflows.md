@@ -108,6 +108,51 @@ ket proposal approve checkout --target-track prod --key-file ~/.ket/reviewer.key
 ket proposal inspect checkout
 ```
 
+### Signed offline Proposals
+
+Use two independent stores with the same genesis graph and a common Track prefix. For example, initialize identical public source trees with separate key homes and different operators. Keep the contributor's local credentials and policy in their own store. The upstream example uses a writable default landing Track and a separate approval-gated destination `prod`.
+
+In the contributor store, a human or enrolled agent lands changes locally and offers a Proposal. Replace the example IDs with those from `ket log`. Include all causal parents outside the shared prefix. Complete any Goals before submission.
+
+```sh
+ket proposal create rates --base prod p_1_contributor p_2_contributor
+ket proposal export rates --out ../rates.ket
+```
+
+Transfer only the bundle over a channel appropriate for the content. It is signed public JSON, without encryption. Export refuses restricted reads, confidential nodes, secret nodes, registered redactions, recognizable credential patterns and unavailable blob content. Review free text and source for unmarked sensitive values before sharing. Use a fresh output path.
+
+In the upstream store, import prints a JSON review. Copy its `bundle` and `slug` values into `BUNDLE` and `SLUG`. Verify the source and author public-key fingerprints independently. Actor names and patch IDs are local to each store.
+
+```sh
+ket proposal import ../rates.ket --target prod
+ket proposal review-bundle "$BUNDLE" --target prod
+ket proposal review-bundle "$BUNDLE" --target prod --patch p_1_contributor
+```
+
+Review shows the semantic diff, submitted witnesses, conflicts, destination Frontier and required checks. Omit `--patch` for the full submission or repeat it in signed order for a subset. Missing dependencies and partial Goals are rejected. Import and review never run the submission. Reimporting the same offer for this destination reuses its staged copy. To decline before admission, use `ket proposal reject-bundle "$BUNDLE" --target prod`. A rejected offer remains blocked for that destination.
+
+**Admission is a write.** Repeat the reviewed selection when admitting it. The local signer needs upstream landing rights. Ket signs one atomic upstream patch with a digest of the provenance and selection, runs landing checks, and submits that patch for normal Proposal integration. Admission can trigger automatic integration if the destination gates are already satisfied.
+
+```sh
+ket proposal admit "$BUNDLE" --target prod --patch p_1_contributor
+ket proposal inspect "$SLUG" --diff-revision 1
+ket proposal approve "$SLUG" --expected-revision 1 --key-file /secure/reviewer.json
+```
+
+Use an independent enrolled reviewer where approval is required. Review the upstream project runner configuration before explicitly setting `KET_TRUST_PROJECT_RUNNERS=1` for authorized checks. Checks require OS isolation with network access disabled, scrubbed child environments and no injected workspace secrets. An unsafe fallback flag cannot enable bundle checks. Admission refuses custom verifiers, external language plugins, dependency preparation requiring a local cache, witness removals, pending work and repositories requiring explicit local Goal bindings. A failed landing leaves Tracks unchanged. After a successful landing, failing destination checks leave that patch on the landing Track and keep the destination unchanged.
+
+For repairs, revise the contributor Proposal, export to a fresh path and import again. The same source public key and slug identify the same upstream Proposal. Use the new bundle ID with the **current upstream** revision. Alternatively, land a local follow-up and include the admitted patch ID from `inspect` and the follow-up ID in a normal revision.
+
+```sh
+ket proposal admit "$NEW_BUNDLE" --target prod --expected-revision 1
+ket proposal inspect "$SLUG" --after 0
+ket proposal revise "$SLUG" --expected-revision 2 "$ADMITTED_PATCH" "$FOLLOW_UP"
+```
+
+A new selection or destination requires a fresh revision and approval. Import again with the new target to change destination. Compatible destination advances retain applicable reviews and rerun checks. Use the ordinary `request-changes`, `reject` and `verify` commands after admission. Each admitted revision records original principals and the admitting actor in `origin`. The integration event records the deciding upstream principal.
+
+Version 1 accepts canonical bundles up to 8 MiB, 128 patches and 4,096 base references and patch objects. Ket verifies the signed manifest, original patch signatures, Goal completion proofs and ordered base digests against local history. Keep `.ket/offers/` with the store for the original signed evidence. The sender's keys remain verification evidence only. Policies, credentials, approvals and Goal bindings stay local. Transport code can call `KetWorkspaceServer::review_bundle_for_policy` with authenticated read permissions for side-effect-free validation and review. Hosted intake and submission queues are separate.
+
 ### MCP Example (`ket://tracks`, `ket_tracks`, `ket_proposal_approve`)
 
 Subscribe to `ket://tracks` over Streamable HTTP (`/mcp`) to react to `proposal.created`, `proposal.refreshed`, `proposal.approved`, and `proposal.integrated` without polling:

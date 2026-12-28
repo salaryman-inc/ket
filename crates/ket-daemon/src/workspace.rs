@@ -1,4 +1,5 @@
 mod binding;
+mod bundles;
 mod check;
 mod deps;
 pub use deps::DependencyConfig;
@@ -1182,6 +1183,13 @@ fn compute_sandbox_policy(
     override_allow_network: Option<bool>,
     unsafe_unsandboxed: bool,
 ) -> SandboxPolicy {
+    if bundles::external(patches) {
+        let mut strict = SandboxPolicy::default()
+            .with_unsafe_allow_unsandboxed(false)
+            .with_bypass_verification_cache(true);
+        strict.extra_env.clear();
+        return strict;
+    }
     let allow_network = if patches.is_empty() {
         false
     } else {
@@ -1559,6 +1567,13 @@ impl Checks<'_> {
         target_track: Option<&str>,
     ) -> VerificationResult {
         let mut policy = self.sandbox_policy(graph, patches);
+        if bundles::external(patches)
+            && (self.custom.is_some()
+                || !ket_lang::sandbox::probe_sandbox_capabilities().full_isolation()
+                || self.deps.has_dependencies(graph))
+        {
+            return deps::failure("Verification failed (fail-closed): isolated runner unavailable".into());
+        }
         let authorized = || {
             if let Some((server, actor)) = self.local {
                 return server.local_deps_allowed(actor);
@@ -1627,7 +1642,7 @@ impl Checks<'_> {
                 }
             }
         }
-        let suite_cache = if self.bypass_cache || self.has_injected_secrets() {
+        let suite_cache = if policy.bypass_verification_cache || self.has_injected_secrets() {
             None
         } else {
             Some(self.cache)
@@ -1986,6 +2001,14 @@ impl KetWorkspaceServer {
         profile: McpProfile,
     ) -> Result<Self, String> {
         Self::new_with_key_home(source_dir, store_root, profile, None)
+    }
+
+    /// Open without resuming checks or scheduling background probes.
+    pub fn open_for_review(source_dir: PathBuf, store_root: Option<PathBuf>) -> Result<Self, String> {
+        let store = store_root.unwrap_or_else(|| source_dir.clone());
+        let lock = WorkspaceLock::acquire(&store.join(".ket"))?;
+        Transaction::recover_with_key_home(&store, None)?;
+        Self::load_locked(source_dir, store, McpProfile::Full, None, &lock)
     }
 
     pub fn new_with_key_home(
@@ -3949,6 +3972,13 @@ impl KetWorkspaceServer {
             .iter()
             .filter_map(|pid| self.tracks.patch_catalog.get(pid).cloned())
             .collect();
+        if bundles::external(&track_patches)
+            && (!self.external_plugins.is_empty()
+                || self.custom_verifier.is_some()
+                || !ket_lang::sandbox::probe_sandbox_capabilities().full_isolation())
+        {
+            return Ok((deps::failure("Verification failed (fail-closed): isolated runner unavailable".into()), true));
+        }
         let policy = compute_sandbox_policy(
             candidate_graph,
             &track_patches,
@@ -3993,13 +4023,14 @@ impl KetWorkspaceServer {
             .type_errors
             .iter()
             .any(|e| e.starts_with("Verification failed (fail-closed):"));
+        let cache = (!policy.bypass_verification_cache).then_some(&self.verification_cache);
         if result.ok && !self.tests.runners.is_empty() {
             if let Err(err) = self.tests.verify_suites_cached_with_sandbox(
                 &self.registry,
                 base_graph,
                 base_graph,
                 candidate_graph,
-                Some(&self.verification_cache),
+                cache,
                 &policy,
                 &mut result,
             ) {
@@ -4014,7 +4045,7 @@ impl KetWorkspaceServer {
                     &self.registry,
                     candidate_graph,
                     track_name,
-                    Some(&self.verification_cache),
+                    cache,
                     &policy,
                     &mut result,
                 ) {
@@ -6577,7 +6608,9 @@ impl KetWorkspaceServer {
         let Ok((kp, eff)) = self.resolve_actor_authority(&rec.approver_id, &cert_val) else {
             return false;
         };
-        if rec.cert_id.as_deref() != eff.cert.as_ref().map(|c| c.cert_id.as_str()) {
+        if self.external_author(&prop.patch_ids, &kp)
+            || rec.cert_id.as_deref() != eff.cert.as_ref().map(|c| c.cert_id.as_str())
+        {
             return false;
         }
         if !eff.policy.can_approve_proposals
@@ -8819,6 +8852,9 @@ impl KetWorkspaceServer {
                         return Ok(rej);
                     }
                 };
+                if self.external_author(&prop_snapshot.patch_ids, &kp) {
+                    return Ok(self.reject(&approver, "Contributor cannot approve own Proposal"));
+                }
                 if !self.may_review_revision(&prop_snapshot, &approver_eff) {
                     return Ok(self.reject(&approver, "Proposal read access denied"));
                 }

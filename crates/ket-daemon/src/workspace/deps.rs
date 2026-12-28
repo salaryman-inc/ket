@@ -141,6 +141,10 @@ impl Dependencies {
         }
     }
 
+    pub(super) fn has_dependencies(&self, graph: &SemanticGraph) -> bool {
+        !self.wanted(graph).is_empty()
+    }
+
     fn wanted(&self, graph: &SemanticGraph) -> Fingerprints {
         let mut wanted = fingerprints(graph);
         for key in self.host.keys() {
