@@ -1430,7 +1430,14 @@ pub fn land_human_lens_with_daemon(
                 batch.ops,
                 signer.as_ref(),
             );
-            if result.is_ok() {
+            if matches!(
+                &result,
+                Ok(outcome)
+                    if !matches!(
+                        outcome,
+                        LensPatchOutcome::NoOp { .. } | LensPatchOutcome::VerificationFailed { .. }
+                    )
+            ) {
                 server.persist_metadata()?;
                 server.persist_checkpoint()?;
             }

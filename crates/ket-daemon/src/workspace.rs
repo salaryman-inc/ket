@@ -3897,15 +3897,26 @@ impl KetWorkspaceServer {
             return Err(format!("Security policy rejected lens patch: {decision:?}"));
         }
 
+        let repo_before = self.repo.clone();
+        let counter_before = self.patch_counter;
+        let had_env_patch = self.envs.patch_catalog.contains_key(&patch_id);
         self.patch_counter += 1;
         self.envs.record_patch(patch.clone());
         self.repo.submit_patch(patch);
         let (report, _) = self.solve_and_commit_repo("dev", Some(patch_id.as_str()), Some("dev"))?;
-        Ok(LensPatchOutcome::from_solve_report(
-            &patch_id,
-            &report,
-            &self.repo.graph,
-        ))
+        let outcome = LensPatchOutcome::from_solve_report(&patch_id, &report, &self.repo.graph);
+        if matches!(outcome, LensPatchOutcome::VerificationFailed { .. }) {
+            if !had_env_patch {
+                self.envs.patch_catalog.remove(&patch_id);
+            }
+            if report.advanced_patch_ids.is_empty() {
+                self.repo = repo_before;
+                self.patch_counter = counter_before;
+            } else {
+                self.repo.withdraw_patch(&patch_id);
+            }
+        }
+        Ok(outcome)
     }
 
     fn has_committed_patch(&self, id: &str) -> bool {
