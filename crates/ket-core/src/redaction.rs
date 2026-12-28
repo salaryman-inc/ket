@@ -128,6 +128,7 @@ impl RedactionRegistry {
     }
 
     /// Returns `true` when no custom secret values or opaque identifiers are registered.
+    #[allow(clippy::missing_const_for_fn)]
     pub fn is_empty(&self) -> bool {
         self.secret_values.is_empty() && self.opaque_identifiers.is_empty()
     }
