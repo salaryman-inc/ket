@@ -197,11 +197,16 @@ Run `ket init` once at the project root. It captures the initial graph and file 
 ket status
 ket diff                    # semantic changes and a unified diff
 ket diff checkout.ts        # filter by file or symbol
+ket diff F1..F3             # compare committed graphs
+ket diff prod..dev --stat
+ket diff F1..proposal:checkout --json
 ket land -m "Fix checkout tax rounding"
 ket log
 ket show F1                 # or a patch ID printed by land
 ket sync
 ```
+
+See [semantic range diffs](docs/range-diffs.md) for exact refs, authenticated HTTP queries, filters, and text limits.
 
 Use signed correlation tags to follow a task across tools.
 

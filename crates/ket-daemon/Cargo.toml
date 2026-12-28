@@ -13,7 +13,7 @@ serde_json.workspace = true
 sha2.workspace = true
 hex.workspace = true
 tempfile.workspace = true
-axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "query"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
 futures-util = { version = "0.3", default-features = false }
 hmac = "0.12"

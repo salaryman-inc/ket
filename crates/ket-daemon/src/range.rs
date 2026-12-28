@@ -1,0 +1,287 @@
+//! Resolve both endpoints against one immutable audit and Track snapshot.
+use crate::KetWorkspaceServer;
+use ket_core::diff::{diff_filtered, public_node, DiffQuery, TextReader};
+use ket_core::{CausalPatch, SemanticFrontierDiff, SemanticGraph, SemanticNode, TrackManager};
+use ket_crypto::LogEntry;
+use ket_lang::{
+    replay_frontier_batch_on_graph, text_merge, ChunkResolver, LanguageRegistry, StorageRecipe,
+};
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RangeDiff {
+    pub from: String,
+    pub to: String,
+    #[serde(flatten)]
+    pub diff: SemanticFrontierDiff,
+}
+
+#[derive(Debug)]
+pub struct History<'a> {
+    pub registry: &'a LanguageRegistry,
+    pub tracks: &'a TrackManager,
+    pub genesis: &'a SemanticGraph,
+    pub entries: &'a [LogEntry],
+    pub tips: &'a BTreeMap<String, Vec<String>>,
+    pub latest: usize,
+    pub excised: &'a BTreeSet<String>,
+}
+
+struct Endpoint<'a> {
+    label: String,
+    graph: SemanticGraph,
+    patches: BTreeMap<&'a str, &'a CausalPatch>,
+}
+
+impl<'a> History<'a> {
+    /// Release lookup must return a canonical numbered Frontier in this same repository.
+    pub fn compare(
+        &self,
+        query: &DiffQuery,
+        release: impl Fn(&str) -> Option<String>,
+        allowed: impl Fn(&SemanticNode) -> bool,
+        read: &TextReader<'_>,
+    ) -> Result<RangeDiff, String> {
+        let mut hidden = BTreeSet::new();
+        let mut inspect = |n: &SemanticNode| {
+            if !public_node(n) || !allowed(n) {
+                hidden.insert(n.id.clone());
+            }
+        };
+        for n in self.genesis.nodes.values() {
+            inspect(n);
+        }
+        let from = self.resolve(&query.from, &release, &mut inspect)?;
+        let to = self.resolve(&query.to, &release, &mut inspect)?;
+        for node in from.graph.nodes.values().chain(to.graph.nodes.values()) {
+            inspect(node);
+        }
+        let mut patches = Vec::new();
+        for (a, b) in [(&from, &to), (&to, &from)] {
+            for (id, patch) in &a.patches {
+                if !b.patches.contains_key(id) {
+                    patches.push(*patch);
+                }
+            }
+        }
+        Ok(RangeDiff {
+            from: from.label,
+            to: to.label,
+            diff: diff_filtered(&from.graph, &to.graph, patches, query, hidden, read),
+        })
+    }
+
+    fn resolve(
+        &self,
+        name: &str,
+        release: &impl Fn(&str) -> Option<String>,
+        inspect: &mut impl FnMut(&SemanticNode),
+    ) -> Result<Endpoint<'a>, String> {
+        let mut endpoint = Endpoint {
+            label: name.to_owned(),
+            graph: self.genesis.clone(),
+            patches: BTreeMap::new(),
+        };
+        if let Some(label) = name.strip_prefix("release:") {
+            endpoint.label = release(label).ok_or("Unknown release")?;
+        }
+        let numbered = endpoint
+            .label
+            .strip_prefix('F')
+            .filter(|s| s.bytes().all(|c| c.is_ascii_digit()) || s.starts_with(['+', '-']));
+        if let Some(s) = numbered {
+            let index = s
+                .parse::<usize>()
+                .ok()
+                .filter(|n| *n <= self.latest && format!("F{n}") == endpoint.label)
+                .ok_or("Unknown frontier")?;
+            let mut entries = self
+                .entries
+                .iter()
+                .map(|e| &e.patch)
+                .filter(|p| !self.excised.contains(&p.id));
+            for i in 1..=index {
+                let tips = self.tips.get(&format!("F{i}")).filter(|v| !v.is_empty());
+                let mut batch = Vec::new();
+                if let Some(tips) = tips {
+                    for id in tips {
+                        batch.push(
+                            entries
+                                .next()
+                                .filter(|p| p.id == *id)
+                                .ok_or("Inconsistent frontier boundary")?,
+                        );
+                    }
+                } else if self.entries.len() == self.latest && self.excised.is_empty() {
+                    batch.push(entries.next().ok_or("Missing audit entry")?);
+                } else {
+                    return Err("Missing frontier boundary".into());
+                }
+                self.advance(&mut endpoint, batch, inspect)?;
+            }
+            if index == self.latest && entries.next().is_some() {
+                return Err("Incomplete frontier history".into());
+            }
+            return Ok(endpoint);
+        }
+        if name.starts_with("release:") {
+            return Err("Invalid release frontier".into());
+        }
+        let proposal = name
+            .strip_prefix("proposal:")
+            .map(|slug| self.tracks.proposals.get(slug).ok_or("Unknown proposal"))
+            .transpose()?;
+        let track_name = proposal.map_or_else(
+            || name.strip_prefix("track:").unwrap_or(name),
+            |p| p.base_track.as_str(),
+        );
+        let (track_name, expected) = track_name
+            .rsplit_once('@')
+            .map_or((track_name, None), |(name, version)| (name, Some(version)));
+        let track = self.tracks.tracks.get(track_name).ok_or("Unknown track")?;
+        if expected.is_some_and(|v| v != format!("F{}", track.frontier_index)) {
+            return Err("Track frontier does not match".into());
+        }
+        if proposal.is_some_and(|p| {
+            !p.clean || p.conflict_count != 0 || p.base_frontier != track.frontier_label()
+        }) {
+            return Err("Conflicted or stale proposal".into());
+        }
+        let patch = |id: &String| {
+            self.tracks
+                .patch_catalog
+                .get(id)
+                .filter(|p| p.id == *id && !self.excised.contains(id))
+                .ok_or("Missing track patch")
+        };
+        for id in &track.patch_ids {
+            self.advance(&mut endpoint, vec![patch(id)?], inspect)?;
+        }
+        endpoint.label = track.frontier_label();
+        if let Some(p) = proposal {
+            let pending = p
+                .patch_ids
+                .iter()
+                .filter(|id| !endpoint.patches.contains_key(id.as_str()))
+                .map(patch)
+                .collect::<Result<Vec<_>, _>>()?;
+            self.advance(&mut endpoint, pending, inspect)?;
+            endpoint.label = format!(
+                "proposal:{}@{}:{}",
+                p.slug,
+                endpoint.label,
+                p.patch_ids_digest()
+            );
+        }
+        Ok(endpoint)
+    }
+
+    fn advance(
+        &self,
+        endpoint: &mut Endpoint<'a>,
+        batch: Vec<&'a CausalPatch>,
+        inspect: &mut impl FnMut(&SemanticNode),
+    ) -> Result<(), String> {
+        let mut owned = Vec::with_capacity(batch.len());
+        for p in batch {
+            if endpoint.patches.insert(&p.id, p).is_some() {
+                return Err("Duplicate patch".into());
+            }
+            owned.push(p.clone());
+        }
+        endpoint.graph = replay_frontier_batch_on_graph(self.registry, &endpoint.graph, &owned)
+            .map_err(|_| "Cannot replay frontier cleanly")?
+            .0;
+        for op in owned.iter().flat_map(|p| &p.mutates) {
+            if let Some(n) = endpoint.graph.get_node(op.target_node_id()) {
+                inspect(n);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl KetWorkspaceServer {
+    pub fn range_diff(&self, query: &DiffQuery) -> Result<RangeDiff, String> {
+        let history = History {
+            registry: &self.registry,
+            tracks: &self.tracks,
+            genesis: &self.genesis_graph,
+            entries: self.log.entries_from(0)?,
+            tips: &self.repo.frontier_tips,
+            latest: self.repo.frontier_index,
+            excised: &self.excised_patch_ids,
+        };
+        let redaction = self.redaction_snapshot();
+        history.compare(query, |_| None, |_| true, &|n| {
+            self.check_text_path(n.file_path.as_deref().ok_or("opaque")?)
+                .map_err(|_| "opaque")?;
+            let text = read_text(&self.registry, self.object_store.chunk_store(), n)?;
+            if redaction.redact_text(&text) != text {
+                return Err("restricted");
+            }
+            Ok(text)
+        })
+    }
+}
+
+/// Bound the whole reconstruction chain, including dictionaries for small delta targets.
+pub fn read_text(
+    registry: &LanguageRegistry,
+    resolver: &dyn ChunkResolver,
+    node: &SemanticNode,
+) -> Result<String, &'static str> {
+    let path = node.file_path.as_deref().ok_or("opaque")?;
+    let bytes = if let Some(blob) = &node.blob_ref {
+        blob.validate().map_err(|_| "unavailable")?;
+        let mut digest = blob.chunk_manifest.clone().ok_or("unavailable")?;
+        let mut remaining = 8 * 1024 * 1024u64;
+        for depth in 0.. {
+            if depth > ket_lang::DEFAULT_MAX_DELTA_CHAIN_DEPTH {
+                return Err("inputLimit");
+            }
+            let manifest = resolver.get_manifest(&digest).map_err(|_| "unavailable")?;
+            manifest.validate_structure().map_err(|_| "unavailable")?;
+            if depth == 0 {
+                manifest
+                    .verify_matches_blob_ref(&digest, blob)
+                    .map_err(|_| "unavailable")?;
+            }
+            remaining = remaining
+                .checked_sub(manifest.byte_len)
+                .ok_or("inputLimit")?;
+            match manifest.recipe {
+                StorageRecipe::ZstdCausalDelta {
+                    parent_manifest,
+                    delta_byte_len,
+                    ..
+                } => {
+                    remaining = remaining.checked_sub(delta_byte_len).ok_or("inputLimit")?;
+                    digest = parent_manifest;
+                }
+                StorageRecipe::Custom { .. } => return Err("handler"),
+                StorageRecipe::FastCdc { chunks, .. } if chunks.len() > 1024 => {
+                    return Err("inputLimit")
+                }
+                _ => break,
+            }
+        }
+        resolver.reconstruct_blob(blob).map_err(|_| "unavailable")?
+    } else {
+        node.body.as_bytes().to_vec()
+    };
+    if registry.claims_path(path, &bytes) {
+        return Err("handler");
+    }
+    text_merge::validate(&bytes)
+        .map(str::to_owned)
+        .map_err(|e| {
+            if e.contains("budget") {
+                "lineLimit"
+            } else {
+                "binary"
+            }
+        })
+}

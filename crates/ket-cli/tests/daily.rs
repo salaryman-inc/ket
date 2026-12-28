@@ -1707,3 +1707,247 @@ fn proposal_revision_lifecycle_runs_destination_probes_and_replays_after_restart
     );
     assert_eq!(server(root).tracks.tracks["prod"].frontier_index, 1);
 }
+
+#[test]
+fn range_diff_exact_refs_and_reverse_history() {
+    let tmp = workspace();
+    let root = tmp.path();
+    fs::write(root.join("b.py"), "def tax():\n    return 7\n").unwrap();
+    ket(root, &["land", "--session", "run-17", "--meta", "ticket=SHOP-42"]);
+    ket(root, &["proposal", "create", "checkout", "p_1_alice"]);
+    let diff = |range: &str| -> serde_json::Value {
+        serde_json::from_str(&ket(root, &["diff", range, "--json"])).unwrap()
+    };
+    let forward = diff("F0..F1");
+    assert_eq!(forward["patchIds"], json!(["p_1_alice"]));
+    for args in [&["log", "--json"][..], &["show", "F1", "--json"][..]] {
+        let history: serde_json::Value = serde_json::from_str(&ket(root, args)).unwrap();
+        let entry = &history["entries"][0];
+        assert_eq!(entry["patchId"], forward["patchIds"][0]);
+        assert_eq!(entry["sessionId"], "run-17");
+        assert_eq!(entry["metadata"]["ticket"], "SHOP-42");
+        assert_eq!(entry["signatureVerified"], true);
+    }
+    assert_eq!(forward["changes"], diff("prod..dev")["changes"]);
+    assert_eq!(
+        forward["changes"],
+        diff("prod..proposal:checkout")["changes"]
+    );
+    assert_eq!(diff("F1..dev@F1")["changes"], json!([]));
+    assert_eq!(diff("F1..track:dev")["changes"], json!([]));
+    assert_eq!(diff("F1..F0")["patchIds"], forward["patchIds"]);
+    for invalid in [
+        "..F1",
+        "F0..dev@F0",
+        "F00..F1",
+        "F1..F2",
+        "dev..proposal:no",
+        "release:no..dev",
+        "F0..F1..F2",
+        "F1..",
+    ] {
+        fails(root, &["diff", invalid]);
+    }
+}
+
+#[test]
+fn range_diff_moved_text_matches_daemon_and_hosted_reads() {
+    use ket_core::GraphOp;
+    use ket_crypto::{CapabilityPolicy, OrgCapabilityPolicy, RepoCapabilityOverride};
+    use ket_server::{KetServerConfig, KetServerHandle};
+    use serde_json::Value;
+    use std::sync::{Arc, Mutex};
+
+    let tmp = workspace();
+    let root = tmp.path();
+    let mut ws = server(root);
+    let key = ws.local_signer().unwrap();
+    let node = ket_lang::asset_node("Buildfile", b"first\r\nold\nend");
+    ws.land_ops_patch_with_signer(
+        "alice",
+        "add",
+        "F0".into(),
+        vec![],
+        vec![GraphOp::AddNode { node }],
+        Some(&key),
+    )
+    .unwrap()
+    .unwrap();
+    let id = ws
+        .repo
+        .graph
+        .find_asset_by_path("Buildfile")
+        .unwrap()
+        .id
+        .clone();
+    let ops = vec![
+        GraphOp::MoveNode {
+            node_id: id.clone(),
+            target_module: "__assets__".into(),
+            target_file_path: Some("Moved".into()),
+        },
+        GraphOp::MutateBody {
+            node_id: id.clone(),
+            new_body: "first\r\nnew!\nend".into(),
+            new_edges: vec![],
+            new_symbol_spans: None,
+            new_blob_ref: None,
+        },
+    ];
+    ws.land_ops_patch_with_signer(
+        "alice",
+        "move and edit",
+        "F1".into(),
+        vec![],
+        ops,
+        Some(&key),
+    )
+    .unwrap()
+    .unwrap();
+    let cli: Value = serde_json::from_str(&ket(root, &["diff", "F1..F2", "--json"])).unwrap();
+    let change = &cli["changes"][0];
+    assert_eq!(change["nodeId"], id);
+    assert_eq!(change["byteDelta"], 1);
+    assert_ne!(change["old"]["sha512"], change["new"]["sha512"]);
+    let human = ket(root, &["diff", "F1..F2"]);
+    assert!(human.contains("--- a/Buildfile\n+++ b/Moved"), "{human}");
+    assert!(human.contains(change["hunks"][0].as_str().unwrap()));
+    assert!(human.contains("-old\n+new!\n"));
+    assert!(!ket(root, &["diff", "F1..F2", "--stat"]).contains("+new!"));
+    let srv = tempfile::tempdir().unwrap();
+    let hosted = KetServerHandle::start(
+        KetServerConfig::local(srv.path(), "127.0.0.1:0", "test-admin").unwrap(),
+    )
+    .unwrap();
+    let mgr = &hosted.manager;
+    mgr.create_or_update_org(
+        "org",
+        "Org",
+        OrgCapabilityPolicy::new("org", CapabilityPolicy::operator_full()),
+    )
+    .unwrap();
+    for name in ["one", "two"] {
+        mgr.create_repo("org", name, RepoCapabilityOverride::default())
+            .unwrap();
+    }
+    mgr.enroll_repo_actor("org", "one", "alice", &key.public_key_b64, None)
+        .unwrap();
+    let token = mgr.issue_tenant_token("org", "one", "alice", true).unwrap();
+    let reader = mgr
+        .issue_tenant_token("org", "one", "alice", false)
+        .unwrap();
+    let repo = format!("{}/v1/repos/org/one", hosted.addr);
+    ket(root, &["push", ".", &repo, "--token", &token]);
+    let local = ket_daemon::KetHttpDaemon::start(Arc::new(Mutex::new(ws)), 0).unwrap();
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let get = |url: &str, auth: &str| {
+        agent
+            .get(url)
+            .header("Authorization", format!("Bearer {auth}"))
+            .call()
+            .unwrap()
+    };
+    for (base, auth) in [
+        (repo, reader.as_str()),
+        (format!("{}/api", local.addr), local.token()),
+    ] {
+        let url = format!("{base}/diff?from=F1&to=F2");
+        assert_eq!(agent.get(&url).call().unwrap().status().as_u16(), 401);
+        assert_eq!(
+            get(&url, auth).body_mut().read_json::<Value>().unwrap(),
+            cli
+        );
+        for filter in ["file=Buildfile", "file=Moved", "module=__assets__"] {
+            assert_eq!(
+                get(&format!("{url}&{filter}"), auth)
+                    .body_mut()
+                    .read_json::<Value>()
+                    .unwrap(),
+                cli
+            );
+        }
+        for filter in ["file=missing", "module=missing", "goalId=missing"] {
+            let value: Value = get(&format!("{url}&{filter}"), auth)
+                .body_mut()
+                .read_json()
+                .unwrap();
+            assert_eq!(value["changes"], json!([]));
+            assert_eq!(value["patchIds"], json!([]));
+        }
+        assert_eq!(
+            get(&format!("{base}/diff?from=F0&to=F3"), auth)
+                .status()
+                .as_u16(),
+            400
+        );
+    }
+    assert_eq!(
+        get(
+            &format!("{}/v1/repos/org/two/diff?from=F0&to=F0", hosted.addr),
+            &reader
+        )
+        .status()
+        .as_u16(),
+        403
+    );
+    let mut ws = server(root);
+    let mut policy = ws.superposition_policy.clone();
+    policy.opaque_paths.insert("Buildfile".into());
+    ws.set_superposition_policy(policy).unwrap();
+    let hidden = ket(root, &["diff", "F1..F2", "--json"]);
+    assert!(!hidden.contains("new!"));
+    let expected: Value = serde_json::from_str(&hidden).unwrap();
+    assert_eq!(expected["changes"][0]["omitted"], "opaque");
+    let repo = format!("{}/v1/repos/org/one", hosted.addr);
+    ket(root, &["push", ".", &repo, "--token", &token]);
+    let hosted_diff: Value = get(&format!("{repo}/diff?from=F1&to=F2"), &reader)
+        .body_mut()
+        .read_json()
+        .unwrap();
+    assert_eq!(expected, hosted_diff);
+}
+
+#[test]
+fn range_diff_crosses_inline_threshold_and_handles_missing_manifest() {
+    use serde_json::Value;
+    let tmp = workspace();
+    let root = tmp.path();
+    let padding = "123456789abcdef\n".repeat(65535);
+    fs::write(root.join("notes.xyz"), format!("a\n{padding}z")).unwrap();
+    ket(root, &["land"]);
+    fs::write(
+        root.join("notes.xyz"),
+        format!("a much longer line\n{padding}z"),
+    )
+    .unwrap();
+    ket(root, &["land"]);
+    let ws = server(root);
+    let blob = ws
+        .repo
+        .graph
+        .find_asset_by_path("notes.xyz")
+        .unwrap()
+        .blob_ref
+        .as_ref()
+        .unwrap();
+    let path = ws
+        .object_store
+        .chunk_store()
+        .manifest_path(blob.chunk_manifest.as_deref().unwrap())
+        .unwrap();
+    let diff =
+        || -> Value { serde_json::from_str(&ket(root, &["diff", "F1..F2", "--json"])).unwrap() };
+    let before = diff();
+    assert!(before["changes"][0]["hunks"][0]
+        .as_str()
+        .unwrap()
+        .contains("-a\n+a much longer line"));
+    fs::remove_file(path).unwrap();
+    let after = diff();
+    assert_eq!(after["changes"][0]["omitted"], "unavailable");
+    assert_eq!(after["changes"][0]["hunks"], json!([]));
+    assert_eq!(after["changes"][0]["new"], before["changes"][0]["new"]);
+}

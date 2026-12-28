@@ -2,7 +2,7 @@ use super::descriptor::{random_token, Registration};
 use super::state::Dispatcher;
 use crate::workspace::{LensCheckEditReport, LensCheckEditRequest, LensPatchOutcome};
 use crate::KetWorkspaceServer;
-use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::extract::{DefaultBodyLimit, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{
@@ -197,6 +197,19 @@ async fn sync(State(state): State<Shared>) -> Json<Result<Option<String>, String
     )
 }
 
+async fn range_diff(
+    State(state): State<Shared>,
+    Query(query): Query<ket_core::diff::DiffQuery>,
+) -> Response {
+    match state
+        .write(move |ws| ws.with_snapshot(|ws| ws.range_diff(&query)))
+        .await
+    {
+        Ok(diff) => Json(diff).into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({"error":err}))).into_response(),
+    }
+}
+
 async fn snapshot(State(state): State<Shared>) -> Json<Value> {
     let view = state.snapshot();
     Json(json!({"status":view.status,"tracks":view.tracks,"upstream":state.events.upstream()}))
@@ -269,6 +282,7 @@ fn router(state: Shared, access: Arc<Access>) -> Router {
         .route("/api/lens/land", post(land))
         .route("/api/lens/check-edit", post(check_edit))
         .route("/api/lens/sync", post(sync))
+        .route("/api/diff", get(range_diff))
         .route("/api/snapshot", get(snapshot))
         .route("/events", get(events))
         .layer(DefaultBodyLimit::max(16 * 1024 * 1024))

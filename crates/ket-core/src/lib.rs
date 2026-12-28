@@ -2,6 +2,8 @@ pub mod algebra;
 pub mod binding;
 pub mod events;
 pub mod finality;
+pub mod diff;
+pub use diff::{diff_frontiers, SemanticFrontierDiff};
 pub mod graph;
 pub mod info_flow;
 pub mod merkle;

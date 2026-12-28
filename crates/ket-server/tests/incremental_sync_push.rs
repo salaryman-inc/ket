@@ -145,6 +145,7 @@ fn build_push_request(
         tracks: None,
         track_heads: BTreeMap::new(),
         required_plugins: BTreeMap::new(),
+        opaque_path_hashes: std::collections::BTreeSet::new(),
     };
     let inv_bytes = serde_json::to_vec(&inventory).unwrap();
     let manifest = sha384_hex(&inv_bytes);

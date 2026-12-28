@@ -563,6 +563,33 @@ fn ket_server_enforces_read_filtering_on_sync_mcp_and_sse() {
     ws.persist_all().unwrap();
     remote::push_url(&ws, &repo_url, Some(&alice_auth)).unwrap();
 
+    let path = format!("/v1/repos/acme/vault/diff?from=F0&to={}", ws.repo.frontier_id());
+    let diff: Value = apply_pop_headers(
+        agent.get(format!("{base_url}{path}")),
+        &limited_cert,
+        &limited_kp,
+        "GET",
+        &path,
+        b"",
+        "nonce-range-diff",
+    )
+    .call()
+    .unwrap()
+    .body_mut()
+    .read_json()
+    .unwrap();
+    assert_eq!(diff["restrictedContentOmitted"], true);
+    assert_eq!(diff["changes"][0]["nodeId"], pub_node.id);
+    for hidden in [
+        "stealth",
+        "secretFormula",
+        "internalCalc",
+        "PROD_API_KEY",
+        "super_secret_prod_token_888",
+    ] {
+        assert!(!diff.to_string().contains(hidden), "{diff}");
+    }
+
     let limited_got_public = read_next_sse_event(&mut limited_sse);
     assert!(
         limited_got_public
