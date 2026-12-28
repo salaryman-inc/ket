@@ -124,6 +124,9 @@ impl KetWorkspaceServer {
                 return Err("Select landed patches belonging to the Goal".into());
             }
         }
+        if ids.iter().any(|id| self.restrictions.held.contains_key(id)) {
+            return Err("Quarantined patch".into());
+        }
         if ids.iter().collect::<BTreeSet<_>>().len() != ids.len() {
             return Err("Duplicate proposal patch".into());
         }

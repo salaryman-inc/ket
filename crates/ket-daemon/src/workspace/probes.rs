@@ -172,6 +172,10 @@ impl KetWorkspaceServer {
         active_conflicts.extend(rebuilt.graph.collect_stale_assumption_conflicts(&tip_ids));
         rebuilt.active_causal_conflicts = active_conflicts;
         self.repo = rebuilt;
+        let mut ctx = self.security_context("");
+        ctx.patch_id = Some(id.to_owned());
+        self.security
+            .send(crate::security::Kind::ProbeExcision, "", &ctx, "rollback");
         if !self.migrations.nodes.is_empty() {
             self.migrations.sync_with_graph(&self.repo.graph);
         }

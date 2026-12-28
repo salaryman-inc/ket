@@ -247,6 +247,9 @@ pub(crate) fn compute_state_trust_anchor_mac(
         "quarantinedPatches": &state.quarantined_patches,
         "consumedActionNonces": &state.consumed_action_nonces,
     });
+    if state.restrictions != crate::security::Restrictions::default() {
+        canonical["restrictions"] = serde_json::json!(&state.restrictions);
+    }
     if !state.proposal_journal.is_empty() {
         canonical["proposalJournal"] = serde_json::json!(&state.proposal_journal);
     }

@@ -232,7 +232,7 @@ impl SandboxPolicy {
     /// Construct the default fail-closed sandbox policy with the given wall-clock timeout.
     pub fn for_timeout(timeout: Duration) -> Self {
         let cpu_secs = timeout.as_secs().saturating_mul(2).max(10);
-        Self {
+        let policy = Self {
             allow_network: false,
             require_network_isolation: true,
             require_filesystem_isolation: true,
@@ -249,6 +249,10 @@ impl SandboxPolicy {
             bypass_verification_cache: false,
             secret_redaction_values: Vec::new(),
             opaque_redaction_identifiers: Vec::new(),
+        };
+        match std::env::var("KET_SYNTHETIC_CANARY") {
+            Ok(token) if token.len() >= 16 => policy.with_secret_env("KET_WITNESS_CANARY", token),
+            _ => policy,
         }
     }
 
@@ -585,7 +589,21 @@ fn run_sandboxed_inner(
         unsafe_fallback,
     )?;
 
-    classify_violations(&mut output, policy);
+    for (_, token) in policy
+        .extra_env
+        .iter()
+        .filter(|(k, v)| k == "KET_WITNESS_CANARY" && !v.is_empty())
+    {
+        if output.stdout.contains(token)
+            || output.stderr.contains(token)
+            || artifact_contains(cwd, token.as_bytes(), &mut (16 * 1024 * 1024), 0)
+        {
+            push_violation(&mut output.telemetry, SandboxViolationKind::CanaryLeak);
+        }
+        output.stdout = output.stdout.replace(token, "[REDACTED]");
+        output.stderr = output.stderr.replace(token, "[REDACTED]");
+    }
+    classify_violations(&mut output, policy, cwd);
     if !output.telemetry.violations.is_empty() && output.success {
         output.success = false;
         output.status_desc = format!(
@@ -938,7 +956,40 @@ pub fn aggregate_sandbox_telemetry(
     Some(combined)
 }
 
-fn classify_violations(output: &mut WitnessExecOutput, policy: &SandboxPolicy) {
+fn artifact_contains(dir: &Path, token: &[u8], budget: &mut usize, depth: usize) -> bool {
+    if depth > 12 || *budget == 0 {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten().take(4096) {
+        if *budget == 0 {
+            break;
+        }
+        *budget = budget.saturating_sub(256);
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() && artifact_contains(&entry.path(), token, budget, depth + 1) {
+            return true;
+        }
+        if kind.is_file() {
+            let Ok(file) = std::fs::File::open(entry.path()) else {
+                continue;
+            };
+            let mut data = Vec::new();
+            let _ = file.take(*budget as u64).read_to_end(&mut data);
+            *budget = budget.saturating_sub(data.len());
+            if data.windows(token.len()).any(|w| w == token) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn classify_violations(output: &mut WitnessExecOutput, policy: &SandboxPolicy, cwd: &Path) {
     if output.timed_out {
         push_violation(&mut output.telemetry, SandboxViolationKind::TimeoutExceeded);
     }
@@ -971,7 +1022,16 @@ fn classify_violations(output: &mut WitnessExecOutput, policy: &SandboxPolicy) {
     {
         push_violation(&mut output.telemetry, SandboxViolationKind::NetworkBlocked);
     }
-    if output.telemetry.filesystem_isolated && is_filesystem_blocked_error(&lower) {
+    let hidden_path = output.telemetry.backend == SandboxBackend::LinuxBubblewrap.as_str()
+        && combined.lines().any(|line| {
+            line.split_once("No such file or directory: ")
+                .is_some_and(|(_, path)| {
+                    let target = Path::new(path.trim_matches(['\'', '"']));
+                    target.is_absolute() && !target.starts_with(cwd)
+                })
+        });
+    if output.telemetry.filesystem_isolated && (hidden_path || is_filesystem_blocked_error(&lower))
+    {
         push_violation(
             &mut output.telemetry,
             SandboxViolationKind::FilesystemBlocked,
@@ -1051,10 +1111,7 @@ fn is_network_blocked_error(lower: &str) -> bool {
         || contains_token(lower, "eai_again")
         || contains_token(lower, "enotfound")
         || lower.contains("connect eacces")
-        || lower.contains("connect eperm")
-        || lower.contains("connect econnrefused")
-        || lower.contains("fetch failed")
-        || lower.contains("urlerror");
+        || lower.contains("connect eperm");
     if net_marker {
         return true;
     }
@@ -1090,9 +1147,6 @@ fn is_filesystem_blocked_error(lower: &str) -> bool {
         || contains_token(lower, "eacces")
         || contains_token(lower, "eperm")
         || lower.contains("operation not permitted")
-        || lower.contains("filenotfounderror")
-        || contains_token(lower, "enoent")
-        || lower.contains("no such file or directory")
 }
 
 #[cfg(not(windows))]
@@ -1468,6 +1522,13 @@ fn run_command_with_limits(
     }
 
     let st = status.expect("child exited");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt as _;
+        if telemetry.resource_limited && st.signal() == Some(24) {
+            push_violation(&mut telemetry, SandboxViolationKind::CpuLimitExceeded);
+        }
+    }
     Ok(WitnessExecOutput {
         success: st.success(),
         exit_code: st.code(),
@@ -3990,11 +4051,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn file_not_found_error_is_filesystem_not_network() {
+    fn missing_input_is_an_ordinary_failure() {
         let stderr = "Traceback (most recent call last):\n  File \"<string>\", line 1, in <module>\nFileNotFoundError: [Errno 2] No such file or directory: '/tmp/.tmpxIkMlp/signer-key.json'\n";
         let lower = stderr.to_ascii_lowercase();
         assert!(!is_network_blocked_error(&lower));
-        assert!(is_filesystem_blocked_error(&lower));
+        assert!(!is_filesystem_blocked_error(&lower));
     }
 
     #[test]

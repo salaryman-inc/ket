@@ -11,12 +11,14 @@ mod mcp_tools;
 mod probes;
 mod read;
 mod readonly;
+mod response;
 mod secrets;
 mod superposition;
 mod text;
 pub use superposition::SuperpositionPolicy;
 pub(crate) use superposition::{add_ownership, format_superpositions_for_mcp};
 mod webhook;
+use crate::security::{Context as SecurityContext, Forwarder, Kind, Restrictions};
 pub(crate) use access::ReadAuthoritySnapshot;
 pub(crate) use discovery::{build_explore_response, execute_search};
 pub(crate) use read::{
@@ -150,6 +152,7 @@ impl McpProfile {
                     | "ket_proposal_combine"
                     | "ket_proposal_approve"
                     | "ket_integrate"
+                    | "ket_security_response"
                     | "ket_excise_actor"
                     | "ket_metrics"
                     | "ket_migration_register"
@@ -416,6 +419,7 @@ pub(crate) struct WorkspaceState {
     pub(crate) pending: Vec<CausalPatch>,
     pub(crate) pending_certs: BTreeMap<String, (ShortLivedCert, String)>,
     pub(crate) pending_cosigner_certs: BTreeMap<String, ShortLivedCert>,
+    pub(crate) restrictions: Restrictions,
     pub(crate) quarantined_patches: Vec<QuarantinedPatch>,
     pub(crate) superpositions: Vec<ket_core::SuperpositionNode>,
     pub(crate) conflicts: Vec<ket_core::CausalConflict>,
@@ -460,6 +464,8 @@ struct WorkspaceStateWire {
     pending_certs: BTreeMap<String, (ShortLivedCert, String)>,
     #[serde(default)]
     pending_cosigner_certs: BTreeMap<String, ShortLivedCert>,
+    #[serde(default)]
+    restrictions: Restrictions,
     #[serde(default)]
     quarantined_patches: Vec<QuarantinedPatch>,
     #[serde(default)]
@@ -538,6 +544,7 @@ struct WorkspaceStateRef<'a> {
     pending_cosigner_certs: &'a BTreeMap<String, ShortLivedCert>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     quarantined_patches: &'a Vec<QuarantinedPatch>,
+    restrictions: &'a Restrictions,
     superpositions: &'a Vec<ket_core::SuperpositionNode>,
     conflicts: &'a Vec<ket_core::CausalConflict>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -568,6 +575,7 @@ impl Serialize for WorkspaceState {
             pending_certs: &self.pending_certs,
             pending_cosigner_certs: &self.pending_cosigner_certs,
             quarantined_patches: &self.quarantined_patches,
+            restrictions: &self.restrictions,
             superpositions: &self.superpositions,
             conflicts: &self.conflicts,
             proposal_journal: &self.proposal_journal,
@@ -601,6 +609,7 @@ impl<'de> Deserialize<'de> for WorkspaceState {
             pending_certs: wire.pending_certs,
             pending_cosigner_certs: wire.pending_cosigner_certs,
             quarantined_patches: wire.quarantined_patches,
+            restrictions: wire.restrictions,
             superpositions: wire.superpositions,
             conflicts: wire.conflicts,
             proposal_journal: wire.proposal_journal,
@@ -1182,6 +1191,7 @@ fn preverified_key(
 
 #[derive(Clone)]
 pub(crate) struct DetachedVerifier {
+    security: Forwarder,
     registry: Arc<LanguageRegistry>,
     warm: Arc<WarmVerificationPool>,
     cache: VerificationCache,
@@ -1203,6 +1213,7 @@ pub(crate) struct DetachedVerifier {
 impl DetachedVerifier {
     fn as_checks(&self) -> Checks<'_> {
         Checks {
+            security: &self.security,
             registry: &self.registry,
             warm: &self.warm,
             cache: &self.cache,
@@ -1436,6 +1447,7 @@ impl SpeculativeSolveJob {
 }
 
 struct Checks<'a> {
+    security: &'a Forwarder,
     registry: &'a LanguageRegistry,
     warm: &'a WarmVerificationPool,
     cache: &'a VerificationCache,
@@ -1634,6 +1646,26 @@ impl Checks<'_> {
         effective_redaction.register_graph_opaque_nodes(&repo.graph);
         effective_redaction.register_graph_opaque_nodes(graph);
         ket_lang::scrub_verification_result_with_registry(&mut result, &effective_redaction);
+        for telemetry in result.sandbox.iter().chain(
+            result
+                .witness_results
+                .iter()
+                .filter_map(|w| w.sandbox.as_ref()),
+        ) {
+            let patch = if let [p] = patches { Some(p) } else { None };
+            let context = SecurityContext {
+                frontier_id: Some(repo.frontier_id()),
+                patch_id: patch.map(|p| p.id.clone()),
+                ..Default::default()
+            }
+            .certificate(
+                patch
+                    .and_then(|p| self.pending_certs.get(&p.id))
+                    .map(|(c, _)| c),
+            );
+            self.security
+                .sandbox(patch.map_or("", |p| &p.author), &context, telemetry);
+        }
         result
     }
 
@@ -1722,6 +1754,21 @@ impl Checks<'_> {
         effective_redaction.merge(&policy.redaction_registry());
         effective_redaction.register_graph_opaque_nodes(graph);
         ket_lang::scrub_verification_result_with_registry(&mut result, &effective_redaction);
+        for telemetry in result.sandbox.iter().chain(
+            result
+                .witness_results
+                .iter()
+                .filter_map(|w| w.sandbox.as_ref()),
+        ) {
+            self.security.sandbox(
+                "",
+                &SecurityContext {
+                    frontier_id: Some(repo.frontier_id()),
+                    ..Default::default()
+                },
+                telemetry,
+            );
+        }
         result
     }
 
@@ -1887,6 +1934,8 @@ pub struct KetWorkspaceServer {
     pending_certs: BTreeMap<String, (ShortLivedCert, String)>,
     pending_cosigner_certs: BTreeMap<String, ShortLivedCert>,
     pub quarantined_patches: Vec<QuarantinedPatch>,
+    pub(crate) restrictions: Restrictions,
+    pub security: Forwarder,
     disk_revision: Cell<Option<[u8; 64]>>,
     patch_counter: usize,
     pub(crate) read_tracking: ReadTracking,
@@ -2231,6 +2280,8 @@ impl KetWorkspaceServer {
             pending_certs: BTreeMap::new(),
             pending_cosigner_certs: BTreeMap::new(),
             quarantined_patches: Vec::new(),
+            restrictions: Restrictions::default(),
+            security: Forwarder::default(),
             disk_revision: Cell::new(Some(disk_rev)),
             patch_counter: 0,
             read_tracking: ReadTracking::default(),
@@ -2600,6 +2651,7 @@ impl KetWorkspaceServer {
             pending_certs.insert(pid, (cert, env));
         }
         DetachedVerifier {
+            security: self.security.clone(),
             registry: Arc::clone(&self.registry),
             warm: Arc::clone(&self.warm_verifiers),
             cache: self.verification_cache.clone(),
@@ -2715,9 +2767,10 @@ impl KetWorkspaceServer {
 
     fn clone_speculative_repo_without_stale_pending(&self) -> KetRepo {
         let mut cloned = self.repo.clone();
-        cloned
-            .pending_patches
-            .retain(|patch| self.validate_pending_patch_authority(patch).is_ok());
+        cloned.pending_patches.retain(|patch| {
+            !self.paused(patch)
+                && self.validate_pending_patch_authority(patch).is_ok()
+        });
         cloned
     }
 
@@ -2792,6 +2845,12 @@ impl KetWorkspaceServer {
             Ok(scope) => scope,
             Err(reason) => {
                 self.metrics.record("security_rejected", None, &actor_id);
+                self.security.send(
+                    Kind::CapabilityDenial,
+                    &actor_id,
+                    &self.security_context(&actor_id),
+                    "check_denied",
+                );
                 let mut rejection = reject_read(&reason, None);
                 rejection["dryRun"] = json!(true);
                 rejection["mode"] = json!("on_demand");
@@ -2812,6 +2871,12 @@ impl KetWorkspaceServer {
             Ok(selection) => selection,
             Err(reason) => {
                 self.metrics.record("security_rejected", None, &actor_id);
+                self.security.send(
+                    Kind::CapabilityDenial,
+                    &actor_id,
+                    &self.security_context(&actor_id),
+                    "check_denied",
+                );
                 let mut rejection = reject_read(&reason, None);
                 rejection["dryRun"] = json!(true);
                 rejection["mode"] = json!("on_demand");
@@ -2885,6 +2950,12 @@ impl KetWorkspaceServer {
             edit::precheck_change_specs_policy(&self.repo.graph, &specs, &policy.policy, &actor_id)
         {
             self.metrics.record("security_rejected", None, &actor_id);
+            self.security.send(
+                Kind::CapabilityDenial,
+                &actor_id,
+                &self.security_context(&actor_id),
+                "check_denied",
+            );
             let mut rejection = reject_read(&reason, None);
             rejection["dryRun"] = json!(true);
             rejection["summary"] = json!(diagnostics::format_rejection_summary(&reason, None));
@@ -2904,6 +2975,12 @@ impl KetWorkspaceServer {
             &actor_id,
         ) {
             self.metrics.record("security_rejected", None, &actor_id);
+            self.security.send(
+                Kind::CapabilityDenial,
+                &actor_id,
+                &self.security_context(&actor_id),
+                "check_denied",
+            );
             let mut rejection = reject_read(&reason, None);
             rejection["dryRun"] = json!(true);
             rejection["summary"] = json!(diagnostics::format_rejection_summary(&reason, None));
@@ -2949,6 +3026,7 @@ impl KetWorkspaceServer {
             authorization: None,
         };
         self.validate_patch_paths(&dry_patch)?;
+        self.inspect_effects(&dry_patch, policy.cert.as_ref())?;
         if let Err(detail) = self.validate_patch_info_flow_against(&self.repo.graph, &dry_patch) {
             let red = self.redaction_snapshot();
             let redacted_detail = red.redact_text(&detail);
@@ -2981,9 +3059,22 @@ impl KetWorkspaceServer {
                 "summary": diagnostics::format_rejection_summary(&reason, None),
             })));
         }
+
         let auth_decision = Some(policy.authorize(self, &dry_patch, track));
         if let Some(ref dec) = auth_decision {
             if *dec != AuthDecision::Allowed {
+                self.security.send(
+                    if matches!(dec, AuthDecision::DeniedProtectedWitness { .. }) {
+                        Kind::ProtectedWitnessAttempt
+                    } else {
+                        Kind::CapabilityDenial
+                    },
+                    &actor_id,
+                    &self
+                        .security_context(&actor_id)
+                        .certificate(policy.cert.as_ref()),
+                    "check_denied",
+                );
                 let reason = format!("{dec:?}");
                 return Ok(PreparedCheck::Immediate(json!({
                     "ok": false,
@@ -3657,6 +3748,7 @@ impl KetWorkspaceServer {
     ) -> VerificationResult {
         let redaction = self.redaction_snapshot();
         Checks {
+            security: &self.security,
             registry: &self.registry,
             warm: &self.warm_verifiers,
             cache: &self.verification_cache,
@@ -3954,6 +4046,9 @@ impl KetWorkspaceServer {
         loop {
             let mut failed: Vec<(PatchId, String, String)> = Vec::new();
             for patch in &self.repo.pending_patches {
+                if self.paused(patch) {
+                    continue;
+                }
                 if let Err(reason) = self.validate_pending_patch_authority(patch) {
                     failed.push((patch.id.clone(), patch.author.clone(), reason));
                 }
@@ -3992,6 +4087,15 @@ impl KetWorkspaceServer {
     }
 
     fn solve_repo_after_quarantine(&mut self) -> Result<SolveReport, String> {
+        let (held, ready): (Vec<_>, Vec<_>) = std::mem::take(&mut self.repo.pending_patches)
+            .into_iter()
+            .partition(|patch| self.paused(patch));
+        self.repo.pending_patches = ready;
+        let result = self.solve_unheld();
+        self.repo.pending_patches.extend(held);
+        result
+    }
+    fn solve_unheld(&mut self) -> Result<SolveReport, String> {
         for patch in &self.repo.pending_patches {
             if self.has_committed_patch(&patch.id) {
                 return Err(format!("Duplicate committed patch ID {}", patch.id));
@@ -4001,6 +4105,7 @@ impl KetWorkspaceServer {
         }
         let redaction = self.redaction_snapshot();
         let checks = Checks {
+            security: &self.security,
             registry: &self.registry,
             warm: &self.warm_verifiers,
             cache: &self.verification_cache,
@@ -4214,6 +4319,13 @@ impl KetWorkspaceServer {
         trigger_patch_id: Option<&str>,
         trigger_env: Option<&str>,
     ) -> Result<(), String> {
+        if report
+            .advanced_patch_ids
+            .iter()
+            .any(|id| self.restrictions.held.contains_key(id))
+        {
+            return Err("Quarantined patch".into());
+        }
         let mut pending_commits: Vec<(String, CausalPatch)> = Vec::new();
         for pid in &report.advanced_patch_ids {
             if self.log.entries.suffix().iter().any(|e| e.patch.id == *pid) {
@@ -4942,6 +5054,14 @@ impl KetWorkspaceServer {
     pub fn revoke_cert(&mut self, cert_id: impl Into<String>) {
         let id = cert_id.into();
         if !self.revoked_cert_ids.contains(&id) {
+            if let Some(c) = self.access.issued_certs.get(&id) {
+                self.security.send(
+                    Kind::CertLifecycle,
+                    &c.actor_id,
+                    &self.security_context(&c.actor_id).certificate(Some(c)),
+                    "revoked",
+                );
+            }
             self.revoked_cert_ids.push(id);
         }
     }
@@ -5087,6 +5207,20 @@ impl KetWorkspaceServer {
         } else {
             "capability_escalation"
         };
+        let kind = if category != "capability_escalation" || reason.contains("nonce") {
+            Kind::AuthFailure
+        } else if reason.contains("witness") {
+            Kind::ProtectedWitnessAttempt
+        } else {
+            Kind::CapabilityDenial
+        };
+        let safe_actor = if self.keys.get(actor).is_some() {
+            self.redaction_snapshot().redact_text(actor)
+        } else {
+            String::new()
+        };
+        self.security
+            .send(kind, &safe_actor, &self.security_context(actor), category);
         tracing::warn!(
             target: "ket.telemetry",
             event = "security_denial",
@@ -5396,6 +5530,7 @@ impl KetWorkspaceServer {
             fresh.tracks.emitted_events = std::mem::take(&mut self.tracks.emitted_events);
             fresh.read_tracking = std::mem::take(&mut self.read_tracking);
             fresh.narrative = std::mem::take(&mut self.narrative);
+            fresh.security = self.security.clone();
             *self = fresh;
         }
         Ok(lock)
@@ -5590,6 +5725,7 @@ impl KetWorkspaceServer {
             pending_certs: self.pending_certs.clone(),
             pending_cosigner_certs: self.pending_cosigner_certs.clone(),
             quarantined_patches: self.quarantined_patches.clone(),
+            restrictions: self.restrictions.clone(),
             superpositions: self.repo.active_superpositions.clone(),
             conflicts: self.repo.active_causal_conflicts.clone(),
             proposal_journal: self.proposal_journal.clone(),
@@ -5984,6 +6120,7 @@ impl KetWorkspaceServer {
         self.pending_certs = st.pending_certs;
         self.pending_cosigner_certs = st.pending_cosigner_certs;
         self.quarantined_patches = st.quarantined_patches;
+        self.restrictions = st.restrictions;
         self.repo.active_superpositions = st.superpositions;
         self.repo.active_causal_conflicts = st.conflicts;
         self.proposal_journal = st.proposal_journal;
@@ -6261,6 +6398,9 @@ impl KetWorkspaceServer {
     }
 
     pub(crate) fn withdraw_patch_locked(&mut self, pid: &str) -> bool {
+        if self.restrictions.held.contains_key(pid) {
+            return false;
+        }
         let removed = self.repo.withdraw_patch(pid);
         if removed {
             self.pending_certs.remove(pid);
@@ -6521,17 +6661,13 @@ impl KetWorkspaceServer {
             rej["retryPreparation"] = json!(true);
             return Err(rej);
         }
-        let prune_before = now_unix.saturating_sub(DEFAULT_ACTION_MAX_AGE_SECS.saturating_mul(2));
-        self.consumed_action_nonces
-            .retain(|rec| rec.timestamp >= prune_before);
-        self.consumed_action_nonces.push(ConsumedActionNonce {
-            nonce: nonce.to_string(),
-            timestamp,
-        });
-        if self.consumed_action_nonces.len() > MAX_CONSUMED_ACTION_NONCES {
-            let drain = self.consumed_action_nonces.len() - MAX_CONSUMED_ACTION_NONCES;
-            self.consumed_action_nonces.drain(0..drain);
+        if action == "ket_excise_actor" && target["dryRun"] == true {
+            if let Err(reason) = self.consume_preview_nonce(nonce, timestamp, now_unix) {
+                return Err(self.reject(actor_id, &reason));
+            }
+            return Ok(None);
         }
+        self.record_consumed_action_nonce(nonce, timestamp, now_unix);
         self.remember_signer(kp);
         Ok(None)
     }
@@ -6567,6 +6703,7 @@ impl KetWorkspaceServer {
                     | "ket_proposal_combine"
                     | "ket_proposal_approve"
                     | "ket_integrate"
+                    | "ket_security_response"
                     | "ket_excise_actor"
                     | "ket_migration_register"
                     | "ket_migration_verify"
@@ -6577,6 +6714,10 @@ impl KetWorkspaceServer {
             return self.call_tool_locked(name, args);
         }
         match name {
+            "ket_excise_actor" if args["dryRun"] == true => {
+                let _lock = self.lock_current()?;
+                self.call_tool_locked(name, args)
+            }
             "ket_proposal_verify" => self.verify_revision(args),
             "ket_check" => {
                 let prepared = {
@@ -6760,6 +6901,12 @@ impl KetWorkspaceServer {
                 )?;
                 if res["status"] == "security_rejected" {
                     let actor = args["actorId"].as_str().unwrap_or("");
+                    self.security.send(
+                        Kind::ReadProbe,
+                        actor,
+                        &self.security_context(actor),
+                        "read_denied",
+                    );
                     self.metrics.record("security_rejected", None, actor);
                 }
                 Ok(res)
@@ -6828,6 +6975,12 @@ impl KetWorkspaceServer {
                 )?;
                 if res["status"] == "security_rejected" {
                     let actor = args["actorId"].as_str().unwrap_or("");
+                    self.security.send(
+                        Kind::ReadProbe,
+                        actor,
+                        &self.security_context(actor),
+                        "read_denied",
+                    );
                     self.metrics.record("security_rejected", None, actor);
                 }
                 Ok(res)
@@ -7054,6 +7207,7 @@ impl KetWorkspaceServer {
 
                 self.validate_patch_paths(&patch)?;
                 self.validate_causal_parents(&patch)?;
+                self.inspect_effects(&patch, effective_policy.cert.as_ref())?;
                 if let Err(detail) = self
                     .validate_patch_info_flow_against(&bind_graph, &patch)
                     .and_then(|()| self.validate_patch_info_flow_against(&self.repo.graph, &patch))
@@ -7108,6 +7262,20 @@ impl KetWorkspaceServer {
 
                 let decision = effective_policy.authorize(self, &patch, target_track);
                 if decision != AuthDecision::Allowed {
+                    let mut ctx = self
+                        .security_context(&actor_id)
+                        .certificate(effective_policy.cert.as_ref());
+                    ctx.patch_id = Some(patch_id.clone());
+                    self.security.send(
+                        if matches!(decision, AuthDecision::DeniedProtectedWitness { .. }) {
+                            Kind::ProtectedWitnessAttempt
+                        } else {
+                            Kind::CapabilityDenial
+                        },
+                        &actor_id,
+                        &ctx,
+                        "patch_denied",
+                    );
                     self.metrics.record("security_rejected", None, &patch_id);
                     return Ok(json!({
                         "ok": false,
@@ -8872,6 +9040,7 @@ impl KetWorkspaceServer {
                     "verification": verification,
                 }))
             }
+            "ket_security_response" => self.security_response(args),
             "ket_excise_actor" => {
                 let bad_actor = args["actorId"]
                     .as_str()
@@ -8907,6 +9076,13 @@ impl KetWorkspaceServer {
                         return Ok(rej);
                     }
                 };
+                if self
+                    .keys
+                    .get(bad_actor)
+                    .is_some_and(|k| k.public_key_b64 == kp.public_key_b64)
+                {
+                    return Ok(self.reject(&requester, "Independent excision key required"));
+                }
                 if !req_eff.policy.can_excise_actors {
                     return Ok(self.reject(
                         &requester,
@@ -8914,7 +9090,12 @@ impl KetWorkspaceServer {
                     ));
                 }
                 let pre_excision_frontier = self.repo.frontier_id();
-                let target = json!({ "actorId": bad_actor });
+                let preview = args["dryRun"].as_bool() == Some(true);
+                let target = if preview {
+                    json!({"actorId":bad_actor,"dryRun":true})
+                } else {
+                    json!({"actorId":bad_actor})
+                };
                 let sig = args["requesterSignature"]
                     .as_str()
                     .or_else(|| args["signature"].as_str())
@@ -8939,6 +9120,13 @@ impl KetWorkspaceServer {
                 let action_timestamp = args["timestamp"].as_u64().unwrap_or(0);
                 let action_signature = sig.map_or_default(str::trim).to_string();
                 let part = self.partition_for_excision(bad_actor)?;
+                if preview {
+                    return Ok(crate::security::preview(
+                        &part,
+                        &self.tracks.tracks,
+                        &self.tracks.proposals,
+                    ));
+                }
                 let mut record_excised_ids = BTreeSet::new();
                 for pid in part.malicious.iter().chain(part.tainted.iter()) {
                     record_excised_ids.insert(pid.clone());

@@ -843,6 +843,7 @@ impl Dispatcher {
         workspace: Arc<Mutex<KetWorkspaceServer>>,
         event_replay_capacity: usize,
     ) -> Result<Self, String> {
+        let events = Arc::new(EventHub::new("local", event_replay_capacity));
         let (snapshot, tools, profile) = {
             let mut ws = match workspace.lock() {
                 Ok(guard) => guard,
@@ -854,7 +855,12 @@ impl Dispatcher {
                 }
             };
             let _lock = ws.lock_current()?;
-            (Snapshot::capture(&mut ws)?, ws.get_tool_definitions(), ws.profile)
+            ws.security = crate::security::Forwarder(Some(events.clone()));
+            (
+                Snapshot::capture(&mut ws)?,
+                ws.get_tool_definitions(),
+                ws.profile,
+            )
         };
         Ok(Self {
             workspace,
@@ -863,7 +869,7 @@ impl Dispatcher {
             registry: Arc::new(create_default_language_registry()),
             profile,
             tools,
-            events: Arc::new(EventHub::new("local", event_replay_capacity)),
+            events,
         })
     }
 
@@ -1207,11 +1213,41 @@ impl Dispatcher {
             let first = handle_json_rpc(&req, &self.tools, |tool, args| {
                 check_tool_profile(profile, tool)?;
                 let value = view.read(tool, args)?;
+                if tool == "ket_read"
+                    && value["nodeId"]
+                        .as_str()
+                        .and_then(|id| view.graph.get_node(id))
+                        .is_some_and(crate::security::sensitive_read)
+                {
+                    let ctx = crate::security::Context {
+                        frontier_id: Some(view.frontier.clone()),
+                        ..Default::default()
+                    };
+                    let actor = args["actorId"]
+                        .as_str()
+                        .filter(|_| value["readTracked"] == true)
+                        .map(str::to_owned);
+                    let (event, payload) = crate::security::signal(
+                        crate::security::Kind::ReadProbe,
+                        &ctx,
+                        "sensitive_read",
+                    );
+                    crate::security::export(&self.events.publish(event, actor, None, payload));
+                }
                 if value.get("status").and_then(Value::as_str) == Some("security_rejected") {
                     security_rejected = true;
                 }
                 Ok(value)
             });
+            if security_rejected {
+                let ctx = crate::security::Context {
+                    frontier_id: Some(view.frontier.clone()),
+                    ..Default::default()
+                };
+                let (event, payload) =
+                    crate::security::signal(crate::security::Kind::ReadProbe, &ctx, "read_denied");
+                crate::security::export(&self.events.publish(event, None, None, payload));
+            }
             if security_rejected && self.poll_external_refresh().await.is_ok() {
                 let refreshed = self.snapshot();
                 return Ok(handle_json_rpc(&req, &self.tools, |tool, args| {
@@ -1295,6 +1331,19 @@ impl Dispatcher {
             }))
         })
         .await
+    }
+}
+
+impl crate::security::SecuritySink for EventHub {
+    fn emit(
+        &self,
+        kind: crate::security::Kind,
+        actor: Option<String>,
+        context: &crate::security::Context,
+        detail: &'static str,
+    ) {
+        let (name, payload) = crate::security::signal(kind, context, detail);
+        crate::security::export(&self.publish(name, actor, None, payload));
     }
 }
 

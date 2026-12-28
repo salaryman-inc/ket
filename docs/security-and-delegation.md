@@ -108,3 +108,41 @@ This taint-closure completeness property — proving zero tainted patches can ev
 - **Honest 3-Tier `VerificationAttestation` & Optional `ket runner` ([#199](https://github.com/salaryman-inc/ket/issues/199)):** Distinguishes `unattested`, `self_attested` (local edge `ket daemon`), and `runner_attested` (independent enrolled runner holding `canAttestVerification` with `verifier != author`) in `SlsaProvenanceBundle` and per-Track integration gates (#211).
 - **Deterministic Security Signals & Graduated Actuators ([#200](https://github.com/salaryman-inc/ket/issues/200), [#201](https://github.com/salaryman-inc/ket/issues/201)):** Ket stays deterministic and heuristic-free—exposing unified `SecurityEvent` signals (`capability_denial`, `sandbox_violation`, `canary_leak`, `effect_path_introduced`, `read_probe`, `cert_lifecycle`) over the versioned `KetEvent` envelope plus signed actuators (`quarantine`, `step-up`, `revoke` + CRL, `excise --dry-run` / `M/T/C` excision). Behavioral anomaly scoring, autonomous Security Sentinel agents, SOAR playbooks, and multi-repo dashboards live cleanly on top of Ket (in KetHub or external SIEMs).
 - **Whole-Goal Excision ([#209](https://github.com/salaryman-inc/ket/issues/209)):** Extends `ket excise` with `ket goal abort <goal_id>` and `ket excise <actor> --whole-goals` so abandoned experiments and half-completed compromised goals can be cleanly removed as one atomic unit.
+
+## Security events and signed response
+
+Subscribe to the daemon's authenticated `GET /events` with the workspace bearer token. Hosted clients use `GET /v1/repos/{org}/{repo}/events` with a repo token that grants policy management and unrestricted reads. The effective repo policy must also grant policy management. The same access filter runs for live and replayed events. Reconnect with `Last-Event-ID` set to the last numeric SSE ID. Filtered events can leave gaps in the sequence. Handle `stream.reset` by refreshing state.
+
+Each `security.*` record is a versioned `KetEvent`. The envelope contains the tenant, event ID, sequence, time and available actor identity. The payload contains kind, severity, certificate and issuer certificate IDs, Frontier and patch IDs, target modules and nodes, and a short detail code. IDs can be absent or null when identity or context is unavailable. An actor attached to a check or preparation identifies the requested policy context. Only successful signature verification establishes authorship.
+
+Signals include `auth_failure`, `capability_denial`, `protected_witness_attempt`, `read_probe`, `cert_lifecycle`, `probe_excision`, `effect_escalation`, `effect_path_introduced`, `sandbox_violation`, `canary_leak` and `response`. The check and landing paths compare the current graph with the relinked candidate. The hosted service compares a verified push with its previous tip. Calls, reads, resource uses and references can cross language boundaries. The detector follows dependencies and reverse dependencies separately, records source and network sink pairs, and reports newly reachable pairs. This is graph reachability, without a claim of runtime data transfer.
+
+| Operator setting | Behavior |
+| --- | --- |
+| `KET_SENSITIVE_SOURCES` | Comma-separated exact node IDs or module names, including table IDs. Environment effects and language adapter environment references are always sources. |
+| `KET_SYNTHETIC_CANARY` | Use a unique synthetic string of at least 16 bytes. The child receives `KET_WITNESS_CANARY`. Matching captured stdout, stderr or sandbox artifacts fails verification. Never supply a real credential. |
+| `KET_SECURITY_TENANT` | Select exactly one export tenant, either `local` or `org/repo`. No external delivery occurs by default. |
+| `KET_SECURITY_OTLP_LOGS_URL` | Full OTLP/HTTP JSON logs endpoint, including `/v1/logs`. Each record body holds the serialized event. |
+| `KET_SECURITY_WEBHOOK_URL` and `KET_SECURITY_WEBHOOK_SECRET` | Both are required. Verify `X-Ket-Signature` as `sha256=<hex>` using HMAC-SHA256 over the exact request bytes. Deduplicate by event ID. Use HTTPS outside local fixtures. |
+
+Export runs on a bounded 256-event background queue with finite delivery retries. Saturation or shutdown can lose deliveries. Use the shared SSE replay window for recovery. Keep operator credentials out of repository configuration. Runner integrations can pass typed sandbox telemetry to `ket_daemon::security::Forwarder::sandbox` with trusted actor and certificate context. A hosted caller obtains the repo-bound forwarder from `TenantManager::security_forwarder`. No runner process or external receiver is required.
+
+The sandbox distinguishes timeouts, resource limits and isolated filesystem or network denial diagnostics from ordinary failed assertions. A child can fabricate diagnostic text. Treat reported denials as evidence for review, and rely on OS isolation for enforcement. Canary checks cover literal tokens within captured output and a bounded scan of regular files under the working directory (16 MiB budget, depth 12, up to 4096 entries per directory). Use fresh scratch directories. Encoded, truncated, deleted and out-of-budget data can evade detection.
+
+### Responding to a signal
+
+```sh
+ket security quarantine PATCH_ID --key-file reviewer.json
+ket security release PATCH_ID --key-file reviewer.json
+ket security step-up ACTOR --expires-at UNIX_SECONDS --key-file reviewer.json
+ket security step-up-cert CERT_ID --expires-at UNIX_SECONDS --key-file reviewer.json
+ket excise ACTOR --dry-run --key-file reviewer.json
+```
+
+The local full-profile HTTP RPC tools are `ket_security_response` with `requesterId`, `action`, `target` and optional `expiresAt`, and `ket_excise_actor` with `requesterId`, `actorId` and `dryRun: true`. The UI also accepts signed previews at `POST /api/ui/taint-preview`. Submit `prepareOnly: true`, inspect the returned target and workspace, sign the decoded `canonicalPayloadB64` locally with ML-DSA-87, and repeat the original arguments with `prepareOnly: false`, `nonce`, `timestamp` and `signature`. Preview signatures cannot authorize execution.
+
+Hosted responders POST to `/v1/repos/{org}/{repo}/security` with the same two-step protocol. Use an enrolled reviewer key and a write-enabled policy management token. The caller supplies `action` and `target`. Choose `preview` for an actor's blast radius. A pre-push quarantine includes the author's signed `patch` when the target is absent from the hosted catalog. Hosted actions also bind the repository version, so prepare again after concurrent changes.
+
+Holds and step-up require `canManagePolicy`. The reviewer must be independent of the target. A local hold retains a signed pending patch outside the solver. Release lets normal verification resume. Hosted holds block incoming patches, proposal selection and approval. A hold does not undo committed history. Step-up requires a valid independent co-signature until the exclusive Unix expiry. Omit expiry for an indefinite restriction. Repeated actions only extend the restriction.
+
+Preview requires `canExciseActors` and returns the exact audit partition in `malicious`, `tainted` and `clean`, with `affectedTracks` and `affectedProposals`. Pending patches are outside the committed audit partition. Only replay bookkeeping changes. Local preview nonces live in `.ket/preview-nonces.json`. Hosted previews require an outstanding single-use challenge on the same server instance. Restarting the instance invalidates its outstanding challenges.

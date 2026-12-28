@@ -216,7 +216,7 @@ pub(crate) enum Proposal {
     List,
 }
 
-fn load_key_and_cert(
+pub(super) fn load_key_and_cert(
     ws: &KetWorkspaceServer,
     key_file: Option<PathBuf>,
     cert_file: Option<PathBuf>,
@@ -690,6 +690,7 @@ pub(super) fn excise(
     actor: &str,
     key_file: Option<PathBuf>,
     cert_file: Option<PathBuf>,
+    dry_run: bool,
 ) -> Result<(), String> {
     if !ws.log.entries.iter().any(|e| e.patch.author == actor)
         && !ws.repo.pending_patches.iter().any(|p| p.author == actor)
@@ -702,7 +703,7 @@ pub(super) fn excise(
         "ket_excise_actor",
         json!({
             "actorId": actor,
-            "requesterId": key.actor_id,
+            "requesterId": key.actor_id,"dryRun":dry_run,
         }),
         &key,
         cert.as_ref(),
@@ -712,6 +713,10 @@ pub(super) fn excise(
             .as_str()
             .unwrap_or("Actor excision rejected")
             .into());
+    }
+    if dry_run {
+        println!("{result}");
+        return Ok(());
     }
     println!(
         "Excised {actor} -> {} ({} total excised patches). Run 'ket sync' to update files.",

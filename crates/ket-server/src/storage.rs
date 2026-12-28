@@ -1826,6 +1826,8 @@ pub struct RepoTipVerificationState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RepoRecord {
+    #[serde(default)]
+    pub restrictions: ket_daemon::security::Restrictions,
     pub org: String,
     pub repo: String,
     #[serde(default)]
@@ -3186,6 +3188,7 @@ mod tests {
 
     fn sample_repo(org: &str, repo: &str) -> RepoRecord {
         RepoRecord {
+            restrictions: ket_daemon::security::Restrictions::default(),
             org: org.to_string(),
             repo: repo.to_string(),
             version: 0,

@@ -568,6 +568,7 @@ pub fn deliver_webhook_json(
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .proxy(None)
         .http_status_as_error(false)
+        .max_redirects(0)
         .timeout_connect(Some(config.connect_timeout))
         .timeout_global(Some(config.request_timeout))
         .build()

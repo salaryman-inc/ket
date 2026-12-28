@@ -752,8 +752,19 @@ async fn ca_issue(
             Err(e) => return error_response(&TenantError::Storage(e)),
         };
         let now = unix_now();
-        match state_clone.manager.ca.issue_from_oidc(&req, &org, &repo, now) {
-            Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        match state_clone
+            .manager
+            .ca
+            .issue_from_oidc(&req, &org, &repo, now)
+        {
+            Ok(resp) => {
+                state_clone.manager.lifecycle(
+                    &format!("{}/{}", req.org, req.repo),
+                    &resp.cert,
+                    "issued",
+                );
+                (StatusCode::OK, Json(resp)).into_response()
+            }
             Err(err) => {
                 let cat = match &err {
                     CaError::InvalidToken(_) | CaError::UntrustedIssuer(_) => "oidc_invalid_token",
@@ -794,17 +805,30 @@ async fn ca_delegate(
             .ca
             .verify_sub_delegation(&req, unix_now(), None)
         {
-            Ok(()) => (
-                StatusCode::OK,
-                Json(json!({
-                    "ok": true,
-                    "certId": req.child_cert.cert_id,
-                    "actorId": req.child_cert.actor_id,
-                    "issuerId": req.child_cert.issuer_id,
-                    "crl": state_clone.manager.ca.current_crl(),
-                })),
-            )
-                .into_response(),
+            Ok(()) => {
+                for ns in req
+                    .child_cert
+                    .scope
+                    .iter()
+                    .flat_map(|s| &s.allowed_repos)
+                    .filter(|s| s.contains('/') && !s.contains('*'))
+                {
+                    state_clone
+                        .manager
+                        .lifecycle(ns, &req.child_cert, "delegated");
+                }
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "ok": true,
+                        "certId": req.child_cert.cert_id,
+                        "actorId": req.child_cert.actor_id,
+                        "issuerId": req.child_cert.issuer_id,
+                        "crl": state_clone.manager.ca.current_crl(),
+                    })),
+                )
+                    .into_response()
+            }
             Err(err) => {
                 state_clone.manager.telemetry.record_security_denial(
                     "capability_escalation",
@@ -834,6 +858,7 @@ async fn ca_revoke(
     let state_clone = state.clone();
     match run_blocking(&state, move || {
         let actor_for_broadcast = req.actor_id.clone();
+        let cert = state_clone.manager.ca.certificate(&req.cert_id);
         let target_org = req
             .org
             .clone()
@@ -851,6 +876,16 @@ async fn ca_revoke(
                     &crl,
                     actor_for_broadcast.as_deref(),
                 );
+                if let Some(cert) = cert {
+                    for ns in cert
+                        .scope
+                        .iter()
+                        .flat_map(|s| &s.allowed_repos)
+                        .filter(|s| s.contains('/') && !s.contains('*'))
+                    {
+                        state_clone.manager.lifecycle(ns, &cert, "revoked");
+                    }
+                }
                 (StatusCode::OK, Json(crl)).into_response()
             }
             Err(err) => ca_error_response(&err),
@@ -1818,6 +1853,45 @@ async fn sync_stream_blob(
     }
 }
 
+async fn security_response(
+    State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    Path((org, repo)): Path<(String, String)>,
+    body: Bytes,
+) -> Response {
+    let state_clone = state.clone();
+    match run_blocking(&state, move || {
+        let caller = match authenticate_repo(
+            &state_clone,
+            &org,
+            &repo,
+            &method,
+            &uri,
+            &headers,
+            &body,
+            true,
+        ) {
+            Ok(c) => c,
+            Err(err) => return error_response(&err),
+        };
+        let req: Value = match parse_json_body(&body) {
+            Ok(r) => r,
+            Err(err) => return error_response(&err),
+        };
+        match state_clone.manager.security_response(&caller, &req) {
+            Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+            Err(err) => error_response(&err),
+        }
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(err) => error_response(&err),
+    }
+}
+
 async fn sync_push(
     State(state): State<AppState>,
     method: Method,
@@ -1882,7 +1956,8 @@ async fn repo_events(
             &[],
             false,
         )?;
-        let caller_policy = state_clone.manager.effective_read_policy(&caller)?;
+        let mut caller_policy = state_clone.manager.effective_read_policy(&caller)?;
+        caller_policy.can_manage_policy &= caller.can_manage_policy || caller.is_admin;
         let frontier = state_clone
             .manager
             .metadata
@@ -2623,6 +2698,7 @@ fn build_router(state: AppState) -> Router {
             "/v1/repos/{org}/{repo}/mcp",
             post(repo_mcp_post).get(repo_events).delete(repo_mcp_delete),
         )
+        .route("/v1/repos/{org}/{repo}/security", post(security_response))
         .route("/v1/repos/{org}/{repo}/events", get(repo_events))
         .route(
             "/v1/repos/{org}/{repo}/proposals",

@@ -232,6 +232,17 @@ fn verification_runs_outside_workspace_mutex_and_file_lock_with_optimistic_reval
     let bob = ActorKeyPair::generate("bob").unwrap();
     ws.register_public_key_agent("alice", &alice.public_key_b64, CapabilityPolicy::default());
     ws.register_public_key_agent("bob", &bob.public_key_b64, CapabilityPolicy::default());
+    let reviewer = ActorKeyPair::generate("reviewer").unwrap();
+    ws.register_public_key_agent(
+        "reviewer",
+        &reviewer.public_key_b64,
+        CapabilityPolicy {
+            can_excise_actors: true,
+            ..CapabilityPolicy::default()
+        },
+    );
+    let workspace_id = ws.workspace_id();
+    let frontier = ws.repo.frontier_id();
     ws.persist_all().unwrap();
 
     let verifier_calls = Arc::new(AtomicUsize::new(0));
@@ -254,10 +265,10 @@ fn verification_runs_outside_workspace_mutex_and_file_lock_with_optimistic_reval
                 let _ = tx.send(());
             }
             let (lock, cvar) = &*gate_clone;
-            let mut released = lock.lock().unwrap();
-            while !*released {
-                released = cvar.wait(released).unwrap();
-            }
+            let (_guard, timeout) = cvar
+                .wait_timeout_while(lock.lock().unwrap(), Duration::from_secs(30), |open| !*open)
+                .unwrap();
+            assert!(!timeout.timed_out(), "verifier gate was never released");
         }
         VerificationResult {
             ok: true,
@@ -322,10 +333,31 @@ fn verification_runs_outside_workspace_mutex_and_file_lock_with_optimistic_reval
         .expect(".ket/lock must NOT be held during verification");
     drop(file_lock);
 
+    let nonce = generate_action_nonce().unwrap();
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let signature = sign_rpc_action(
+        "ket_excise_actor",
+        &workspace_id,
+        &frontier,
+        &reviewer,
+        &json!({"actorId": "alice", "dryRun": true}),
+        &nonce,
+        timestamp,
+    )
+    .unwrap();
     let concurrent_query = http_post_json(
         &daemon,
         "/api/ui/taint-preview",
-        &json!({ "actorId": "alice" }),
+        &json!({
+            "actorId": "alice",
+            "requesterId": "reviewer",
+            "nonce": nonce,
+            "timestamp": timestamp,
+            "signature": signature,
+        }),
     );
     assert_eq!(concurrent_query["ok"], true, "{concurrent_query}");
 
@@ -384,10 +416,10 @@ fn verification_runs_outside_workspace_mutex_and_file_lock_with_optimistic_reval
                 let _ = tx.send(());
             }
             let (lock, cvar) = &*stale_gate_clone;
-            let mut released = lock.lock().unwrap();
-            while !*released {
-                released = cvar.wait(released).unwrap();
-            }
+            let (_guard, timeout) = cvar
+                .wait_timeout_while(lock.lock().unwrap(), Duration::from_secs(30), |open| !*open)
+                .unwrap();
+            assert!(!timeout.timed_out(), "verifier gate was never released");
         }
         VerificationResult {
             ok: true,
