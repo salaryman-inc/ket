@@ -488,6 +488,13 @@ impl ReadTracking {
         let resolved = if let Some(actor_id) = actor_opt {
             match resolve_actor(actor_id, &args["cert"]) {
                 Ok(pair) => Some((actor_id, pair)),
+                Err((reason, None))
+                    if sig_opt.is_none()
+                        && args["cert"].is_null()
+                        && reason == "unknown_actor_not_registered" =>
+                {
+                    None
+                }
                 Err((reason, cert_decision)) => {
                     return Ok(reject_read(&reason, cert_decision));
                 }
