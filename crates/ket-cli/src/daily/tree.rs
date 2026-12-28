@@ -1,8 +1,7 @@
 use super::{history, resolve};
 use ket_core::{GraphOp, SemanticGraph};
 use ket_daemon::{
-    open_human_lens, CausalConflictDetail, KetWorkspaceServer, LocalLensManifest,
-    SuperpositionDetail,
+    open_raw_lens, CausalConflictDetail, KetWorkspaceServer, LocalLensManifest, SuperpositionDetail,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha512};
@@ -33,7 +32,7 @@ fn remember(dir: &Path, bytes: &[u8]) -> Result<String, String> {
 
 fn projected(ws: &KetWorkspaceServer) -> Result<LocalLensManifest, String> {
     let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
-    open_human_lens(
+    open_raw_lens(
         &ws.registry,
         &ws.repo.graph,
         tmp.path(),
@@ -46,10 +45,14 @@ fn projected(ws: &KetWorkspaceServer) -> Result<LocalLensManifest, String> {
 pub(crate) fn initialize(ws: &KetWorkspaceServer) -> Result<(), String> {
     let dir = &ws.source_dir;
     let mut m = projected(ws)?;
-    for rel in std::mem::take(&mut m.file_hashes).into_keys() {
+    for (rel, raw) in std::mem::take(&mut m.file_hashes) {
         if dir.join(&rel).is_file() {
             let bytes = fs::read(dir.join(&rel)).map_err(|e| e.to_string())?;
-            m.file_hashes.insert(rel, remember(dir, &bytes)?);
+            let disk = remember(dir, &bytes)?;
+            if disk != raw && m.base_node_names.contains_key(&rel) {
+                m.projection_hashes.insert(rel.clone(), raw);
+            }
+            m.file_hashes.insert(rel, disk);
         }
     }
     m.save(dir)
@@ -278,7 +281,7 @@ pub(super) fn inspect(
                 } else {
                     if projection.is_none() {
                         let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
-                        open_human_lens(&ws.registry, &base, tmp.path(), &m.base_frontier)?;
+                        open_raw_lens(&ws.registry, &base, tmp.path(), &m.base_frontier)?;
                         projection = Some(tmp);
                     }
                     fs::read(projection.as_ref().unwrap().path().join(&rel))

@@ -523,6 +523,7 @@ mod tests {
             policy_model_version: 1,
             external_plugins: vec![],
             git_export: ket_core::GitExportPolicy::default(),
+            formatters: None,
             trust_anchor_mac: None,
         };
         let mut log = PatchLogStore::from_entries(dir.join("log.jsonl"), vec![]);

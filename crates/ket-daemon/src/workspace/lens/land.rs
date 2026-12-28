@@ -2033,7 +2033,7 @@ pub fn land_human_lens_with_options(
                         work_dir,
                         &manifest,
                         &processed,
-                        &accepted,
+                        &Hashes::new(),
                         &landed_nodes,
                     )?;
                 }
@@ -2063,7 +2063,7 @@ pub fn land_human_lens_with_options(
             work_dir,
             &manifest,
             &processed,
-            &accepted,
+            &Hashes::new(),
             &landed_nodes,
         )?;
     }

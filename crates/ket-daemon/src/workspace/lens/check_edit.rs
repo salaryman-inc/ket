@@ -296,6 +296,7 @@ impl LensCheckEditRequest {
         LocalLensManifest {
             base_frontier: self.base_frontier.clone(),
             file_hashes,
+            projection_hashes: BTreeMap::new(),
             base_file_nodes,
             base_node_names,
             base_declarations,

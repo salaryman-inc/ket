@@ -105,6 +105,9 @@ pub struct PreservedBase {
 pub struct LocalLensManifest {
     pub base_frontier: FrontierId,
     pub file_hashes: Hashes,
+    /// Unformatted projection digests for files with a separate disk representation.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub projection_hashes: Hashes,
     #[serde(default)]
     pub base_file_nodes: BTreeMap<String, BTreeMap<NodeId, String>>,
     /// Per-file mapping from `NodeId` to its declaration name at `base_frontier`.
@@ -187,7 +190,7 @@ pub(crate) fn file_sha512_streaming(work_dir: &Path, rel: &str) -> Result<Option
     Ok(Some(hex::encode(hasher.finalize())))
 }
 
-fn language(rel: &str) -> Option<&'static str> {
+pub(crate) fn language(rel: &str) -> Option<&'static str> {
     if rel.ends_with(".d.ts")
         || Path::new(rel)
             .extension()
@@ -487,6 +490,7 @@ fn project(
     let mut manifest = LocalLensManifest {
         base_frontier: frontier.to_string(),
         file_hashes: Hashes::new(),
+        projection_hashes: Hashes::new(),
         base_file_nodes: BTreeMap::new(),
         base_node_names: BTreeMap::new(),
         base_declarations: BTreeMap::new(),
@@ -670,6 +674,98 @@ pub fn open_agent_lens(
     Ok(manifest)
 }
 
+/// Compare raw projections before formatting. A formatted disk hash alone would
+/// otherwise cause every subsequent sync to invoke the formatter again.
+fn prepare_projection(
+    registry: &LanguageRegistry,
+    work_dir: &Path,
+    old: Option<&LocalLensManifest>,
+    next: &mut LocalLensManifest,
+    files: &mut Files,
+    accepted: Option<&Hashes>,
+    project_root: Option<&Path>,
+) -> Result<BTreeSet<String>, String> {
+    let mut unchanged = BTreeSet::new();
+    if registry.formatters.is_none() && old.is_none_or(|m| m.projection_hashes.is_empty()) {
+        return Ok(unchanged);
+    }
+    for rel in next.base_node_names.keys() {
+        let Some(lang) = language(rel) else { continue };
+        let raw = &next.file_hashes[rel];
+        let previous = old.filter(|m| {
+            m.file_hashes.contains_key(rel)
+                && m.projection_hashes
+                    .get(rel)
+                    .or_else(|| m.file_hashes.get(rel))
+                    == Some(raw)
+        });
+        if let Some(m) = previous {
+            if accepted.is_some()
+                || file_sha512_streaming(work_dir, rel)?.as_ref() == m.file_hashes.get(rel)
+            {
+                if let Some(hash) = m.projection_hashes.get(rel) {
+                    next.projection_hashes.insert(rel.clone(), hash.clone());
+                    next.file_hashes
+                        .insert(rel.clone(), m.file_hashes[rel].clone());
+                    if let Some(decls) = m.base_declarations.get(rel) {
+                        next.base_declarations.insert(rel.clone(), decls.clone());
+                    }
+                }
+                unchanged.insert(rel.clone());
+                continue;
+            }
+        }
+        let Some(fmt) = registry
+            .formatters
+            .as_ref()
+            .filter(|f| f.commands.contains_key(lang))
+        else {
+            continue;
+        };
+        if !accepted.is_some_and(|paths| paths.contains_key(rel))
+            && file_sha512_streaming(work_dir, rel)?.as_ref() == Some(raw)
+        {
+            continue;
+        }
+        let formatted = fmt.format(project_root, lang, rel, &files[rel], |path| {
+            files.get(path).map(Vec::as_slice)
+        })?;
+        let source = std::str::from_utf8(&formatted).map_err(|e| e.to_string())?;
+        if let Some(decls) = merge::hashes(registry, lang, source) {
+            next.base_declarations.insert(rel.clone(), decls);
+        } else if next.base_declarations.contains_key(rel) {
+            return Err(format!("Formatter produced invalid declarations in {rel}"));
+        }
+        next.projection_hashes.insert(rel.clone(), raw.clone());
+        let hash = digest(&formatted);
+        let cache = work_dir.join(".ket-lens/base");
+        if work_dir.join(".ket-lens").is_symlink() || cache.is_symlink() {
+            return Err("Refusing to store the base in a symlink".into());
+        }
+        crate::write_atomic(&cache.join(&hash), &formatted)?;
+        next.file_hashes.insert(rel.clone(), hash);
+        files.insert(rel.clone(), formatted);
+    }
+    Ok(unchanged)
+}
+
+/// Project an unformatted base for initialization or a read-only diff.
+pub fn open_raw_lens(
+    registry: &LanguageRegistry,
+    graph: &SemanticGraph,
+    work_dir: &Path,
+    frontier: &str,
+) -> Result<LocalLensManifest, String> {
+    materialize_lens(
+        registry,
+        graph,
+        work_dir,
+        frontier,
+        &LensMaterializationMode::Eager,
+        false,
+    )
+}
+
 pub fn open_human_lens(
     registry: &LanguageRegistry,
     graph: &SemanticGraph,
@@ -694,16 +790,46 @@ pub fn open_human_lens_with_mode(
     frontier: &str,
     mode: &LensMaterializationMode,
 ) -> Result<LocalLensManifest, String> {
-    if work_dir
+    materialize_lens(registry, graph, work_dir, frontier, mode, true)
+}
+
+fn materialize_lens(
+    registry: &LanguageRegistry,
+    graph: &SemanticGraph,
+    work_dir: &Path,
+    frontier: &str,
+    mode: &LensMaterializationMode,
+    format: bool,
+) -> Result<LocalLensManifest, String> {
+    let old = work_dir
         .join(".ket-lens/manifest.json")
         .try_exists()
         .map_err(|e| e.to_string())?
-    {
-        LocalLensManifest::load(work_dir)?;
-    }
-    let (manifest, files, blob_assets) = project(registry, graph, work_dir, frontier, mode)?;
+        .then(|| LocalLensManifest::load(work_dir))
+        .transpose()?;
+    let (mut manifest, mut files, blob_assets) =
+        project(registry, graph, work_dir, frontier, mode)?;
+    let unchanged = if format {
+        prepare_projection(
+            registry,
+            work_dir,
+            old.as_ref(),
+            &mut manifest,
+            &mut files,
+            None,
+            graph.project_root(),
+        )?
+    } else {
+        BTreeSet::new()
+    };
     for (rel, bytes) in files {
-        write_file(work_dir, &rel, &bytes)?;
+        if !unchanged.contains(&rel)
+            && (registry.formatters.is_none()
+                || file_sha512_streaming(work_dir, &rel)?.as_ref()
+                    != manifest.file_hashes.get(&rel))
+        {
+            write_file(work_dir, &rel, &bytes)?;
+        }
     }
     if !blob_assets.is_empty() {
         let store_root = graph.store_root().ok_or_else(|| {
@@ -1062,7 +1188,16 @@ fn reconcile(
     landed_nodes: &BTreeSet<NodeId>,
     mode: &LensMaterializationMode,
 ) -> Result<(Vec<String>, Vec<String>), String> {
-    let (mut next, files, blob_assets) = project(registry, graph, work_dir, frontier, mode)?;
+    let (mut next, mut files, blob_assets) = project(registry, graph, work_dir, frontier, mode)?;
+    let unchanged = prepare_projection(
+        registry,
+        work_dir,
+        Some(old),
+        &mut next,
+        &mut files,
+        Some(accepted),
+        graph.project_root(),
+    )?;
     let chunk_store = graph.store_root().map(ChunkStore::open_readonly);
     let mut updated = Vec::new();
     let mut preserved = Vec::new();
@@ -1128,11 +1263,40 @@ fn reconcile(
             None
         };
         let remote = files.get(rel);
+        if unchanged.contains(rel) && next.projection_hashes.contains_key(rel) {
+            if local_hash.as_ref() == next.file_hashes.get(rel) {
+                continue;
+            }
+            preserved.push(rel.clone());
+            if let Some(decls) = local
+                .as_deref()
+                .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                .and_then(|source| merge::hashes(registry, language(rel)?, source))
+            {
+                preserve_dirty_code_nodes(
+                    old,
+                    &mut next,
+                    graph,
+                    frontier,
+                    rel,
+                    &decls,
+                    landed_nodes,
+                );
+            } else {
+                preserve_whole_file(old, &mut next, graph, frontier, rel, landed_nodes);
+            }
+            continue;
+        }
         if local.as_ref() == remote {
             continue;
         }
         let base = old.effective_file_hash(rel);
         if let (Some(hash), Some(local), Some(remote)) = (accepted.get(rel), &local, remote) {
+            if local_hash.as_ref() == Some(hash) && next.projection_hashes.contains_key(rel) {
+                write_file(work_dir, rel, remote)?;
+                updated.push(rel.clone());
+                continue;
+            }
             if local_hash.as_ref() == Some(hash)
                 && local
                     .split(u8::is_ascii_whitespace)

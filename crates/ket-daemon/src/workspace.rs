@@ -290,6 +290,8 @@ pub struct PersistedKetConfig {
     #[serde(default, skip_serializing_if = "is_default_git_export_policy")]
     pub git_export: GitExportPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formatters: Option<ket_lang::ProjectionFormatters>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trust_anchor_mac: Option<String>,
 }
 
@@ -335,6 +337,8 @@ struct PersistedKetConfigWire {
     #[serde(default)]
     git_export: GitExportPolicy,
     #[serde(default)]
+    formatters: Option<ket_lang::ProjectionFormatters>,
+    #[serde(default)]
     trust_anchor_mac: Option<String>,
 }
 
@@ -363,6 +367,7 @@ impl<'de> serde::Deserialize<'de> for PersistedKetConfig {
             policy_model_version: wire.policy_model_version,
             external_plugins: wire.external_plugins,
             git_export: wire.git_export,
+            formatters: wire.formatters,
             trust_anchor_mac: wire.trust_anchor_mac,
         })
     }
@@ -1913,6 +1918,7 @@ impl KetWorkspaceServer {
                     return Err("Invalid keyId in .ket/config.json".into());
                 }
             }
+            registry.formatters.clone_from(&cfg.formatters);
             for pin in &cfg.external_plugins {
                 let policy = SandboxPolicy::default()
                     .with_unsafe_allow_unsandboxed(unsafe_unsandboxed_env_enabled());
@@ -5425,6 +5431,7 @@ impl KetWorkspaceServer {
             policy_model_version: 1,
             external_plugins: self.external_plugins.clone(),
             git_export: self.git_export_policy.clone(),
+            formatters: self.registry.formatters.clone(),
             trust_anchor_mac: None,
         };
         let mut track_state = self.tracks.export_persisted_state();
@@ -10057,14 +10064,14 @@ mod access;
 pub use access::{AccessControl, ActorRole};
 pub(crate) mod identity;
 pub use identity::InitKeyMode;
-mod lens;
+pub(crate) mod lens;
 pub use lens::{
     check_lens_edit_offline, clear_lens_reads, compute_node_provenance, dry_check_human_lens,
     evaluate_lens_check_edit, human_lens_status, hydrate_lens_asset, hydrate_lens_cone,
     land_human_lens, land_human_lens_detailed, land_human_lens_with_daemon,
-    land_human_lens_with_options, load_lens_conflicts_sidecar, load_lens_reads,
-    load_lens_registry, open_agent_lens, open_human_lens, open_human_lens_with_mode,
-    open_lens_for_actor, record_lens_file_read, refresh_lens_after_resolve,
+    land_human_lens_with_options, load_lens_conflicts_sidecar, load_lens_reads, load_lens_registry,
+    open_agent_lens, open_human_lens, open_human_lens_with_mode, open_lens_for_actor,
+    open_raw_lens, record_lens_file_read, refresh_lens_after_resolve,
     refresh_lens_conflicts_sidecar, register_lens, save_lens_reads, sync_human_lens,
     sync_human_lens_with_mode, unregister_lens, update_lens_conflicts_sidecar,
     validate_external_key_path, CausalConflictDetail, ConcurrentChangeKind,
@@ -10154,6 +10161,7 @@ pub fn init_ket_workspace_with_options(
         policy_model_version: 1,
         external_plugins: vec![],
         git_export: GitExportPolicy::default(),
+        formatters: None,
         trust_anchor_mac: None,
     };
     let trust_key = identity::ensure_trust_anchor_key(store_root, cfg.key_id.as_deref(), key_home)?;
