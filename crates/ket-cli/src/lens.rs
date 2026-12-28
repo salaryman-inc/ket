@@ -6,10 +6,11 @@ use ket_crypto::{
 };
 use ket_daemon::server::DaemonClient;
 use ket_daemon::{
-    check_lens_edit_offline, load_lens_registry, open_lens_for_actor, register_lens,
-    unregister_lens, update_lens_conflicts_sidecar, validate_external_key_path, write_atomic,
-    KetWorkspaceServer, LensBinding, LensCheckEditReport, LensCheckEditRequest, LensRegistryEntry,
-    LocalLensManifest, McpProfile,
+    check_lens_edit_offline, load_lens_registry, open_lens_for_actor, record_lens_file_read,
+    register_lens, unregister_lens, update_lens_conflicts_sidecar, validate_external_key_path,
+    write_atomic, KetWorkspaceServer, LensBinding, LensCheckEditReport, LensCheckEditRequest,
+    LensRecordReadReport, LensRegistryEntry, LocalLensManifest, McpProfile,
+    DEFAULT_MAX_LENS_READ_ENTRIES,
 };
 use ket_lang::ProjectIgnores;
 use serde::{Deserialize, Serialize};
@@ -27,6 +28,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const WATCH_PID_FILE: &str = ".ket-lens/watch.pid";
 const WATCH_LOG_FILE: &str = ".ket-lens/watch.log";
 const CHECK_EDIT_HOOK_COMMAND: &str = "ket lens check-edit --stdin";
+const RECORD_READ_HOOK_COMMAND: &str = "ket lens record-read --stdin";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -70,6 +72,8 @@ pub(super) enum LensAction {
     Close(Box<CloseArgs>),
     /// Fast, read-only conflict and contract-drift check on a single edited lens file
     CheckEdit(Box<CheckEditArgs>),
+    /// Fast, lock-free tracking of observed lens file or symbol reads for causal `read_deps`
+    RecordRead(Box<RecordReadArgs>),
     /// Generate local agent harness hook configs for real-time conflict warnings
     InitHooks(Box<InitHooksArgs>),
 }
@@ -98,6 +102,9 @@ pub(super) struct SpawnArgs {
     /// Generate local agent harness hook config(s) inside the spawned lens (claude, codex, cursor)
     #[arg(long, value_enum, value_delimiter = ',')]
     hooks: Vec<HookHarness>,
+    /// Also wire `ket lens record-read --stdin` file-read hooks when generating `--hooks` configs
+    #[arg(long)]
+    record_reads: bool,
     /// Backing workspace source directory (auto-discovered when omitted)
     #[arg(long)]
     src: Option<PathBuf>,
@@ -138,12 +145,37 @@ pub(super) struct CheckEditArgs {
 }
 
 #[derive(Args)]
+pub(super) struct RecordReadArgs {
+    /// Path to the read file inside a lens workspace (omit when using --stdin)
+    #[arg(required_unless_present = "stdin")]
+    file: Option<PathBuf>,
+    /// Optional symbol name (or node ID) within the file to record instead of all symbols in the file
+    #[arg(long)]
+    symbol: Option<String>,
+    /// Read an agent harness JSON hook payload (Claude Code, Cursor, Codex) from stdin
+    #[arg(long)]
+    stdin: bool,
+    /// Backing workspace source directory (optional; auto-discovered from lens manifest when omitted)
+    #[arg(long)]
+    src: Option<PathBuf>,
+    /// Optional explicit backing store root
+    #[arg(long)]
+    store: Option<PathBuf>,
+    /// Emit structured JSON output (default produces zero stdout/stderr noise for hook calls)
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
 pub(super) struct InitHooksArgs {
     /// Agent harness to configure (claude, codex, or cursor)
     #[arg(long, value_enum)]
     harness: HookHarness,
     /// Target lens directory (defaults to enclosing lens directory or current working directory)
     dir: Option<PathBuf>,
+    /// Also wire `ket lens record-read --stdin` file-read hooks alongside `ket lens check-edit`
+    #[arg(long)]
+    record_reads: bool,
     /// Emit structured JSON output
     #[arg(long)]
     json: bool,
@@ -645,7 +677,7 @@ fn spawn(args: SpawnArgs) -> Result<(), String> {
 
     let mut hook_files = Vec::new();
     for harness in &args.hooks {
-        let path = install_harness_hook(&canon_lens, *harness)?;
+        let path = install_harness_hook(&canon_lens, *harness, args.record_reads)?;
         if !hook_files.contains(&path) {
             hook_files.push(path);
         }
@@ -1170,6 +1202,15 @@ fn extract_paths_from_hook_payload(raw: &str, fallback_cwd: &Path) -> Vec<PathBu
                 }
             }
         }
+        for key in ["paths", "files"] {
+            if let Some(arr) = tool_input.get(key).and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        push_resolved_path(&mut paths, s, &base_cwd);
+                    }
+                }
+            }
+        }
         for key in ["patch", "input"] {
             if let Some(patch) = tool_input.get(key).and_then(Value::as_str) {
                 for rel in extract_patch_file_paths(patch) {
@@ -1333,11 +1374,126 @@ fn check_edit(args: &CheckEditArgs) -> Result<(), String> {
     Ok(())
 }
 
-fn is_ket_check_edit_hook_entry(entry: &Value) -> bool {
+fn record_single_file_read(
+    target_path: &Path,
+    symbol_filter: Option<&str>,
+    ignore_missing_lens: bool,
+) -> Result<Option<LensRecordReadReport>, String> {
+    let abs_path = absolutize(target_path)?;
+    let discovered = daily::discover_lens_from(&abs_path)?.or(daily::discover_lens_cwd()?);
+    let Some(lens) = discovered else {
+        if ignore_missing_lens {
+            return Ok(None);
+        }
+        return Err(format!(
+            "No .ket-lens workspace found for '{}'. Open or spawn a lens first.",
+            abs_path.display()
+        ));
+    };
+    let Some(rel_path) = relative_lens_path(&lens.lens_root, &abs_path)? else {
+        if ignore_missing_lens {
+            return Ok(None);
+        }
+        return Err(format!(
+            "File '{}' is outside lens root '{}'",
+            abs_path.display(),
+            lens.lens_root.display()
+        ));
+    };
+    let report = record_lens_file_read(
+        &lens.lens_root,
+        &lens.manifest,
+        &rel_path,
+        symbol_filter,
+        DEFAULT_MAX_LENS_READ_ENTRIES,
+    )?;
+    Ok(Some(report))
+}
+
+fn record_read(args: &RecordReadArgs) -> Result<(), String> {
+    let _ = (&args.src, &args.store);
+    let mut targets = Vec::new();
+    if args.stdin {
+        let cwd = env::current_dir().map_err(|e| e.to_string())?;
+        let mut raw = String::new();
+        io::stdin()
+            .read_to_string(&mut raw)
+            .map_err(|e| format!("Read hook payload from stdin: {e}"))?;
+        targets.extend(extract_paths_from_hook_payload(&raw, &cwd));
+    }
+    if let Some(ref file) = args.file {
+        let abs = absolutize(file)?;
+        if !targets.contains(&abs) {
+            targets.push(abs);
+        }
+    }
+
+    if targets.is_empty() {
+        if args.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "file": null,
+                    "recorded": [],
+                    "totalTracked": 0,
+                    "truncated": false,
+                    "ignored": false,
+                }))
+                .map_err(|e| e.to_string())?
+            );
+        }
+        return Ok(());
+    }
+
+    let ignore_missing_lens = args.stdin && args.file.is_none();
+    let mut reports = Vec::new();
+    for target in &targets {
+        if let Some(report) =
+            record_single_file_read(target, args.symbol.as_deref(), ignore_missing_lens)?
+        {
+            reports.push(report);
+        }
+    }
+
+    if args.json {
+        if reports.len() == 1 {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&reports[0]).map_err(|e| e.to_string())?
+            );
+        } else if reports.is_empty() {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "file": null,
+                    "recorded": [],
+                    "totalTracked": 0,
+                    "truncated": false,
+                    "ignored": false,
+                }))
+                .map_err(|e| e.to_string())?
+            );
+        } else {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "reports": reports,
+                }))
+                .map_err(|e| e.to_string())?
+            );
+        }
+    }
+    Ok(())
+}
+
+fn hook_entry_contains_command(entry: &Value, needle: &str) -> bool {
     if entry
         .get("command")
         .and_then(Value::as_str)
-        .is_some_and(|cmd| cmd.contains("ket lens check-edit"))
+        .is_some_and(|cmd| cmd.contains(needle))
     {
         return true;
     }
@@ -1348,9 +1504,17 @@ fn is_ket_check_edit_hook_entry(entry: &Value) -> bool {
             hooks.iter().any(|h| {
                 h.get("command")
                     .and_then(Value::as_str)
-                    .is_some_and(|cmd| cmd.contains("ket lens check-edit"))
+                    .is_some_and(|cmd| cmd.contains(needle))
             })
         })
+}
+
+fn is_ket_check_edit_hook_entry(entry: &Value) -> bool {
+    hook_entry_contains_command(entry, "ket lens check-edit")
+}
+
+fn is_ket_record_read_hook_entry(entry: &Value) -> bool {
+    hook_entry_contains_command(entry, "ket lens record-read")
 }
 
 fn ensure_git_local_exclude(root: &Path, patterns: &[&str]) -> Result<(), String> {
@@ -1394,7 +1558,11 @@ fn ensure_git_local_exclude(root: &Path, patterns: &[&str]) -> Result<(), String
     Ok(())
 }
 
-fn install_harness_hook(lens_dir: &Path, harness: HookHarness) -> Result<PathBuf, String> {
+fn install_harness_hook(
+    lens_dir: &Path,
+    harness: HookHarness,
+    include_record_reads: bool,
+) -> Result<PathBuf, String> {
     if !lens_dir.is_dir() {
         return Err(format!(
             "Target directory '{}' does not exist or is not a directory",
@@ -1458,6 +1626,18 @@ fn install_harness_hook(lens_dir: &Path, harness: HookHarness) -> Result<PathBuf
                     }
                 ]
             }));
+            if include_record_reads {
+                entries.retain(|entry| !is_ket_record_read_hook_entry(entry));
+                entries.push(json!({
+                    "matcher": "Read",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": RECORD_READ_HOOK_COMMAND
+                        }
+                    ]
+                }));
+            }
         }
         HookHarness::Codex => {
             let hooks_obj = root_obj
@@ -1482,6 +1662,18 @@ fn install_harness_hook(lens_dir: &Path, harness: HookHarness) -> Result<PathBuf
                     }
                 ]
             }));
+            if include_record_reads {
+                entries.retain(|entry| !is_ket_record_read_hook_entry(entry));
+                entries.push(json!({
+                    "matcher": "read_file|Read|view_file",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": RECORD_READ_HOOK_COMMAND
+                        }
+                    ]
+                }));
+            }
         }
         HookHarness::Cursor => {
             root_obj.entry("version").or_insert_with(|| json!(1));
@@ -1504,6 +1696,22 @@ fn install_harness_hook(lens_dir: &Path, harness: HookHarness) -> Result<PathBuf
             entries.push(json!({
                 "command": CHECK_EDIT_HOOK_COMMAND
             }));
+            if include_record_reads {
+                let read_entries = hooks_obj
+                    .entry("beforeReadFile")
+                    .or_insert_with(|| json!([]))
+                    .as_array_mut()
+                    .ok_or_else(|| {
+                        format!(
+                            "Expected 'hooks.beforeReadFile' array in {}",
+                            target_path.display()
+                        )
+                    })?;
+                read_entries.retain(|entry| !is_ket_record_read_hook_entry(entry));
+                read_entries.push(json!({
+                    "command": RECORD_READ_HOOK_COMMAND
+                }));
+            }
         }
     }
 
@@ -1523,7 +1731,7 @@ fn init_hooks(args: &InitHooksArgs) -> Result<(), String> {
     } else {
         env::current_dir().map_err(|e| e.to_string())?
     };
-    let written = install_harness_hook(&target_dir, args.harness)?;
+    let written = install_harness_hook(&target_dir, args.harness, args.record_reads)?;
     if args.json {
         println!(
             "{}",
@@ -1533,8 +1741,18 @@ fn init_hooks(args: &InitHooksArgs) -> Result<(), String> {
                 "dir": target_dir,
                 "hookFile": written,
                 "command": CHECK_EDIT_HOOK_COMMAND,
+                "recordReads": args.record_reads,
+                "recordReadCommand": args.record_reads.then_some(RECORD_READ_HOOK_COMMAND),
             }))
             .map_err(|e| e.to_string())?
+        );
+    } else if args.record_reads {
+        println!(
+            "Initialized {} hook config at {} (commands: `{}` and `{}`)",
+            args.harness.as_str(),
+            written.display(),
+            CHECK_EDIT_HOOK_COMMAND,
+            RECORD_READ_HOOK_COMMAND
         );
     } else {
         println!(
@@ -1553,6 +1771,7 @@ pub(super) fn run(cmd: LensCommand) -> Result<(), String> {
         LensAction::List(args) => list(&args),
         LensAction::Close(args) => close(&args),
         LensAction::CheckEdit(args) => check_edit(&args),
+        LensAction::RecordRead(args) => record_read(&args),
         LensAction::InitHooks(args) => init_hooks(&args),
     }
 }

@@ -525,7 +525,17 @@ pub fn prepare_legacy_recovery(
                 .filter(|name| ws.tracks.tracks.contains_key(*name))
                 .unwrap_or(default_landing.as_str())
                 .to_string();
-            ws.tracks.land_in_track(&target_track, entry.patch.clone())?;
+            let relink_registry = &ws.registry;
+            ws.tracks.land_in_track_with(
+                &target_track,
+                entry.patch.clone(),
+                |graph, patch| {
+                    let touched = ket_lang::collect_touched_node_ids(std::slice::from_ref(patch));
+                    relink_registry
+                        .relink_incremental(graph, &touched)
+                        .map(|_| ())
+                },
+            )?;
             ws.finality
                 .settle_with_reason(&entry.patch.id, "Verified prefix entry");
         }

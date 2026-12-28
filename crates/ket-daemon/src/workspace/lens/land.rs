@@ -1,11 +1,16 @@
+use super::reads::{
+    clear_lens_reads, load_lens_reads, select_read_deps_for_patch, LensReadsLog,
+    DEFAULT_MAX_LENS_READ_ENTRIES,
+};
 use super::{
     digest, language, merge, reconcile, FrontierId, Hashes, KetWorkspaceServer,
     LensMaterializationMode, LocalLensManifest, NodeKind, SemanticGraph,
 };
 use ket_core::{
-    ActorId, ActorType, Assumption, CausalConflict, CausalPatch, ComponentOutcome, GraphOp,
-    NodeId, PatchId, Principal, SemanticNode, SolveReport, StructuralConflict,
-    StructuralConflictKind, SuperpositionNode, VerificationResult, WitnessResult,
+    extract_contract_refs, extract_span_refs, ActorId, ActorType, Assumption, CausalConflict,
+    CausalPatch, ComponentOutcome, GraphOp, NodeId, PatchId, Principal, SemanticNode, SolveReport,
+    StructuralConflict, StructuralConflictKind, SuperpositionNode, VerificationResult,
+    WitnessResult,
 };
 use ket_crypto::{ActorKeyPair, ShortLivedCert};
 use ket_lang::{
@@ -94,40 +99,110 @@ pub struct CausalConflictDetail {
     pub node_id: Option<NodeId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub symbol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
     pub reason: String,
     pub old_reality: String,
     pub new_reality: String,
     pub assumption: Assumption,
 }
 
+fn classify_causal_change_kind(conflict: &CausalConflict) -> &'static str {
+    if conflict.new_reality == "<deleted>" {
+        return "deleted";
+    }
+    match &conflict.assumption {
+        Assumption::Contract { .. } => "contract_changed",
+        Assumption::BehaviorTag { .. } => "behavior_changed",
+        Assumption::Query { .. } => "query_changed",
+    }
+}
+
+fn format_node_symbol_name(node: &SemanticNode) -> String {
+    if node.module.is_empty() {
+        node.name.clone()
+    } else {
+        format!("{}::{}", node.module, node.name)
+    }
+}
+
 impl CausalConflictDetail {
     /// Construct structured causal conflict details with resolved symbol name when available.
     pub fn from_conflict(conflict: &CausalConflict, graph: &SemanticGraph) -> Self {
+        Self::from_conflict_with_base(conflict, graph, None)
+    }
+
+    /// Construct structured causal conflict details, falling back to `base_graph` to resolve
+    /// symbol names when the target node was deleted on the live Frontier.
+    pub fn from_conflict_with_base(
+        conflict: &CausalConflict,
+        graph: &SemanticGraph,
+        base_graph: Option<&SemanticGraph>,
+    ) -> Self {
         let node_id = match &conflict.assumption {
             Assumption::Contract { node_id, .. } | Assumption::BehaviorTag { node_id, .. } => {
                 Some(node_id.clone())
             }
-            Assumption::Query { target, .. } => graph.get_node(target).map(|n| n.id.clone()),
+            Assumption::Query { target, .. } => graph
+                .get_node(target)
+                .or_else(|| base_graph.and_then(|bg| bg.get_node(target)))
+                .map(|n| n.id.clone()),
         };
         let symbol = node_id
             .as_deref()
-            .and_then(|id| graph.get_node(id))
-            .map(|n| {
-                if n.module.is_empty() {
-                    n.name.clone()
-                } else {
-                    format!("{}::{}", n.module, n.name)
-                }
-            });
+            .and_then(|id| {
+                graph
+                    .get_node(id)
+                    .or_else(|| base_graph.and_then(|bg| bg.get_node(id)))
+            })
+            .map(format_node_symbol_name);
         Self {
             patch_id: conflict.patch_id.clone(),
             caused_by_patch_ids: conflict.caused_by_patch_ids.clone(),
             node_id,
             symbol,
+            change_kind: Some(classify_causal_change_kind(conflict).to_owned()),
+            source: None,
             reason: conflict.reason.clone(),
             old_reality: conflict.old_reality.clone(),
             new_reality: conflict.new_reality.clone(),
             assumption: conflict.assumption.clone(),
+        }
+    }
+
+    fn cli_target(&self) -> Option<&str> {
+        self.symbol
+            .as_deref()
+            .map(|s| s.rsplit_once("::").map_or(s, |(_, name)| name))
+            .filter(|s| !s.is_empty())
+            .or(self.node_id.as_deref())
+    }
+}
+
+fn enrich_causal_conflicts(
+    conflicts: &mut [CausalConflictDetail],
+    read_dep_only_nodes: &BTreeSet<NodeId>,
+    static_assumed_nodes: &BTreeSet<NodeId>,
+    base_graph: Option<&SemanticGraph>,
+) {
+    for c in conflicts {
+        if c.symbol.is_none() {
+            if let Some(id) = c.node_id.as_deref() {
+                c.symbol = base_graph
+                    .and_then(|bg| bg.get_node(id))
+                    .map(format_node_symbol_name);
+            }
+        }
+        if c.source.is_none() {
+            if let Some(id) = c.node_id.as_deref() {
+                if read_dep_only_nodes.contains(id) {
+                    c.source = Some("read_dep".to_owned());
+                } else if static_assumed_nodes.contains(id) {
+                    c.source = Some("static_assumption".to_owned());
+                }
+            }
         }
     }
 }
@@ -453,24 +528,47 @@ fn format_causal_conflicts_human(
     label: &str,
 ) {
     for c in conflicts {
-        let subject = c
-            .symbol
-            .as_deref()
-            .or(c.node_id.as_deref())
-            .unwrap_or(&c.patch_id);
+        let subject = match (c.symbol.as_deref(), c.node_id.as_deref()) {
+            (Some(sym), Some(id)) => format!("{sym} ({id})"),
+            (Some(sym), None) => sym.to_owned(),
+            (None, Some(id)) => id.to_owned(),
+            (None, None) => c.patch_id.clone(),
+        };
+        let mut tags = Vec::new();
+        if let Some(ref ck) = c.change_kind {
+            tags.push(ck.as_str());
+        }
+        if let Some(ref src) = c.source {
+            tags.push(src.as_str());
+        }
+        let tag_suffix = if tags.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", tags.join(", "))
+        };
         let caused_by = if c.caused_by_patch_ids.is_empty() {
             "live frontier".to_string()
         } else {
             c.caused_by_patch_ids.join(", ")
         };
-        let _ = writeln!(out, "{label} on {subject} (caused by [{caused_by}]):");
+        let _ = writeln!(
+            out,
+            "{label} on {subject}{tag_suffix} (caused by [{caused_by}]):"
+        );
         let _ = writeln!(out, "  reason:   {}", c.reason);
         let _ = writeln!(out, "  expected: {}", c.old_reality);
         let _ = writeln!(out, "  actual:   {}", c.new_reality);
-        let _ = writeln!(
-            out,
-            "  Next: run `ket sync` to pull updated contracts, update callers, then re-run `ket check` / `ket land`."
-        );
+        if let Some(target) = c.cli_target() {
+            let _ = writeln!(
+                out,
+                "  Next: inspect with `ket diff {target}`, run `ket sync` to pull updated contracts, update callers, then re-run `ket check` / `ket land`."
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "  Next: run `ket sync` to pull updated contracts, update callers, then re-run `ket check` / `ket land`."
+            );
+        }
     }
 }
 
@@ -609,6 +707,9 @@ struct PlannedBatch {
     base_frontier: Option<FrontierId>,
     ops: Vec<GraphOp>,
     assumes: Vec<Assumption>,
+    read_deps: Vec<NodeId>,
+    read_dep_only_nodes: BTreeSet<NodeId>,
+    static_assumed_nodes: BTreeSet<NodeId>,
 }
 
 fn module_name(rel: &str, lang: &str) -> String {
@@ -1193,18 +1294,224 @@ pub(super) fn filter_assumes_for_ops(assumes: &[Assumption], ops: &[GraphOp]) ->
         .collect()
 }
 
+fn contains_ident_token(haystack: &str, ident: &str) -> bool {
+    if ident.is_empty() {
+        return false;
+    }
+    let bytes = haystack.as_bytes();
+    haystack.match_indices(ident).any(|(start, m)| {
+        let end = start + m.len();
+        let left_ok =
+            start == 0 || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+        let right_ok =
+            end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+        left_ok && right_ok
+    })
+}
+
+fn collect_op_direct_refs(op: &GraphOp) -> BTreeSet<NodeId> {
+    let mut refs = BTreeSet::new();
+    match op {
+        GraphOp::AddNode { node } => {
+            for edge in &node.edges {
+                if !edge.to.starts_with("effect:") {
+                    refs.insert(edge.to.clone());
+                }
+            }
+            for id in extract_span_refs(&node.symbol_spans) {
+                refs.insert(id);
+            }
+            for id in extract_contract_refs(&node.contract, node.is_span_indexed()) {
+                refs.insert(id);
+            }
+        }
+        GraphOp::MutateBody {
+            new_edges,
+            new_symbol_spans,
+            ..
+        } => {
+            for edge in new_edges {
+                if !edge.to.starts_with("effect:") {
+                    refs.insert(edge.to.clone());
+                }
+            }
+            if let Some(spans) = new_symbol_spans {
+                for id in extract_span_refs(spans) {
+                    refs.insert(id);
+                }
+            }
+        }
+        GraphOp::ChangeContract {
+            new_contract,
+            new_edges,
+            new_symbol_spans,
+            ..
+        } => {
+            for edge in new_edges {
+                if !edge.to.starts_with("effect:") {
+                    refs.insert(edge.to.clone());
+                }
+            }
+            if let Some(spans) = new_symbol_spans {
+                for id in extract_span_refs(spans) {
+                    refs.insert(id);
+                }
+            }
+            for id in extract_contract_refs(new_contract, new_symbol_spans.is_some()) {
+                refs.insert(id);
+            }
+        }
+        GraphOp::ResolveSuperposition {
+            unified_contract,
+            unified_edges,
+            unified_symbol_spans,
+            ..
+        } => {
+            for edge in unified_edges {
+                if !edge.to.starts_with("effect:") {
+                    refs.insert(edge.to.clone());
+                }
+            }
+            if let Some(spans) = unified_symbol_spans {
+                for id in extract_span_refs(spans) {
+                    refs.insert(id);
+                }
+            }
+            for id in extract_contract_refs(unified_contract, unified_symbol_spans.is_some()) {
+                refs.insert(id);
+            }
+        }
+        GraphOp::RemoveNode { .. }
+        | GraphOp::RenameSymbol { .. }
+        | GraphOp::MoveNode { .. }
+        | GraphOp::SetProjection { .. } => {}
+    }
+    refs.remove(op.target_node_id());
+    refs
+}
+
+fn op_body_text(op: &GraphOp) -> Option<&str> {
+    match op {
+        GraphOp::AddNode { node } => Some(&node.body),
+        GraphOp::MutateBody { new_body, .. }
+        | GraphOp::ChangeContract { new_body, .. }
+        | GraphOp::ResolveSuperposition {
+            unified_body: new_body,
+            ..
+        } => Some(new_body.as_str()),
+        GraphOp::RemoveNode { .. }
+        | GraphOp::RenameSymbol { .. }
+        | GraphOp::MoveNode { .. }
+        | GraphOp::SetProjection { .. } => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn synthesize_pinned_assumptions(
+    ops: &[GraphOp],
+    raw_assumes: &[Assumption],
+    rel_hint: Option<&str>,
+    manifest: &LocalLensManifest,
+    frontier_graphs: &BTreeMap<FrontierId, SemanticGraph>,
+    planning_graph: &SemanticGraph,
+    live_graph: &SemanticGraph,
+) -> (Vec<Assumption>, BTreeSet<NodeId>) {
+    let own_targets: BTreeSet<&str> = ops.iter().map(GraphOp::target_node_id).collect();
+    let mut assumes: Vec<Assumption> = Vec::new();
+    let mut static_assumed_nodes: BTreeSet<NodeId> = BTreeSet::new();
+
+    for op in ops {
+        let op_base = effective_op_base_frontier(manifest, rel_hint, op);
+        let base_graph = frontier_graphs.get(&op_base).unwrap_or(planning_graph);
+        let mut referenced = collect_op_direct_refs(op);
+
+        for a in filter_assumes_for_ops(raw_assumes, std::slice::from_ref(op)) {
+            if let Assumption::Contract { node_id, .. } = a {
+                referenced.insert(node_id);
+            }
+        }
+
+        if op_base != manifest.base_frontier {
+            if let (Some(base_node), Some(body)) =
+                (base_graph.get_node(op.target_node_id()), op_body_text(op))
+            {
+                for edge in &base_node.edges {
+                    if edge.to.starts_with("effect:") {
+                        continue;
+                    }
+                    if let Some(old_callee) = base_graph.get_node(&edge.to) {
+                        let vanished_or_renamed = live_graph
+                            .get_node(&edge.to)
+                            .is_none_or(|live_c| live_c.name != old_callee.name);
+                        if vanished_or_renamed && contains_ident_token(body, &old_callee.name) {
+                            referenced.insert(edge.to.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        for target_id in referenced {
+            if own_targets.contains(target_id.as_str()) {
+                continue;
+            }
+            if let Ok(pinned) = base_graph.assume_contract(&target_id) {
+                static_assumed_nodes.insert(target_id);
+                if !assumes.contains(&pinned) {
+                    assumes.push(pinned);
+                }
+            }
+        }
+    }
+
+    for assumption in filter_assumes_for_ops(raw_assumes, ops) {
+        match &assumption {
+            Assumption::Contract { node_id, .. } => {
+                if own_targets.contains(node_id.as_str()) {
+                    continue;
+                }
+                if !static_assumed_nodes.contains(node_id) {
+                    static_assumed_nodes.insert(node_id.clone());
+                    if !assumes.contains(&assumption) {
+                        assumes.push(assumption);
+                    }
+                }
+            }
+            Assumption::BehaviorTag { node_id, .. } => {
+                if !own_targets.contains(node_id.as_str()) && !assumes.contains(&assumption) {
+                    static_assumed_nodes.insert(node_id.clone());
+                    assumes.push(assumption);
+                }
+            }
+            Assumption::Query { .. } => {
+                if !assumes.contains(&assumption) {
+                    assumes.push(assumption);
+                }
+            }
+        }
+    }
+
+    (assumes, static_assumed_nodes)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_planned_batches(
+    work_dir: &Path,
     edits: Vec<Edit>,
     manifest: &LocalLensManifest,
     frontier_graphs: &BTreeMap<FrontierId, SemanticGraph>,
+    planning_graph: &SemanticGraph,
     live_graph: &SemanticGraph,
+    live_frontier: &str,
+    reads_log: Option<&LensReadsLog>,
     combine_clean: bool,
-) -> Vec<PlannedBatch> {
-    let mut clean_batches = Vec::new();
-    let mut diverged_batches = Vec::new();
+) -> Result<Vec<PlannedBatch>, String> {
+    let mut clean_batches: Vec<(Option<FrontierId>, PlannedBatch)> = Vec::new();
+    let mut diverged_batches: Vec<PlannedBatch> = Vec::new();
 
     for edit in edits {
-        let mut grouped: BTreeMap<Option<FrontierId>, Vec<GraphOp>> = BTreeMap::new();
+        let mut grouped: BTreeMap<Option<FrontierId>, (BTreeSet<FrontierId>, Vec<GraphOp>)> =
+            BTreeMap::new();
         for op in edit.ops {
             let op_base = effective_op_base_frontier(manifest, edit.rel.as_deref(), &op);
             let id = op.target_node_id();
@@ -1214,45 +1521,143 @@ fn build_planned_batches(
             let key = if target_unchanged {
                 None
             } else {
-                Some(op_base)
+                Some(op_base.clone())
             };
-            grouped.entry(key).or_default().push(op);
+            let entry = grouped.entry(key).or_default();
+            entry.0.insert(op_base);
+            entry.1.push(op);
         }
-        let split = grouped.len() > 1;
-        for (base_frontier, ops) in grouped {
-            let assumes = if split {
-                filter_assumes_for_ops(&edit.assumes, &ops)
-            } else {
-                edit.assumes.clone()
-            };
+        for (base_frontier, (op_bases, ops)) in grouped {
+            let (assumes, static_assumed_nodes) = synthesize_pinned_assumptions(
+                &ops,
+                &edit.assumes,
+                edit.rel.as_deref(),
+                manifest,
+                frontier_graphs,
+                planning_graph,
+                live_graph,
+            );
+            let single_clean_op_base = (op_bases.len() == 1)
+                .then(|| op_bases.into_iter().next())
+                .flatten();
             let batch = PlannedBatch {
                 base_frontier,
                 ops,
                 assumes,
+                read_deps: Vec::new(),
+                read_dep_only_nodes: BTreeSet::new(),
+                static_assumed_nodes,
             };
             if batch.base_frontier.is_none() {
-                clean_batches.push(batch);
+                clean_batches.push((single_clean_op_base, batch));
             } else {
                 diverged_batches.push(batch);
             }
         }
     }
 
+    let mut ordered_batches: Vec<(Option<FrontierId>, PlannedBatch)> = Vec::new();
     if combine_clean && clean_batches.len() > 1 {
+        let mut combined_op_bases: BTreeSet<FrontierId> = BTreeSet::new();
         let mut combined = PlannedBatch {
             base_frontier: None,
             ops: Vec::new(),
             assumes: Vec::new(),
+            read_deps: Vec::new(),
+            read_dep_only_nodes: BTreeSet::new(),
+            static_assumed_nodes: BTreeSet::new(),
         };
-        for batch in clean_batches {
-            combined.assumes.extend(batch.assumes);
+        for (op_base, batch) in clean_batches {
+            if let Some(ob) = op_base {
+                combined_op_bases.insert(ob);
+            }
+            for a in batch.assumes {
+                if !combined.assumes.contains(&a) {
+                    combined.assumes.push(a);
+                }
+            }
+            combined
+                .static_assumed_nodes
+                .extend(batch.static_assumed_nodes);
             combined.ops.extend(batch.ops);
         }
-        clean_batches = vec![combined];
+        let own_targets: BTreeSet<&str> = combined
+            .ops
+            .iter()
+            .map(GraphOp::target_node_id)
+            .collect();
+        combined.assumes.retain(|a| match a {
+            Assumption::Contract { node_id, .. } | Assumption::BehaviorTag { node_id, .. } => {
+                !own_targets.contains(node_id.as_str())
+            }
+            Assumption::Query { .. } => true,
+        });
+        combined
+            .static_assumed_nodes
+            .retain(|id| !own_targets.contains(id.as_str()));
+        let single_op_base = (combined_op_bases.len() == 1)
+            .then(|| combined_op_bases.into_iter().next())
+            .flatten();
+        ordered_batches.push((single_op_base, combined));
+    } else {
+        ordered_batches.extend(clean_batches);
     }
 
-    clean_batches.extend(diverged_batches);
-    clean_batches
+    for batch in diverged_batches {
+        let base_hint = batch.base_frontier.clone();
+        ordered_batches.push((base_hint, batch));
+    }
+
+    let mut finalized = Vec::with_capacity(ordered_batches.len());
+    for (op_base_hint, mut batch) in ordered_batches {
+        if let Some(reads) = reads_log {
+            let own_targets: BTreeSet<&str> =
+                batch.ops.iter().map(GraphOp::target_node_id).collect();
+            let selected = select_read_deps_for_patch(
+                work_dir,
+                reads,
+                &own_targets,
+                frontier_graphs,
+                planning_graph,
+                DEFAULT_MAX_LENS_READ_ENTRIES,
+            )?;
+            if !selected.is_empty() {
+                if batch.base_frontier.is_none() {
+                    if let Some(ref ob) = op_base_hint {
+                        if ob != live_frontier
+                            && selected.iter().any(|entry| entry.base_frontier == *ob)
+                        {
+                            batch.base_frontier = Some(ob.clone());
+                        }
+                    }
+                }
+                let effective_batch_base = batch
+                    .base_frontier
+                    .as_deref()
+                    .unwrap_or(live_frontier)
+                    .to_owned();
+                for entry in &selected {
+                    if !batch.static_assumed_nodes.contains(&entry.node_id) {
+                        batch.read_dep_only_nodes.insert(entry.node_id.clone());
+                    }
+                    if entry.base_frontier != effective_batch_base {
+                        let dep_graph = frontier_graphs
+                            .get(&entry.base_frontier)
+                            .unwrap_or(planning_graph);
+                        if let Ok(pinned) = dep_graph.assume_contract(&entry.node_id) {
+                            if !batch.assumes.contains(&pinned) {
+                                batch.assumes.push(pinned);
+                            }
+                        }
+                    }
+                    batch.read_deps.push(entry.node_id.clone());
+                }
+            }
+        }
+        finalized.push(batch);
+    }
+
+    Ok(finalized)
 }
 
 fn reconcile_after_land(
@@ -1378,8 +1783,15 @@ pub fn land_human_lens_with_options(
         .as_ref()
         .or(manifest.goal_id.as_ref())
         .cloned();
+    let reads_log = load_lens_reads(work_dir)?;
+    let mut referenced_frontiers = manifest.referenced_base_frontiers();
+    if let Some(ref reads) = reads_log {
+        for entry in &reads.entries {
+            referenced_frontiers.insert(entry.base_frontier.clone());
+        }
+    }
     let mut frontier_graphs: BTreeMap<FrontierId, SemanticGraph> = BTreeMap::new();
-    for fid in manifest.referenced_base_frontiers() {
+    for fid in referenced_frontiers {
         if let Some(graph) = server.ensure_frontier_snapshot(&fid)? {
             frontier_graphs.insert(fid, graph);
         }
@@ -1400,7 +1812,8 @@ pub fn land_human_lens_with_options(
     let mut edits = Vec::new();
     let mut processed = Vec::new();
     let mut accepted = Hashes::new();
-    let current = manifest.base_frontier == server.repo.frontier_id();
+    let live_frontier = server.repo.frontier_id();
+    let current = manifest.base_frontier == live_frontier;
     for (rel, file_hash) in manifest.changed_paths(work_dir)? {
         let edit = plan_lens_path_streaming(
             &server.registry,
@@ -1425,12 +1838,16 @@ pub fn land_human_lens_with_options(
     }
     detect_moves(&mut edits, &planning_graph);
     let batches = build_planned_batches(
+        work_dir,
         edits,
         &manifest,
         &frontier_graphs,
+        &planning_graph,
         &server.repo.graph,
+        &live_frontier,
+        reads_log.as_ref(),
         !server.tests.runners.is_empty(),
-    );
+    )?;
     let (signer, cert) = if let Some(ref explicit_signer) = options.signer {
         if explicit_signer.actor_id != actor_id {
             return Err(format!(
@@ -1486,11 +1903,14 @@ pub fn land_human_lens_with_options(
         let parent = batch
             .base_frontier
             .unwrap_or_else(|| server.repo.frontier_id());
+        let batch_base_graph = frontier_graphs.get(&parent).or(Some(&planning_graph));
         let batch_node_ids: Vec<NodeId> = batch
             .ops
             .iter()
             .map(|op| op.target_node_id().to_owned())
             .collect();
+        let read_dep_only_nodes = batch.read_dep_only_nodes;
+        let static_assumed_nodes = batch.static_assumed_nodes;
         let result = if let Some(client) = daemon {
             let signer = signer
                 .as_ref()
@@ -1502,6 +1922,7 @@ pub fn land_human_lens_with_options(
                 parent,
                 batch.assumes,
                 batch.ops,
+                batch.read_deps,
             )?;
             ket_crypto::sign_patch(&mut patch, signer)?;
             drop(lock);
@@ -1517,6 +1938,7 @@ pub fn land_human_lens_with_options(
                 parent,
                 batch.assumes,
                 batch.ops,
+                batch.read_deps,
                 signer.as_ref(),
                 cert.as_ref(),
             );
@@ -1525,7 +1947,10 @@ pub fn land_human_lens_with_options(
                 Ok(outcome)
                     if !matches!(
                         outcome,
-                        LensPatchOutcome::NoOp { .. } | LensPatchOutcome::VerificationFailed { .. }
+                        LensPatchOutcome::NoOp { .. }
+                            | LensPatchOutcome::VerificationFailed { .. }
+                            | LensPatchOutcome::CausalConflict { .. }
+                            | LensPatchOutcome::StructuralConflict { .. }
                     )
             ) {
                 server.persist_metadata()?;
@@ -1534,7 +1959,19 @@ pub fn land_human_lens_with_options(
             result
         };
         match result {
-            Ok(outcome) => {
+            Ok(mut outcome) => {
+                if let LensPatchOutcome::CausalConflict {
+                    causal_conflicts: ref mut cc,
+                    ..
+                } = outcome
+                {
+                    enrich_causal_conflicts(
+                        cc,
+                        &read_dep_only_nodes,
+                        &static_assumed_nodes,
+                        batch_base_graph,
+                    );
+                }
                 match &outcome {
                     LensPatchOutcome::NoOp { .. } => {}
                     LensPatchOutcome::Landed { patch_id, .. } => {
@@ -1604,6 +2041,9 @@ pub fn land_human_lens_with_options(
                 &accepted,
                 &landed_nodes,
             )?;
+        }
+        if !landed.is_empty() {
+            clear_lens_reads(work_dir)?;
         }
     } else if !landed.is_empty() {
         reconcile_after_land(
@@ -1684,9 +2124,16 @@ pub fn dry_check_human_lens(
     }
 
     let manifest = LocalLensManifest::load(work_dir)?;
+    let reads_log = load_lens_reads(work_dir)?;
     let working_base = Some(manifest.base_frontier.clone());
+    let mut referenced_frontiers = manifest.referenced_base_frontiers();
+    if let Some(ref reads) = reads_log {
+        for entry in &reads.entries {
+            referenced_frontiers.insert(entry.base_frontier.clone());
+        }
+    }
     let mut frontier_graphs: BTreeMap<FrontierId, SemanticGraph> = BTreeMap::new();
-    for fid in manifest.referenced_base_frontiers() {
+    for fid in referenced_frontiers {
         if let Some(graph) = server.load_frontier_snapshot_readonly(&fid)? {
             frontier_graphs.insert(fid, graph);
         }
@@ -1725,12 +2172,16 @@ pub fn dry_check_human_lens(
     }
     detect_moves(&mut edits, &planning_graph);
     let batches = build_planned_batches(
+        work_dir,
         edits,
         &manifest,
         &frontier_graphs,
+        &planning_graph,
         &server.repo.graph,
+        &frontier,
+        reads_log.as_ref(),
         !server.tests.runners.is_empty(),
-    );
+    )?;
     let active_superpositions: Vec<SuperpositionDetail> = server
         .repo
         .active_superpositions
@@ -1749,8 +2200,11 @@ pub fn dry_check_human_lens(
         .collect();
 
     let mut dry_repo = server.repo.clone();
-    for (fid, g) in frontier_graphs {
-        dry_repo.frontier_snapshots.entry(fid).or_insert(g);
+    for (fid, g) in &frontier_graphs {
+        dry_repo
+            .frontier_snapshots
+            .entry(fid.clone())
+            .or_insert_with(|| g.clone());
     }
 
     let dry_actor = actor_id.unwrap_or("local-lens");
@@ -1762,6 +2216,9 @@ pub fn dry_check_human_lens(
         let parent = batch
             .base_frontier
             .unwrap_or_else(|| dry_repo.frontier_id());
+        let batch_base_graph = frontier_graphs.get(&parent).or(Some(&planning_graph));
+        let read_dep_only_nodes = batch.read_dep_only_nodes;
+        let static_assumed_nodes = batch.static_assumed_nodes;
         let dry_patch_id = format!("__ket_check_dry_run_{}__", idx + 1);
         let parents = dry_repo.tip_patch_ids_at(&parent);
         let dry_patch = CausalPatch {
@@ -1781,7 +2238,7 @@ pub fn dry_check_human_lens(
                 session_id: None,
             }),
             signature: None,
-            read_deps: vec![],
+            read_deps: batch.read_deps,
             removed_witnesses: vec![],
             co_signed: false,
             authorization: None,
@@ -1799,8 +2256,15 @@ pub fn dry_check_human_lens(
                 }
             }
             LensPatchOutcome::CausalConflict {
-                causal_conflicts, ..
+                mut causal_conflicts,
+                ..
             } => {
+                enrich_causal_conflicts(
+                    &mut causal_conflicts,
+                    &read_dep_only_nodes,
+                    &static_assumed_nodes,
+                    batch_base_graph,
+                );
                 for cc in causal_conflicts {
                     if cc.patch_id == dry_patch_id {
                         prospective_causal.push(cc);

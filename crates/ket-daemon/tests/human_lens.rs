@@ -1,15 +1,17 @@
-use ket_core::{GraphOp, NodeKind};
+use ket_core::{GraphOp, NodeKind, VerificationResult, VerificationTimings};
 use ket_daemon::{
-    check_lens_edit_offline, dry_check_human_lens, human_lens_status, init_ket_workspace_in,
-    land_human_lens, land_human_lens_detailed, load_lens_conflicts_sidecar, open_human_lens,
-    refresh_lens_conflicts_sidecar, sync_human_lens, update_lens_conflicts_sidecar,
-    ConcurrentChangeKind, KetWorkspaceServer, LensCheckEditRequest, LensLandStatus,
-    LocalLensManifest, McpProfile,
+    check_lens_edit_offline, clear_lens_reads, dry_check_human_lens, human_lens_status,
+    init_ket_workspace_in, land_human_lens, land_human_lens_detailed, load_lens_conflicts_sidecar,
+    load_lens_reads, open_human_lens, record_lens_file_read, refresh_lens_conflicts_sidecar,
+    sync_human_lens, update_lens_conflicts_sidecar, ConcurrentChangeKind, KetWorkspaceServer,
+    LensCheckEditRequest, LensLandStatus, LocalLensManifest, McpProfile,
+    DEFAULT_MAX_LENS_READ_ENTRIES,
 };
 use ket_lang::verify_ts_syntax_and_witnesses;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tempfile::{tempdir, TempDir};
 
 const SOURCE: &str = "export function a() { return 1; }\n\nexport function b() { return 2; }\n";
@@ -896,4 +898,319 @@ fn check_edit_detects_ts_rename_move_delete_and_contract_drift_with_sidecar() {
         .concurrent_modifications
         .iter()
         .any(|w| w.node_id == "fn_m_b" && w.change_kind == ConcurrentChangeKind::Deleted));
+}
+
+fn fast_ok_server(dir: &Path) -> KetWorkspaceServer {
+    let mut ws = KetWorkspaceServer::new(dir.join("project"), None, McpProfile::Full)
+        .unwrap()
+        .with_key_home(dir.join("ket-home"));
+    ws.set_custom_verifier(Some(Arc::new(|_graph, _witnesses| VerificationResult {
+        ok: true,
+        type_errors: vec![],
+        witness_results: vec![],
+        timings: VerificationTimings::default(),
+        sandbox: None,
+    })));
+    ws
+}
+
+#[test]
+fn polyglot_openapi_sql_graphql_and_tauri_contract_drift_trigger_causal_conflict_on_lens_check_and_land(
+) {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("project");
+    let home = tmp.path().join("ket-home");
+    fs::create_dir_all(root.join("src-tauri/src")).unwrap();
+    fs::create_dir_all(root.join("src")).unwrap();
+
+    fs::write(
+        root.join("openapi.json"),
+        r#"{"openapi":"3.0.0","paths":{"/api/items":{"get":{"operationId":"listItems","responses":{"200":{"content":{"application/json":{"schema":{"type":"object","properties":{"sku":{"type":"string"}}}}}}}}}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("schema.sql"),
+        "CREATE TABLE users (\n  id INTEGER PRIMARY KEY,\n  email TEXT NOT NULL\n);\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("schema.graphql"),
+        "type Query {\n  user(id: ID!): User\n}\ntype User {\n  id: ID!\n  name: String!\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src-tauri/src/lib.rs"),
+        "#[tauri::command]\npub fn quote_order(subtotal: i64) -> i64 {\n    subtotal + 10\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/App.svelte"),
+        "<script lang=\"ts\">\nexport async function submitOrder(subtotal: number): Promise<number> {\n  return await invoke<number>(\"quote_order\", { subtotal });\n}\n</script>\n<main>ok</main>\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/api.ts"),
+        "export async function fetchItems() {\n  return await fetch(\"/api/items\");\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/repo.py"),
+        "def find_user_email(db):\n    return db.execute(\"SELECT email FROM users\")\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/gql.ts"),
+        "export function loadUser(gql: any) {\n  return gql`query { user(id: \"1\") { id } }`;\n}\n",
+    )
+    .unwrap();
+
+    init_ket_workspace_in(&root, "dev", Some(&home)).unwrap();
+    let mut ws = fast_ok_server(tmp.path());
+    let lens_a = open(&ws);
+    let lens_b = open(&ws);
+
+    fs::write(
+        lens_a.path().join("openapi.json"),
+        r#"{"openapi":"3.0.0","paths":{"/api/items":{"get":{"operationId":"listItems","responses":{"200":{"content":{"application/json":{"schema":{"type":"object","properties":{"itemCode":{"type":"string"}}}}}}}}}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        lens_a.path().join("schema.sql"),
+        "CREATE TABLE users (\n  id INTEGER PRIMARY KEY,\n  email VARCHAR(255) NOT NULL\n);\n",
+    )
+    .unwrap();
+    fs::write(
+        lens_a.path().join("schema.graphql"),
+        "type Query {\n  user(id: ID!, tenant: String!): User\n}\ntype User {\n  id: ID!\n  name: String!\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        lens_a.path().join("src-tauri/src/lib.rs"),
+        "#[tauri::command]\npub fn quote_order(subtotal: i64, currency: String) -> i64 {\n    let _ = currency;\n    subtotal + 10\n}\n",
+    )
+    .unwrap();
+    let landed_a = land_human_lens_detailed(lens_a.path(), &mut ws, "dev", "Update polyglot schemas")
+        .unwrap();
+    assert!(landed_a.ok, "provider edits should land: {landed_a:?}");
+
+    fs::write(
+        lens_b.path().join("src/api.ts"),
+        "export async function fetchItems() {\n  const res = await fetch(\"/api/items\");\n  return res;\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        lens_b.path().join("src/repo.py"),
+        "def find_user_email(db):\n    rows = db.execute(\"SELECT email FROM users\")\n    return rows\n",
+    )
+    .unwrap();
+    fs::write(
+        lens_b.path().join("src/gql.ts"),
+        "export function loadUser(gql: any) {\n  const q = gql`query { user(id: \"1\") { id } }`;\n  return q;\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        lens_b.path().join("src/App.svelte"),
+        "<script lang=\"ts\">\nexport async function submitOrder(subtotal: number): Promise<number> {\n  const total = await invoke<number>(\"quote_order\", { subtotal });\n  return total;\n}\n</script>\n<main>ok</main>\n",
+    )
+    .unwrap();
+
+    let check = dry_check_human_lens(lens_b.path(), &ws, Some("dev"), true).unwrap();
+    assert!(!check.ok, "polyglot contract drift must fail ket check: {check:?}");
+    let check_ids: Vec<&str> = check
+        .prospective_causal_conflicts
+        .iter()
+        .filter_map(|c| c.node_id.as_deref())
+        .collect();
+    assert!(
+        check_ids.contains(&"http_route_get_api_items"),
+        "expected OpenAPI HttpRoute causal conflict: {check_ids:?}"
+    );
+    assert!(
+        check_ids.contains(&"db_table_users") || check_ids.contains(&"db_col_users_email"),
+        "expected SQL DbTable/DbColumn causal conflict: {check_ids:?}"
+    );
+    assert!(
+        check_ids.contains(&"gql_op_query_user"),
+        "expected GraphQL operation causal conflict: {check_ids:?}"
+    );
+    assert!(
+        check_ids.contains(&"tauri_cmd_quote_order"),
+        "expected TauriCommand causal conflict: {check_ids:?}"
+    );
+
+    let land_b =
+        land_human_lens_detailed(lens_b.path(), &mut ws, "dev", "Stale polyglot consumers")
+            .unwrap();
+    assert!(!land_b.ok);
+    assert_eq!(land_b.status, LensLandStatus::CausalConflict);
+    let land_ids: Vec<&str> = land_b
+        .causal_conflicts
+        .iter()
+        .filter_map(|c| c.node_id.as_deref())
+        .collect();
+    assert!(land_ids.contains(&"http_route_get_api_items"), "{land_ids:?}");
+    assert!(
+        land_ids.contains(&"db_table_users") || land_ids.contains(&"db_col_users_email"),
+        "{land_ids:?}"
+    );
+    assert!(land_ids.contains(&"gql_op_query_user"), "{land_ids:?}");
+    assert!(land_ids.contains(&"tauri_cmd_quote_order"), "{land_ids:?}");
+    let human = land_b.format_human();
+    assert!(human.contains("Causal conflict"), "{human}");
+    assert!(human.contains("ket diff"), "{human}");
+    assert!(human.contains("ket sync"), "{human}");
+}
+
+#[test]
+fn preserved_base_caller_after_sync_still_pins_callee_assumption_to_original_base_frontier() {
+    let (_root, mut ws, lens_a) = setup(&[(
+        "caller.ts",
+        "import { a } from './m';\nexport function runCaller(): number { return a(); }\n",
+    )]);
+    let lens_b = open(&ws);
+
+    fs::write(
+        lens_b.path().join("caller.ts"),
+        "import { a } from './m';\nexport function runCaller(): number { return a() + 10; }\n",
+    )
+    .unwrap();
+
+    fs::write(
+        lens_a.path().join("m.ts"),
+        "export function a(scale: number): number { return 1 * scale; }\n\nexport function b() { return 2; }\n",
+    )
+    .unwrap();
+    let land_a = land_human_lens_detailed(lens_a.path(), &mut ws, "dev", "Change a signature")
+        .unwrap();
+    assert!(land_a.ok, "{land_a:?}");
+
+    let (_updated, preserved) = sync(&ws, &lens_b);
+    assert!(preserved.contains(&"caller.ts".to_string()), "{preserved:?}");
+    let m_after_sync = manifest(&lens_b);
+    assert_eq!(m_after_sync.base_frontier, "F1");
+    assert_eq!(
+        m_after_sync
+            .preserved_node_bases
+            .get("fn_caller_runCaller")
+            .map(|p| p.base_frontier.as_str()),
+        Some("F0")
+    );
+
+    let check = dry_check_human_lens(lens_b.path(), &ws, Some("dev"), true).unwrap();
+    assert!(
+        !check.ok,
+        "preserved F0 caller must still fail check against F1 callee contract: {check:?}"
+    );
+    assert!(
+        check
+            .prospective_causal_conflicts
+            .iter()
+            .any(|c| c.node_id.as_deref() == Some("fn_m_a")),
+        "expected fn_m_a causal conflict after sync: {check:?}"
+    );
+
+    let land_b =
+        land_human_lens_detailed(lens_b.path(), &mut ws, "dev", "Land stale preserved caller")
+            .unwrap();
+    assert!(!land_b.ok);
+    assert_eq!(land_b.status, LensLandStatus::CausalConflict);
+    assert!(
+        land_b
+            .causal_conflicts
+            .iter()
+            .any(|c| c.node_id.as_deref() == Some("fn_m_a")),
+        "{land_b:?}"
+    );
+}
+
+#[test]
+fn lens_record_read_is_fast_lock_free_caps_bulk_reads_and_resets_only_on_successful_land() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("project");
+    let home = tmp.path().join("ket-home");
+    fs::create_dir(&root).unwrap();
+    let mut bulk_source = String::new();
+    for i in 0..300 {
+        use std::fmt::Write as _;
+        let _ = writeln!(bulk_source, "export function f_{i}(): number {{ return {i}; }}");
+    }
+    fs::write(root.join("bulk.ts"), &bulk_source).unwrap();
+    fs::write(root.join("m.ts"), SOURCE).unwrap();
+    init_ket_workspace_in(&root, "dev", Some(&home)).unwrap();
+
+    let mut ws = fast_ok_server(tmp.path());
+    let lens = open(&ws);
+    let m = manifest(&lens);
+
+    let lock_path = ws.store_root.join(".ket/lock");
+    let _ = fs::remove_file(&lock_path);
+    assert!(!lock_path.exists());
+
+    let start = Instant::now();
+    let sym_rep =
+        record_lens_file_read(lens.path(), &m, "m.ts", Some("a"), DEFAULT_MAX_LENS_READ_ENTRIES)
+            .unwrap();
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(50),
+        "record_lens_file_read should be sub-10ms fast (took {elapsed:?})"
+    );
+    assert!(!lock_path.exists(), "record_lens_file_read must not lock .ket/");
+    assert_eq!(sym_rep.recorded.len(), 1);
+    assert_eq!(sym_rep.recorded[0].node_id, "fn_m_a");
+    assert_eq!(sym_rep.recorded[0].symbol.as_deref(), Some("a"));
+    assert_eq!(sym_rep.recorded[0].base_frontier, "F0");
+
+    let ignored_rep = record_lens_file_read(
+        lens.path(),
+        &m,
+        ".ket-lens/manifest.json",
+        None,
+        DEFAULT_MAX_LENS_READ_ENTRIES,
+    )
+    .unwrap();
+    assert!(ignored_rep.ignored);
+    assert!(ignored_rep.recorded.is_empty());
+
+    let cap = 16;
+    for i in 0..40 {
+        let sym = format!("f_{i}");
+        record_lens_file_read(lens.path(), &m, "bulk.ts", Some(&sym), cap).unwrap();
+    }
+    let log = load_lens_reads(lens.path()).unwrap().unwrap();
+    assert_eq!(log.entries.len(), cap, "reads.json must enforce LRU cap");
+    assert_eq!(log.entries.first().unwrap().symbol.as_deref(), Some("f_24"));
+    assert_eq!(log.entries.last().unwrap().symbol.as_deref(), Some("f_39"));
+
+    let noop = land_human_lens_detailed(lens.path(), &mut ws, "dev", "no-op land").unwrap();
+    assert!(noop.ok);
+    assert!(noop.landed_patches.is_empty());
+    assert!(
+        load_lens_reads(lens.path()).unwrap().is_some(),
+        "no-op land must preserve recorded reads"
+    );
+
+    fs::write(
+        lens.path().join("m.ts"),
+        SOURCE.replace("return 2", "return 20"),
+    )
+    .unwrap();
+    let dry = dry_check_human_lens(lens.path(), &ws, Some("dev"), true).unwrap();
+    assert!(dry.ok);
+    assert!(
+        load_lens_reads(lens.path()).unwrap().is_some(),
+        "dry_check_human_lens must never clear reads.json"
+    );
+
+    let landed = land_human_lens_detailed(lens.path(), &mut ws, "dev", "update b").unwrap();
+    assert!(landed.ok, "{landed:?}");
+    assert_eq!(landed.landed_patches.len(), 1);
+    assert!(
+        load_lens_reads(lens.path()).unwrap().is_none(),
+        "successful land must clear .ket-lens/reads.json"
+    );
+    let last_patch = &ws.repo.landed_patches.last().unwrap();
+    assert_eq!(last_patch.read_deps.len(), cap);
+    assert!(last_patch.read_deps.contains(&"fn_bulk_f_39".to_string()));
+    assert!(!clear_lens_reads(lens.path()).unwrap());
 }

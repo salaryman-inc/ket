@@ -3367,6 +3367,7 @@ impl KetWorkspaceServer {
                 patch.base_frontier.clone(),
                 patch.assumes.clone(),
                 patch.mutates.clone(),
+                patch.read_deps.clone(),
             )
             .ok()?;
         if patch.id != expected.id
@@ -3574,8 +3575,12 @@ impl KetWorkspaceServer {
         merged_ids: &[String],
         target_track: Option<&str>,
     ) -> Result<VerificationResult, String> {
-        let base_graph = self.tracks.materialize_graph(base_ids)?;
-        let candidate_graph = self.tracks.materialize_graph(merged_ids)?;
+        let relink_step = |graph: &mut SemanticGraph, patch: &CausalPatch| {
+            let touched = ket_lang::collect_touched_node_ids(std::slice::from_ref(patch));
+            self.registry.relink_incremental(graph, &touched).map(|_| ())
+        };
+        let base_graph = self.tracks.materialize_graph_with(base_ids, relink_step)?;
+        let candidate_graph = self.tracks.materialize_graph_with(merged_ids, relink_step)?;
         let changed = base_graph.diff_node_ids(&candidate_graph);
         let mut removed = BTreeSet::new();
         let mut track_by_id: BTreeMap<String, Witness> = BTreeMap::new();
@@ -4040,12 +4045,18 @@ impl KetWorkspaceServer {
             .iter()
             .map(|(track_name, patch)| (track_name.as_str(), patch))
             .collect();
-        self.tracks.validate_land_batch(&validation_batch)?;
+        let registry = &self.registry;
+        let relink_step = |graph: &mut SemanticGraph, patch: &CausalPatch| {
+            let touched = ket_lang::collect_touched_node_ids(std::slice::from_ref(patch));
+            registry.relink_incremental(graph, &touched).map(|_| ())
+        };
+        self.tracks
+            .validate_land_batch_with(&validation_batch, relink_step)?;
 
         for (track_name, landed_patch) in pending_commits {
             let pid = landed_patch.id.clone();
             self.tracks
-                .land_in_track(&track_name, landed_patch.clone())?;
+                .land_in_track_with(&track_name, landed_patch.clone(), relink_step)?;
             for op in &landed_patch.mutates {
                 self.read_tracking.record(
                     &landed_patch.author,
@@ -4159,6 +4170,7 @@ impl KetWorkspaceServer {
             base_frontier,
             assumes,
             mutates,
+            Vec::new(),
             local_signer,
             None,
         )
@@ -4173,6 +4185,7 @@ impl KetWorkspaceServer {
         base_frontier: FrontierId,
         assumes: Vec<Assumption>,
         mutates: Vec<GraphOp>,
+        read_deps: Vec<NodeId>,
         local_signer: Option<&ActorKeyPair>,
         cert: Option<&ShortLivedCert>,
     ) -> Result<LensPatchOutcome, String> {
@@ -4181,8 +4194,15 @@ impl KetWorkspaceServer {
                 frontier: self.repo.frontier_id(),
             });
         }
-        let mut patch =
-            self.lens_patch(actor_id, intent, goal_id, base_frontier, assumes, mutates)?;
+        let mut patch = self.lens_patch(
+            actor_id,
+            intent,
+            goal_id,
+            base_frontier,
+            assumes,
+            mutates,
+            read_deps,
+        )?;
         let signer = local_signer
             .or_else(|| self.keys.get(actor_id))
             .ok_or_else(|| format!("Unknown actor {actor_id}: actor is not registered"))?;
@@ -4195,6 +4215,7 @@ impl KetWorkspaceServer {
         self.submit_lens_patch(patch, cert)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn lens_patch(
         &self,
         actor_id: &str,
@@ -4203,6 +4224,7 @@ impl KetWorkspaceServer {
         base_frontier: FrontierId,
         assumes: Vec<Assumption>,
         mutates: Vec<GraphOp>,
+        read_deps: Vec<NodeId>,
     ) -> Result<CausalPatch, String> {
         let patch_id = format!("p_{}_{}", self.patch_counter + 1, actor_id);
         let parents = self.repo.tip_patch_ids_at(&base_frontier);
@@ -4228,7 +4250,7 @@ impl KetWorkspaceServer {
                 session_id: None,
             }),
             signature: None,
-            read_deps: vec![],
+            read_deps,
             removed_witnesses: vec![],
             co_signed: false,
             authorization: None,
@@ -4476,6 +4498,7 @@ impl KetWorkspaceServer {
                 patch.base_frontier.clone(),
                 patch.assumes.clone(),
                 patch.mutates.clone(),
+                patch.read_deps.clone(),
             )?;
             if patch.id != expected.id || patch.parents != expected.parents {
                 return Err("Stale or invalid lens patch. Sync and retry.".into());
@@ -4559,7 +4582,12 @@ impl KetWorkspaceServer {
             Some(&target_track),
         )?;
         let outcome = LensPatchOutcome::from_solve_report(&patch_id, &report, &self.repo.graph);
-        if matches!(outcome, LensPatchOutcome::VerificationFailed { .. }) {
+        if matches!(
+            outcome,
+            LensPatchOutcome::VerificationFailed { .. }
+                | LensPatchOutcome::CausalConflict { .. }
+                | LensPatchOutcome::StructuralConflict { .. }
+        ) {
             self.pending_certs.remove(&patch_id);
             if !had_track_patch {
                 self.tracks.patch_catalog.remove(&patch_id);
@@ -8910,7 +8938,13 @@ impl KetWorkspaceServer {
             return Ok(rejection);
         }
 
-        self.tracks.validate_land_in_track(target_track, &patch)?;
+        let registry = &self.registry;
+        let relink_step = |graph: &mut SemanticGraph, patch: &CausalPatch| {
+            let touched = ket_lang::collect_touched_node_ids(std::slice::from_ref(patch));
+            registry.relink_incremental(graph, &touched).map(|_| ())
+        };
+        self.tracks
+            .validate_land_in_track_with(target_track, &patch, relink_step)?;
         let repo_before = self.repo.clone();
         if let Err(err) = replay_frontier_batch_on_repo(
             &self.registry,
@@ -8920,7 +8954,10 @@ impl KetWorkspaceServer {
             self.repo = repo_before;
             return Err(err);
         }
-        if let Err(err) = self.tracks.land_in_track(target_track, patch.clone()) {
+        if let Err(err) =
+            self.tracks
+                .land_in_track_with(target_track, patch.clone(), relink_step)
+        {
             self.repo = repo_before;
             return Err(err);
         }
@@ -9945,20 +9982,23 @@ pub(crate) mod identity;
 pub use identity::InitKeyMode;
 mod lens;
 pub use lens::{
-    check_lens_edit_offline, compute_node_provenance, dry_check_human_lens,
+    check_lens_edit_offline, clear_lens_reads, compute_node_provenance, dry_check_human_lens,
     evaluate_lens_check_edit, human_lens_status, hydrate_lens_asset, hydrate_lens_cone,
     land_human_lens, land_human_lens_detailed, land_human_lens_with_daemon,
-    land_human_lens_with_options, load_lens_conflicts_sidecar, load_lens_registry,
-    open_agent_lens, open_human_lens, open_human_lens_with_mode, open_lens_for_actor,
-    refresh_lens_after_resolve, refresh_lens_conflicts_sidecar, register_lens, sync_human_lens,
+    land_human_lens_with_options, load_lens_conflicts_sidecar, load_lens_reads,
+    load_lens_registry, open_agent_lens, open_human_lens, open_human_lens_with_mode,
+    open_lens_for_actor, record_lens_file_read, refresh_lens_after_resolve,
+    refresh_lens_conflicts_sidecar, register_lens, save_lens_reads, sync_human_lens,
     sync_human_lens_with_mode, unregister_lens, update_lens_conflicts_sidecar,
     validate_external_key_path, CausalConflictDetail, ConcurrentChangeKind,
     ConcurrentModificationWarning, ContractDriftWarning, LensBinding, LensCheckEditReport,
     LensCheckEditRequest, LensCheckReport, LensConflictsSidecar, LensFileConflicts,
     LensLandOptions, LensLandReport, LensLandStatus, LensMaterializationMode, LensPatchOutcome,
-    LensRegistry, LensRegistryEntry, LocalLensManifest, NodeChangeProvenance, PreservedBase,
-    StructuralConflictDetail, SuperpositionDetail, SuperpositionVariantSummary,
-    VerificationFailureDetail, LENS_CONFLICTS_SCHEMA_VERSION,
+    LensReadEntry, LensReadsLog, LensRecordReadReport, LensRegistry, LensRegistryEntry,
+    LocalLensManifest, NodeChangeProvenance, PreservedBase, StructuralConflictDetail,
+    SuperpositionDetail, SuperpositionVariantSummary, VerificationFailureDetail,
+    DEFAULT_MAX_LENS_READ_ENTRIES, LENS_CONFLICTS_SCHEMA_VERSION, LENS_READS_SCHEMA_VERSION,
+    MAX_PER_FILE_READ_ENTRIES,
 };
 
 pub fn init_ket_workspace(

@@ -5,7 +5,7 @@
 //! `UsesResource` edges, and `Assumption::Contract` dependencies so breaking a
 //! schema field or endpoint flags stale cross-language consumers as conflicts.
 
-use crate::registry::PolyglotResourceLinkResult;
+use crate::registry::{BoundSymbol, PolyglotResourceLinkResult};
 use ket_core::{
     format_contract_summary, hash_contract, Assumption, Contract, Edge, EdgeKind, NodeId, NodeKind,
     SemanticGraph, SemanticNode,
@@ -431,12 +431,15 @@ pub fn extract_http_client_calls(code: &str) -> Vec<(String, String)> {
     found.into_iter().collect()
 }
 
-/// Extract backend HTTP route handler annotations `(METHOD, normalized_path)`.
-pub fn extract_http_route_handlers(node: &SemanticNode) -> Vec<(String, String)> {
+/// Extract backend HTTP route handler annotations `(METHOD, normalized_path)` from parts.
+pub fn extract_http_route_handlers_from_parts(
+    leading_trivia: Option<&str>,
+    body: &str,
+) -> Vec<(String, String)> {
     let mut found = BTreeSet::new();
-    let combined = match node.leading_trivia.as_deref() {
-        Some(t) => format!("{t}\n{}", node.body),
-        None => node.body.clone(),
+    let combined = match leading_trivia {
+        Some(t) => format!("{t}\n{body}"),
+        None => body.to_owned(),
     };
     let bytes = combined.as_bytes();
     for method in HTTP_METHODS {
@@ -454,7 +457,8 @@ pub fn extract_http_route_handlers(node: &SemanticNode) -> Vec<(String, String)>
                 .iter()
                 .any(|prefix| bytes[..idx].ends_with(prefix));
             if is_router {
-                if let Some((url, _)) = extract_quoted_string_at(&combined, idx + py_dec_app.len()) {
+                if let Some((url, _)) = extract_quoted_string_at(&combined, idx + py_dec_app.len())
+                {
                     if url.starts_with('/') {
                         found.insert((method.to_ascii_uppercase(), normalize_route_path(&url)));
                     }
@@ -476,6 +480,11 @@ pub fn extract_http_route_handlers(node: &SemanticNode) -> Vec<(String, String)>
         }
     }
     found.into_iter().collect()
+}
+
+/// Extract backend HTTP route handler annotations `(METHOD, normalized_path)`.
+pub fn extract_http_route_handlers(node: &SemanticNode) -> Vec<(String, String)> {
+    extract_http_route_handlers_from_parts(node.leading_trivia.as_deref(), &node.body)
 }
 
 /// Cross-language `OpenAPI` / REST contract linker.
@@ -1284,4 +1293,164 @@ pub fn link_graphql_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkResu
         added_edges,
         added_assumptions,
     }
+}
+
+/// Bind outgoing polyglot contract edges and [`Assumption::Contract`] pins for an edited code
+/// symbol against existing `HttpRoute`, `DbTable`, `DbColumn`, `GraphQlOperation`, and
+/// `GraphQlType` nodes in `graph`.
+pub fn bind_polyglot_resource_refs(
+    graph: &SemanticGraph,
+    node_name: &str,
+    body: &str,
+    leading_trivia: Option<&str>,
+) -> (Vec<Edge>, Vec<Assumption>, Vec<BoundSymbol>) {
+    let mut routes_by_key: BTreeMap<(String, String), &SemanticNode> = BTreeMap::new();
+    let mut routes_by_op: BTreeMap<&str, &SemanticNode> = BTreeMap::new();
+    let mut db_tables: BTreeMap<&str, &SemanticNode> = BTreeMap::new();
+    let mut db_cols_by_table: BTreeMap<&str, Vec<(&str, &SemanticNode)>> = BTreeMap::new();
+    let mut gql_ops: BTreeMap<&str, &SemanticNode> = BTreeMap::new();
+    let mut gql_types: BTreeMap<&str, &SemanticNode> = BTreeMap::new();
+
+    for node in graph.nodes.values() {
+        match node.kind {
+            NodeKind::HttpRoute => {
+                if let Some((method, raw_path)) = node.name.split_once(' ') {
+                    routes_by_key.insert(
+                        (
+                            method.trim().to_ascii_uppercase(),
+                            normalize_route_path(raw_path),
+                        ),
+                        node,
+                    );
+                }
+                for tag in &node.contract.behavior_tags {
+                    if let Some(op_id) = tag.strip_prefix("operation_id:") {
+                        routes_by_op.insert(op_id, node);
+                    }
+                }
+            }
+            NodeKind::DbTable => {
+                db_tables.insert(node.id.as_str(), node);
+            }
+            NodeKind::DbColumn => {
+                let col_name = node
+                    .name
+                    .split_once('.')
+                    .map_or(node.name.as_str(), |(_, col)| col);
+                for tag in &node.contract.behavior_tags {
+                    if let Some(tbl_id) = tag.strip_prefix("table:") {
+                        db_cols_by_table
+                            .entry(tbl_id)
+                            .or_default()
+                            .push((col_name, node));
+                    }
+                }
+            }
+            NodeKind::GraphQlOperation => {
+                let op_name = node
+                    .name
+                    .split_once('.')
+                    .map_or(node.name.as_str(), |(_, op)| op);
+                gql_ops.insert(op_name, node);
+            }
+            NodeKind::GraphQlType => {
+                gql_types.insert(node.name.as_str(), node);
+            }
+            _ => {}
+        }
+    }
+
+    if routes_by_key.is_empty()
+        && routes_by_op.is_empty()
+        && db_tables.is_empty()
+        && gql_ops.is_empty()
+        && gql_types.is_empty()
+    {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+
+    let mut edges: Vec<Edge> = Vec::new();
+    let mut assumes: Vec<Assumption> = Vec::new();
+    let mut bound: Vec<BoundSymbol> = Vec::new();
+    let mut seen_assumes: BTreeSet<NodeId> = BTreeSet::new();
+
+    let mut push_ref = |identifier: String, target: &SemanticNode, kind: EdgeKind| {
+        if !edges.iter().any(|e| e.to == target.id && e.kind == kind) {
+            edges.push(Edge {
+                to: target.id.clone(),
+                kind: kind.clone(),
+            });
+            bound.push(BoundSymbol {
+                identifier,
+                resolved_node_id: target.id.clone(),
+                resolved_module: target.module.clone(),
+                edge_kind: kind,
+            });
+        }
+        if seen_assumes.insert(target.id.clone()) {
+            if let Ok(a) = graph.assume_contract(&target.id) {
+                assumes.push(a);
+            }
+        }
+    };
+
+    if !routes_by_key.is_empty() || !routes_by_op.is_empty() {
+        for (method, norm_path) in extract_http_route_handlers_from_parts(leading_trivia, body) {
+            if let Some(target) = routes_by_key.get(&(method.clone(), norm_path.clone())) {
+                push_ref(
+                    format!("{method} {norm_path}"),
+                    target,
+                    EdgeKind::Implements,
+                );
+            }
+        }
+        if let Some(target) = routes_by_op.get(node_name) {
+            push_ref(node_name.to_owned(), target, EdgeKind::Implements);
+        }
+        for (method, norm_path) in extract_http_client_calls(body) {
+            if let Some(target) = routes_by_key.get(&(method.clone(), norm_path.clone())) {
+                push_ref(
+                    format!("{method} {norm_path}"),
+                    target,
+                    EdgeKind::UsesResource,
+                );
+            }
+        }
+    }
+
+    if !db_tables.is_empty() {
+        for (tbl_id, tbl_node) in &db_tables {
+            if !code_references_table(body, &tbl_node.name) {
+                continue;
+            }
+            push_ref(tbl_node.name.clone(), tbl_node, EdgeKind::UsesResource);
+            if let Some(cols) = db_cols_by_table.get(tbl_id) {
+                for (col_name, col_node) in cols {
+                    if contains_ident_token(body, col_name) {
+                        push_ref(col_node.name.clone(), col_node, EdgeKind::UsesResource);
+                    }
+                }
+            }
+        }
+    }
+
+    if !gql_ops.is_empty() || !gql_types.is_empty() {
+        if let Some(op_node) = gql_ops.get(node_name) {
+            push_ref(op_node.name.clone(), op_node, EdgeKind::Implements);
+        }
+        if code_has_graphql_usage(body) {
+            for (op_name, op_node) in &gql_ops {
+                if contains_ident_token(body, op_name) {
+                    push_ref(op_node.name.clone(), op_node, EdgeKind::UsesResource);
+                }
+            }
+            for (type_name, type_node) in &gql_types {
+                if contains_ident_token(body, type_name) {
+                    push_ref(type_node.name.clone(), type_node, EdgeKind::UsesResource);
+                }
+            }
+        }
+    }
+
+    (edges, assumes, bound)
 }

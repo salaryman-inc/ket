@@ -1007,9 +1007,36 @@ impl TrackManager {
         self.validate_land_batch(&[(track_name, patch)])
     }
 
+    /// Validate that a single patch can land cleanly into `track_name` while running
+    /// `after_step` (such as polyglot resource relinking) after each replayed patch.
+    pub fn validate_land_in_track_with<F>(
+        &self,
+        track_name: &str,
+        patch: &CausalPatch,
+        after_step: F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(&mut SemanticGraph, &CausalPatch) -> Result<(), String>,
+    {
+        self.validate_land_batch_with(&[(track_name, patch)], after_step)
+    }
+
     /// Validate that a batch of `(track_name, patch)` landings can all be applied cleanly
     /// without mutating track state.
     pub fn validate_land_batch(&self, lands: &[(&str, &CausalPatch)]) -> Result<(), String> {
+        self.validate_land_batch_with(lands, |_, _| Ok(()))
+    }
+
+    /// Validate a batch of `(track_name, patch)` landings while running `after_step`
+    /// after each replayed patch.
+    pub fn validate_land_batch_with<F>(
+        &self,
+        lands: &[(&str, &CausalPatch)],
+        mut after_step: F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(&mut SemanticGraph, &CausalPatch) -> Result<(), String>,
+    {
         let mut staged_ids: BTreeMap<&str, Vec<PatchId>> = BTreeMap::new();
         let mut temp_catalog: BTreeMap<PatchId, &CausalPatch> = BTreeMap::new();
         for &(track_name, patch) in lands {
@@ -1050,6 +1077,7 @@ impl TrackManager {
                         ));
                     }
                     graph = res.graph;
+                    after_step(&mut graph, p)?;
                 }
             }
         }
@@ -1061,6 +1089,20 @@ impl TrackManager {
         track_name: &str,
         patch: CausalPatch,
     ) -> Result<String, String> {
+        self.land_in_track_with(track_name, patch, |_, _| Ok(()))
+    }
+
+    /// Land `patch` into `track_name`, invoking `after_step` after each replayed patch
+    /// during clean materialization validation.
+    pub fn land_in_track_with<F>(
+        &mut self,
+        track_name: &str,
+        patch: CausalPatch,
+        after_step: F,
+    ) -> Result<String, String>
+    where
+        F: FnMut(&mut SemanticGraph, &CausalPatch) -> Result<(), String>,
+    {
         let track_ref = self
             .tracks
             .get(track_name)
@@ -1076,7 +1118,7 @@ impl TrackManager {
         if !existing_ids.contains(&patch_id) {
             let mut candidate_ids = existing_ids;
             candidate_ids.push(patch_id);
-            let _ = self.materialize_graph(&candidate_ids)?;
+            let _ = self.materialize_graph_with(&candidate_ids, after_step)?;
             let track = self
                 .tracks
                 .get_mut(track_name)
@@ -1133,6 +1175,18 @@ impl TrackManager {
 
     /// Materialize a track graph by applying its ordered patch history sequentially.
     pub fn materialize_graph(&self, patch_ids: &[PatchId]) -> Result<SemanticGraph, String> {
+        self.materialize_graph_with(patch_ids, |_, _| Ok(()))
+    }
+
+    /// Materialize a track graph sequentially while invoking `after_step` after each patch.
+    pub fn materialize_graph_with<F>(
+        &self,
+        patch_ids: &[PatchId],
+        mut after_step: F,
+    ) -> Result<SemanticGraph, String>
+    where
+        F: FnMut(&mut SemanticGraph, &CausalPatch) -> Result<(), String>,
+    {
         let mut graph = self.base_graph.clone();
         for pid in patch_ids {
             let Some(p) = self.patch_catalog.get(pid) else {
@@ -1151,6 +1205,7 @@ impl TrackManager {
                 ));
             }
             graph = res.graph;
+            after_step(&mut graph, p)?;
         }
         Ok(graph)
     }
