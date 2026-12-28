@@ -5,6 +5,7 @@
 //! org-wide `CapabilityPolicy` inheritance, multi-tenant MCP Streamable HTTP & SSE,
 //! OpenTelemetry observability, and SLSA v1.0 / audit provenance export.
 
+pub mod coordination;
 pub mod gc;
 pub mod http;
 pub mod oidc;

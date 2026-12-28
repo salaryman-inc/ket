@@ -30,10 +30,16 @@ fn pseudo_random(len: usize, seed: u64) -> Vec<u8> {
     out
 }
 
-fn start_server(dev_key: &ActorKeyPair) -> (KetServerHandle, String, String, tempfile::TempDir) {
+fn start_server(
+    dev_key: &ActorKeyPair,
+    s3: Option<ket_server::S3ObjectStore>,
+) -> (KetServerHandle, String, String, tempfile::TempDir) {
     let srv_dir = tempfile::tempdir().unwrap();
     let admin_token = "admin-chunk-sync-test";
-    let cfg = KetServerConfig::local(srv_dir.path(), "127.0.0.1:0", admin_token).unwrap();
+    let mut cfg = KetServerConfig::local(srv_dir.path(), "127.0.0.1:0", admin_token).unwrap();
+    if let Some(store) = s3 {
+        cfg.object_store = std::sync::Arc::new(store);
+    }
     let handle = KetServerHandle::start(cfg).unwrap();
 
     handle
@@ -69,11 +75,38 @@ fn start_server(dev_key: &ActorKeyPair) -> (KetServerHandle, String, String, tem
 
 #[test]
 fn streaming_chunk_sync_transfers_over_32_mib_binary_resumably_and_incrementally() {
+    exercise_streaming(None);
+}
+
+fn fixture_store() -> ket_server::S3ObjectStore {
+    let endpoint = std::env::var("KET_S3_ORIGIN").unwrap();
+    assert!(endpoint.starts_with("http://127.0.0.1:"));
+    ket_server::S3ObjectStore::new(ket_server::S3Config {
+        endpoint,
+        region: "us-east-1".into(),
+        bucket: "ket-test".into(),
+        prefix: ket_daemon::generate_action_nonce().unwrap(),
+        access_key_id: "test".into(),
+        secret_access_key: "test-secret".into(),
+        session_token: None,
+        path_style: true,
+    })
+    .with_presigning(true)
+}
+
+#[test]
+#[ignore = "requires loopback S3 fixture with ket-test bucket and KET_S3_ORIGIN"]
+fn direct_s3_push_pull_and_fsck() {
+    exercise_streaming(Some(fixture_store()));
+}
+
+fn exercise_streaming(s3: Option<ket_server::S3ObjectStore>) {
     let src_dir = tempfile::tempdir().unwrap();
     let key_home = tempfile::tempdir().unwrap();
     let (_, _, dev_key) =
         init_ket_workspace_in(src_dir.path(), "dev", Some(key_home.path())).unwrap();
-    let (handle, repo_url, bearer_token, _srv_dir) = start_server(&dev_key);
+    let direct = s3.is_some();
+    let (handle, repo_url, bearer_token, _srv_dir) = start_server(&dev_key, s3);
     let auth = RemoteAuth::bearer(bearer_token.clone());
 
     let big_path = src_dir.path().join("dataset_34mib.bin");
@@ -81,7 +114,13 @@ fn streaming_chunk_sync_transfers_over_32_mib_binary_resumably_and_incrementally
     let mut f = File::create(&big_path).unwrap();
     let mut expected_hasher = Sha512::new();
     for i in 0..34u8 {
-        let mut page = page_base.clone();
+        let mut page = if direct && i < 4 {
+            vec![0; 1024 * 1024]
+        } else if direct {
+            pseudo_random(1024 * 1024, 4242 + u64::from(i))
+        } else {
+            page_base.clone()
+        };
         page[0] = i;
         page[123_456] = i.wrapping_mul(13);
         f.write_all(&page).unwrap();
@@ -104,7 +143,16 @@ fn streaming_chunk_sync_transfers_over_32_mib_binary_resumably_and_incrementally
         .collect_closure_for_blob_ref(&blob_ref)
         .unwrap();
     assert!(all_chunks.len() >= 34);
-    let preupload_count = all_chunks.len() / 2;
+    let preupload_count = if direct { 1 } else { all_chunks.len() / 2 };
+    if direct {
+        assert!(all_chunks[preupload_count..].iter().any(|hash| ws
+            .object_store
+            .chunk_store()
+            .get_chunk_verified(hash)
+            .unwrap()
+            .len()
+            >= 262_144));
+    }
     let agent = remote::build_remote_http_agent(Duration::from_secs(10), Duration::from_secs(60));
     for ch in &all_chunks[..preupload_count] {
         let bytes = ws
@@ -200,7 +248,7 @@ fn hosted_server_small_edit_in_multimb_binary_transfers_only_affected_chunks() {
     let key_home = tempfile::tempdir().unwrap();
     let (_, _, dev_key) =
         init_ket_workspace_in(src_dir.path(), "dev", Some(key_home.path())).unwrap();
-    let (handle, repo_url, bearer_token, _srv_dir) = start_server(&dev_key);
+    let (handle, repo_url, bearer_token, _srv_dir) = start_server(&dev_key, None);
     let auth = RemoteAuth::bearer(bearer_token);
 
     let mut payload = pseudo_random(4 * 1024 * 1024, 9001);
@@ -256,4 +304,93 @@ fn hosted_server_small_edit_in_multimb_binary_transfers_only_affected_chunks() {
     let restored = replica.read_asset_bytes(pulled_asset).unwrap();
     assert_eq!(sha512_hex(&restored), sha512_hex(&payload));
     drop(handle);
+}
+
+#[test]
+#[ignore = "requires loopback S3 fixture with ket-test bucket and KET_S3_ORIGIN"]
+fn packed_gc_preserves_live_members_and_rejects_bad_uploads() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use ket_daemon::remote::pack;
+    use ket_server::{ObjectStore, ServerGcRequest};
+    use serde_json::json;
+    let store = fixture_store();
+    let dev = ActorKeyPair::generate("dev").unwrap();
+    let (handle, url, token, _dir) = start_server(&dev, Some(store.clone()));
+    let ns = "acme/assets";
+    let chunks: Vec<_> = (0..1024)
+        .map(|i| {
+            let bytes = pseudo_random(4096, i);
+            (sha512_hex(&bytes), bytes)
+        })
+        .collect();
+    let encoded = pack::encode(&chunks).unwrap();
+    assert!(encoded.len() > 4 * 1024 * 1024);
+    assert!(store.put_pack(ns, &encoded).unwrap());
+    assert!(!store.put_pack(ns, &encoded).unwrap());
+    assert_eq!(
+        store.list_objects(ns, "chunk-").unwrap().len(),
+        chunks.len()
+    );
+    let live = format!("chunk-{}.bin", chunks[0].0);
+    assert_eq!(store.get_object(ns, &live).unwrap().unwrap(), chunks[0].1);
+    assert!(store.get_object("other/assets", &live).unwrap().is_none());
+    let caller = handle
+        .manager
+        .authenticate_tenant("acme", "assets", Some(&token), None, true)
+        .unwrap();
+    handle
+        .manager
+        .put_sync_chunk(&caller, &chunks[0].0, &chunks[0].1)
+        .unwrap();
+    let gc = ServerGcRequest {
+        grace_secs: Some(0),
+        ..Default::default()
+    };
+    handle.manager.run_repo_gc("acme", "assets", &gc).unwrap();
+    assert_eq!(
+        store.list_objects(ns, "").unwrap(),
+        std::slice::from_ref(&live)
+    );
+    assert_eq!(store.get_object(ns, &live).unwrap().unwrap(), chunks[0].1);
+    assert!(store
+        .get_object(ns, &format!("chunk-{}.bin", chunks[1].0))
+        .unwrap()
+        .is_none());
+    let mut corrupt = encoded;
+    *corrupt.last_mut().unwrap() ^= 1;
+    assert!(store.put_pack(ns, &corrupt).is_err());
+    let reader = handle
+        .manager
+        .issue_tenant_token("acme", "assets", "reader", false)
+        .unwrap();
+    let agent = remote::build_remote_http_agent(Duration::from_secs(5), Duration::from_secs(30));
+    let data = pseudo_random(524_288, 123);
+    let hash = sha512_hex(b"wrong target");
+    let path = format!("{url}/sync/chunks/{hash}/direct");
+    let checksum = STANDARD.encode(sha2::Sha256::digest(&data));
+    let mut body = json!({"action":"put","checksum":checksum,"len":data.len()});
+    let request = |bearer: &str, body: &serde_json::Value| {
+        agent
+            .post(&path)
+            .header("Authorization", format!("Bearer {bearer}"))
+            .send_json(body)
+            .unwrap()
+    };
+    assert_eq!(request(&reader, &body).status().as_u16(), 403);
+    assert_eq!(request("invalid", &body).status().as_u16(), 401);
+    let ticket: serde_json::Value = request(&token, &body).body_mut().read_json().unwrap();
+    let signed = ticket["url"].as_str().unwrap();
+    assert!(signed.contains("X-Amz-Expires=120"));
+    assert!(signed.contains("content-length%3Bhost%3Bx-amz-checksum-sha256"));
+    assert!(signed.contains("/ket-staging/"));
+    let resp = agent
+        .put(signed)
+        .header("x-amz-checksum-sha256", &checksum)
+        .send(&data[..])
+        .unwrap();
+    assert!(resp.status().is_success());
+    body["action"] = json!("finish");
+    assert_eq!(request(&reader, &body).status().as_u16(), 403);
+    assert!(!request(&token, &body).status().is_success());
+    assert!(!store.has_object(ns, &format!("chunk-{hash}.bin")).unwrap());
 }

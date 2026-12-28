@@ -339,6 +339,12 @@ impl<T> EventReplayBuffer<T> {
         }
     }
 
+    /// Resume an externally sequenced stream after an eviction gap.
+    pub fn resume_after(&mut self, seq: u64) {
+        self.entries.clear();
+        self.latest_seq = seq;
+    }
+
     /// Configured maximum number of retained events.
     pub const fn capacity(&self) -> usize {
         self.capacity

@@ -303,7 +303,7 @@ impl SqlTableBackend for SqliteSqlBackend {
 /// Multi-replica-safe PostgreSQL [`SqlTableBackend`] using transactional row-level CAS
 /// and advisory-locked versioned schema migrations.
 pub struct PostgresSqlBackend {
-    database_url: String,
+    pub(crate) database_url: String,
     client: Mutex<postgres::Client>,
 }
 
@@ -368,12 +368,13 @@ impl PostgresSqlBackend {
             )
             .map_err(|e| StorageError::Io(format!("postgres record migration v1: {e}")))?;
         }
+        tx.batch_execute(crate::coordination::SCHEMA)?;
         tx.commit()
             .map_err(|e| StorageError::Io(format!("postgres commit migration: {e}")))?;
         Ok(())
     }
 
-    fn with_client<T>(
+    pub(crate) fn with_client<T>(
         &self,
         f: impl FnOnce(&mut postgres::Client) -> Result<T, StorageError>,
     ) -> Result<T, StorageError> {
@@ -403,6 +404,10 @@ impl PostgresSqlBackend {
 }
 
 impl SqlTableBackend for PostgresSqlBackend {
+    fn coordination(&self) -> Option<&dyn crate::coordination::Coordination> {
+        Some(self)
+    }
+
     fn upsert_row(&self, table: &str, pk: &str, payload_json: &str) -> Result<(), StorageError> {
         let table = validate_sql_table(table)?;
         self.with_client(|client| {

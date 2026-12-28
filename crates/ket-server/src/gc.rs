@@ -303,10 +303,8 @@ impl TenantManager {
         policy: RetentionQuotaPolicy,
     ) -> Result<OrgRecord, TenantError> {
         validate_identifier(org_id, "org")?;
-        let org_lock = self.org_lock_handle(org_id);
-        let _org_guard = org_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let org_lock = self.write_lock(org_id)?;
+        let _org_guard = org_lock.enter();
         let mut org = self
             .metadata
             .get_org(org_id)?
@@ -374,14 +372,10 @@ impl TenantManager {
         validate_identifier(org_id, "org")?;
         validate_identifier(repo_name, "repo")?;
         let ns = format!("{org_id}/{repo_name}");
-        let org_lock = self.org_lock_handle(org_id);
-        let _org_guard = org_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let repo_lock = self.repo_lock_handle(&ns);
-        let _repo_guard = repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let org_lock = self.write_lock(org_id)?;
+        let _org_guard = org_lock.enter();
+        let repo_lock = self.write_lock(&ns)?;
+        let _repo_guard = repo_lock.enter();
         let org = self
             .metadata
             .get_org(org_id)?
@@ -431,11 +425,20 @@ impl TenantManager {
         key: &str,
         bytes: &[u8],
     ) -> Result<bool, TenantError> {
+        self.store_upload(caller, &[(key.to_string(), bytes.len() as u64)], |ns, _| {
+            Ok(self.objects.put_object(ns, key, bytes)?)
+        })
+    }
+
+    pub(crate) fn store_upload(
+        &self,
+        caller: &TenantCaller,
+        entries: &[(String, u64)],
+        store: impl FnOnce(&str, &BTreeSet<String>) -> Result<bool, TenantError>,
+    ) -> Result<bool, TenantError> {
         let ns = format!("{}/{}", caller.org, caller.repo);
-        let repo_lock = self.repo_lock_handle(&ns);
-        let _repo_guard = repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let repo_lock = self.write_lock(&ns)?;
+        let _repo_guard = repo_lock.enter();
         let org = self
             .metadata
             .get_org(&caller.org)?
@@ -449,53 +452,50 @@ impl TenantManager {
             .merge_with_org(&org.retention_policy)
             .map_err(TenantError::Forbidden)?;
 
-        let already_exists = self.objects.has_object(&ns, key)?;
-        let incoming_len = bytes.len() as u64;
-
-        let mut measured_usage: Option<(u64, u64)> = None;
-        if !already_exists {
-            if let Some(quota) = effective.max_storage_bytes {
-                let objs = self.objects.list_objects_with_sizes(&ns, "")?;
-                let count = objs.len() as u64;
-                let used: u64 = objs.iter().map(|(_, s)| *s).sum();
-                if used.saturating_add(incoming_len) > quota {
-                    let msg = format!(
-                        "repository '{ns}' storage quota exceeded: used={used} bytes, incoming={incoming_len} bytes, maxStorageBytes={quota}"
-                    );
-                    self.record_security_denial_metric(
-                        "quota_exceeded",
-                        &caller.actor_id,
-                        &msg,
-                        Some(ns.clone()),
-                    );
-                    self.telemetry
-                        .record_storage_usage(&ns, used, count, Some(quota));
-                    return Err(TenantError::QuotaExceeded(msg));
-                }
-                measured_usage = Some((used.saturating_add(incoming_len), count.saturating_add(1)));
+        let objs = self.objects.list_objects_with_sizes(&ns, "")?;
+        let used = objs.iter().map(|(_, size)| *size).sum::<u64>();
+        let count = objs.len() as u64;
+        let present: BTreeSet<_> = objs.into_iter().map(|(key, _)| key).collect();
+        let missing: BTreeSet<_> = entries
+            .iter()
+            .filter(|(key, _)| !present.contains(key))
+            .map(|(key, _)| key.clone())
+            .collect();
+        let incoming_len = entries
+            .iter()
+            .filter(|(key, _)| missing.contains(key))
+            .map(|(_, size)| size)
+            .sum::<u64>();
+        if let Some(quota) = effective.max_storage_bytes {
+            if !missing.is_empty() && used.saturating_add(incoming_len) > quota {
+                let msg = format!("repository '{ns}' storage quota exceeded: used={used} bytes, incoming={incoming_len} bytes, maxStorageBytes={quota}");
+                self.record_security_denial_metric(
+                    "quota_exceeded",
+                    &caller.actor_id,
+                    &msg,
+                    Some(ns.clone()),
+                );
+                self.telemetry
+                    .record_storage_usage(&ns, used, count, Some(quota));
+                return Err(TenantError::QuotaExceeded(msg));
             }
         }
-
-        let created = self.objects.put_object(&ns, key, bytes)?;
-        let now = unix_now();
-        let lease_exp = now.saturating_add(effective.abandoned_upload_ttl_secs);
-        self.record_auto_upload_lease(&ns, key, lease_exp);
-
-        if let Some((used_after, count_after)) = measured_usage {
-            self.telemetry.record_storage_usage(
-                &ns,
-                used_after,
-                count_after,
-                effective.max_storage_bytes,
-            );
-        } else if created {
-            let objs = self.objects.list_objects_with_sizes(&ns, "")?;
-            let count = objs.len() as u64;
-            let used: u64 = objs.iter().map(|(_, s)| *s).sum();
-            self.telemetry
-                .record_storage_usage(&ns, used, count, effective.max_storage_bytes);
+        let lease_exp = unix_now().saturating_add(effective.abandoned_upload_ttl_secs);
+        if let Some(shared) = self.metadata.coordination() {
+            let keys: Vec<_> = entries.iter().map(|(key, _)| key.clone()).collect();
+            shared.pin(&ns, &keys, lease_exp)?;
+        } else {
+            for (key, _) in entries {
+                self.record_auto_upload_lease(&ns, key, lease_exp);
+            }
         }
-
+        let created = store(&ns, &missing)?;
+        self.telemetry.record_storage_usage(
+            &ns,
+            used.saturating_add(incoming_len),
+            count + missing.len() as u64,
+            effective.max_storage_bytes,
+        );
         Ok(created)
     }
 
@@ -506,10 +506,8 @@ impl TenantManager {
         req: AcquireUploadLeaseRequest,
     ) -> Result<AcquireUploadLeaseResponse, TenantError> {
         let ns = format!("{}/{}", caller.org, caller.repo);
-        let repo_lock = self.repo_lock_handle(&ns);
-        let _repo_guard = repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let repo_lock = self.write_lock(&ns)?;
+        let _repo_guard = repo_lock.enter();
         let org = self
             .metadata
             .get_org(&caller.org)?
@@ -579,10 +577,8 @@ impl TenantManager {
     ) -> Result<bool, TenantError> {
         validate_identifier(lease_id, "leaseId")?;
         let ns = format!("{}/{}", caller.org, caller.repo);
-        let repo_lock = self.repo_lock_handle(&ns);
-        let _repo_guard = repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let repo_lock = self.write_lock(&ns)?;
+        let _repo_guard = repo_lock.enter();
         let mut repo = self
             .metadata
             .get_repo(&caller.org, &caller.repo)?
@@ -613,10 +609,8 @@ impl TenantManager {
             validate_object_key(key, "object key")?;
         }
         let ns = format!("{org_id}/{repo_name}");
-        let repo_lock = self.repo_lock_handle(&ns);
-        let _repo_guard = repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let repo_lock = self.write_lock(&ns)?;
+        let _repo_guard = repo_lock.enter();
         let mut repo = self
             .metadata
             .get_repo(org_id, repo_name)?
@@ -643,10 +637,8 @@ impl TenantManager {
         now_unix: Option<u64>,
     ) -> Result<ServerRetiredProposal, TenantError> {
         let ns = format!("{}/{}", caller.org, caller.repo);
-        let repo_lock = self.repo_lock_handle(&ns);
-        let _repo_guard = repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let repo_lock = self.write_lock(&ns)?;
+        let _repo_guard = repo_lock.enter();
         let mut repo = self
             .metadata
             .get_repo(&caller.org, &caller.repo)?
@@ -708,10 +700,8 @@ impl TenantManager {
         let now = req.now_unix.unwrap_or_else(unix_now);
 
         let (shredded_record, keyring_destroyed) = {
-            let repo_lock = self.repo_lock_handle(&ns);
-            let _repo_guard = repo_lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let repo_lock = self.write_lock(&ns)?;
+            let _repo_guard = repo_lock.enter();
             let mut repo = self
                 .metadata
                 .get_repo(org_id, repo_name)?
@@ -814,10 +804,8 @@ impl TenantManager {
         let now_unix = req.now_unix.unwrap_or_else(unix_now);
         let actor = req.actor_id.clone().unwrap_or_else(|| "admin".to_string());
 
-        let repo_lock = self.repo_lock_handle(&ns);
-        let _repo_guard = repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let repo_lock = self.write_lock(&ns)?;
+        let _repo_guard = repo_lock.enter();
         let org = self
             .metadata
             .get_org(org_id)?
@@ -982,7 +970,11 @@ impl TenantManager {
             }
         }
 
-        let auto_leases_snapshot = self.snapshot_auto_upload_leases(&ns);
+        let auto_leases_snapshot = if let Some(shared) = self.metadata.coordination() {
+            shared.leases(&ns)?
+        } else {
+            self.snapshot_auto_upload_leases(&ns)
+        };
         let mut expired_auto_lease_keys = Vec::new();
         for (k, exp) in &auto_leases_snapshot {
             if *exp > now_unix {
