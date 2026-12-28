@@ -47,13 +47,14 @@ use ket_core::{
     apply_patch_set, format_info_flow_violations, hash_body, hash_contract,
     proposal_patch_ids_digest, validate_patch_info_flow, ActorType, Assumption,
     BilingualMigrationTracker, BilingualNode, CausalPatch, CounterexampleTrace, DataWitness,
-    EdgeKind, EnvironmentManager, EnvironmentState, FinalityController, FrontierId,
-    GitExportPolicy, GraphOp, InfoFlowContext, KetRepo, LandingAuthorization, LivePairState,
-    MetricsTracker, MigrationStatus, NarrativeEntry, NarrativeLedger, NodeId, NodeKind, PatchId,
-    PersistedEnvState, Principal, Proposal, ProposalApprovalRecord, ProposalEvent,
-    RedactionRegistry, SemanticGraph, SolveReport, VerificationResult, VerificationTimings,
-    Witness,
+    EdgeKind, EnvironmentDefinition, EnvironmentManager, EnvironmentState, EnvironmentUpdate,
+    FinalityController, FrontierId, GitExportPolicy, GraphOp, InfoFlowContext, KetRepo,
+    LandingAuthorization, LivePairState, MetricsTracker, MigrationStatus, NarrativeEntry,
+    NarrativeLedger, NodeId, NodeKind, PatchId, PersistedEnvState, Principal, Proposal,
+    ProposalApprovalRecord, ProposalEvent, RedactionRegistry, SecretScopeConfig, SemanticGraph,
+    SolveReport, VerificationResult, VerificationTier, VerificationTimings, Witness,
 };
+pub use ket_core::EnvironmentsConfig;
 use ket_crypto::persistence::{read_json_lines_with_bytes, WorkspaceLock};
 use ket_crypto::schema;
 use ket_crypto::{
@@ -123,6 +124,11 @@ impl McpProfile {
                     | "ket_withdraw"
                     | "ket_story"
                     | "ket_envs"
+                    | "ket_env_show"
+                    | "ket_env_create"
+                    | "ket_env_update"
+                    | "ket_env_set_default"
+                    | "ket_env_delete"
                     | "ket_proposal_create"
                     | "ket_proposal_combine"
                     | "ket_proposal_approve"
@@ -240,13 +246,6 @@ fn is_default_git_export_policy(policy: &GitExportPolicy) -> bool {
     *policy == GitExportPolicy::default()
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct EnvironmentsConfig {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_proposal_base: Option<String>,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistedKetConfig {
@@ -327,6 +326,10 @@ struct WorkspaceStateWire {
     #[serde(default)]
     excised_patch_ids: BTreeSet<PatchId>,
     #[serde(default)]
+    default_landing: Option<String>,
+    #[serde(default)]
+    default_proposal_base: Option<String>,
+    #[serde(default)]
     patch_counter: usize,
     #[serde(default)]
     log_entry_count: usize,
@@ -400,6 +403,10 @@ struct WorkspaceStateRef<'a> {
     proposals: &'a BTreeMap<String, Proposal>,
     patch_catalog: &'a BTreeMap<PatchId, CausalPatch>,
     excised_patch_ids: &'a BTreeSet<PatchId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default_landing: &'a Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default_proposal_base: &'a Option<String>,
     patch_counter: usize,
     log_entry_count: usize,
     log_tip: &'a Option<String>,
@@ -431,6 +438,8 @@ impl Serialize for WorkspaceState {
             proposals: &self.env.proposals,
             patch_catalog: &self.env.patch_catalog,
             excised_patch_ids: &self.env.excised_patch_ids,
+            default_landing: &self.env.default_landing,
+            default_proposal_base: &self.env.default_proposal_base,
             patch_counter: self.patch_counter,
             log_entry_count: self.log_entry_count,
             log_tip: &self.log_tip,
@@ -460,6 +469,8 @@ impl<'de> Deserialize<'de> for WorkspaceState {
                 proposals: wire.proposals,
                 patch_catalog: wire.patch_catalog,
                 excised_patch_ids: wire.excised_patch_ids,
+                default_landing: wire.default_landing,
+                default_proposal_base: wire.default_proposal_base,
             },
             patch_counter: wire.patch_counter,
             log_entry_count: wire.log_entry_count,
@@ -1785,11 +1796,11 @@ impl KetWorkspaceServer {
             unsafe_unsandboxed_witnesses: unsafe_unsandboxed_env_enabled(),
         };
 
-        if let Some(cfg) = parsed_config {
-            server.apply_persisted_config(cfg);
-        }
         if let Some(st) = parsed_state {
             server.apply_persisted_state(st)?;
+        }
+        if let Some(cfg) = parsed_config {
+            server.apply_persisted_config(cfg)?;
         }
 
         if let Some(cp) = latest_cp {
@@ -1922,6 +1933,16 @@ impl KetWorkspaceServer {
         format!("ket-ws-v1:{}", self.genesis_graph.merkle_root_hex())
     }
 
+    /// Resolve the default landing environment from `.ket/config.json`
+    /// (`environments.defaultLanding`), falling back to an ungated configured environment.
+    pub fn default_landing_env(&self) -> String {
+        self.envs.default_landing(
+            self.environments_config
+                .as_ref()
+                .and_then(|cfg| cfg.default_landing.as_deref()),
+        )
+    }
+
     /// Resolve the default base environment for new proposals from `.ket/config.json`
     /// (`environments.defaultProposalBase`), falling back to a configured environment.
     pub fn default_proposal_base(&self) -> String {
@@ -1930,6 +1951,45 @@ impl KetWorkspaceServer {
                 .as_ref()
                 .and_then(|cfg| cfg.default_proposal_base.as_deref()),
         )
+    }
+
+    /// Export the effective declarative [`EnvironmentsConfig`] for this workspace.
+    pub fn effective_environments_config(&self) -> EnvironmentsConfig {
+        self.envs.to_config()
+    }
+
+    /// Resolve the environment name bound to `scope_id`, if configured.
+    pub fn env_for_secret_scope(&self, scope_id: &str) -> Option<String> {
+        self.envs.env_for_secret_scope(scope_id)
+    }
+
+    fn environment_view_json(
+        &self,
+        env: &EnvironmentState,
+        default_landing: &str,
+        default_proposal_base: &str,
+    ) -> Value {
+        let mut val = serde_json::to_value(env).unwrap_or_else(|_| json!({}));
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("frontierLabel".to_string(), json!(env.frontier_label()));
+            obj.insert(
+                "resolvedSecretScope".to_string(),
+                json!(env.resolved_secret_scope()),
+            );
+            obj.insert(
+                "downstreamEnvs".to_string(),
+                json!(self.envs.downstream_environments(&env.name)),
+            );
+            obj.insert(
+                "isDefaultLanding".to_string(),
+                json!(env.name == default_landing),
+            );
+            obj.insert(
+                "isDefaultProposalBase".to_string(),
+                json!(env.name == default_proposal_base),
+            );
+        }
+        val
     }
 
     /// Configure outbound proposal webhook timeouts, retry attempts, and outbox backoff.
@@ -2149,7 +2209,8 @@ impl KetWorkspaceServer {
                 "security_rejected: actor encryption keypair is required to inject decrypted secrets"
                     .to_string()
             })?;
-            let env_name = target_env.unwrap_or("dev");
+            let default_env = self.default_landing_env();
+            let env_name = target_env.unwrap_or(default_env.as_str());
             injected_secrets = self.decrypt_env_secrets_for_policy(env_name, policy, kp)?;
             if injected_secrets.is_empty() {
                 let has_env_secrets = self.repo.graph.nodes.values().any(|n| {
@@ -2241,7 +2302,8 @@ impl KetWorkspaceServer {
             .as_str()
             .ok_or_else(|| "ket_check requires code".to_string())?
             .to_string();
-        let env = args["targetEnv"].as_str().unwrap_or("dev");
+        let default_env = self.default_landing_env();
+        let env = args["targetEnv"].as_str().unwrap_or(default_env.as_str());
         let lang = target_node_id
             .as_deref()
             .and_then(|id| self.repo.graph.get_node(id))
@@ -2472,7 +2534,8 @@ impl KetWorkspaceServer {
                             .map(|n| n.module.clone())
                     })?;
                 let code = args["code"].as_str().map(String::from)?;
-                let target_env = args["targetEnv"].as_str().unwrap_or("dev");
+                let default_env = self.default_landing_env();
+                let target_env = args["targetEnv"].as_str().unwrap_or(default_env.as_str());
                 if !self.envs.environments.contains_key(target_env) {
                     return None;
                 }
@@ -2768,19 +2831,20 @@ impl KetWorkspaceServer {
                     co_signed: false,
                     authorization: None,
                 };
+                let default_env = self.default_landing_env();
                 if self.validate_patch_paths(&synth_patch).is_err()
                     || self.validate_causal_parents(&synth_patch).is_err()
                     || self
                         .bind_landing_authorization(
                             &policy,
                             &mut synth_patch,
-                            "dev",
+                            &default_env,
                             "immediate",
                             args,
                             false,
                         )
                         .is_err()
-                    || policy.authorize(self, &synth_patch, "dev") != AuthDecision::Allowed
+                    || policy.authorize(self, &synth_patch, &default_env) != AuthDecision::Allowed
                     || !verify_patch_signature(&synth_patch, &key)
                 {
                     return None;
@@ -2788,7 +2852,7 @@ impl KetWorkspaceServer {
                 let extra_cert = policy
                     .cert
                     .clone()
-                    .map(|c| (synth_id, c, "dev".to_string()));
+                    .map(|c| (synth_id, c, default_env));
                 let mut speculative_repo = self.clone_speculative_repo_without_stale_pending();
                 speculative_repo.submit_patch(synth_patch);
                 Some(SpeculativeSolveJob {
@@ -2834,12 +2898,17 @@ impl KetWorkspaceServer {
             return None;
         }
         expected.signature.clone_from(&patch.signature);
+        let default_env = self.default_landing_env();
+        let patch_env = patch
+            .authorization
+            .as_ref()
+            .map_or(default_env.as_str(), |a| a.target_env.as_str());
         if expected != *patch
             || self.validate_patch_paths(patch).is_err()
             || self.validate_causal_parents(patch).is_err()
             || self.verify_lens_effect_edges(patch).is_err()
             || self.check_pending_authorization(patch).is_err()
-            || eff.authorize(self, patch, "dev") != AuthDecision::Allowed
+            || eff.authorize(self, patch, patch_env) != AuthDecision::Allowed
         {
             return None;
         }
@@ -3079,8 +3148,20 @@ impl KetWorkspaceServer {
                 }
             }
         }
-        let secret_witnesses =
-            ket_lang::evaluate_secret_and_env_witnesses(&candidate_graph, target_env);
+        let secret_witnesses = if let Some(env_name) = target_env {
+            let env_state = self.envs.environments.get(env_name);
+            let resolved_scope = env_state.and_then(EnvironmentState::resolved_secret_scope);
+            let secret_scope_disabled = env_state.is_some_and(|e| e.secret_scope.is_disabled());
+            let ctx = ket_lang::EnvSecretCheckContext {
+                target_env: Some(env_name),
+                enforce_referenced_secrets: true,
+                secret_scope: resolved_scope.as_deref(),
+                secret_scope_disabled,
+            };
+            ket_lang::evaluate_secret_and_env_witnesses_with_context(&candidate_graph, &ctx)
+        } else {
+            ket_lang::evaluate_secret_and_env_witnesses(&candidate_graph, None)
+        };
         for w in secret_witnesses {
             if !w.passed {
                 result.ok = false;
@@ -3549,7 +3630,7 @@ impl KetWorkspaceServer {
             version: 1,
             patch_digest_sha512: patch_digest_sha512(&patch)?,
             workspace_id: self.workspace_id(),
-            target_env: "dev".to_string(),
+            target_env: self.default_landing_env(),
             solve_mode: "immediate".to_string(),
             cosigner_id: None,
             cosignature: None,
@@ -3817,7 +3898,12 @@ impl KetWorkspaceServer {
         }
         self.verify_lens_effect_edges(&patch)?;
         self.check_pending_authorization(&patch)?;
-        let decision = eff.authorize(self, &patch, "dev");
+        let default_env = self.default_landing_env();
+        let target_env = patch
+            .authorization
+            .as_ref()
+            .map_or_else(|| default_env.clone(), |a| a.target_env.clone());
+        let decision = eff.authorize(self, &patch, &target_env);
         if decision != AuthDecision::Allowed {
             self.metrics.record("security_rejected", None, &patch_id);
             return Err(format!("Security policy rejected lens patch: {decision:?}"));
@@ -3826,7 +3912,8 @@ impl KetWorkspaceServer {
         self.patch_counter += 1;
         self.envs.record_patch(patch.clone());
         self.repo.submit_patch(patch);
-        let (report, _) = self.solve_and_commit_repo("dev", Some(patch_id.as_str()), Some("dev"))?;
+        let (report, _) =
+            self.solve_and_commit_repo(&default_env, Some(patch_id.as_str()), Some(&target_env))?;
         let landed = report.advanced_patch_ids.contains(&patch_id);
         if landed {
             return Ok(Some(patch_id));
@@ -3969,7 +4056,21 @@ impl KetWorkspaceServer {
         require_approval: bool,
     ) -> Result<EnvironmentState, String> {
         self.mutate(false, |ws| {
-            ws.envs.set_require_approval(env_name, require_approval)
+            if let Some(ref cfg) = ws.environments_config {
+                if let Some(ref dl) = cfg.default_landing {
+                    if ws.envs.environments.contains_key(dl) {
+                        ws.envs.default_landing = Some(dl.clone());
+                    }
+                }
+                if let Some(ref dpb) = cfg.default_proposal_base {
+                    if ws.envs.environments.contains_key(dpb) {
+                        ws.envs.default_proposal_base = Some(dpb.clone());
+                    }
+                }
+            }
+            let updated = ws.envs.set_require_approval(env_name, require_approval)?;
+            ws.environments_config = Some(ws.envs.to_config());
+            Ok(updated)
         })
     }
 
@@ -4920,7 +5021,7 @@ impl KetWorkspaceServer {
         Ok(())
     }
 
-    fn apply_persisted_config(&mut self, cfg: PersistedKetConfig) {
+    fn apply_persisted_config(&mut self, cfg: PersistedKetConfig) -> Result<(), String> {
         self.key_id = cfg.key_id;
         self.persisted_actors.replace(cfg.public_keys.keys().cloned().collect());
         self.access = cfg.access;
@@ -4957,10 +5058,14 @@ impl KetWorkspaceServer {
             .webhook_urls
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = cfg.webhook_urls;
+        if let Some(ref env_cfg) = cfg.environments {
+            self.envs.apply_config(env_cfg)?;
+        }
         self.environments_config = cfg.environments;
         self.tests = cfg.tests;
         self.external_plugins = cfg.external_plugins;
         self.git_export_policy = cfg.git_export;
+        Ok(())
     }
 
     fn apply_persisted_state(&mut self, st: WorkspaceState) -> Result<(), String> {
@@ -5023,15 +5128,15 @@ impl KetWorkspaceServer {
         patch: CausalPatch,
     ) -> Result<ket_core::SolveReport, String> {
         let patch_id = patch.id.clone();
+        let default_env = self.default_landing_env();
         let target_env = patch
             .authorization
             .as_ref()
-            .map_or("dev", |a| a.target_env.as_str())
-            .to_string();
+            .map_or_else(|| default_env.clone(), |a| a.target_env.clone());
         self.envs.record_patch(patch.clone());
         self.repo.submit_patch(patch);
         let (report, _quarantined) =
-            self.solve_and_commit_repo("dev", Some(patch_id.as_str()), Some(target_env.as_str()))?;
+            self.solve_and_commit_repo(&default_env, Some(patch_id.as_str()), Some(target_env.as_str()))?;
         Ok(report)
     }
 
@@ -5479,6 +5584,10 @@ impl KetWorkspaceServer {
                     | "ket_pin_counterexample"
                     | "ket_solve"
                     | "ket_withdraw"
+                    | "ket_env_create"
+                    | "ket_env_update"
+                    | "ket_env_set_default"
+                    | "ket_env_delete"
                     | "ket_proposal_create"
                     | "ket_proposal_combine"
                     | "ket_proposal_approve"
@@ -5510,6 +5619,7 @@ impl KetWorkspaceServer {
             | "ket_diff"
             | "ket_story"
             | "ket_envs"
+            | "ket_env_show"
             | "ket_metrics"
             | "ket_list_nodes"
             | "ket_migration_status" => {
@@ -5903,7 +6013,8 @@ impl KetWorkspaceServer {
                         "Unsupported solveMode '{solve_mode}': expected 'immediate' or 'queue'"
                     ));
                 }
-                let target_env = args["targetEnv"].as_str().unwrap_or("dev");
+                let default_env = self.default_landing_env();
+                let target_env = args["targetEnv"].as_str().unwrap_or(default_env.as_str());
                 let prepare_only = args["prepareOnly"].as_bool() == Some(true);
 
                 let lang = target_node_id
@@ -6083,6 +6194,7 @@ impl KetWorkspaceServer {
                             "tips": self.repo.tip_patch_ids_at(&patch.base_frontier),
                             "reads": patch.read_deps,
                             "workspaceId": workspace_id,
+                            "targetEnv": target_env,
                             "authorization": auth,
                         }));
                     }
@@ -6090,6 +6202,7 @@ impl KetWorkspaceServer {
                         "ok": true,
                         "unsignedPatch": patch,
                         "workspaceId": workspace_id,
+                        "targetEnv": target_env,
                         "authorization": auth,
                     }));
                 }
@@ -6125,7 +6238,7 @@ impl KetWorkspaceServer {
 
                 self.repo.submit_patch(patch);
                 let (report, quarantined) = self.solve_and_commit_repo(
-                    "dev",
+                    &default_env,
                     Some(patch_id.as_str()),
                     Some(target_env),
                 )?;
@@ -6183,7 +6296,8 @@ impl KetWorkspaceServer {
                 } {
                     return Ok(prep);
                 }
-                let (report, quarantined) = self.solve_and_commit_repo("dev", None, None)?;
+                let default_env = self.default_landing_env();
+                let (report, quarantined) = self.solve_and_commit_repo(&default_env, None, None)?;
                 Ok(json!({
                     "ok": true,
                     "report": report,
@@ -6318,10 +6432,11 @@ impl KetWorkspaceServer {
                 };
                 self.validate_patch_paths(&synth_patch)?;
                 self.validate_causal_parents(&synth_patch)?;
+                let default_env = self.default_landing_env();
                 let (auth, cosigner_grant) = match self.bind_landing_authorization(
                     &policy,
                     &mut synth_patch,
-                    "dev",
+                    &default_env,
                     "immediate",
                     args,
                     prepare_only,
@@ -6329,7 +6444,7 @@ impl KetWorkspaceServer {
                     Ok(res) => res,
                     Err(reason) => return Ok(self.reject(synth_actor, &reason)),
                 };
-                let decision = policy.authorize(self, &synth_patch, "dev");
+                let decision = policy.authorize(self, &synth_patch, &default_env);
                 if decision != AuthDecision::Allowed {
                     let mut rejection = self.reject(synth_actor, "policy_denied");
                     rejection["decision"] = json!(decision);
@@ -6358,6 +6473,7 @@ impl KetWorkspaceServer {
                             "baseFrontier": frontier,
                             "superposition": sup,
                             "workspaceId": workspace_id,
+                            "targetEnv": default_env,
                             "authorization": auth,
                         }));
                     }
@@ -6365,6 +6481,7 @@ impl KetWorkspaceServer {
                         "ok": true,
                         "unsignedPatch": synth_patch,
                         "workspaceId": workspace_id,
+                        "targetEnv": default_env,
                         "authorization": auth,
                     }));
                 }
@@ -6384,10 +6501,13 @@ impl KetWorkspaceServer {
                         self.pending_cosigner_certs.insert(synth_id.clone(), cert);
                     }
                 }
-                policy.record_cert(self, &synth_id, "dev");
+                policy.record_cert(self, &synth_id, &default_env);
                 self.repo.submit_patch(synth_patch);
-                let (report, quarantined) =
-                    self.solve_and_commit_repo("dev", Some(synth_id.as_str()), Some("dev"))?;
+                let (report, quarantined) = self.solve_and_commit_repo(
+                    &default_env,
+                    Some(synth_id.as_str()),
+                    Some(&default_env),
+                )?;
                 let ok = report.advanced_patch_ids.contains(&synth_id);
                 if ok {
                     self.metrics.record("superposition_resolved", None, &synth_id);
@@ -6533,12 +6653,379 @@ impl KetWorkspaceServer {
                     "filtered": filtered,
                 }))
             }
-            "ket_envs" => Ok(json!({
-                "ok": true,
-                "environments": self.envs.environments.values().collect::<Vec<_>>(),
-                "proposals": self.envs.proposals.values().collect::<Vec<_>>(),
-                "emittedEvents": self.envs.emitted_events,
-            })),
+            "ket_envs" => {
+                let default_landing = self.default_landing_env();
+                let default_proposal_base = self.default_proposal_base();
+                let environments: Vec<Value> = self
+                    .envs
+                    .environments
+                    .values()
+                    .map(|env| self.environment_view_json(env, &default_landing, &default_proposal_base))
+                    .collect();
+                Ok(json!({
+                    "ok": true,
+                    "defaultLanding": default_landing,
+                    "defaultProposalBase": default_proposal_base,
+                    "environments": environments,
+                    "proposals": self.envs.proposals.values().collect::<Vec<_>>(),
+                    "emittedEvents": self.envs.emitted_events,
+                }))
+            }
+            "ket_env_show" => {
+                let name = args["name"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("name required for ket_env_show")?;
+                let env = self
+                    .envs
+                    .environments
+                    .get(name)
+                    .ok_or_else(|| format!("Unknown environment: {name}"))?;
+                let default_landing = self.default_landing_env();
+                let default_proposal_base = self.default_proposal_base();
+                let proposals: Vec<&Proposal> = self
+                    .envs
+                    .proposals
+                    .values()
+                    .filter(|p| {
+                        p.base_env == name || p.approvals.iter().any(|rec| rec.target_env == name)
+                    })
+                    .collect();
+                Ok(json!({
+                    "ok": true,
+                    "environment": self.environment_view_json(env, &default_landing, &default_proposal_base),
+                    "proposals": proposals,
+                }))
+            }
+            "ket_env_create" => {
+                let name = args["name"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("name required for ket_env_create")?;
+                let Some(actor) = args["actorId"]
+                    .as_str()
+                    .or_else(|| args["requesterId"].as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                else {
+                    return Ok(self.reject("", "actorId is required for ket_env_create"));
+                };
+                let (kp, eff) = match self.actor_credentials(&actor, args) {
+                    Ok(ok) => ok,
+                    Err(rej) => return Ok(rej),
+                };
+                if !eff.policy.can_manage_policy {
+                    return Ok(self.reject(
+                        &actor,
+                        &format!("Principal {actor} lacks policy management capability (canManagePolicy)"),
+                    ));
+                }
+                let from_env = args["fromEnv"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                let promote_from: Vec<String> = match args.get("promoteFrom") {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(Value::Array(arr)) => arr
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from))
+                        .collect(),
+                    Some(_) => return Err("promoteFrom must be an array of environment names".into()),
+                };
+                let require_approval = args["requireApproval"].as_bool().unwrap_or(false);
+                let min_verification_tier = match args["minVerificationTier"].as_str() {
+                    Some(raw) => VerificationTier::parse(raw)?,
+                    None => VerificationTier::None,
+                };
+                let secret_scope = match args.get("secretScope") {
+                    None => SecretScopeConfig::Default,
+                    Some(Value::Null) => SecretScopeConfig::Disabled,
+                    Some(Value::String(raw)) => SecretScopeConfig::parse_cli(raw)?,
+                    Some(_) => return Err("secretScope must be a scope string or null".into()),
+                };
+                let protected = args["protected"].as_bool().unwrap_or(false);
+                let init_secret_scope = args["initSecretScope"].as_bool().unwrap_or(false);
+                let def = EnvironmentDefinition {
+                    promote_from,
+                    require_approval,
+                    min_verification_tier,
+                    secret_scope,
+                    protected,
+                };
+                let target = json!({
+                    "name": name,
+                    "fromEnv": from_env,
+                    "definition": def,
+                    "initSecretScope": init_secret_scope,
+                });
+                let sig = args["signature"]
+                    .as_str()
+                    .or_else(|| args["clientSignature"].as_str());
+                if let Some(prep) = match self.prepare_or_verify_rpc_action(
+                    "ket_env_create",
+                    &actor,
+                    &kp,
+                    &target,
+                    args,
+                    sig,
+                ) {
+                    Ok(v) => v,
+                    Err(rej) => return Ok(rej),
+                } {
+                    return Ok(prep);
+                }
+                self.remember_signer(&kp);
+                let created = self.envs.create_environment(name, from_env.as_deref(), def)?;
+                self.environments_config = Some(self.envs.to_config());
+                let scope_initialized = if let Some(ref scope_id) = created.resolved_secret_scope() {
+                    self.maybe_init_env_secret_scope(scope_id, &actor, init_secret_scope)?
+                } else {
+                    false
+                };
+                self.metrics
+                    .record("env_created", None, format!("{name}:{actor}"));
+                let default_landing = self.default_landing_env();
+                let default_proposal_base = self.default_proposal_base();
+                Ok(json!({
+                    "ok": true,
+                    "environment": self.environment_view_json(&created, &default_landing, &default_proposal_base),
+                    "secretScopeInitialized": scope_initialized,
+                    "defaultLanding": default_landing,
+                    "defaultProposalBase": default_proposal_base,
+                }))
+            }
+            "ket_env_update" => {
+                let name = args["name"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("name required for ket_env_update")?;
+                let Some(actor) = args["actorId"]
+                    .as_str()
+                    .or_else(|| args["requesterId"].as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                else {
+                    return Ok(self.reject("", "actorId is required for ket_env_update"));
+                };
+                let (kp, eff) = match self.actor_credentials(&actor, args) {
+                    Ok(ok) => ok,
+                    Err(rej) => return Ok(rej),
+                };
+                if !eff.policy.can_manage_policy {
+                    return Ok(self.reject(
+                        &actor,
+                        &format!("Principal {actor} lacks policy management capability (canManagePolicy)"),
+                    ));
+                }
+                let require_approval = args.get("requireApproval").and_then(Value::as_bool);
+                let promote_from = match args.get("promoteFrom") {
+                    None => None,
+                    Some(Value::Null) => Some(Vec::new()),
+                    Some(Value::Array(arr)) => Some(
+                        arr.iter()
+                            .filter_map(|v| {
+                                v.as_str()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(String::from)
+                            })
+                            .collect(),
+                    ),
+                    Some(_) => return Err("promoteFrom must be an array of environment names".into()),
+                };
+                let min_verification_tier = match args.get("minVerificationTier") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(raw)) => Some(VerificationTier::parse(raw)?),
+                    Some(_) => return Err("minVerificationTier must be a string".into()),
+                };
+                let secret_scope = match args.get("secretScope") {
+                    None => None,
+                    Some(Value::Null) => Some(SecretScopeConfig::Disabled),
+                    Some(Value::String(raw)) => Some(SecretScopeConfig::parse_cli(raw)?),
+                    Some(_) => return Err("secretScope must be a scope string or null".into()),
+                };
+                let protected = args.get("protected").and_then(Value::as_bool);
+                let target = json!({
+                    "name": name,
+                    "requireApproval": require_approval,
+                    "promoteFrom": promote_from,
+                    "minVerificationTier": min_verification_tier.map(|t| t.as_str()),
+                    "secretScope": secret_scope.as_ref().map(|s| match s {
+                        SecretScopeConfig::Default => Value::String("default".into()),
+                        SecretScopeConfig::Disabled => Value::Null,
+                        SecretScopeConfig::Custom(v) => Value::String(v.clone()),
+                    }),
+                    "protected": protected,
+                });
+                let sig = args["signature"]
+                    .as_str()
+                    .or_else(|| args["clientSignature"].as_str());
+                if let Some(prep) = match self.prepare_or_verify_rpc_action(
+                    "ket_env_update",
+                    &actor,
+                    &kp,
+                    &target,
+                    args,
+                    sig,
+                ) {
+                    Ok(v) => v,
+                    Err(rej) => return Ok(rej),
+                } {
+                    return Ok(prep);
+                }
+                self.remember_signer(&kp);
+                let updated = self.envs.update_environment(
+                    name,
+                    EnvironmentUpdate {
+                        require_approval,
+                        promote_from,
+                        min_verification_tier,
+                        secret_scope,
+                        protected,
+                    },
+                )?;
+                self.environments_config = Some(self.envs.to_config());
+                self.metrics
+                    .record("env_updated", None, format!("{name}:{actor}"));
+                let default_landing = self.default_landing_env();
+                let default_proposal_base = self.default_proposal_base();
+                Ok(json!({
+                    "ok": true,
+                    "environment": self.environment_view_json(&updated, &default_landing, &default_proposal_base),
+                }))
+            }
+            "ket_env_set_default" => {
+                let default_landing = args["defaultLanding"]
+                    .as_str()
+                    .or_else(|| args["name"].as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                let default_proposal_base = args["defaultProposalBase"]
+                    .as_str()
+                    .or_else(|| args["proposalBase"].as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                if default_landing.is_none() && default_proposal_base.is_none() {
+                    return Err("ket_env_set_default requires defaultLanding and/or defaultProposalBase".into());
+                }
+                let Some(actor) = args["actorId"]
+                    .as_str()
+                    .or_else(|| args["requesterId"].as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                else {
+                    return Ok(self.reject("", "actorId is required for ket_env_set_default"));
+                };
+                let (kp, eff) = match self.actor_credentials(&actor, args) {
+                    Ok(ok) => ok,
+                    Err(rej) => return Ok(rej),
+                };
+                if !eff.policy.can_manage_policy {
+                    return Ok(self.reject(
+                        &actor,
+                        &format!("Principal {actor} lacks policy management capability (canManagePolicy)"),
+                    ));
+                }
+                let target = json!({
+                    "defaultLanding": default_landing,
+                    "defaultProposalBase": default_proposal_base,
+                });
+                let sig = args["signature"]
+                    .as_str()
+                    .or_else(|| args["clientSignature"].as_str());
+                if let Some(prep) = match self.prepare_or_verify_rpc_action(
+                    "ket_env_set_default",
+                    &actor,
+                    &kp,
+                    &target,
+                    args,
+                    sig,
+                ) {
+                    Ok(v) => v,
+                    Err(rej) => return Ok(rej),
+                } {
+                    return Ok(prep);
+                }
+                self.remember_signer(&kp);
+                let (dl, dpb) = self.envs.set_defaults(
+                    default_landing.as_deref(),
+                    default_proposal_base.as_deref(),
+                )?;
+                self.environments_config = Some(self.envs.to_config());
+                self.metrics.record(
+                    "env_defaults_updated",
+                    None,
+                    format!("{dl}/{dpb}:{actor}"),
+                );
+                Ok(json!({
+                    "ok": true,
+                    "defaultLanding": dl,
+                    "defaultProposalBase": dpb,
+                }))
+            }
+            "ket_env_delete" => {
+                let name = args["name"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("name required for ket_env_delete")?;
+                let Some(actor) = args["actorId"]
+                    .as_str()
+                    .or_else(|| args["requesterId"].as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                else {
+                    return Ok(self.reject("", "actorId is required for ket_env_delete"));
+                };
+                let (kp, eff) = match self.actor_credentials(&actor, args) {
+                    Ok(ok) => ok,
+                    Err(rej) => return Ok(rej),
+                };
+                if !eff.policy.can_manage_policy {
+                    return Ok(self.reject(
+                        &actor,
+                        &format!("Principal {actor} lacks policy management capability (canManagePolicy)"),
+                    ));
+                }
+                let target = json!({ "name": name });
+                let sig = args["signature"]
+                    .as_str()
+                    .or_else(|| args["clientSignature"].as_str());
+                if let Some(prep) = match self.prepare_or_verify_rpc_action(
+                    "ket_env_delete",
+                    &actor,
+                    &kp,
+                    &target,
+                    args,
+                    sig,
+                ) {
+                    Ok(v) => v,
+                    Err(rej) => return Ok(rej),
+                } {
+                    return Ok(prep);
+                }
+                self.remember_signer(&kp);
+                let removed = self.envs.delete_environment(name)?;
+                self.environments_config = Some(self.envs.to_config());
+                self.metrics
+                    .record("env_deleted", None, format!("{name}:{actor}"));
+                Ok(json!({
+                    "ok": true,
+                    "deleted": removed.name,
+                    "defaultLanding": self.default_landing_env(),
+                    "defaultProposalBase": self.default_proposal_base(),
+                }))
+            }
             "ket_proposal_create" => {
                 let slug = args["slug"]
                     .as_str()
@@ -7008,7 +7495,10 @@ impl KetWorkspaceServer {
                         ));
                     }
                 }
-                let from_env = args["fromEnv"].as_str().unwrap_or("dev");
+                let default_from_env = self.default_landing_env();
+                let from_env = args["fromEnv"]
+                    .as_str()
+                    .unwrap_or(default_from_env.as_str());
                 if !self.envs.environments.contains_key(&to_env) {
                     return Err(format!("Unknown target environment: {to_env}"));
                 }
@@ -7562,7 +8052,8 @@ impl KetWorkspaceServer {
                 false
             };
 
-        let target_env = args["targetEnv"].as_str().unwrap_or("dev");
+        let default_env = self.default_landing_env();
+        let target_env = args["targetEnv"].as_str().unwrap_or(default_env.as_str());
         if !self.envs.environments.contains_key(target_env) {
             return Err(format!("Unknown environment: {target_env}"));
         }
@@ -8639,11 +9130,12 @@ impl KetWorkspaceServer {
                     payload.approver_id
                 )
             })?;
+            let default_proposal_base = ws.default_proposal_base();
             let approver_authorized = approver_policy.can_manage_policy
-                || allows_pattern(&approver_policy.can_approve_envs, "prod");
+                || allows_pattern(&approver_policy.can_approve_envs, &default_proposal_base);
             if !approver_authorized {
                 return Err(format!(
-                    "Recovery approver '{}' lacks policy management or prod approval capability",
+                    "Recovery approver '{}' lacks policy management or defaultProposalBase ('{default_proposal_base}') approval capability",
                     payload.approver_id
                 ));
             }
@@ -8723,6 +9215,29 @@ pub fn init_ket_workspace_with_mode(
     key_home: Option<&Path>,
     mode: &InitKeyMode,
 ) -> Result<(PathBuf, PathBuf, ActorKeyPair), String> {
+    init_ket_workspace_with_options(store_root, actor_id, key_home, mode, None)
+}
+
+/// Initialize a `.ket/` workspace with an optional declarative [`EnvironmentsConfig`].
+///
+/// When `environments` is `None`, seeds [`EnvironmentsConfig::standard_init_template`].
+pub fn init_ket_workspace_with_options(
+    store_root: &Path,
+    actor_id: Option<&str>,
+    key_home: Option<&Path>,
+    mode: &InitKeyMode,
+    environments: Option<EnvironmentsConfig>,
+) -> Result<(PathBuf, PathBuf, ActorKeyPair), String> {
+    let env_cfg = match environments {
+        Some(cfg) => {
+            cfg.validate()?;
+            if cfg.definitions.is_empty() {
+                return Err("environments.definitions must define at least one environment".into());
+            }
+            cfg
+        }
+        None => EnvironmentsConfig::standard_init_template(),
+    };
     let ket_dir = store_root.join(".ket");
     let _lock = WorkspaceLock::acquire(&ket_dir)?;
     Transaction::recover_with_key_home(store_root, key_home)?;
@@ -8753,7 +9268,7 @@ pub fn init_ket_workspace_with_mode(
         signed_crls: Vec::new(),
         release_trust_roots: Vec::new(),
         webhook_urls: vec![],
-        environments: None,
+        environments: Some(env_cfg),
         tests: TestPolicy::default(),
         key_id,
         policy_model_version: 1,

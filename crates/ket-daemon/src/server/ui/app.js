@@ -265,8 +265,41 @@
     renderActors();
   }
 
+  function defaultProposalBase() {
+    const envs = (state.envs && state.envs.environments) || [];
+    return (
+      (state.envs && state.envs.defaultProposalBase) ||
+      (envs.find((e) => e.requireApproval) || envs[envs.length - 1] || {}).name ||
+      ""
+    );
+  }
+
+  function defaultLandingEnv() {
+    const envs = (state.envs && state.envs.environments) || [];
+    return (
+      (state.envs && state.envs.defaultLanding) ||
+      (envs.find((e) => !e.requireApproval) || envs[0] || {}).name ||
+      ""
+    );
+  }
+
+  function syncEnvSelect(selectEl, envs, preferred) {
+    if (!selectEl) return;
+    const prev = selectEl.value;
+    selectEl.innerHTML = envs
+      .map((e) => '<option value="' + escapeHtml(e.name) + '">' + escapeHtml(e.name) + "</option>")
+      .join("");
+    if (prev && envs.some((e) => e.name === prev)) {
+      selectEl.value = prev;
+    } else if (preferred && envs.some((e) => e.name === preferred)) {
+      selectEl.value = preferred;
+    }
+  }
+
   function renderEnvironments() {
     const envs = (state.envs && state.envs.environments) || [];
+    syncEnvSelect($("apr-env"), envs, defaultProposalBase());
+    syncEnvSelect($("cos-env"), envs, defaultLandingEnv());
     const el = $("envs-list");
     if (!envs.length) {
       el.innerHTML = '<p class="hint">No environments configured.</p>';
@@ -274,14 +307,17 @@
     }
     el.innerHTML = envs
       .map((e) => {
-        const label = e.name + "@F" + (e.frontierIndex != null ? e.frontierIndex : (e.patchIds || []).length);
+        const label = e.frontierLabel || (e.name + "@F" + (e.frontierIndex != null ? e.frontierIndex : (e.patchIds || []).length));
         const gate = e.requireApproval
           ? '<span class="pill pill-warn">Approval Gate</span>'
           : '<span class="pill pill-ok">Direct</span>';
+        const upstreams = (e.promoteFrom || []).length
+          ? " &bull; From: " + escapeHtml(e.promoteFrom.join(", "))
+          : "";
         return (
           '<div class="env-card">' +
           '<div class="env-name">' + escapeHtml(label) + "</div>" +
-          '<div class="env-meta">Patches: ' + ((e.patchIds || []).length) + "</div>" +
+          '<div class="env-meta">Patches: ' + ((e.patchIds || []).length) + upstreams + "</div>" +
           '<div class="env-gate">' + gate + "</div>" +
           "</div>"
         );
@@ -307,7 +343,7 @@
             ? "Approved by: " + escapeHtml(p.approvedBy.join(", "))
             : "Awaiting independent approval";
         const propAuthors = (p.authors && p.authors.length ? p.authors : [p.author]).join(", ");
-        const targetEnv = p.baseEnv || "prod";
+        const targetEnv = p.baseEnv || defaultProposalBase();
         return (
           '<div class="proposal-item">' +
           "<div>" +
@@ -330,7 +366,7 @@
       btn.addEventListener("click", () => {
         $("apr-slug").value = btn.getAttribute("data-approve-slug");
         $("apr-kind").value = "proposal_approve";
-        $("apr-env").value = btn.getAttribute("data-target-env") || "prod";
+        $("apr-env").value = btn.getAttribute("data-target-env") || defaultProposalBase();
         activateTab("approvals");
       });
     });
@@ -338,7 +374,7 @@
       btn.addEventListener("click", () => {
         $("apr-slug").value = btn.getAttribute("data-promote-slug");
         $("apr-kind").value = "promote_proposal";
-        $("apr-env").value = btn.getAttribute("data-target-env") || "prod";
+        $("apr-env").value = btn.getAttribute("data-target-env") || defaultProposalBase();
         activateTab("approvals");
       });
     });

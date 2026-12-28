@@ -132,7 +132,9 @@ pub(super) fn run(command: Command) -> Result<(), String> {
         Command::Checkout { frontier, out } => history::checkout(&ws, &frontier, out.as_deref()),
         Command::Revert { patch } => history::revert(&mut ws, &patch),
         Command::Resolve(args) => resolve::run(&mut ws, &args),
-        Command::Env { action } => env::run(&mut ws, action.unwrap_or(env::Action::List)),
+        Command::Env { action } => {
+            env::run(&mut ws, action.unwrap_or(env::Action::List { json: false }))
+        }
         Command::Promote(args) => env::run(&mut ws, env::Action::Promote(args)),
         Command::Proposal { action } => env::run(&mut ws, env::Action::Proposal { action }),
         Command::Excise {

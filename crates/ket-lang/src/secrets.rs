@@ -640,12 +640,39 @@ pub fn link_env_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkResult {
     }
 }
 
+/// Declarative environment secret-scope context for [`validate_env_contracts_with_context`].
+#[derive(Debug, Clone, Default)]
+pub struct EnvSecretCheckContext<'a> {
+    pub target_env: Option<&'a str>,
+    pub enforce_referenced_secrets: bool,
+    pub secret_scope: Option<&'a str>,
+    pub secret_scope_disabled: bool,
+}
+
 /// Validate live code <-> `.env` contracts across `graph`, optionally enforcing target-environment
-/// encrypted values for promotions to `staging`/`prod`.
+/// encrypted values for `target_env`.
 pub fn validate_env_contracts(
     graph: &SemanticGraph,
     target_env: Option<&str>,
 ) -> Vec<EnvContractViolation> {
+    validate_env_contracts_with_context(
+        graph,
+        &EnvSecretCheckContext {
+            target_env,
+            enforce_referenced_secrets: false,
+            secret_scope: None,
+            secret_scope_disabled: false,
+        },
+    )
+}
+
+/// Validate live code <-> `.env` contracts across `graph` using explicit environment topology
+/// and `secretScope` context.
+pub fn validate_env_contracts_with_context(
+    graph: &SemanticGraph,
+    ctx: &EnvSecretCheckContext<'_>,
+) -> Vec<EnvContractViolation> {
+    let target_env = ctx.target_env;
     let mut violations = Vec::new();
     let (declared, _) = collect_declared_env_contracts(graph);
 
@@ -728,32 +755,35 @@ pub fn validate_env_contracts(
     }
 
     if let Some(env_name) = target_env {
-        let is_promoted_env = matches!(env_name, "staging" | "prod");
-        for decl in declared.values() {
-            if !decl.is_secret_node {
-                continue;
-            }
-            let explicitly_required = decl.required_envs.iter().any(|e| e == env_name);
-            let implicitly_required = is_promoted_env
-                && decl.value_kind == SecretValueKind::Secret
-                && (decl.required_envs.is_empty() || referenced_keys.contains(&decl.key_name));
-            if !explicitly_required && !implicitly_required {
-                continue;
-            }
-            let has_encrypted = decl.encrypted_envs.contains(env_name);
-            let has_non_secret_default =
-                decl.value_kind != SecretValueKind::Secret && decl.default_value.is_some();
-            if !has_encrypted && !has_non_secret_default {
-                violations.push(EnvContractViolation {
-                    kind: EnvContractViolationKind::MissingTargetEnvValue,
-                    node_id: decl.node_id.clone(),
-                    key: decl.key_name.clone(),
-                    target_env: Some(env_name.to_string()),
-                    message: format!(
-                        "Secret '{}' (scope '{}') is missing an encrypted value for target environment '{env_name}'",
-                        decl.key_name, decl.scope_id
-                    ),
-                });
+        if !ctx.secret_scope_disabled {
+            let enforce_implicit = ctx.enforce_referenced_secrets;
+            for decl in declared.values() {
+                if !decl.is_secret_node {
+                    continue;
+                }
+                let explicitly_required = decl.required_envs.iter().any(|e| e == env_name);
+                let implicitly_required = enforce_implicit
+                    && decl.value_kind == SecretValueKind::Secret
+                    && (decl.required_envs.is_empty() || referenced_keys.contains(&decl.key_name));
+                if !explicitly_required && !implicitly_required {
+                    continue;
+                }
+                let has_encrypted = decl.encrypted_envs.contains(env_name);
+                let has_non_secret_default =
+                    decl.value_kind != SecretValueKind::Secret && decl.default_value.is_some();
+                if !has_encrypted && !has_non_secret_default {
+                    let expected_scope = ctx.secret_scope.unwrap_or(&decl.scope_id);
+                    violations.push(EnvContractViolation {
+                        kind: EnvContractViolationKind::MissingTargetEnvValue,
+                        node_id: decl.node_id.clone(),
+                        key: decl.key_name.clone(),
+                        target_env: Some(env_name.to_string()),
+                        message: format!(
+                            "Secret '{}' (scope '{expected_scope}') is missing an encrypted value for target environment '{env_name}'",
+                            decl.key_name
+                        ),
+                    });
+                }
             }
         }
     }
@@ -975,6 +1005,22 @@ pub fn evaluate_secret_and_env_witnesses(
     graph: &SemanticGraph,
     target_env: Option<&str>,
 ) -> Vec<WitnessResult> {
+    evaluate_secret_and_env_witnesses_with_context(
+        graph,
+        &EnvSecretCheckContext {
+            target_env,
+            enforce_referenced_secrets: false,
+            secret_scope: None,
+            secret_scope_disabled: false,
+        },
+    )
+}
+
+/// Run Loop-1 secret scanning and `.env` contract checks using explicit environment topology context.
+pub fn evaluate_secret_and_env_witnesses_with_context(
+    graph: &SemanticGraph,
+    ctx: &EnvSecretCheckContext<'_>,
+) -> Vec<WitnessResult> {
     let mut results = Vec::new();
 
     let leaks = scan_graph_for_plaintext_secrets(graph);
@@ -990,7 +1036,7 @@ pub fn evaluate_secret_and_env_witnesses(
         });
     }
 
-    let env_violations = validate_env_contracts(graph, target_env);
+    let env_violations = validate_env_contracts_with_context(graph, ctx);
     if !env_violations.is_empty() {
         let messages: Vec<String> = env_violations.into_iter().map(|v| v.message).collect();
         results.push(WitnessResult {

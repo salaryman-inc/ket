@@ -516,7 +516,16 @@ pub fn prepare_legacy_recovery(
             ws.finality
                 .excise(&entry.patch.id, "Preserved excised prefix entry");
         } else {
-            ws.envs.land_in_env("dev", entry.patch.clone())?;
+            let default_landing = ws.default_landing_env();
+            let target_env = entry
+                .patch
+                .authorization
+                .as_ref()
+                .map(|a| a.target_env.as_str())
+                .filter(|name| ws.envs.environments.contains_key(*name))
+                .unwrap_or(default_landing.as_str())
+                .to_string();
+            ws.envs.land_in_env(&target_env, entry.patch.clone())?;
             ws.finality
                 .settle_with_reason(&entry.patch.id, "Verified prefix entry");
         }

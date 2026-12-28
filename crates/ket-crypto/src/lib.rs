@@ -47,7 +47,7 @@ pub use lms::{
     ReleaseTrustRoot, ReleaseTrustRootStatus, DEFAULT_LOW_LEAF_PERCENT, DEFAULT_LOW_LEAF_THRESHOLD,
     D_INTR, D_LEAF, D_MESG, D_PBLC,
 };
-pub use policy::{OrgCapabilityPolicy, RepoCapabilityOverride};
+pub use policy::{OrgCapabilityPolicy, OrgEnvPolicyRule, RepoCapabilityOverride};
 pub use provenance::{
     build_signed_slsa_provenance_bundle, build_slsa_provenance_bundle,
     canonical_slsa_statement_payload, sign_slsa_provenance_bundle, slsa_statement_digest_sha512,
@@ -607,6 +607,17 @@ impl CapabilityPolicy {
     }
 }
 
+fn split_single_segment_glob(pattern: &str) -> Option<(&str, &str)> {
+    if pattern == "*" || pattern.contains('/') {
+        return None;
+    }
+    let (prefix, suffix) = pattern.split_once('*')?;
+    if suffix.contains('*') {
+        return None;
+    }
+    Some((prefix, suffix))
+}
+
 fn pattern_covers(pattern: &str, value: &str) -> bool {
     if pattern == "*" || pattern == value {
         return true;
@@ -619,6 +630,19 @@ fn pattern_covers(pattern: &str, value: &str) -> bool {
     if let Some(prefix) = pattern.strip_suffix("/*") {
         if let Some(rest) = value.strip_prefix(prefix).and_then(|s| s.strip_prefix('/')) {
             return !rest.is_empty() && rest != "**" && !rest.contains('/');
+        }
+    }
+    if let Some((prefix, suffix)) = split_single_segment_glob(pattern) {
+        if value.contains('/') {
+            return false;
+        }
+        if let Some((val_prefix, val_suffix)) = split_single_segment_glob(value) {
+            return val_prefix.starts_with(prefix) && val_suffix.ends_with(suffix);
+        }
+        if !value.contains('*') {
+            return value.starts_with(prefix)
+                && value.ends_with(suffix)
+                && value.len() >= prefix.len() + suffix.len();
         }
     }
     false
@@ -4049,5 +4073,91 @@ mod tests {
                 "payload must start with domain tag and contain non-empty JSON body"
             );
         }
+    }
+
+    #[test]
+    fn org_capability_policy_enforces_glob_environment_ceilings() {
+        assert!(allows_pattern(&["*-prod".to_string()], "eu-prod"));
+        assert!(allows_pattern(&["*-prod".to_string()], "us-prod"));
+        assert!(!allows_pattern(&["*-prod".to_string()], "staging"));
+        assert!(allows_pattern(&["prod*".to_string()], "prod"));
+        assert!(allows_pattern(&["prod*".to_string()], "prod-eu"));
+        assert!(patterns_attenuate(
+            &["*-prod".to_string()],
+            &["eu-prod".to_string(), "us-*-prod".to_string()]
+        ));
+        assert!(!patterns_attenuate(
+            &["*-prod".to_string()],
+            &["prod*".to_string()]
+        ));
+
+        let mut org = OrgCapabilityPolicy::new("acme", CapabilityPolicy::operator_full());
+        org.env_policies.push(OrgEnvPolicyRule {
+            env_pattern: "*-prod".to_string(),
+            require_approval: true,
+            min_verification_tier: ket_core::VerificationTier::RunnerAttested,
+            require_protected: true,
+            required_promote_from: vec!["canary".to_string(), "qa".to_string()],
+            forbid_disabled_secret_scope: true,
+        });
+
+        let weak_cfg: ket_core::EnvironmentsConfig = serde_json::from_value(serde_json::json!({
+            "defaultLanding": "dev",
+            "defaultProposalBase": "eu-prod",
+            "definitions": {
+                "dev": { "requireApproval": false },
+                "canary": { "promoteFrom": ["dev"], "requireApproval": false },
+                "eu-prod": {
+                    "promoteFrom": ["canary"],
+                    "requireApproval": false,
+                    "minVerificationTier": "runner_attested",
+                    "protected": true
+                }
+            }
+        }))
+        .unwrap();
+        let err = org
+            .validate_environments_config("payments", &weak_cfg, &org.allowed_envs)
+            .unwrap_err();
+        assert!(err.contains("requireApproval"), "{err}");
+
+        let weak_tier: ket_core::EnvironmentsConfig = serde_json::from_value(serde_json::json!({
+            "defaultLanding": "dev",
+            "defaultProposalBase": "eu-prod",
+            "definitions": {
+                "dev": { "requireApproval": false },
+                "canary": { "promoteFrom": ["dev"], "requireApproval": false },
+                "eu-prod": {
+                    "promoteFrom": ["canary"],
+                    "requireApproval": true,
+                    "minVerificationTier": "self_attested",
+                    "protected": true
+                }
+            }
+        }))
+        .unwrap();
+        let err_tier = org
+            .validate_environments_config("payments", &weak_tier, &org.allowed_envs)
+            .unwrap_err();
+        assert!(err_tier.contains("minVerificationTier"), "{err_tier}");
+
+        let compliant: ket_core::EnvironmentsConfig = serde_json::from_value(serde_json::json!({
+            "defaultLanding": "dev",
+            "defaultProposalBase": "eu-prod",
+            "definitions": {
+                "dev": { "requireApproval": false },
+                "canary": { "promoteFrom": ["dev"], "requireApproval": false },
+                "eu-prod": {
+                    "promoteFrom": ["canary"],
+                    "requireApproval": true,
+                    "minVerificationTier": "runner_attested",
+                    "secretScope": "secrets/eu-prod",
+                    "protected": true
+                }
+            }
+        }))
+        .unwrap();
+        org.validate_environments_config("payments", &compliant, &org.allowed_envs)
+            .unwrap();
     }
 }

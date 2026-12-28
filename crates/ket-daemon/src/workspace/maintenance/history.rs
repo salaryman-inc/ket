@@ -230,14 +230,10 @@ fn check_state(
             return Err(format!("Inconsistent pending patch {}", patch.id));
         }
     }
-    if !["dev", "staging", "prod"]
-        .iter()
-        .all(|name| env.environments.contains_key(*name))
-    {
+    if env.environments.is_empty() {
         return Err("Invalid environment configuration".into());
     }
-    let mut manager = EnvironmentManager::new(genesis.clone());
-    manager.restore_persisted_state(env.clone());
+    let manager = EnvironmentManager::from_persisted_state(genesis.clone(), env.clone())?;
     let valid_ids = |ids: &[String]| {
         let mut seen = BTreeSet::new();
         ids.iter().all(|id| {

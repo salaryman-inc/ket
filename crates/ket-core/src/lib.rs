@@ -19,9 +19,10 @@ pub use binding::{
     BindingContext, BindingContextCacheHint, BindingSymbolStub, BINDING_CONTEXT_VERSION,
 };
 pub use environments::{
-    proposal_patch_ids_digest, ComposedProposalResult, EnvironmentManager, EnvironmentState,
-    PersistedEnvState, Proposal, ProposalApprovalRecord, ProposalEvent, ProposalEventKind,
-    ProposalHook,
+    proposal_patch_ids_digest, validate_environment_name, ComposedProposalResult,
+    EnvironmentDefinition, EnvironmentManager, EnvironmentState, EnvironmentUpdate,
+    EnvironmentsConfig, PersistedEnvState, Proposal, ProposalApprovalRecord, ProposalEvent,
+    ProposalEventKind, ProposalHook, SecretScopeConfig, VerificationTier,
 };
 pub use finality::{
     FinalityController, FinalityRecord, FinalityState, MetricEvent, MetricsSummary, MetricsTracker,
@@ -2936,5 +2937,102 @@ mod tests {
         assert!(after_excise.patch_ids.is_empty());
         assert!(after_excise.approved_by.is_empty());
         assert!(after_excise.approvals.is_empty());
+    }
+
+    #[test]
+    fn declarative_environment_dag_promote_from_cycles_and_secret_scope_roundtrip() {
+        let json_cfg = r#"{
+            "defaultLanding": "dev",
+            "defaultProposalBase": "eu-prod",
+            "definitions": {
+                "dev": { "requireApproval": false, "secretScope": null },
+                "qa": { "promoteFrom": ["dev"], "requireApproval": false, "secretScope": "secrets/qa" },
+                "canary": { "promoteFrom": ["qa"], "requireApproval": false },
+                "us-prod": { "promoteFrom": ["canary"], "requireApproval": true, "minVerificationTier": "runner_attested", "protected": true },
+                "eu-prod": { "promoteFrom": ["canary"], "requireApproval": true, "minVerificationTier": "self_attested", "secretScope": "vault/eu", "protected": true }
+            }
+        }"#;
+        let cfg: EnvironmentsConfig = serde_json::from_str(json_cfg).unwrap();
+        cfg.validate().unwrap();
+        assert!(cfg.definitions["dev"].secret_scope.is_disabled());
+        assert_eq!(cfg.definitions["dev"].resolved_secret_scope("dev"), None);
+        assert_eq!(
+            cfg.definitions["qa"].resolved_secret_scope("qa").as_deref(),
+            Some("secrets/qa")
+        );
+        assert_eq!(
+            cfg.definitions["canary"]
+                .resolved_secret_scope("canary")
+                .as_deref(),
+            Some("secrets/canary")
+        );
+        assert_eq!(
+            cfg.definitions["eu-prod"]
+                .resolved_secret_scope("eu-prod")
+                .as_deref(),
+            Some("vault/eu")
+        );
+        let roundtripped: EnvironmentsConfig =
+            serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(roundtripped, cfg);
+
+        let base = SemanticGraph::new([make_fn(
+            "fn_a",
+            "m",
+            "a",
+            "export function @{self}() { return 1; }",
+        )]);
+        let mut mgr = EnvironmentManager::from_config(base, &cfg).unwrap();
+        assert_eq!(mgr.default_landing(None), "dev");
+        assert_eq!(mgr.default_proposal_base(None), "eu-prod");
+        assert_eq!(mgr.env_for_secret_scope("vault/eu").as_deref(), Some("eu-prod"));
+
+        let p1 = make_patch(
+            "p_feat",
+            "coder",
+            vec![GraphOp::AddNode {
+                node: make_fn("fn_b", "m", "b", "export function @{self}() { return 2; }"),
+            }],
+        );
+        mgr.land_in_env("dev", p1).unwrap();
+
+        assert!(
+            mgr.promote_env("dev", "canary")
+                .unwrap_err()
+                .contains("promoteFrom"),
+            "skipping qa must violate promoteFrom"
+        );
+        mgr.promote_env("dev", "qa").unwrap();
+
+        mgr.create_proposal("rel-eu", "coder", "eu-prod", vec!["p_feat".into()])
+            .unwrap();
+        mgr.approve_proposal("rel-eu", "reviewer").unwrap();
+        assert!(
+            mgr.promote_proposal("rel-eu", "eu-prod", "reviewer")
+                .unwrap_err()
+                .contains("promoteFrom"),
+            "proposal with patch not yet in canary must fail promoteFrom gate"
+        );
+
+        mgr.promote_env("qa", "canary").unwrap();
+        let eu = mgr.promote_proposal("rel-eu", "eu-prod", "reviewer").unwrap();
+        assert_eq!(eu.patch_ids, vec!["p_feat".to_string()]);
+        assert_eq!(mgr.environments["us-prod"].patch_ids.len(), 0);
+
+        assert!(mgr
+            .update_environment(
+                "dev",
+                EnvironmentUpdate {
+                    promote_from: Some(vec!["canary".to_string()]),
+                    ..EnvironmentUpdate::default()
+                },
+            )
+            .unwrap_err()
+            .contains("Cyclic"));
+
+        assert!(mgr.delete_environment("eu-prod").unwrap_err().contains("protected"));
+        assert!(mgr.delete_environment("dev").unwrap_err().contains("defaultLanding"));
+        assert!(mgr.delete_environment("qa").unwrap_err().contains("promoteFrom"));
+        assert!(VerificationTier::parse("invalid_tier").is_err());
     }
 }

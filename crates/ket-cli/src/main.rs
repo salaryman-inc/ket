@@ -12,10 +12,11 @@ mod server;
 mod witness;
 
 use clap::{Parser, Subcommand};
+use ket_core::EnvironmentsConfig;
 use ket_daemon::server::DaemonClient;
 use ket_daemon::workspace::land_human_lens_with_daemon;
 use ket_daemon::{
-    export_frontier_to_git_with_options, init_ket_workspace_with_mode, open_human_lens,
+    export_frontier_to_git_with_options, init_ket_workspace_with_options, open_human_lens,
     serve_stdio, sync_human_lens, GitExportOptions, InitKeyMode, KetHttpDaemon,
     KetWorkspaceServer, McpProfile,
 };
@@ -60,6 +61,9 @@ enum Commands {
         store: Option<PathBuf>,
         #[arg(long)]
         actor: Option<String>,
+        /// Comma-separated environment names (e.g. --envs main or --envs dev,staging,prod)
+        #[arg(long, value_delimiter = ',')]
+        envs: Option<Vec<String>>,
         /// Generate a fresh key in a new bucket without disturbing an existing key at this path
         #[arg(long, conflicts_with = "recover_key")]
         new_identity: bool,
@@ -292,6 +296,7 @@ fn run(cli: Cli) -> Result<(), String> {
             src_dir,
             store,
             actor,
+            envs,
             new_identity,
             recover_key,
         } => {
@@ -301,6 +306,10 @@ fn run(cli: Cli) -> Result<(), String> {
                     "Workspace already initialized. Refusing to replace keys or policies".into(),
                 );
             }
+            let environments_cfg = match envs {
+                Some(names) => Some(EnvironmentsConfig::from_env_names(&names, true)?),
+                None => None,
+            };
             let mode = if let Some(path) = recover_key {
                 InitKeyMode::RecoverKey(path)
             } else if new_identity {
@@ -308,8 +317,13 @@ fn run(cli: Cli) -> Result<(), String> {
             } else {
                 InitKeyMode::Default
             };
-            let (cfg, key, kp) =
-                init_ket_workspace_with_mode(store_root, actor.as_deref(), None, &mode)?;
+            let (cfg, key, kp) = init_ket_workspace_with_options(
+                store_root,
+                actor.as_deref(),
+                None,
+                &mode,
+                environments_cfg,
+            )?;
             if store.is_none() {
                 let mut ws = KetWorkspaceServer::new(&src_dir, None, McpProfile::Full)?;
                 ws.with_snapshot(daily::initialize)?;

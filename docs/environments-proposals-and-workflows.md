@@ -4,7 +4,6 @@ In Git, teams create dozens of long-lived branches that drift out of date every 
 
 > **Implementing M1–M2 Roadmap Issues?** Several remaining naming and lifecycle upgrades are scheduled as clean breaks (no deprecated aliases):
 > - `ket serve-http` → auto-managed **`ket daemon`** + `remotes.origin` ([#194](https://github.com/salaryman-inc/ket/issues/194)) and `ket clone` / `ket login` ([#212](https://github.com/salaryman-inc/ket/issues/212)).
-> - Hardcoded `dev`/`staging`/`prod` → declarative project-configurable environments & `promoteFrom` DAG in `.ket/config.json` ([#211](https://github.com/salaryman-inc/ket/issues/211)).
 > - First-class stored/synced **`Goal`** lifecycle (`open` → explicit `complete` → `promoted`, automatic safety regressions to `open`/`degraded`, and `ket goal abort` whole-goal excision) ([#209](https://github.com/salaryman-inc/ket/issues/209)).
 >
 > See [VISION.md](VISION.md) for the full target architecture. The sections below describe **what runs on `main` today** alongside these planned transitions.
@@ -21,14 +20,34 @@ A **Lens** is a coherent view over the semantic graph — a base Frontier plus a
 
 ---
 
-## 2. Environments & Promotion Gates
+## 2. Declarative Environments & Promotion DAG Gates
 
-Ket maintains named environments (`crates/ket-core/src/environments.rs`) — currently initialized to `dev`, `staging`, and `prod` by default (becoming fully declarative and project-configurable in `.ket/config.json` with `defaultLanding`, `defaultProposalBase`, `promoteFrom` DAGs, and `ket env create/delete` in [#211](https://github.com/salaryman-inc/ket/issues/211)) — each tracking its own ordered patch history and Frontier label (e.g., `prod@F12`):
+Ket maintains declarative, project-configurable environments (`crates/ket-core/src/environments.rs`) configured under `.ket/config.json`'s `environments` block (single-env `main`, linear `dev → staging → prod`, or branching DAGs like `dev → qa → canary → us-prod & eu-prod`), each tracking its own ordered patch history and Frontier label (e.g., `eu-prod@F12`):
 
-- **Independent environment roots:** Changes landed in `dev` never leak into `prod` until explicitly promoted (including across restarts and checkpoints).
-- **Configurable approval & secret gates:** Each environment has a `requireApproval` flag (configurable via `ket env set-approval <env> <true|false>`), integrates with per-environment encrypted `.env` / `SecretNode` scopes (`#166`, blocking promotion when required target-env secrets are missing), and will enforce `minVerificationTier` (`none` | `self_attested` | `runner_attested`, [#199](https://github.com/salaryman-inc/ket/issues/199)).
-- **Verified promotions:** Promoting an environment or proposal (`ket promote` / `ket_promote`) runs full verification on the exact merged target graph before advancing the destination environment.
-- **Delegatable approvals:** When an environment requires approval, either an independent authorized co-signer (for direct landings) or an approved Proposal signed by an independent principal (`approver != author`, human or permissioned agent) satisfies the gate.
+```json
+{
+  "environments": {
+    "defaultLanding": "dev",
+    "defaultProposalBase": "prod",
+    "definitions": {
+      "dev": { "requireApproval": false },
+      "qa": { "promoteFrom": ["dev"], "requireApproval": false, "secretScope": "secrets/qa" },
+      "prod": { "promoteFrom": ["qa"], "requireApproval": true, "minVerificationTier": "runner_attested", "secretScope": "secrets/prod", "protected": true }
+    }
+  }
+}
+```
+
+- **Zero-boilerplate init & custom topologies:** `ket init` seeds a clean starter topology (`--envs main` for single-env, or `--envs dev,qa,prod` for a linear `promoteFrom` pipeline). All landing and proposal defaults resolve dynamically from `environments.defaultLanding` and `environments.defaultProposalBase`.
+- **Signed runtime lifecycle (`canManagePolicy` + `ML-DSA-87`):**
+  - `ket env list` / `ket env show <name>` — inspect the promotion DAG, Frontier labels, active gates, and `secretScope` bindings.
+  - `ket env create <name> [--from <base_env>] [--promote-from <e1,e2>] [--require-approval] [--min-verification-tier <tier>] [--secret-scope <scope|none>] [--protected] [--init-secret-scope]`
+  - `ket env update <name> [--require-approval <bool>] [--promote-from <e1,e2>] [--min-verification-tier <tier>] [--secret-scope <scope|none>] [--protected <bool>]`
+  - `ket env set-default <name> [--proposal-base <name>]`
+  - `ket env delete <name>` — refuses unsafe deletions (`protected`, `defaultLanding`, `defaultProposalBase`, environments targeted by active open proposals, or upstream `promoteFrom` dependencies) while preserving the immutable audit log.
+- **Ordered DAG promotion (`promoteFrom`) & approval/secret gates:** When `promoteFrom` is set, direct promotions and proposals must satisfy the declared upstream DAG (acyclic and reference-validated). Each environment configures `requireApproval` (`approver != author` with `canApproveEnvs`), `minVerificationTier` (`none` | `self_attested` | `runner_attested`), and `secretScope` (defaulting to `secrets/<env>` or explicit `null` when disabled, automatically wired into `#166` `.env` promotion checks and `ket secret run --env <name>`).
+- **Synced topologies & org-wide glob ceilings (`ket-server`):** Environment definitions and patch heads replicate across remotes and `ket-server`. `OrgCapabilityPolicy` enforces glob-matched `envPolicies` ceilings (e.g., `prod*`, `*-prod`) across custom environment names and fails closed on unauthorized escalations.
+- **Verified promotions & delegatable approvals:** Promoting an environment or proposal (`ket promote` / `ket_promote`) runs full verification on the exact merged target graph before advancing the destination environment. When an environment requires approval, either an independent authorized co-signer (for direct landings) or an approved Proposal signed by an independent principal (`approver != author`, human or permissioned agent) satisfies the gate.
 
 ---
 

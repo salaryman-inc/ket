@@ -11,8 +11,8 @@ use crate::storage::{
 };
 use ket_core::{
     BlobRef, CausalPatch, ConfidentialityEnvelope, ConfidentialityMode, EnvironmentManager,
-    GraphOp, KetRepo, NodeKind, Proposal, ProposalApprovalRecord, SemanticGraph, SemanticNode,
-    TelemetryCollector,
+    EnvironmentsConfig, GraphOp, KetRepo, NodeKind, PersistedEnvState, Proposal,
+    ProposalApprovalRecord, SemanticGraph, SemanticNode, TelemetryCollector,
 };
 use ket_crypto::{
     allows_pattern, authorize_cosigner_with_context, authorize_patch_with_context,
@@ -388,6 +388,23 @@ impl TenantManager {
                 );
                 return Err(TenantError::Forbidden(err));
             }
+            if repo.head.is_some() || repo.inventory.is_some() {
+                let (allowed_envs, _) = policy
+                    .effective_scope_bounds(&repo.repo, &repo.repo_override)
+                    .map_err(TenantError::Forbidden)?;
+                let repo_env_cfg = repo.env_state.to_config();
+                if let Err(err) =
+                    policy.validate_environments_config(&repo.repo, &repo_env_cfg, &allowed_envs)
+                {
+                    self.record_security_denial(
+                        "capability_escalation",
+                        "admin",
+                        &err,
+                        Some(repo.namespace()),
+                    );
+                    return Err(TenantError::Forbidden(err));
+                }
+            }
         }
         let now = unix_now();
         let existing_org = self.metadata.get_org(org_id)?;
@@ -414,6 +431,18 @@ impl TenantManager {
         repo_name: &str,
         repo_override: RepoCapabilityOverride,
     ) -> Result<RepoRecord, TenantError> {
+        self.create_repo_with_environments(org_id, repo_name, repo_override, None)
+    }
+
+    /// Create a repository namespace under `org` with an optional declarative [`EnvironmentsConfig`],
+    /// validating both capability overrides and org-wide environment pattern ceilings.
+    pub fn create_repo_with_environments(
+        &self,
+        org_id: &str,
+        repo_name: &str,
+        repo_override: RepoCapabilityOverride,
+        environments: Option<&EnvironmentsConfig>,
+    ) -> Result<RepoRecord, TenantError> {
         validate_identifier(org_id, "org")?;
         validate_identifier(repo_name, "repo")?;
         let org_lock = self.org_lock(org_id);
@@ -433,6 +462,29 @@ impl TenantManager {
             );
             return Err(TenantError::Forbidden(err));
         }
+        let env_state = if let Some(env_cfg) = environments {
+            let (allowed_envs, _) = org
+                .policy
+                .effective_scope_bounds(repo_name, &repo_override)
+                .map_err(TenantError::Forbidden)?;
+            if let Err(err) =
+                org.policy
+                    .validate_environments_config(repo_name, env_cfg, &allowed_envs)
+            {
+                self.record_security_denial(
+                    "capability_escalation",
+                    "admin",
+                    &err,
+                    Some(format!("{org_id}/{repo_name}")),
+                );
+                return Err(TenantError::Forbidden(err));
+            }
+            EnvironmentManager::from_config(SemanticGraph::default(), env_cfg)
+                .map_err(TenantError::BadRequest)?
+                .export_persisted_state()
+        } else {
+            EnvironmentManager::new(SemanticGraph::default()).export_persisted_state()
+        };
         let record = RepoRecord {
             org: org_id.to_string(),
             repo: repo_name.to_string(),
@@ -449,7 +501,7 @@ impl TenantManager {
             tip_state: None,
             release_trust_roots: Vec::new(),
             release_attestations: Vec::new(),
-            env_state: EnvironmentManager::new(SemanticGraph::default()).export_persisted_state(),
+            env_state,
             github_repository_id: None,
             enrolled_keys: BTreeMap::new(),
             enrolled_policies: BTreeMap::new(),
@@ -465,6 +517,73 @@ impl TenantManager {
             )));
         }
         Ok(record)
+    }
+
+    /// Update a repository's declarative [`EnvironmentsConfig`], enforcing org pattern ceilings
+    /// and failing closed on any unauthorized escalation.
+    pub fn update_repo_environments(
+        &self,
+        org_id: &str,
+        repo_name: &str,
+        environments: &EnvironmentsConfig,
+    ) -> Result<RepoRecord, TenantError> {
+        validate_identifier(org_id, "org")?;
+        validate_identifier(repo_name, "repo")?;
+        let ns = format!("{org_id}/{repo_name}");
+        let org_lock = self.org_lock(org_id);
+        let _org_guard = org_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let lock = self.repo_lock(&ns);
+        let _guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let org = self
+            .metadata
+            .get_org(org_id)?
+            .ok_or_else(|| TenantError::NotFound(format!("org '{org_id}' not found")))?;
+        let mut repo = self
+            .metadata
+            .get_repo(org_id, repo_name)?
+            .ok_or_else(|| TenantError::NotFound(format!("repo '{ns}' not found")))?;
+        let expected_version = repo.version;
+        let (allowed_envs, _) = org
+            .policy
+            .effective_scope_bounds(repo_name, &repo.repo_override)
+            .map_err(TenantError::Forbidden)?;
+        if let Err(err) =
+            org.policy
+                .validate_environments_config(repo_name, environments, &allowed_envs)
+        {
+            self.record_security_denial("capability_escalation", "admin", &err, Some(ns));
+            return Err(TenantError::Forbidden(err));
+        }
+        let mut mgr = EnvironmentManager::new(SemanticGraph::default());
+        mgr.restore_persisted_state(repo.env_state.clone());
+        mgr.apply_config(environments)
+            .map_err(TenantError::BadRequest)?;
+        repo.env_state = mgr.export_persisted_state();
+        self.metadata
+            .compare_and_swap_repo(expected_version, repo.clone())
+            .map_err(map_storage_error)?;
+        Ok(repo)
+    }
+
+    /// Fetch the effective declarative [`EnvironmentsConfig`] and runtime [`PersistedEnvState`]
+    /// for a repository.
+    pub fn get_repo_environments(
+        &self,
+        org_id: &str,
+        repo_name: &str,
+    ) -> Result<(EnvironmentsConfig, PersistedEnvState), TenantError> {
+        validate_identifier(org_id, "org")?;
+        validate_identifier(repo_name, "repo")?;
+        let repo = self
+            .metadata
+            .get_repo(org_id, repo_name)?
+            .ok_or_else(|| TenantError::NotFound(format!("repo '{org_id}/{repo_name}' not found")))?;
+        let cfg = repo.env_state.to_config();
+        Ok((cfg, repo.env_state))
     }
 
     /// Update a repository's [`RepoCapabilityOverride`], failing closed on any escalation beyond org policy.
@@ -1716,6 +1835,28 @@ impl TenantManager {
             return Err(TenantError::Unauthorized(msg));
         }
 
+        if let Some(ref pushed_envs) = req.inventory.environments {
+            if let Err(err) =
+                org.policy
+                    .validate_environments_config(&caller.repo, pushed_envs, &allowed_envs)
+            {
+                self.record_security_denial(
+                    "capability_escalation",
+                    &req.head.signer,
+                    &err,
+                    Some(ns),
+                );
+                return Err(TenantError::Forbidden(err));
+            }
+        }
+        let effective_default_landing = req
+            .inventory
+            .environments
+            .as_ref()
+            .and_then(|c| c.default_landing.clone())
+            .or_else(|| repo.env_state.to_config().default_landing)
+            .unwrap_or_default();
+
         let prev_audit_len = if let Some(ref prev_inv) = repo.inventory {
             let authorized_excision_advance = req.inventory.excision_epoch
                 > prev_inv.excision_epoch
@@ -1962,6 +2103,9 @@ impl TenantManager {
                     }
                     if let Err(err) = authorize_hosted_synced_patch(
                         &repo,
+                        &org.policy,
+                        req.inventory.environments.as_ref(),
+                        &effective_default_landing,
                         &repo_policy,
                         repo_require_approval,
                         &allowed_envs,
@@ -2268,6 +2412,9 @@ impl TenantManager {
                         }
                         if let Err(err) = authorize_hosted_synced_patch(
                             &repo,
+                            &org.policy,
+                            req.inventory.environments.as_ref(),
+                            &effective_default_landing,
                             &repo_policy,
                             repo_require_approval,
                             &allowed_envs,
@@ -2359,18 +2506,67 @@ impl TenantManager {
 
         let mut env_mgr = EnvironmentManager::new(genesis_for_env);
         env_mgr.restore_persisted_state(repo.env_state.clone());
+        if let Some(ref pushed_envs) = req.inventory.environments {
+            if !pushed_envs.definitions.is_empty() {
+                env_mgr
+                    .apply_config(pushed_envs)
+                    .map_err(TenantError::BadRequest)?;
+            }
+        }
         for entry in &new_entries {
             env_mgr.record_patch(entry.patch.clone());
-            if !verified_excised.contains(&entry.patch.id) {
-                if can_incremental {
-                    env_mgr
-                        .land_preverified_in_env("dev", entry.patch.clone())
-                        .map_err(TenantError::BadRequest)?;
-                } else {
-                    env_mgr
-                        .land_in_env("dev", entry.patch.clone())
+        }
+        if req.inventory.env_heads.is_empty() {
+            let default_landing = env_mgr.default_landing(None);
+            for entry in &new_entries {
+                if !verified_excised.contains(&entry.patch.id) {
+                    let target_env = entry
+                        .patch
+                        .authorization
+                        .as_ref()
+                        .map(|a| a.target_env.as_str())
+                        .filter(|name| env_mgr.environments.contains_key(*name))
+                        .unwrap_or(default_landing.as_str())
+                        .to_string();
+                    if can_incremental {
+                        env_mgr
+                            .land_preverified_in_env(&target_env, entry.patch.clone())
+                            .map_err(TenantError::BadRequest)?;
+                    } else {
+                        env_mgr
+                            .land_in_env(&target_env, entry.patch.clone())
+                            .map_err(TenantError::BadRequest)?;
+                    }
+                }
+            }
+        } else {
+            for (env_name, head_ids) in &req.inventory.env_heads {
+                if !env_mgr.environments.contains_key(env_name) {
+                    return Err(TenantError::BadRequest(format!(
+                        "Synced env_heads references unknown environment '{env_name}'"
+                    )));
+                }
+                for pid in head_ids {
+                    if !committed_ids_for_cache.contains(pid) || verified_excised.contains(pid) {
+                        return Err(TenantError::BadRequest(format!(
+                            "Synced env_heads for '{env_name}' references unknown or excised patch '{pid}'"
+                        )));
+                    }
+                }
+                if !can_incremental {
+                    let _ = env_mgr
+                        .materialize_graph(head_ids)
                         .map_err(TenantError::BadRequest)?;
                 }
+                if let Some(env_state) = env_mgr.environments.get_mut(env_name) {
+                    if env_state.patch_ids != *head_ids {
+                        env_state.patch_ids.clone_from(head_ids);
+                        env_state.frontier_index = head_ids.len();
+                    }
+                }
+            }
+            if !env_mgr.proposals.is_empty() {
+                env_mgr.refresh_all_proposals();
             }
         }
         if !verified_excised.is_empty() {
@@ -3798,8 +3994,11 @@ impl TenantManager {
                             .metadata
                             .get_repo(&caller.org, &caller.repo)?
                             .ok_or_else(|| TenantError::NotFound(format!("repo '{ns}' not found")))?;
+                        let cfg = repo.env_state.to_config();
                         json!({
                             "tenant": ns,
+                            "defaultLanding": cfg.default_landing,
+                            "defaultProposalBase": cfg.default_proposal_base,
                             "environments": repo.env_state.environments,
                             "proposals": repo.env_state.proposals,
                         })
@@ -4263,6 +4462,9 @@ fn modules_covered(graph: &SemanticGraph, allowed_modules: &[String], patch: &Ca
 #[allow(clippy::too_many_arguments)]
 fn authorize_hosted_synced_patch(
     repo: &RepoRecord,
+    org_policy: &OrgCapabilityPolicy,
+    pushed_envs: Option<&EnvironmentsConfig>,
+    default_landing: &str,
     repo_policy: &CapabilityPolicy,
     repo_require_approval: bool,
     allowed_envs: &[String],
@@ -4274,7 +4476,7 @@ fn authorize_hosted_synced_patch(
     let target_env = patch
         .authorization
         .as_ref()
-        .map_or("dev", |a| a.target_env.as_str());
+        .map_or(default_landing, |a| a.target_env.as_str());
     if !allows_pattern(allowed_envs, target_env) {
         return Err(format!(
             "Patch '{}' targets environment '{target_env}' outside org/repo allowedEnvs",
@@ -4313,11 +4515,18 @@ fn authorize_hosted_synced_patch(
         || author_cert
             .and_then(|c| c.scope.as_ref())
             .is_some_and(|s| s.require_approval);
-    let env_requires_approval = repo
-        .env_state
-        .environments
-        .get(target_env)
-        .is_some_and(|e| e.require_approval);
+    let env_requires_approval = pushed_envs
+        .and_then(|cfg| cfg.definitions.get(target_env))
+        .map_or_else(
+            || {
+                repo.env_state
+                    .environments
+                    .get(target_env)
+                    .is_some_and(|e| e.require_approval)
+            },
+            |def| def.require_approval,
+        )
+        || org_policy.effective_env_policy(target_env).require_approval;
 
     if (author_requires_approval || env_requires_approval) && !patch.co_signed {
         return Err(format!(

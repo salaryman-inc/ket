@@ -28,7 +28,8 @@ pub use workspace::{
     compute_webhook_signature, deliver_webhook_json, export_frontier_to_git,
     export_frontier_to_git_with_options, flush_webhook_outbox, flush_webhook_outbox_redacted,
     generate_action_nonce, human_lens_status, hydrate_lens_asset, hydrate_lens_cone,
-    init_ket_workspace, init_ket_workspace_in, init_ket_workspace_with_mode, land_human_lens,
+    init_ket_workspace, init_ket_workspace_in, init_ket_workspace_with_mode,
+    init_ket_workspace_with_options, land_human_lens,
     load_pinned_release_trust_roots, open_agent_lens, open_human_lens, open_human_lens_with_mode,
     open_lens_for_actor, sign_read_args, sign_rpc_action, sync_human_lens,
     sync_human_lens_with_mode, verify_webhook_signature, DecryptedGraphView, EnvironmentsConfig,
@@ -603,6 +604,7 @@ mod tests {
         attach_oxc_fallback_if_no_tsc(&mut ws);
         ws.environments_config = Some(EnvironmentsConfig {
             default_proposal_base: Some("staging".to_string()),
+            ..EnvironmentsConfig::default()
         });
         ws.set_env_require_approval("staging", true).unwrap();
         let bot = ActorKeyPair::generate("bot").unwrap();

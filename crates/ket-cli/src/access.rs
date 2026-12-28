@@ -101,7 +101,8 @@ pub(super) struct Issue {
     allowed_nodes: Vec<String>,
     #[arg(long, value_delimiter = ',', default_value = "*")]
     allowed_modules: Vec<String>,
-    #[arg(long, value_delimiter = ',', default_value = "dev")]
+    /// Allowed target environments (defaults to configured environments.defaultLanding)
+    #[arg(long, value_delimiter = ',')]
     allowed_envs: Vec<String>,
     #[arg(long)]
     allow_network_effects: bool,
@@ -222,13 +223,18 @@ fn issue(ws: &mut KetWorkspaceServer, args: Issue) -> Result<(), String> {
             .ok_or("Supply --public-key for a new actor")?
             .public_only(),
     };
+    let allowed_envs = if args.allowed_envs.is_empty() {
+        vec![ws.default_landing_env()]
+    } else {
+        args.allowed_envs
+    };
     let scope = CertScope {
         allowed_modules: args.allowed_modules,
         allowed_read_modules: args
             .allowed_read_modules
             .unwrap_or_else(|| vec!["*".to_string()]),
         allowed_secret_scopes: args.allowed_secret_scopes,
-        allowed_envs: args.allowed_envs,
+        allowed_envs,
         allow_network_effects: args.allow_network_effects,
         allow_db_effects: args.allow_db_effects,
         require_approval: args.require_approval,

@@ -1482,6 +1482,71 @@ impl KetWorkspaceServer {
         }
     }
 
+    /// Initialize a new environment's `secretScope` in `.ket/keyring.json` when requested
+    /// explicitly or when the keyring already exists and the actor has a registered key.
+    pub(crate) fn maybe_init_env_secret_scope(
+        &mut self,
+        scope_id: &str,
+        actor_id: &str,
+        explicit_init: bool,
+    ) -> Result<bool, String> {
+        validate_scope_id(scope_id)?;
+        let existing_manifest = self.load_verified_keyring()?;
+        if !explicit_init && existing_manifest.is_none() {
+            return Ok(false);
+        }
+        if existing_manifest
+            .as_ref()
+            .and_then(|m| m.current_epoch(scope_id))
+            .is_some()
+        {
+            return Ok(false);
+        }
+        let Ok(signer_kp) = self.local_signer() else {
+            if explicit_init {
+                return Err(format!(
+                    "Cannot initialize secretScope '{scope_id}': local signing key for '{actor_id}' is unavailable"
+                ));
+            }
+            return Ok(false);
+        };
+        if signer_kp.actor_id != actor_id {
+            if explicit_init {
+                return Err(format!(
+                    "Cannot initialize secretScope '{scope_id}': local signing key belongs to '{}', not '{actor_id}'",
+                    signer_kp.actor_id
+                ));
+            }
+            return Ok(false);
+        }
+        let now = unix_now_secs();
+        let workspace_id = self.workspace_id();
+        let mut manifest =
+            existing_manifest.unwrap_or_else(|| KeyringManifest::new(workspace_id, now));
+        if !manifest.encryption_keys.contains_key(actor_id) {
+            if !explicit_init {
+                return Ok(false);
+            }
+            let (_, enc_kp) = self.ensure_local_encryption_key(&signer_kp)?;
+            manifest.register_encryption_key(&enc_kp.public_only(), &signer_kp.public_only())?;
+        }
+        let _ = manifest.create_or_rotate_scope(
+            scope_id,
+            std::slice::from_ref(&signer_kp.actor_id),
+            vec![],
+            &signer_kp.actor_id,
+            now,
+            &self.keys,
+        )?;
+        self.save_signed_keyring(&mut manifest, &signer_kp)?;
+        if let Some(pol) = self.policies.get_mut(actor_id) {
+            if !pol.allows_secret_scope(scope_id) {
+                pol.allowed_secret_scopes.push(scope_id.to_string());
+            }
+        }
+        Ok(true)
+    }
+
     /// Decrypt all authorized secrets for `env_name` strictly in memory with ZERO disk writes.
     ///
     /// Fails closed if the keyring manifest is missing/unverified, the caller is unauthorized
@@ -1503,6 +1568,11 @@ impl KetWorkspaceServer {
         }
         enc_kp.verify_binding(caller_signer)?;
 
+        let env_state = self.envs.environments.get(env_name);
+        let env_secret_scope_disabled = env_state.is_some_and(|e| e.secret_scope.is_disabled());
+        let env_configured_scope =
+            env_state.and_then(ket_core::EnvironmentState::resolved_secret_scope);
+
         let manifest = self.load_verified_keyring()?;
         let workspace_id = self.workspace_id();
         let mut decrypted = BTreeMap::new();
@@ -1522,7 +1592,18 @@ impl KetWorkspaceServer {
                 .secret_metadata
                 .as_ref()
                 .ok_or_else(|| format!("Secret node '{}' missing secretMetadata", node.id))?;
-            if let Some(envelope) = meta.encrypted_values.get(env_name) {
+            let matched_envelope = if env_secret_scope_disabled {
+                None
+            } else {
+                meta.encrypted_values.get(env_name).or_else(|| {
+                    env_configured_scope.as_deref().and_then(|scope| {
+                        meta.encrypted_values
+                            .values()
+                            .find(|env| env.scope_id == scope)
+                    })
+                })
+            };
+            if let Some(envelope) = matched_envelope {
                 if let Some(actor_pol) = self.effective_actor_policy(&enc_kp.actor_id) {
                     if !actor_pol.allows_secret_scope(&envelope.scope_id) {
                         return Err(format!(
@@ -1580,16 +1661,23 @@ impl KetWorkspaceServer {
             } else if meta.value_kind != SecretValueKind::Secret {
                 if let Some(ref def) = meta.default_value {
                     decrypted.insert(meta.key_name.clone(), def.clone());
-                } else if meta.required_envs.iter().any(|e| e == env_name) {
+                } else if !env_secret_scope_disabled
+                    && meta.required_envs.iter().any(|e| e == env_name)
+                {
                     return Err(format!(
                         "Required key '{}' has no value or default configured for environment '{env_name}'",
                         meta.key_name
                     ));
                 }
-            } else if meta.required_envs.iter().any(|e| e == env_name) {
+            } else if !env_secret_scope_disabled
+                && meta.required_envs.iter().any(|e| e == env_name)
+            {
+                let expected_scope = env_configured_scope
+                    .as_deref()
+                    .unwrap_or(&meta.scope_id);
                 return Err(format!(
-                    "Required secret '{}' (scope '{}') has no encrypted value for environment '{env_name}'",
-                    meta.key_name, meta.scope_id
+                    "Required secret '{}' (scope '{expected_scope}') has no encrypted value for environment '{env_name}'",
+                    meta.key_name
                 ));
             }
         }

@@ -208,10 +208,12 @@ pub(super) fn run(action: SecretAction) -> Result<(), String> {
             store,
             json: as_json,
         } => {
-            let env_name = env.unwrap_or_else(|| infer_env_from_scope(&scope));
             let value_kind = SecretValueKind::parse_kind(&value_type)?;
-            let plaintext_value = read_secret_from_stdin(&key, &scope, &env_name)?;
             let mut ws = open_workspace(store)?;
+            let env_name = env
+                .or_else(|| ws.env_for_secret_scope(&scope))
+                .unwrap_or_else(|| infer_env_from_scope(&scope));
+            let plaintext_value = read_secret_from_stdin(&key, &scope, &env_name)?;
             let signer = key_file.as_deref().map(read_signing_key).transpose()?;
             let enc_kp = encryption_key
                 .as_deref()

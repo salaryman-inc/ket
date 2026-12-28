@@ -454,6 +454,8 @@ struct CreateRepoBody {
     repo: String,
     #[serde(default)]
     repo_override: RepoCapabilityOverride,
+    #[serde(default)]
+    environments: Option<ket_core::EnvironmentsConfig>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -975,10 +977,12 @@ async fn create_repo(
     }
     let state_clone = state.clone();
     match run_blocking(&state, move || {
-        match state_clone
-            .manager
-            .create_repo(&org, &body.repo, body.repo_override)
-        {
+        match state_clone.manager.create_repo_with_environments(
+            &org,
+            &body.repo,
+            body.repo_override,
+            body.environments.as_ref(),
+        ) {
             Ok(record) => (StatusCode::CREATED, Json(record)).into_response(),
             Err(err) => error_response(&err),
         }
@@ -1067,6 +1071,61 @@ async fn update_repo_policy(
         match state_clone
             .manager
             .update_repo_policy(&org, &repo, repo_override)
+        {
+            Ok(record) => (StatusCode::OK, Json(record)).into_response(),
+            Err(err) => error_response(&err),
+        }
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(err) => error_response(&err),
+    }
+}
+
+async fn get_repo_environments(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org, repo)): Path<(String, String)>,
+) -> Response {
+    if let Err(err) = require_admin(&state, &headers) {
+        return error_response(&err);
+    }
+    let state_clone = state.clone();
+    match run_blocking(&state, move || {
+        match state_clone.manager.get_repo_environments(&org, &repo) {
+            Ok((config, env_state)) => (
+                StatusCode::OK,
+                Json(json!({
+                    "config": config,
+                    "environments": env_state.environments,
+                })),
+            )
+                .into_response(),
+            Err(err) => error_response(&err),
+        }
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(err) => error_response(&err),
+    }
+}
+
+async fn update_repo_environments(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org, repo)): Path<(String, String)>,
+    Json(environments): Json<ket_core::EnvironmentsConfig>,
+) -> Response {
+    if let Err(err) = require_admin(&state, &headers) {
+        return error_response(&err);
+    }
+    let state_clone = state.clone();
+    match run_blocking(&state, move || {
+        match state_clone
+            .manager
+            .update_repo_environments(&org, &repo, &environments)
         {
             Ok(record) => (StatusCode::OK, Json(record)).into_response(),
             Err(err) => error_response(&err),
@@ -2433,6 +2492,10 @@ fn build_router(state: AppState) -> Router {
             delete(revoke_repo_actor),
         )
         .route("/v1/repos/{org}/{repo}/policy", put(update_repo_policy))
+        .route(
+            "/v1/repos/{org}/{repo}/environments",
+            get(get_repo_environments).put(update_repo_environments),
+        )
         .route(
             "/v1/repos/{org}/{repo}/retention",
             get(get_repo_retention).put(update_repo_retention),

@@ -142,6 +142,8 @@ fn build_push_request(
         certs: vec![],
         excision_epoch: 0,
         excision_records: vec![],
+        environments: None,
+        env_heads: BTreeMap::new(),
     };
     let inv_bytes = serde_json::to_vec(&inventory).unwrap();
     let manifest = sha384_hex(&inv_bytes);

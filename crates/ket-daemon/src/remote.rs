@@ -7,8 +7,9 @@ use crate::{write_atomic, ContentObjectStore, FrontierCheckpoint, KetWorkspaceSe
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use ket_core::{
-    apply_patch_set, ActorType, BlobRef, CausalPatch, EnvironmentManager, FinalityState, GraphOp,
-    KetRepo, LandingAuthorization, NodeKind, Principal, SemanticGraph, SemanticNode,
+    apply_patch_set, ActorType, BlobRef, CausalPatch, EnvironmentManager, EnvironmentsConfig,
+    FinalityState, GraphOp, KetRepo, LandingAuthorization, NodeKind, Principal, SemanticGraph,
+    SemanticNode,
 };
 use ket_crypto::{
     allows_pattern, authorize_cosigner_with_context, authorize_patch_with_context,
@@ -109,6 +110,10 @@ pub struct SyncInventory {
     pub excision_epoch: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub excision_records: Vec<ExcisionSyncRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environments: Option<EnvironmentsConfig>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env_heads: BTreeMap<String, Vec<String>>,
 }
 
 /// Response returned by `GET /v1/repos/{org}/{repo}/sync/refs` and `POST /v1/repos/{org}/{repo}/sync/pull`.
@@ -1739,6 +1744,12 @@ fn build_push_bundle(
         }
     }
     let excision_epoch = ws.excision_records.last().map_or(0, |r| r.epoch);
+    let env_heads: BTreeMap<String, Vec<String>> = ws
+        .envs
+        .environments
+        .iter()
+        .map(|(name, state)| (name.clone(), state.patch_ids.clone()))
+        .collect();
     let inventory = SyncInventory {
         version: 1,
         genesis: digest(&encode(&initial)?),
@@ -1754,6 +1765,8 @@ fn build_push_bundle(
         certs: certs_by_id.into_values().collect(),
         excision_epoch,
         excision_records: ws.excision_records.clone(),
+        environments: Some(ws.effective_environments_config()),
+        env_heads,
     };
     let manifest = digest(&encode(&inventory)?);
     let payload = format!("ket-sync-v1:{manifest}");
@@ -2467,10 +2480,11 @@ fn authorize_pulled_patch(
     keys: &KeyRegistry,
     verified_certs: &BTreeMap<String, ShortLivedCert>,
 ) -> Result<()> {
+    let default_env = ws.default_landing_env();
     let target_env = patch
         .authorization
         .as_ref()
-        .map_or("dev", |a| a.target_env.as_str());
+        .map_or(default_env.as_str(), |a| a.target_env.as_str());
     let env_requires_approval = ws
         .envs
         .environments
@@ -2676,11 +2690,11 @@ fn build_reconciled_patch(
             orig.id, orig.author, orig.intent
         )
     };
+    let default_env = ws.default_landing_env();
     let target_env = orig
         .authorization
         .as_ref()
-        .map_or("dev", |a| a.target_env.as_str())
-        .to_string();
+        .map_or_else(|| default_env.clone(), |a| a.target_env.clone());
     let principal = if same_author {
         orig.principal.clone().or_else(|| {
             Some(Principal {
@@ -2976,24 +2990,79 @@ fn pull_from_store_locked(
         ws.envs.base_graph = initial.clone();
         ws.genesis_graph = initial;
     }
+    if let Some(ref env_cfg) = inventory.environments {
+        env_cfg.validate()?;
+        if !env_cfg.definitions.is_empty() {
+            ws.envs.apply_config(env_cfg)?;
+            ws.environments_config = Some(ws.envs.to_config());
+        }
+    }
     if is_diverged {
         for orig in &local_diverged {
             ws.finality.records.remove(&orig.id);
         }
-        ws.envs = EnvironmentManager::new(ws.genesis_graph.clone());
+        let active_cfg = ws.effective_environments_config();
+        ws.envs = EnvironmentManager::from_config(ws.genesis_graph.clone(), &active_cfg)?;
         for entry in &log.entries {
             ws.envs.record_patch(entry.patch.clone());
-            if !verified_excised.contains(&entry.patch.id) {
-                ws.envs.land_in_env("dev", entry.patch.clone())?;
-            }
         }
     } else {
         for entry in &log.entries[common_prefix_len..] {
             ws.envs.record_patch(entry.patch.clone());
+        }
+    }
+    if inventory.env_heads.is_empty() {
+        let default_landing = ws.default_landing_env();
+        let entries_to_land = if is_diverged {
+            &log.entries[..]
+        } else {
+            &log.entries[common_prefix_len..]
+        };
+        for entry in entries_to_land {
             if !verified_excised.contains(&entry.patch.id) {
-                ws.envs.land_in_env("dev", entry.patch.clone())?;
+                let target_env = entry
+                    .patch
+                    .authorization
+                    .as_ref()
+                    .map(|a| a.target_env.as_str())
+                    .filter(|name| ws.envs.environments.contains_key(*name))
+                    .unwrap_or(default_landing.as_str())
+                    .to_string();
+                ws.envs.land_in_env(&target_env, entry.patch.clone())?;
             }
         }
+    } else {
+        for entry in &log.entries {
+            if !ws.envs.patch_catalog.contains_key(&entry.patch.id) {
+                ws.envs.record_patch(entry.patch.clone());
+            }
+        }
+        let valid_patch_ids: BTreeSet<&str> = log
+            .entries
+            .iter()
+            .filter(|e| !verified_excised.contains(&e.patch.id))
+            .map(|e| e.patch.id.as_str())
+            .collect();
+        for (env_name, head_ids) in &inventory.env_heads {
+            if !ws.envs.environments.contains_key(env_name) {
+                continue;
+            }
+            for pid in head_ids {
+                if !valid_patch_ids.contains(pid.as_str()) {
+                    return Err(format!(
+                        "Synced env_heads for '{env_name}' references unknown or excised patch '{pid}'"
+                    ));
+                }
+            }
+            let _ = ws.envs.materialize_graph(head_ids)?;
+            if let Some(env_state) = ws.envs.environments.get_mut(env_name) {
+                if env_state.patch_ids != *head_ids {
+                    env_state.patch_ids.clone_from(head_ids);
+                    env_state.frontier_index = head_ids.len();
+                }
+            }
+        }
+        ws.envs.refresh_all_proposals();
     }
     if has_new_excision {
         for rec in &inventory.excision_records[ws.excision_records.len()..] {

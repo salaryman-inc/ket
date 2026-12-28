@@ -141,7 +141,7 @@ fn check_schema() -> Value {
             "module": { "type": "string", "description": "Target module name (required when adding a new node without nodeId or symbol)" },
             "language": { "type": "string", "description": "Language identifier for new nodes (defaults to ts)" },
             "intent": { "type": "string", "description": "Optional description of the proposed edit" },
-            "targetEnv": { "type": "string", "description": "Target environment to check against (defaults to dev)" },
+            "targetEnv": { "type": "string", "description": "Target environment to check against (defaults to configured environments.defaultLanding)" },
             "witnesses": {
                 "type": "array",
                 "items": witness_schema(),
@@ -187,7 +187,7 @@ fn edit_schema() -> Value {
                 "description": "Whether to solve immediately (default) or enqueue the patch"
             },
             "solve": { "type": "boolean", "description": "Legacy shorthand for solveMode (false queues instead of solving immediately)" },
-            "targetEnv": { "type": "string", "description": "Target environment name (defaults to dev)" },
+            "targetEnv": { "type": "string", "description": "Target environment name (defaults to configured environments.defaultLanding)" },
             "witnesses": {
                 "type": "array",
                 "items": witness_schema(),
@@ -380,10 +380,102 @@ pub(super) fn tool_definitions(profile: McpProfile) -> Vec<Value> {
         }),
         json!({
             "name": "ket_envs",
-            "description": "List configured environments and active proposals",
+            "description": "List configured environments, promotion graph, gates, and active proposals",
             "inputSchema": {
                 "type": "object",
                 "properties": {}
+            }
+        }),
+        json!({
+            "name": "ket_env_show",
+            "description": "Inspect one environment's Frontier label, promotion graph, gates, and secret scope binding",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Environment name to inspect" }
+                },
+                "required": ["name"]
+            }
+        }),
+        json!({
+            "name": "ket_env_create",
+            "description": "Create a new project environment with declarative gates (requires canManagePolicy + ML-DSA-87 signature)",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "New environment name" },
+                    "actorId": { "type": "string", "description": "Authorized operator actor ID holding canManagePolicy" },
+                    "fromEnv": { "type": "string", "description": "Optional existing environment whose patches seed the new environment" },
+                    "promoteFrom": { "type": "array", "items": { "type": "string" }, "description": "Allowed upstream environments in the promotion DAG" },
+                    "requireApproval": { "type": "boolean", "description": "Require independent approval (approver != author)" },
+                    "minVerificationTier": { "type": "string", "enum": ["none", "self_attested", "runner_attested"], "description": "Minimum verification attestation tier" },
+                    "secretScope": { "type": "string", "description": "Confidentiality scope binding (defaults to secrets/<env>; pass \"none\" to disable)" },
+                    "protected": { "type": "boolean", "description": "Prevent accidental deletion via ket env delete" },
+                    "initSecretScope": { "type": "boolean", "description": "Initialize the configured secretScope in .ket/keyring.json" },
+                    "cert": cert_prop("Optional short-lived ML-DSA-87 actor certificate"),
+                    "prepareOnly": { "type": "boolean", "description": "Return canonical RPC action payload for client-side ML-DSA-87 signing" },
+                    "signature": { "type": "string", "description": "ML-DSA-87 signature over the canonical RPC action payload" },
+                    "nonce": { "type": "string", "description": "Single-use replay-protection nonce from prepareOnly" },
+                    "timestamp": { "type": "integer", "description": "Unix timestamp in seconds bound to the signature" }
+                },
+                "required": ["name", "actorId"]
+            }
+        }),
+        json!({
+            "name": "ket_env_update",
+            "description": "Update declarative gates on an existing environment (requires canManagePolicy + ML-DSA-87 signature)",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Target environment name" },
+                    "actorId": { "type": "string", "description": "Authorized operator actor ID holding canManagePolicy" },
+                    "requireApproval": { "type": "boolean", "description": "Require independent approval" },
+                    "promoteFrom": { "type": "array", "items": { "type": "string" }, "description": "Updated allowed upstream environments" },
+                    "minVerificationTier": { "type": "string", "enum": ["none", "self_attested", "runner_attested"], "description": "Updated minimum verification attestation tier" },
+                    "secretScope": { "type": "string", "description": "Updated confidentiality scope binding (\"none\" disables, \"default\" resets)" },
+                    "protected": { "type": "boolean", "description": "Prevent accidental deletion" },
+                    "cert": cert_prop("Optional short-lived ML-DSA-87 actor certificate"),
+                    "prepareOnly": { "type": "boolean", "description": "Return canonical RPC action payload for client-side ML-DSA-87 signing" },
+                    "signature": { "type": "string", "description": "ML-DSA-87 signature over the canonical RPC action payload" },
+                    "nonce": { "type": "string", "description": "Single-use replay-protection nonce from prepareOnly" },
+                    "timestamp": { "type": "integer", "description": "Unix timestamp in seconds bound to the signature" }
+                },
+                "required": ["name", "actorId"]
+            }
+        }),
+        json!({
+            "name": "ket_env_set_default",
+            "description": "Set defaultLanding and/or defaultProposalBase environments (requires canManagePolicy + ML-DSA-87 signature)",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "defaultLanding": { "type": "string", "description": "Default landing environment name" },
+                    "defaultProposalBase": { "type": "string", "description": "Default proposal base environment name" },
+                    "actorId": { "type": "string", "description": "Authorized operator actor ID holding canManagePolicy" },
+                    "cert": cert_prop("Optional short-lived ML-DSA-87 actor certificate"),
+                    "prepareOnly": { "type": "boolean", "description": "Return canonical RPC action payload for client-side ML-DSA-87 signing" },
+                    "signature": { "type": "string", "description": "ML-DSA-87 signature over the canonical RPC action payload" },
+                    "nonce": { "type": "string", "description": "Single-use replay-protection nonce from prepareOnly" },
+                    "timestamp": { "type": "integer", "description": "Unix timestamp in seconds bound to the signature" }
+                },
+                "required": ["actorId"]
+            }
+        }),
+        json!({
+            "name": "ket_env_delete",
+            "description": "Delete a non-protected, non-default environment not targeted by open proposals (requires canManagePolicy + ML-DSA-87 signature)",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Environment name to delete" },
+                    "actorId": { "type": "string", "description": "Authorized operator actor ID holding canManagePolicy" },
+                    "cert": cert_prop("Optional short-lived ML-DSA-87 actor certificate"),
+                    "prepareOnly": { "type": "boolean", "description": "Return canonical RPC action payload for client-side ML-DSA-87 signing" },
+                    "signature": { "type": "string", "description": "ML-DSA-87 signature over the canonical RPC action payload" },
+                    "nonce": { "type": "string", "description": "Single-use replay-protection nonce from prepareOnly" },
+                    "timestamp": { "type": "integer", "description": "Unix timestamp in seconds bound to the signature" }
+                },
+                "required": ["name", "actorId"]
             }
         }),
         json!({
@@ -603,7 +695,7 @@ pub(super) fn tool_definitions(profile: McpProfile) -> Vec<Value> {
                     "failingPatchId": { "type": "string", "description": "Optional patch ID used to verify red-to-green detection" },
                     "allowFailing": { "type": "boolean", "description": "Allow pinning a witness that fails on the current Frontier (privileged)" },
                     "goalId": { "type": "string", "description": "Optional goal identifier for narrative tracking" },
-                    "targetEnv": { "type": "string", "description": "Target environment name (defaults to dev)" },
+                    "targetEnv": { "type": "string", "description": "Target environment name (defaults to configured environments.defaultLanding)" },
                     "cert": cert_prop("Optional short-lived ML-DSA-87 actor certificate"),
                     "prepareOnly": { "type": "boolean", "description": "When true, returns unsignedPatch and authorization without mutating state" },
                     "clientSignature": { "type": "string", "description": "ML-DSA-87 signature over unsignedPatch (required when prepareOnly is not true)" },

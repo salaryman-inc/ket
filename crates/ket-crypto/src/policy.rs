@@ -5,9 +5,27 @@
 //! and fail closed on any unauthorized escalation.
 
 use crate::{allows_pattern, intersect_patterns, patterns_attenuate, CapabilityPolicy};
-use ket_core::NodeId;
+use ket_core::{EnvironmentsConfig, NodeId, VerificationTier};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+
+/// Org-wide guardrail rule matched by glob pattern (e.g. `"prod*"`, `"*-prod"`) against custom
+/// repository environment names.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgEnvPolicyRule {
+    pub env_pattern: String,
+    #[serde(default)]
+    pub require_approval: bool,
+    #[serde(default, skip_serializing_if = "VerificationTier::is_none")]
+    pub min_verification_tier: VerificationTier,
+    #[serde(default)]
+    pub require_protected: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_promote_from: Vec<String>,
+    #[serde(default)]
+    pub forbid_disabled_secret_scope: bool,
+}
 
 const fn default_max_cert_ttl() -> u64 {
     3600
@@ -53,6 +71,9 @@ pub struct OrgCapabilityPolicy {
     /// Ceiling permitting repositories/principals in this org to rotate scope DEKs.
     #[serde(default)]
     pub can_rotate_deks: bool,
+    /// Pattern-matched environment ceilings (e.g. `prod*`, `*-prod`) enforced across org repos.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_policies: Vec<OrgEnvPolicyRule>,
 }
 
 impl OrgCapabilityPolicy {
@@ -75,7 +96,91 @@ impl OrgCapabilityPolicy {
             allowed_secret_scopes,
             can_manage_scopes,
             can_rotate_deks,
+            env_policies: Vec::new(),
         }
+    }
+
+    /// Resolve the strictest combined [`OrgEnvPolicyRule`] ceiling matching `env_name`.
+    pub fn effective_env_policy(&self, env_name: &str) -> OrgEnvPolicyRule {
+        let mut combined = OrgEnvPolicyRule {
+            env_pattern: env_name.to_string(),
+            ..OrgEnvPolicyRule::default()
+        };
+        for rule in &self.env_policies {
+            if allows_pattern(std::slice::from_ref(&rule.env_pattern), env_name) {
+                combined.require_approval |= rule.require_approval;
+                if rule.min_verification_tier > combined.min_verification_tier {
+                    combined.min_verification_tier = rule.min_verification_tier;
+                }
+                combined.require_protected |= rule.require_protected;
+                combined.forbid_disabled_secret_scope |= rule.forbid_disabled_secret_scope;
+            }
+        }
+        combined
+    }
+
+    /// Validate a repository's declarative [`EnvironmentsConfig`] against org `allowedEnvs` and
+    /// glob-matched `envPolicies` ceilings, failing closed on any unauthorized escalation.
+    pub fn validate_environments_config(
+        &self,
+        repo_name: &str,
+        env_cfg: &EnvironmentsConfig,
+        effective_allowed_envs: &[String],
+    ) -> Result<(), String> {
+        env_cfg.validate()?;
+        for (env_name, def) in &env_cfg.definitions {
+            if !allows_pattern(effective_allowed_envs, env_name) {
+                return Err(format!(
+                    "Repo '{repo_name}' defines environment '{env_name}' disallowed by org '{}' allowedEnvs",
+                    self.org_id
+                ));
+            }
+            for rule in &self.env_policies {
+                if !allows_pattern(std::slice::from_ref(&rule.env_pattern), env_name) {
+                    continue;
+                }
+                if rule.require_approval && !def.require_approval {
+                    return Err(format!(
+                        "Repo '{repo_name}' environment '{env_name}' matches org '{}' rule '{}' which mandates requireApproval=true",
+                        self.org_id, rule.env_pattern
+                    ));
+                }
+                if def.min_verification_tier < rule.min_verification_tier {
+                    return Err(format!(
+                        "Repo '{repo_name}' environment '{env_name}' minVerificationTier '{}' is below org '{}' rule '{}' minimum '{}'",
+                        def.min_verification_tier.as_str(),
+                        self.org_id,
+                        rule.env_pattern,
+                        rule.min_verification_tier.as_str()
+                    ));
+                }
+                if rule.require_protected && !def.protected {
+                    return Err(format!(
+                        "Repo '{repo_name}' environment '{env_name}' matches org '{}' rule '{}' which mandates protected=true",
+                        self.org_id, rule.env_pattern
+                    ));
+                }
+                if rule.forbid_disabled_secret_scope && def.secret_scope.is_disabled() {
+                    return Err(format!(
+                        "Repo '{repo_name}' environment '{env_name}' matches org '{}' rule '{}' which forbids disabling secretScope",
+                        self.org_id, rule.env_pattern
+                    ));
+                }
+                if !rule.required_promote_from.is_empty()
+                    && (def.promote_from.is_empty()
+                        || def
+                            .promote_from
+                            .iter()
+                            .any(|u| !allows_pattern(&rule.required_promote_from, u)))
+                {
+                    return Err(format!(
+                        "Repo '{repo_name}' environment '{env_name}' promoteFrom {:?} violates org '{}' rule '{}' requiredPromoteFrom {:?}",
+                        def.promote_from, self.org_id, rule.env_pattern, rule.required_promote_from
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Resolve effective `(allowed_envs, allowed_modules)` for `repo_name`, failing closed on any escalation.

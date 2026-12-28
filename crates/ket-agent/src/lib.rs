@@ -739,9 +739,16 @@ impl AgentSigner {
             }
         }
         let target_env = if resolve {
-            "dev"
+            prepared["targetEnv"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or("Missing targetEnv in prepared resolution response")?
         } else {
-            args["targetEnv"].as_str().unwrap_or("dev")
+            args["targetEnv"]
+                .as_str()
+                .or_else(|| prepared["targetEnv"].as_str())
+                .filter(|s| !s.trim().is_empty())
+                .ok_or("Missing targetEnv in edit request and prepared response")?
         };
         let solve_mode = if resolve {
             "immediate"
