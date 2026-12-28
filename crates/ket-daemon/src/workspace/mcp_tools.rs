@@ -171,6 +171,9 @@ fn check_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
+            "depsSignature": { "type": "string", "description": "ML-DSA-87 ket_check_deps RPC signature authorizing automatic installation for this exact check" },
+            "nonce": { "type": "string", "description": "Unique nonce for depsSignature" },
+            "timestamp": { "type": "integer", "description": "Unix seconds for depsSignature" },
             "code": { "type": "string", "description": "Optional edit payload: complete declaration, resource, or file source code to dry-run check (omit all edit fields to run on-demand verification on the current Frontier)" },
             "edits": {
                 "type": "array",

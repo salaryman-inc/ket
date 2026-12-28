@@ -471,6 +471,7 @@ pub enum LensLandStatus {
     CausalConflict,
     StructuralConflict,
     VerificationFailed,
+    DepsChanged,
 }
 
 /// Structured result of landing all local edits from a human/agent lens.
@@ -638,6 +639,8 @@ impl LensLandReport {
 #[serde(rename_all = "camelCase")]
 pub struct LensCheckReport {
     pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
     pub dry_run: bool,
     pub checked_against_frontier: bool,
     pub frontier: FrontierId,
@@ -1846,7 +1849,10 @@ pub fn land_human_lens_with_options(
         &server.repo.graph,
         &live_frontier,
         reads_log.as_ref(),
-        !server.tests.runners.is_empty(),
+        !server.tests.runners.is_empty()
+            || processed
+                .iter()
+                .any(|path| super::super::deps::ecosystem(path).is_some()),
     )?;
     let (signer, cert) = if let Some(ref explicit_signer) = options.signer {
         if explicit_signer.actor_id != actor_id {
@@ -2004,7 +2010,13 @@ pub fn land_human_lens_with_options(
                         detail,
                         ..
                     } => {
-                        unresolved_status.get_or_insert(LensLandStatus::VerificationFailed);
+                        unresolved_status.get_or_insert_with(|| {
+                            if super::super::deps::diagnostic(type_errors).is_some() {
+                                LensLandStatus::DepsChanged
+                            } else {
+                                LensLandStatus::VerificationFailed
+                            }
+                        });
                         verification_failures.push(VerificationFailureDetail {
                             type_errors: type_errors.clone(),
                             witness_results: witness_results.clone(),
@@ -2071,7 +2083,7 @@ pub fn land_human_lens_with_options(
 }
 
 /// Bind local lens edits (respecting preserved per-symbol base frontiers) and run a
-/// non-mutating `KetRepo` dry-solve plus local verification without modifying `.ket/`.
+/// non-mutating `KetRepo` dry-solve plus local verification. Authorized dependency sync may populate the local cache.
 pub fn dry_check_human_lens(
     work_dir: &Path,
     server: &KetWorkspaceServer,
@@ -2080,7 +2092,8 @@ pub fn dry_check_human_lens(
 ) -> Result<LensCheckReport, String> {
     let manifest_path = work_dir.join(".ket-lens/manifest.json");
     let has_manifest = manifest_path.try_exists().map_err(|e| e.to_string())?;
-    let verification = server.check_dir_readonly(work_dir)?;
+    let verification = server.check_dir_for_actor(work_dir, actor_id)?;
+    let status = super::super::deps::diagnostic(&verification.type_errors);
     let frontier = server.repo.frontier_id();
     if !against_frontier || !has_manifest {
         let active_superpositions: Vec<SuperpositionDetail> = if against_frontier {
@@ -2108,6 +2121,7 @@ pub fn dry_check_human_lens(
             && active_causal_conflicts.is_empty();
         return Ok(LensCheckReport {
             ok,
+            status,
             dry_run: true,
             checked_against_frontier: against_frontier,
             frontier,
@@ -2180,7 +2194,10 @@ pub fn dry_check_human_lens(
         &server.repo.graph,
         &frontier,
         reads_log.as_ref(),
-        !server.tests.runners.is_empty(),
+        !server.tests.runners.is_empty()
+            || processed
+                .iter()
+                .any(|path| super::super::deps::ecosystem(path).is_some()),
     )?;
     let active_superpositions: Vec<SuperpositionDetail> = server
         .repo
@@ -2294,6 +2311,7 @@ pub fn dry_check_human_lens(
 
     Ok(LensCheckReport {
         ok,
+        status,
         dry_run: true,
         checked_against_frontier: true,
         frontier,

@@ -1495,7 +1495,10 @@ fn feed_default_ts_fingerprint(h: &mut Sha256, graph: &SemanticGraph, cwd: Optio
 }
 
 fn resolve_python_for_graph(graph: &SemanticGraph) -> String {
-    if let Some(root) = graph.project_root() {
+    if let Some(root) = graph
+        .dependency_root("python")
+        .or_else(|| graph.project_root())
+    {
         let project = resolve_project_dir(root, &["pyproject.toml", ".venv"]);
         let sample = root.join("__probe__.py");
         python_interpreter_in(&project, Some(&project), &sample)
@@ -1674,6 +1677,12 @@ pub fn config_and_asset_digest(
         h.update(node.merkle_digest());
     }
 
+    for ecosystem in ["npm", "python", "cargo"] {
+        if let Some(root) = graph.dependency_root(ecosystem) {
+            feed_str(&mut h, ecosystem);
+            feed_str(&mut h, &root.to_string_lossy());
+        }
+    }
     if let Some(source) = graph.project_root() {
         if let Ok(abs_source) = std::path::absolute(source) {
             let project = resolve_project_dir(&abs_source, markers);

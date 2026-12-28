@@ -360,7 +360,9 @@ fn resolve_typescript_module(
 }
 
 pub(crate) fn resolve_typescript_module_for_graph(graph: &SemanticGraph) -> Option<PathBuf> {
-    let orig = graph.project_root();
+    let orig = graph
+        .dependency_root("npm")
+        .or_else(|| graph.project_root());
     let root = orig.unwrap_or_else(|| Path::new("."));
     let config = root.join("tsconfig.json");
     resolve_typescript_module(root, orig, &config)

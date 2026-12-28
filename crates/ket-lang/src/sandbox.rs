@@ -1131,7 +1131,9 @@ fn apply_scrubbed_env(
             .map(PathBuf::from)
             .or_else(|| host_home.as_ref().map(|h| h.join(".cargo")))
         {
-            cmd.env("CARGO_HOME", cargo);
+            if !extra_env.iter().any(|(k, _)| k == "CARGO_HOME") {
+                cmd.env("CARGO_HOME", cargo);
+            }
         }
         cmd.env("CARGO_TARGET_DIR", cwd.join("target"));
     }
@@ -3547,7 +3549,13 @@ mod win_impl {
                 .map(PathBuf::from)
                 .or_else(|| host_profile.as_ref().map(|h| h.join(".cargo")))
             {
-                launch.env("CARGO_HOME", cargo);
+                if !policy
+                    .extra_env
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("CARGO_HOME"))
+                {
+                    launch.env("CARGO_HOME", cargo);
+                }
             }
             launch.env("CARGO_TARGET_DIR", effective_cwd.join("target"));
             if use_app_container {

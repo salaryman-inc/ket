@@ -91,7 +91,7 @@ fn make_py_repo() -> tempfile::TempDir {
     )
     .unwrap();
     fs::write(
-        dir.path().join("pyproject.toml"),
+        dir.path().join("settings.toml"),
         "[project]\nname = \"cache-test\"\nversion = \"0.1.0\"\n",
     )
     .unwrap();
@@ -530,7 +530,7 @@ fn edits_to_target_dep_witness_config_or_fingerprint_produce_distinct_keys() {
 
     let mut cfg_edited = ws.repo.graph.clone();
     let mut cfg_asset = cfg_edited
-        .find_by_module_and_name("__assets__", "pyproject.toml")
+        .find_by_module_and_name("__assets__", "settings.toml")
         .unwrap()
         .clone();
     cfg_asset.body = "[project]\nname = \"cache-test\"\nversion = \"0.2.0\"\n".into();

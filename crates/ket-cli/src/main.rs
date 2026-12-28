@@ -42,7 +42,27 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+enum DepsCommand {
+    /// Compare installed environments with the Frontier and working copy
+    Status,
+    /// Install working copy dependencies, or the committed Frontier with --frontier
+    Sync {
+        #[arg(long)]
+        frontier: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum Commands {
+    /// Inspect or refresh local dependency environments
+    Deps {
+        #[command(subcommand)]
+        command: DepsCommand,
+        #[arg(long, global = true)]
+        src: Option<PathBuf>,
+        #[arg(long, global = true)]
+        store: Option<PathBuf>,
+    },
     #[command(flatten)]
     Bridge(Box<bridge::Commands>),
     #[command(flatten)]
@@ -701,6 +721,28 @@ fn run(cli: Cli) -> Result<(), String> {
                     preserved.len()
                 );
             }
+        }
+        Commands::Deps {
+            command,
+            src,
+            store,
+        } => {
+            let lens = daily::discover_lens_cwd()?;
+            let store = store.or_else(|| lens.as_ref()?.manifest.store_root.clone());
+            let root = src
+                .or_else(|| lens.as_ref()?.manifest.source_dir.clone())
+                .or_else(|| store.clone())
+                .or_else(|| find_ket_workspace_root(Path::new(".")))
+                .ok_or("No Ket workspace found. Run ket init first.")?;
+            let dir = lens.map_or_else(|| root.clone(), |l| l.lens_root);
+            let mut ws = KetWorkspaceServer::new(root, store, McpProfile::Full)?;
+            let sync = matches!(command, DepsCommand::Sync { .. });
+            let frontier = matches!(command, DepsCommand::Sync { frontier: true });
+            let status = ws.with_snapshot(|ws| ws.dependencies(&dir, sync, frontier))?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&status).map_err(|e| e.to_string())?
+            );
         }
         Commands::Check {
             dir,

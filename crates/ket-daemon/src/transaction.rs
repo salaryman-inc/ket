@@ -513,6 +513,7 @@ mod tests {
             webhook_urls: vec![],
             tracks: None,
             tests: TestPolicy::default(),
+            deps: None,
             access: AccessControl::default(),
             trusted_ca_keys: BTreeMap::new(),
             revoked_cert_ids: vec![],
