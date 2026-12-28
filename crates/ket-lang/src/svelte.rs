@@ -530,7 +530,9 @@ impl LanguageAdapter for SvelteLanguageAdapter {
                         });
                     }
                     if let Ok(a) = graph.assume_contract(&tauri_node.id) {
-                        assumes.push(a);
+                        if !assumes.contains(&a) {
+                            assumes.push(a);
+                        }
                     }
                     bound_symbols.push(BoundSymbol {
                         identifier: format!("invoke(\"{cmd}\")"),
@@ -540,6 +542,25 @@ impl LanguageAdapter for SvelteLanguageAdapter {
                     });
                 }
             }
+
+            let (poly_edges, poly_assumes, poly_bound) =
+                crate::contracts::bind_polyglot_resource_refs(
+                    graph,
+                    &d.name,
+                    &d.text,
+                    d.leading_trivia.as_deref(),
+                );
+            for pe in poly_edges {
+                if !edges.iter().any(|e| e.to == pe.to && e.kind == pe.kind) {
+                    edges.push(pe);
+                }
+            }
+            for pa in poly_assumes {
+                if !assumes.contains(&pa) {
+                    assumes.push(pa);
+                }
+            }
+            bound_symbols.extend(poly_bound);
 
             let new_contract = extract_ts_contract(
                 &d.kind,

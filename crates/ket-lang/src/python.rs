@@ -318,7 +318,7 @@ impl LanguageAdapter for PythonLanguageAdapter {
                 graph.allocate_deterministic_id(prefix, &input.module, &item.name)
             };
 
-            let (symbol_spans, edges, bound) = bind_py_body_scoped(
+            let (symbol_spans, mut edges, bound) = bind_py_body_scoped(
                 &item.body,
                 &node_id,
                 &item.name,
@@ -336,10 +336,31 @@ impl LanguageAdapter for PythonLanguageAdapter {
 
             for b in bound {
                 if let Ok(a) = graph.assume_contract(&b.resolved_node_id) {
-                    assumes.push(a);
+                    if !assumes.contains(&a) {
+                        assumes.push(a);
+                    }
                 }
                 bound_symbols.push(b);
             }
+
+            let (poly_edges, poly_assumes, poly_bound) =
+                crate::contracts::bind_polyglot_resource_refs(
+                    graph,
+                    &item.name,
+                    &item.body,
+                    item.leading_trivia.as_deref(),
+                );
+            for pe in poly_edges {
+                if !edges.iter().any(|e| e.to == pe.to && e.kind == pe.kind) {
+                    edges.push(pe);
+                }
+            }
+            for pa in poly_assumes {
+                if !assumes.contains(&pa) {
+                    assumes.push(pa);
+                }
+            }
+            bound_symbols.extend(poly_bound);
 
             let new_contract = extract_py_contract(
                 &item.kind,

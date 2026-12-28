@@ -3028,8 +3028,18 @@ fn pull_from_store_locked(
                     .filter(|name| ws.tracks.tracks.contains_key(*name))
                     .unwrap_or(default_landing.as_str())
                     .to_string();
-                ws.tracks
-                    .land_in_track(&target_track, entry.patch.clone())?;
+                let relink_registry = &ws.registry;
+                ws.tracks.land_in_track_with(
+                    &target_track,
+                    entry.patch.clone(),
+                    |graph, patch| {
+                        let touched =
+                            ket_lang::collect_touched_node_ids(std::slice::from_ref(patch));
+                        relink_registry
+                            .relink_incremental(graph, &touched)
+                            .map(|_| ())
+                    },
+                )?;
             }
         }
     } else {
@@ -3047,7 +3057,13 @@ fn pull_from_store_locked(
                     ));
                 }
             }
-            let _ = ws.tracks.materialize_graph(head_ids)?;
+            let relink_registry = &ws.registry;
+            let _ = ws.tracks.materialize_graph_with(head_ids, |graph, patch| {
+                let touched = ket_lang::collect_touched_node_ids(std::slice::from_ref(patch));
+                relink_registry
+                    .relink_incremental(graph, &touched)
+                    .map(|_| ())
+            })?;
             if let Some(track_state) = ws.tracks.tracks.get_mut(track_name) {
                 if track_state.patch_ids != *head_ids {
                     track_state.patch_ids.clone_from(head_ids);

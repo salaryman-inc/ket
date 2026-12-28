@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 mod check_edit;
 mod land;
 mod merge;
+mod reads;
 mod registry;
 
 pub use check_edit::{
@@ -27,6 +28,11 @@ pub use land::{
     land_human_lens_with_options, CausalConflictDetail, LensCheckReport, LensLandOptions,
     LensLandReport, LensLandStatus, LensPatchOutcome, StructuralConflictDetail,
     SuperpositionDetail, SuperpositionVariantSummary, VerificationFailureDetail,
+};
+pub use reads::{
+    clear_lens_reads, load_lens_reads, record_lens_file_read, save_lens_reads, LensReadEntry,
+    LensReadsLog, LensRecordReadReport, DEFAULT_MAX_LENS_READ_ENTRIES, LENS_READS_SCHEMA_VERSION,
+    MAX_PER_FILE_READ_ENTRIES,
 };
 pub use registry::{
     load_lens_registry, register_lens, unregister_lens, validate_external_key_path, LensRegistry,

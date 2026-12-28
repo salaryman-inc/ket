@@ -242,11 +242,18 @@ fn check_state(
             track_state.patch_catalog.contains_key(id) && !excised.contains(id) && seen.insert(id)
         })
     };
+    let relink_registry = ket_lang::create_default_language_registry();
+    let relink_step = |graph: &mut SemanticGraph, patch: &ket_core::CausalPatch| {
+        let touched = ket_lang::collect_touched_node_ids(std::slice::from_ref(patch));
+        relink_registry
+            .relink_incremental(graph, &touched)
+            .map(|_| ())
+    };
     for (name, track) in &track_state.tracks {
         if name != &track.name || !valid_ids(&track.patch_ids) {
             return Err(format!("Inconsistent track {name}"));
         }
-        manager.materialize_graph(&track.patch_ids)?;
+        manager.materialize_graph_with(&track.patch_ids, relink_step)?;
     }
     for (name, proposal) in &track_state.proposals {
         let mut authors = proposal.all_authors();
