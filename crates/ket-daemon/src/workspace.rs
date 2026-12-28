@@ -1835,16 +1835,17 @@ impl Checks<'_> {
         if !self.tests.red_to_green {
             return Ok(&repo.graph);
         }
+        let has_suites = !self.tests.runners.is_empty() || self.registry.has_external_plugins();
         let mut base = &repo.graph;
         let mut seen = BTreeSet::new();
         for patch in patches {
-            if patch.witnesses.is_empty() && self.tests.runners.is_empty() {
+            if patch.witnesses.is_empty() && !has_suites {
                 continue;
             }
             let snapshot = repo
                 .graph_at_frontier(&patch.base_frontier)
                 .ok_or_else(|| format!("Missing red-to-green base {}", patch.base_frontier))?;
-            if !self.tests.runners.is_empty() {
+            if has_suites {
                 if patch.base_frontier != patches[0].base_frontier {
                     return Err("Red-to-green requires a common suite base frontier".into());
                 }
@@ -1934,6 +1935,7 @@ fn parse_witnesses_arg(args: &Value) -> Result<Vec<Witness>, String> {
 
 #[derive(Debug)]
 pub struct KetWorkspaceServer {
+    pub auto_install_plugins: bool,
     pub goals: GoalRegistry,
     proposal_journal: ProposalJournal,
     pub source_dir: PathBuf,
@@ -2068,11 +2070,7 @@ impl KetWorkspaceServer {
                 }
             }
             registry.formatters.clone_from(&cfg.formatters);
-            for pin in &cfg.external_plugins {
-                let policy = SandboxPolicy::default()
-                    .with_unsafe_allow_unsandboxed(unsafe_unsandboxed_env_enabled());
-                registry.register_external_plugin(pin.clone(), policy)?;
-            }
+            registry.set_opaque_paths(&cfg.superposition.opaque_paths);
             Some(cfg)
         } else {
             None
@@ -2105,9 +2103,20 @@ impl KetWorkspaceServer {
         let mut load_keys = KeyRegistry::default();
         if let Some(ref cfg) = parsed_config {
             let verified = identity::verify_trust_anchors(&store_root, key_home, cfg, parsed_state.as_ref())?;
+            if !verified && !cfg.external_plugins.is_empty() {
+                if let Some(pin) = cfg
+                    .external_plugins
+                    .iter()
+                    .find(|p| !Path::new(&p.entry_path).is_file())
+                {
+                    return Err(format!("Plugin entry not found: {}", pin.entry_path));
+                }
+                return Err("Cannot authenticate external plugin pins".into());
+            }
             if !verified && !cfg.remotes.is_empty() {
                 return Err("Cannot authenticate configured remotes without the workspace trust key".into());
             }
+            crate::plugins::register(&mut registry, &store_root, &cfg.external_plugins, false)?;
             for (aid, pk) in &cfg.public_keys {
                 load_keys.register_public_key(aid, pk);
             }
@@ -2315,6 +2324,7 @@ impl KetWorkspaceServer {
             finality: FinalityController::default(),
             tests: TestPolicy::default(),
             migrations,
+            auto_install_plugins: false,
             external_plugins: Vec::new(),
             git_export_policy: GitExportPolicy::default(),
             redaction: Arc::new(Mutex::new(RedactionRegistry::new())),
@@ -5772,6 +5782,18 @@ impl KetWorkspaceServer {
         self.publish_locked()
     }
 
+    /// Resolve only locally authenticated pins without allowing downloads.
+    pub fn offline_language_registry(&self) -> Result<LanguageRegistry, String> {
+        let mut registry = create_default_language_registry();
+        crate::plugins::register(
+            &mut registry,
+            &self.store_root,
+            &self.external_plugins,
+            true,
+        )?;
+        Ok(registry)
+    }
+
     pub fn revision_id(&self) -> Result<String, String> {
         self.disk_revision.get().map(hex::encode)
             .ok_or_else(|| "Uncommitted workspace state".into())
@@ -5792,7 +5814,17 @@ impl KetWorkspaceServer {
         self.persist_checkpoint()
     }
 
+    /// Publish reviewed pins and their portable lock in the same recovery journal.
+    pub fn persist_plugin_lock(&self, lock: &crate::plugins::Lock) -> Result<(), String> {
+        let _guard = self.lock_snapshot()?;
+        self.persist_metadata_with_lock(Some(lock.encode()?))
+    }
+
     fn persist_metadata(&self) -> Result<(), String> {
+        self.persist_metadata_with_lock(None)
+    }
+
+    fn persist_metadata_with_lock(&self, plugin_lock: Option<String>) -> Result<(), String> {
         let ket_dir = self.store_root.join(".ket");
         let mut public_keys = BTreeMap::new();
         for (aid, kp) in &self.keys.keys {
@@ -6023,6 +6055,7 @@ impl KetWorkspaceServer {
         };
 
         let tx = Transaction {
+            plugin_lock,
             config: schema::encode(&cfg)?,
             state: schema::encode(&state)?,
             log: log_update,
@@ -6893,7 +6926,7 @@ impl KetWorkspaceServer {
                 status: "verified",
             })
             .collect();
-        for w in ket_lang::suites::discover_witnesses(&self.repo.graph)? {
+        for w in ket_lang::suites::all_witnesses(&self.registry, &self.repo.graph)? {
             witnesses.push(WitnessSummary {
                 id: w.id,
                 description: w.description,
@@ -6991,7 +7024,7 @@ impl KetWorkspaceServer {
                         .iter()
                         .map(|w| json!({"id": w.id, "description": w.description, "targetNodes": w.target_nodes}))
                         .collect::<Vec<_>>(),
-                    "testWitnesses": ket_lang::suites::discover_witnesses(&self.repo.graph)?
+                    "testWitnesses": ket_lang::suites::all_witnesses(&self.registry,&self.repo.graph)?
                         .iter().map(|w| json!({"id": w.id, "targetNodes": w.target_nodes})).collect::<Vec<_>>(),
                 });
                 if name == "ket_explore" {
@@ -10953,6 +10986,18 @@ pub fn init_ket_workspace_with_options(
     mode: &InitKeyMode,
     tracks_config: Option<TracksConfig>,
 ) -> Result<(PathBuf, PathBuf, ActorKeyPair), String> {
+    init_with_plugins(store_root, actor_id, key_home, mode, tracks_config, vec![])
+}
+
+/// Enroll locally approved adapters before the first workspace ingestion.
+pub fn init_with_plugins(
+    store_root: &Path,
+    actor_id: Option<&str>,
+    key_home: Option<&Path>,
+    mode: &InitKeyMode,
+    tracks_config: Option<TracksConfig>,
+    external_plugins: Vec<ExternalLanguagePluginPin>,
+) -> Result<(PathBuf, PathBuf, ActorKeyPair), String> {
     let ket_dir = store_root.join(".ket");
     let _lock = WorkspaceLock::acquire(&ket_dir)?;
     Transaction::recover_with_key_home(store_root, key_home)?;
@@ -10998,7 +11043,7 @@ pub fn init_ket_workspace_with_options(
         deps: None,
         key_id,
         policy_model_version: 1,
-        external_plugins: vec![],
+        external_plugins,
         git_export: GitExportPolicy::default(),
         formatters: None,
         trust_anchor_mac: None,

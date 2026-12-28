@@ -700,3 +700,47 @@ fn differential_parity_between_incremental_and_full_replay_across_valid_and_adve
     assert_eq!(repo_inc.audit_tip_hash, repo_full.audit_tip_hash);
     assert_eq!(repo_inc.audit_entry_count, repo_full.audit_entry_count);
 }
+
+#[test]
+fn replay_signed_community_nodes_without_their_package() {
+    let mgr = make_manager("admin-206");
+    let alice = ActorKeyPair::generate("alice").unwrap();
+    let caller = setup_tenant(&mgr, "acme", "community", &[&alice]);
+    let ns = "acme/community";
+    let mut graph = ingest_ts_genesis("export function price(): number { return 0; }\n");
+    let mut node = graph.get_node("fn_lib_price").unwrap().clone();
+    node.language = "unavailable".into();
+    node.file_path = Some("lib.unavailable".into());
+    graph.upsert_node(node);
+    let genesis = make_checkpoint(&mgr.objects, ns, 0, 0, &graph);
+    let entry = make_signed_entry(
+        0,
+        &PatchLogStore::genesis_hash(),
+        &alice,
+        "p_1_alice",
+        "fn_lib_price",
+        1,
+        vec![],
+    );
+    apply_entry_to_graph(&mut graph, &entry);
+    let mut request = build_push_request(
+        &alice,
+        genesis,
+        make_checkpoint(&mgr.objects, ns, 1, 1, &graph),
+        vec![store_json_obj(&mgr.objects, ns, &entry)],
+        [("F1".into(), vec![entry.patch.id])].into(),
+        [(alice.actor_id.clone(), alice.public_key_b64.clone())].into(),
+    );
+    request
+        .inventory
+        .required_plugins
+        .insert("unavailable".into(), "a".repeat(128));
+    request.head.manifest = sha384_hex(&serde_json::to_vec(&request.inventory).unwrap());
+    request.head.signature = alice
+        .sign_bytes(format!("ket-sync-v1:{}", request.head.manifest).as_bytes())
+        .unwrap();
+    assert_eq!(
+        mgr.commit_sync_push(&caller, request).unwrap().frontier,
+        "F1"
+    );
+}

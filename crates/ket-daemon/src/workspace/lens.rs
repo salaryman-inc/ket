@@ -206,27 +206,24 @@ pub(crate) fn file_sha512_streaming(work_dir: &Path, rel: &str) -> Result<Option
     Ok(Some(hex::encode(hasher.finalize())))
 }
 
-pub(crate) fn language(rel: &str) -> Option<&'static str> {
-    if rel.ends_with(".d.ts")
-        || Path::new(rel)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("pyi"))
-        || ket_lang::suites::standalone_test(rel)
-    {
-        return None;
+fn offline_registry(root: &Path) -> Result<LanguageRegistry, String> {
+    let mut registry = ket_lang::create_default_language_registry();
+    let config = root.join(".ket/config.json");
+    if config.exists() {
+        let cfg: super::PersistedKetConfig = ket_crypto::schema::read(&config)?;
+        registry.set_opaque_paths(&cfg.superposition.opaque_paths);
+        if !cfg.external_plugins.is_empty() {
+            if !super::identity::verify_trust_anchors(root, None, &cfg, None)? {
+                return Err("Cannot authenticate plugin pins".into());
+            }
+            crate::plugins::register(&mut registry, root, &cfg.external_plugins, true)?;
+        }
     }
-    match Path::new(rel)
-        .extension()?
-        .to_str()?
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "ts" | "tsx" => Some("ts"),
-        "rs" => Some("rs"),
-        "py" => Some("py"),
-        "svelte" => Some("svelte"),
-        _ => None,
-    }
+    Ok(registry)
+}
+
+pub(crate) fn language<'a>(registry: &'a LanguageRegistry, rel: &str) -> Option<&'a str> {
+    registry.language_for_path(rel)
 }
 
 fn read_file(work_dir: &Path, rel: &str) -> Result<Option<Vec<u8>>, String> {
@@ -727,7 +724,9 @@ fn prepare_projection(
         return Ok(unchanged);
     }
     for rel in next.base_node_names.keys() {
-        let Some(lang) = language(rel) else { continue };
+        let Some(lang) = language(registry, rel) else {
+            continue;
+        };
         let raw = &next.file_hashes[rel];
         let previous = old.filter(|m| {
             m.file_hashes.contains_key(rel)
@@ -1324,7 +1323,7 @@ fn reconcile(
             if let Some(decls) = local
                 .as_deref()
                 .and_then(|bytes| std::str::from_utf8(bytes).ok())
-                .and_then(|source| merge::hashes(registry, language(rel)?, source))
+                .and_then(|source| merge::hashes(registry, language(registry, rel)?, source))
             {
                 preserve_dirty_code_nodes(
                     old,
@@ -1378,8 +1377,11 @@ fn reconcile(
         preserved.push(rel.clone());
         let remote_changed = old.file_hashes.get(rel) != next.file_hashes.get(rel);
         let had_preserved = old.has_preserved_for(rel);
-        if let (Some(local_bytes), Some(remote_bytes), Some(lang)) = (local, remote, language(rel))
-        {
+        if let (Some(local_bytes), Some(remote_bytes), Some(lang)) = (
+            local,
+            remote,
+            language(registry, rel).filter(|_| graph.find_asset_by_path(rel).is_none()),
+        ) {
             let eff_decls = old.effective_base_declarations(rel);
             let final_local = if let Some(decls) =
                 eff_decls.as_ref().filter(|_| remote_changed || had_preserved)

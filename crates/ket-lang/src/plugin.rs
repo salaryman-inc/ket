@@ -1,8 +1,5 @@
-//! Tier-2 External Language Plugin ABI (`ket.plugin/v1`) over sandboxed stdio JSON-RPC 2.0.
-//!
-//! Enforces mandatory `SHA-512` digest pinning before every invocation, copies verified bytes
-//! into an isolated scratch directory to eliminate TOCTOU tampering, executes the plugin inside
-//! Ket's OS-level sandbox (`sandbox.rs`), and supports lossless span-indexed projection (#39).
+//! Signed, staged language adapters. V1 uses EOF framing and v2 uses persistent JSON lines.
+mod session;
 
 use crate::python::python_interpreter_in;
 use crate::registry::{
@@ -25,6 +22,15 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 /// Versioned stdio JSON-RPC protocol identifier required from Tier-2 plugins.
+pub const V2: &str = "ket.plugin/v2";
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TestCase {
+    pub node_id: NodeId,
+    pub witness: Witness,
+}
+
 pub const PLUGIN_PROTOCOL_VERSION: &str = "ket.plugin/v1";
 
 /// Handshake capabilities declared by a Tier-2 plugin via `plugin/capabilities`.
@@ -40,6 +46,10 @@ pub struct ExternalPluginCapabilities {
     pub supports_verify: bool,
     #[serde(default)]
     pub supports_resources: bool,
+    #[serde(default)]
+    pub discover_tests: bool,
+    #[serde(default)]
+    pub structural_merge: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -94,7 +104,7 @@ struct ExtractResourcesResponse {
     added_assumptions: Vec<ResourceAssumptionEntry>,
 }
 
-/// Tier-2 external language adapter communicating over versioned stdio JSON-RPC (`ket.plugin/v1`)
+/// Tier-2 external language adapter communicating over versioned stdio JSON-RPC
 /// inside Ket's fail-closed OS sandbox after mandatory `SHA-512` digest verification.
 #[derive(Debug)]
 pub struct ExternalPluginAdapter {
@@ -102,6 +112,7 @@ pub struct ExternalPluginAdapter {
     runtime: Option<String>,
     runtime_args: Vec<String>,
     sandbox_policy: SandboxPolicy,
+    session: session::Session,
     capabilities: OnceLock<ExternalPluginCapabilities>,
 }
 
@@ -123,6 +134,7 @@ impl ExternalPluginAdapter {
             runtime: None,
             runtime_args: Vec::new(),
             sandbox_policy: policy,
+            session: session::Session::default(),
             capabilities: OnceLock::new(),
         })
     }
@@ -172,15 +184,29 @@ impl ExternalPluginAdapter {
         }
     }
 
-    /// Query and validate the plugin's `ket.plugin/v1` capabilities handshake.
+    /// Query and validate the versioned capabilities handshake.
     pub fn capabilities(&self) -> Result<ExternalPluginCapabilities, String> {
         if let Some(caps) = self.capabilities.get() {
             return Ok(caps.clone());
         }
         let (val, _) = self.invoke_rpc("plugin/capabilities", &json!({}), None)?;
-        let caps: ExternalPluginCapabilities = serde_json::from_value(val)
-            .map_err(|e| format!("Invalid plugin/capabilities response for {}: {e}", self.pin.id))?;
-        if caps.protocol != PLUGIN_PROTOCOL_VERSION {
+        let caps: ExternalPluginCapabilities = serde_json::from_value(val).map_err(|e| {
+            format!(
+                "Invalid plugin/capabilities response for {}: {e}",
+                self.pin.id
+            )
+        })?;
+        if caps.protocol == V2
+            && (caps.id != self.pin.id
+                || self
+                    .pin
+                    .extensions
+                    .iter()
+                    .any(|e| !caps.extensions.contains(e)))
+        {
+            return Err("Plugin handshake does not match pin".into());
+        }
+        if caps.protocol != PLUGIN_PROTOCOL_VERSION && caps.protocol != V2 {
             return Err(format!(
                 "Unsupported plugin protocol \"{}\" for \"{}\" (expected \"{PLUGIN_PROTOCOL_VERSION}\")",
                 caps.protocol, self.pin.id
@@ -241,12 +267,7 @@ impl ExternalPluginAdapter {
         }
     }
 
-    fn invoke_rpc(
-        &self,
-        method: &str,
-        params: &Value,
-        policy_override: Option<&SandboxPolicy>,
-    ) -> Result<(Value, SandboxTelemetry), String> {
+    fn stage(&self) -> Result<(tempfile::TempDir, String, Vec<String>), String> {
         let verified_bytes = self.verify_and_read_plugin_bytes()?;
         let scratch = tempfile::tempdir()
             .map_err(|e| format!("Failed to create plugin sandbox scratch dir: {e}"))?;
@@ -269,8 +290,21 @@ impl ExternalPluginAdapter {
         }
 
         let (program, owned_args) = self.resolve_invocation(&staged_entry);
-        let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+        Ok((scratch, program, owned_args))
+    }
+
+    fn invoke_rpc(
+        &self,
+        method: &str,
+        params: &Value,
+        policy_override: Option<&SandboxPolicy>,
+    ) -> Result<(Value, SandboxTelemetry), String> {
         let policy = policy_override.unwrap_or(&self.sandbox_policy);
+        if self.capabilities.get().is_some_and(|c| c.protocol == V2) {
+            return self.session.invoke(self, method, params, policy);
+        }
+        let (scratch, program, owned_args) = self.stage()?;
+        let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
 
         let request = json!({
             "jsonrpc": "2.0",
@@ -281,14 +315,11 @@ impl ExternalPluginAdapter {
         let mut payload = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
         payload.push(b'\n');
 
-        let output = run_sandboxed_stdio_with_policy(
-            &program,
-            &arg_refs,
-            scratch.path(),
-            &payload,
-            policy,
-        )
-        .map_err(|e| format!("Failed to launch external plugin \"{}\": {e}", self.pin.id))?;
+        let output =
+            run_sandboxed_stdio_with_policy(&program, &arg_refs, scratch.path(), &payload, policy)
+                .map_err(|e| {
+                    format!("Failed to launch external plugin \"{}\": {e}", self.pin.id)
+                })?;
 
         if output.timed_out {
             return Err(format!(
@@ -331,7 +362,7 @@ impl ExternalPluginAdapter {
                 self.pin.id
             )
         })?;
-        if resp.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        if resp.get("jsonrpc").and_then(Value::as_str) != Some("2.0") || resp["id"] != 1 {
             return Err(format!(
                 "External plugin \"{}\" returned non-2.0 JSON-RPC envelope for {method}",
                 self.pin.id
@@ -347,16 +378,32 @@ impl ExternalPluginAdapter {
                 self.pin.id
             ));
         }
-        let result = resp
-            .get("result")
-            .cloned()
-            .ok_or_else(|| {
-                format!(
-                    "External plugin \"{}\" omitted result field for {method}",
-                    self.pin.id
-                )
-            })?;
+        let result = resp.get("result").cloned().ok_or_else(|| {
+            format!(
+                "External plugin \"{}\" omitted result field for {method}",
+                self.pin.id
+            )
+        })?;
         Ok((result, output.telemetry))
+    }
+    fn batch(&self, method: &str, files: &[Value]) -> Result<Vec<Value>, String> {
+        if self.capabilities()?.protocol != V2 {
+            return files
+                .iter()
+                .map(|f| self.invoke_rpc(method, f, None).map(|v| v.0))
+                .collect();
+        }
+        let mut results = Vec::new();
+        for chunk in files.chunks(32) {
+            let (value, _) =
+                self.invoke_rpc(&format!("{method}s"), &json!({"files":chunk}), None)?;
+            let items = value["files"]
+                .as_array()
+                .filter(|a| a.len() == chunk.len())
+                .ok_or("Malformed plugin batch")?;
+            results.extend_from_slice(items);
+        }
+        Ok(results)
     }
 }
 
@@ -397,6 +444,52 @@ fn file_to_plugin_module(root: &Path, abs: &Path, extensions: &[String]) -> Modu
 }
 
 impl LanguageAdapter for ExternalPluginAdapter {
+    fn propose_merge(
+        &self,
+        base: &str,
+        writers: &[&str],
+    ) -> Result<Option<crate::source_merge::Proposal>, String> {
+        let caps = self.capabilities()?;
+        if caps.protocol != V2 || caps.structural_merge.as_deref() != Some("ket.merge/v1") {
+            return Ok(None);
+        }
+        let (v, _) = self.invoke_rpc(
+            "plugin/merge",
+            &json!({"protocol":"ket.merge/v1","base":base,"variants":writers}),
+            None,
+        )?;
+        serde_json::from_value(v)
+            .map(Some)
+            .map_err(|e| e.to_string())
+    }
+
+    fn discover_tests(&self, graph: &SemanticGraph) -> Result<Vec<TestCase>, String> {
+        let caps = self.capabilities()?;
+        if caps.protocol != V2 || !caps.discover_tests {
+            return Ok(vec![]);
+        }
+        let nodes = graph
+            .nodes
+            .values()
+            .filter(|n| n.language == self.pin.id)
+            .collect::<Vec<_>>();
+        let (v, _) = self.invoke_rpc("plugin/discover_tests", &json!({"nodes":nodes}), None)?;
+        let cases: Vec<TestCase> =
+            serde_json::from_value(v["cases"].clone()).map_err(|e| e.to_string())?;
+        let mut ids = BTreeSet::new();
+        for case in &cases {
+            if graph
+                .get_node(&case.node_id)
+                .is_none_or(|n| n.language != self.pin.id)
+                || !case.witness.id.starts_with(&format!("{}:", self.pin.id))
+                || !ids.insert(&case.witness.id)
+            {
+                return Err("Invalid plugin test identity".into());
+            }
+        }
+        Ok(cases)
+    }
+
     fn id(&self) -> &str {
         &self.pin.id
     }
@@ -414,24 +507,24 @@ impl LanguageAdapter for ExternalPluginAdapter {
         source_dir: &Path,
         files: &[PathBuf],
     ) -> Result<LanguageIngestOutput, String> {
-        let _caps = self.capabilities()?;
+        let caps = self.capabilities()?;
         let mut nodes = Vec::new();
         let mut total_edges = 0usize;
         let mut modules = BTreeSet::new();
 
+        let mut requests = vec![];
         for abs in files {
             let rel = rel_posix(source_dir, abs);
             let module = file_to_plugin_module(source_dir, abs, &self.pin.extensions);
             let source = fs::read_to_string(abs).map_err(|e| e.to_string())?;
-            let (res_val, _) = self.invoke_rpc(
-                "plugin/parse_file",
-                &json!({
-                    "filePath": rel,
-                    "module": module,
-                    "source": source,
-                }),
-                None,
-            )?;
+            requests.push(json!({"filePath":rel,"module":module,"source":source}));
+        }
+        for (request, res_val) in requests
+            .iter()
+            .zip(self.batch("plugin/parse_file", &requests)?)
+        {
+            let rel = request["filePath"].as_str().unwrap().to_owned();
+            let module = request["module"].as_str().unwrap().to_owned();
             let parsed: ParseFileResponse = serde_json::from_value(res_val).map_err(|e| {
                 format!(
                     "Invalid plugin/parse_file response from \"{}\": {e}",
@@ -447,6 +540,13 @@ impl LanguageAdapter for ExternalPluginAdapter {
                 }
                 if node.module.is_empty() {
                     node.module.clone_from(&module);
+                }
+                if caps.protocol == V2
+                    && (node.language != self.pin.id
+                        || node.file_path.as_ref() != Some(&rel)
+                        || node.module != module)
+                {
+                    return Err("Plugin returned a foreign declaration".into());
                 }
                 modules.insert(node.module.clone());
                 total_edges += node.edges.len();
@@ -470,12 +570,12 @@ impl LanguageAdapter for ExternalPluginAdapter {
         graph: &SemanticGraph,
         input: &LanguageBindRequest,
     ) -> Result<LanguageBindResult, String> {
-        let _caps = self.capabilities()?;
+        let caps = self.capabilities()?;
         let context_nodes: Vec<&SemanticNode> = graph
             .nodes
             .values()
             .filter(|n| {
-                n.language == self.pin.id
+                (caps.protocol != V2 && n.language == self.pin.id)
                     || n.module == input.module
                     || input.target_node_id.as_deref() == Some(n.id.as_str())
                     || n.kind.is_polyglot_resource()
@@ -515,8 +615,8 @@ impl LanguageAdapter for ExternalPluginAdapter {
         graph: &SemanticGraph,
         modules: &BTreeSet<ModuleName>,
     ) -> Result<Vec<ProjectedModule>, String> {
-        let _caps = self.capabilities()?;
-        let mut out = Vec::new();
+        let caps = self.capabilities()?;
+        let mut requests = Vec::new();
         for module in modules {
             let mut mod_nodes: Vec<&SemanticNode> = graph
                 .get_nodes_by_module(module)
@@ -527,11 +627,7 @@ impl LanguageAdapter for ExternalPluginAdapter {
                 continue;
             }
             mod_nodes = graph.order_module_nodes(&mod_nodes);
-            let default_ext = self
-                .pin
-                .extensions
-                .first()
-                .map_or(".txt", String::as_str);
+            let default_ext = self.pin.extensions.first().map_or(".txt", String::as_str);
             let file_path = mod_nodes
                 .iter()
                 .find_map(|n| n.file_path.clone())
@@ -540,22 +636,29 @@ impl LanguageAdapter for ExternalPluginAdapter {
             for n in &mod_nodes {
                 rendered_bodies.insert(n.id.clone(), render_node_body(n, graph)?);
             }
-            let (res_val, _) = self.invoke_rpc(
-                "plugin/project_file",
-                &json!({
-                    "module": module,
-                    "filePath": file_path,
-                    "nodes": mod_nodes,
-                    "renderedBodies": rendered_bodies,
-                }),
-                None,
-            )?;
+            requests.push(json!({"module":module,"filePath":file_path,"nodes":mod_nodes,"renderedBodies":rendered_bodies}));
+        }
+        let mut out = vec![];
+        for (request, res_val) in requests
+            .iter()
+            .zip(self.batch("plugin/project_file", &requests)?)
+        {
             let projected: ProjectedModule = serde_json::from_value(res_val).map_err(|e| {
                 format!(
                     "Invalid plugin/project_file response from \"{}\": {e}",
                     self.pin.id
                 )
             })?;
+            if caps.protocol == V2
+                && (request["module"] != projected.module_name
+                    || request["filePath"]
+                        != projected
+                            .file_path
+                            .as_deref()
+                            .unwrap_or(&projected.file_name))
+            {
+                return Err("Plugin returned a foreign projection".into());
+            }
             out.push(projected);
         }
         Ok(out)
@@ -635,16 +738,12 @@ impl LanguageAdapter for ExternalPluginAdapter {
             .witness_results
             .into_iter()
             .map(|mut wr| {
-                if wr.sandbox.is_none() {
-                    wr.sandbox = Some(telemetry.clone());
-                }
+                wr.sandbox = Some(telemetry.clone());
                 wr
             })
             .collect();
         let mut type_errors = parsed.type_errors;
-        let ok = parsed.ok
-            && type_errors.is_empty()
-            && witness_results.iter().all(|w| w.passed);
+        let ok = parsed.ok && type_errors.is_empty() && witness_results.iter().all(|w| w.passed);
         if !ok && type_errors.is_empty() && witness_results.iter().all(|w| w.passed) {
             type_errors.push(format!(
                 "External plugin \"{}\" reported verification failure (ok: false) without diagnostics",
@@ -666,7 +765,10 @@ impl LanguageAdapter for ExternalPluginAdapter {
         })
     }
 
-    fn extract_resources(&self, graph: &SemanticGraph) -> Result<PolyglotResourceLinkResult, String> {
+    fn extract_resources(
+        &self,
+        graph: &SemanticGraph,
+    ) -> Result<PolyglotResourceLinkResult, String> {
         let caps = self.capabilities()?;
         if !caps.supports_resources {
             return Ok(PolyglotResourceLinkResult::default());
@@ -676,11 +778,8 @@ impl LanguageAdapter for ExternalPluginAdapter {
             .values()
             .filter(|n| n.language == self.pin.id || n.kind.is_polyglot_resource())
             .collect();
-        let (res_val, _) = self.invoke_rpc(
-            "plugin/extract_resources",
-            &json!({ "nodes": nodes }),
-            None,
-        )?;
+        let (res_val, _) =
+            self.invoke_rpc("plugin/extract_resources", &json!({ "nodes": nodes }), None)?;
         let parsed: ExtractResourcesResponse = serde_json::from_value(res_val).map_err(|e| {
             format!(
                 "Invalid plugin/extract_resources response from \"{}\": {e}",
@@ -710,7 +809,12 @@ impl LanguageAdapter for ExternalPluginAdapter {
             hasher.update(s.as_bytes());
         };
         h.update(b"ket-ext-plugin-fp-v1:");
-        feed(&mut h, PLUGIN_PROTOCOL_VERSION);
+        feed(
+            &mut h,
+            self.capabilities
+                .get()
+                .map_or(PLUGIN_PROTOCOL_VERSION, |caps| caps.protocol.as_str()),
+        );
         feed(&mut h, &self.pin.id);
         feed(&mut h, &self.pin.expected_sha512.to_ascii_lowercase());
         let mut exts: Vec<String> = self
@@ -739,4 +843,73 @@ impl LanguageAdapter for ExternalPluginAdapter {
         }
         Some(hex::encode(h.finalize()))
     }
+}
+
+/// Exercise a single-declaration fixture under the mandatory sandbox.
+pub fn conformance(entry: &Path, fixture: Option<&Path>) -> Result<(), String> {
+    let mut adapter = ExternalPluginAdapter::new(
+        ExternalLanguagePluginPin {
+            id: "probe".into(),
+            extensions: vec![".probe".into()],
+            entry_path: entry.display().to_string(),
+            expected_sha512: crate::sha512_hex(&fs::read(entry).map_err(|e| e.to_string())?),
+        },
+        SandboxPolicy::default(),
+    )?;
+    let (reply, telemetry) = adapter.invoke_rpc("plugin/capabilities", &json!({}), None)?;
+    let caps: ExternalPluginCapabilities =
+        serde_json::from_value(reply.clone()).map_err(|e| e.to_string())?;
+    if !caps.span_indexed || !telemetry.violations.is_empty() {
+        return Err("Expected sandboxed span indexing".into());
+    }
+    adapter.pin.id = caps.id;
+    adapter.pin.extensions = caps.extensions;
+    let caps = adapter.capabilities()?;
+    let ext = caps.extensions.first().ok_or("Missing file extension")?;
+    let source = if let Some(path) = fixture {
+        fs::read_to_string(path).map_err(|e| e.to_string())?
+    } else {
+        reply["fixture"]
+            .as_str()
+            .ok_or("Provide --fixture with a single declaration")?
+            .to_string()
+    };
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let path = crate::files::write_output_file(dir.path(), &format!("example{ext}"), &source)?;
+    let mut graph = adapter.ingest_files(dir.path(), &[path])?.graph;
+    let node = graph.nodes.values().next().ok_or("No declaration")?.clone();
+    if graph.nodes.len() != 1
+        || !node.is_span_indexed()
+        || node.name.is_empty()
+        || adapter
+            .project(&graph)?
+            .first()
+            .is_none_or(|m| m.code != source)
+    {
+        return Err("Lossless projection failed".into());
+    }
+    let request = LanguageBindRequest {
+        module: node.module.clone(),
+        code: source,
+        target_node_id: None,
+        behavior_tags: vec![],
+    };
+    let bound = adapter.bind_edit(&SemanticGraph::default(), &request)?;
+    if !matches!(bound.ops.as_slice(),[GraphOp::AddNode{node:n}] if n.name==node.name && n.body==node.body && n.symbol_spans==node.symbol_spans)
+    {
+        return Err("Bind/parse mismatch".into());
+    }
+    graph.apply_op(&GraphOp::RenameSymbol {
+        node_id: node.id,
+        new_name: "ketRenamed".into(),
+    })?;
+    if !adapter
+        .project(&graph)?
+        .iter()
+        .any(|m| m.code.contains("ketRenamed"))
+    {
+        return Err("Span rename failed".into());
+    }
+    println!("{} {} passed", caps.id, caps.protocol);
+    Ok(())
 }

@@ -8,6 +8,7 @@ mod lens;
 mod maintenance;
 mod migration;
 mod onboarding;
+mod plugin;
 mod private_lens;
 mod provenance;
 mod runner;
@@ -33,6 +34,29 @@ use ket_lang::{
 use std::path::{Path, PathBuf};
 
 mod watch;
+
+#[derive(clap::Args)]
+struct InitArgs {
+    #[arg(long)]
+    auto_install_plugins: bool,
+    #[arg(long)]
+    offline: bool,
+    #[arg(default_value = ".")]
+    src_dir: PathBuf,
+    #[arg(long)]
+    store: Option<PathBuf>,
+    #[arg(long)]
+    actor: Option<String>,
+    /// Generate a fresh key in a new bucket without disturbing an existing key at this path
+    #[arg(long, conflicts_with = "recover_key")]
+    new_identity: bool,
+    /// Recover an interrupted init by verifying and enrolling an existing private key file
+    #[arg(long, conflicts_with = "new_identity")]
+    recover_key: Option<PathBuf>,
+    /// Comma-separated declarative track topology (e.g. `main` or `dev,staging,prod`)
+    #[arg(long, value_delimiter = ',')]
+    tracks: Option<Vec<String>>,
+}
 
 #[derive(Parser)]
 #[command(
@@ -211,25 +235,6 @@ struct SignArgs {
 }
 
 #[derive(clap::Args)]
-struct InitArgs {
-    #[arg(default_value = ".")]
-    src_dir: PathBuf,
-    #[arg(long)]
-    store: Option<PathBuf>,
-    #[arg(long)]
-    actor: Option<String>,
-    /// Generate a fresh key in a new bucket without disturbing an existing key at this path
-    #[arg(long, conflicts_with = "recover_key")]
-    new_identity: bool,
-    /// Recover an interrupted init by verifying and enrolling an existing private key file
-    #[arg(long, conflicts_with = "new_identity")]
-    recover_key: Option<PathBuf>,
-    /// Comma-separated declarative track topology (e.g. `main` or `dev,staging,prod`)
-    #[arg(long, value_delimiter = ',')]
-    tracks: Option<Vec<String>>,
-}
-
-#[derive(clap::Args)]
 struct OpenArgs {
     src_dir: PathBuf,
     work_dir: PathBuf,
@@ -254,6 +259,8 @@ struct DeriveArgs {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Manage signed language, resource and storage packages
+    Plugin(Box<plugin::Args>),
     /// Reproduce a pinned binary output and update its .ket-derived lock
     Derive(Box<DeriveArgs>),
     /// Replace the workspace superposition policy and update the config trust anchor
@@ -500,8 +507,11 @@ fn run(cli: Cli) -> Result<(), String> {
         Commands::Clone(args) => return args.run(),
         Commands::Whoami { server } => return onboarding::whoami(server),
         Commands::Logout { server } => return onboarding::logout(&server),
+        Commands::Plugin(args) => return args.run(),
         Commands::Init(args) => {
             let InitArgs {
+                auto_install_plugins,
+                offline,
                 src_dir,
                 store,
                 actor,
@@ -526,12 +536,14 @@ fn run(cli: Cli) -> Result<(), String> {
             } else {
                 InitKeyMode::Default
             };
-            let (cfg, key, kp) = init_ket_workspace_with_options(
+            let pins = plugin::init(&src_dir, store_root, auto_install_plugins, offline)?;
+            let (cfg, key, kp) = ket_daemon::workspace::init_with_plugins(
                 store_root,
                 actor.as_deref(),
                 None,
                 &mode,
                 tracks_cfg,
+                pins,
             )?;
             if store.is_none() {
                 let mut ws = KetWorkspaceServer::new(&src_dir, None, McpProfile::Full)?;

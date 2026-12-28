@@ -693,6 +693,24 @@ impl SandboxedChild {
         stdin.flush()
     }
 
+    /// Include pipe backpressure in the request deadline, even when the child stops reading.
+    pub(crate) fn exchange(&mut self, line: String, timeout: Duration) -> Result<String, String> {
+        let mut input = self.stdin.take().ok_or("Worker stdin closed")?;
+        let start = std::time::Instant::now();
+        let (tx, rx) = mpsc::sync_channel(1);
+        thread::spawn(move || {
+            let result = writeln!(input, "{line}").and_then(|()| input.flush());
+            let _ = tx.send((input, result));
+        });
+        let Ok((input, result)) = rx.recv_timeout(timeout) else {
+            self.kill();
+            return Err("Plugin write timed out".into());
+        };
+        self.stdin = Some(input);
+        result.map_err(|e| e.to_string())?;
+        self.read_line_timeout(timeout.saturating_sub(start.elapsed()))
+    }
+
     /// Read the next line from the sandboxed worker's stdout with a strict wall-clock deadline.
     ///
     /// On timeout, terminates the sandboxed worker process tree immediately so no wedged
@@ -760,7 +778,7 @@ fn spawn_stdout_line_reader<R: Read + Send + 'static>(
     mpsc::Receiver<std::io::Result<String>>,
     thread::JoinHandle<()>,
 ) {
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = mpsc::sync_channel(1);
     let handle = thread::spawn(move || {
         let mut buf_reader = BufReader::new(reader);
         loop {

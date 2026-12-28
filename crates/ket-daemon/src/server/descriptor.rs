@@ -104,13 +104,24 @@ impl DaemonClient {
             return Ok(None);
         }
         let lock = open_lock(&dir)?;
-        match lock.try_lock() {
-            Ok(()) => return Ok(None),
-            Err(TryLockError::WouldBlock) => {}
-            Err(e) => return Err(e.to_string()),
-        }
-        let bytes = fs::read(dir.join("daemon.json"))
-            .map_err(|e| format!("Read active daemon.json: {e}"))?;
+        let deadline = std::time::Instant::now() + Duration::from_millis(250);
+        let bytes = loop {
+            match lock.try_lock() {
+                Ok(()) => return Ok(None),
+                Err(TryLockError::WouldBlock) => {}
+                Err(e) => return Err(e.to_string()),
+            }
+            match fs::read(dir.join("daemon.json")) {
+                Ok(bytes) => break bytes,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::NotFound
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => return Err(format!("Read active daemon.json: {e}")),
+            }
+        };
         let descriptor: Descriptor =
             serde_json::from_slice(&bytes).map_err(|e| format!("Invalid daemon.json: {e}"))?;
         if descriptor.schema_version != 1

@@ -1,6 +1,7 @@
 pub mod gc;
 pub mod git;
 pub mod object_store;
+pub mod plugins;
 pub mod range;
 pub mod releases;
 pub mod remote;

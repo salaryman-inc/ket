@@ -3049,6 +3049,24 @@ fn pull_from_store_locked(
     ws.check_remote_sync_anchor(remote_key, inventory)?;
     let merged_releases = crate::releases::merge(&ws.releases, &inventory.releases)?;
     for (id, digest) in &inventory.required_plugins {
+        if ws.auto_install_plugins && !ws.external_plugins.iter().any(|p| p.id == *id) {
+            let manager = crate::plugins::Manager::open()?;
+            let mut lock = crate::plugins::Lock::read(&ws.store_root)?;
+            lock.add(manager.select(id, Some(digest))?);
+            let pins = manager.resolve(&lock, crate::plugins::offline())?;
+            let pin = pins
+                .into_iter()
+                .find(|pin| pin.id == *id)
+                .ok_or("Missing language capability")?;
+            lock.save(&ws.store_root)?;
+            crate::plugins::register(
+                std::sync::Arc::get_mut(&mut ws.registry).ok_or("Plugin registry in use")?,
+                &ws.store_root,
+                std::slice::from_ref(&pin),
+                false,
+            )?;
+            ws.external_plugins.push(pin);
+        }
         let pin = ws.external_plugins.iter()
             .find(|pin| pin.id == *id && pin.expected_sha512 == *digest)
             .ok_or_else(|| format!("Required plugin {id:?} (SHA-512 {digest:?}) missing. Install locally and pass --plugin-pin FILE to ket clone"))?;

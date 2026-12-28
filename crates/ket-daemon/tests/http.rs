@@ -146,6 +146,23 @@ fn clients_receive_live_commits_and_conflicts_while_reads_bypass_the_verifier() 
 }
 
 #[test]
+fn discovery_rechecks_missing_descriptor_until_unlock_or_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let ket = dir.path().join(".ket");
+    fs::create_dir(&ket).unwrap();
+    let lock = fs::File::create(ket.join("daemon.lock")).unwrap();
+    lock.lock().unwrap();
+    let err = DaemonClient::discover(dir.path()).unwrap_err();
+    assert!(err.contains("Read active daemon.json"), "{err}");
+    let shutdown = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        drop(lock);
+    });
+    assert!(DaemonClient::discover(dir.path()).unwrap().is_none());
+    shutdown.join().unwrap();
+}
+
+#[test]
 fn descriptor_lifetime_auth_and_origin_rejections() {
     let (dir, ws) = workspace();
     let shared = Arc::new(Mutex::new(ws));

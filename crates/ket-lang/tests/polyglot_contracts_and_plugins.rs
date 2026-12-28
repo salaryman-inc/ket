@@ -285,6 +285,10 @@ fn external_tier2_plugin_ingests_edits_projects_verifies_and_fails_closed_on_tam
     let adapter = ExternalPluginAdapter::new(pin, policy).unwrap();
     let caps = adapter.capabilities().unwrap();
     assert_eq!(caps.protocol, PLUGIN_PROTOCOL_VERSION);
+    assert!(adapter
+        .propose_merge("ab", &["Ab", "aB"])
+        .unwrap()
+        .is_none());
     assert_eq!(caps.id, "toy");
     assert!(caps.span_indexed);
 

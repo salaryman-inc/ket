@@ -18,6 +18,21 @@ use std::path::{Path, PathBuf};
 
 pub(super) use tree::{after_land, ensure_lens, initialize, prepare_land};
 
+#[derive(clap::Args)]
+pub(super) struct CheckoutArgs {
+    frontier: String,
+    /// Export only matching path prefixes
+    #[arg(long, requires = "out")]
+    path: Vec<String>,
+    /// Use a reviewed historical package lock from this directory
+    #[arg(long, requires = "out")]
+    plugin_root: Option<PathBuf>,
+    #[arg(long)]
+    offline: bool,
+    #[arg(long, visible_alias = "out-dir")]
+    out: Option<PathBuf>,
+}
+
 #[derive(Subcommand)]
 pub(super) enum Command {
     /// Manage atomic Goals and bind the current lens
@@ -49,11 +64,7 @@ pub(super) enum Command {
     /// Land a signed inverse without changing working files
     Revert { patch: String },
     /// Inspect a frontier or export it into a new directory
-    Checkout {
-        frontier: String,
-        #[arg(long, visible_alias = "out-dir")]
-        out: Option<PathBuf>,
-    },
+    Checkout(Box<CheckoutArgs>),
     /// Inspect, configure, and integrate tracks or manage proposals
     Track {
         #[command(subcommand)]
@@ -391,7 +402,14 @@ pub(super) fn run(command: Command) -> Result<(), String> {
         Command::Diff(args) => range::run(&ws, &lens_dir, &args),
         Command::Log { json } => history::print(&ws, None, json),
         Command::Show { revision, json } => history::print(&ws, Some(&revision), json),
-        Command::Checkout { frontier, out } => history::checkout(&ws, &frontier, out.as_deref()),
+        Command::Checkout(args) => history::checkout(
+            &ws,
+            &args.frontier,
+            args.out.as_deref(),
+            &args.path,
+            args.plugin_root.as_deref(),
+            args.offline,
+        ),
         Command::Revert { patch } => history::revert(&mut ws, &patch),
         Command::Resolve(_) => unreachable!(),
         Command::Track { action } => {
