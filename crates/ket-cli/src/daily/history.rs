@@ -118,7 +118,11 @@ fn verified(ws: &KetWorkspaceServer) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn print(ws: &KetWorkspaceServer, revision: Option<&str>) -> Result<(), String> {
+pub(super) fn print(
+    ws: &KetWorkspaceServer,
+    revision: Option<&str>,
+    json: bool,
+) -> Result<(), String> {
     let history = History::read(ws)?;
     let mut labels = BTreeMap::new();
     for (n, group) in history.groups.iter().enumerate() {
@@ -126,6 +130,7 @@ pub(super) fn print(ws: &KetWorkspaceServer, revision: Option<&str>) -> Result<(
             labels.insert(e.index, format!("F{n}"));
         }
     }
+    let mut entries = Vec::new();
     let mut found = false;
     for e in ws.log.entries.iter().rev() {
         let p = &e.patch;
@@ -143,6 +148,21 @@ pub(super) fn print(ws: &KetWorkspaceServer, revision: Option<&str>) -> Result<(
         } else {
             "INVALID"
         };
+        if json {
+            let mut entry = serde_json::json!({
+                "frontier": label, "patchId": p.id, "author": p.author, "intent": p.intent,
+                "goalId": p.goal_id, "sessionId": p.session_id(), "metadata": p.metadata,
+                "baseFrontier": p.base_frontier, "parents": p.parents,
+                "index": e.index, "entryHash": e.entry_hash, "signatureVerified": signature == "verified",
+            });
+            if revision.is_some() {
+                entry["operations"] = serde_json::json!(p.mutates.iter().map(|op|
+                    serde_json::json!({"kind": operation(op), "nodeId": op.target_node_id()})
+                ).collect::<Vec<_>>());
+            }
+            entries.push(entry);
+            continue;
+        }
         println!(
             "{label}  {}  {}  signature={signature}  {}",
             p.id, p.author, p.intent
@@ -161,11 +181,20 @@ pub(super) fn print(ws: &KetWorkspaceServer, revision: Option<&str>) -> Result<(
         }
     }
     if revision.is_none_or(|s| s == "F0") {
-        println!("F0  genesis  {} nodes", ws.genesis_graph.nodes.len());
+        if !json {
+            println!("F0  genesis  {} nodes", ws.genesis_graph.nodes.len());
+        }
     } else if !found {
         return Err(format!("Unknown patch or frontier {}", revision.unwrap()));
     }
     verified(ws)?;
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({"entries":entries,"auditVerified":true,"genesisNodes":ws.genesis_graph.nodes.len()})
+        );
+        return Ok(());
+    }
     println!(
         "Audit verified: {} entries, SHA-512 chain and ML-DSA-87 signatures",
         ws.log.entries.len()

@@ -172,6 +172,7 @@ mod tests {
         mutates: Vec<GraphOp>,
     ) -> CausalPatch {
         CausalPatch {
+            metadata: std::collections::BTreeMap::new(),
             id: id.to_string(),
             author: author.to_string(),
             intent: id.to_string(),

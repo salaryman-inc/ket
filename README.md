@@ -203,6 +203,20 @@ ket show F1                 # or a patch ID printed by land
 ket sync
 ```
 
+Use signed correlation tags to follow a task across tools.
+
+```sh
+ket land --goal checkout --session run-17 --meta ticket=SHOP-42 --meta job=build-6
+ket log --json
+ket show F1 --json
+```
+
+The same flags work with `ket resolve` and `ket lens spawn`. Spawning a lens stores defaults in `.ket-lens/manifest.json` under `goalId`, `sessionId` and `metadata`. Explicit flags override the corresponding defaults for one operation. Each `--meta` overrides just its key. The merged map accepts up to 16 distinct keys of 1–64 visible ASCII characters without spaces. Values can contain up to 256 Unicode characters without control characters. The CLI splits at the first `=` and rejects repeated keys.
+
+**Keep secrets out of these fields.** They are public audit data. Ket includes nonempty metadata in the patch digest, signature and audit chain. Older patches omit it and retain their original signed bytes. The session belongs to the patch principal. JSON history returns an `entries` array with `goalId`, `sessionId` and `metadata` on each entry. SLSA audit summaries and patch events carry these fields when present. A batched Frontier event reports the latest patch's tags. Solve and push spans carry goal and session identifiers.
+
+MCP `ket_land` and `ket_resolve` accept the same fields, for example `{"goalId":"checkout","sessionId":"run-17","metadata":{"ticket":"SHOP-42"}}` alongside the edit or resolution. Supply identical fields for preparation and submission. In the full profile, `ket_story` requires `goalId` and can filter the narrative by session and any subset of the tags.
+
 When agents disagree, `ket status` lists the pending patches and conflicts. Run `ket diff <symbol>` to compare variants, then `ket resolve <symbol>` to choose one interactively. You can also use `--take 2`, `--file path/to/definition` or `--editor` (set `VISUAL` or `EDITOR` to an executable). Use the node ID or `module::symbol` to disambiguate names. Ket signs the resolution locally with the active enrolled signing key.
 
 `ket checkout F0` inspects the initial snapshot. Add `--out ../old-snapshot` to export into a **new** directory. `ket revert <patch-id>` lands a signed inverse and refuses overlapping edits or a failed verification. Use `ket excise <actor>` only for a compromised actor. This also removes causally tainted work. After a resolution, revert or excision, run `ket sync` to bring the frontier into your working files.

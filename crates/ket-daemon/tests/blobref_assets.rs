@@ -175,6 +175,7 @@ fn concurrent_asset_move_and_byte_edit_commute_with_stable_creation_node_id() {
     assert_eq!(classify_op_pair(&edit_op, &move_op), PairRelation::Commutes);
 
     let mut patch_move = CausalPatch {
+        metadata: std::collections::BTreeMap::new(),
         id: "p_move".into(),
         author: "dev".into(),
         intent: "move binary".into(),
@@ -192,6 +193,7 @@ fn concurrent_asset_move_and_byte_edit_commute_with_stable_creation_node_id() {
         authorization: None,
     };
     let mut patch_edit = CausalPatch {
+        metadata: std::collections::BTreeMap::new(),
         id: "p_edit".into(),
         author: "dev".into(),
         intent: "edit binary".into(),

@@ -752,6 +752,8 @@ fn manifest_bindings_preserve_across_sync_and_fail_closed_on_in_repo_key_file() 
         source_dir: Some(ws.source_dir.canonicalize().unwrap()),
         actor_id: Some("agent-b".into()),
         goal_id: Some("goal-bind".into()),
+        session_id: None,
+        metadata: std::collections::BTreeMap::new(),
         key_file: Some(external_key.clone()),
         cert_file: Some(external_cert.clone()),
     });

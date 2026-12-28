@@ -139,6 +139,14 @@ pub struct LocalLensManifest {
     /// Optional default narrative/story grouping tag attached to patches landed from this lens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "ket_core::deserialize_metadata"
+    )]
+    pub metadata: BTreeMap<String, String>,
     /// External path to the actor's ML-DSA-87 private key file (must stay outside the lens and workspace).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_file: Option<PathBuf>,
@@ -159,6 +167,14 @@ pub struct LensBinding {
     pub actor_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "ket_core::deserialize_metadata"
+    )]
+    pub metadata: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_file: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -253,6 +269,20 @@ fn remove_file(work_dir: &Path, rel: &str) -> Result<(), String> {
 }
 
 impl LocalLensManifest {
+    pub fn patch_correlation(
+        &self,
+        overrides: ket_core::PatchCorrelation,
+    ) -> Result<ket_core::PatchCorrelation, String> {
+        let mut metadata = self.metadata.clone();
+        metadata.extend(overrides.metadata);
+        ket_core::validate_metadata(&metadata)?;
+        Ok(ket_core::PatchCorrelation {
+            goal_id: overrides.goal_id.or_else(|| self.goal_id.clone()),
+            session_id: overrides.session_id.or_else(|| self.session_id.clone()),
+            metadata,
+        })
+    }
+
     /// Validate any bound `keyFile` path against `lens_root`, manifest `storeRoot`/`sourceDir`,
     /// and any caller-supplied extra workspace roots.
     pub fn validate_bindings(
@@ -260,6 +290,7 @@ impl LocalLensManifest {
         lens_root: &Path,
         extra_forbidden_roots: &[&Path],
     ) -> Result<(), String> {
+        ket_core::validate_metadata(&self.metadata)?;
         if let Some(ref key_file) = self.key_file {
             let mut roots: Vec<&Path> = extra_forbidden_roots.to_vec();
             if let Some(ref sr) = self.store_root {
@@ -279,6 +310,8 @@ impl LocalLensManifest {
         self.source_dir = binding.source_dir;
         self.actor_id = binding.actor_id;
         self.goal_id = binding.goal_id;
+        self.session_id = binding.session_id;
+        self.metadata = binding.metadata;
         self.key_file = binding.key_file;
         self.cert_file = binding.cert_file;
     }
@@ -290,6 +323,8 @@ impl LocalLensManifest {
         self.source_dir.clone_from(&other.source_dir);
         self.actor_id.clone_from(&other.actor_id);
         self.goal_id.clone_from(&other.goal_id);
+        self.session_id.clone_from(&other.session_id);
+        self.metadata.clone_from(&other.metadata);
         self.key_file.clone_from(&other.key_file);
         self.cert_file.clone_from(&other.cert_file);
     }
@@ -501,6 +536,8 @@ fn project(
         source_dir: None,
         actor_id: None,
         goal_id: None,
+        session_id: None,
+        metadata: std::collections::BTreeMap::new(),
         key_file: None,
         cert_file: None,
     };

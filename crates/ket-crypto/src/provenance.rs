@@ -37,6 +37,16 @@ pub struct AuditChainRecord {
     pub patch_id: String,
     pub author: String,
     pub intent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "ket_core::deserialize_metadata"
+    )]
+    pub metadata: BTreeMap<String, String>,
     pub prev_hash: String,
     pub entry_hash: String,
     pub signed: bool,
@@ -283,6 +293,9 @@ pub fn build_slsa_provenance_bundle(input: ProvenanceBuildInput<'_>) -> SlsaProv
             patch_id: entry.patch.id.clone(),
             author: entry.patch.author.clone(),
             intent: entry.patch.intent.clone(),
+            goal_id: entry.patch.goal_id.clone(),
+            session_id: entry.patch.session_id().map(str::to_owned),
+            metadata: entry.patch.metadata.clone(),
             prev_hash: entry.prev_hash.clone(),
             entry_hash: entry.entry_hash.clone(),
             signed: entry.patch.signature.is_some(),
@@ -449,10 +462,16 @@ pub fn verify_slsa_provenance_bundle(
                 .zip(bundle.ket_audit.log_entries.iter())
                 .enumerate()
             {
+                let legacy_summary =
+                    rec.goal_id.is_none() && rec.session_id.is_none() && rec.metadata.is_empty();
                 if rec.index != entry.index
                     || rec.patch_id != entry.patch.id
                     || rec.author != entry.patch.author
                     || rec.intent != entry.patch.intent
+                    || rec.metadata != entry.patch.metadata
+                    || (!legacy_summary
+                        && (rec.goal_id != entry.patch.goal_id
+                            || rec.session_id.as_deref() != entry.patch.session_id()))
                     || rec.prev_hash != entry.prev_hash
                     || rec.entry_hash != entry.entry_hash
                     || rec.signed != entry.patch.signature.is_some()
@@ -704,10 +723,11 @@ mod tests {
 
     fn signed_patch(id: &str, kp: &ActorKeyPair, body: &str) -> CausalPatch {
         let mut patch = CausalPatch {
+            metadata: BTreeMap::from([("run".into(), id.into())]),
             id: id.to_string(),
             author: kp.actor_id.clone(),
             intent: format!("intent-{id}"),
-            goal_id: None,
+            goal_id: Some("release".into()),
             base_frontier: "F0".to_string(),
             parents: vec![],
             assumes: vec![],
@@ -723,7 +743,7 @@ mod tests {
                 actor_id: kp.actor_id.clone(),
                 actor_type: ActorType::Human,
                 delegated_by: kp.actor_id.clone(),
-                session_id: None,
+                session_id: Some("builder".into()),
             }),
             signature: None,
             read_deps: vec![],
@@ -775,6 +795,13 @@ mod tests {
         assert!(report.tip_attestation_verified);
         assert_eq!(report.checked_audit_entries, 2);
         assert_eq!(report.verified_release_attestations, 0);
+        let mut forged = bundle;
+        let summary = &mut forged.ket_audit.entries[0];
+        assert_eq!(summary.goal_id.as_deref(), Some("release"));
+        assert_eq!(summary.session_id.as_deref(), Some("builder"));
+        assert_eq!(summary.metadata["run"], "p1");
+        summary.metadata.clear();
+        assert!(!verify_slsa_provenance_bundle(&forged, Some(&reg), &[]).audit_chain_valid);
     }
 
     #[test]

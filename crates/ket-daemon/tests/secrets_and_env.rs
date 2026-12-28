@@ -27,6 +27,7 @@ use std::sync::Arc;
 
 fn make_patch(id: &str, author: &str, mutates: Vec<GraphOp>) -> CausalPatch {
     CausalPatch {
+        metadata: std::collections::BTreeMap::new(),
         id: id.to_string(),
         author: author.to_string(),
         intent: id.to_string(),

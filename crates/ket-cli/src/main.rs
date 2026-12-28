@@ -76,6 +76,37 @@ struct SuperpositionPolicyArgs {
 }
 
 #[derive(clap::Args)]
+struct CorrelationArgs {
+    /// Story goal identifier
+    #[arg(long, alias = "goal-id")]
+    goal: Option<String>,
+    /// Principal session identifier
+    #[arg(long, alias = "session-id")]
+    session: Option<String>,
+    /// Public signed correlation tag (repeatable)
+    #[arg(long, value_name = "KEY=VALUE")]
+    meta: Vec<String>,
+}
+
+impl CorrelationArgs {
+    fn parse(&self) -> Result<ket_core::PatchCorrelation, String> {
+        let mut metadata = std::collections::BTreeMap::new();
+        for item in &self.meta {
+            let (key, value) = item.split_once('=').ok_or("--meta requires KEY=VALUE")?;
+            if metadata.insert(key.to_owned(), value.to_owned()).is_some() {
+                return Err("duplicate --meta key".into());
+            }
+        }
+        ket_core::validate_metadata(&metadata)?;
+        Ok(ket_core::PatchCorrelation {
+            goal_id: self.goal.clone(),
+            session_id: self.session.clone(),
+            metadata,
+        })
+    }
+}
+
+#[derive(clap::Args)]
 struct LandArgs {
     work_dir: Option<PathBuf>,
     #[arg(long)]
@@ -86,9 +117,8 @@ struct LandArgs {
     message: String,
     #[arg(long)]
     actor: Option<String>,
-    /// Optional narrative/story goal identifier (defaults to lens manifest goalId)
-    #[arg(long)]
-    goal: Option<String>,
+    #[command(flatten)]
+    correlation: CorrelationArgs,
     /// Optional explicit ML-DSA-87 private key file (overrides lens manifest keyFile)
     #[arg(long)]
     key_file: Option<PathBuf>,
@@ -538,7 +568,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 store,
                 message,
                 actor,
-                goal,
+                correlation,
                 key_file,
                 cert_file,
                 json,
@@ -594,10 +624,12 @@ fn run(cli: Cli) -> Result<(), String> {
                         .and_then(|m| m.actor_id.clone())
                         .unwrap_or_else(|| signer_key.actor_id.clone())
                 };
-                let effective_goal = goal.or_else(|| manifest.as_ref().and_then(|m| m.goal_id.clone()));
+                let correlation = correlation.parse()?;
                 daily::prepare_land(&mut ws, &effective_work_dir)?;
                 let options = LensLandOptions {
-                    goal_id: effective_goal,
+                    goal_id: correlation.goal_id,
+                    session_id: correlation.session_id,
+                    metadata: correlation.metadata,
                     signer: Some(signer_key),
                     cert,
                 };

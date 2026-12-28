@@ -27,6 +27,8 @@ use std::path::Path;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SuperpositionVariantSummary {
+    #[serde(flatten)]
+    pub correlation: ket_core::PatchCorrelation,
     pub patch_id: PatchId,
     pub author: ActorId,
     pub intent: String,
@@ -66,6 +68,11 @@ impl SuperpositionDetail {
             .variants
             .iter()
             .map(|v| SuperpositionVariantSummary {
+                correlation: ket_core::PatchCorrelation {
+                    goal_id: v.goal_id.clone(),
+                    session_id: v.session_id.clone(),
+                    metadata: v.metadata.clone(),
+                },
                 patch_id: v.patch_id.clone(),
                 author: v.author.clone(),
                 intent: v.intent.clone(),
@@ -487,6 +494,8 @@ pub enum LensLandStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LensLandReport {
+    #[serde(flatten)]
+    pub correlation: ket_core::PatchCorrelation,
     pub ok: bool,
     pub status: LensLandStatus,
     pub partial: bool,
@@ -1742,6 +1751,8 @@ pub fn land_human_lens_detailed(
 #[derive(Debug, Clone, Default)]
 pub struct LensLandOptions {
     pub goal_id: Option<String>,
+    pub session_id: Option<String>,
+    pub metadata: BTreeMap<String, String>,
     pub signer: Option<ActorKeyPair>,
     pub cert: Option<ShortLivedCert>,
 }
@@ -1805,11 +1816,11 @@ pub fn land_human_lens_with_options(
     let mut lock = server.lock_current()?;
     let manifest = LocalLensManifest::load(work_dir)?;
     manifest.validate_bindings(work_dir, &[&server.source_dir, &server.store_root])?;
-    let effective_goal_id = options
-        .goal_id
-        .as_ref()
-        .or(manifest.goal_id.as_ref())
-        .cloned();
+    let correlation = manifest.patch_correlation(ket_core::PatchCorrelation {
+        goal_id: options.goal_id.clone(),
+        session_id: options.session_id.clone(),
+        metadata: options.metadata.clone(),
+    })?;
     let reads_log = load_lens_reads(work_dir)?;
     let mut referenced_frontiers = manifest.referenced_base_frontiers();
     if let Some(ref reads) = reads_log {
@@ -1952,7 +1963,7 @@ pub fn land_human_lens_with_options(
             let mut patch = server.lens_patch(
                 actor_id,
                 intent,
-                effective_goal_id.clone(),
+                correlation.clone(),
                 parent,
                 batch.assumes,
                 batch.ops,
@@ -1968,7 +1979,7 @@ pub fn land_human_lens_with_options(
             let result = server.land_ops_locked_with_options(
                 actor_id,
                 intent,
-                effective_goal_id.clone(),
+                correlation.clone(),
                 parent,
                 batch.assumes,
                 batch.ops,
@@ -2128,6 +2139,7 @@ pub fn land_human_lens_with_options(
         )?;
     }
     Ok(LensLandReport {
+        correlation,
         ok,
         status: unresolved_status.unwrap_or(LensLandStatus::Landed),
         partial: !ok && !landed.is_empty(),
@@ -2299,6 +2311,7 @@ pub fn dry_check_human_lens(
         let dry_patch_id = format!("__ket_check_dry_run_{}__", idx + 1);
         let parents = dry_repo.tip_patch_ids_at(&parent);
         let dry_patch = CausalPatch {
+            metadata: std::collections::BTreeMap::new(),
             id: dry_patch_id.clone(),
             author: dry_actor.to_owned(),
             intent: "Local lens dry-run check".to_owned(),

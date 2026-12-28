@@ -32,9 +32,16 @@ pub(super) enum Command {
         format: Option<resolve::DiffFormat>,
     },
     /// List signed audit entries and causal parents
-    Log,
+    Log {
+        #[arg(long)]
+        json: bool,
+    },
     /// Inspect one patch or frontier (e.g. F2)
-    Show { revision: String },
+    Show {
+        revision: String,
+        #[arg(long)]
+        json: bool,
+    },
     /// Compare competing variants and sign a resolution
     Resolve(Box<resolve::Args>),
     /// Land a signed inverse without changing working files
@@ -348,8 +355,8 @@ pub(super) fn run(command: Command) -> Result<(), String> {
         Command::Diff { target, format } => {
             tree::inspect(&ws, &lens_dir, true, target.as_deref(), false, format)
         }
-        Command::Log => history::print(&ws, None),
-        Command::Show { revision } => history::print(&ws, Some(&revision)),
+        Command::Log { json } => history::print(&ws, None, json),
+        Command::Show { revision, json } => history::print(&ws, Some(&revision), json),
         Command::Checkout { frontier, out } => history::checkout(&ws, &frontier, out.as_deref()),
         Command::Revert { patch } => history::revert(&mut ws, &patch),
         Command::Resolve(_) => unreachable!(),
