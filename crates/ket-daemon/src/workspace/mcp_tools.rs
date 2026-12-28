@@ -608,13 +608,16 @@ pub(super) fn tool_definitions(profile: McpProfile) -> Vec<Value> {
             "inspect",
             "Inspect revision history, gates and replay feedback",
         ),
-        proposal_tool("revise", "Submit a replacement revision"),
+        proposal_tool(
+            "revise",
+            "Submit a replacement revision for automatic verification and integration",
+        ),
         proposal_tool("review", "Request changes or reject an open proposal"),
         proposal_tool("withdraw", "Withdraw an open proposal"),
         proposal_tool("verify", "Run required checks for the current revision"),
         json!({
             "name": "ket_proposal_create",
-            "description": "Create an auto-rebasing Proposal",
+            "description": "Submit a Proposal for automatic integration when policy, review and verification pass",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -661,7 +664,7 @@ pub(super) fn tool_definitions(profile: McpProfile) -> Vec<Value> {
         }),
         json!({
             "name": "ket_proposal_approve",
-            "description": "Record authorized approval on a Proposal",
+            "description": "Authorize this revision. The final passing gate integrates automatically",
             "inputSchema": {
                 "type": "object",
                 "properties": {

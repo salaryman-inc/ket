@@ -263,7 +263,7 @@ pub fn run_probe_worker(source: &Path, store: &Path) -> Result<(), String> {
             .with_unsafe_allow_unsandboxed(ws.unsafe_unsandboxed_witnesses);
         let outcome =
             tests.probe_with_sandbox_detailed(&ws.registry, &prefix.graph, &probe_policy);
-        let _lock = ws.lock_current()?;
+        let decision_lock = ws.lock_current()?;
         if !ws.tentative(&id)
             || ws.tests != tests
             || ws.log.entries.len() <= index
@@ -283,7 +283,10 @@ pub fn run_probe_worker(source: &Path, store: &Path) -> Result<(), String> {
                 return Err(error);
             }
         }
+        let job = ws.reconcile(false)?;
         ws.publish_locked()?;
+        drop(decision_lock);
+        ws.run_decisions(job)?;
     }
 }
 

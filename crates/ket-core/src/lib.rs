@@ -166,7 +166,25 @@ mod tests {
             }],
         );
         let ab = apply_patch_set(&base, &[p_rename.clone(), p_body.clone()]);
-        let ba = apply_patch_set(&base, &[p_body, p_rename]);
+        let ba = apply_patch_set(&base, &[p_body.clone(), p_rename.clone()]);
+        let mut tracks = TrackManager::new(base);
+        tracks.record_patch(p_body);
+        tracks
+            .create_proposal("tax", "b", "staging", vec!["p_body".into()])
+            .unwrap();
+        tracks.land_in_track("staging", p_rename).unwrap();
+        let delta = &tracks.tracks["staging"].patch_ids;
+        let selected = &tracks.proposals["tax"].patch_ids;
+        assert!(tracks.compatible_extension(delta, selected));
+        let (_, merged) = tracks.proposal_integration_plan("tax", "staging").unwrap();
+        assert_eq!(tracks.materialize_graph(&merged).unwrap(), ab.graph);
+        tracks
+            .patch_catalog
+            .get_mut("p_body")
+            .unwrap()
+            .read_deps
+            .push("fn_tax".into());
+        assert!(!tracks.compatible_extension(delta, selected));
         assert!(ab.superpositions.is_empty());
         assert!(ab.structural_conflicts.is_empty());
         assert_eq!(ab.graph, ba.graph);

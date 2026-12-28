@@ -40,6 +40,16 @@ export type ProposalResult = { ok: false; reason: string } | {
   outcome: "open" | "integrated" | "withdrawn" | "rejected";
   state: string;
   outstandingGates: string[];
+  verification: string;
+  timings: {
+    submittedAtMs: number;
+    reviewedAtMs: number | null;
+    verifiedAtMs: number | null;
+    protectedAtMs: number | null;
+    lastGatePassedAtMs: number | null;
+    integratedAtMs: number | null;
+    integrationDelayMs: number | null;
+  };
   revisions: Array<{ revision: number; patchIds: string[]; authors: string[]; baseTrack: string; baseFrontier: string; goalId?: string | null }>;
   events: ProposalEvent[];
   cursor: number;

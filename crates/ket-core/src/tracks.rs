@@ -1555,6 +1555,15 @@ impl TrackManager {
         slug: &str,
         to_track: &str,
     ) -> Result<(Vec<PatchId>, Vec<PatchId>), String> {
+        self.plan_with_review(slug, to_track, None)
+    }
+
+    fn plan_with_review(
+        &self,
+        slug: &str,
+        to_track: &str,
+        reviewed: Option<(&TrackState, &ProposalApprovalRecord)>,
+    ) -> Result<(Vec<PatchId>, Vec<PatchId>), String> {
         let prop = self
             .proposals
             .get(slug)
@@ -1570,7 +1579,12 @@ impl TrackManager {
             ));
         }
         self.check_proposal_integrate_from(prop, target)?;
-        if target.require_approval && !prop.has_approval_for(to_track) {
+        if target.require_approval
+            && !prop.has_approval_for(to_track)
+            && !reviewed.is_some_and(|(base, record)| {
+                to_track == prop.base_track && self.review_applies(prop, base, record)
+            })
+        {
             return Err(format!(
                 "Integration into {to_track} requires approval on proposal:{slug}"
             ));
@@ -1586,6 +1600,60 @@ impl TrackManager {
         self.check_destination_merge_conflicts(&target.patch_ids, &incoming_new)?;
         let _ = self.materialize_graph(&merged_ids)?;
         Ok((target.patch_ids.clone(), merged_ids))
+    }
+
+    /// Validate the signed context against an append-only extension of the reviewed base.
+    /// The caller authenticates the original signature and current principal separately.
+    pub fn review_applies(
+        &self,
+        prop: &Proposal,
+        base: &TrackState,
+        record: &ProposalApprovalRecord,
+    ) -> bool {
+        let Some(target) = self.tracks.get(&prop.base_track) else {
+            return false;
+        };
+        if record.target_track != prop.base_track
+            || base.name != prop.base_track
+            || base.frontier_label() != record.base_frontier
+            || target.frontier_label() != prop.base_frontier
+            || !target.patch_ids.starts_with(&base.patch_ids)
+            || record.slug != prop.slug
+            || record.patch_ids_digest != prop.patch_ids_digest()
+            || prop.all_authors().contains(&record.approver_id)
+            || !prop.clean
+        {
+            return false;
+        }
+        let delta = &target.patch_ids[base.patch_ids.len()..];
+        self.compatible_extension(delta, &prop.patch_ids)
+    }
+
+    pub fn compatible_extension(&self, delta: &[PatchId], selected: &[PatchId]) -> bool {
+        delta.iter().all(|id| {
+            selected.contains(id)
+                || self.patch_catalog.get(id).is_some_and(|change| {
+                    selected.iter().all(|pid| {
+                        self.patch_catalog.get(pid).is_some_and(|patch| {
+                            change.mutates.iter().all(|op| {
+                                !patch.read_deps.iter().any(|dep| dep == op.target_node_id())
+                                    && patch.mutates.iter().all(|other| {
+                                        matches!(
+                                            crate::classify_op_pair(op, other),
+                                            crate::PairRelation::Commutes
+                                        )
+                                    })
+                            }) && change
+                                .removed_witnesses
+                                .iter()
+                                .all(|removed| !patch.witnesses.iter().any(|w| &w.id == removed))
+                                && change.witnesses.iter().all(|new| {
+                                    patch.witnesses.iter().all(|w| new.id != w.id || new == w)
+                                })
+                        })
+                    })
+                })
+        })
     }
 
     fn causal_ancestors(&self, pid: &str) -> BTreeSet<PatchId> {
@@ -1642,7 +1710,14 @@ impl TrackManager {
                 };
                 for op in &dst_patch.mutates {
                     let target = op.target_node_id();
-                    if in_targets.contains(target) {
+                    if in_targets.contains(target)
+                        && in_patch.mutates.iter().any(|incoming| {
+                            !matches!(
+                                crate::classify_op_pair(incoming, op),
+                                crate::PairRelation::Commutes
+                            )
+                        })
+                    {
                         return Err(format!(
                             "Cannot integrate cleanly: incoming patch {in_pid} conflicts with destination-only patch {dst_pid} on node {target}"
                         ));
@@ -1785,12 +1860,22 @@ impl TrackManager {
         to_track: &str,
         integrated_by: &str,
     ) -> Result<TrackState, String> {
+        self.integrate_reviewed_proposal(slug, to_track, integrated_by, None)
+    }
+
+    pub fn integrate_reviewed_proposal(
+        &mut self,
+        slug: &str,
+        to_track: &str,
+        integrated_by: &str,
+        reviewed: Option<(&TrackState, &ProposalApprovalRecord)>,
+    ) -> Result<TrackState, String> {
         let prop = self
             .proposals
             .get(slug)
             .ok_or_else(|| format!("Unknown proposal: {slug}"))?
             .clone();
-        let (_, merged_ids) = self.proposal_integration_plan(slug, to_track)?;
+        let (_, merged_ids) = self.plan_with_review(slug, to_track, reviewed)?;
 
         let updated = {
             let track = self.tracks.get_mut(to_track).unwrap();

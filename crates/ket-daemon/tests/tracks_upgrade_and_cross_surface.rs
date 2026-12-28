@@ -853,17 +853,6 @@ fn staged_tracks_mcp_resources_sse_proposal_integrated_and_web_ui_have_no_stale_
     assert_eq!(approve_ok["ok"], true, "{approve_ok}");
     let _ = wait_for_sse_event_type(&mut sse, "proposal.approved");
 
-    let integrate_prod = signed_rpc_tool(
-        &daemon,
-        "ket_integrate",
-        json!({
-            "proposalSlug": "tax-release",
-            "toTrack": "prod",
-            "integratedBy": "prod-reviewer"
-        }),
-        &prod_reviewer,
-    );
-    assert_eq!(integrate_prod["ok"], true, "{integrate_prod}");
     let integrated_ev = wait_for_sse_event_type(&mut sse, "proposal.integrated");
     assert_eq!(integrated_ev["schemaVersion"], 1);
     assert_eq!(integrated_ev["type"], "proposal.integrated");

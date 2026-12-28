@@ -971,6 +971,21 @@ fn proposal_approvals_bind_workspace_track_frontier_digest_derive_authors_reject
     assert_eq!(land_c["ok"], true, "{land_c}");
     let pid_c = land_c["patchId"].as_str().unwrap().to_string();
 
+    ws.set_custom_verifier_fingerprint("failure-for-a");
+    ws.set_custom_verifier(Some(Arc::new(|graph, _| {
+        let failed = graph.find_by_name("a")[0].body.contains("return 11");
+        VerificationResult {
+            ok: !failed,
+            type_errors: if failed {
+                vec!["a must be corrected".into()]
+            } else {
+                vec![]
+            },
+            witness_results: vec![],
+            timings: VerificationTimings::default(),
+            sandbox: None,
+        }
+    })));
     let created = signed_call(
         &mut ws,
         "ket_proposal_create",
@@ -1107,13 +1122,8 @@ fn proposal_approvals_bind_workspace_track_frontier_digest_derive_authors_reject
         &reviewer,
     );
     assert_eq!(approve_other["ok"], true, "{approve_other}");
-    let integrate_other = signed_call(
-        &mut ws,
-        "ket_integrate",
-        json!({ "proposalSlug": "other-prod-change", "toTrack": "prod", "integratedBy": "operator" }),
-        &operator,
-    );
-    assert_eq!(integrate_other["ok"], true, "{integrate_other}");
+    assert!(!ws.tracks.proposals.contains_key("other-prod-change"));
+    assert_eq!(ws.tracks.tracks["prod"].patch_ids, vec![pid_c]);
 
     assert_eq!(ws.tracks.proposals["feat-ab"].rebase_count, 1);
     assert!(ws.tracks.proposals["feat-ab"].approvals.is_empty());
@@ -1267,6 +1277,11 @@ fn cert_issuance_never_grants_operator_full_and_rechecks_cert_scope_expiry_and_c
     assert_eq!(land["ok"], true, "{land}");
     let pid = land["patchId"].as_str().unwrap().to_string();
 
+    ws.tracks
+        .tracks
+        .get_mut("prod")
+        .unwrap()
+        .min_verification_tier = ket_core::VerificationTier::RunnerAttested;
     let pv = signed_call(
         &mut ws,
         "ket_proposal_create",
@@ -2130,6 +2145,7 @@ fn proposal_revision_races_and_feedback_authority() {
         .unwrap()
     };
     let mut ws = open();
+    ws.set_track_require_approval("staging", true).unwrap();
     let reviewer = ActorKeyPair::generate("reviewer").unwrap();
     ws.register_public_key_agent(
         "reviewer",
@@ -2198,7 +2214,8 @@ fn proposal_revision_races_and_feedback_authority() {
         &reviewer,
     );
     assert_eq!(view["currentRevision"], 2);
-    assert_eq!(view["events"].as_array().unwrap().len(), 2);
+    assert_eq!(view["events"].as_array().unwrap().len(), 4);
+    assert_eq!(view["events"][3]["type"], "proposal.verification");
     let denied = signed_call(
         &mut ws,
         "ket_proposal_withdraw",
@@ -2253,10 +2270,10 @@ fn proposal_revision_races_and_feedback_authority() {
         let replay = signed_call(
             &mut ws,
             "ket_proposal_inspect",
-            json!({"slug":"rates","actorId":"owner","after":2}),
+            json!({"slug":"rates","actorId":"owner","after":4}),
             &owner,
         );
-        assert_eq!(replay["events"][0], failure["events"][2]);
+        assert_eq!(replay["events"][0], failure["events"][4]);
         assert!(replay["events"][0]["payload"]["summary"]
             .as_str()
             .unwrap()
@@ -2307,4 +2324,410 @@ fn proposal_revision_races_and_feedback_authority() {
     );
     assert_eq!(denied["status"], "security_rejected");
     assert!(denied["events"].is_null() && denied["diff"].is_null());
+}
+
+#[test]
+fn approval_during_verification_protects_the_selection_and_refreshes_once() {
+    let root = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    fs::write(
+        root.path().join("m.py"),
+        "def price():\n    return 0\n\ndef tax():\n    return 0\n",
+    )
+    .unwrap();
+    let (_, _, owner) = init_ket_workspace_in(root.path(), "owner", Some(home.path())).unwrap();
+    let open = || {
+        KetWorkspaceServer::new_with_key_home(
+            root.path(),
+            None,
+            McpProfile::Full,
+            Some(home.path().into()),
+        )
+        .unwrap()
+    };
+    let mut proposer = open();
+    let reviewer = ActorKeyPair::generate("reviewer").unwrap();
+    proposer.register_human_public_key(
+        "reviewer",
+        &reviewer.public_key_b64,
+        CapabilityPolicy::operator_full(),
+    );
+    let change = signed_call(
+        &mut proposer,
+        "ket_land",
+        json!({"actorId":"owner","symbol":"price","code":"def price():\n    return 10\n"}),
+        &owner,
+    );
+    assert_eq!(change["ok"], true, "{change}");
+    let (started, waiting) = std::sync::mpsc::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let wait = Mutex::new(wait);
+    proposer.set_custom_verifier_fingerprint("slow-first-gate");
+    proposer.set_custom_verifier(Some(Arc::new(move |_, _| {
+        started.send(()).unwrap();
+        wait.lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(20))
+            .unwrap();
+        VerificationResult {
+            ok: true,
+            type_errors: vec![],
+            witness_results: vec![],
+            timings: VerificationTimings::default(),
+            sandbox: None,
+        }
+    })));
+    std::thread::scope(|scope| {
+        let submitted = scope.spawn(|| {
+            signed_call(
+                &mut proposer,
+                "ket_proposal_create",
+                json!({"slug":"ready","actorId":"owner","baseTrack":"prod","patchIds":[change["patchId"]]}),
+                &owner,
+            )
+        });
+        waiting.recv_timeout(Duration::from_secs(10)).unwrap();
+        let mut other = open();
+        attach_fast_verifier(&mut other);
+        other.set_custom_verifier_fingerprint("slow-first-gate");
+        let approval = signed_call(
+            &mut other,
+            "ket_proposal_approve",
+            json!({"slug":"ready","approverId":"reviewer"}),
+            &reviewer,
+        );
+        assert_eq!(approval["ok"], true, "{approval}");
+        let view = signed_call(
+            &mut other,
+            "ket_proposal_inspect",
+            json!({"actorId":"owner","slug":"ready"}),
+            &owner,
+        );
+        assert_eq!(view["outstandingGates"], json!(["verification"]), "{view}");
+        assert!(view["timings"]["protectedAtMs"].is_u64());
+        let land = |ws: &mut KetWorkspaceServer, symbol: &str| {
+            let mut request = json!({"actorId":"owner","cosignerId":"reviewer","targetTrack":"prod","symbol":symbol,
+                "code":format!("def {symbol}():\n    return 20\n"),"prepareOnly":true});
+            let prep = ws.call_tool("ket_land", &request).unwrap();
+            let mut patch: CausalPatch =
+                serde_json::from_value(prep["unsignedPatch"].clone()).unwrap();
+            let mut auth = serde_json::from_value(prep["authorization"].clone()).unwrap();
+            request["cosignature"] =
+                json!(ket_crypto::sign_landing_approval(&mut auth, &reviewer).unwrap());
+            patch.authorization = Some(auth);
+            request["clientSignature"] = json!(sign_patch(&mut patch, &owner).unwrap());
+            request["prepareOnly"] = json!(false);
+            ws.call_tool("ket_land", &request)
+        };
+        assert!(land(&mut other, "price")
+            .unwrap_err()
+            .contains("approved work"));
+        assert!(other.tracks.tracks["prod"].patch_ids.is_empty());
+        let compatible = land(&mut other, "tax").unwrap();
+        assert_eq!(compatible["ok"], true, "{compatible}");
+        assert_eq!(
+            other.tracks.tracks["prod"].patch_ids,
+            [
+                compatible["patchId"].as_str().unwrap(),
+                change["patchId"].as_str().unwrap()
+            ]
+        );
+        release.send(()).unwrap();
+        assert_eq!(submitted.join().unwrap()["ok"], true);
+    });
+    let mut restarted = open();
+    let view = signed_call(
+        &mut restarted,
+        "ket_proposal_inspect",
+        json!({"actorId":"owner","slug":"ready"}),
+        &owner,
+    );
+    assert_eq!(view["outcome"], "integrated", "{view}");
+    let events = view["events"].as_array().unwrap();
+    for kind in ["approved", "refreshed", "verification", "integrated"] {
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e["type"] == format!("proposal.{kind}"))
+                .count(),
+            1,
+            "{view}"
+        );
+    }
+    assert_eq!(events[1]["payload"]["reviewedFrontier"], "prod@F0");
+    assert_eq!(view["targetFrontier"], "prod@F1");
+    assert_eq!(restarted.tracks.tracks["prod"].frontier_index, 2);
+}
+
+#[test]
+fn restart_rechecks_track_policy_and_integrates_only_with_complete_evidence() {
+    let root = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("m.py"), "def value():\n    return 0\n").unwrap();
+    let (_, _, owner) = init_ket_workspace_in(root.path(), "owner", Some(home.path())).unwrap();
+    let open = || {
+        KetWorkspaceServer::new_with_key_home(
+            root.path(),
+            None,
+            McpProfile::Full,
+            Some(home.path().into()),
+        )
+        .unwrap()
+    };
+    let mut ws = open();
+    let patch = signed_call(
+        &mut ws,
+        "ket_land",
+        json!({"actorId":"owner","symbol":"value","code":"def value():\n    return 10\n"}),
+        &owner,
+    );
+    let create = |ws: &mut KetWorkspaceServer, slug: &str, base: &str| {
+        signed_call(
+            ws,
+            "ket_proposal_create",
+            json!({"slug":slug,"actorId":"owner","baseTrack":base,"patchIds":[patch["patchId"]]}),
+            &owner,
+        )
+    };
+    assert_eq!(create(&mut ws, "fast", "staging")["ok"], true);
+    assert_eq!(ws.tracks.tracks["staging"].frontier_index, 1);
+    assert_eq!(create(&mut ws, "release", "prod")["ok"], true);
+    let prod = ws.tracks.tracks.get_mut("prod").unwrap();
+    prod.require_approval = false;
+    prod.min_verification_tier = ket_core::VerificationTier::RunnerAttested;
+    ws.tracks_config = Some(ws.tracks.to_config());
+    ws.persist_all().unwrap();
+    drop(ws);
+    let mut ws = open();
+    assert_eq!(ws.tracks.tracks["prod"].frontier_index, 0);
+    let inspect = |ws: &mut KetWorkspaceServer| {
+        signed_call(
+            ws,
+            "ket_proposal_inspect",
+            json!({"actorId":"owner","slug":"release"}),
+            &owner,
+        )
+    };
+    let view = inspect(&mut ws);
+    assert_eq!(view["outstandingGates"], json!(["attestation"]), "{view}");
+    ws.tracks
+        .tracks
+        .get_mut("prod")
+        .unwrap()
+        .min_verification_tier = ket_core::VerificationTier::None;
+    ws.tracks_config = Some(ws.tracks.to_config());
+    ws.persist_all().unwrap();
+    drop(ws);
+    std::thread::scope(|scope| {
+        let other = scope.spawn(open);
+        assert_eq!(open().tracks.tracks["prod"].frontier_index, 1);
+        other.join().unwrap();
+    });
+    let mut ws = open();
+    let view = inspect(&mut ws);
+    assert_eq!(view["outcome"], "integrated", "{view}");
+    assert_eq!(ws.tracks.tracks["prod"].frontier_index, 1);
+    assert_eq!(
+        view["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["type"] == "proposal.integrated")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn approval_order_checks_one_combined_witness_and_releases_on_withdrawal() {
+    let root = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    fs::write(
+        root.path().join("m.py"),
+        "def a():\n    return 0\n\ndef b():\n    return 0\n\ndef c():\n    return 0\n",
+    )
+    .unwrap();
+    let (_, _, owner) = init_ket_workspace_in(root.path(), "owner", Some(home.path())).unwrap();
+    let mut ws = KetWorkspaceServer::new_with_key_home(
+        root.path(),
+        None,
+        McpProfile::Full,
+        Some(home.path().into()),
+    )
+    .unwrap();
+    let reviewer = ActorKeyPair::generate("reviewer").unwrap();
+    ws.register_public_key_agent(
+        "reviewer",
+        &reviewer.public_key_b64,
+        CapabilityPolicy::operator_full(),
+    );
+    ws.policies
+        .get_mut("owner")
+        .unwrap()
+        .can_approve_tracks
+        .clear();
+    let mut changes = Vec::new();
+    for symbol in ["a", "b", "c"] {
+        let change = signed_call(
+            &mut ws,
+            "ket_land",
+            json!({"actorId":"owner","symbol":symbol,
+            "code":format!("def {symbol}():\n    return 1\n")}),
+            &owner,
+        );
+        assert_eq!(change["ok"], true, "{change}");
+        changes.push(change["patchId"].clone());
+    }
+    ws.set_custom_verifier_fingerprint("combined-limit");
+    ws.set_custom_verifier(Some(Arc::new(|graph, _| {
+        let count = ["a", "b", "c"]
+            .iter()
+            .filter(|s| graph.find_by_name(s)[0].body.contains("return 1"))
+            .count();
+        let unavailable = count == 1 && !graph.find_by_name("c")[0].body.contains("return 1");
+        VerificationResult {
+            ok: !unavailable && count < 3,
+            type_errors: if unavailable {
+                vec!["Verification failed (fail-closed): offline".into()]
+            } else {
+                vec![]
+            },
+            witness_results: vec![ket_core::WitnessResult {
+                witness_id: "capacity".into(),
+                description: "at most two features".into(),
+                passed: count < 3,
+                error: (count == 3).then(|| "capacity exceeded".into()),
+                sandbox: None,
+                counterexample: None,
+            }],
+            timings: VerificationTimings::default(),
+            sandbox: None,
+        }
+    })));
+    let inspect = |ws: &mut KetWorkspaceServer, slug: &str| {
+        signed_call(
+            ws,
+            "ket_proposal_inspect",
+            json!({"actorId":"owner","slug":slug}),
+            &owner,
+        )
+    };
+    for (slug, id) in ["z-first", "y-second", "a-third"].into_iter().zip(&changes) {
+        let create = signed_call(
+            &mut ws,
+            "ket_proposal_create",
+            json!({"slug":slug,"actorId":"owner","baseTrack":"staging","patchIds":[id]}),
+            &owner,
+        );
+        assert_eq!(create["ok"], true, "{create}");
+        assert!(inspect(&mut ws, slug)["timings"]["protectedAtMs"].is_null());
+        let approve = signed_call(
+            &mut ws,
+            "ket_proposal_approve",
+            json!({"slug":slug,"approverId":"reviewer"}),
+            &reviewer,
+        );
+        assert_eq!(approve["ok"], true, "{approve}");
+    }
+    assert!(inspect(&mut ws, "z-first")["timings"]["protectedAtMs"].is_u64());
+    assert!(inspect(&mut ws, "y-second")["timings"]["protectedAtMs"].is_u64());
+    let blocked = inspect(&mut ws, "a-third");
+    assert_eq!(
+        blocked["outstandingGates"],
+        json!(["protected"]),
+        "{blocked}"
+    );
+    assert!(ws.tracks.tracks["staging"].patch_ids.is_empty());
+    let direct = signed_call(
+        &mut ws,
+        "ket_integrate",
+        json!({"fromTrack":"dev","toTrack":"staging","integratedBy":"reviewer"}),
+        &reviewer,
+    );
+    assert_eq!(direct["status"], "protected", "{direct}");
+    assert!(direct["verification"].is_null());
+    let withdrawn = signed_call(
+        &mut ws,
+        "ket_proposal_withdraw",
+        json!({"slug":"z-first","actorId":"owner","expectedRevision":1}),
+        &owner,
+    );
+    assert_eq!(withdrawn["outcome"], "withdrawn");
+    assert_eq!(inspect(&mut ws, "a-third")["outcome"], "integrated");
+    assert_eq!(ws.tracks.tracks["staging"].patch_ids.len(), 2);
+    assert!(!ws.tracks.tracks["staging"]
+        .patch_ids
+        .iter()
+        .any(|id| changes[0] == *id));
+}
+
+#[test]
+fn withdrawal_wins_before_the_last_automatic_check_returns() {
+    let root = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("m.py"), "def value():\n    return 0\n").unwrap();
+    let (_, _, owner) = init_ket_workspace_in(root.path(), "owner", Some(home.path())).unwrap();
+    let open = || {
+        KetWorkspaceServer::new_with_key_home(
+            root.path(),
+            None,
+            McpProfile::Full,
+            Some(home.path().into()),
+        )
+        .unwrap()
+    };
+    let mut ws = open();
+    let patch = signed_call(
+        &mut ws,
+        "ket_land",
+        json!({"actorId":"owner","symbol":"value","code":"def value():\n    return 3\n"}),
+        &owner,
+    );
+    let (started, waiting) = std::sync::mpsc::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let wait = Mutex::new(wait);
+    ws.set_custom_verifier_fingerprint("withdraw-race");
+    ws.set_custom_verifier(Some(Arc::new(move |_, _| {
+        started.send(()).unwrap();
+        wait.lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(15))
+            .unwrap();
+        VerificationResult {
+            ok: true,
+            type_errors: vec![],
+            witness_results: vec![],
+            timings: VerificationTimings::default(),
+            sandbox: None,
+        }
+    })));
+    std::thread::scope(|scope| {
+        let pending = scope.spawn(|| {
+            signed_call(
+                &mut ws, "ket_proposal_create",
+                json!({"slug":"cancel","actorId":"owner","baseTrack":"staging","patchIds":[patch["patchId"]]}),
+                &owner,
+            )
+        });
+        waiting.recv_timeout(Duration::from_secs(10)).unwrap();
+        let withdrawn = signed_call(
+            &mut open(),
+            "ket_proposal_withdraw",
+            json!({"actorId":"owner","slug":"cancel","expectedRevision":1}),
+            &owner,
+        );
+        assert_eq!(withdrawn["outcome"], "withdrawn");
+        release.send(()).unwrap();
+        assert_eq!(pending.join().unwrap()["ok"], true);
+    });
+    let mut restarted = open();
+    assert_eq!(restarted.tracks.tracks["staging"].frontier_index, 0);
+    let view = signed_call(
+        &mut restarted,
+        "ket_proposal_inspect",
+        json!({"slug":"cancel","actorId":"owner"}),
+        &owner,
+    );
+    assert_eq!(view["outcome"], "withdrawn");
+    assert_eq!(view["events"].as_array().unwrap().len(), 2);
 }

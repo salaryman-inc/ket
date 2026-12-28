@@ -1342,7 +1342,7 @@ fn current_hostname() -> &'static str {
     })
 }
 
-fn is_local_pid_alive(pid: u32) -> bool {
+pub(crate) fn is_local_pid_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
@@ -3074,7 +3074,9 @@ fn pull_from_store_locked(
             ws.finality.records.remove(&orig.id);
         }
         let active_cfg = ws.effective_tracks_config();
+        let proposals = std::mem::take(&mut ws.tracks.proposals);
         ws.tracks = TrackManager::from_config(ws.genesis_graph.clone(), &active_cfg)?;
+        ws.tracks.proposals = proposals;
         for entry in &log.entries {
             ws.tracks.record_patch(entry.patch.clone());
         }
@@ -3100,6 +3102,13 @@ fn pull_from_store_locked(
                     .filter(|name| ws.tracks.tracks.contains_key(*name))
                     .unwrap_or(default_landing.as_str())
                     .to_string();
+                if !has_new_excision {
+                    ws.protect_transition(
+                        &target_track,
+                        std::slice::from_ref(&entry.patch.id),
+                        None,
+                    )?;
+                }
                 let relink_registry = &ws.registry;
                 ws.tracks.land_in_track_with(
                     &target_track,
@@ -3127,6 +3136,17 @@ fn pull_from_store_locked(
                     return Err(format!(
                         "Synced track_heads for '{track_name}' references unknown or excised patch '{pid}'"
                     ));
+                }
+            }
+            if !has_new_excision {
+                let old = &ws.tracks.tracks[track_name].patch_ids;
+                let incoming: Vec<_> = head_ids
+                    .iter()
+                    .filter(|id| !old.contains(id))
+                    .cloned()
+                    .collect();
+                if !incoming.is_empty() {
+                    ws.protect_transition(track_name, &incoming, None)?;
                 }
             }
             let relink_registry = &ws.registry;
