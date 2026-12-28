@@ -456,7 +456,7 @@ impl LanguageRegistry {
                 .collect()
         };
         for node in graph.nodes.values() {
-            if node.kind == NodeKind::Asset {
+            if node.kind == NodeKind::Asset || node.kind.is_secret() {
                 continue;
             }
             if self.factories.contains_key(&node.language)
@@ -584,7 +584,10 @@ impl LanguageRegistry {
     ) -> Result<Vec<String>, String> {
         let mut present_langs = BTreeSet::new();
         for node in graph.nodes.values() {
-            if node.kind != NodeKind::Asset && !node.kind.is_polyglot_resource() {
+            if node.kind != NodeKind::Asset
+                && !node.kind.is_polyglot_resource()
+                && !node.kind.is_secret()
+            {
                 present_langs.insert(node.language.clone());
             }
         }
@@ -629,7 +632,10 @@ impl LanguageRegistry {
         let mut touched_langs = BTreeSet::new();
         for module in &dirty_mods {
             for node in next.get_nodes_by_module(module) {
-                if node.kind != NodeKind::Asset && !node.kind.is_polyglot_resource() {
+                if node.kind != NodeKind::Asset
+                    && !node.kind.is_polyglot_resource()
+                    && !node.kind.is_secret()
+                {
                     touched_langs.insert(node.language.clone());
                 }
             }
@@ -688,7 +694,10 @@ impl LanguageRegistry {
         .entered();
         let mut present_langs = BTreeSet::new();
         for node in graph.nodes.values() {
-            if node.kind != NodeKind::Asset && !node.kind.is_polyglot_resource() {
+            if node.kind != NodeKind::Asset
+                && !node.kind.is_polyglot_resource()
+                && !node.kind.is_secret()
+            {
                 present_langs.insert(node.language.clone());
             }
         }

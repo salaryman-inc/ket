@@ -677,6 +677,7 @@ fn openapi_extractors_and_linker_handle_multibyte_utf8_across_window_boundaries(
             span_indexed: true,
             assumptions: vec![],
             blob_ref: None,
+        secret_metadata: None,
         };
         let routes = ket_lang::extract_http_route_handlers(&handler_node);
         assert!(
@@ -915,6 +916,7 @@ fn plugin_ok_false_without_diagnostics_missing_adapters_and_extract_resources_fa
         span_indexed: false,
         assumptions: vec![],
         blob_ref: None,
+        secret_metadata: None,
     };
     let raw_graph = SemanticGraph::new([raw_node]);
     let mut raw_reg = LanguageRegistry::new();

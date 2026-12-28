@@ -274,7 +274,7 @@ fn project(
                     .insert(node.id.clone(), digest(&node.body));
                 files.insert(rel.clone(), asset_bytes(node)?);
             }
-        } else if !node.kind.is_polyglot_resource() {
+        } else if !node.kind.is_polyglot_resource() && !node.kind.is_secret() {
             languages.insert(node.language.as_str());
         }
     }
@@ -289,7 +289,11 @@ fn project(
             let nodes = graph
                 .get_nodes_by_module(&module.module_name)
                 .into_iter()
-                .filter(|node| node.language == lang && !node.kind.is_polyglot_resource())
+                .filter(|node| {
+                    node.language == lang
+                        && !node.kind.is_polyglot_resource()
+                        && !node.kind.is_secret()
+                })
                 .map(|node| (node.id.clone(), digest(&node.body)))
                 .collect();
             manifest.base_file_nodes.insert(rel.clone(), nodes);
@@ -306,10 +310,63 @@ fn project(
             }
         }
     }
+    if let Some(redacted_env) = ket_lang::render_redacted_env_projection(graph) {
+        if !files.contains_key(".env.example") && !ignores.ignored(Path::new(".env.example"), false)? {
+            files.insert(".env.example".to_string(), redacted_env.into_bytes());
+        }
+    }
     for (rel, bytes) in &files {
         manifest.file_hashes.insert(rel.clone(), digest(bytes));
     }
     Ok((manifest, files, blob_assets))
+}
+
+/// Open a safe schema-only lens for an unauthorized or agent session.
+///
+/// Projects `.env.example` and `.env` with non-secret defaults + `<REDACTED:scope>` placeholders
+/// and never writes decrypted secret values to disk.
+pub fn open_agent_lens(
+    registry: &LanguageRegistry,
+    graph: &SemanticGraph,
+    work_dir: &Path,
+    frontier: &str,
+) -> Result<LocalLensManifest, String> {
+    if work_dir
+        .join(".ket-lens/manifest.json")
+        .try_exists()
+        .map_err(|e| e.to_string())?
+    {
+        LocalLensManifest::load(work_dir)?;
+    }
+    let (mut manifest, mut files, blob_assets) = project(
+        registry,
+        graph,
+        work_dir,
+        frontier,
+        &LensMaterializationMode::Eager,
+    )?;
+    if let Some(redacted_env) = ket_lang::render_redacted_env_projection(graph) {
+        let bytes = redacted_env.into_bytes();
+        files.insert(".env.example".to_string(), bytes.clone());
+        files.insert(".env".to_string(), bytes);
+        for (rel, b) in &files {
+            manifest.file_hashes.insert(rel.clone(), digest(b));
+        }
+    }
+    for (rel, bytes) in files {
+        write_file(work_dir, &rel, &bytes)?;
+    }
+    if !blob_assets.is_empty() {
+        let store_root = graph.store_root().ok_or_else(|| {
+            "Cannot materialize BlobRef binary assets in lens without a graph store_root".to_string()
+        })?;
+        let chunk_store = ChunkStore::open_readonly(store_root);
+        for (rel, (_, blob_ref)) in blob_assets {
+            write_blob_file(work_dir, &rel, &blob_ref, &chunk_store)?;
+        }
+    }
+    manifest.save(work_dir)?;
+    Ok(manifest)
 }
 
 pub fn open_human_lens(

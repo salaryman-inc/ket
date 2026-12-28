@@ -432,6 +432,7 @@ fn py_bench_graph(size: usize) -> SemanticGraph {
             span_indexed: false,
             assumptions: vec![],
             blob_ref: None,
+        secret_metadata: None,
         }
     }))
 }
@@ -477,6 +478,7 @@ fn ts_bench_graph(size: usize) -> SemanticGraph {
             span_indexed: false,
             assumptions: vec![],
             blob_ref: None,
+        secret_metadata: None,
         }
     }))
 }

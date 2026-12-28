@@ -25,6 +25,7 @@ pub enum NodeKind {
     GraphQlOperation,
     EnvVar,
     PackageDep,
+    Secret,
 }
 
 impl NodeKind {
@@ -45,7 +46,13 @@ impl NodeKind {
             Self::EnvVar => 9,
             Self::PackageDep => 10,
             Self::Asset => 11,
+            Self::Secret => 12,
         }
+    }
+
+    /// Returns `true` for first-class encrypted `.env` / secret nodes.
+    pub const fn is_secret(&self) -> bool {
+        matches!(self, Self::Secret)
     }
 
     /// Returns `true` for cross-language resource/contract nodes synthesized by polyglot linkers.
@@ -271,6 +278,9 @@ pub struct SemanticNode {
     /// Optional pointer-only binary asset reference (never embeds raw or base64 bytes).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blob_ref: Option<BlobRef>,
+    /// Typed public schema contract and per-environment encrypted values for `NodeKind::Secret`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_metadata: Option<crate::secrets::SecretMetadata>,
 }
 
 fn default_ts_lang() -> String {

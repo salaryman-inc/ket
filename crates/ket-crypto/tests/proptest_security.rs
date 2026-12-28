@@ -472,6 +472,7 @@ fn build_rich_patch_log(specs: &[RichPatchSpec]) -> Vec<CausalPatch> {
                     symbol_spans: spans.unwrap_or_default(),
                     assumptions: vec![],
                     blob_ref: None,
+                    secret_metadata: None,
                 },
             },
             1 => GraphOp::MoveNode {

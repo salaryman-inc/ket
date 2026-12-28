@@ -132,6 +132,7 @@ pub fn link_tauri_commands(graph: &SemanticGraph) -> PolyglotResourceLinkResult 
             span_indexed: true,
             assumptions: vec![],
             blob_ref: None,
+            secret_metadata: None,
         };
         added_nodes.push(tauri_node.clone());
 
@@ -149,6 +150,7 @@ pub fn link_tauri_commands(graph: &SemanticGraph) -> PolyglotResourceLinkResult 
         if (node.language != "svelte" && node.language != "ts")
             || node.kind == NodeKind::Asset
             || node.kind.is_polyglot_resource()
+            || node.kind.is_secret()
         {
             continue;
         }

@@ -79,7 +79,7 @@ fn bucket_dir(
 }
 
 /// Bind automatic key selection to this checkout. Actor IDs never supply path components.
-fn key_dir(
+pub(super) fn key_dir(
     root: &Path,
     key_id: Option<&str>,
     key_home: Option<&Path>,

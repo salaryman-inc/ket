@@ -386,6 +386,7 @@ fn legacy_sha384_inline_blob_checkpoints_and_logs_remain_backward_compatible() {
         span_indexed: true,
         assumptions: vec![],
         blob_ref: None,
+        secret_metadata: None,
     };
 
     ws.land_ops_patch_with_signer(

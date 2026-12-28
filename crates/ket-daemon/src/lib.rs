@@ -18,11 +18,14 @@ pub use workspace::{
     compute_webhook_signature, deliver_webhook_json, export_frontier_to_git,
     generate_action_nonce, human_lens_status, hydrate_lens_asset, hydrate_lens_cone,
     init_ket_workspace, init_ket_workspace_in, init_ket_workspace_with_mode, land_human_lens,
-    load_pinned_release_trust_roots, open_human_lens, open_human_lens_with_mode, sign_read_args,
-    sign_rpc_action, sync_human_lens, sync_human_lens_with_mode, verify_webhook_signature,
-    FileMetadataStamp, HttpPreviewWebhookHook, InitKeyMode, KetWorkspaceServer,
-    LensMaterializationMode, LocalLensManifest, McpProfile, PersistedKetConfig, QuarantinedPatch,
-    ReadOnlyWorkspaceSnapshot, StartupTimings, WebhookConfig, WebhookFlushReport, WebhookOutbox,
+    load_pinned_release_trust_roots, open_agent_lens, open_human_lens, open_human_lens_with_mode,
+    sign_read_args, sign_rpc_action, sync_human_lens, sync_human_lens_with_mode,
+    verify_webhook_signature, FileMetadataStamp, GrantScopeReport, HttpPreviewWebhookHook,
+    InitKeyMode, KetWorkspaceServer, LensMaterializationMode, LocalLensManifest, McpProfile,
+    PersistedKetConfig, QuarantinedPatch, ReadOnlyWorkspaceSnapshot, RevokeScopeReport,
+    ScopeAuditEntry, SecretAuditReport, SecretKeyAuditEntry, SecretNeedsRotationEntry,
+    SetSecretReport, SetSecretRequest, StartupTimings, WebhookConfig, WebhookFlushReport,
+    WebhookOutbox,
     WebhookOutboxEntry, WebhookOutboxStatus, WorkspaceDirFingerprint,
 };
 
@@ -1868,6 +1871,7 @@ mod tests {
             span_indexed: true,
             assumptions: vec![],
             blob_ref: None,
+            secret_metadata: None,
         };
         commit_signed_patch(
             &mut ws,
@@ -1940,6 +1944,7 @@ mod tests {
             span_indexed: true,
             assumptions: vec![],
             blob_ref: None,
+            secret_metadata: None,
         };
         commit_signed_patch(
             &mut ws,
@@ -1996,6 +2001,7 @@ mod tests {
             span_indexed: false,
             assumptions: vec![],
             blob_ref: None,
+            secret_metadata: None,
         };
         commit_signed_patch(
             &mut ws,
@@ -2310,6 +2316,7 @@ mod tests {
                 span_indexed: false,
                 assumptions: vec![],
                 blob_ref: None,
+            secret_metadata: None,
             });
         }
         let graph = SemanticGraph::new(nodes);
@@ -2979,6 +2986,7 @@ mod tests {
                             span_indexed: false,
                             assumptions: vec![],
                             blob_ref: None,
+            secret_metadata: None,
                         },
                     }
                 } else {
@@ -3106,6 +3114,7 @@ mod tests {
                 span_indexed: false,
                 assumptions: vec![],
                 blob_ref: None,
+            secret_metadata: None,
             });
         }
         let binary_payload = vec![0x00, 0xff, 0x13, 0x37, 0x42];
@@ -3169,6 +3178,7 @@ mod tests {
             span_indexed: false,
             assumptions: vec![],
             blob_ref: None,
+            secret_metadata: None,
         });
         let (s2, cp2) = store
             .write_incremental_checkpoint_with_limit("F2", 2, 2, &g1, "F1", &cp1, &g2, 3)

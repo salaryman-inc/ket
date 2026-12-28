@@ -366,6 +366,7 @@ mod tests {
             span_indexed: false,
             assumptions: vec![],
             blob_ref: None,
+            secret_metadata: None,
         }
     }
 

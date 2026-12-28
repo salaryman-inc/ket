@@ -70,6 +70,7 @@ pub fn asset_node_from_blob_ref(
         span_indexed: true,
         assumptions: vec![],
         blob_ref: Some(blob_ref),
+        secret_metadata: None,
     }
 }
 
@@ -103,6 +104,7 @@ fn text_asset_node(id: Option<String>, relative: &str, text: String) -> Semantic
         span_indexed: true,
         assumptions: vec![],
         blob_ref: None,
+        secret_metadata: None,
     }
 }
 

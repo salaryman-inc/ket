@@ -2736,6 +2736,7 @@ mod tests {
             span_indexed: true,
             assumptions: vec![],
             blob_ref: None,
+            secret_metadata: None,
         };
         let caller = SemanticNode {
             id: "caller".into(),
@@ -2782,6 +2783,7 @@ mod tests {
             span_indexed: true,
             assumptions: vec![],
             blob_ref: None,
+            secret_metadata: None,
         };
         let g1 = SemanticGraph::new([leaf.clone(), caller.clone()]);
         let w = Witness {
@@ -2963,6 +2965,7 @@ mod tests {
                 span_indexed: true,
                 assumptions: vec![],
                 blob_ref: None,
+            secret_metadata: None,
             }
         };
 

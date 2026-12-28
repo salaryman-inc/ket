@@ -214,6 +214,7 @@ impl LanguageAdapter for PythonLanguageAdapter {
                     span_indexed: true,
                     assumptions: vec![],
                     blob_ref: None,
+                    secret_metadata: None,
                 });
                 continue;
             }
@@ -266,6 +267,7 @@ impl LanguageAdapter for PythonLanguageAdapter {
                     span_indexed: true,
                     assumptions: vec![],
                     blob_ref: None,
+                    secret_metadata: None,
                 });
             }
         }
@@ -450,6 +452,7 @@ impl LanguageAdapter for PythonLanguageAdapter {
                         span_indexed: true,
                         assumptions: vec![],
                         blob_ref: None,
+                    secret_metadata: None,
                     },
                 });
             }

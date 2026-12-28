@@ -35,6 +35,7 @@ fn make_fn(id: &str, module: &str, name: &str, body: &str) -> SemanticNode {
         span_indexed: false,
         assumptions: vec![],
         blob_ref: None,
+        secret_metadata: None,
     }
 }
 

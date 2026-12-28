@@ -88,7 +88,49 @@ impl MerkleValue for SemanticNode {
             feed_str(&mut h, &blob_ref.codec_id);
             feed_opt_str(&mut h, blob_ref.chunk_manifest.as_deref());
         }
+        if let Some(ref sm) = self.secret_metadata {
+            h.update(b"ket-node-secret-meta-v1:");
+            feed_secret_metadata(&mut h, sm);
+        }
         h.finalize().into()
+    }
+}
+
+fn feed_secret_metadata(h: &mut Sha512, sm: &crate::secrets::SecretMetadata) {
+    feed_str(h, &sm.key_name);
+    feed_str(h, sm.value_kind.as_str());
+    feed_str(h, &sm.scope_id);
+    h.update((sm.required_envs.len() as u64).to_be_bytes());
+    for env in &sm.required_envs {
+        feed_str(h, env);
+    }
+    match sm.rotation_ttl_secs {
+        Some(ttl) => {
+            h.update([1u8]);
+            h.update(ttl.to_be_bytes());
+        }
+        None => h.update([0u8]),
+    }
+    feed_opt_str(h, sm.default_value.as_deref());
+    h.update([u8::from(sm.client_exposed)]);
+    feed_opt_str(h, sm.description.as_deref());
+    h.update((sm.encrypted_values.len() as u64).to_be_bytes());
+    for (env, ev) in &sm.encrypted_values {
+        feed_str(h, env);
+        h.update(ev.version.to_be_bytes());
+        feed_str(h, &ev.algorithm);
+        feed_str(h, &ev.workspace_id);
+        feed_str(h, &ev.node_id);
+        feed_str(h, &ev.patch_id);
+        feed_str(h, &ev.scope_id);
+        h.update(ev.dek_epoch.to_be_bytes());
+        feed_str(h, &ev.contract_hash);
+        feed_str(h, &ev.author);
+        feed_str(h, &ev.nonce_b64);
+        feed_str(h, &ev.ciphertext_b64);
+        feed_str(h, &ev.envelope_sha512);
+        feed_opt_str(h, ev.signature.as_deref());
+        h.update(ev.updated_at_unix.to_be_bytes());
     }
 }
 
@@ -681,6 +723,7 @@ pub fn render_contract_signature_normalized(
             span_indexed: false,
             assumptions: Vec::new(),
             blob_ref: None,
+            secret_metadata: None,
         };
         dummy.name = self_placeholder.to_string();
         resolve_template(&contract.signature, graph, Some(&dummy))
@@ -1450,6 +1493,7 @@ impl SemanticGraph {
             };
             if node.kind != NodeKind::Asset
                 && !node.kind.is_polyglot_resource()
+                && !node.kind.is_secret()
                 && expanded_modules.insert(node.module.clone())
             {
                 for sibling in self.get_nodes_by_module(&node.module) {
@@ -1501,7 +1545,10 @@ impl SemanticGraph {
                 affected.insert(id.clone());
                 if self.get_node(&id).is_none() {
                     if let Some(old_node) = prev.get_node(&id) {
-                        if old_node.kind != NodeKind::Asset && !old_node.kind.is_polyglot_resource() {
+                        if old_node.kind != NodeKind::Asset
+                            && !old_node.kind.is_polyglot_resource()
+                            && !old_node.kind.is_secret()
+                        {
                             for sibling in self.get_nodes_by_module(&old_node.module) {
                                 affected.insert(sibling.id.clone());
                             }
@@ -1751,6 +1798,7 @@ impl SemanticGraph {
                     span_indexed: old.span_indexed,
                     assumptions: old.assumptions.clone(),
                     blob_ref: old.blob_ref.clone(),
+                    secret_metadata: old.secret_metadata.clone(),
                 };
                 self.insert_node_with_mode(node_id, kh, node, defer_merkle_hash);
             }
@@ -1764,6 +1812,13 @@ impl SemanticGraph {
                 let (symbol_spans, span_indexed) = match new_symbol_spans {
                     Some(spans) => (spans.clone(), true),
                     None => (Vec::new(), false),
+                };
+                let secret_metadata = if old.kind.is_secret() {
+                    serde_json::from_str::<crate::secrets::SecretMetadata>(new_body)
+                        .ok()
+                        .or_else(|| old.secret_metadata.clone())
+                } else {
+                    old.secret_metadata.clone()
                 };
                 let node = SemanticNode {
                     id: old.id.clone(),
@@ -1786,6 +1841,7 @@ impl SemanticGraph {
                     span_indexed,
                     assumptions: old.assumptions.clone(),
                     blob_ref: new_blob_ref.clone(),
+                    secret_metadata,
                 };
                 self.update_reverse_edges_diff(node_id, old, &node);
                 self.insert_node_with_mode(node_id, kh, node, defer_merkle_hash);
@@ -1801,6 +1857,13 @@ impl SemanticGraph {
                 let (symbol_spans, span_indexed) = match new_symbol_spans {
                     Some(spans) => (spans.clone(), true),
                     None => (Vec::new(), false),
+                };
+                let secret_metadata = if old.kind.is_secret() {
+                    serde_json::from_str::<crate::secrets::SecretMetadata>(new_body)
+                        .ok()
+                        .or_else(|| old.secret_metadata.clone())
+                } else {
+                    old.secret_metadata.clone()
                 };
                 let node = SemanticNode {
                     id: old.id.clone(),
@@ -1823,6 +1886,7 @@ impl SemanticGraph {
                     span_indexed,
                     assumptions: old.assumptions.clone(),
                     blob_ref: new_blob_ref.clone(),
+                    secret_metadata,
                 };
                 self.update_reverse_edges_diff(node_id, old, &node);
                 self.insert_node_with_mode(node_id, kh, node, defer_merkle_hash);
@@ -1942,6 +2006,13 @@ impl SemanticGraph {
                     Some(spans) => (spans.clone(), true),
                     None => (Vec::new(), false),
                 };
+                let secret_metadata = if old.kind.is_secret() {
+                    serde_json::from_str::<crate::secrets::SecretMetadata>(unified_body)
+                        .ok()
+                        .or_else(|| old.secret_metadata.clone())
+                } else {
+                    old.secret_metadata.clone()
+                };
                 let node = SemanticNode {
                     id: old.id.clone(),
                     module: old.module.clone(),
@@ -1963,6 +2034,7 @@ impl SemanticGraph {
                     span_indexed,
                     assumptions: old.assumptions.clone(),
                     blob_ref: unified_blob_ref.clone(),
+                    secret_metadata,
                 };
                 self.update_reverse_edges_diff(node_id, &old, &node);
                 self.insert_node_with_mode(node_id, kh, node, defer_merkle_hash);
@@ -2121,6 +2193,7 @@ mod verification_cone_tests {
             span_indexed: true,
             assumptions: vec![],
             blob_ref: None,
+            secret_metadata: None,
         }
     }
 
@@ -2150,6 +2223,7 @@ mod verification_cone_tests {
             span_indexed: false,
             assumptions: vec![],
             blob_ref: None,
+            secret_metadata: None,
         }
     }
 

@@ -1,0 +1,867 @@
+//! Post-quantum `ML-KEM-1024` secret management, signed keyring persistence,
+//! zero-disk in-memory decryption, honest scope revocation, and zero-key auditing.
+
+use super::{identity, unix_now_secs, KetWorkspaceServer};
+use crate::write_atomic;
+use ket_core::{
+    hash_contract, secret_node_id, validate_env_key_name, validate_scope_id, ActorId, GraphOp,
+    NodeId, PatchId, SecretEnvelopeAad, SecretMetadata, SecretValueKind,
+};
+use ket_crypto::persistence::write_private;
+use ket_crypto::{
+    decrypt_secret_value, encrypt_secret_value, schema, verify_secret_node_envelopes,
+    ActorEncryptionKeyPair, ActorKeyPair, KeyringManifest, SecretEncryptParams,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+const ENCRYPTION_KEY_FILE: &str = "encryption-key.json";
+const KEYRING_FILE: &str = "keyring.json";
+
+/// Input request for setting or rotating an encrypted environment secret.
+#[derive(Debug, Clone)]
+pub struct SetSecretRequest {
+    pub scope_id: String,
+    pub key_name: String,
+    pub env_name: String,
+    pub value_kind: SecretValueKind,
+    pub required_envs: Vec<String>,
+    pub rotation_ttl_secs: Option<u64>,
+    pub default_value: Option<String>,
+    pub client_exposed: bool,
+    pub description: Option<String>,
+    pub plaintext_value: Vec<u8>,
+}
+
+/// Summary returned after encrypting and landing a `NodeKind::Secret` update.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetSecretReport {
+    pub node_id: NodeId,
+    pub key_name: String,
+    pub scope_id: String,
+    pub env_name: String,
+    pub dek_epoch: u64,
+    pub patch_id: PatchId,
+    pub frontier: String,
+    pub envelope_sha512: String,
+}
+
+/// Summary returned after granting an actor access to a confidentiality scope.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GrantScopeReport {
+    pub scope_id: String,
+    pub actor_id: ActorId,
+    pub dek_epoch: u64,
+    pub authorized_actors: Vec<ActorId>,
+}
+
+/// Summary returned after revoking an actor from a confidentiality scope and rotating its DEK.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RevokeScopeReport {
+    pub scope_id: String,
+    pub revoked_actor: ActorId,
+    pub previous_epoch: u64,
+    pub new_epoch: u64,
+    pub remaining_actors: Vec<ActorId>,
+    pub needs_rotation: Vec<SecretNeedsRotationEntry>,
+}
+
+/// Audit summary for a single named confidentiality scope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScopeAuditEntry {
+    pub scope_id: String,
+    pub current_epoch: u64,
+    pub authorized_actors: Vec<ActorId>,
+    pub revoked_actors: Vec<ActorId>,
+}
+
+/// Record indicating that a previously exposed or expired secret value must be rotated.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecretNeedsRotationEntry {
+    pub node_id: NodeId,
+    pub key_name: String,
+    pub env_name: String,
+    pub scope_id: String,
+    pub secret_dek_epoch: u64,
+    pub current_scope_epoch: u64,
+    pub status: String,
+    pub reason: String,
+}
+
+/// Audit summary for a single `NodeKind::Secret` node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecretKeyAuditEntry {
+    pub node_id: NodeId,
+    pub key_name: String,
+    pub value_kind: SecretValueKind,
+    pub scope_id: String,
+    pub required_envs: Vec<String>,
+    pub configured_envs: Vec<String>,
+    pub missing_required_envs: Vec<String>,
+    pub client_exposed: bool,
+    pub needs_rotation: bool,
+}
+
+/// Zero-key cryptographic and rotation audit report for workspace secrets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecretAuditReport {
+    pub ok: bool,
+    pub keyring_present: bool,
+    pub keyring_verified: bool,
+    pub scopes: Vec<ScopeAuditEntry>,
+    pub secrets: Vec<SecretKeyAuditEntry>,
+    pub needs_rotation: Vec<SecretNeedsRotationEntry>,
+    pub errors: Vec<String>,
+}
+
+impl KetWorkspaceServer {
+    /// Path to `.ket/keyring.json` storing the signed public ML-KEM-1024 keyring manifest.
+    pub fn keyring_path(&self) -> PathBuf {
+        self.store_root.join(".ket").join(KEYRING_FILE)
+    }
+
+    /// Resolve the default outside-workspace path for this checkout's private `ML-KEM-1024` keypair.
+    pub fn default_encryption_key_path(&self, create_dir: bool) -> Result<PathBuf, String> {
+        if let Some(home) = self.key_home_override.as_deref() {
+            return Ok(
+                identity::key_dir(&self.store_root, self.key_id.as_deref(), Some(home), create_dir)?
+                    .join(ENCRYPTION_KEY_FILE),
+            );
+        }
+        if let Some(path) = env::var_os("KET_ENCRYPTION_KEY") {
+            return Ok(PathBuf::from(path));
+        }
+        Ok(
+            identity::key_dir(&self.store_root, self.key_id.as_deref(), None, create_dir)?
+                .join(ENCRYPTION_KEY_FILE),
+        )
+    }
+
+    /// Load and cryptographically verify a local `ML-KEM-1024` private keypair from `path`.
+    pub fn encryption_key_at(&self, path: &Path) -> Result<ActorEncryptionKeyPair, String> {
+        let raw = fs::read(path).map_err(|e| {
+            format!(
+                "Cannot read ML-KEM-1024 encryption key at {}: {e}",
+                path.display()
+            )
+        })?;
+        let enc_kp: ActorEncryptionKeyPair = schema::decode(&raw)?;
+        if enc_kp.decapsulation_key_b64.is_none() {
+            return Err(format!(
+                "Key file {} does not contain a private ML-KEM-1024 decapsulation key",
+                path.display()
+            ));
+        }
+        let signer_pk = self.keys.get(&enc_kp.actor_id).ok_or_else(|| {
+            format!(
+                "Encryption key actor '{}' is not an enrolled principal",
+                enc_kp.actor_id
+            )
+        })?;
+        enc_kp.verify_binding(signer_pk)?;
+        let _ = enc_kp.parse_decaps_key()?;
+        Ok(enc_kp)
+    }
+
+    /// Load this checkout's local private `ML-KEM-1024` encryption keypair.
+    pub fn local_encryption_key(&self) -> Result<ActorEncryptionKeyPair, String> {
+        let path = self.default_encryption_key_path(false)?;
+        self.encryption_key_at(&path)
+    }
+
+    /// Ensure the local operator has a bound `ML-KEM-1024` encryption keypair stored outside the
+    /// workspace (`0o600`), generating and binding one with `signer` if absent.
+    pub fn ensure_local_encryption_key(
+        &self,
+        signer: &ActorKeyPair,
+    ) -> Result<(PathBuf, ActorEncryptionKeyPair), String> {
+        let path = self.default_encryption_key_path(true)?;
+        if path.try_exists().map_err(|e| e.to_string())? {
+            let existing = self.encryption_key_at(&path)?;
+            if existing.actor_id == signer.actor_id {
+                return Ok((path, existing));
+            }
+            return Err(format!(
+                "Local encryption key at {} belongs to '{}', not '{}'",
+                path.display(),
+                existing.actor_id,
+                signer.actor_id
+            ));
+        }
+        let generated = ActorEncryptionKeyPair::generate_bound(signer)?;
+        write_private(&path, schema::encode(&generated)?.as_bytes(), false)?;
+        Ok((path, generated))
+    }
+
+    /// Load and verify `.ket/keyring.json` using ONLY public keys from `self.keys`.
+    pub fn load_verified_keyring(&self) -> Result<Option<KeyringManifest>, String> {
+        let path = self.keyring_path();
+        if !path.try_exists().map_err(|e| e.to_string())? {
+            return Ok(None);
+        }
+        let manifest: KeyringManifest = schema::read(&path)?;
+        manifest.verify(&self.keys)?;
+        if manifest.workspace_id != self.workspace_id() {
+            return Err(format!(
+                "Keyring manifest workspaceId '{}' does not match workspace '{}'",
+                manifest.workspace_id,
+                self.workspace_id()
+            ));
+        }
+        Ok(Some(manifest))
+    }
+
+    fn save_signed_keyring(
+        &self,
+        manifest: &mut KeyringManifest,
+        signer: &ActorKeyPair,
+    ) -> Result<(), String> {
+        manifest.updated_at_unix = unix_now_secs();
+        manifest.sign(signer)?;
+        manifest.verify(&self.keys)?;
+        let path = self.keyring_path();
+        write_atomic(&path, schema::encode(manifest)?.as_bytes())
+    }
+
+    fn resolve_secret_signer(
+        &self,
+        explicit: Option<&ActorKeyPair>,
+    ) -> Result<ActorKeyPair, String> {
+        if let Some(kp) = explicit {
+            if kp.private_key_b64.is_none() {
+                return Err("Provided signing key does not contain a private key".into());
+            }
+            let registered = self
+                .keys
+                .get(&kp.actor_id)
+                .ok_or_else(|| format!("Unknown actor '{}'", kp.actor_id))?;
+            if registered.public_key_b64 != kp.public_key_b64 {
+                return Err(format!(
+                    "Signing key public key mismatch for actor '{}'",
+                    kp.actor_id
+                ));
+            }
+            return Ok(kp.clone());
+        }
+        self.local_signer()
+    }
+
+    /// Register a principal's `ML-DSA-87`-bound public `ML-KEM-1024` key in `.ket/keyring.json`.
+    pub fn register_actor_encryption_key(
+        &mut self,
+        pub_enc_key: &ActorEncryptionKeyPair,
+        signer: Option<&ActorKeyPair>,
+    ) -> Result<(), String> {
+        let signer_kp = self.resolve_secret_signer(signer)?;
+        let _lock = self.lock_current()?;
+        let actor_signer = self
+            .keys
+            .get(&pub_enc_key.actor_id)
+            .ok_or_else(|| format!("Unknown actor '{}'", pub_enc_key.actor_id))?
+            .clone();
+        let mut manifest = self
+            .load_verified_keyring()?
+            .unwrap_or_else(|| KeyringManifest::new(self.workspace_id(), unix_now_secs()));
+        manifest.register_encryption_key(pub_enc_key, &actor_signer)?;
+        self.save_signed_keyring(&mut manifest, &signer_kp)
+    }
+
+    /// Encrypt a secret value under `req.scope_id` using `ML-KEM-1024` + `HKDF-SHA-512` +
+    /// `AES-256-GCM` and land the signed `NodeKind::Secret` patch into the semantic frontier.
+    pub fn set_secret(
+        &mut self,
+        req: SetSecretRequest,
+        signer: Option<&ActorKeyPair>,
+        enc_kp: Option<&ActorEncryptionKeyPair>,
+    ) -> Result<SetSecretReport, String> {
+        validate_scope_id(&req.scope_id)?;
+        validate_env_key_name(&req.key_name)?;
+        let plaintext_str = std::str::from_utf8(&req.plaintext_value)
+            .map_err(|_| "Secret value must be valid UTF-8".to_string())?;
+        req.value_kind.validate_value(plaintext_str)?;
+
+        let signer_kp = self.resolve_secret_signer(signer)?;
+        if self.access.revoked_actors.contains_key(&signer_kp.actor_id) {
+            return Err(format!("Actor '{}' is revoked", signer_kp.actor_id));
+        }
+
+        let caller_enc_kp = match enc_kp {
+            Some(kp) => {
+                kp.verify_binding(&signer_kp.public_only())?;
+                let _ = kp.parse_decaps_key()?;
+                kp.clone()
+            }
+            None => self.ensure_local_encryption_key(&signer_kp)?.1,
+        };
+
+        let _lock = self.lock_current()?;
+        let now = unix_now_secs();
+        let workspace_id = self.workspace_id();
+        let mut manifest = self
+            .load_verified_keyring()?
+            .unwrap_or_else(|| KeyringManifest::new(workspace_id.clone(), now));
+        let mut manifest_dirty = if manifest.encryption_keys.contains_key(&signer_kp.actor_id) {
+            false
+        } else {
+            manifest.register_encryption_key(
+                &caller_enc_kp.public_only(),
+                &signer_kp.public_only(),
+            )?;
+            true
+        };
+
+        let (dek_epoch, dek) = if let Some(epoch) = manifest.current_epoch(&req.scope_id) {
+            let dek = manifest.unwrap_dek(&req.scope_id, epoch, &caller_enc_kp)?;
+            (epoch, dek)
+        } else {
+            let (epoch, dek) = manifest.create_or_rotate_scope(
+                &req.scope_id,
+                std::slice::from_ref(&signer_kp.actor_id),
+                vec![],
+                &signer_kp.actor_id,
+                now,
+                &self.keys,
+            )?;
+            manifest_dirty = true;
+            (epoch, dek)
+        };
+        if manifest_dirty {
+            self.save_signed_keyring(&mut manifest, &signer_kp)?;
+        }
+
+        let node_id = secret_node_id(&req.key_name);
+        let existing_node = self.repo.graph.get_node(&node_id).cloned();
+        let mut meta = if let Some(ref existing) = existing_node {
+            let mut m = existing
+                .secret_metadata
+                .clone()
+                .ok_or_else(|| format!("Node '{node_id}' exists without secretMetadata"))?;
+            m.value_kind = req.value_kind;
+            if m.encrypted_values.is_empty() {
+                m.scope_id.clone_from(&req.scope_id);
+            }
+            if !req.required_envs.is_empty() {
+                m.required_envs.clone_from(&req.required_envs);
+            }
+            if req.rotation_ttl_secs.is_some() {
+                m.rotation_ttl_secs = req.rotation_ttl_secs;
+            }
+            if req.default_value.is_some() {
+                m.default_value.clone_from(&req.default_value);
+            }
+            m.client_exposed = req.client_exposed;
+            if req.description.is_some() {
+                m.description.clone_from(&req.description);
+            }
+            m
+        } else {
+            SecretMetadata {
+                key_name: req.key_name.clone(),
+                value_kind: req.value_kind,
+                scope_id: req.scope_id.clone(),
+                required_envs: req.required_envs.clone(),
+                rotation_ttl_secs: req.rotation_ttl_secs,
+                default_value: req.default_value.clone(),
+                client_exposed: req.client_exposed,
+                description: req.description.clone(),
+                encrypted_values: BTreeMap::new(),
+            }
+        };
+        meta.validate_schema()?;
+
+        let public_contract = meta.public_contract();
+        let contract_hash = hash_contract(&public_contract);
+        let next_patch_id = format!("p_{}_{}", self.patch_counter + 1, signer_kp.actor_id);
+
+        if let Some(ref existing) = existing_node {
+            if existing.contract != public_contract {
+                let old_contract_hash = hash_contract(&existing.contract);
+                let mut reencrypted = BTreeMap::new();
+                for (other_env, other_val) in &meta.encrypted_values {
+                    if other_env == &req.env_name {
+                        continue;
+                    }
+                    let other_dek = manifest.unwrap_dek(
+                        &other_val.scope_id,
+                        other_val.dek_epoch,
+                        &caller_enc_kp,
+                    )?;
+                    let other_author_pk = self.keys.get(&other_val.author);
+                    let old_aad = SecretEnvelopeAad {
+                        workspace_id: workspace_id.clone(),
+                        node_id: node_id.clone(),
+                        scope_id: other_val.scope_id.clone(),
+                        dek_epoch: other_val.dek_epoch,
+                        contract_hash: old_contract_hash.clone(),
+                        author: other_val.author.clone(),
+                    };
+                    let plain = decrypt_secret_value(&other_dek, other_val, &old_aad, other_author_pk)?;
+                    let current_other_epoch = manifest
+                        .current_epoch(&other_val.scope_id)
+                        .unwrap_or(other_val.dek_epoch);
+                    let current_other_dek = manifest.unwrap_dek(
+                        &other_val.scope_id,
+                        current_other_epoch,
+                        &caller_enc_kp,
+                    )?;
+                    let rebound = encrypt_secret_value(
+                        &current_other_dek,
+                        &SecretEncryptParams {
+                            workspace_id: workspace_id.clone(),
+                            node_id: node_id.clone(),
+                            patch_id: next_patch_id.clone(),
+                            scope_id: other_val.scope_id.clone(),
+                            dek_epoch: current_other_epoch,
+                            contract_hash: contract_hash.clone(),
+                            author: signer_kp.actor_id.clone(),
+                            updated_at_unix: now,
+                        },
+                        &plain,
+                        &signer_kp,
+                    )?;
+                    reencrypted.insert(other_env.clone(), rebound);
+                }
+                meta.encrypted_values = reencrypted;
+            }
+        }
+
+        let params = SecretEncryptParams {
+            workspace_id,
+            node_id: node_id.clone(),
+            patch_id: next_patch_id,
+            scope_id: req.scope_id.clone(),
+            dek_epoch,
+            contract_hash,
+            author: signer_kp.actor_id.clone(),
+            updated_at_unix: now,
+        };
+        let envelope = encrypt_secret_value(&dek, &params, &req.plaintext_value, &signer_kp)?;
+        let envelope_sha512 = envelope.envelope_sha512.clone();
+        meta.encrypted_values
+            .insert(req.env_name.clone(), envelope);
+
+        let op = if let Some(ref existing) = existing_node {
+            let new_body = meta.canonical_body()?;
+            if existing.contract == public_contract {
+                GraphOp::MutateBody {
+                    node_id: node_id.clone(),
+                    new_body,
+                    new_edges: existing.edges.clone(),
+                    new_symbol_spans: Some(vec![]),
+                    new_blob_ref: None,
+                }
+            } else {
+                GraphOp::ChangeContract {
+                    node_id: node_id.clone(),
+                    new_contract: public_contract,
+                    new_body,
+                    new_edges: existing.edges.clone(),
+                    new_symbol_spans: Some(vec![]),
+                    new_blob_ref: None,
+                }
+            }
+        } else {
+            let secret_node = meta.to_semantic_node(Some(node_id.clone()))?;
+            GraphOp::AddNode { node: secret_node }
+        };
+
+        let base_frontier = self.repo.frontier_id();
+        self.disk_revision.set(None);
+        let landed_id = self
+            .land_ops_locked(
+                &signer_kp.actor_id,
+                &format!(
+                    "Set encrypted secret {} ({} / {})",
+                    req.key_name, req.scope_id, req.env_name
+                ),
+                base_frontier,
+                vec![],
+                vec![op],
+                Some(&signer_kp),
+            )?
+            .ok_or_else(|| "Secret patch did not advance the Frontier".to_string())?;
+        self.persist_metadata()?;
+        self.persist_checkpoint()?;
+
+        Ok(SetSecretReport {
+            node_id,
+            key_name: req.key_name,
+            scope_id: req.scope_id,
+            env_name: req.env_name,
+            dek_epoch,
+            patch_id: landed_id,
+            frontier: self.repo.frontier_id(),
+            envelope_sha512,
+        })
+    }
+
+    /// Grant `target_actor` access to `scope_id` by wrapping the current epoch DEK to their
+    /// `ML-DSA-87`-verified `ML-KEM-1024` public key in `.ket/keyring.json`.
+    pub fn grant_secret_scope(
+        &mut self,
+        scope_id: &str,
+        target_actor: &str,
+        target_pub_enc_key: Option<ActorEncryptionKeyPair>,
+        signer: Option<&ActorKeyPair>,
+        enc_kp: Option<&ActorEncryptionKeyPair>,
+    ) -> Result<GrantScopeReport, String> {
+        validate_scope_id(scope_id)?;
+        let signer_kp = self.resolve_secret_signer(signer)?;
+        if self.access.revoked_actors.contains_key(target_actor) {
+            return Err(format!("Cannot grant secret scope to revoked actor '{target_actor}'"));
+        }
+        let caller_enc_kp = match enc_kp {
+            Some(kp) => {
+                kp.verify_binding(&signer_kp.public_only())?;
+                let _ = kp.parse_decaps_key()?;
+                kp.clone()
+            }
+            None => self.local_encryption_key()?,
+        };
+        let _lock = self.lock_current()?;
+        let now = unix_now_secs();
+        let mut manifest = self
+            .load_verified_keyring()?
+            .ok_or_else(|| "No keyring manifest found; set a secret or create a scope first".to_string())?;
+        if let Some(pub_key) = target_pub_enc_key {
+            if pub_key.actor_id != target_actor {
+                return Err(format!(
+                    "Provided encryption key belongs to '{}', not '{target_actor}'",
+                    pub_key.actor_id
+                ));
+            }
+            let target_signer = self
+                .keys
+                .get(target_actor)
+                .ok_or_else(|| format!("Unknown target actor '{target_actor}'"))?
+                .clone();
+            manifest.register_encryption_key(&pub_key, &target_signer)?;
+        }
+        let current_epoch = manifest
+            .current_epoch(scope_id)
+            .ok_or_else(|| format!("Unknown confidentiality scope '{scope_id}'"))?;
+        let current_dek = manifest.unwrap_dek(scope_id, current_epoch, &caller_enc_kp)?;
+        let epoch =
+            manifest.grant_actor_to_scope(scope_id, target_actor, &current_dek, &self.keys, now)?;
+        self.save_signed_keyring(&mut manifest, &signer_kp)?;
+        Ok(GrantScopeReport {
+            scope_id: scope_id.to_string(),
+            actor_id: target_actor.to_string(),
+            dek_epoch: epoch,
+            authorized_actors: manifest.authorized_actors(scope_id),
+        })
+    }
+
+    /// Revoke `target_actor` from `scope_id`, rotating the scope DEK to `DEK_v{n+1}` wrapped only
+    /// to remaining authorized principals and flagging previously exposed secrets as `NeedsRotation`.
+    pub fn revoke_secret_scope(
+        &mut self,
+        scope_id: &str,
+        target_actor: &str,
+        signer: Option<&ActorKeyPair>,
+    ) -> Result<RevokeScopeReport, String> {
+        validate_scope_id(scope_id)?;
+        let signer_kp = self.resolve_secret_signer(signer)?;
+        let can_revoke = self
+            .policies
+            .get(&signer_kp.actor_id)
+            .is_some_and(|p| p.can_manage_policy)
+            || self
+                .load_verified_keyring()?
+                .is_some_and(|m| m.is_actor_authorized(scope_id, &signer_kp.actor_id));
+        if !can_revoke {
+            return Err(format!(
+                "Actor '{}' lacks authorization to revoke principals from scope '{scope_id}'",
+                signer_kp.actor_id
+            ));
+        }
+
+        let _lock = self.lock_current()?;
+        let now = unix_now_secs();
+        let mut manifest = self
+            .load_verified_keyring()?
+            .ok_or_else(|| "No keyring manifest found".to_string())?;
+        let previous_epoch = manifest
+            .current_epoch(scope_id)
+            .ok_or_else(|| format!("Unknown confidentiality scope '{scope_id}'"))?;
+        let (new_epoch, _new_dek) = manifest.revoke_actor_from_scope(
+            scope_id,
+            target_actor,
+            &signer_kp.actor_id,
+            now,
+            &self.keys,
+        )?;
+        self.save_signed_keyring(&mut manifest, &signer_kp)?;
+        let audit = self.audit_secrets_with_manifest(Some(&manifest), now);
+        let needs_rotation: Vec<SecretNeedsRotationEntry> = audit
+            .needs_rotation
+            .into_iter()
+            .filter(|entry| entry.scope_id == scope_id)
+            .collect();
+        Ok(RevokeScopeReport {
+            scope_id: scope_id.to_string(),
+            revoked_actor: target_actor.to_string(),
+            previous_epoch,
+            new_epoch,
+            remaining_actors: manifest.authorized_actors(scope_id),
+            needs_rotation,
+        })
+    }
+
+    /// Perform a zero-key cryptographic and rotation audit of the keyring and all `NodeKind::Secret` nodes.
+    pub fn audit_secrets(&self) -> Result<SecretAuditReport, String> {
+        let now = unix_now_secs();
+        let path = self.keyring_path();
+        if !path.try_exists().map_err(|e| e.to_string())? {
+            return Ok(self.audit_secrets_with_manifest(None, now));
+        }
+        match self.load_verified_keyring() {
+            Ok(manifest) => Ok(self.audit_secrets_with_manifest(manifest.as_ref(), now)),
+            Err(err) => {
+                let mut report = self.audit_secrets_with_manifest(None, now);
+                report.keyring_present = true;
+                report.keyring_verified = false;
+                report.ok = false;
+                report.errors.insert(0, err);
+                Ok(report)
+            }
+        }
+    }
+
+    fn audit_secrets_with_manifest(
+        &self,
+        manifest: Option<&KeyringManifest>,
+        now_unix: u64,
+    ) -> SecretAuditReport {
+        let mut errors = Vec::new();
+        let mut scopes = Vec::new();
+        let mut secrets = Vec::new();
+        let mut needs_rotation = Vec::new();
+
+        if let Some(m) = manifest {
+            for (scope_id, scope) in &m.scopes {
+                let mut revoked = BTreeSet::new();
+                for ep in scope.epochs.values() {
+                    for actor in &ep.revoked_actors {
+                        revoked.insert(actor.clone());
+                    }
+                }
+                let authorized = m.authorized_actors(scope_id);
+                for auth in &authorized {
+                    revoked.remove(auth);
+                }
+                scopes.push(ScopeAuditEntry {
+                    scope_id: scope_id.clone(),
+                    current_epoch: scope.current_epoch,
+                    authorized_actors: authorized,
+                    revoked_actors: revoked.into_iter().collect(),
+                });
+            }
+        }
+
+        let workspace_id = self.workspace_id();
+        let mut secret_nodes: Vec<_> = self
+            .repo
+            .graph
+            .nodes
+            .values()
+            .filter(|n| n.kind.is_secret())
+            .collect();
+        secret_nodes.sort_by(|a, b| a.name.cmp(&b.name));
+
+        for node in secret_nodes {
+            if let Err(err) = verify_secret_node_envelopes(node, Some(&workspace_id), &self.keys) {
+                errors.push(err);
+            }
+            let Some(ref meta) = node.secret_metadata else {
+                errors.push(format!("Secret node '{}' missing secretMetadata", node.id));
+                continue;
+            };
+            let configured_envs: Vec<String> = meta.encrypted_values.keys().cloned().collect();
+            let missing_required_envs: Vec<String> = meta
+                .required_envs
+                .iter()
+                .filter(|env| {
+                    let has_default =
+                        meta.value_kind != SecretValueKind::Secret && meta.default_value.is_some();
+                    !meta.encrypted_values.contains_key(*env) && !has_default
+                })
+                .cloned()
+                .collect();
+
+            let mut key_needs_rotation = false;
+            for (env_name, envelope) in &meta.encrypted_values {
+                let current_scope_epoch = manifest
+                    .and_then(|m| m.current_epoch(&envelope.scope_id))
+                    .unwrap_or(envelope.dek_epoch);
+                if envelope.dek_epoch < current_scope_epoch {
+                    key_needs_rotation = true;
+                    needs_rotation.push(SecretNeedsRotationEntry {
+                        node_id: node.id.clone(),
+                        key_name: meta.key_name.clone(),
+                        env_name: env_name.clone(),
+                        scope_id: envelope.scope_id.clone(),
+                        secret_dek_epoch: envelope.dek_epoch,
+                        current_scope_epoch,
+                        status: "NeedsRotation".to_string(),
+                        reason: format!(
+                            "Encrypted under DEK_v{} prior to scope rotation to DEK_v{} (principal revoked)",
+                            envelope.dek_epoch, current_scope_epoch
+                        ),
+                    });
+                } else if let Some(ttl) = meta.rotation_ttl_secs {
+                    if now_unix.saturating_sub(envelope.updated_at_unix) > ttl {
+                        key_needs_rotation = true;
+                        needs_rotation.push(SecretNeedsRotationEntry {
+                            node_id: node.id.clone(),
+                            key_name: meta.key_name.clone(),
+                            env_name: env_name.clone(),
+                            scope_id: envelope.scope_id.clone(),
+                            secret_dek_epoch: envelope.dek_epoch,
+                            current_scope_epoch,
+                            status: "NeedsRotation".to_string(),
+                            reason: format!(
+                                "Rotation TTL ({ttl}s) exceeded for {} in {env_name}",
+                                meta.key_name
+                            ),
+                        });
+                    }
+                }
+            }
+
+            secrets.push(SecretKeyAuditEntry {
+                node_id: node.id.clone(),
+                key_name: meta.key_name.clone(),
+                value_kind: meta.value_kind,
+                scope_id: meta.scope_id.clone(),
+                required_envs: meta.required_envs.clone(),
+                configured_envs,
+                missing_required_envs,
+                client_exposed: meta.client_exposed,
+                needs_rotation: key_needs_rotation,
+            });
+        }
+
+        SecretAuditReport {
+            ok: errors.is_empty(),
+            keyring_present: manifest.is_some(),
+            keyring_verified: manifest.is_some() && errors.is_empty(),
+            scopes,
+            secrets,
+            needs_rotation,
+            errors,
+        }
+    }
+
+    /// Decrypt all authorized secrets for `env_name` strictly in memory with ZERO disk writes.
+    ///
+    /// Fails closed if the keyring manifest is missing/unverified, the caller is unauthorized
+    /// for a secret's scope/epoch, a required secret is missing for `env_name`, or any AAD/tag/
+    /// signature verification check fails.
+    pub fn decrypt_env_secrets_in_memory(
+        &self,
+        env_name: &str,
+        enc_kp: &ActorEncryptionKeyPair,
+    ) -> Result<BTreeMap<String, String>, String> {
+        let caller_signer = self.keys.get(&enc_kp.actor_id).ok_or_else(|| {
+            format!(
+                "Caller '{}' is not an enrolled workspace principal",
+                enc_kp.actor_id
+            )
+        })?;
+        if self.access.revoked_actors.contains_key(&enc_kp.actor_id) {
+            return Err(format!("Actor '{}' is revoked", enc_kp.actor_id));
+        }
+        enc_kp.verify_binding(caller_signer)?;
+
+        let manifest = self.load_verified_keyring()?;
+        let workspace_id = self.workspace_id();
+        let mut decrypted = BTreeMap::new();
+        let mut dek_cache: BTreeMap<(String, u64), ket_crypto::ScopeDek> = BTreeMap::new();
+
+        let mut secret_nodes: Vec<_> = self
+            .repo
+            .graph
+            .nodes
+            .values()
+            .filter(|n| n.kind.is_secret())
+            .collect();
+        secret_nodes.sort_by(|a, b| a.name.cmp(&b.name));
+
+        for node in secret_nodes {
+            let meta = node
+                .secret_metadata
+                .as_ref()
+                .ok_or_else(|| format!("Secret node '{}' missing secretMetadata", node.id))?;
+            if let Some(envelope) = meta.encrypted_values.get(env_name) {
+                let m = manifest.as_ref().ok_or_else(|| {
+                    format!(
+                        "Missing signed .ket/keyring.json required to decrypt '{}' ({env_name})",
+                        meta.key_name
+                    )
+                })?;
+                if !m.is_actor_authorized(&envelope.scope_id, &enc_kp.actor_id) {
+                    return Err(format!(
+                        "Actor '{}' is not currently authorized for scope '{}' (cannot decrypt '{}')",
+                        enc_kp.actor_id, envelope.scope_id, meta.key_name
+                    ));
+                }
+                let cache_key = (envelope.scope_id.clone(), envelope.dek_epoch);
+                let dek = if let Some(cached) = dek_cache.get(&cache_key) {
+                    cached.clone()
+                } else {
+                    let unwrapped =
+                        m.unwrap_dek(&envelope.scope_id, envelope.dek_epoch, enc_kp)?;
+                    dek_cache.insert(cache_key, unwrapped.clone());
+                    unwrapped
+                };
+                let author_pk = self.keys.get(&envelope.author).ok_or_else(|| {
+                    format!(
+                        "Secret '{}' env '{env_name}' signed by unknown actor '{}'",
+                        meta.key_name, envelope.author
+                    )
+                })?;
+                let expected_aad = SecretEnvelopeAad {
+                    workspace_id: workspace_id.clone(),
+                    node_id: node.id.clone(),
+                    scope_id: envelope.scope_id.clone(),
+                    dek_epoch: envelope.dek_epoch,
+                    contract_hash: hash_contract(&node.contract),
+                    author: envelope.author.clone(),
+                };
+                let plain_bytes =
+                    decrypt_secret_value(&dek, envelope, &expected_aad, Some(author_pk))?;
+                let plain_str = String::from_utf8(plain_bytes).map_err(|_| {
+                    format!("Decrypted secret '{}' is not valid UTF-8", meta.key_name)
+                })?;
+                decrypted.insert(meta.key_name.clone(), plain_str);
+            } else if meta.value_kind != SecretValueKind::Secret {
+                if let Some(ref def) = meta.default_value {
+                    decrypted.insert(meta.key_name.clone(), def.clone());
+                } else if meta.required_envs.iter().any(|e| e == env_name) {
+                    return Err(format!(
+                        "Required key '{}' has no value or default configured for environment '{env_name}'",
+                        meta.key_name
+                    ));
+                }
+            } else if meta.required_envs.iter().any(|e| e == env_name) {
+                return Err(format!(
+                    "Required secret '{}' (scope '{}') has no encrypted value for environment '{env_name}'",
+                    meta.key_name, meta.scope_id
+                ));
+            }
+        }
+
+        Ok(decrypted)
+    }
+}
