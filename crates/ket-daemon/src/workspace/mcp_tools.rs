@@ -131,14 +131,59 @@ fn read_schema() -> Value {
     })
 }
 
+fn text_replacement_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Exact unique substring replacement applied sequentially to the target symbol or projected file",
+        "properties": {
+            "old": { "type": "string", "description": "Exact unique substring to locate in the target source (fails closed if missing or matched more than once)" },
+            "new": { "type": "string", "description": "Replacement text substituted for old" }
+        },
+        "required": ["old", "new"]
+    })
+}
+
+fn change_item_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Single symbol, projected file, or module change entry inside an atomic changes batch",
+        "properties": {
+            "nodeId": { "type": "string", "description": "Existing target semantic node ID" },
+            "symbol": { "type": "string", "description": "Existing target symbol (name or module::name)" },
+            "file": { "type": "string", "description": "Workspace-relative projected file path (supports editing existing files or creating a new file with code)" },
+            "module": { "type": "string", "description": "Target module name (for adding a new node without nodeId/symbol/file)" },
+            "language": { "type": "string", "description": "Language identifier for new nodes or files (defaults to inferred file language or ts)" },
+            "code": { "type": "string", "description": "Complete replacement declaration, resource, or file source code (mutually exclusive with edits and patch)" },
+            "edits": {
+                "type": "array",
+                "items": text_replacement_schema(),
+                "description": "Ordered exact unique { old, new } replacements applied sequentially (mutually exclusive with code and patch)"
+            },
+            "patch": { "type": "string", "description": "Strict standard unified diff (@@ -a,b +c,d @@) applied with verbatim context verification (mutually exclusive with code and edits)" }
+        }
+    })
+}
+
 fn check_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "code": { "type": "string", "description": "Complete declaration or resource source code to check" },
-            "nodeId": { "type": "string", "description": "Existing target semantic node ID (provide nodeId, symbol, or module)" },
-            "symbol": { "type": "string", "description": "Existing target symbol (name or module::name) (provide nodeId, symbol, or module)" },
-            "module": { "type": "string", "description": "Target module name (required when adding a new node without nodeId or symbol)" },
+            "code": { "type": "string", "description": "Complete declaration, resource, or file source code to check (provide exactly one of code, edits, patch, or changes)" },
+            "edits": {
+                "type": "array",
+                "items": text_replacement_schema(),
+                "description": "Ordered exact unique { old, new } surgical replacements applied to the target symbol or projected file (provide exactly one of code, edits, patch, or changes)"
+            },
+            "patch": { "type": "string", "description": "Strict unified diff (@@ -a,b +c,d @@) applied to the target symbol or projected file (provide exactly one of code, edits, patch, or changes)" },
+            "changes": {
+                "type": "array",
+                "items": change_item_schema(),
+                "description": "Ordered multi-symbol or multi-file edits compiled into a single atomic CausalPatch (mutually exclusive with top-level code/edits/patch/symbol/nodeId/file/module)"
+            },
+            "nodeId": { "type": "string", "description": "Existing target semantic node ID (provide nodeId, symbol, file, or module)" },
+            "symbol": { "type": "string", "description": "Existing target symbol (name or module::name) (provide nodeId, symbol, file, or module)" },
+            "file": { "type": "string", "description": "Workspace-relative projected file path (e.g. 'src/pricing.ts', including creating new code/test/resource files with code)" },
+            "module": { "type": "string", "description": "Target module name (required when adding a new node without nodeId, symbol, or file)" },
             "language": { "type": "string", "description": "Language identifier for new nodes (defaults to ts)" },
             "intent": { "type": "string", "description": "Optional description of the proposed edit" },
             "targetEnv": { "type": "string", "description": "Target environment to check against (defaults to dev)" },
@@ -158,8 +203,7 @@ fn check_schema() -> Value {
             "cosignerId": { "type": "string", "description": "Optional independent co-signer actor ID" },
             "cosignature": { "type": "string", "description": "Optional ML-DSA-87 co-signature over landing authorization" },
             "cosignerCert": cert_prop("Optional short-lived ML-DSA-87 certificate for the co-signer")
-        },
-        "required": ["code"]
+        }
     })
 }
 
@@ -168,10 +212,22 @@ fn edit_schema() -> Value {
         "type": "object",
         "properties": {
             "actorId": { "type": "string", "description": "Authoring actor ID" },
-            "code": { "type": "string", "description": "Complete declaration or resource source code" },
-            "nodeId": { "type": "string", "description": "Existing target semantic node ID (provide nodeId, symbol, or module)" },
-            "symbol": { "type": "string", "description": "Existing target symbol (name or module::name) (provide nodeId, symbol, or module)" },
-            "module": { "type": "string", "description": "Target module name (required when adding a new node without nodeId or symbol)" },
+            "code": { "type": "string", "description": "Complete declaration, resource, or file source code (provide exactly one of code, edits, patch, or changes)" },
+            "edits": {
+                "type": "array",
+                "items": text_replacement_schema(),
+                "description": "Ordered exact unique { old, new } surgical replacements applied to the target symbol or projected file (provide exactly one of code, edits, patch, or changes)"
+            },
+            "patch": { "type": "string", "description": "Strict unified diff (@@ -a,b +c,d @@) applied to the target symbol or projected file (provide exactly one of code, edits, patch, or changes)" },
+            "changes": {
+                "type": "array",
+                "items": change_item_schema(),
+                "description": "Ordered multi-symbol or multi-file edits compiled into a single atomic CausalPatch (mutually exclusive with top-level code/edits/patch/symbol/nodeId/file/module)"
+            },
+            "nodeId": { "type": "string", "description": "Existing target semantic node ID (provide nodeId, symbol, file, or module)" },
+            "symbol": { "type": "string", "description": "Existing target symbol (name or module::name) (provide nodeId, symbol, file, or module)" },
+            "file": { "type": "string", "description": "Workspace-relative projected file path (e.g. 'src/pricing.ts', including creating new code/test/resource files with code)" },
+            "module": { "type": "string", "description": "Target module name (required when adding a new node without nodeId, symbol, or file)" },
             "language": { "type": "string", "description": "Language identifier for new nodes (defaults to ts)" },
             "intent": { "type": "string", "description": "Concise description of why this edit is being made" },
             "goalId": { "type": "string", "description": "Optional goal identifier for grouping related edits in ket_story" },
@@ -208,7 +264,7 @@ fn edit_schema() -> Value {
             "cosignature": { "type": "string", "description": "Optional ML-DSA-87 co-signature over landing authorization" },
             "cosignerCert": cert_prop("Optional short-lived ML-DSA-87 certificate for the co-signer")
         },
-        "required": ["actorId", "code"]
+        "required": ["actorId"]
     })
 }
 
@@ -261,12 +317,12 @@ pub(super) fn tool_definitions(profile: McpProfile) -> Vec<Value> {
             }),
             json!({
                 "name": "ket_check",
-                "description": "Dry-run check a plain-code edit against typechecker & capabilities",
+                "description": "Dry-run check a code/surgical edits/unified patch edit or atomic changes batch against typechecker & capabilities",
                 "inputSchema": check_schema()
             }),
             json!({
                 "name": "ket_land",
-                "description": "Prepare an edit with prepareOnly, then submit or queue it with a clientSignature over unsignedPatch",
+                "description": "Prepare a single edit (code/edits/patch on symbol/nodeId/file/module) or atomic changes batch with prepareOnly, then submit or queue it with a clientSignature over unsignedPatch",
                 "inputSchema": edit_schema()
             }),
             json!({
@@ -319,12 +375,12 @@ pub(super) fn tool_definitions(profile: McpProfile) -> Vec<Value> {
         }),
         json!({
             "name": "ket_check",
-            "description": "Dry-run check a plain-code edit against typechecker & capabilities",
+            "description": "Dry-run check a code/surgical edits/unified patch edit or atomic changes batch against typechecker & capabilities",
             "inputSchema": check_schema()
         }),
         json!({
             "name": "ket_edit",
-            "description": "Prepare an edit with prepareOnly, then submit or queue it with a clientSignature over unsignedPatch",
+            "description": "Prepare a single edit (code/edits/patch on symbol/nodeId/file/module) or atomic changes batch with prepareOnly, then submit or queue it with a clientSignature over unsignedPatch",
             "inputSchema": edit_schema()
         }),
         json!({

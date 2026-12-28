@@ -1,5 +1,6 @@
 mod binding;
 mod discovery;
+mod edit;
 mod mcp_tools;
 mod probes;
 mod read;
@@ -2221,50 +2222,48 @@ impl KetWorkspaceServer {
     /// response or a [`DetachedCheckJob`] that executes compiler/witness checks without locks.
     pub(crate) fn prepare_check_locked(&mut self, args: &Value) -> Result<PreparedCheck, String> {
         let actor_id = args["actorId"].as_str().unwrap_or("agent").to_string();
-        let target_node_id = args["nodeId"]
-            .as_str()
-            .or_else(|| args["symbol"].as_str())
-            .and_then(|s| self.resolve_symbol_alias(s));
-        let module = args["module"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from)
-            .or_else(|| {
-                target_node_id
-                    .as_deref()
-                    .and_then(|id| self.repo.graph.get_node(id))
-                    .map(|n| n.module.clone())
-            })
-            .ok_or_else(|| "ket_check requires module or existing symbol/nodeId".to_string())?;
-        let code = args["code"]
-            .as_str()
-            .ok_or_else(|| "ket_check requires code".to_string())?
-            .to_string();
+        let specs = ket_lang::surgical::parse_change_specs(args, "ket_check")?;
         let env = args["targetEnv"].as_str().unwrap_or("dev");
-        let lang = target_node_id
-            .as_deref()
-            .and_then(|id| self.repo.graph.get_node(id))
-            .map_or_else(
-                || args["language"].as_str().unwrap_or("ts").to_string(),
-                |n| n.language.clone(),
-            );
-        let bound = if lang == "asset" {
-            self.bind_asset_edit(&self.repo.graph, target_node_id.as_deref(), &module, &code)?
-        } else if lang.starts_with(ket_lang::RESOURCE_LANGUAGE_PREFIX) {
-            self.bind_resource_edit(&self.repo.graph, target_node_id.as_deref(), &module, &code)?
-        } else {
-            let adapter = self.registry.get_adapter(&lang)?;
-            adapter.bind_edit(
-                &self.repo.graph,
-                &LanguageBindRequest {
-                    module,
-                    code,
-                    target_node_id,
-                    behavior_tags: vec![],
-                },
-            )?
+        let (_, policy) = match self.actor_credentials(&actor_id, args) {
+            Ok(credentials) => credentials,
+            Err(mut rejection) => {
+                rejection["dryRun"] = json!(true);
+                return Ok(PreparedCheck::Immediate(rejection));
+            }
         };
+        if args["injectSecrets"].as_bool() == Some(true)
+            && policy.policy.allowed_secret_scopes.is_empty()
+        {
+            let mut rejection = reject_read("secret_injection_denied", None);
+            rejection["dryRun"] = json!(true);
+            return Ok(PreparedCheck::Immediate(rejection));
+        }
+        if let Err(reason) =
+            edit::precheck_change_specs_policy(&self.repo.graph, &specs, &policy.policy, &actor_id)
+        {
+            self.metrics.record("security_rejected", None, &actor_id);
+            let mut rejection = reject_read(&reason, None);
+            rejection["dryRun"] = json!(true);
+            return Ok(PreparedCheck::Immediate(rejection));
+        }
+        let compiled = ket_lang::surgical::compile_change_specs(
+            &self.registry,
+            &self.repo.graph,
+            &specs,
+            Some(self.object_store.chunk_store()),
+        )?;
+        if let Err(reason) = edit::postcheck_ops_policy(
+            &self.repo.graph,
+            &self.repo.graph,
+            &compiled.ops,
+            &policy.policy,
+            &actor_id,
+        ) {
+            self.metrics.record("security_rejected", None, &actor_id);
+            let mut rejection = reject_read(&reason, None);
+            rejection["dryRun"] = json!(true);
+            return Ok(PreparedCheck::Immediate(rejection));
+        }
         let extra_witnesses = parse_witnesses_arg(args)?;
         let removed_witnesses: Vec<String> =
             if let Some(arr) = args["removedWitnesses"].as_array() {
@@ -2284,8 +2283,8 @@ impl KetWorkspaceServer {
             goal_id: None,
             base_frontier: self.repo.frontier_id(),
             parents: self.repo.tip_patch_ids_at(&self.repo.frontier_id()),
-            assumes: bound.assumes,
-            mutates: bound.ops.clone(),
+            assumes: compiled.assumes,
+            mutates: compiled.ops.clone(),
             witnesses: extra_witnesses,
             principal: Some(Principal {
                 actor_id: actor_id.clone(),
@@ -2316,30 +2315,6 @@ impl KetWorkspaceServer {
                 "detail": red.redact_text(&detail),
             })));
         }
-        let (_, policy) = match self.actor_credentials(&actor_id, args) {
-            Ok(credentials) => credentials,
-            Err(mut rejection) => {
-                rejection["dryRun"] = json!(true);
-                return Ok(PreparedCheck::Immediate(rejection));
-            }
-        };
-        if args["injectSecrets"].as_bool() == Some(true)
-            && policy.policy.allowed_secret_scopes.is_empty()
-        {
-            let mut rejection = reject_read("secret_injection_denied", None);
-            rejection["dryRun"] = json!(true);
-            return Ok(PreparedCheck::Immediate(rejection));
-        }
-        if dry_patch.mutates.iter().any(|op| {
-            self.repo
-                .graph
-                .get_node(op.target_node_id())
-                .is_some_and(|n| !policy.policy.allows_read_module(&n.module))
-        }) {
-            let mut rejection = reject_read("read_module_denied", None);
-            rejection["dryRun"] = json!(true);
-            return Ok(PreparedCheck::Immediate(rejection));
-        }
         if let Err(reason) = self.bind_landing_authorization(
             &policy,
             &mut dry_patch,
@@ -2360,8 +2335,8 @@ impl KetWorkspaceServer {
                 return Ok(PreparedCheck::Immediate(json!({
                     "ok": false,
                     "dryRun": true,
-                    "opCount": bound.ops.len(),
-                    "boundSymbols": bound.bound_symbols,
+                    "opCount": compiled.ops.len(),
+                    "boundSymbols": compiled.bound_symbols,
                     "authDecision": dec,
                 })));
             }
@@ -2389,8 +2364,8 @@ impl KetWorkspaceServer {
             return Ok(PreparedCheck::Immediate(json!({
                 "ok": false,
                 "dryRun": true,
-                "opCount": bound.ops.len(),
-                "boundSymbols": bound.bound_symbols,
+                "opCount": compiled.ops.len(),
+                "boundSymbols": compiled.bound_symbols,
                 "authDecision": auth_decision,
                 "structuralConflicts": dry_res.structural_conflicts,
                 "superpositions": dry_res.superpositions,
@@ -2414,8 +2389,8 @@ impl KetWorkspaceServer {
             targeted_witnesses,
             dry_patch,
             target_env: Some(env.to_string()),
-            op_count: bound.ops.len(),
-            bound_symbols: bound.bound_symbols,
+            op_count: compiled.ops.len(),
+            bound_symbols: compiled.bound_symbols,
             auth_decision,
             structural_conflicts: dry_res.structural_conflicts,
             superpositions: dry_res.superpositions,
@@ -2456,83 +2431,63 @@ impl KetWorkspaceServer {
                     .map(String::from)?;
                 let (key, effective_policy) =
                     self.resolve_actor_authority(&actor_id, &args["cert"]).ok()?;
-                let target_node_id = args["nodeId"]
-                    .as_str()
-                    .or_else(|| args["symbol"].as_str())
-                    .and_then(|s| self.resolve_symbol_alias(s));
-                let module = args["module"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(String::from)
-                    .or_else(|| {
-                        target_node_id
-                            .as_deref()
-                            .and_then(|id| self.repo.graph.get_node(id))
-                            .map(|n| n.module.clone())
-                    })?;
-                let code = args["code"].as_str().map(String::from)?;
+                let specs = ket_lang::surgical::parse_change_specs(args, name).ok()?;
                 let target_env = args["targetEnv"].as_str().unwrap_or("dev");
                 if !self.envs.environments.contains_key(target_env) {
                     return None;
                 }
-                let lang = target_node_id
-                    .as_deref()
-                    .and_then(|id| self.repo.graph.get_node(id))
-                    .map_or_else(
-                        || args["language"].as_str().unwrap_or("ts").to_string(),
-                        |n| n.language.clone(),
-                    );
                 let actor_reads = self.read_tracking.for_actor(&actor_id);
-                let effective_base_frontier = args["baseFrontier"]
-                    .as_str()
-                    .map(String::from)
-                    .or_else(|| {
-                        target_node_id
-                            .as_deref()
-                            .and_then(|nid| actor_reads.get(nid).cloned())
-                    })
-                    .unwrap_or_else(|| self.repo.frontier_id());
+                let effective_base_frontier = edit::resolve_batch_base_frontier(
+                    &self.repo,
+                    &specs,
+                    &actor_reads,
+                    args["baseFrontier"].as_str(),
+                );
                 let bind_graph = self
                     .repo
                     .graph_at_frontier(&effective_base_frontier)
                     .unwrap_or(&self.repo.graph)
                     .clone();
+                if edit::precheck_change_specs_policy(
+                    &self.repo.graph,
+                    &specs,
+                    &effective_policy.policy,
+                    &actor_id,
+                )
+                .is_err()
+                    || edit::precheck_change_specs_policy(
+                        &bind_graph,
+                        &specs,
+                        &effective_policy.policy,
+                        &actor_id,
+                    )
+                    .is_err()
+                {
+                    return None;
+                }
                 let parents = parse_explicit_parents(args)
                     .map(|opt| {
                         opt.unwrap_or_else(|| self.repo.tip_patch_ids_at(&effective_base_frontier))
                     })
                     .ok()?;
-                let bound = if lang == "asset" {
-                    self.bind_asset_edit(
-                        &bind_graph,
-                        target_node_id.as_deref(),
-                        &module,
-                        &code,
-                    )
-                    .ok()?
-                } else if lang.starts_with(ket_lang::RESOURCE_LANGUAGE_PREFIX) {
-                    self.bind_resource_edit(
-                        &bind_graph,
-                        target_node_id.as_deref(),
-                        &module,
-                        &code,
-                    )
-                    .ok()?
-                } else {
-                    let adapter = self.registry.get_adapter(&lang).ok()?;
-                    adapter
-                        .bind_edit(
-                            &bind_graph,
-                            &LanguageBindRequest {
-                                module,
-                                code,
-                                target_node_id,
-                                behavior_tags: vec![],
-                            },
-                        )
-                        .ok()?
-                };
+                let compiled = ket_lang::surgical::compile_change_specs(
+                    &self.registry,
+                    &bind_graph,
+                    &specs,
+                    Some(self.object_store.chunk_store()),
+                )
+                .ok()?;
+                if edit::postcheck_ops_policy(
+                    &bind_graph,
+                    &self.repo.graph,
+                    &compiled.ops,
+                    &effective_policy.policy,
+                    &actor_id,
+                )
+                .is_err()
+                {
+                    return None;
+                }
                 let patch_id = format!("p_{}_{}", self.patch_counter + 1, actor_id);
                 let read_deps: Vec<NodeId> = actor_reads.into_keys().collect();
                 let removed_witnesses: Vec<String> =
@@ -2554,8 +2509,8 @@ impl KetWorkspaceServer {
                     goal_id: args["goalId"].as_str().map(String::from),
                     base_frontier: effective_base_frontier,
                     parents,
-                    assumes: bound.assumes,
-                    mutates: bound.ops,
+                    assumes: compiled.assumes,
+                    mutates: compiled.ops,
                     witnesses,
                     principal: Some(Principal {
                         actor_id: actor_id.clone(),
@@ -5954,50 +5909,7 @@ impl KetWorkspaceServer {
                     Err(rejection) => return Ok(rejection),
                 };
 
-                let target_node_id = args["nodeId"]
-                    .as_str()
-                    .or_else(|| args["symbol"].as_str())
-                    .and_then(|s| self.resolve_symbol_alias(s));
-
-                let module = args["module"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(String::from)
-                    .or_else(|| {
-                        target_node_id
-                            .as_deref()
-                            .and_then(|id| self.repo.graph.get_node(id))
-                            .map(|n| n.module.clone())
-                    })
-                    .ok_or_else(|| "ket_edit requires module or existing symbol/nodeId".to_string())?;
-                if !effective_policy.policy.allows_read_module(&module) {
-                    return Ok(self.reject(
-                        &actor_id,
-                        &format!("Actor {actor_id} lacks read access to module '{module}'"),
-                    ));
-                }
-                if let Some(target_node) = target_node_id
-                    .as_deref()
-                    .and_then(|id| self.repo.graph.get_node(id))
-                {
-                    if let Some(scope_id) = target_node.confidentiality_scope() {
-                        if !effective_policy.policy.allows_secret_scope(scope_id) {
-                            return Ok(self.reject(
-                                &actor_id,
-                                &format!(
-                                    "Actor {actor_id} lacks confidentiality scope '{scope_id}' to edit confidential node '{}'",
-                                    target_node.id
-                                ),
-                            ));
-                        }
-                    }
-                }
-
-                let code = args["code"]
-                    .as_str()
-                    .ok_or_else(|| "ket_edit requires code".to_string())?
-                    .to_string();
+                let specs = ket_lang::surgical::parse_change_specs(args, name)?;
                 let intent = args["intent"]
                     .as_str()
                     .unwrap_or("Semantic edit")
@@ -6018,53 +5930,54 @@ impl KetWorkspaceServer {
                 let target_env = args["targetEnv"].as_str().unwrap_or("dev");
                 let prepare_only = args["prepareOnly"].as_bool() == Some(true);
 
-                let lang = target_node_id
-                    .as_deref()
-                    .and_then(|id| self.repo.graph.get_node(id))
-                    .map_or_else(
-                        || args["language"].as_str().unwrap_or("ts").to_string(),
-                        |n| n.language.clone(),
-                    );
-
                 let actor_reads = self.read_tracking.for_actor(&actor_id);
-                let effective_base_frontier = args["baseFrontier"]
-                    .as_str()
-                    .map(String::from)
-                    .or_else(|| {
-                        target_node_id.as_deref().and_then(|nid| actor_reads.get(nid).cloned())
-                    })
-                    .unwrap_or_else(|| self.repo.frontier_id());
+                let effective_base_frontier = edit::resolve_batch_base_frontier(
+                    &self.repo,
+                    &specs,
+                    &actor_reads,
+                    args["baseFrontier"].as_str(),
+                );
                 let bind_graph = self
                     .repo
                     .graph_at_frontier(&effective_base_frontier)
                     .unwrap_or(&self.repo.graph)
                     .clone();
+                if let Err(reason) = edit::precheck_change_specs_policy(
+                    &self.repo.graph,
+                    &specs,
+                    &effective_policy.policy,
+                    &actor_id,
+                )
+                .and_then(|()| {
+                    edit::precheck_change_specs_policy(
+                        &bind_graph,
+                        &specs,
+                        &effective_policy.policy,
+                        &actor_id,
+                    )
+                }) {
+                    return Ok(self.reject(&actor_id, &reason));
+                }
                 let parents = match parse_explicit_parents(args)? {
                     Some(explicit) => explicit,
                     None => self.repo.tip_patch_ids_at(&effective_base_frontier),
                 };
 
-                let bound = if lang == "asset" {
-                    self.bind_asset_edit(&bind_graph, target_node_id.as_deref(), &module, &code)?
-                } else if lang.starts_with(ket_lang::RESOURCE_LANGUAGE_PREFIX) {
-                    self.bind_resource_edit(
-                        &bind_graph,
-                        target_node_id.as_deref(),
-                        &module,
-                        &code,
-                    )?
-                } else {
-                    let adapter = self.registry.get_adapter(&lang)?;
-                    adapter.bind_edit(
-                        &bind_graph,
-                        &LanguageBindRequest {
-                            module,
-                            code: code.clone(),
-                            target_node_id: target_node_id.clone(),
-                            behavior_tags: vec![],
-                        },
-                    )?
-                };
+                let compiled = ket_lang::surgical::compile_change_specs(
+                    &self.registry,
+                    &bind_graph,
+                    &specs,
+                    Some(self.object_store.chunk_store()),
+                )?;
+                if let Err(reason) = edit::postcheck_ops_policy(
+                    &bind_graph,
+                    &self.repo.graph,
+                    &compiled.ops,
+                    &effective_policy.policy,
+                    &actor_id,
+                ) {
+                    return Ok(self.reject(&actor_id, &reason));
+                }
 
                 let patch_id = format!("p_{}_{}", self.patch_counter + 1, actor_id);
                 let read_deps: Vec<NodeId> = actor_reads.into_keys().collect();
@@ -6084,8 +5997,8 @@ impl KetWorkspaceServer {
                     goal_id,
                     base_frontier: effective_base_frontier,
                     parents,
-                    assumes: bound.assumes,
-                    mutates: bound.ops,
+                    assumes: compiled.assumes,
+                    mutates: compiled.ops,
                     witnesses: parse_witnesses_arg(args)?,
                     principal: Some(Principal {
                         actor_id: actor_id.clone(),
@@ -6180,11 +6093,11 @@ impl KetWorkspaceServer {
                             &bind_graph,
                             &workspace_id,
                             &patch.base_frontier,
-                            target_node_id.as_deref(),
+                            &compiled.touched_base_node_ids,
                             &patch.mutates,
                             &patch.assumes,
-                            &bound.bound_symbols,
-                            &code,
+                            &compiled.bound_symbols,
+                            &compiled.rendered_codes,
                             args,
                         )?;
                         return Ok(json!({
@@ -6231,7 +6144,7 @@ impl KetWorkspaceServer {
                         "status": "queued",
                         "patchId": patch_id,
                         "frontier": self.repo.frontier_id(),
-                        "boundSymbols": bound.bound_symbols,
+                        "boundSymbols": compiled.bound_symbols,
                     }));
                 }
 
@@ -6257,7 +6170,7 @@ impl KetWorkspaceServer {
                     "patchId": patch_id,
                     "frontier": report.new_frontier,
                     "finality": self.finality.records.get(&patch_id),
-                    "boundSymbols": bound.bound_symbols,
+                    "boundSymbols": compiled.bound_symbols,
                     "verification": verification,
                     "activeSuperpositions": report.active_superpositions,
                     "activeCausalConflicts": report.active_causal_conflicts,
@@ -6468,15 +6381,17 @@ impl KetWorkspaceServer {
                     let workspace_id = self.workspace_id();
                     if args["includeBindingContext"] == true {
                         let frontier = self.repo.frontier_id();
+                        let mut target_set = BTreeSet::new();
+                        target_set.insert(node_id);
                         let binding_context = binding::build_binding_context(
                             &self.repo.graph,
                             &workspace_id,
                             &frontier,
-                            Some(node_id.as_str()),
+                            &target_set,
                             &synth_patch.mutates,
                             &synth_patch.assumes,
                             &bound.bound_symbols,
-                            &code,
+                            std::slice::from_ref(&code),
                             args,
                         )?;
                         return Ok(json!({
