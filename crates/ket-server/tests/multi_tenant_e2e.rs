@@ -3994,3 +3994,130 @@ fn sensitive_path_crosses_languages_and_handles_cycles() {
         std::collections::BTreeSet::from([("a".into(), "c".into())])
     );
 }
+
+#[test]
+fn signed_release_registry_enforces_authority_and_replays_events() {
+    let srv = tempdir().unwrap();
+    let admin = "registry-admin";
+    let mut server = start_local_server(srv.path(), admin, vec![], None);
+    let mgr = &server.manager;
+    let policy = CapabilityPolicy::operator_full();
+    mgr.create_or_update_org(
+        "acme",
+        "Acme",
+        OrgCapabilityPolicy::new("acme", policy.clone()),
+    )
+    .unwrap();
+    mgr.create_repo("acme", "app", RepoCapabilityOverride::default())
+        .unwrap();
+    let (dir, mut ws, actor) = make_ts_fixture("issuer");
+    mgr.enroll_repo_actor("acme", "app", "issuer", &actor.public_key_b64, None)
+        .unwrap();
+    let url = format!("{}/v1/repos/acme/app", server.addr);
+    let token = mgr
+        .issue_tenant_token("acme", "app", "issuer", true)
+        .unwrap();
+    let auth = RemoteAuth::bearer(&token);
+    land_price_edit(&mut ws, &actor, 4);
+    let path = dir.path().join("release.json");
+    let mut key = LmsReleaseKeyPair::create_persisted(
+        &path,
+        "release",
+        ket_crypto::HssParams::compact_l2(),
+        false,
+    )
+    .unwrap();
+    let public = key.public.clone();
+    let root = ws.pin_release_trust_root(&public, unix_now()).unwrap();
+    ws.create_release(
+        "nightly",
+        "F1",
+        ket_daemon::releases::Details::default(),
+        None,
+        &public,
+        |m| key.sign_release_persisted(&path, m),
+    )
+    .unwrap();
+    assert!(remote::push_url(&ws, &url, Some(&auth)).is_err());
+    mgr.pin_release_trust_root("acme", "app", root).unwrap();
+    remote::push_url(&ws, &url, Some(&auth)).unwrap();
+    ws.withdraw_release("nightly", "broken", &public, |m| {
+        key.sign_release_persisted(&path, m)
+    })
+    .unwrap();
+    remote::push_url(&ws, &url, Some(&auth)).unwrap();
+    remote::push_url(&ws, &url, Some(&auth)).unwrap();
+    let agent = http_agent();
+    let list = format!("{url}/releases?label=nightly");
+    assert_eq!(agent.get(&list).call().unwrap().status(), 401);
+    let records: Value = agent
+        .get(&list)
+        .header("Authorization", &format!("Bearer {token}"))
+        .call()
+        .unwrap()
+        .body_mut()
+        .read_json()
+        .unwrap();
+    assert_eq!(records[0]["withdrawn"], true);
+    let replay = mgr.subscribe_repo_events_with_cursor(
+        "acme",
+        "app",
+        ket_core::events::SseCursor::Seq(0),
+        "F1".into(),
+        &policy,
+    );
+    let events = replay
+        .initial
+        .iter()
+        .map(|e| e.event.event_type.as_str())
+        .filter(|n| n.starts_with("release."))
+        .collect::<Vec<_>>();
+    assert_eq!(events, ["release.created", "release.withdrawn"]);
+    let caller = ket_server::TenantCaller {
+        org: "acme".into(),
+        repo: "app".into(),
+        actor_id: "issuer".into(),
+        is_admin: false,
+        can_write: false,
+        can_manage_policy: false,
+        cert: None,
+        cert_chain: vec![],
+    };
+    let diff = mgr
+        .range_diff(
+            &caller,
+            &ket_core::diff::DiffQuery {
+                from: "F0".into(),
+                to: "release:nightly".into(),
+                ..ket_core::diff::DiffQuery::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(diff.diff.patch_ids.len(), 1);
+    let replica = tempdir().unwrap();
+    let mut copy = open_workspace(replica.path());
+    copy.keys
+        .register_public_key("issuer", &actor.public_key_b64);
+    copy.pin_release_trust_root(&public, unix_now()).unwrap();
+    remote::pull_url(&mut copy, &url, Some(&auth)).unwrap();
+    assert_eq!(copy.releases(), ws.releases());
+    let req = json!({"id":1,"method":"resources/read","params":{"uri":"ket://releases"}});
+    let resource = mgr.handle_mcp_rpc(&caller, &req).unwrap();
+    assert!(resource["result"]["contents"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("nightly"));
+    let mut denied = policy;
+    denied.allowed_read_modules.clear();
+    mgr.enroll_repo_actor("acme", "app", "issuer", &actor.public_key_b64, Some(denied))
+        .unwrap();
+    assert!(mgr.handle_mcp_rpc(&caller, &req).is_err());
+    assert!(mgr
+        .get_sync_refs(&caller)
+        .unwrap()
+        .inventory
+        .unwrap()
+        .releases
+        .is_empty());
+    server.stop();
+}

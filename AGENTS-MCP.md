@@ -62,6 +62,7 @@ Direct clients can run `ket serve . --profile agent` over newline-delimited stdi
 | `ket://status` | Nodes, pending patches, conflicts, test witnesses, patch finality and audit integrity |
 | `ket://superpositions` | Active superpositions and causal conflicts |
 | `ket://node/{id}` | Semantic node and rendered code, without changing tracked reads |
+| `ket://releases` | Signed release summaries and withdrawal status. Use `ket_releases` with an optional `label` for inspection. |
 | `ket://tracks` | Tracks, `integrateFrom` graph, active proposals, gate status, and proposal lifecycle events |
 
 Each HTTP session supports one live GET stream. At most 256 sessions are retained. Idle sessions with no stream are eligible for cleanup after 30 minutes. Direct stdio checks for external commits every half second while subscribed. The legacy `POST /rpc` endpoint supports one-shot reads and tool calls. Use `/mcp` for subscriptions.

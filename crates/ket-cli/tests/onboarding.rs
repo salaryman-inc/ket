@@ -361,3 +361,72 @@ fn device_login_hosted_clone_renew_and_logout() {
     assert!(!fs::read_to_string(&session).unwrap().contains(&bob));
     ok(&checkout, &home, &["sync"]);
 }
+
+#[test]
+fn clone_signed_release_with_independent_actor_and_release_pins() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let src = root.join("src");
+    let home = root.join("seed-home");
+    let ws = seed(&src, &home, "alice");
+    fs::write(
+        root.join("alice.json"),
+        serde_json::to_vec(&ws.local_signer().unwrap().public_only()).unwrap(),
+    )
+    .unwrap();
+    ok(
+        &src,
+        &home,
+        &[
+            "release",
+            "keygen",
+            "--levels",
+            "1",
+            "--heights",
+            "5",
+            "--pin",
+            "--out",
+            "../release.pub",
+        ],
+    );
+    ok(
+        &src,
+        &home,
+        &[
+            "release",
+            "create",
+            "pre-release",
+            "--track",
+            "main",
+            "--allow-ephemeral-dryrun",
+        ],
+    );
+    let ws =
+        KetWorkspaceServer::new_with_key_home(&src, None, McpProfile::Full, Some(home)).unwrap();
+    remote::push(&ws, &root.join("shared")).unwrap();
+    let fresh = root.join("fresh");
+    ok(
+        root,
+        &fresh,
+        &[
+            "clone",
+            "shared",
+            "checkout",
+            "--trusted-key",
+            "alice.json",
+            "--release-root",
+            "release.pub",
+        ],
+    );
+    fs::remove_dir_all(root.join("shared")).unwrap();
+    let copy = root.join("checkout");
+    ok(&copy, &fresh, &["release", "verify", "pre-release"]);
+    ok(
+        &copy,
+        &fresh,
+        &["checkout", "pre-release", "--out", "../offline"],
+    );
+    assert!(fs::read_to_string(root.join("offline/app.py"))
+        .unwrap()
+        .contains("return 2"));
+}

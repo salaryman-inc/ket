@@ -813,7 +813,14 @@ pub(crate) fn run_local_gc_locked(
         .as_ref()
         .map_or(&empty_excised, |s| &s.track.excised_patch_ids);
 
-    let (pinned_frontiers, pinned_roots) = load_pinned_release_frontiers(store_root)?;
+    let (mut pinned_frontiers, pinned_roots) = load_pinned_release_frontiers(store_root)?;
+    if let Some(st) = &state {
+        pinned_frontiers.extend(
+            st.releases
+                .values()
+                .map(|r| r.proof.attestation.manifest.frontier_id.clone()),
+        );
+    }
 
     let checkpoints_dir = ket_dir.join("checkpoints");
     let mut raw_checkpoints: BTreeMap<String, (PathBuf, FrontierCheckpoint)> = BTreeMap::new();
