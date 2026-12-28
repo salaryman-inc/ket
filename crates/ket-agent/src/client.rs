@@ -1,4 +1,5 @@
-use super::AgentSigner;
+use super::{AgentSigner, CertRenewalError};
+use ket_crypto::ShortLivedCert;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader};
@@ -242,6 +243,26 @@ impl AgentClient {
     /// Current connection state of the background MCP SSE event stream.
     pub fn connection_state(&self) -> ConnectionState {
         ConnectionState::from_u8(self.connection_state.load(Ordering::SeqCst))
+    }
+
+    /// Borrow the underlying [`AgentSigner`] (for inspecting active certificate or renewal state).
+    pub const fn signer(&self) -> &AgentSigner {
+        &self.signer
+    }
+
+    /// Return the currently active short-lived certificate used by this client.
+    pub fn current_cert(&self) -> ShortLivedCert {
+        self.signer.current_cert()
+    }
+
+    /// Return the count of successful certificate renewals completed during this session.
+    pub fn renewal_count(&self) -> u64 {
+        self.signer.renewal_count()
+    }
+
+    /// Return the terminal certificate renewal error if renewal failed closed.
+    pub fn terminal_renewal_error(&self) -> Option<CertRenewalError> {
+        self.signer.terminal_renewal_error()
     }
 
     /// Send JSON-RPC requests starting with initialize. Notifications return JSON null.

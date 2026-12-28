@@ -8,7 +8,7 @@ ket-core.workspace = true
 ket-crypto.workspace = true
 ket-lang.workspace = true
 serde_json.workspace = true
-ureq = { version = "3", default-features = false, features = ["json"] }
+ureq = { version = "3", default-features = false, features = ["json", "rustls"] }
 
 [lints]
 workspace = true

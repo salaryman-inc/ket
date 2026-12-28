@@ -799,6 +799,7 @@ async fn ca_delegate(
                     "certId": req.child_cert.cert_id,
                     "actorId": req.child_cert.actor_id,
                     "issuerId": req.child_cert.issuer_id,
+                    "crl": state_clone.manager.ca.current_crl(),
                 })),
             )
                 .into_response(),
