@@ -1,3 +1,4 @@
+mod goals;
 mod history;
 mod range;
 mod resolve;
@@ -19,6 +20,11 @@ pub(super) use tree::{after_land, ensure_lens, initialize, prepare_land};
 
 #[derive(Subcommand)]
 pub(super) enum Command {
+    /// Manage atomic Goals and bind the current lens
+    Goal {
+        #[command(subcommand)]
+        action: Box<goals::Action>,
+    },
     /// Inspect local edits, pending patches and conflicts
     Status {
         /// Emit structured JSON output
@@ -64,7 +70,12 @@ pub(super) enum Command {
     Security(Box<SecurityArgs>),
     /// Excise a compromised actor and causally tainted changes
     Excise {
-        actor: String,
+        #[arg(required_unless_present = "goal", conflicts_with = "goal")]
+        actor: Option<String>,
+        #[arg(long, conflicts_with = "whole_goals")]
+        goal: Option<String>,
+        #[arg(long)]
+        whole_goals: bool,
         #[arg(long)]
         dry_run: bool,
         /// Use the signing key of an authorized principal (required when excising the default local actor)
@@ -361,6 +372,7 @@ pub(super) fn run(command: Command) -> Result<(), String> {
     let (src, store, lens_dir, _manifest) = resolve_workspace_context(None, None)?;
     let mut ws = KetWorkspaceServer::new(src, store, McpProfile::Full)?;
     match command {
+        Command::Goal { action } => goals::run(&mut ws, &lens_dir, *action),
         Command::Status { json } => {
             ws.refresh_superpositions()?;
             tree::inspect(&ws, &lens_dir, false, None, json, None)
@@ -393,9 +405,19 @@ pub(super) fn run(command: Command) -> Result<(), String> {
         }
         Command::Excise {
             actor,
+            goal,
+            whole_goals,
             dry_run,
             key_file,
             cert_file,
-        } => track::excise(&mut ws, &actor, key_file, cert_file, dry_run),
+        } => track::excise(
+            &mut ws,
+            actor.as_deref(),
+            goal.as_deref(),
+            whole_goals,
+            key_file,
+            cert_file,
+            dry_run,
+        ),
     }
 }

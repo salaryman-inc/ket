@@ -8,7 +8,7 @@ use ket_core::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha384, Sha512};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::File;
 use std::io::{self, Read};
 use std::ops::Deref;
@@ -1314,14 +1314,14 @@ struct PatchWrites<'a> {
 fn partition_patch_refs<'a>(
     base: Option<&'a SemanticGraph>,
     patches: &[&'a CausalPatch],
-    bad_actor: &str,
+    seed: impl Fn(&CausalPatch) -> bool,
 ) -> ExcisionPartition {
     let n = patches.len();
     let mut is_tainted = vec![false; n];
     let mut queue: VecDeque<usize> = VecDeque::new();
 
     for (i, p) in patches.iter().enumerate() {
-        if patch_actor(p) == bad_actor {
+        if seed(p) {
             is_tainted[i] = true;
             queue.push_back(i);
         }
@@ -1543,7 +1543,7 @@ fn partition_patch_refs<'a>(
     let mut clean = Vec::new();
 
     for (i, p) in patches.iter().enumerate() {
-        if patch_actor(p) == bad_actor {
+        if seed(p) {
             malicious.push(p.id.clone());
         } else if is_tainted[i] {
             tainted.push(p.id.clone());
@@ -1572,7 +1572,7 @@ pub fn partition_for_excision_with_base(
     bad_actor: &str,
 ) -> ExcisionPartition {
     let refs: Vec<&CausalPatch> = log.iter().collect();
-    partition_patch_refs(base, &refs, bad_actor)
+    partition_patch_refs(base, &refs, |p| patch_actor(p) == bad_actor)
 }
 
 /// Partition committed `LogEntry` slices for `bad_actor` without cloning every `CausalPatch`.
@@ -1582,7 +1582,7 @@ pub fn partition_entries_for_excision(
     bad_actor: &str,
 ) -> ExcisionPartition {
     let refs: Vec<&CausalPatch> = entries.iter().map(|e| &e.patch).collect();
-    partition_patch_refs(base, &refs, bad_actor)
+    partition_patch_refs(base, &refs, |p| patch_actor(p) == bad_actor)
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -1593,6 +1593,8 @@ const fn is_false(v: &bool) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CertScope {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_goal_id: Option<String>,
     pub allowed_modules: Vec<String>,
     /// Module patterns readable by the certificate subject (default `["*"]` for backward compatibility).
     #[serde(default = "default_star_patterns", skip_serializing_if = "is_default_star_patterns")]
@@ -1633,9 +1635,56 @@ pub struct CertScope {
     pub allowed_repos: Vec<String>,
 }
 
+impl CertScope {
+    pub fn check_goal(&self, patch: &CausalPatch) -> Result<(), String> {
+        if self.pinned_goal_id.is_some() && self.pinned_goal_id != patch.goal_id {
+            return Err("Patch outside pinned Goal".into());
+        }
+        Ok(())
+    }
+}
+
+pub fn partition_selected(
+    base: &SemanticGraph,
+    patches: &[&CausalPatch],
+    ids: &BTreeSet<String>,
+) -> ExcisionPartition {
+    partition_patch_refs(Some(base), patches, |p| ids.contains(&p.id))
+}
+
+pub fn excision_goals(entries: &[LogEntry], actor: &str) -> BTreeSet<String> {
+    entries
+        .iter()
+        .filter(|e| patch_actor(&e.patch) == actor)
+        .filter_map(|e| e.patch.goal_id.clone())
+        .collect()
+}
+
+pub fn partition_goal_entries(
+    base: &SemanticGraph,
+    entries: &[LogEntry],
+    actor: &str,
+    goal: Option<&str>,
+    whole: bool,
+) -> ExcisionPartition {
+    let goals = if whole {
+        excision_goals(entries, actor)
+    } else {
+        BTreeSet::new()
+    };
+    let patches: Vec<_> = entries.iter().map(|e| &e.patch).collect();
+    partition_patch_refs(Some(base), &patches, |p| {
+        goal.map_or_else(
+            || patch_actor(p) == actor || p.goal_id.as_ref().is_some_and(|g| goals.contains(g)),
+            |g| p.goal_id.as_deref() == Some(g),
+        )
+    })
+}
+
 impl Default for CertScope {
     fn default() -> Self {
         Self {
+            pinned_goal_id: None,
             allowed_modules: vec!["*".to_string()],
             allowed_read_modules: default_star_patterns(),
             allowed_secret_scopes: vec![],
@@ -1781,6 +1830,11 @@ pub fn verify_cert_attenuation(
         let Some(child_scope) = &child_cert.scope else {
             return Err("Delegated child certificate must declare an explicit scope".to_string());
         };
+        if parent_scope.pinned_goal_id.is_some()
+            && parent_scope.pinned_goal_id != child_scope.pinned_goal_id
+        {
+            return Err("Cannot change pinned Goal".into());
+        }
         if !patterns_attenuate(&parent_scope.allowed_modules, &child_scope.allowed_modules) {
             return Err("Child certificate allowedModules exceeds issuer certificate scope".to_string());
         }

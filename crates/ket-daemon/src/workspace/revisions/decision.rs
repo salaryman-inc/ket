@@ -1,4 +1,4 @@
-use super::{History, Submission};
+use super::History;
 use crate::workspace::{
     allows_pattern, json, BTreeMap, CausalPatch, Deserialize, Digest, KetWorkspaceServer, Proposal,
     ProposalApprovalRecord, Serialize, Sha512, TrackState, Value,
@@ -36,6 +36,11 @@ pub(super) struct Decision {
 }
 
 impl Decision {
+    pub(super) fn invalidate_review(&mut self) {
+        self.bases.clear();
+        self.reviewed_ms = None;
+        self.approval_sequence = None;
+    }
     pub(super) const fn legacy(&self) -> bool {
         self.submitted_ms == 0
     }
@@ -127,20 +132,6 @@ impl KetWorkspaceServer {
             .cloned()
     }
 
-    /// The local completeness check is the Goal gate until stored Goal records are available.
-    fn goal_complete(&self, r: &Submission) -> bool {
-        r.goal_id.as_ref().is_none_or(|goal| {
-            self.log
-                .entries
-                .iter()
-                .filter(|e| {
-                    e.patch.goal_id.as_ref() == Some(goal)
-                        && !self.excised_patch_ids.contains(&e.patch.id)
-                })
-                .all(|e| r.patch_ids.contains(&e.patch.id))
-        })
-    }
-
     pub(super) fn admitted(&self, p: &Proposal) -> bool {
         p.patch_ids.iter().all(|id| {
             !self.excised_patch_ids.contains(id)
@@ -156,6 +147,9 @@ impl KetWorkspaceServer {
         if h.decision.submitted_ms == 0 || !self.admitted(p) {
             return Err("admission");
         }
+        if self.guard_goals(&r.patch_ids, &p.base_track, None).is_err() {
+            return Err("goal");
+        }
         if self.check_integration_revision(p, &p.base_track).is_err()
             || !p.clean
             || p.base_frontier != track.frontier_label()
@@ -163,9 +157,7 @@ impl KetWorkspaceServer {
         {
             return Err("compatibility");
         }
-        if !self.goal_complete(r) {
-            return Err("goal");
-        }
+
         let cert = match &h.decision.proposer_cert {
             Some(id) => json!(self.access.issued_certs.get(id).ok_or("authority")?),
             None => Value::Null,
@@ -397,6 +389,7 @@ impl KetWorkspaceServer {
         &mut self,
         restart: bool,
     ) -> Result<Option<(Proposal, u64)>, String> {
+        self.refresh_goals();
         loop {
             self.record_proposal_refreshes();
             let mut candidates: Vec<_> = self
@@ -542,6 +535,7 @@ impl KetWorkspaceServer {
                 }
                 .or(Some(ready));
                 d.integrated_ms = Some(now_ms());
+                self.record_integration(&p.base_track, &p.patch_ids);
                 self.finish_proposal(&slug, "integrated", &by, "");
                 integrated = true;
                 break;

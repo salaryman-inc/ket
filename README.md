@@ -208,6 +208,8 @@ ket sync
 
 See [semantic range diffs](docs/range-diffs.md) for exact refs, authenticated HTTP queries, filters, and text limits.
 
+Use [atomic Goals](docs/goals.md) to bind a lens, submit a complete feature, inspect its inclusion on each Track or discard an experiment. A tagged patch belongs to an open Goal until you explicitly complete it.
+
 Use signed correlation tags to follow a task across tools.
 
 ```sh

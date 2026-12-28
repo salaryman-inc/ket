@@ -83,6 +83,7 @@ fn explore_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
+            "goalQuery":{"type":"string","description":"Search Goal records"},"goalStatus":{"type":"string","description":"Filter Goals by lifecycle status"},
             "module": { "type": "string", "description": "Optional module prefix or glob filter (e.g. 'pricing', 'src/*')" },
             "file": { "type": "string", "description": "Optional workspace-relative file path, directory prefix, or glob filter (e.g. 'src/pricing.ts', 'src/*.ts')" },
             "kind": { "type": "string", "description": "Optional node kind filter (e.g. 'function', 'struct', 'class', 'type', 'const', 'test', 'resource', 'secret'; comma-separated allowed)" },
@@ -382,6 +383,36 @@ fn proposal_tool(action: &str, description: &str) -> Value {
     json!({"name":format!("ket_proposal_{action}"),"description":description,"inputSchema":{"type":"object","properties":properties,"required":required}})
 }
 
+fn goal_tool(action: &str) -> Value {
+    let mut props = json!({
+        "goalId": {"type":"string","description":"Goal slug"},
+        "actorId": {"type":"string","description":"Signing actor"},
+        "signature": {"type":"string","description":"Signed action"},
+        "nonce": {"type":"string","description":"Prepared action nonce"},
+        "timestamp": {"type":"integer","description":"Prepared UNIX timestamp"},
+        "prepareOnly": {"type":"boolean","description":"Return signing payload"},
+        "cert": cert_prop("Signing certificate")
+    });
+    let mut required = vec!["goalId", "actorId"];
+    if action == "create" {
+        required.push("title");
+        props["title"] = json!({"type":"string","description":"Goal title"});
+        props["description"] = json!({"type":"string","description":"Goal description"});
+        props["targetTracks"] =
+            json!({"type":"array","description":"Intended destinations","items":{"type":"string"}});
+        props["metadata"] =
+            json!({"type":"object","description":"Issue links and other annotations"});
+    } else if action == "revert" {
+        required.push("track");
+        props["track"] = json!({"type":"string","description":"Destination to revert"});
+    }
+    json!({
+        "name": format!("ket_goal_{action}"),
+        "description": format!("Sign a Goal {action} action"),
+        "inputSchema": {"type":"object","required":required,"properties":props}
+    })
+}
+
 /// Return MCP tool definitions with strict JSON Schema `inputSchema` for `profile`.
 pub(super) fn tool_definitions(profile: McpProfile) -> Vec<Value> {
     if profile == McpProfile::Agent {
@@ -420,6 +451,9 @@ pub(super) fn tool_definitions(profile: McpProfile) -> Vec<Value> {
     }
 
     vec![
+        goal_tool("create"),
+        goal_tool("complete"),
+        goal_tool("revert"),
         json!({
             "name": "ket_status",
             "description": "Inspect Frontier, superpositions, pending patches & SHA-512 log integrity",
@@ -639,7 +673,7 @@ pub(super) fn tool_definitions(profile: McpProfile) -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "goalId": {"type":"string","description":"Select landed patches by Goal"},
+                    "complete":{"type":"boolean","description":"Explicitly complete the selected Goal"}, "goalId": {"type":"string","description":"Select landed patches by Goal"},
                     "slug": { "type": "string", "description": "Unique URL-safe slug for the new Proposal" },
                     "actorId": { "type": "string", "description": "Creator actor ID (also accepts author)" },
                     "baseTrack": { "type": "string", "description": "Base track name (defaults to configured tracks.defaultProposalBase)" },
@@ -733,6 +767,8 @@ pub(super) fn tool_definitions(profile: McpProfile) -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "wholeGoals":{"type":"boolean","description":"Seed all Goals touched by the actor"},
+                    "goalId":{"type":"string","description":"Abort this Goal instead of excising an actor"},
                     "dryRun":{"description":"Preview exact partition without excising history","type":"boolean"}, "actorId": { "type": "string", "description": "Compromised actor ID to excise" },
                     "requesterId": { "type": "string", "description": "Independent authorized requester actor ID" },
                     "requesterCert": cert_prop("Optional short-lived ML-DSA-87 certificate for the requester"),
@@ -742,7 +778,7 @@ pub(super) fn tool_definitions(profile: McpProfile) -> Vec<Value> {
                     "nonce": { "type": "string", "description": "Single-use replay-protection nonce from prepareOnly" },
                     "timestamp": { "type": "integer", "description": "Unix timestamp in seconds bound to the signature" }
                 },
-                "required": ["actorId", "requesterId"]
+                "required": ["requesterId"],"oneOf":[{"required":["goalId"]},{"required":["actorId"]}]
             }
         }),
         json!({

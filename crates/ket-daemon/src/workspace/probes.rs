@@ -360,7 +360,7 @@ mod tests {
                 "actorId": "alice",
                 "module": "m",
                 "language": "py",
-                "symbol": "ephemeral_fn",
+                "goalId":"ephemeral","symbol": "ephemeral_fn",
                 "code": "def ephemeral_fn():\n    return 100\n"
             }),
             &alice,
@@ -374,7 +374,7 @@ mod tests {
                 "actorId": "alice",
                 "module": "m",
                 "language": "py",
-                "symbol": "ephemeral_fn",
+                "goalId":"ephemeral","symbol": "ephemeral_fn",
                 "code": "def ephemeral_fn():\n    return 200\n"
             }),
             &alice,
@@ -430,7 +430,14 @@ mod tests {
         assert!(ws.rollback_probe(&p0, &failure).is_err());
         assert_eq!(ws.finality.records[&p0].state, FinalityState::Settled);
 
+        assert!(ws.complete_goal("ephemeral").is_err());
         ws.rollback_probe(&p1, &failure).unwrap();
+        ws.refresh_goals();
+        assert_eq!(
+            ws.goals["ephemeral"].status,
+            crate::workspace::GoalStatus::Degraded
+        );
+        assert!(ws.complete_goal("ephemeral").is_err());
 
         assert_eq!(ws.finality.records[&p0].state, FinalityState::Settled);
         assert_eq!(ws.finality.records[&p1].state, FinalityState::RolledBack);
@@ -446,6 +453,18 @@ mod tests {
         assert!(ws.repo.graph.find_by_name("unrelated_fn")[0]
             .body
             .contains("return 20"));
+        ws.finality.settle(&p3);
+        ws.persist_all().unwrap();
+        let repaired = signed_land(
+            &mut ws,
+            json!({"actorId":"alice","goalId":"ephemeral","symbol":"settled_fn","code":"def settled_fn():\n    return 5\n"}),
+            &alice,
+        );
+        assert_eq!(repaired["ok"], true, "{repaired}");
+        let ids = ws.tracks.tracks["dev"].patch_ids.clone();
+        assert!(ws.guard_goals(&ids, "staging", None).is_err());
+        ws.complete_goal("ephemeral").unwrap();
+        ws.guard_goals(&ids, "staging", None).unwrap();
     }
 
     #[test]

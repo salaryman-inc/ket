@@ -82,6 +82,8 @@ pub(super) enum Cert {
 
 #[derive(Args)]
 pub(super) struct Issue {
+    #[arg(long, alias = "goal")]
+    pinned_goal_id: Option<String>,
     actor: String,
     /// Required for a new actor
     #[arg(long)]
@@ -223,6 +225,7 @@ fn issue(ws: &mut KetWorkspaceServer, args: Issue) -> Result<(), String> {
             .public_only(),
     };
     let scope = CertScope {
+        pinned_goal_id: args.pinned_goal_id,
         allowed_modules: args.allowed_modules,
         allowed_read_modules: args
             .allowed_read_modules

@@ -166,6 +166,8 @@ fn two_certified_proxies_and_stdio_observe_land_conflict_and_resolution() {
                 &format!("../{actor}.pub"),
                 "--out",
                 &format!("../{actor}.cert"),
+                "--pinned-goal-id",
+                "pricing",
                 "--allowed-modules",
                 "m",
             ],
@@ -176,6 +178,8 @@ fn two_certified_proxies_and_stdio_observe_land_conflict_and_resolution() {
             &root,
             &[
                 "agent-proxy",
+                "--goal",
+                "pricing",
                 "--cert",
                 &format!("../{actor}.cert"),
                 "--key",
@@ -193,7 +197,7 @@ fn two_certified_proxies_and_stdio_observe_land_conflict_and_resolution() {
             .as_array()
             .unwrap()
             .len(),
-        4
+        5
     );
     assert_eq!(
         b.rpc("resources/templates/list", json!({}))["resourceTemplates"][0]["uriTemplate"],
@@ -250,6 +254,12 @@ fn two_certified_proxies_and_stdio_observe_land_conflict_and_resolution() {
     assert!(b.updates.is_empty());
     let ws = KetWorkspaceServer::new(&root, None, McpProfile::Full).unwrap();
     assert_eq!(ws.log.entries.len(), 3);
+    assert!(ws
+        .log
+        .entries
+        .iter()
+        .all(|e| e.patch.goal_id.as_deref() == Some("pricing")));
+    assert_eq!(a.read("ket://goals")[0]["goalId"], "pricing");
     assert_eq!(ws.log.entries[2].patch.id, result["resolutionPatchId"]);
     assert!(ws.log.verify_integrity(Some(&ws.keys)).ok);
     for actor in ["alice", "bob"] {

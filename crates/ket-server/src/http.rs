@@ -1306,6 +1306,37 @@ async fn revoke_release_root(
     }
 }
 
+async fn list_goals(
+    State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    Path((org, repo)): Path<(String, String)>,
+    Query(filters): Query<std::collections::BTreeMap<String, String>>,
+) -> Response {
+    let manager = state.clone();
+    match run_blocking(&state, move || {
+        let caller =
+            match authenticate_repo(&manager, &org, &repo, &method, &uri, &headers, &[], false) {
+                Ok(c) => c,
+                Err(e) => return error_response(&e),
+            };
+        match manager.manager.list_goals(
+            &caller,
+            filters.get("status").map(String::as_str),
+            filters.get("query").map(String::as_str),
+        ) {
+            Ok(goals) => Json(serde_json::json!({"goals":goals})).into_response(),
+            Err(e) => error_response(&e),
+        }
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(err) => error_response(&err),
+    }
+}
+
 async fn sync_refs(
     State(state): State<AppState>,
     method: Method,
@@ -2658,6 +2689,7 @@ fn build_router(state: AppState) -> Router {
             "/v1/repos/{org}/{repo}/release-roots/{key_id}/revoke",
             post(revoke_release_root),
         )
+        .route("/v1/repos/{org}/{repo}/goals", get(list_goals))
         .route("/v1/repos/{org}/{repo}/sync/refs", get(sync_refs))
         .route(
             "/v1/repos/{org}/{repo}/sync/objects/{hash}",

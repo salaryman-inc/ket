@@ -1951,3 +1951,37 @@ fn range_diff_crosses_inline_threshold_and_handles_missing_manifest() {
     assert_eq!(after["changes"][0]["hunks"], json!([]));
     assert_eq!(after["changes"][0]["new"], before["changes"][0]["new"]);
 }
+
+#[test]
+fn goal_switch_completion_and_atomic_discard() {
+    let tmp = workspace();
+    let root = tmp.path();
+    ket(root, &["goal", "policy", "explicit"]);
+    fs::write(root.join("b.py"), "def tax():\n    return 3\n").unwrap();
+    fails(root, &["land", "-m", "Unknown", "--goal", "missing"]);
+    assert!(server(root).goals.is_empty());
+    ket(
+        root,
+        &["goal", "create", "rates", "--title", "Price experiment"],
+    );
+    ket(root, &["goal", "switch", "rates"]);
+    fs::write(root.join("b.py"), "def tax():\n    return 4\n").unwrap();
+    ket(root, &["land", "-m", "Try rates"]);
+    let view = || {
+        serde_json::from_str::<serde_json::Value>(&ket(root, &["goal", "show", "rates"])).unwrap()
+    };
+    assert_eq!(view()["patchIds"].as_array().unwrap().len(), 1);
+    assert_eq!(view()["status"], "open");
+    assert!(ket(root, &["goal", "list", "--query", "PRICE"]).contains("rates"));
+    fails(root, &["integrate", "dev", "staging"]);
+    ket(root, &["goal", "complete", "rates"]);
+    assert_eq!(view()["status"], "complete");
+    fs::write(root.join("b.py"), "def tax():\n    return 5\n").unwrap();
+    ket(root, &["land", "-m", "Late change"]);
+    assert_eq!(view()["status"], "open");
+    assert!(ket(root, &["excise", "--goal", "rates", "--dry-run"]).contains("malicious"));
+    assert_eq!(view()["status"], "open");
+    ket(root, &["goal", "abort", "rates"]);
+    assert_eq!(view()["status"], "aborted");
+    assert_eq!(server(root).excised_patch_ids.len(), 2);
+}
