@@ -682,12 +682,14 @@ mod tests {
             org_id: "acme_prod".to_string(),
             display_name: "Acme Underscore".to_string(),
             policy: OrgCapabilityPolicy::new("acme_prod", CapabilityPolicy::default()),
+            retention_policy: crate::storage::RetentionQuotaPolicy::default(),
             created_at: 100,
         };
         let org_b = OrgRecord {
             org_id: "acmexprod".to_string(),
             display_name: "Acme X".to_string(),
             policy: OrgCapabilityPolicy::new("acmexprod", CapabilityPolicy::default()),
+            retention_policy: crate::storage::RetentionQuotaPolicy::default(),
             created_at: 101,
         };
         store.upsert_org(org_a).unwrap();
@@ -755,6 +757,7 @@ mod tests {
                 org_id: "acme".to_string(),
                 display_name: "Acme".to_string(),
                 policy: OrgCapabilityPolicy::new("acme", CapabilityPolicy::default()),
+                retention_policy: crate::storage::RetentionQuotaPolicy::default(),
                 created_at: 100,
             })
             .unwrap();

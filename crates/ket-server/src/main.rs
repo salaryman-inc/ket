@@ -381,6 +381,7 @@ mod tests {
                     "acme",
                     ket_crypto::CapabilityPolicy::default(),
                 ),
+                retention_policy: ket_server::RetentionQuotaPolicy::default(),
                 created_at: 100,
             })
             .unwrap();

@@ -5,6 +5,7 @@
 //! org-wide `CapabilityPolicy` inheritance, multi-tenant MCP Streamable HTTP & SSE,
 //! OpenTelemetry observability, and SLSA v1.0 / audit provenance export.
 
+pub mod gc;
 pub mod http;
 pub mod oidc;
 pub mod otlp;
@@ -12,6 +13,10 @@ pub mod sql_backends;
 pub mod storage;
 pub mod tenant;
 
+pub use gc::{
+    AcquireUploadLeaseRequest, AcquireUploadLeaseResponse, RepoRetentionStatus, ServerGcReport,
+    ServerGcRequest, ServerShredScopeReport, ServerShredScopeRequest,
+};
 pub use http::{
     is_loopback_bind_addr, resolve_admin_token, KetServerConfig, KetServerHandle, McpSessionStore,
     ResolvedAdminToken, TlsConfig, DEFAULT_MAX_MCP_SESSIONS, DEFAULT_MCP_SESSION_TTL_SECS,
@@ -25,12 +30,14 @@ pub use oidc::{
 };
 pub use otlp::export_otlp_traces_http;
 pub use storage::{
-    escape_sql_like_literal, hash_bearer_token, matches_sql_like, sql_like_prefix_clause,
-    sql_like_prefix_pattern, validate_identifier, validate_namespace, AuditIndexEntry,
+    build_s3_delete_objects_xml, content_md5_b64, escape_sql_like_literal, hash_bearer_token,
+    matches_sql_like, md5_digest, sql_like_prefix_clause, sql_like_prefix_pattern,
+    validate_identifier, validate_namespace, AuditIndexEntry, BatchDeleteError, BatchDeleteResult,
     InMemoryObjectStore, InMemorySqlBackend, LocalFsObjectStore, LocalJsonMetadataStore,
-    MetadataStore, ObjectStore, OrgRecord, RepoRecord, RepoTipVerificationState, S3Config,
-    S3ObjectStore, SqlTableBackend, SqlWriteOp, StorageError, StructuredSqlMetadataStore,
-    SyncCommit, TenantTokenRecord, SQL_LIKE_ESCAPE_CHAR,
+    MetadataStore, ObjectStore, OrgRecord, RepoGcState, RepoRecord, RepoRetentionQuotaOverride,
+    RepoTipVerificationState, RetentionQuotaPolicy, S3Config, S3ObjectStore, ServerGcMarkEntry,
+    ServerRetiredPreview, ServerUploadLease, SqlTableBackend, SqlWriteOp, StorageError,
+    StructuredSqlMetadataStore, SyncCommit, TenantTokenRecord, SQL_LIKE_ESCAPE_CHAR,
 };
 pub use tenant::{
     hosted_workspace_id, ApprovePreviewRequest, AttachReleaseRequest, CertPopAuth,

@@ -161,7 +161,12 @@ pub(super) fn inspect(
         manifests.push((label.clone(), materialized));
     }
 
+    let empty_excised = BTreeSet::new();
+    let excised = state.map_or(&empty_excised, |s| &s.env.excised_patch_ids);
     for entry in &log.entries {
+        if excised.contains(&entry.patch.id) {
+            continue;
+        }
         for op in &entry.patch.mutates {
             if let Some(blob_ref) = op.blob_ref() {
                 verify_blob_ref_reachability(

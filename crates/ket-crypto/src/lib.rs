@@ -31,8 +31,8 @@ pub use envelope::{
     canonical_envelope_signing_payload, canonical_kem_binding_payload, canonical_secret_aad_bytes,
     compute_envelope_sha512, decrypt_secret_value, derive_object_key, encrypt_secret_value,
     verify_secret_envelope, verify_secret_node_envelopes, ActorEncryptionKeyPair, KeyringManifest,
-    ScopeDek, ScopeKeyring, ScopeKeyringEpoch, SecretEncryptParams, WrappedDekEntry, DEK_LEN,
-    ML_KEM_1024_ALGORITHM,
+    ScopeDek, ScopeKeyring, ScopeKeyringEpoch, SecretEncryptParams, ShreddedScopeRecord,
+    WrappedDekEntry, DEK_LEN, ML_KEM_1024_ALGORITHM,
 };
 pub use lms::{
     canonical_release_manifest_bytes, canonical_release_root_recovery_bytes,
