@@ -34,7 +34,7 @@ pub use workspace::{
     land_human_lens_detailed, land_human_lens_with_daemon, land_human_lens_with_options,
     load_lens_conflicts_sidecar, load_lens_reads, load_lens_registry,
     load_pinned_release_trust_roots, open_agent_lens, open_human_lens, open_human_lens_with_mode,
-    open_lens_for_actor, record_lens_file_read, refresh_lens_after_resolve,
+    open_lens_for_actor, open_raw_lens, record_lens_file_read, refresh_lens_after_resolve,
     refresh_lens_conflicts_sidecar, register_lens, save_lens_reads, sign_read_args,
     sign_rpc_action, sync_human_lens, sync_human_lens_with_mode, unregister_lens,
     update_lens_conflicts_sidecar, validate_external_key_path, verify_webhook_signature,

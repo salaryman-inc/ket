@@ -618,7 +618,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     max_retries,
                 )?;
                 if let Some(ref lens_dir) = resolved_lens {
-                    let _ = ws.with_snapshot(|ws| {
+                    ws.with_snapshot(|ws| {
                         daily::ensure_lens(ws, lens_dir)?;
                         sync_human_lens(
                             &ws.registry,
@@ -626,7 +626,7 @@ fn run(cli: Cli) -> Result<(), String> {
                             lens_dir,
                             &ws.repo.frontier_id(),
                         )
-                    });
+                    })?;
                 }
                 println!(
                     "{}",

@@ -61,6 +61,9 @@ pub(crate) struct Cursor {
     sha: String,
     frontier: String,
     graph: SemanticGraph,
+    /// Digests of raw and formatted bytes in this Git tree, outside the graph.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    formatted: BTreeMap<String, (String, String)>,
 }
 
 impl Cursor {
@@ -81,6 +84,7 @@ impl Cursor {
                 sha: String::new(),
                 frontier: "F0".into(),
                 graph: ws.genesis_graph.clone(),
+                formatted: BTreeMap::new(),
             });
         }
         let mut cursor: Self = ket_crypto::schema::read(&path)?;
@@ -561,11 +565,63 @@ fn provenance(ws: &KetWorkspaceServer) -> String {
     )
 }
 
-fn save_export(ws: &KetWorkspaceServer, git: &Git<'_>, sha: &str) -> Result<()> {
+/// Compare canonical projections before invoking tools. The Git tree may already
+/// contain formatted bytes, which must never be used as the semantic baseline.
+fn format_changes(
+    ws: &KetWorkspaceServer,
+    before: &BTreeMap<String, GitBlobContent>,
+    after: &mut BTreeMap<String, GitBlobContent>,
+    digests: &mut BTreeMap<String, (String, String)>,
+) -> Result<BTreeSet<String>> {
+    digests.retain(|path, _| after.contains_key(path) && before.get(path) == after.get(path));
+    let Some(fmt) = &ws.registry.formatters else {
+        return Ok(BTreeSet::new());
+    };
+    let mut formatted = BTreeMap::new();
+    for (path, data) in &*after {
+        let GitBlobContent::Bytes(bytes) = data else {
+            continue;
+        };
+        let Some(lang) = crate::workspace::lens::language(path) else {
+            continue;
+        };
+        if before.get(path) == Some(data) || !fmt.commands.contains_key(lang) {
+            continue;
+        }
+        let output = fmt.format(
+            Some(&ws.source_dir),
+            lang,
+            path,
+            bytes,
+            |config| match after.get(config) {
+                Some(GitBlobContent::Bytes(data)) => Some(data.as_slice()),
+                _ => None,
+            },
+        )?;
+        if &output != bytes {
+            digests.insert(
+                path.clone(),
+                (ket_lang::sha512_hex(bytes), ket_lang::sha512_hex(&output)),
+            );
+        }
+        formatted.insert(path.clone(), GitBlobContent::Bytes(output));
+    }
+    let targets = formatted.keys().cloned().collect();
+    after.extend(formatted);
+    Ok(targets)
+}
+
+fn save_export(
+    ws: &KetWorkspaceServer,
+    git: &Git<'_>,
+    sha: &str,
+    formatted: BTreeMap<String, (String, String)>,
+) -> Result<()> {
     Cursor {
         sha: sha.to_string(),
         frontier: ws.repo.frontier_id(),
         graph: ws.repo.graph.clone(),
+        formatted,
     }
     .save(ws, git.0)
 }
@@ -587,7 +643,7 @@ pub fn export_with_options(
     let _lock = ws.lock_snapshot()?;
     verify(ws)?;
 
-    let files = project_public_surface(ws, &ws.repo.graph, &options.policy, true)?;
+    let mut files = project_public_surface(ws, &ws.repo.graph, &options.policy, true)?;
     run_pre_commit_leak_gate(ws, &ws.repo.graph, &files, options)?;
 
     fs::create_dir_all(dir).map_err(io)?;
@@ -602,24 +658,62 @@ pub fn export_with_options(
         return Err("Git index or tracked files are dirty".into());
     }
     let parent = git.run(&["rev-parse", "--verify", "HEAD"]).ok();
-    let mut modes = BTreeMap::new();
     let cursor = Cursor::read(ws, dir)?;
-    if let Some(sha) = &parent {
-        if !cursor.sha.is_empty() && *sha != cursor.sha {
-            return Err("Git HEAD moved; import before exporting".into());
-        }
-        modes = git.checkout(sha)?.modes;
+    if parent
+        .as_ref()
+        .is_some_and(|sha| !cursor.sha.is_empty() && *sha != cursor.sha)
+    {
+        return Err("Git HEAD moved; import before exporting".into());
     }
-
     let count = files.len();
-    let mut changes: BTreeMap<_, _> = files
-        .into_iter()
-        .map(|(path, data)| (path, Some(data)))
-        .collect();
-    if !cursor.sha.is_empty() {
-        for path in project_public_surface(ws, &cursor.graph, &options.policy, false)?.into_keys() {
-            changes.entry(path).or_insert(None);
+    let checkout = parent.as_deref().map(|sha| git.checkout(sha)).transpose()?;
+    let mut before = if cursor.sha.is_empty() {
+        BTreeMap::new()
+    } else {
+        project_public_surface(ws, &cursor.graph, &options.policy, false)?
+    };
+    if let Some(tree) = checkout
+        .as_ref()
+        .filter(|_| cursor.sha.is_empty() && ws.registry.formatters.is_some())
+    {
+        for (path, data) in &files {
+            if let GitBlobContent::Bytes(bytes) = data {
+                if tree.modes.contains_key(path)
+                    && crate::workspace::lens::language(path).is_some()
+                    && fs::read(tree.dir.path().join(path)).map_err(io)? == *bytes
+                {
+                    before.insert(path.clone(), data.clone());
+                }
+            }
         }
+    }
+    let mut formatted = cursor.formatted;
+    format_changes(ws, &before, &mut files, &mut formatted)?;
+    let mut modes = BTreeMap::new();
+    if let Some(checkout) = checkout {
+        modes = checkout.modes;
+        for (path, (raw, styled)) in &formatted {
+            if let Some(GitBlobContent::Bytes(bytes)) = files.get_mut(path) {
+                if modes.contains_key(path) && ket_lang::sha512_hex(bytes) == *raw {
+                    let existing = fs::read(checkout.dir.path().join(path)).map_err(io)?;
+                    if ket_lang::sha512_hex(&existing) == *styled {
+                        *bytes = existing;
+                    }
+                }
+            }
+        }
+    }
+    if !formatted.is_empty() {
+        run_pre_commit_leak_gate(ws, &ws.repo.graph, &files, options)?;
+    }
+    let mut changes = BTreeMap::new();
+    for path in before.into_keys() {
+        if !files.contains_key(&path) {
+            changes.insert(path, None);
+        }
+    }
+    for (path, data) in files {
+        changes.insert(path, Some(data));
     }
     let sha = git.commit(
         parent.as_deref(),
@@ -631,7 +725,7 @@ pub fn export_with_options(
     if parent.as_ref() != Some(&sha) {
         git.run(&["merge", "--ff-only", &sha])?;
     }
-    save_export(ws, &git, &sha)?;
+    save_export(ws, &git, &sha, formatted)?;
     Ok((sha, count, true))
 }
 
@@ -651,6 +745,22 @@ fn reconcile_commit(ws: &mut KetWorkspaceServer, git: &Git<'_>, sha: String) -> 
             })?;
     }
     let checkout = git.checkout(&sha)?;
+    let mut formatted = BTreeMap::new();
+    if !cursor.formatted.is_empty() {
+        let projected = project_public_surface(ws, &cursor.graph, &ws.git_export_policy, false)?;
+        for (path, (raw, styled)) in cursor.formatted {
+            let Some(GitBlobContent::Bytes(bytes)) = projected.get(&path) else {
+                continue;
+            };
+            if checkout.modes.contains_key(&path) && ket_lang::sha512_hex(bytes) == raw {
+                let target = checkout.dir.path().join(&path);
+                if ket_lang::sha512_hex(&fs::read(&target).map_err(io)?) == styled {
+                    fs::write(target, bytes).map_err(io)?;
+                    formatted.insert(path, (raw, styled));
+                }
+            }
+        }
+    }
     let codecs = ket_lang::StorageCodecRegistry::default();
     let raw = ws
         .registry
@@ -753,6 +863,7 @@ fn reconcile_commit(ws: &mut KetWorkspaceServer, git: &Git<'_>, sha: String) -> 
         sha,
         frontier: ws.repo.frontier_id(),
         graph,
+        formatted,
     };
     next.save(ws, git.0)?;
     Ok(next)
@@ -794,11 +905,16 @@ pub fn sync_with_options(
     let before = project_public_surface(ws, &base.graph, &options.policy, false)?;
     let mut after = project_public_surface(ws, &ws.repo.graph, &options.policy, true)?;
     run_pre_commit_leak_gate(ws, &ws.repo.graph, &after, options)?;
+    let mut formatted = base.formatted;
+    let targets = format_changes(ws, &before, &mut after, &mut formatted)?;
+    if !formatted.is_empty() {
+        run_pre_commit_leak_gate(ws, &ws.repo.graph, &after, options)?;
+    }
 
     let mut changes = BTreeMap::new();
     for (path, data) in before {
         let next = after.remove(&path);
-        if next.as_ref() != Some(&data) {
+        if next.as_ref() != Some(&data) || targets.contains(&path) {
             changes.insert(path, next);
         }
     }
@@ -823,7 +939,7 @@ pub fn sync_with_options(
     )?;
     if sha != base.sha {
         git.run(&["push", "--", remote, &format!("{sha}:refs/heads/{branch}")])?;
-        save_export(ws, &git, &sha)?;
     }
+    save_export(ws, &git, &sha, formatted)?;
     Ok(sha)
 }

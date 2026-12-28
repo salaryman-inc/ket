@@ -1119,7 +1119,7 @@ fn apply_scrubbed_env(
         .file_name()
         .and_then(OsStr::to_str)
         .unwrap_or(program);
-    if matches!(prog_name, "cargo" | "rustc") {
+    if matches!(prog_name, "cargo" | "rustc" | "rustfmt") {
         let host_home = std::env::var_os("HOME").map(PathBuf::from);
         if let Some(rustup) = std::env::var_os("RUSTUP_HOME")
             .map(PathBuf::from)
@@ -1626,7 +1626,7 @@ fn collect_toolchain_ro_paths(program: &str, cwd: &Path) -> Vec<PathBuf> {
         .file_name()
         .and_then(OsStr::to_str)
         .unwrap_or(program);
-    if matches!(prog_name, "cargo" | "rustc") {
+    if matches!(prog_name, "cargo" | "rustc" | "rustfmt") {
         if let Some(val) = std::env::var_os("RUSTUP_HOME") {
             let p = PathBuf::from(val);
             if p.is_dir() {
@@ -1913,7 +1913,7 @@ fn compute_linux_limits(
     let data_bytes = clamp_hard(policy.max_memory_bytes, "Max data size");
     let raw_as = if prog_name == "node" {
         policy.max_memory_bytes.max(32 * 1024 * 1024 * 1024)
-    } else if matches!(prog_name, "cargo" | "rustc") {
+    } else if matches!(prog_name, "cargo" | "rustc" | "rustfmt") {
         policy.max_memory_bytes.max(8 * 1024 * 1024 * 1024)
     } else {
         policy
@@ -3258,7 +3258,7 @@ mod win_impl {
             .and_then(OsStr::to_str)
             .unwrap_or(program)
             .to_ascii_lowercase();
-        if matches!(prog_lower.as_str(), "cargo" | "rustc") {
+        if matches!(prog_lower.as_str(), "cargo" | "rustc" | "rustfmt") {
             if let Some(val) = std::env::var_os("RUSTUP_HOME") {
                 let p = PathBuf::from(val);
                 if p.is_dir() {
@@ -3535,7 +3535,7 @@ mod win_impl {
                 "--preserve-symlinks --preserve-symlinks-main",
             );
         }
-        if matches!(prog_stem.as_str(), "cargo" | "rustc") {
+        if matches!(prog_stem.as_str(), "cargo" | "rustc" | "rustfmt") {
             let host_profile = std::env::var_os("USERPROFILE").map(PathBuf::from);
             if let Some(rustup) = std::env::var_os("RUSTUP_HOME")
                 .map(PathBuf::from)

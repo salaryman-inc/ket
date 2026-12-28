@@ -181,6 +181,28 @@ Sync updates clean symbols in a locally edited file and leaves overlapping edits
 
 For live inline IDE awareness in **VS Code, Cursor, or any LSP editor**, run `ket lsp` (or the standalone `ket-lsp` binary) alongside `ket serve-http`. `ket-lsp` auto-discovers `.ket/daemon.json`, subscribes to `/events` over SSE for zero-polling push diagnostics (`textDocument/publishDiagnostics`) on active superpositions and causal/contract conflicts, provides `NodeId` + Frontier + provenance on hover, emits one-click `Open Superposition Diff` / `ket resolve` CodeLenses and CodeActions, and pushes `ket/status` updates (`Ket: F<n> | <k> conflicts`) for the status bar. See [editors/vscode/README.md](editors/vscode/README.md) for the VS Code / Cursor extension.
 
+### Format projected files
+
+Formatting is off by default. To enable it, add a `formatters` object to the existing `.ket/config.json` and keep the other settings. Install the tools locally and review their commands, plugins and project configuration before setting `KET_TRUST_PROJECT_RUNNERS=1` for Ket.
+
+```json
+{
+  "formatters": {
+    "commands": {
+      "ts": ["npx", "biome", "format", "--write"],
+      "rs": ["rustfmt", "--edition", "2021"],
+      "py": ["ruff", "format"],
+      "svelte": ["npx", "prettier", "--write"]
+    },
+    "timeoutSeconds": 30
+  }
+}
+```
+
+Ket appends one relative file path to the argument array. The command must edit that file in place. Each invocation gets a disposable directory with the projected file, common ancestor configuration files for the tools above and, for TypeScript and Svelte, read-only access to validated project `node_modules` when available. Commands run with a scrubbed environment and no network access. The timeout defaults to 30 seconds per file and accepts 1–300 seconds. Missing trust, an unavailable OS sandbox, a timeout or a command failure stops projection. The unsafe witness override does not apply. A refresh failure after landing does not undo an accepted patch.
+
+`ket open`, `ket sync`, post-land refresh, `ket git-export` and `ket git-sync` format new or changed code projections. Changing the command alone leaves unchanged files alone. The lens manifest tracks the formatted file and declaration hashes. Git checks the formatted output for leaks before committing. Formatting never runs during graph hashing, patch verification or replay. Only use tools you trust to preserve program behavior.
+
 ### Project tests and behavioral probes
 
 Ket discovers TypeScript and JavaScript `*.test` / `*.spec` files (including TSX), Python `test_*.py` / `*_test.py`, and Rust `#[test]` functions, including inline test modules. `ket_status` and `ket_explore` list `testWitnesses` with their target node IDs. Standalone test files are stored as assets to preserve fixture code and registration calls. Selection follows imported symbols, calls and their reverse dependencies on both sides of an edit. Unresolved names may select several matching symbols. Dynamic imports and generated tests can require a full-suite probe.

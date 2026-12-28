@@ -178,6 +178,8 @@ pub struct PolyglotIngestSummary {
 /// Pure TS repos never instantiate Rust, Svelte, or Python adapters; polyglot repos (e.g., Tauri)
 /// detect and unify all present languages into ONE `SemanticGraph` with cross-language IPC edges.
 pub struct LanguageRegistry {
+    /// Used only by disk and Git projection clients.
+    pub formatters: Option<crate::ProjectionFormatters>,
     factories: BTreeMap<String, AdapterFactory>,
     ext_to_lang: BTreeMap<String, String>,
     loaded: RwLock<BTreeMap<String, Arc<dyn LanguageAdapter>>>,
@@ -206,6 +208,7 @@ impl Default for LanguageRegistry {
 impl LanguageRegistry {
     pub fn new() -> Self {
         Self {
+            formatters: None,
             factories: BTreeMap::new(),
             ext_to_lang: BTreeMap::new(),
             loaded: RwLock::new(BTreeMap::new()),
