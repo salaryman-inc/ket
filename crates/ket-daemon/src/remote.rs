@@ -3,6 +3,7 @@
 //! `HEAD` authenticates an immutable inventory. Each signed audit entry is also
 //! its DAG node (patch ID, parent IDs, and operations), addressed once by `SHA-384`.
 
+pub mod pack;
 use crate::workspace::RemoteConfig;
 use crate::{write_atomic, ContentObjectStore, FrontierCheckpoint, KetWorkspaceServer};
 use base64::engine::general_purpose::STANDARD as B64;
@@ -530,6 +531,13 @@ trait RemoteStore {
         Ok((missing_chunks, missing_manifests))
     }
 
+    fn accepts_packs(&self) -> bool {
+        false
+    }
+    fn upload_pack(&self, _chunks: &[(String, Vec<u8>)], _stats: &mut Transfer) -> Result<()> {
+        Err("remote does not accept chunk packs".into())
+    }
+
     fn upload_blob_refs(
         &self,
         ws: &KetWorkspaceServer,
@@ -559,9 +567,29 @@ trait RemoteStore {
         }
         let (missing_chunks, missing_manifests) =
             self.find_missing_chunks_and_manifests(&chunk_order, &manifest_order)?;
+        let mut batch = Vec::new();
+        let mut size = pack::HEADER;
         for ch in &missing_chunks {
+            if !chunk_seen.contains(ch) {
+                return Err("unrequested missing chunk".into());
+            }
             let bytes = chunk_store.get_chunk_verified(ch)?;
-            self.put_chunk(ch, &bytes, stats)?;
+            if self.accepts_packs() && bytes.len() < pack::SMALL {
+                if size + bytes.len() + pack::ENTRY > pack::MAX_PACK
+                    || batch.len() == pack::MAX_COUNT
+                {
+                    self.upload_pack(&batch, stats)?;
+                    batch.clear();
+                    size = pack::HEADER;
+                }
+                size += bytes.len() + pack::ENTRY;
+                batch.push((ch.clone(), bytes));
+            } else {
+                self.put_chunk(ch, &bytes, stats)?;
+            }
+        }
+        if !batch.is_empty() {
+            self.upload_pack(&batch, stats)?;
         }
         for mf in &missing_manifests {
             let raw = chunk_store.get_manifest_raw(mf)?;
@@ -845,12 +873,44 @@ impl RemoteStore for FsStore<'_> {
 }
 
 struct HttpStore {
+    packs: std::sync::atomic::AtomicBool,
     base_url: String,
     auth: RemoteAuth,
     agent: ureq::Agent,
 }
 
 impl HttpStore {
+    fn direct_request(&self, hash: &str, request: &serde_json::Value) -> Result<serde_json::Value> {
+        let url = format!("{}/sync/chunks/{hash}/direct", self.base_url);
+        let payload = encode(request)?;
+        let mut resp = self
+            .auth
+            .apply_headers("POST", &url, &payload, self.agent.post(&url))?
+            .send(&payload[..])
+            .map_err(|_| "direct negotiation failed")?;
+        Self::check_status(&mut resp, "direct chunk negotiation")?;
+        resp.body_mut()
+            .read_json()
+            .map_err(|_| "invalid direct chunk response".into())
+    }
+
+    fn approved_url<'a>(response: &'a serde_json::Value, origin: &str) -> Result<&'a str> {
+        let url = response["url"].as_str().ok_or("missing signed URL")?;
+        validate_remote_http_url(url, false).map_err(|_| "unsafe signed URL")?;
+        let uri = url
+            .parse::<ureq::http::Uri>()
+            .map_err(|_| "invalid signed URL")?;
+        let actual = format!(
+            "{}://{}",
+            uri.scheme_str().unwrap_or_default(),
+            uri.authority().ok_or("missing signed URL authority")?
+        );
+        if origin.trim_end_matches('/') != actual || uri.query().is_none() {
+            return Err("unapproved signed URL origin".into());
+        }
+        Ok(url)
+    }
+
     fn new_with_timeouts(
         remote_url: &str,
         auth: Option<&RemoteAuth>,
@@ -866,6 +926,7 @@ impl HttpStore {
             .to_string();
         Ok(Self {
             base_url,
+            packs: std::sync::atomic::AtomicBool::new(false),
             auth: auth.cloned().unwrap_or_default(),
             agent: build_remote_http_agent(connect_timeout, request_timeout),
         })
@@ -929,6 +990,26 @@ impl HttpStore {
 }
 
 impl RemoteStore for HttpStore {
+    fn accepts_packs(&self) -> bool {
+        self.packs.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    fn upload_pack(&self, chunks: &[(String, Vec<u8>)], stats: &mut Transfer) -> Result<()> {
+        let bytes = pack::encode(chunks)?;
+        let url = format!("{}/sync/packs", self.base_url);
+        let req = self
+            .auth
+            .apply_headers("POST", &url, &bytes, self.agent.post(&url))?;
+        let mut resp = req.send(&bytes[..]).map_err(|e| e.to_string())?;
+        Self::check_status(&mut resp, "POST chunk pack")?;
+        stats.uploaded_chunks += chunks.len();
+        stats.new_objects += chunks.len();
+        stats.transferred_chunk_bytes += chunks
+            .iter()
+            .map(|(_, data)| data.len() as u64)
+            .sum::<u64>();
+        Ok(())
+    }
+
     fn get_bytes(&self, hash: &str, ext: &str) -> Result<Vec<u8>> {
         validate(hash)?;
         let url = format!("{}/sync/objects/{hash}?ext={ext}", self.base_url);
@@ -1003,6 +1084,12 @@ impl RemoteStore for HttpStore {
                 .send(&payload[..])
                 .map_err(|e| format!("POST {url}: {e}"))?;
             Self::check_status(&mut resp, "POST sync/chunks/missing")?;
+            self.packs.store(
+                resp.headers()
+                    .get("x-ket-chunk-pack")
+                    .is_some_and(|v| v == "1"),
+                std::sync::atomic::Ordering::Relaxed,
+            );
             let parsed: MissingChunksResponse = resp
                 .body_mut()
                 .read_json()
@@ -1033,16 +1120,48 @@ impl RemoteStore for HttpStore {
 
     fn get_chunk(&self, sha512: &str) -> Result<Vec<u8>> {
         ket_lang::validate_sha512_hex(sha512)?;
-        let url = format!("{}/sync/chunks/{sha512}", self.base_url);
-        let req = self
-            .auth
-            .apply_headers("GET", &url, &[], self.agent.get(&url))?;
-        let mut resp = req.call().map_err(|e| format!("GET {url}: {e}"))?;
-        Self::check_status(&mut resp, &format!("GET chunk {sha512}"))?;
+        let direct = std::env::var("KET_S3_ORIGIN")
+            .ok()
+            .map(|origin| {
+                let response = self.direct_request(sha512, &serde_json::json!({"action":"get"}))?;
+                if response.get("url").is_some_and(serde_json::Value::is_null) {
+                    return Ok(None);
+                }
+                let url = Self::approved_url(&response, &origin)?;
+                let resp = self
+                    .agent
+                    .get(url)
+                    .call()
+                    .map_err(|_| "direct chunk GET failed")?;
+                if resp.status().as_u16() != 200 {
+                    return Err("direct chunk GET rejected".to_string());
+                }
+                Ok(Some(resp))
+            })
+            .transpose()?
+            .flatten();
+        let mut resp = if let Some(response) = direct {
+            response
+        } else {
+            let url = format!("{}/sync/chunks/{sha512}", self.base_url);
+            let req = self
+                .auth
+                .apply_headers("GET", &url, &[], self.agent.get(&url))?;
+            let mut response = req.call().map_err(|e| format!("GET {url}: {e}"))?;
+            Self::check_status(&mut response, &format!("GET chunk {sha512}"))?;
+            response
+        };
         let bytes = resp
             .body_mut()
+            .with_config()
+            .limit(32 * 1024 * 1024)
             .read_to_vec()
-            .map_err(|e| format!("Read chunk {sha512}: {e}"))?;
+            .map_err(|_| "chunk download failed")?;
+        if let Some(checksum) = resp.headers().get("x-amz-checksum-sha256") {
+            if checksum.as_bytes() != B64.encode(sha2::Sha256::digest(&bytes)).as_bytes() {
+                return Err("chunk SHA-256 mismatch".into());
+            }
+        }
         if ket_lang::sha512_hex(&bytes) != sha512 {
             return Err(format!("corrupt remote chunk {sha512}"));
         }
@@ -1051,17 +1170,44 @@ impl RemoteStore for HttpStore {
 
     fn put_chunk(&self, sha512: &str, data: &[u8], stats: &mut Transfer) -> Result<bool> {
         ket_lang::validate_sha512_hex(sha512)?;
-        let url = format!("{}/sync/chunks/{sha512}", self.base_url);
-        let req = self
-            .auth
-            .apply_headers("PUT", &url, data, self.agent.put(&url))?
-            .header("Content-Type", "application/octet-stream");
-        let mut resp = req.send(data).map_err(|e| format!("PUT {url}: {e}"))?;
-        Self::check_status(&mut resp, &format!("PUT chunk {sha512}"))?;
-        let body: serde_json::Value = resp
-            .body_mut()
-            .read_json()
-            .unwrap_or_else(|_| serde_json::json!({"created": true}));
+        let body = if let Some(origin) = std::env::var("KET_S3_ORIGIN")
+            .ok()
+            .filter(|_| data.len() >= pack::SMALL)
+        {
+            let checksum = B64.encode(sha2::Sha256::digest(data));
+            let mut payload =
+                serde_json::json!({"action":"put","len":data.len(),"checksum":checksum});
+            let ticket = self.direct_request(sha512, &payload)?;
+            let url = Self::approved_url(&ticket, &origin)?;
+            let response = self
+                .agent
+                .put(url)
+                .header("x-amz-checksum-sha256", &checksum)
+                .send(data)
+                .map_err(|_| "direct chunk PUT failed")?;
+            if !response.status().is_success() {
+                return Err("direct chunk PUT rejected".into());
+            }
+            payload["action"] = serde_json::json!("finish");
+            let result = self.direct_request(sha512, &payload)?;
+            if !result["created"].is_boolean() {
+                return Err("missing verified upload receipt".into());
+            }
+            result
+        } else {
+            let url = format!("{}/sync/chunks/{sha512}", self.base_url);
+            let req = self
+                .auth
+                .apply_headers("PUT", &url, data, self.agent.put(&url))?
+                .header("Content-Type", "application/octet-stream");
+            let mut resp = req.send(data).map_err(|e| format!("PUT {url}: {e}"))?;
+            Self::check_status(&mut resp, &format!("PUT chunk {sha512}"))?;
+            let body: serde_json::Value = resp
+                .body_mut()
+                .read_json()
+                .unwrap_or_else(|_| serde_json::json!({"created": true}));
+            body
+        };
         let created = body["created"].as_bool().unwrap_or(false);
         if created {
             stats.new_objects += 1;
@@ -3452,6 +3598,26 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::thread;
+
+    #[test]
+    fn direct_transfers_require_exact_configured_origin() {
+        let origin = "https://objects.example";
+        for url in [
+            "https://objects.example.evil/x?x=1",
+            "https://objects.example@evil/x?x=1",
+            "http://objects.example/x?x=1",
+            "https://objects.example/x",
+        ] {
+            assert!(
+                super::HttpStore::approved_url(&serde_json::json!({"url":url}), origin).is_err()
+            );
+        }
+        let valid = "https://objects.example/x?x=1";
+        assert_eq!(
+            super::HttpStore::approved_url(&serde_json::json!({"url":valid}), origin).unwrap(),
+            valid
+        );
+    }
 
     #[test]
     fn validate_remote_http_url_enforces_https_for_non_loopback_unless_opted_in() {

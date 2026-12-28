@@ -201,6 +201,10 @@ pub struct BatchDeleteResult {
 
 /// Pluggable content-addressed object store for blobs, patches, checkpoints, and manifests.
 pub trait ObjectStore: Send + Sync + fmt::Debug {
+    fn s3(&self) -> Option<&S3ObjectStore> {
+        None
+    }
+
     /// Store `bytes` under `(namespace, key)`. Returns `true` if newly written, `false` if already present.
     fn put_object(&self, namespace: &str, key: &str, bytes: &[u8]) -> Result<bool, StorageError>;
 
@@ -605,6 +609,9 @@ impl fmt::Debug for S3Config {
 #[derive(Debug, Clone)]
 pub struct S3ObjectStore {
     config: S3Config,
+    packs: Arc<Mutex<packs::Cache>>,
+    metadata: Arc<std::sync::OnceLock<std::sync::Weak<dyn MetadataStore>>>,
+    direct: bool,
     agent: ureq::Agent,
 }
 
@@ -612,10 +619,14 @@ impl S3ObjectStore {
     /// Construct a new S3-compatible object store adapter.
     pub fn new(config: S3Config) -> Self {
         let agent_cfg = ureq::Agent::config_builder()
+            .max_redirects(0)
             .http_status_as_error(false)
             .build();
         Self {
             config,
+            packs: Arc::default(),
+            metadata: Arc::default(),
+            direct: false,
             agent: agent_cfg.into(),
         }
     }
@@ -663,6 +674,20 @@ impl S3ObjectStore {
             let uri = format!("/{object_key}");
             Ok((format!("{scheme}://{vhost}{uri}"), uri, vhost))
         }
+    }
+
+    fn signature(&self, date_stamp: &str, string_to_sign: &str) -> Result<String, StorageError> {
+        let k_date = hmac_sha256(
+            format!("AWS4{}", self.config.secret_access_key).as_bytes(),
+            date_stamp.as_bytes(),
+        )?;
+        let k_region = hmac_sha256(&k_date, self.config.region.as_bytes())?;
+        let k_service = hmac_sha256(&k_region, b"s3")?;
+        let k_signing = hmac_sha256(&k_service, b"aws4_request")?;
+        Ok(hex::encode(hmac_sha256(
+            &k_signing,
+            string_to_sign.as_bytes(),
+        )?))
     }
 
     /// Compute AWS Signature Version 4 headers for an S3 HTTP request.
@@ -731,14 +756,7 @@ impl S3ObjectStore {
             hex::encode(Sha256::digest(canonical_request.as_bytes()))
         );
 
-        let k_date = hmac_sha256(
-            format!("AWS4{}", self.config.secret_access_key).as_bytes(),
-            date_stamp.as_bytes(),
-        )?;
-        let k_region = hmac_sha256(&k_date, self.config.region.as_bytes())?;
-        let k_service = hmac_sha256(&k_region, b"s3")?;
-        let k_signing = hmac_sha256(&k_service, b"aws4_request")?;
-        let signature = hex::encode(hmac_sha256(&k_signing, string_to_sign.as_bytes())?);
+        let signature = self.signature(&date_stamp, &string_to_sign)?;
 
         let authorization = format!(
             "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed_headers}, Signature={signature}",
@@ -759,8 +777,15 @@ impl S3ObjectStore {
     }
 }
 
-impl ObjectStore for S3ObjectStore {
-    fn put_object(&self, namespace: &str, key: &str, bytes: &[u8]) -> Result<bool, StorageError> {
+mod direct;
+mod packs;
+impl S3ObjectStore {
+    fn raw_put_object(
+        &self,
+        namespace: &str,
+        key: &str,
+        bytes: &[u8],
+    ) -> Result<bool, StorageError> {
         let full_key = self.full_key(namespace, key)?;
         let (url, uri, host) = self.build_url_and_uri(&full_key)?;
         let headers = self.sign_sigv4_headers_with_extra(
@@ -783,7 +808,9 @@ impl ObjectStore for S3ObjectStore {
         let status = resp.status().as_u16();
         if (200..300).contains(&status) {
             Ok(true)
-        } else if status == 412 || (status == 409 && self.has_object(namespace, key)?) {
+        } else if status == 412
+            || (status == 409 && self.raw_object_size(namespace, key)?.is_some())
+        {
             Ok(false)
         } else {
             Err(StorageError::Remote(format!(
@@ -792,7 +819,7 @@ impl ObjectStore for S3ObjectStore {
         }
     }
 
-    fn get_object(&self, namespace: &str, key: &str) -> Result<Option<Vec<u8>>, StorageError> {
+    fn raw_get_object(&self, namespace: &str, key: &str) -> Result<Option<Vec<u8>>, StorageError> {
         let full_key = self.full_key(namespace, key)?;
         let (url, uri, host) = self.build_url_and_uri(&full_key)?;
         let headers = self.sign_sigv4_headers("GET", &uri, "", &host, &[], unix_now())?;
@@ -814,16 +841,14 @@ impl ObjectStore for S3ObjectStore {
         }
         let bytes = resp
             .body_mut()
+            .with_config()
+            .limit(32 * 1024 * 1024)
             .read_to_vec()
             .map_err(|e| StorageError::Remote(format!("S3 GET body {url}: {e}")))?;
         Ok(Some(bytes))
     }
 
-    fn has_object(&self, namespace: &str, key: &str) -> Result<bool, StorageError> {
-        Ok(self.object_size(namespace, key)?.is_some())
-    }
-
-    fn object_size(&self, namespace: &str, key: &str) -> Result<Option<u64>, StorageError> {
+    fn raw_object_size(&self, namespace: &str, key: &str) -> Result<Option<u64>, StorageError> {
         let full_key = self.full_key(namespace, key)?;
         let (url, uri, host) = self.build_url_and_uri(&full_key)?;
         let headers = self.sign_sigv4_headers("HEAD", &uri, "", &host, &[], unix_now())?;
@@ -852,15 +877,7 @@ impl ObjectStore for S3ObjectStore {
         )))
     }
 
-    fn list_objects(&self, namespace: &str, prefix: &str) -> Result<Vec<String>, StorageError> {
-        Ok(self
-            .list_objects_with_sizes(namespace, prefix)?
-            .into_iter()
-            .map(|(k, _)| k)
-            .collect())
-    }
-
-    fn list_objects_with_sizes(
+    fn raw_list_objects_with_sizes(
         &self,
         namespace: &str,
         prefix: &str,
@@ -953,7 +970,7 @@ impl ObjectStore for S3ObjectStore {
         Ok(out_map.into_iter().collect())
     }
 
-    fn delete_object(&self, namespace: &str, key: &str) -> Result<(), StorageError> {
+    fn raw_delete_object(&self, namespace: &str, key: &str) -> Result<(), StorageError> {
         let full_key = self.full_key(namespace, key)?;
         let (url, uri, host) = self.build_url_and_uri(&full_key)?;
         let headers = self.sign_sigv4_headers("DELETE", &uri, "", &host, &[], unix_now())?;
@@ -974,7 +991,7 @@ impl ObjectStore for S3ObjectStore {
         }
     }
 
-    fn delete_objects(
+    fn raw_delete_objects(
         &self,
         namespace: &str,
         keys: &[String],
@@ -1978,6 +1995,10 @@ pub struct TenantTokenRecord {
 /// Pluggable metadata store for organizations, repositories, Frontier heads, CRLs,
 /// policy hierarchies, tenant tokens, delegated certificates, and audit indices.
 pub trait MetadataStore: Send + Sync + fmt::Debug {
+    fn coordination(&self) -> Option<&dyn crate::coordination::Coordination> {
+        None
+    }
+
     fn upsert_org(&self, org: OrgRecord) -> Result<(), StorageError>;
     fn get_org(&self, org_id: &str) -> Result<Option<OrgRecord>, StorageError>;
     fn list_orgs(&self) -> Result<Vec<OrgRecord>, StorageError>;
@@ -2624,6 +2645,10 @@ pub enum SqlWriteOp {
 /// Relational table backend trait (SQLite / Postgres compatible key-row abstraction)
 /// backing [`StructuredSqlMetadataStore`].
 pub trait SqlTableBackend: Send + Sync + fmt::Debug {
+    fn coordination(&self) -> Option<&dyn crate::coordination::Coordination> {
+        None
+    }
+
     /// Upsert a JSON-serialized row into `table` keyed by primary key `pk`.
     fn upsert_row(&self, table: &str, pk: &str, payload_json: &str) -> Result<(), StorageError>;
 
@@ -2772,6 +2797,10 @@ impl<B: SqlTableBackend> StructuredSqlMetadataStore<B> {
 }
 
 impl<B: SqlTableBackend> MetadataStore for StructuredSqlMetadataStore<B> {
+    fn coordination(&self) -> Option<&dyn crate::coordination::Coordination> {
+        self.backend.coordination()
+    }
+
     fn upsert_org(&self, org: OrgRecord) -> Result<(), StorageError> {
         validate_identifier(&org.org_id, "org")?;
         let json = serde_json::to_string(&org).map_err(|e| StorageError::Codec(e.to_string()))?;

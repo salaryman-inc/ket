@@ -178,16 +178,19 @@ fn build_server_config(
         let secret_access_key = env_get("AWS_SECRET_ACCESS_KEY")
             .ok_or("AWS_SECRET_ACCESS_KEY must be set for S3 object store")?;
         let session_token = env_get("AWS_SESSION_TOKEN");
-        cfg.object_store = Arc::new(S3ObjectStore::new(S3Config {
-            endpoint: endpoint.clone(),
-            region: cli.s3_region.clone(),
-            bucket,
-            prefix: cli.s3_prefix.clone(),
-            access_key_id,
-            secret_access_key,
-            session_token,
-            path_style: true,
-        }));
+        cfg.object_store = Arc::new(
+            S3ObjectStore::new(S3Config {
+                endpoint: endpoint.clone(),
+                region: cli.s3_region.clone(),
+                bucket,
+                prefix: cli.s3_prefix.clone(),
+                access_key_id,
+                secret_access_key,
+                session_token,
+                path_style: true,
+            })
+            .with_presigning(env_get("KET_SERVER_S3_PRESIGN").as_deref() == Some("1")),
+        );
     }
 
     Ok((cfg, resolved_token))

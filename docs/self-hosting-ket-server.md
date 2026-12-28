@@ -64,6 +64,43 @@ docker compose -f packaging/server/docker-compose.yml up -d
 
 The container image (`packaging/server/Dockerfile`) uses a minimal non-root `distroless/cc-debian12:nonroot` runtime with a read-only root filesystem and `no-new-privileges`.
 
+### Sharing a deployment across replicas
+
+Set the same `KET_SERVER_DATABASE_URL` (PostgreSQL), S3 endpoint, bucket, prefix, admin token and identity provider configuration on every replica. Provision the same private `<data-dir>/ca-key.json` on each host before startup. A replica rejects a shared CRL signed by a different CA. Keep clocks synchronized and use a private or tunnelled PostgreSQL connection since the built-in driver uses `NoTls`. Allow connections for the metadata client plus one additional session per concurrent advisory lock. Some admin operations hold both an organization and a repository lock.
+
+PostgreSQL activates shared coordination automatically. The startup migration creates the nonce, upload lease, event and pack revision tables. Certificate proofs and signed proposal approvals claim one nonce per principal after signature verification. A unique constraint arbitrates simultaneous claims. Expired entries are removed on subsequent claims. Writers take transaction-scoped advisory locks in organization then repository order when both are needed. The existing conditional metadata commits still check repository versions. Automatic upload leases protect objects from GC on other replicas.
+
+Each repository has a bounded PostgreSQL log of `KetEvent` envelopes and their read scopes. Active replicas poll it every 150 ms. Publication assigns the next repository sequence and trims history in one transaction. Configure the same `KET_EVENT_REPLAY_CAPACITY` on every host. Reconnect to any replica with `Last-Event-ID`. The server applies the subscriber's read policy to replay and live delivery. On `stream.reset`, refresh repository state. CRL fanout enumerates repositories in the affected organization, including those without a local subscriber. The event log is a notification channel. Metadata commits precede publication, so refresh refs after a publisher outage. JSON and SQLite deployments retain local locks, replay protection and event delivery.
+
+### S3 chunk packs and direct transfers
+
+Upgrade all servers before accepting writes with packing enabled. Older servers cannot read packs. Existing loose chunks remain readable. An S3 server advertises `X-Ket-Chunk-Pack: 1` on the missing-chunks response. Current clients batch chunks smaller than 256 KiB into packs of up to 8 MiB or 8,192 members and POST them to `/v1/repos/{org}/{repo}/sync/packs`. Older clients can still PUT individual chunks. Each standalone small PUT produces a one-member pack.
+
+The immutable `kcp-<count>-<digest>` key commits to the SHA-512 of the `KCP1` index. Its little-endian count is followed by raw SHA-512 hashes and 32-bit exclusive end offsets. Range reads fetch the index. Full reads verify all members before returning bytes. Quotas and GC count logical members. Sweeping part of a pack writes verified survivors before deleting the old pack. Keep the bucket private, enable range requests and conditional writes, and grant the server list, read, write and delete access. Avoid mixing unrelated deployments in one prefix.
+
+Large chunks normally travel over the existing authenticated server connection. To opt into direct transfers, set `KET_SERVER_S3_PRESIGN=1` on every S3 server and use a client-reachable HTTPS S3 endpoint. Set the exact object origin on the client, including a nonstandard port if applicable.
+
+```sh
+export KET_S3_ORIGIN=https://objects.example.com
+ket push
+ket pull
+```
+
+Only loopback fixtures may use plain HTTP. The client rejects redirects and other origins and sends Ket credentials only to the repository. The authenticated `POST /v1/repos/{org}/{repo}/sync/chunks/{sha512}/direct` endpoint issues two-minute SigV4 URLs. GET requires unrestricted repository read scope and targets one loose chunk. The client verifies SHA-512 before installation. PUT requires write permission and signs the exact length and `x-amz-checksum-sha256` for a staging object. Finalization rechecks authorization and quota, streams the staged object through SHA-256 and SHA-512 verification, then requests an ETag-conditional S3 copy to its canonical address. This costs a server-side verification read. A failed transfer never falls back to an unverified upload. Small members still use the server. Unset the client variable for servers without direct transfer support.
+
+Grant the server access to the bucket-level `ket-staging/` prefix as well as its repository prefix. Set a lifecycle rule to expire abandoned staging objects after one day. Treat signed query strings as credentials and redact them from logs. The object store must support checksum headers and conditional copy. Use a dedicated bucket or coordinate the staging rule across deployments.
+
+### Local integration checks
+
+Use a disposable PostgreSQL database URL without query parameters. The replica test creates an isolated schema. For storage tests, create a private `ket-test` bucket on a loopback S3 fixture using test-only credentials `test` and `test-secret` in `us-east-1`. The tests use random prefixes. Discard the fixtures after the run.
+
+```sh
+KET_TEST_POSTGRES_URL=postgres://ket@127.0.0.1:5432/ket_test \
+  cargo test -p ket-server --test multi_tenant_e2e postgres_two -- --ignored
+KET_S3_ORIGIN=http://127.0.0.1:9000 \
+  cargo test -p ket-server --test streaming_chunk_sync -- --ignored
+```
+
 ---
 
 ## 4. Migrating from `LocalJsonMetadataStore` to SQLite or PostgreSQL

@@ -1030,11 +1030,26 @@ impl CaService {
             ));
         }
         let now = unix_now();
+        let _lock = metadata
+            .coordination()
+            .map(|c| c.lock("/crl"))
+            .transpose()
+            .map_err(|e| CaError::Internal(e.to_string()))?;
         let initial_crl = match metadata
             .load_crl()
             .map_err(|e| CaError::Internal(e.to_string()))?
         {
-            Some(existing) if existing.issuer_id == ca_keys.actor_id && now <= existing.next_update => {
+            Some(ref existing)
+                if metadata.coordination().is_some()
+                    && !ket_crypto::verify_crl_signature(&ca_keys, existing) =>
+            {
+                return Err(CaError::Internal(
+                    "shared CRL requires matching CA keys".into(),
+                ))
+            }
+            Some(existing)
+                if existing.issuer_id == ca_keys.actor_id && now <= existing.next_update =>
+            {
                 existing
             }
             Some(existing) if existing.issuer_id == ca_keys.actor_id => {
@@ -1106,7 +1121,37 @@ impl CaService {
         })
     }
 
+    fn refresh_certificates(&self) -> Result<(), CaError> {
+        if self.metadata.coordination().is_some() {
+            let certs = self
+                .metadata
+                .load_delegated_certs()
+                .map_err(|e| CaError::Internal(e.to_string()))?;
+            let mut delegated = self
+                .delegated_certs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut issued = self
+                .issued_cert_meta
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for cert in certs {
+                issued
+                    .entry(cert.cert_id.clone())
+                    .or_insert_with(|| IssuedCertMeta {
+                        certificate: cert.clone(),
+                        org: infer_org_from_cert(&cert),
+                        actor_id: cert.actor_id.clone(),
+                        not_after: cert.not_after,
+                    });
+                delegated.insert(cert.cert_id.clone(), cert);
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn certificate(&self, id: &str) -> Option<ShortLivedCert> {
+        self.refresh_certificates().ok()?;
         self.issued_cert_meta
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1170,10 +1215,48 @@ impl CaService {
 
     /// Return the latest ML-DSA-87 signed CRL, refreshing and pruning expired entries when stale.
     pub fn current_crl(&self) -> SignedCrl {
+        self.checked_crl().unwrap_or_else(|_| {
+            self.crl
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        })
+    }
+
+    fn shared_crl(&self) -> Result<Option<SignedCrl>, CaError> {
+        if self.metadata.coordination().is_none() {
+            return Ok(None);
+        }
+        let crl = self
+            .metadata
+            .load_crl()
+            .map_err(|e| CaError::Internal(e.to_string()))?
+            .ok_or_else(|| CaError::Internal("missing shared CRL".into()))?;
+        if !ket_crypto::verify_crl_signature(&self.ca_keys, &crl) {
+            return Err(CaError::Internal("invalid shared CRL".into()));
+        }
+        Ok(Some(crl))
+    }
+
+    pub(crate) fn checked_crl(&self) -> Result<SignedCrl, CaError> {
+        if let Some(latest) = self.shared_crl()? {
+            if latest.next_update > unix_now() && latest.next_update >= latest.issued_at {
+                return Ok(latest);
+            }
+        }
+        let _lock = self
+            .metadata
+            .coordination()
+            .map(|c| c.lock("/crl"))
+            .transpose()
+            .map_err(|e| CaError::Internal(e.to_string()))?;
         let mut guard = self
             .crl
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(crl) = self.shared_crl()? {
+            *guard = crl;
+        }
         let now = unix_now();
         if now >= guard.next_update || guard.next_update < guard.issued_at {
             let mut entries = guard.entries.clone();
@@ -1188,11 +1271,13 @@ impl CaService {
                 issuer_signature: None,
             };
             if let Ok(signed) = sign_crl(&self.ca_keys, next) {
-                let _ = self.metadata.save_crl(signed.clone());
+                self.metadata
+                    .save_crl(signed.clone())
+                    .map_err(|e| CaError::Internal(e.to_string()))?;
                 *guard = signed;
             }
         }
-        guard.clone()
+        Ok(guard.clone())
     }
 
     /// Verify an OIDC JWT and mint a scoped, offline-verifiable ML-DSA-87 [`ShortLivedCert`].
@@ -1288,7 +1373,7 @@ impl CaService {
             .filter(|h| *h == mapped.verified.actor_id)
             .map_or_else(|| mapped.verified.actor_id.clone(), String::from);
 
-        let current_crl = self.current_crl();
+        let current_crl = self.checked_crl()?;
         if let Some(entry) = current_crl.entries.iter().find(|entry| {
             entry.actor_id.as_deref() == Some(actor_id.as_str()) && now_unix >= entry.revoked_at
         }) {
@@ -1381,6 +1466,11 @@ impl CaService {
         .map_err(CaError::Forbidden)?;
 
         let signed = sign_cert(&self.ca_keys, unsigned).map_err(CaError::Internal)?;
+        if self.metadata.coordination().is_some() {
+            self.metadata
+                .save_delegated_cert(signed.clone())
+                .map_err(|e| CaError::Internal(e.to_string()))?;
+        }
         self.issued_cert_meta
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1396,7 +1486,7 @@ impl CaService {
         Ok(OidcIssueResponse {
             cert: signed,
             ca_public_key: self.ca_public_key(),
-            crl: self.current_crl(),
+            crl: self.checked_crl()?,
         })
     }
 
@@ -1492,6 +1582,13 @@ impl CaService {
         if cert_id.trim().is_empty() {
             return Err(CaError::BadRequest("certId must not be empty".into()));
         }
+        let _lock = self
+            .metadata
+            .coordination()
+            .map(|c| c.lock("/crl"))
+            .transpose()
+            .map_err(|e| CaError::Internal(e.to_string()))?;
+        self.refresh_certificates()?;
         let resolved_expires = expires_at.or_else(|| {
             if actor_id.is_none() && !excise_history {
                 self.issued_cert_meta
@@ -1507,6 +1604,9 @@ impl CaService {
             .crl
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(crl) = self.shared_crl()? {
+            *guard = crl;
+        }
         let now = unix_now();
         let mut entries = guard.entries.clone();
         prune_expired_crl_entries(&mut entries, now);
@@ -1581,38 +1681,35 @@ impl CaService {
         let mut root_cas = BTreeMap::new();
         root_cas.insert(self.ca_keys.actor_id.clone(), self.ca_public_key());
 
-        let mut combined_chain: Vec<ShortLivedCert> = {
+        let mut combined_chain: Vec<ShortLivedCert> = if leaf.issuer_cert_id.is_some() {
+            self.refresh_certificates()?;
             self.delegated_certs
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .values()
                 .cloned()
                 .collect()
+        } else {
+            Vec::new()
         };
         combined_chain.extend(presented_chain.iter().cloned());
 
-        let crl = self.current_crl();
-        let verified_chain = verify_cert_chain_with_crl(
-            &root_cas,
-            &[],
-            &[crl],
-            now_unix,
-            leaf,
-            &combined_chain,
-        )
-        .map_err(|err| {
-            if err.contains("exceeds")
-                || err.contains("cannot grant")
-                || err.contains("lacks canIssueCerts")
-                || err.contains("lacks explicit scope")
-                || err.contains("Approval-gated")
-                || err.contains("allowedRepos")
-            {
-                CaError::Forbidden(err)
-            } else {
-                CaError::InvalidCert(err)
-            }
-        })?;
+        let crl = self.checked_crl()?;
+        let verified_chain =
+            verify_cert_chain_with_crl(&root_cas, &[], &[crl], now_unix, leaf, &combined_chain)
+                .map_err(|err| {
+                    if err.contains("exceeds")
+                        || err.contains("cannot grant")
+                        || err.contains("lacks canIssueCerts")
+                        || err.contains("lacks explicit scope")
+                        || err.contains("Approval-gated")
+                        || err.contains("allowedRepos")
+                    {
+                        CaError::Forbidden(err)
+                    } else {
+                        CaError::InvalidCert(err)
+                    }
+                })?;
 
         for repo_ns in required_repos {
             for cert in &verified_chain {

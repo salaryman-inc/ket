@@ -721,8 +721,13 @@ async fn ca_public_key(State(state): State<AppState>) -> Json<ActorKeyPair> {
     Json(state.manager.ca.ca_public_key())
 }
 
-async fn ca_crl(State(state): State<AppState>) -> Json<ket_crypto::SignedCrl> {
-    Json(state.manager.ca.current_crl())
+async fn ca_crl(State(state): State<AppState>) -> Response {
+    let manager = state.manager.clone();
+    match run_blocking(&state, move || manager.ca.checked_crl()).await {
+        Ok(Ok(crl)) => Json(crl).into_response(),
+        Ok(Err(e)) => error_response(&e.into()),
+        Err(e) => error_response(&e),
+    }
 }
 
 async fn ca_issue(
@@ -1518,7 +1523,15 @@ async fn sync_missing_chunks(
             .manager
             .find_missing_sync_chunks_and_manifests(&caller, req)
         {
-            Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+            Ok(resp) => {
+                let mut response = Json(resp).into_response();
+                if state_clone.manager.objects.s3().is_some() {
+                    response
+                        .headers_mut()
+                        .insert("x-ket-chunk-pack", HeaderValue::from_static("1"));
+                }
+                response
+            }
             Err(err) => error_response(&err),
         }
     })
@@ -1526,6 +1539,127 @@ async fn sync_missing_chunks(
     {
         Ok(resp) => resp,
         Err(err) => error_response(&err),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
+enum DirectRequest {
+    Get,
+    Put { checksum: String, len: u64 },
+    Finish { checksum: String, len: u64 },
+}
+
+async fn sync_direct(
+    State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    Path((org, repo, hash)): Path<(String, String, String)>,
+    body: Bytes,
+) -> Response {
+    let app = state.clone();
+    match run_blocking(&state, move || -> Result<Value, TenantError> {
+        let action: DirectRequest = parse_json_body(&body)?;
+        let caller = authenticate_repo(
+            &app,
+            &org,
+            &repo,
+            &method,
+            &uri,
+            &headers,
+            &body,
+            !matches!(action, DirectRequest::Get),
+        )?;
+        ket_lang::validate_sha512_hex(&hash).map_err(TenantError::BadRequest)?;
+        let manager = &app.manager;
+        let s3 = manager
+            .objects
+            .s3()
+            .filter(|s| s.presigning())
+            .ok_or_else(|| TenantError::NotFound("direct transfer disabled".into()))?;
+        let ns = format!("{org}/{repo}");
+        let key = format!("chunk-{hash}.bin");
+        let finish = matches!(action, DirectRequest::Finish { .. });
+        match action {
+            DirectRequest::Get => {
+                if !crate::tenant::policy_is_unrestricted_for_reads(
+                    &manager.effective_read_policy(&caller)?,
+                ) {
+                    return Err(TenantError::Forbidden(
+                        "Direct downloads require repository-wide read access".into(),
+                    ));
+                }
+                Ok(json!({"url":s3.download_url(&ns,&key)?}))
+            }
+            DirectRequest::Put { checksum, len } | DirectRequest::Finish { checksum, len } => {
+                if !(262_144..=33_554_432).contains(&len)
+                    || !B64
+                        .decode(&checksum)
+                        .is_ok_and(|bytes| bytes.len() == 32 && B64.encode(bytes) == checksum)
+                {
+                    return Err(TenantError::BadRequest(
+                        "invalid upload length or SHA-256 checksum".into(),
+                    ));
+                }
+                if finish {
+                    let created = manager.store_upload(&caller, &[(key, len)], |ns, missing| {
+                        Ok(s3.finish_upload(ns, &hash, &checksum, len, !missing.is_empty())?)
+                    })?;
+                    Ok(json!({"created":created}))
+                } else {
+                    Ok(json!({"url":s3.upload_url(&ns,&key,&checksum,len)?}))
+                }
+            }
+        }
+    })
+    .await
+    {
+        Ok(Ok(value)) => Json(value).into_response(),
+        Ok(Err(e)) | Err(e) => error_response(&e),
+    }
+}
+
+async fn sync_pack(
+    State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    Path((org, repo)): Path<(String, String)>,
+    body: Bytes,
+) -> Response {
+    let app = state.clone();
+    match run_blocking(&state, move || {
+        use ket_daemon::remote::pack;
+        let caller = authenticate_repo(&app, &org, &repo, &method, &uri, &headers, &body, true)?;
+        let manager = &app.manager;
+        let s3 = manager
+            .objects
+            .s3()
+            .ok_or_else(|| TenantError::NotFound("pack storage disabled".into()))?;
+        let index = pack::verify(&body).map_err(TenantError::BadRequest)?;
+        let entries: Vec<_> = index
+            .iter()
+            .map(|(key, range)| (key.clone(), range.len() as u64))
+            .collect();
+        manager.store_upload(&caller, &entries, |ns, missing| {
+            if missing.is_empty() {
+                return Ok(false);
+            }
+            if missing.len() == index.len() {
+                return Ok(s3.put_pack(ns, &body)?);
+            }
+            let chunks: Vec<_> = missing
+                .iter()
+                .map(|key| (key[6..134].to_string(), body[index[key].clone()].to_vec()))
+                .collect();
+            Ok(s3.put_pack(ns, &pack::encode(&chunks).map_err(TenantError::BadRequest)?)?)
+        })
+    })
+    .await
+    {
+        Ok(Ok(created)) => Json(json!({"created":created})).into_response(),
+        Ok(Err(e)) | Err(e) => error_response(&e),
     }
 }
 
@@ -1962,6 +2096,45 @@ async fn sync_push(
     }
 }
 
+/// Live authorization reuses the verified connection identity without replaying its proof.
+struct StreamIdentity {
+    state: AppState,
+    caller: TenantCaller,
+    token_digest: Option<String>,
+}
+
+impl StreamIdentity {
+    fn policy(&self) -> Option<CapabilityPolicy> {
+        let manager = &self.state.manager;
+        let caller = &self.caller;
+        let mut can_manage = caller.can_manage_policy;
+        if let Some(cert) = &caller.cert {
+            let ns = format!("{}/{}", caller.org, caller.repo);
+            manager
+                .ca
+                .verify_cert_with_chain(cert, &caller.cert_chain, unix_now(), Some(&ns))
+                .ok()?;
+        } else {
+            let token = manager
+                .metadata
+                .find_tenant_token(self.token_digest.as_deref()?)
+                .ok()??;
+            if token.revoked
+                || token.expires_at.is_some_and(|exp| exp <= unix_now())
+                || token.org != caller.org
+                || token.repo != caller.repo
+                || token.actor_id != caller.actor_id
+            {
+                return None;
+            }
+            can_manage &= token.can_manage_policy;
+        }
+        let mut policy = manager.effective_read_policy(caller).ok()?;
+        policy.can_manage_policy &= can_manage;
+        Some(policy)
+    }
+}
+
 async fn repo_events(
     State(state): State<AppState>,
     method: Method,
@@ -1976,7 +2149,7 @@ async fn repo_events(
     let since_query = extract_since_query_param(uri.query()).map(str::to_owned);
     let cursor = parse_sse_cursor(last_event_id.as_deref(), since_query.as_deref());
     let state_clone = state.clone();
-    let (caller, caller_policy, frontier) = match run_blocking(&state, move || {
+    let (sub, caller_policy, identity) = match run_blocking(&state, move || {
         let caller = authenticate_repo(
             &state_clone,
             &org,
@@ -1997,23 +2170,37 @@ async fn repo_events(
             .flatten()
             .and_then(|r| r.latest_frontier)
             .unwrap_or_else(|| "F0".to_string());
-        Ok((caller, caller_policy, frontier))
+        let sub = state_clone.manager.subscribe_repo_events_with_cursor(
+            &caller.org,
+            &caller.repo,
+            cursor,
+            frontier,
+            &caller_policy,
+        );
+        let identity = state_clone.manager.metadata.coordination().map(|_| {
+            Arc::new(StreamIdentity {
+                state: state_clone.clone(),
+                caller,
+                token_digest: extract_bearer(&headers).map(crate::storage::hash_bearer_token),
+            })
+        });
+        Ok((sub, caller_policy, identity))
     })
     .await
     {
         Ok(Ok(triple)) => triple,
         Ok(Err(err)) | Err(err) => return error_response(&err),
     };
-    let sub = state.manager.subscribe_repo_events_with_cursor(
-        &caller.org,
-        &caller.repo,
-        cursor,
-        frontier,
-        &caller_policy,
-    );
     let updates = stream::unfold(
-        (sub.initial, sub.rx, sub.last_seq, sub.hub, caller_policy),
-        |(mut pending, mut rx, mut last_seq, hub, policy)| async move {
+        (
+            sub.initial,
+            sub.rx,
+            sub.last_seq,
+            sub.hub,
+            caller_policy,
+            identity,
+        ),
+        |(mut pending, mut rx, mut last_seq, hub, mut policy, identity)| async move {
             loop {
                 if let Some(ev) = pending.pop_front() {
                     let data =
@@ -2024,28 +2211,25 @@ async fn repo_events(
                         .data(data);
                     return Some((
                         Ok::<_, Infallible>(sse_ev),
-                        (pending, rx, last_seq, hub, policy),
+                        (pending, rx, last_seq, hub, policy, identity),
                     ));
                 }
-                match rx.recv().await {
+                let received = rx.recv().await;
+                if let Some(auth) = &identity {
+                    let current = auth.clone();
+                    policy = run_blocking(&auth.state, move || current.policy())
+                        .await
+                        .ok()??;
+                }
+                match received {
                     Ok(ev) => {
                         if ev.event.seq <= last_seq {
                             continue;
                         }
                         last_seq = ev.event.seq;
-                        if !ev.is_permitted_for(&policy) {
-                            continue;
+                        if ev.is_permitted_for(&policy) {
+                            pending.push_back(ev);
                         }
-                        let data =
-                            serde_json::to_string(&ev.event).unwrap_or_else(|_| "{}".to_string());
-                        let sse_ev = Event::default()
-                            .id(ev.event.seq.to_string())
-                            .event(ev.event.event_type)
-                            .data(data);
-                        return Some((
-                            Ok::<_, Infallible>(sse_ev),
-                            (pending, rx, last_seq, hub, policy),
-                        ));
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         let (recovered, next_last) = hub.recover_after_lag(last_seq, &policy);
@@ -2733,6 +2917,11 @@ fn build_router(state: AppState) -> Router {
             "/v1/repos/{org}/{repo}/sync/objects/{hash}",
             get(sync_get_object).post(sync_put_object),
         )
+        .route(
+            "/v1/repos/{org}/{repo}/sync/chunks/{sha512}/direct",
+            post(sync_direct),
+        )
+        .route("/v1/repos/{org}/{repo}/sync/packs", post(sync_pack))
         .route(
             "/v1/repos/{org}/{repo}/sync/chunks/missing",
             post(sync_missing_chunks),

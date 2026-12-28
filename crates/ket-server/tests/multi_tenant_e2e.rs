@@ -3800,8 +3800,55 @@ fn hosted_sync_push_and_pull_reproduce_polyglot_relinked_frontier_merkle_root() 
 
 #[test]
 fn hosted_signed_post_excision_sync_propagates_across_peers() {
+    exercise_excision(None);
+}
+
+#[test]
+#[ignore = "requires KET_TEST_POSTGRES_URL pointing at a disposable local database"]
+fn postgres_two_replica_pop_live_sse_and_replay() {
+    let url = std::env::var("KET_TEST_POSTGRES_URL").unwrap();
+    let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let schema = format!(
+        "ket_{}",
+        ket_daemon::generate_action_nonce()
+            .unwrap()
+            .replace('-', "_")
+    );
+    client
+        .batch_execute(&format!("CREATE SCHEMA {schema}"))
+        .unwrap();
+    exercise_excision(Some(&format!("{url}?options=-csearch_path%3D{schema}")));
+    client
+        .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .unwrap();
+}
+
+fn next_event(reader: &mut impl BufRead, kind: &str) -> ket_core::KetEvent {
+    for line in reader.lines() {
+        let line = line.unwrap();
+        if let Some(data) = line.strip_prefix("data: ") {
+            let event: ket_core::KetEvent = serde_json::from_str(data).unwrap();
+            assert_eq!(event.tenant, "acme-ex/svc");
+            if event.event_type == kind {
+                return event;
+            }
+        }
+    }
+    panic!("missing event {kind}");
+}
+
+fn exercise_excision(database: Option<&str>) {
     let srv_dir = tempdir().unwrap();
-    let mut server = start_local_server(srv_dir.path(), "excise-admin-tok", vec![], None);
+    let start = || {
+        let mut cfg =
+            KetServerConfig::local(srv_dir.path(), "127.0.0.1:0", "excise-admin-tok").unwrap();
+        if let Some(url) = database {
+            cfg.metadata_store = ket_server::open_metadata_store_from_url(url).unwrap();
+        }
+        KetServerHandle::start(cfg).unwrap()
+    };
+    let mut server = start();
+    let mut peer = database.map(|_| start());
 
     server
         .manager
@@ -3897,6 +3944,77 @@ fn hosted_signed_post_excision_sync_propagates_across_peers() {
     land_bad["clientSignature"] = json!(ket_crypto::sign_patch(&mut patch_b, &mallory).unwrap());
     assert_eq!(ws_a.call_tool("ket_land", &land_bad).unwrap()["ok"], true);
 
+    let agent = remote::build_remote_http_agent(Duration::from_secs(5), Duration::from_secs(30));
+    let mut stream = peer.as_ref().map(|b| {
+        let a_coord = server.manager.metadata.coordination().unwrap();
+        let b_coord = b.manager.metadata.coordination().unwrap();
+        let principal = "proposal-approve:acme-ex/svc:reviewer";
+        let expiry = unix_now() + 300;
+        let (a_claim, b_claim) = thread::scope(|scope| {
+            let a = scope.spawn(|| a_coord.claim(principal, "approval", expiry).unwrap());
+            let b = scope.spawn(|| b_coord.claim(principal, "approval", expiry).unwrap());
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        assert_ne!(a_claim, b_claim);
+        a_coord
+            .pin("acme-ex/svc", &["in-flight".into()], expiry)
+            .unwrap();
+        assert_eq!(b_coord.leases("acme-ex/svc").unwrap()["in-flight"], expiry);
+        assert_eq!(
+            a_coord.pack_revision("acme-ex/svc", true).unwrap(),
+            b_coord.pack_revision("acme-ex/svc", false).unwrap()
+        );
+        let ca = KetServerConfig::local(srv_dir.path(), "127.0.0.1:0", "excise-admin-tok")
+            .unwrap()
+            .ca_keys;
+        let now = unix_now();
+        let mut cert = ket_crypto::issue_signed_cert(
+            &ca,
+            "test-id",
+            "ex-op",
+            &op_key.public_key_b64,
+            now - 5,
+            now + 300,
+            vec![],
+        )
+        .unwrap();
+        cert.scope = Some(CertScope {
+            allowed_repos: vec!["acme-ex/svc".into()],
+            can_sync_remote: true,
+            ..Default::default()
+        });
+        let cert = ket_crypto::sign_cert(&ca, cert).unwrap();
+        let path = "/v1/repos/acme-ex/svc/sync/refs";
+        for (replica, status) in [(&server, 200), (b, 401)] {
+            let mut resp = apply_pop_headers(
+                agent.get(format!("{}{path}", replica.addr)),
+                &cert,
+                &op_key,
+                &[],
+                "GET",
+                path,
+                &[],
+                now,
+                "single-use",
+            )
+            .call()
+            .unwrap();
+            assert_eq!(
+                resp.status().as_u16(),
+                status,
+                "{:?}",
+                resp.body_mut().read_to_string()
+            );
+        }
+        let response = agent
+            .get(format!("{}/v1/repos/acme-ex/svc/events", b.addr))
+            .header("Authorization", format!("Bearer {tok}"))
+            .call()
+            .unwrap();
+        let mut reader = BufReader::new(response.into_body().into_reader());
+        next_event(&mut reader, "stream.connected");
+        reader
+    });
     let p1 = remote::push_url(&ws_a, &repo_url, Some(&RemoteAuth::bearer(&tok))).unwrap();
     assert_eq!(p1.frontier, "F2");
 
@@ -3963,6 +4081,62 @@ fn hosted_signed_post_excision_sync_propagates_across_peers() {
     assert_eq!(ws_b.excised_patch_ids, ws_a.excised_patch_ids);
     assert_eq!(ws_b.excision_records, ws_a.excision_records);
 
+    if let (Some(reader), Some(b)) = (&mut stream, &mut peer) {
+        let first = next_event(reader, ket_core::event_types::FRONTIER_ADVANCED);
+        let excision = next_event(reader, ket_core::event_types::FINALITY_EXCISED);
+        assert!(excision.seq > first.seq);
+        let restricted = CapabilityPolicy {
+            allowed_read_modules: vec!["unrelated".into()],
+            ..CapabilityPolicy::operator_full()
+        };
+        let filtered = b.manager.subscribe_repo_events_with_cursor(
+            "acme-ex",
+            "svc",
+            ket_core::SseCursor::Seq(0),
+            "F1".into(),
+            &restricted,
+        );
+        assert!(filtered
+            .initial
+            .iter()
+            .all(|e| e.event.event_id != first.event_id && e.event.event_id != excision.event_id));
+        let other = b.manager.subscribe_repo_events("other", "svc");
+        let crl = server
+            .manager
+            .ca
+            .revoke_cert_with_options("test-id".into(), None, "test".into(), None, false)
+            .unwrap();
+        server
+            .manager
+            .broadcast_crl_excision(Some("acme-ex"), &crl, None);
+        let update = next_event(reader, ket_core::event_types::CRL_EXCISION);
+        assert!(update.seq > excision.seq);
+        assert!(other.is_empty());
+        assert_eq!(b.manager.ca.current_crl().sequence, crl.sequence);
+        let response = agent
+            .get(format!("{repo_url}/events"))
+            .header("Authorization", format!("Bearer {tok}"))
+            .header("Last-Event-ID", first.seq.to_string())
+            .call()
+            .unwrap();
+        let replay = next_event(
+            &mut BufReader::new(response.into_body().into_reader()),
+            ket_core::event_types::FINALITY_EXCISED,
+        );
+        assert_eq!(replay.event_id, excision.event_id);
+        server
+            .manager
+            .revoke_tenant_token("acme-ex", "svc", &tok)
+            .unwrap();
+        server
+            .manager
+            .broadcast_crl_excision(Some("acme-ex"), &crl, None);
+        let mut tail = String::new();
+        reader.read_to_string(&mut tail).unwrap();
+        assert!(!tail.contains("data:"));
+        drop(stream);
+        b.stop();
+    }
     server.stop();
 }
 
