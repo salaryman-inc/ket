@@ -115,3 +115,29 @@ try {
 ```
 
 Run `cargo test -p ket-cli --test agent_proxy` for the two-agent test. Set `KET_BIN` to the built executable when running `npm test` to include the TypeScript signing and event test.
+
+## Resolving a superposition
+
+When a signed `ket_land` returns `status: "superposition"`, check `canSelfResolve` and `resolutionOwner`. Each entry in `activeSuperpositions` gives the exact node, rendered base, variants, author intents, goal and witness IDs, plus a `ket_resolve` hint. The latest colliding actor owns a new conflict. Ownership assigns responsibility and leaves other authorized actors free to help.
+
+If you own the conflict and `canSelfResolve` is true, inspect both variants. Call `ket_resolve` with the returned `nodeId` and a one-based `take`, or use `baseVariant` with surgical `edits`. Supply a `rationale`. Verification includes witnesses from both variants, including the previously landed side. The response identifies the resolver, resolution patch and superseded patch IDs. Only a signed owner submission that fails verification increments `attemptCount`.
+
+If `escalated` is true, every variant author must hand off to an independent authorized resolver. The daemon checks this during preparation and signed submission. A resolver still needs normal read, write, effect, Track and approval permissions. Check `ket status --json`, `ket_explore`, Web Review or LSP diagnostics for the owner, age, attempts and current state. `createdAt` is Unix time in seconds.
+
+### Workspace policy
+
+Save a JSON policy file and run `ket superposition-policy policy.json --src .` to replace the `superposition` section of `.ket/config.json` and refresh its trust anchor. Use `--store` for a separate store. This example requires independent resolution in the pricing module and on the release Track.
+
+```json
+{
+  "escalationTimeoutSecs": 3600,
+  "maxFailedAttempts": 3,
+  "independentResolverModules": ["pricing"],
+  "independentResolverTracks": ["release"],
+  "webhookUrls": []
+}
+```
+
+The defaults are one hour, three failed attempts and empty lists. Module and Track names match exactly. Use `"*"` for all names. Zero for either limit escalates immediately. Other triggers include insufficient owner scope across the variants, a third variant, a new remote sync conflict and explicit closure of the owning HTTP MCP session. Lost connections rely on the timeout because HTTP sessions can reconnect. The HTTP daemon checks idle conflicts every half second. Offline status and resolution commands also evaluate expiry. Escalation stays in effect until the conflict closes.
+
+Subscribe to authenticated `GET /events` for a `KetEvent` with `type` equal to `superposition_escalated`. Its `payload` contains ownership, reason, rendered base, a resolution hint and variants with code, intent, goal ID, story excerpts and witness IDs. A pending goal without ledger entries uses the submitted intent as its summary. Confidential bodies are redacted and opaque nodes are omitted. Use the snapshot to recover after a stream reset. Only configure trusted resolver endpoints under `superposition.webhookUrls` because they receive source code through the durable webhook outbox. Proposal webhook subscriptions alone do not receive these bundles.

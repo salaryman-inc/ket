@@ -23,6 +23,7 @@ pub mod event_types {
     pub const FRONTIER_ADVANCED: &str = "frontier.advanced";
     pub const FRONTIER_PENDING: &str = "frontier.pending";
 
+    pub const SUPERPOSITION_ESCALATED: &str = "superposition_escalated";
     pub const SUPERPOSITION_OPENED: &str = "superposition.opened";
     pub const SUPERPOSITION_UPDATED: &str = "superposition.updated";
     pub const SUPERPOSITION_RESOLVED: &str = "superposition.resolved";
@@ -83,7 +84,7 @@ impl KetEventFamily {
         match prefix {
             "stream" => Some(Self::Stream),
             "frontier" => Some(Self::Frontier),
-            "superposition" => Some(Self::Superposition),
+            "superposition" | event_types::SUPERPOSITION_ESCALATED => Some(Self::Superposition),
             "finality" => Some(Self::Finality),
             "proposal" => Some(Self::Proposal),
             "attestation" => Some(Self::Attestation),

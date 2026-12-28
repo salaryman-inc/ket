@@ -41,6 +41,10 @@ pub struct SuperpositionVariantSummary {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SuperpositionDetail {
+    #[serde(flatten, default)]
+    pub resolution: Option<ket_core::ResolutionOwnership>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub age_secs: Option<u64>,
     pub node_id: NodeId,
     pub module: String,
     pub name: String,
@@ -71,6 +75,11 @@ impl SuperpositionDetail {
             })
             .collect();
         Self {
+            resolution: node.resolution.clone(),
+            age_secs: node
+                .resolution
+                .as_ref()
+                .map(|r| crate::workspace::unix_now_secs().saturating_sub(r.created_at)),
             node_id: node.node_id.clone(),
             module: node.base.module.clone(),
             name: node.base.name.clone(),
@@ -502,6 +511,9 @@ fn format_superpositions_human(out: &mut String, superpositions: &[Superposition
             .as_deref()
             .map_or_else(String::new, |p| format!(" in {p}"));
         let _ = writeln!(out, "{label} on {} ({}){loc}:", sup.symbol, sup.node_id);
+        if let Some(state) = &sup.resolution {
+            let _ = writeln!(out, "  {state}");
+        }
         for (idx, v) in sup.variants.iter().enumerate() {
             let base = v
                 .base_frontier

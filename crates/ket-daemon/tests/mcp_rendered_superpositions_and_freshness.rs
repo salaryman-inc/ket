@@ -754,4 +754,266 @@ fn http_mcp_sessions_piggyback_frontier_notice_for_drift_conflicts_excisions_and
         notice_b_exc.contains("excised"),
         "unexpected excision notice: {notice_b_exc}"
     );
+    let owner_session = start_session();
+    let other_session = start_session();
+    for (sid, key) in [(&owner_session, &alice), (&other_session, &admin)] {
+        call_session(
+            sid,
+            "ket_read",
+            sign_read(key, json!({"symbol":"public_mod::ping"})),
+        );
+    }
+    let first = land_in_session(
+        &other_session,
+        &admin,
+        json!({"symbol":"public_mod::ping","intent":"first","code":"export function ping(): number { return 11; }"}),
+    );
+    assert_eq!(first["ok"], true, "{first}");
+    let conflict = land_in_session(
+        &owner_session,
+        &alice,
+        json!({"symbol":"public_mod::ping","intent":"second","code":"export function ping(): number { return 12; }"}),
+    );
+    assert_eq!(conflict["canSelfResolve"], true, "{conflict}");
+    let closed = client
+        .delete(&url)
+        .header("Authorization", &auth)
+        .header("Mcp-Session-Id", &owner_session)
+        .call()
+        .unwrap();
+    assert_eq!(closed.status(), 204);
+    let status = call_session(&other_session, "ket_status", json!({}));
+    assert_eq!(
+        status["activeSuperpositions"][0]["escalationReason"], "session_closed",
+        "{status}"
+    );
+}
+
+fn owned_collision(
+    policy: Value,
+) -> (
+    tempfile::TempDir,
+    KetWorkspaceServer,
+    [ActorKeyPair; 3],
+    Value,
+) {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(
+        root.path().join("pricing.ts"),
+        "export function calcTax(): number { return 0; }\n",
+    )
+    .unwrap();
+    let mut ws = KetWorkspaceServer::new(root.path(), None, McpProfile::Full).unwrap();
+    ws.set_webhook_auto_dispatch(false);
+    ws.set_superposition_policy(serde_json::from_value(policy).unwrap())
+        .unwrap();
+    ws.set_custom_verifier(Some(Arc::new(|graph, _| {
+        ket_lang::verify_ts_syntax_and_witnesses(graph, &[]).unwrap()
+    })));
+    let keys = ["alice", "bob", "resolver"].map(|id| ActorKeyPair::generate(id).unwrap());
+    for key in &keys {
+        ws.enroll_actor(key, ActorRole::Agent).unwrap();
+        ws.call_tool(
+            "ket_read",
+            &sign_read(key, json!({"symbol":"pricing::calcTax"})),
+        )
+        .unwrap();
+    }
+    let mut result = Value::Null;
+    for (i, key) in keys[..2].iter().enumerate() {
+        result = signed_land(
+            &mut ws,
+            json!({
+                "symbol":"pricing::calcTax", "goalId":format!("goal-{i}"),
+                "intent":format!("rate {i}"), "code":format!("export function calcTax(): number {{ return {}; }}",i+1),
+                "witnesses":[{"id":format!("w{i}"),"description":"rate","code":"true"}]
+            }),
+            key,
+        );
+    }
+    assert_eq!(result["status"], "superposition", "{result}");
+    assert_eq!(result["resolutionOwner"], "bob");
+    assert_eq!(
+        result["canSelfResolve"],
+        result["activeSuperpositions"][0]["canSelfResolve"]
+    );
+    (root, ws, keys, result["activeSuperpositions"][0].clone())
+}
+
+#[test]
+fn latest_owner_can_resolve_and_verifies_both_variants() {
+    let (_root, mut ws, [_, bob, _], sup) = owned_collision(json!({}));
+    assert_eq!(sup["ownerActorId"], "bob", "{sup}");
+    assert_eq!(sup["canSelfResolve"], true, "{sup}");
+    assert_eq!(sup["attemptCount"], 0);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let captured = seen.clone();
+    ws.set_custom_verifier(Some(Arc::new(move |graph, witnesses| {
+        *captured.lock().unwrap() = witnesses.iter().map(|w| w.id.clone()).collect();
+        ket_lang::verify_ts_syntax_and_witnesses(graph, &[]).unwrap()
+    })));
+    let result = signed_resolve(&mut ws, json!({"nodeId":sup["nodeId"],"take":2}), &bob).unwrap();
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(result["resolverActorId"], "bob");
+    assert_eq!(result["ownerActorId"], "bob");
+    assert_eq!(result["witnessIds"], json!(["w0", "w1"]));
+    assert_eq!(result["supersedes"].as_array().unwrap().len(), 2);
+    let mut ids = seen.lock().unwrap().clone();
+    ids.sort();
+    assert_eq!(ids, ["w0", "w1"]);
+}
+
+#[test]
+fn independent_policy_denies_both_authors_and_survives_reopen() {
+    for policy in [
+        json!({"independentResolverModules":["pricing"]}),
+        json!({"independentResolverTracks":["*"]}),
+    ] {
+        let (root, ws, [alice, bob, resolver], sup) = owned_collision(policy);
+        assert_eq!(sup["canSelfResolve"], false, "{sup}");
+        assert_eq!(sup["escalationReason"], "independent_resolver");
+        drop(ws);
+        let mut ws = KetWorkspaceServer::new(root.path(), None, McpProfile::Full).unwrap();
+        ws.set_custom_verifier(Some(Arc::new(|graph, _| {
+            ket_lang::verify_ts_syntax_and_witnesses(graph, &[]).unwrap()
+        })));
+        for name in ["ket_status", "ket_explore"] {
+            let status = ws.call_tool(name, &json!({})).unwrap();
+            assert_eq!(
+                status["activeSuperpositions"][0]["createdAt"], sup["createdAt"],
+                "{status}"
+            );
+        }
+        let args = json!({"nodeId":sup["nodeId"],"take":1});
+        for actor in [&alice, &bob] {
+            let denial = signed_resolve(&mut ws, args.clone(), actor).unwrap();
+            assert_eq!(denial["status"], "security_rejected", "{denial}");
+            assert!(denial.to_string().contains("independent_resolver_required"));
+        }
+        let result = signed_resolve(&mut ws, args, &resolver).unwrap();
+        assert_eq!(result["ok"], true, "{result}");
+    }
+}
+
+#[test]
+fn failed_owner_verification_triggers_retry_cap() {
+    let (_root, mut ws, [_, bob, _], sup) = owned_collision(json!({"maxFailedAttempts":1}));
+    ws.set_custom_verifier(Some(Arc::new(|graph, _| {
+        let mut result = ket_lang::verify_ts_syntax_and_witnesses(graph, &[]).unwrap();
+        result.ok = false;
+        result.type_errors.push("failed resolution".to_string());
+        result
+    })));
+    let args = json!({"nodeId":sup["nodeId"],"take":2});
+    let failed = signed_resolve(&mut ws, args.clone(), &bob).unwrap();
+    assert_eq!(failed["attemptCount"], 1, "{failed}");
+    assert_eq!(failed["escalationReason"], "retry_limit");
+    let denied = signed_resolve(&mut ws, args, &bob).unwrap();
+    assert_eq!(denied["status"], "security_rejected");
+}
+
+#[test]
+fn idle_daemon_escalates_once_to_event_stream_and_resolver_outbox() {
+    use std::io::{BufRead, BufReader};
+    let (_root, ws, [_, bob, resolver], sup) = owned_collision(
+        json!({"escalationTimeoutSecs":2,"webhookUrls":["https://resolver.invalid/receive"]}),
+    );
+    assert_eq!(sup["escalated"], false);
+    let shared = Arc::new(Mutex::new(ws));
+    let daemon = KetHttpDaemon::start(shared.clone(), 0).unwrap();
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .timeout_global(Some(Duration::from_secs(10)))
+        .build()
+        .into();
+    let response = client
+        .get(format!("{}/events", daemon.addr))
+        .header("Authorization", format!("Bearer {}", daemon.token()))
+        .call()
+        .unwrap();
+    let mut reader = BufReader::new(response.into_body().into_reader());
+    let bundle = loop {
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).unwrap() > 0);
+        if let Some(data) = line.strip_prefix("data:") {
+            let event: Value = serde_json::from_str(data.trim()).unwrap();
+            if event["type"] == "superposition_escalated" {
+                break event["payload"].clone();
+            }
+        }
+    };
+    assert_eq!(bundle["escalationReason"], "timeout", "{bundle}");
+    assert_eq!(bundle["base"], sup["base"]);
+    for i in 0..2 {
+        let variant = &bundle["variants"][i];
+        assert_eq!(variant["goalId"], format!("goal-{i}"));
+        assert_eq!(variant["intent"], format!("rate {i}"));
+        assert_eq!(variant["witnessIds"], json!([format!("w{i}")]));
+        assert!(variant["story"][0]["summary"].is_string());
+        assert!(variant["code"].as_str().unwrap().contains("calcTax"));
+    }
+    let mut ws = shared.lock().unwrap();
+    ws.refresh_superpositions().unwrap();
+    let outbox = ws.webhook_outbox().unwrap();
+    assert_eq!(outbox.entries.len(), 1);
+    assert_eq!(outbox.entries[0].event_kind, "superposition_escalated");
+    let args = json!({"nodeId":sup["nodeId"],"take":2});
+    assert_eq!(
+        signed_resolve(&mut ws, args.clone(), &bob).unwrap()["status"],
+        "security_rejected"
+    );
+    assert_eq!(
+        signed_resolve(&mut ws, args, &resolver).unwrap()["ok"],
+        true
+    );
+}
+
+#[test]
+fn stale_signature_cannot_bypass_policy_and_pileup_requires_an_outsider() {
+    let (_root, mut ws, [alice, bob, third], sup) = owned_collision(json!({}));
+    let mut args = json!({"nodeId":sup["nodeId"],"take":2,"actorId":"bob","prepareOnly":true});
+    let prepared = ws.call_tool("ket_resolve", &args).unwrap();
+    let mut patch: CausalPatch = serde_json::from_value(prepared["unsignedPatch"].clone()).unwrap();
+    args["prepareOnly"] = json!(false);
+    args["clientSignature"] = json!(sign_patch(&mut patch, &bob).unwrap());
+    let land = signed_land(
+        &mut ws,
+        json!({
+            "symbol":"pricing::calcTax", "baseFrontier":"F0", "intent":"third",
+            "code":"export function calcTax(): number { return 3; }"
+        }),
+        &third,
+    );
+    assert_eq!(land["canSelfResolve"], false, "{land}");
+    let active = &land["activeSuperpositions"][0];
+    assert_eq!(active["variantCount"], 3, "{land}");
+    assert_eq!(active["escalationReason"], "pileup");
+    assert_eq!(active["createdAt"], sup["createdAt"]);
+    let denied = ws.call_tool("ket_resolve_superposition", &args).unwrap();
+    assert_eq!(
+        denied["reason"], "independent_resolver_required",
+        "{denied}"
+    );
+    for key in [&alice, &bob, &third] {
+        let result =
+            signed_resolve(&mut ws, json!({"nodeId":sup["nodeId"],"take":1}), key).unwrap();
+        assert_eq!(result["status"], "security_rejected", "{result}");
+    }
+}
+
+#[test]
+fn losing_read_scope_escalates_without_disclosing_the_conflict() {
+    let (_root, mut ws, [_, bob, _], sup) = owned_collision(json!({}));
+    ws.policies.get_mut("bob").unwrap().allowed_read_modules = vec!["unrelated".to_string()];
+    let status = ws
+        .call_tool("ket_status", &json!({"actorId":"bob"}))
+        .unwrap();
+    assert_eq!(status["activeSuperpositions"], json!([]));
+    let state = ws.call_tool("ket_status", &json!({})).unwrap();
+    assert_eq!(
+        state["activeSuperpositions"][0]["escalationReason"],
+        "capability"
+    );
+    let result = signed_resolve(&mut ws, json!({"nodeId":sup["nodeId"],"take":1}), &bob).unwrap();
+    assert_eq!(result["status"], "security_rejected");
 }

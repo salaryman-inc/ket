@@ -182,6 +182,7 @@ pub(super) struct Snapshot {
     frontier_snapshots: BTreeMap<FrontierId, SemanticGraph>,
     frontier_tips: BTreeMap<FrontierId, Vec<PatchId>>,
     pub(super) active_superpositions: Vec<SuperpositionNode>,
+    escalations: Vec<Value>,
     node_provenance: BTreeMap<NodeId, NodeChangeProvenance>,
     pub(super) revision: String,
 }
@@ -317,7 +318,7 @@ fn build_ui_state(
                     })
                 })
                 .collect();
-            json!({
+            let mut item = json!({
                 "nodeId": sup.node_id,
                 "symbol": format!("{}::{}", sup.base.module, sup.base.name),
                 "module": sup.base.module,
@@ -330,7 +331,9 @@ fn build_ui_state(
                 "baseCode": base_code,
                 "baseEdges": sup.base.edges,
                 "variants": variants,
-            })
+            });
+            crate::workspace::add_ownership(&mut item, sup);
+            item
         })
         .collect();
 
@@ -508,6 +511,13 @@ impl Snapshot {
             frontier_snapshots,
             frontier_tips: ws.repo.frontier_tips.clone(),
             active_superpositions: ws.repo.active_superpositions.clone(),
+            escalations: ws
+                .repo
+                .active_superpositions
+                .iter()
+                .filter(|s| s.resolution.as_ref().is_some_and(|r| r.escalated))
+                .filter_map(|s| ws.escalation_bundle(s))
+                .collect(),
             node_provenance,
             revision: ws.revision_id()?,
         })
@@ -523,6 +533,29 @@ impl Snapshot {
                     (Some(actor.clone()), goal.clone())
                 })
         };
+        for bundle in &self.escalations {
+            if !previous.escalations.iter().any(|old| {
+                old["nodeId"] == bundle["nodeId"]
+                    && old["createdAt"] == bundle["createdAt"]
+                    && old["variants"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|v| &v["patchId"])
+                        .eq(bundle["variants"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .map(|v| &v["patchId"]))
+            }) {
+                events.publish(
+                    event_types::SUPERPOSITION_ESCALATED,
+                    bundle["ownerActorId"].as_str().map(String::from),
+                    None,
+                    bundle.clone(),
+                );
+            }
+        }
         if self.frontier != previous.frontier {
             events.publish(
                 event_types::FRONTIER_ADVANCED,
@@ -535,7 +568,7 @@ impl Snapshot {
                 }),
             );
         }
-        if self.status["activeSuperpositions"] != previous.status["activeSuperpositions"]
+        if self.active_superpositions != previous.active_superpositions
             || self.status["activeCausalConflicts"] != previous.status["activeCausalConflicts"]
         {
             let prev_sup = previous.status["activeSuperpositions"]
@@ -961,6 +994,7 @@ impl Dispatcher {
     /// Refresh snapshot if another process committed externally and retry due webhook outbox items.
     pub(super) async fn poll_external_refresh(self: &Arc<Self>) -> Result<(), String> {
         self.write(|ws| {
+            ws.refresh_superpositions()?;
             ws.spawn_due_webhook_flush();
             Ok(())
         })

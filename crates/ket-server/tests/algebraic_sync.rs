@@ -4,6 +4,7 @@
 use ket_core::GraphOp;
 use ket_crypto::{sign_patch, ActorKeyPair, CapabilityPolicy, OrgCapabilityPolicy};
 use ket_daemon::remote::{self, RemoteAuth};
+use ket_daemon::workspace::ActorRole;
 use ket_daemon::{init_ket_workspace_in, KetWorkspaceServer, McpProfile};
 use ket_server::{KetServerConfig, KetServerHandle};
 use serde_json::{json, Value};
@@ -201,13 +202,16 @@ fn colliding_offline_edits_materialize_superposition_and_push_after_resolve() {
     let (_dir_a, mut ws_a, key_a) = make_ts_ws("alice");
     let (_dir_b, mut ws_b, key_b) = make_ts_ws("bob");
 
-    ws_a.keys.register_public_key(&key_b.actor_id, &key_b.public_key_b64);
+    let resolver = ActorKeyPair::generate("resolver").unwrap();
+    ws_a.enroll_actor(&resolver, ActorRole::Agent).unwrap();
+    ws_a.enroll_actor(&key_b, ActorRole::Agent).unwrap();
+    ws_b.keys.register_public_key(&resolver.actor_id, &resolver.public_key_b64);
     ws_b.keys.register_public_key(&key_a.actor_id, &key_a.public_key_b64);
     ws_a.persist_all().unwrap();
     ws_b.persist_all().unwrap();
 
     let (_srv_dir, mut server, repo_url, tokens) =
-        setup_server_and_repo("adm-172-collide", "acme", "billing", &[&key_a, &key_b]);
+        setup_server_and_repo("adm-172-collide", "acme", "billing", &[&key_a, &key_b, &resolver]);
     let auth_a = RemoteAuth::bearer(&tokens[0]);
     let auth_b = RemoteAuth::bearer(&tokens[1]);
 
@@ -225,32 +229,26 @@ fn colliding_offline_edits_materialize_superposition_and_push_after_resolve() {
     assert_eq!(sup.node_id, "fn_lib_tax");
     assert_eq!(sup.variants.len(), 2);
 
-    let prep = ws_a
-        .call_tool(
-            "ket_resolve_superposition",
-            &json!({
-                "actorId": "alice",
-                "nodeId": "fn_lib_tax",
-                "code": "export function tax(): number { return 18; }",
-                "prepareOnly": true,
-            }),
-        )
-        .unwrap();
+    let mut args = json!({
+        "nodeId": "fn_lib_tax",
+        "code": "export function tax(): number { return 18; }",
+        "prepareOnly": true,
+    });
+    for author in [&key_a, &key_b] {
+        args["actorId"] = json!(author.actor_id);
+        let denied = ws_a.call_tool("ket_resolve_superposition", &args).unwrap();
+        assert_eq!(denied["reason"], "independent_resolver_required", "{denied}");
+        assert!(denied.get("unsignedPatch").is_none());
+    }
+    args["actorId"] = json!(resolver.actor_id);
+    let prep = ws_a.call_tool("ket_resolve_superposition", &args).unwrap();
+    assert!(prep["unsignedPatch"].is_object(), "{prep}");
     let mut synth: ket_core::CausalPatch =
         serde_json::from_value(prep["unsignedPatch"].clone()).unwrap();
-    sign_patch(&mut synth, &key_a).unwrap();
-    let res = ws_a
-        .call_tool(
-            "ket_resolve_superposition",
-            &json!({
-                "actorId": "alice",
-                "nodeId": "fn_lib_tax",
-                "code": "export function tax(): number { return 18; }",
-                "prepareOnly": false,
-                "clientSignature": synth.signature.clone().unwrap(),
-            }),
-        )
-        .unwrap();
+    sign_patch(&mut synth, &resolver).unwrap();
+    args["prepareOnly"] = json!(false);
+    args["clientSignature"] = json!(synth.signature.unwrap());
+    let res = ws_a.call_tool("ket_resolve_superposition", &args).unwrap();
     assert_eq!(res["ok"].as_bool(), Some(true), "resolve failed: {res}");
     assert!(ws_a.repo.active_superpositions.is_empty());
 

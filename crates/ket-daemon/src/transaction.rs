@@ -505,6 +505,7 @@ mod tests {
         let mut policies = BTreeMap::new();
         policies.insert("alice".to_string(), CapabilityPolicy::default());
         let cfg = PersistedKetConfig {
+            superposition: crate::workspace::SuperpositionPolicy::default(),
             version: 1,
             domain: "ket.local".to_string(),
             policies,
