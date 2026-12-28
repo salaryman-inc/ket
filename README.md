@@ -233,6 +233,36 @@ For Jest use `"jest": ["node", "node_modules/jest/bin/jest.js", "--runInBand", "
 - With probes configured, Loop 1 returns `tentative`. A worker processes the signed log in order outside the workspace lock. Exit zero settles the patch after all probes pass. A nonzero exit excises the failing patch, replays surviving changes, and excises later tentative changes only if they cannot be replayed. The signed audit log stays intact. A missing executable or timeout leaves the patch tentative for retry on the next trusted open.
 - Inspect `finality` in `ket_status` / `ket_explore` or read `finality.*` SSE events with `patchId`, `state` and `reason`. Rollback updates the stored frontier and Track patch lists. Run `ket sync` to update working files while preserving local edits. Without probes, successful Loop 1 verification settles immediately.
 
+### Local dependency updates
+
+Ket assumes the host environment matches the workspace's initial Frontier. It fingerprints tracked manifest paths and contents with SHA-384, separately for each ecosystem. Unchanged inputs and previously installed fingerprints run **zero installer commands**. A new fingerprint stops verification with `deps_changed` by default. Related clean Lens edits land together so a manifest and its lockfile reach the installer in one candidate.
+
+Run `ket deps status` to compare the working copy (`working`) with the current Frontier (`frontier`). The JSON includes `status`, `missing`, `frontierSynced` and `lastSynced`. Ket does not audit the initial host packages. To set up a fresh machine or rebuild a cache, configure the applicable commands in `.ket/config.json`.
+
+```json
+{
+  "deps": {
+    "commands": {
+      "npm": ["npm", "ci", "--ignore-scripts"],
+      "cargo": ["cargo", "fetch", "--locked"],
+      "python": ["uv", "sync", "--frozen", "--no-install-project"]
+    },
+    "autoUpdateOnCheck": false,
+    "timeoutSeconds": 180
+  }
+}
+```
+
+- `npm` covers `package.json`, `package-lock.json`, `npm-shrinkwrap.json`, `pnpm-lock.yaml`, `yarn.lock`, `bun.lock` and `bun.lockb`. Use your package manager's argv under this key.
+- `cargo` covers `Cargo.toml` and `Cargo.lock`. The installer sees empty Rust target files for Cargo discovery. A standalone package receives a staged workspace boundary to prevent ancestor lookup.
+- `python` covers `pyproject.toml`, `uv.lock`, `poetry.lock` and `requirements*.txt`.
+
+Review the command and all candidate manifests before enabling `KET_TRUST_PROJECT_RUNNERS=1` in the CLI or daemon process. The actor needs `allowNewNetworkEffect` under the effective capability policy, including any certificate restrictions. Run `ket deps sync` for pending working-copy changes or `ket deps sync --frontier` for the committed version. Sync installs missing ecosystems, or refreshes configured ones if everything already matches. Set `autoUpdateOnCheck` to true to let authorized checks and landings perform missing installs.
+
+Each command runs once at a private staging root with the ecosystem's manifests and lockfiles at their tracked paths. Nested workspaces need a root command that handles their layout. Package scripts that require application sources or private host credentials may fail. Only the installer sandbox receives network access. It fails closed without OS isolation and has a 1–3600 second timeout (default 180). Successful installs under `.ket/deps/` provide `node_modules`, a private Cargo home or `.venv` to offline verification. Ket atomically publishes `.ket/deps-state.json` after success and retains older environments for concurrent checks. Host dependency directories stay untouched.
+
+Daemon `ket_check` requests that start an installer need proof of the actor's identity. Use `ket_daemon::sign_rpc_action` with action `ket_check_deps`, the workspace ID, current Frontier, actor key, original check arguments including `actorId`, a fresh nonce and Unix timestamp in seconds. Add the resulting `depsSignature`, `nonce` and `timestamp` to those arguments. Signed landings use their existing patch authorization.
+
 ### Workspace durability
 
 CLI and daemon operations share an advisory lock at `.ket/lock`. The lock is held through verification and publication and released between requests. A busy workspace reports a timeout after 30 seconds. Retry the command after the current writer finishes. Leave the lock file in place, even after a crash. The operating system releases the lock when a process exits.

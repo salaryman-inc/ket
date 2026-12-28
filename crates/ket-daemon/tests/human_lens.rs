@@ -100,14 +100,14 @@ fn sequential_lands_refresh_manifest_and_diff_only_new_edits_after_restart() {
 
 #[test]
 fn assets_round_trip_through_two_lenses_including_binary_and_tombstones() {
-    let (root, mut ws, local) = setup(&[("package.json", "{}"), ("a.css", "body {}")]);
+    let (root, mut ws, local) = setup(&[("metadata.json", "{}"), ("a.css", "body {}")]);
     let peer = open(&ws);
     let assets: &[(&str, &[u8])] = &[
-        ("package.json", b"{\"name\":\"@{example}\"}\r\n"),
+        ("metadata.json", b"{\"name\":\"@{example}\"}\r\n"),
         ("a.css", b"body { color: cyan; }\n"),
         ("tsconfig.json", b"{ }"),
         ("page.mdx", b"# Hi\n\n@@{x}\n"),
-        ("Cargo.toml", b"[package]\n"),
+        ("settings.toml", b"[package]\n"),
         ("image.png", &[137, 80, 78, 71, 0, 254, 255]),
     ];
     for (rel, bytes) in assets {
@@ -156,9 +156,9 @@ fn assets_round_trip_through_two_lenses_including_binary_and_tombstones() {
         .all(|n| n.kind != NodeKind::Asset));
     assert_eq!(sync(&ws, &peer).1, ["page.mdx"]);
     assert_eq!(fs::read(peer.path().join("page.mdx")).unwrap(), b"wip");
-    assert!(!peer.path().join("package.json").exists());
-    fs::write(local.path().join("package.json"), "{}").unwrap();
-    assert_eq!(land(&mut ws, &local), ["package.json"]);
+    assert!(!peer.path().join("metadata.json").exists());
+    fs::write(local.path().join("metadata.json"), "{}").unwrap();
+    assert_eq!(land(&mut ws, &local), ["metadata.json"]);
     assert!(land(&mut ws, &local).is_empty());
 }
 

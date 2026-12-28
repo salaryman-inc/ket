@@ -847,6 +847,7 @@ pub struct SemanticGraph {
     by_assumed_resource: PersistentMap<PersistentNodeSet>,
     nodes_with_assumptions: PersistentNodeSet,
     tombstones: PersistentMap<bool>,
+    dependency_roots: BTreeMap<String, Arc<std::path::Path>>,
     project_root: Option<Arc<std::path::Path>>,
     store_root: Option<Arc<std::path::Path>>,
 }
@@ -886,6 +887,17 @@ impl SemanticGraph {
     pub fn with_project_root(mut self, root: &std::path::Path) -> Self {
         self.project_root = Some(Arc::from(root));
         self
+    }
+
+    /// Local verification inputs, excluded from graph identity and persistence.
+    pub fn with_dependency_root(mut self, ecosystem: &str, root: &std::path::Path) -> Self {
+        self.dependency_roots
+            .insert(ecosystem.into(), Arc::from(root));
+        self
+    }
+
+    pub fn dependency_root(&self, ecosystem: &str) -> Option<&std::path::Path> {
+        self.dependency_roots.get(ecosystem).map(AsRef::as_ref)
     }
 
     pub fn project_root(&self) -> Option<&std::path::Path> {
@@ -997,6 +1009,7 @@ impl SemanticGraph {
             by_assumed_resource,
             nodes_with_assumptions,
             tombstones: PersistentMap::new(),
+            dependency_roots: BTreeMap::new(),
             project_root: None,
             store_root: None,
         }

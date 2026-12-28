@@ -17,6 +17,28 @@ pub(crate) struct Workspace {
     pub(crate) linked_dep_paths: BTreeSet<PathBuf>,
 }
 
+fn overlay_roots(
+    graph: &SemanticGraph,
+    markers: &[&str],
+) -> Result<Option<(PathBuf, PathBuf)>, String> {
+    let key = if markers.contains(&"package.json") {
+        "npm"
+    } else if markers.contains(&"pyproject.toml") {
+        "python"
+    } else {
+        "cargo"
+    };
+    if let Some(root) = graph.dependency_root(key) {
+        return Ok(Some((root.to_owned(), root.to_owned())));
+    }
+    let Some(root) = graph.project_root() else {
+        return Ok(None);
+    };
+    let source = std::path::absolute(root).map_err(|e| e.to_string())?;
+    let project = resolve_project_dir(&source, markers);
+    Ok(Some((source, project)))
+}
+
 impl Workspace {
     pub(crate) fn new(graph: &SemanticGraph, markers: &[&str]) -> Result<Self, String> {
         let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
@@ -42,9 +64,7 @@ impl Workspace {
         let mut sources = root.to_owned();
         let mut original = None;
         let mut hasher = Sha256::new();
-        if let Some(source) = graph.project_root() {
-            let source = std::path::absolute(source).map_err(|e| e.to_string())?;
-            let project = resolve_project_dir(&source, markers);
+        if let Some((source, project)) = overlay_roots(graph, markers)? {
             let prefix = source.strip_prefix(&project).map_err(|e| e.to_string())?;
             sources = root.join(prefix);
             original = Some(project.clone());
@@ -71,9 +91,7 @@ impl Workspace {
         markers: &[&str],
     ) -> Result<String, String> {
         let mut hasher = Sha256::new();
-        if let Some(source) = graph.project_root() {
-            let source = std::path::absolute(source).map_err(|e| e.to_string())?;
-            let project = resolve_project_dir(&source, markers);
+        if let Some((source, project)) = overlay_roots(graph, markers)? {
             hasher.update(project.to_string_lossy().as_bytes());
             hasher.update([0]);
             hasher.update(source.to_string_lossy().as_bytes());

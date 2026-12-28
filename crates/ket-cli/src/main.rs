@@ -42,7 +42,103 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+enum DepsCommand {
+    /// Compare installed environments with the Frontier and working copy
+    Status,
+    /// Install working copy dependencies, or the committed Frontier with --frontier
+    Sync {
+        #[arg(long)]
+        frontier: bool,
+    },
+}
+
+#[derive(clap::Args)]
+struct DepsArgs {
+    #[command(subcommand)]
+    command: DepsCommand,
+    #[arg(long, global = true)]
+    src: Option<PathBuf>,
+    #[arg(long, global = true)]
+    store: Option<PathBuf>,
+}
+
+#[derive(clap::Args)]
+struct LandArgs {
+    work_dir: Option<PathBuf>,
+    #[arg(long)]
+    src: Option<PathBuf>,
+    #[arg(long)]
+    store: Option<PathBuf>,
+    #[arg(short = 'm', long, default_value = "Local lens edit")]
+    message: String,
+    #[arg(long)]
+    actor: Option<String>,
+    /// Optional narrative/story goal identifier (defaults to lens manifest goalId)
+    #[arg(long)]
+    goal: Option<String>,
+    /// Optional explicit ML-DSA-87 private key file (overrides lens manifest keyFile)
+    #[arg(long)]
+    key_file: Option<PathBuf>,
+    /// Optional explicit short-lived certificate file (overrides lens manifest certFile)
+    #[arg(long)]
+    cert_file: Option<PathBuf>,
+    /// Emit structured JSON output matching the typed land report
+    #[arg(long)]
+    json: bool,
+    /// Allow witnesses to execute without full OS-level isolation if host primitives are unavailable
+    #[arg(long)]
+    unsafe_unsandboxed_witnesses: bool,
+}
+
+#[derive(clap::Args)]
+struct SyncArgs {
+    /// Workspace source directory, or an HTTP(S) `ket-server` remote URL
+    src_dir: Option<PathBuf>,
+    work_dir: Option<PathBuf>,
+    #[arg(long)]
+    store: Option<PathBuf>,
+    /// Optional Ket remote directory or hosted HTTP(S) `ket-server` repo URL for pull -> reconcile -> push sync
+    #[arg(long)]
+    remote: Option<String>,
+    #[command(flatten)]
+    auth: bridge::RemoteAuthArgs,
+    /// Optional trusted peer ML-DSA-87 public key JSON file(s) for zero-trust remote sync
+    #[arg(long = "trusted-key")]
+    trusted_keys: Vec<PathBuf>,
+    /// Optional trusted CA ML-DSA-87 public key JSON file(s) for CA-chained cert verification
+    #[arg(long = "trusted-ca")]
+    trusted_cas: Vec<PathBuf>,
+    /// Maximum CAS retry attempts when racing concurrent remote pushes
+    #[arg(long, default_value_t = ket_daemon::remote::DEFAULT_SYNC_MAX_RETRIES)]
+    max_retries: usize,
+}
+
+#[derive(clap::Args)]
+struct CheckArgs {
+    #[arg(default_value = ".")]
+    dir: PathBuf,
+    #[arg(long)]
+    src: Option<PathBuf>,
+    #[arg(long)]
+    store: Option<PathBuf>,
+    /// Dry-solve local lens edits against the live Frontier (default inside an initialized lens)
+    #[arg(long, conflicts_with = "no_against_frontier")]
+    against_frontier: bool,
+    /// Skip live-Frontier conflict dry-solving and run local verification only
+    #[arg(long, conflicts_with = "against_frontier")]
+    no_against_frontier: bool,
+    /// Emit structured JSON output
+    #[arg(long)]
+    json: bool,
+    /// Allow witnesses to execute without full OS-level isolation if host primitives are unavailable
+    #[arg(long)]
+    unsafe_unsandboxed_witnesses: bool,
+}
+
+#[derive(Subcommand)]
 enum Commands {
+    /// Inspect or refresh local dependency environments
+    Deps(Box<DepsArgs>),
     #[command(flatten)]
     Bridge(Box<bridge::Commands>),
     #[command(flatten)]
@@ -83,79 +179,15 @@ enum Commands {
         store: Option<PathBuf>,
     },
     /// Land local IDE edits back into the Semantic Frontier
-    Land {
-        work_dir: Option<PathBuf>,
-        #[arg(long)]
-        src: Option<PathBuf>,
-        #[arg(long)]
-        store: Option<PathBuf>,
-        #[arg(short = 'm', long, default_value = "Local lens edit")]
-        message: String,
-        #[arg(long)]
-        actor: Option<String>,
-        /// Optional narrative/story goal identifier (defaults to lens manifest goalId)
-        #[arg(long)]
-        goal: Option<String>,
-        /// Optional explicit ML-DSA-87 private key file (overrides lens manifest keyFile)
-        #[arg(long)]
-        key_file: Option<PathBuf>,
-        /// Optional explicit short-lived certificate file (overrides lens manifest certFile)
-        #[arg(long)]
-        cert_file: Option<PathBuf>,
-        /// Emit structured JSON output matching the typed land report
-        #[arg(long)]
-        json: bool,
-        /// Allow witnesses to execute without full OS-level isolation if host primitives are unavailable
-        #[arg(long)]
-        unsafe_unsandboxed_witnesses: bool,
-    },
+    Land(Box<LandArgs>),
     /// Sync local IDE Lens with latest Frontier, or pull -> algebraically reconcile -> push with a Ket remote
-    Sync {
-        /// Workspace source directory, or an HTTP(S) `ket-server` remote URL
-        src_dir: Option<PathBuf>,
-        work_dir: Option<PathBuf>,
-        #[arg(long)]
-        store: Option<PathBuf>,
-        /// Optional Ket remote directory or hosted HTTP(S) `ket-server` repo URL for pull -> reconcile -> push sync
-        #[arg(long)]
-        remote: Option<String>,
-        #[command(flatten)]
-        auth: bridge::RemoteAuthArgs,
-        /// Optional trusted peer ML-DSA-87 public key JSON file(s) for zero-trust remote sync
-        #[arg(long = "trusted-key")]
-        trusted_keys: Vec<PathBuf>,
-        /// Optional trusted CA ML-DSA-87 public key JSON file(s) for CA-chained cert verification
-        #[arg(long = "trusted-ca")]
-        trusted_cas: Vec<PathBuf>,
-        /// Maximum CAS retry attempts when racing concurrent remote pushes
-        #[arg(long, default_value_t = ket_daemon::remote::DEFAULT_SYNC_MAX_RETRIES)]
-        max_retries: usize,
-    },
+    Sync(Box<SyncArgs>),
     /// Auto-detect languages (TS/TSX/Rust/Svelte/Python) and ingest into a `SemanticGraph`
     Ingest { dir: PathBuf },
     #[command(hide = true)]
     ProbeWorker { source: PathBuf, store: PathBuf },
     /// Typecheck the projected project and dry-solve local lens edits against the live Frontier
-    Check {
-        #[arg(default_value = ".")]
-        dir: PathBuf,
-        #[arg(long)]
-        src: Option<PathBuf>,
-        #[arg(long)]
-        store: Option<PathBuf>,
-        /// Dry-solve local lens edits against the live Frontier (default inside an initialized lens)
-        #[arg(long, conflicts_with = "no_against_frontier")]
-        against_frontier: bool,
-        /// Skip live-Frontier conflict dry-solving and run local verification only
-        #[arg(long, conflicts_with = "against_frontier")]
-        no_against_frontier: bool,
-        /// Emit structured JSON output
-        #[arg(long)]
-        json: bool,
-        /// Allow witnesses to execute without full OS-level isolation if host primitives are unavailable
-        #[arg(long)]
-        unsafe_unsandboxed_witnesses: bool,
-    },
+    Check(Box<CheckArgs>),
     /// Export unified `SemanticGraph` to disk
     Export { src_dir: PathBuf, out_dir: PathBuf },
     /// Export verified public-surface Frontier to a Git commit
@@ -438,18 +470,19 @@ fn run(cli: Cli) -> Result<(), String> {
                 manifest.base_frontier
             );
         }
-        Commands::Land {
-            work_dir,
-            src,
-            store,
-            message,
-            actor,
-            goal,
-            key_file,
-            cert_file,
-            json,
-            unsafe_unsandboxed_witnesses,
-        } => {
+        Commands::Land(args) => {
+            let LandArgs {
+                work_dir,
+                src,
+                store,
+                message,
+                actor,
+                goal,
+                key_file,
+                cert_file,
+                json,
+                unsafe_unsandboxed_witnesses,
+            } = *args;
             let land_result = (|| -> Result<ket_daemon::LensLandReport, String> {
                 let discovered = match work_dir.as_deref() {
                     Some(dir) => daily::discover_lens_from(dir)?,
@@ -558,16 +591,17 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
             }
         }
-        Commands::Sync {
-            src_dir,
-            work_dir,
-            store,
-            remote,
-            auth,
-            trusted_keys,
-            trusted_cas,
-            max_retries,
-        } => {
+        Commands::Sync(args) => {
+            let SyncArgs {
+                src_dir,
+                work_dir,
+                store,
+                remote,
+                auth,
+                trusted_keys,
+                trusted_cas,
+                max_retries,
+            } = *args;
             let positional_remote = if remote.is_none() {
                 src_dir
                     .as_ref()
@@ -702,15 +736,39 @@ fn run(cli: Cli) -> Result<(), String> {
                 );
             }
         }
-        Commands::Check {
-            dir,
-            src,
-            store,
-            against_frontier,
-            no_against_frontier,
-            json,
-            unsafe_unsandboxed_witnesses,
-        } => {
+        Commands::Deps(args) => {
+            let DepsArgs {
+                command,
+                src,
+                store,
+            } = *args;
+            let lens = daily::discover_lens_cwd()?;
+            let store = store.or_else(|| lens.as_ref()?.manifest.store_root.clone());
+            let root = src
+                .or_else(|| lens.as_ref()?.manifest.source_dir.clone())
+                .or_else(|| store.clone())
+                .or_else(|| find_ket_workspace_root(Path::new(".")))
+                .ok_or("No Ket workspace found. Run ket init first.")?;
+            let dir = lens.map_or_else(|| root.clone(), |l| l.lens_root);
+            let mut ws = KetWorkspaceServer::new(root, store, McpProfile::Full)?;
+            let sync = matches!(command, DepsCommand::Sync { .. });
+            let frontier = matches!(command, DepsCommand::Sync { frontier: true });
+            let status = ws.with_snapshot(|ws| ws.dependencies(&dir, sync, frontier))?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&status).map_err(|e| e.to_string())?
+            );
+        }
+        Commands::Check(args) => {
+            let CheckArgs {
+                dir,
+                src,
+                store,
+                against_frontier,
+                no_against_frontier,
+                json,
+                unsafe_unsandboxed_witnesses,
+            } = *args;
             let allow_unsandboxed =
                 unsafe_unsandboxed_witnesses || unsafe_unsandboxed_env_enabled();
             let discovered_lens = daily::discover_lens_from(&dir)?;

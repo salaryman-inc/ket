@@ -1,5 +1,7 @@
 mod binding;
 mod check;
+mod deps;
+pub use deps::DependencyConfig;
 mod diagnostics;
 mod discovery;
 mod edit;
@@ -267,6 +269,8 @@ pub struct PersistedKetConfig {
     pub tracks: Option<TracksConfig>,
     #[serde(default)]
     pub tests: TestPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deps: Option<DependencyConfig>,
     #[serde(default)]
     pub access: AccessControl,
     #[serde(default)]
@@ -313,6 +317,8 @@ struct PersistedKetConfigWire {
     #[serde(default)]
     tests: TestPolicy,
     #[serde(default)]
+    deps: Option<DependencyConfig>,
+    #[serde(default)]
     access: AccessControl,
     #[serde(default)]
     trusted_ca_keys: BTreeMap<String, String>,
@@ -351,6 +357,7 @@ impl<'de> serde::Deserialize<'de> for PersistedKetConfig {
             webhook_urls: wire.webhook_urls,
             tracks: wire.tracks,
             tests: wire.tests,
+            deps: wire.deps,
             access: wire.access,
             trusted_ca_keys: wire.trusted_ca_keys,
             revoked_cert_ids: wire.revoked_cert_ids,
@@ -1152,6 +1159,7 @@ pub(crate) struct DetachedVerifier {
     custom: Option<VerifierHook>,
     custom_fp: String,
     tests: TestPolicy,
+    deps: deps::Dependencies,
     policies: BTreeMap<String, CapabilityPolicy>,
     pending_certs: BTreeMap<String, (ShortLivedCert, String)>,
     override_allow_network: Option<bool>,
@@ -1172,6 +1180,8 @@ impl DetachedVerifier {
             custom: self.custom.as_ref(),
             custom_fp: &self.custom_fp,
             tests: &self.tests,
+            deps: &self.deps,
+            local: None,
             policies: &self.policies,
             pending_certs: &self.pending_certs,
             override_allow_network: self.override_allow_network,
@@ -1230,10 +1240,21 @@ pub(crate) struct DetachedOnDemandCheckJob {
 
 impl DetachedCheckJob {
     pub(crate) fn execute(self) -> Value {
-        match self {
+        let mut out = match self {
             Self::Edit(job) => job.execute(),
             Self::OnDemand(job) => job.execute(),
+        };
+        if out["verification"]["typeErrors"]
+            .as_array()
+            .is_some_and(|errors| {
+                errors
+                    .iter()
+                    .any(|e| e.as_str().is_some_and(|s| s.starts_with("deps_changed:")))
+            })
+        {
+            out["status"] = json!("deps_changed");
         }
+        out
     }
 }
 
@@ -1392,6 +1413,8 @@ struct Checks<'a> {
     custom: Option<&'a VerifierHook>,
     custom_fp: &'a str,
     tests: &'a TestPolicy,
+    deps: &'a deps::Dependencies,
+    local: Option<(&'a KetWorkspaceServer, Option<&'a str>)>,
     policies: &'a BTreeMap<String, CapabilityPolicy>,
     pending_certs: &'a BTreeMap<String, (ShortLivedCert, String)>,
     override_allow_network: Option<bool>,
@@ -1466,7 +1489,34 @@ impl Checks<'_> {
         patches: &[CausalPatch],
         target_track: Option<&str>,
     ) -> VerificationResult {
-        let policy = self.sandbox_policy(graph, patches);
+        let mut policy = self.sandbox_policy(graph, patches);
+        let authorized = || {
+            if let Some((server, actor)) = self.local {
+                return server.local_deps_allowed(actor);
+            }
+            self.override_allow_network.unwrap_or_else(|| {
+                !patches.is_empty()
+                    && patches.iter().all(|patch| {
+                        self.deps
+                            .cert_grants
+                            .get(&patch.id)
+                            .copied()
+                            .unwrap_or_else(|| {
+                                self.policies
+                                    .get(&patch.author)
+                                    .is_some_and(|p| p.allow_new_network_effect)
+                            })
+                    })
+            })
+        };
+        let prepared = match self
+            .deps
+            .prepare(&repo.graph, graph, authorized, &mut policy)
+        {
+            Ok(candidate) => candidate,
+            Err(reason) => return deps::failure(reason),
+        };
+        let graph = &prepared;
         let base = match self.red_base(repo, patches, &policy) {
             Ok(graph) => graph,
             Err(reason) => {
@@ -1568,7 +1618,17 @@ impl Checks<'_> {
         target_track: Option<&str>,
     ) -> VerificationResult {
         let graph = &repo.graph;
-        let policy = self.sandbox_policy(graph, &[]);
+        let mut policy = self.sandbox_policy(graph, &[]);
+        let prepared = match self.deps.prepare(
+            graph,
+            graph,
+            || self.override_allow_network == Some(true),
+            &mut policy,
+        ) {
+            Ok(candidate) => candidate,
+            Err(reason) => return deps::failure(reason),
+        };
+        let graph = &prepared;
         let mut result = run_verifier_with_options(
             self.registry,
             self.warm,
@@ -1764,6 +1824,7 @@ pub struct KetWorkspaceServer {
     pub startup_timings: StartupTimings,
     pub finality: FinalityController,
     pub tests: TestPolicy,
+    deps: deps::Dependencies,
     pub migrations: BilingualMigrationTracker,
     pub external_plugins: Vec<ExternalLanguagePluginPin>,
     pub git_export_policy: GitExportPolicy,
@@ -2078,6 +2139,7 @@ impl KetWorkspaceServer {
             store_root,
             profile,
             registry,
+            deps: deps::Dependencies::new(&ket_dir, &genesis_graph),
             genesis_graph,
             repo,
             tracks,
@@ -2503,6 +2565,7 @@ impl KetWorkspaceServer {
             custom: self.custom_verifier.clone(),
             custom_fp: self.custom_verifier_fingerprint.clone(),
             tests: self.tests.clone(),
+            deps: self.deps_for_patches(&pending_certs),
             policies: self.policies.clone(),
             pending_certs,
             override_allow_network,
@@ -2577,6 +2640,7 @@ impl KetWorkspaceServer {
         }
         let bypass_cache = view.decrypted_confidential || !injected_secrets.is_empty();
         let mut verifier = self.detached_verifier("actor_verify", Some(policy.allow_new_network_effect), None);
+        verifier.deps.signed = false;
         verifier.bypass_cache = bypass_cache;
         verifier.injected_secrets = injected_secrets;
         verifier.redaction = self.redaction_snapshot();
@@ -2715,7 +2779,11 @@ impl KetWorkspaceServer {
         };
 
         let raw_superpositions = args["raw"].as_bool().unwrap_or(false);
-        let verifier = self.detached_verifier("repo", Some(false), None);
+        let allowed = actor_policy
+            .as_ref()
+            .is_some_and(|p| p.allow_new_network_effect);
+        let mut verifier = self.detached_verifier("repo", Some(allowed), None);
+        verifier.deps.signed = self.signed_dependency_check(&actor_id, args);
         Ok(PreparedCheck::NeedsVerification(Box::new(
             DetachedCheckJob::OnDemand(Box::new(DetachedOnDemandCheckJob {
                 verifier,
@@ -2937,11 +3005,12 @@ impl KetWorkspaceServer {
         let targeted_witnesses = self
             .repo
             .select_witnesses_for_patches(&dry_res.graph, std::slice::from_ref(&dry_patch));
-        let verifier = self.detached_verifier(
+        let mut verifier = self.detached_verifier(
             "repo",
             Some(policy.policy.allow_new_network_effect),
             None,
         );
+        verifier.deps.signed = self.signed_dependency_check(&actor_id, args);
         Ok(PreparedCheck::NeedsVerification(Box::new(
             DetachedCheckJob::Edit(Box::new(DetachedEditCheckJob {
                 verifier,
@@ -3477,18 +3546,28 @@ impl KetWorkspaceServer {
                 return Err(audit.errors.join(", "));
             }
         }
-        Ok(self.verify_graph(&candidate, &witnesses))
+        Ok(self.verify_with_options(&candidate, &witnesses, false, Some((self, None))))
     }
 
-    /// Typecheck and verify `dir` without writing chunks or cache entries into `.ket/`.
+    /// Check without publishing chunks or verification results. An opted-in sync may cache dependencies.
     pub fn check_dir_readonly(&self, dir: &Path) -> Result<VerificationResult, String> {
+        self.check_dir_for_actor(dir, None)
+    }
+
+    fn check_dir_for_actor(
+        &self,
+        dir: &Path,
+        actor: Option<&str>,
+    ) -> Result<VerificationResult, String> {
         let codecs = StorageCodecRegistry::default();
+        let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let chunks = ket_lang::ChunkStore::open(scratch.path())?;
         let project = self
             .registry
-            .ingest_polyglot_repo_with_store(dir, None, &codecs)?;
+            .ingest_polyglot_repo_with_store(dir, Some(&chunks), &codecs)?;
         let candidate = crate::git::align(&self.repo.graph, &project.graph, &BTreeSet::new())
             .with_project_root(dir)
-            .with_store_root(&self.store_root);
+            .with_store_root(scratch.path());
         let changed = self.repo.graph.diff_node_ids(&candidate);
         let witnesses: Vec<_> = self
             .repo
@@ -3503,28 +3582,20 @@ impl KetWorkspaceServer {
                 return Err(audit.errors.join(", "));
             }
         }
-        let redaction = self.redaction_snapshot();
-        Ok(Checks {
-            registry: &self.registry,
-            warm: &self.warm_verifiers,
-            cache: &self.verification_cache,
-            verified_clean_roots: &self.verified_clean_roots,
-            scope: "repo",
-            custom: self.custom_verifier.as_ref(),
-            custom_fp: &self.custom_verifier_fingerprint,
-            tests: &self.tests,
-            policies: &self.policies,
-            pending_certs: &self.pending_certs,
-            override_allow_network: None,
-            unsafe_unsandboxed: self.unsafe_unsandboxed_witnesses,
-            bypass_cache: true,
-            injected_secrets: None,
-            redaction: Some(&redaction),
-        }
-        .verify(&self.repo, &candidate, &witnesses, &[]))
+        Ok(self.verify_with_options(&candidate, &witnesses, true, Some((self, actor))))
     }
 
     pub fn verify_graph(&self, graph: &SemanticGraph, witnesses: &[Witness]) -> VerificationResult {
+        self.verify_with_options(graph, witnesses, false, None)
+    }
+
+    fn verify_with_options(
+        &self,
+        graph: &SemanticGraph,
+        witnesses: &[Witness],
+        bypass_cache: bool,
+        local: Option<(&Self, Option<&str>)>,
+    ) -> VerificationResult {
         let redaction = self.redaction_snapshot();
         Checks {
             registry: &self.registry,
@@ -3535,11 +3606,13 @@ impl KetWorkspaceServer {
             custom: self.custom_verifier.as_ref(),
             custom_fp: &self.custom_verifier_fingerprint,
             tests: &self.tests,
+            deps: &self.deps,
+            local,
             policies: &self.policies,
             pending_certs: &self.pending_certs,
             override_allow_network: None,
             unsafe_unsandboxed: self.unsafe_unsandboxed_witnesses,
-            bypass_cache: false,
+            bypass_cache,
             injected_secrets: None,
             redaction: Some(&redaction),
         }
@@ -3832,6 +3905,8 @@ impl KetWorkspaceServer {
             custom: self.custom_verifier.as_ref(),
             custom_fp: &self.custom_verifier_fingerprint,
             tests: &self.tests,
+            deps: &self.deps_for_patches(&self.pending_certs),
+            local: None,
             policies: &self.policies,
             pending_certs: &self.pending_certs,
             override_allow_network: None,
@@ -5351,6 +5426,7 @@ impl KetWorkspaceServer {
             webhook_urls: webhook_urls.clone(),
             tracks: self.tracks_config.clone(),
             tests: self.tests.clone(),
+            deps: self.deps.config.clone(),
             key_id: self.key_id.clone(),
             policy_model_version: 1,
             external_plugins: self.external_plugins.clone(),
@@ -5723,6 +5799,7 @@ impl KetWorkspaceServer {
         }
         self.tracks_config = cfg.tracks;
         self.tests = cfg.tests;
+        self.deps.config = cfg.deps;
         self.external_plugins = cfg.external_plugins;
         self.git_export_policy = cfg.git_export;
         Ok(())
@@ -10079,6 +10156,7 @@ pub fn init_ket_workspace_with_options(
         webhook_urls: vec![],
         tracks: Some(resolved_tracks),
         tests: TestPolicy::default(),
+        deps: None,
         key_id,
         policy_model_version: 1,
         external_plugins: vec![],
