@@ -19,8 +19,8 @@ use ket_core::{
 };
 use ket_crypto::{canonical_read_payload, patch_digest_sha512, sign_patch, ActorKeyPair, ShortLivedCert};
 use ket_lang::surgical::{
-    compile_change_specs, parse_change_specs, resolve_file_nodes, resolve_symbol_alias,
-    ChangeTarget, EditPayload,
+    compile_change_specs, parse_change_specs, parse_resolve_payload, resolve_file_nodes,
+    resolve_symbol_alias, synthesize_resolve_code, ChangeTarget, EditPayload,
 };
 use ket_lang::{create_default_language_registry, LanguageBindRequest};
 use renewal::{signal_stop, CredentialManager};
@@ -79,7 +79,7 @@ fn rewrite_proxy_tool(tool: &mut Value) {
             tool["description"] = json!("Land a verified semantic edit using code, surgical edits, or unified patch (targeting symbol, nodeId, file, or module) or an atomic multi-symbol/multi-file changes batch (with optional intent and goalId); signing is handled automatically.");
         }
         Some("ket_resolve" | "ket_resolve_superposition") => {
-            tool["description"] = json!("Resolve an active A ⊕ B superposition with unified code and a nodeId or symbol (with optional rationale); signing is handled automatically.");
+            tool["description"] = json!("Resolve an active A ⊕ B superposition by accepting a variant (take: 1 | 2), surgically editing a variant (baseVariant + edits), or supplying unified code with a nodeId or symbol (with optional rationale); signing is handled automatically.");
         }
         _ => {}
     }
@@ -683,16 +683,6 @@ impl AgentSigner {
             {
                 return Err("Unexpected target node or language".into());
             }
-            let bound = registry.get_adapter(lang)?.bind_edit(
-                &working.graph,
-                &LanguageBindRequest {
-                    module: module.to_owned(),
-                    code: args["code"].as_str().ok_or("Missing code")?.to_owned(),
-                    target_node_id: Some(node.id.clone()),
-                    behavior_tags: vec![],
-                },
-            )?;
-            expected.assumes = bound.assumes;
             let sup: SuperpositionNode = serde_json::from_value(prepared["superposition"].take())
                 .map_err(|e| e.to_string())?;
             if sup.node_id != node.id
@@ -702,6 +692,27 @@ impl AgentSigner {
             {
                 return Err("Unexpected resolution target".into());
             }
+            let sup_matches_frontier_node = (sup.base.body == node.body
+                && sup.base.contract == node.contract)
+                || sup
+                    .variants
+                    .iter()
+                    .any(|v| v.body == node.body && v.contract == node.contract);
+            if !sup_matches_frontier_node {
+                return Err("Superposition does not match target node in binding context".into());
+            }
+            let resolve_payload = parse_resolve_payload(args, "ket_resolve")?;
+            let resolved_code = synthesize_resolve_code(&resolve_payload, &sup, &working.graph)?;
+            let bound = registry.get_adapter(lang)?.bind_edit(
+                &working.graph,
+                &LanguageBindRequest {
+                    module: module.to_owned(),
+                    code: resolved_code,
+                    target_node_id: Some(node.id.clone()),
+                    behavior_tags: vec![],
+                },
+            )?;
+            expected.assumes = bound.assumes;
             let (
                 unified_body,
                 unified_edges,

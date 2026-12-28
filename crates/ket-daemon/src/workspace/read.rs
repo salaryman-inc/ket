@@ -2,9 +2,12 @@ use super::discovery::{
     collect_direct_callees, collect_direct_callers, effective_file_path, normalize_rel_path,
     ReferenceLink,
 };
+use super::superposition::{
+    format_superpositions_for_mcp, render_superposition, serialize_raw_superpositions,
+};
 use ket_core::{
-    extract_contract_refs, CausalConflict, FrontierId, NodeId, NodeKind, SemanticGraph,
-    SemanticNode, SuperpositionNode,
+    extract_contract_refs, CausalConflict, FinalityController, FrontierId, NodeId, NodeKind,
+    SemanticGraph, SemanticNode, SuperpositionNode,
 };
 use ket_crypto::{canonical_read_payload, ActorKeyPair, CapabilityPolicy, CertDecision};
 use serde_json::{json, Value};
@@ -33,6 +36,7 @@ pub(crate) struct ReadContextData {
     pub(crate) active_superpositions: Vec<SuperpositionNode>,
     pub(crate) active_causal_conflicts: Vec<CausalConflict>,
     pub(crate) witnesses: Vec<WitnessSummary>,
+    pub(crate) finality: FinalityController,
 }
 
 #[derive(Debug, Clone)]
@@ -226,9 +230,17 @@ pub(crate) fn filter_status_payload_for_policy(
             match classify_node_read_access(node, Some(policy)) {
                 NodeReadAccess::Denied => false,
                 NodeReadAccess::ContractStub | NodeReadAccess::RedactedSecret => {
+                    if sup.get("base").is_some_and(Value::is_string) {
+                        sup["base"] = json!("<REDACTED>");
+                    }
                     if let Some(variants) = sup.get_mut("variants").and_then(Value::as_array_mut) {
                         for v in variants {
-                            v["body"] = json!("<REDACTED>");
+                            if v.get("code").is_some() {
+                                v["code"] = json!("<REDACTED>");
+                            }
+                            if v.get("body").is_some() {
+                                v["body"] = json!("<REDACTED>");
+                            }
                         }
                     }
                     true
@@ -271,6 +283,27 @@ pub(crate) fn filter_status_payload_for_policy(
                 if arr.len() != before {
                     filtered = true;
                 }
+            }
+        }
+    }
+
+    for key in ["registeredWitnesses", "testWitnesses"] {
+        if let Some(arr) = out.get_mut(key).and_then(Value::as_array_mut) {
+            let before = arr.len();
+            arr.retain(|w| {
+                let targets = w["targetNodes"].as_array();
+                targets.is_none_or(|ts| {
+                    !ts.iter().any(|tid| {
+                        tid.as_str().is_some_and(|nid| {
+                            graph.get_node(nid).is_some_and(|n| {
+                                classify_node_read_access(n, Some(policy)) == NodeReadAccess::Denied
+                            })
+                        })
+                    })
+                })
+            });
+            if arr.len() != before {
+                filtered = true;
             }
         }
     }
@@ -625,6 +658,7 @@ impl ReadTracking {
         };
 
         let include_context = args["includeContext"].as_bool().unwrap_or(true);
+        let raw_superpositions = args["raw"].as_bool().unwrap_or(false);
 
         let mut out = json!({
             "ok": true,
@@ -659,8 +693,14 @@ impl ReadTracking {
         }
 
         if include_context {
-            let (has_sup, ctx_json) =
-                build_symbol_context(graph, node, access, policy_opt, context_data);
+            let (has_sup, ctx_json) = build_symbol_context(
+                graph,
+                node,
+                access,
+                policy_opt,
+                context_data,
+                raw_superpositions,
+            );
             out["hasActiveSuperposition"] = json!(has_sup);
             out["context"] = ctx_json;
         }
@@ -840,6 +880,27 @@ impl ReadTracking {
         if any_redacted {
             out["redacted"] = json!(true);
         }
+        if any_superposition {
+            let ordered_ids: BTreeSet<&str> = ordered.iter().map(|n| n.id.as_str()).collect();
+            let matching_sups: Vec<SuperpositionNode> = context_data
+                .active_superpositions
+                .iter()
+                .filter(|s| ordered_ids.contains(s.node_id.as_str()))
+                .cloned()
+                .collect();
+            let raw_superpositions = args["raw"].as_bool().unwrap_or(false);
+            let rendered_sups = format_superpositions_for_mcp(
+                &matching_sups,
+                graph,
+                policy_opt,
+                None,
+                Some(&context_data.finality),
+                raw_superpositions,
+            );
+            if !rendered_sups.is_empty() {
+                out["activeSuperpositions"] = Value::Array(rendered_sups);
+            }
+        }
         Ok(out)
     }
 
@@ -928,6 +989,7 @@ fn build_symbol_context(
     access: NodeReadAccess,
     policy_opt: Option<&CapabilityPolicy>,
     context_data: &ReadContextData,
+    raw_superpositions: bool,
 ) -> (bool, Value) {
     let outgoing_links = collect_direct_callees(graph, node, access, policy_opt);
     let outgoing_truncated = outgoing_links.len() > MAX_CONTEXT_REFS;
@@ -1077,23 +1139,14 @@ fn build_symbol_context(
         })
         .collect();
 
-    let superposition_json = active_sup.map(|sup| {
-        let variants: Vec<Value> = sup
-            .variants
-            .iter()
-            .map(|v| {
-                json!({
-                    "patchId": v.patch_id,
-                    "author": v.author,
-                    "intent": v.intent,
-                    "signature": v.contract.signature,
-                })
-            })
-            .collect();
-        json!({
-            "variantCount": variants.len(),
-            "variants": variants,
-        })
+    let superposition_json = active_sup.and_then(|sup| {
+        if raw_superpositions {
+            serialize_raw_superpositions(std::slice::from_ref(sup), graph, policy_opt)
+                .into_iter()
+                .next()
+        } else {
+            render_superposition(sup, graph, policy_opt, None, Some(&context_data.finality))
+        }
     });
 
     let conflict_summary = if let Some(sup) = active_sup {

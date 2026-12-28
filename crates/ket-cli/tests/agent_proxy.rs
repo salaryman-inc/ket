@@ -1503,7 +1503,13 @@ fn agent_proxy_and_stdio_expose_clean_schemas_descriptions_and_prompts() {
         .iter()
         .find(|t| t["name"] == "ket_resolve")
         .unwrap();
-    assert_eq!(proxy_resolve["inputSchema"]["required"], json!(["code"]));
+    assert!(proxy_resolve["inputSchema"].get("required").is_none());
+    let proxy_resolve_props = proxy_resolve["inputSchema"]["properties"]
+        .as_object()
+        .unwrap();
+    for expected in ["code", "take", "baseVariant", "edits", "symbol", "nodeId", "rationale"] {
+        assert!(proxy_resolve_props.contains_key(expected));
+    }
     assert!(proxy_resolve["description"]
         .as_str()
         .unwrap()
@@ -3176,4 +3182,392 @@ sys.exit(1 if failed else 0)
             "{post_land}"
         );
     }
+}
+
+#[test]
+fn agent_signer_verifies_take_and_base_variant_resolve_and_rejects_tampered_daemon() {
+    let (_root, mut ws, alice, ca) = restricted_multi_module_fixture(vec!["billing".into()]);
+    let bob_key = ActorKeyPair::generate("bob").unwrap();
+    let bob_cert = sign_cert(
+        &ca,
+        ShortLivedCert {
+            cert_id: "bob-cert-190".into(),
+            actor_id: "bob".into(),
+            issuer_id: ca.actor_id.clone(),
+            not_before: 0,
+            not_after: u64::MAX,
+            subject_public_key_b64: bob_key.public_key_b64.clone(),
+            allowed_nodes: vec!["*".into()],
+            scope: Some(CertScope {
+                allowed_modules: vec!["billing".into()],
+                allowed_read_modules: vec!["billing".into(), "shared".into()],
+                allowed_tracks: vec!["dev".into()],
+                ..CertScope::default()
+            }),
+            issuer_signature: None,
+            issuer_cert_id: None,
+        },
+    )
+    .unwrap();
+    let bob = AgentSigner::new(bob_key, bob_cert).unwrap();
+
+    let op_key = ActorKeyPair::generate("op-solver-190").unwrap();
+    ws.enroll_actor(&op_key, ket_daemon::workspace::ActorRole::Human)
+        .unwrap();
+    let solve_pending = |ws: &mut KetWorkspaceServer| {
+        let s_prep = ws
+            .call_tool(
+                "ket_solve",
+                &json!({ "actorId": "op-solver-190", "prepareOnly": true }),
+            )
+            .unwrap();
+        let s_sig = op_key
+            .sign_bytes(
+                &base64::Engine::decode(
+                    &base64::engine::general_purpose::STANDARD,
+                    s_prep["canonicalPayloadB64"].as_str().unwrap(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            ws.call_tool(
+                "ket_solve",
+                &json!({
+                    "actorId": "op-solver-190",
+                    "nonce": s_prep["nonce"],
+                    "timestamp": s_prep["timestamp"],
+                    "signature": s_sig,
+                }),
+            )
+            .unwrap()["ok"],
+            true
+        );
+    };
+
+    let queue_conflict = |ws: &mut KetWorkspaceServer, v1: i32, v2: i32| {
+        for (signer, delta) in [(&alice, v1), (&bob, v2)] {
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "ket_land",
+                    "arguments": {
+                        "symbol": "billing::pay",
+                        "code": format!("def pay(x: int) -> int:\n    return x + tax(x) + {delta}\n"),
+                        "solveMode": "queue"
+                    }
+                }
+            });
+            let resp = signer
+                .forward(req, |msg| {
+                    let result = ws.call_tool("ket_land", &msg["params"]["arguments"])?;
+                    Ok(json!({
+                        "result": {
+                            "isError": result["ok"] == false,
+                            "content": [{"type": "text", "text": result.to_string()}]
+                        }
+                    }))
+                })
+                .unwrap();
+            let body: Value = serde_json::from_str(
+                resp["result"]["content"][0]["text"].as_str().unwrap(),
+            )
+            .unwrap();
+            assert_eq!(body["status"], "queued", "{body}");
+        }
+        solve_pending(ws);
+        assert_eq!(ws.repo.active_superpositions.len(), 1);
+    };
+
+    queue_conflict(&mut ws, 1, 2);
+
+    let take_req = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "ket_resolve",
+            "arguments": {
+                "symbol": "billing::pay",
+                "take": 2,
+                "rationale": "Take variant 2 via zero-trust proxy"
+            }
+        }
+    });
+
+    let tampered_take_body = bob
+        .forward(take_req.clone(), |msg| {
+            let args = &msg["params"]["arguments"];
+            let mut prepared = ws.call_tool("ket_resolve", args)?;
+            prepared["unsignedPatch"]["mutates"][0]["unifiedBody"] =
+                json!("def @{self}(x: int) -> int:\n    return 9999\n");
+            Ok(json!({
+                "result": {
+                    "isError": false,
+                    "content": [{"type": "text", "text": prepared.to_string()}]
+                }
+            }))
+        })
+        .unwrap_err();
+    assert!(tampered_take_body.contains("differs"), "{tampered_take_body}");
+
+    let tampered_sup = bob
+        .forward(take_req.clone(), |msg| {
+            let args = &msg["params"]["arguments"];
+            let mut prepared = ws.call_tool("ket_resolve", args)?;
+            prepared["superposition"]["base"]["body"] = json!("def @{self}(x: int) -> int:\n    return -1\n");
+            prepared["superposition"]["variants"][0]["body"] = json!("def @{self}(x: int) -> int:\n    return -2\n");
+            prepared["superposition"]["variants"][1]["body"] = json!("def @{self}(x: int) -> int:\n    return -3\n");
+            Ok(json!({
+                "result": {
+                    "isError": false,
+                    "content": [{"type": "text", "text": prepared.to_string()}]
+                }
+            }))
+        })
+        .unwrap_err();
+    assert!(
+        tampered_sup.contains("does not match target node"),
+        "{tampered_sup}"
+    );
+
+    let take_resp = bob
+        .forward(take_req, |msg| {
+            let result = ws.call_tool("ket_resolve", &msg["params"]["arguments"])?;
+            Ok(json!({
+                "result": {
+                    "isError": result["ok"] == false,
+                    "content": [{"type": "text", "text": result.to_string()}]
+                }
+            }))
+        })
+        .unwrap();
+    let take_body: Value =
+        serde_json::from_str(take_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(take_body["ok"], true, "{take_body}");
+    assert_eq!(take_body["remainingSuperpositions"], 0);
+    let after_take = ws
+        .call_tool("ket_read", &json!({ "symbol": "billing::pay" }))
+        .unwrap();
+    assert!(
+        after_take["code"].as_str().unwrap().contains("tax(x) + 2"),
+        "{after_take}"
+    );
+
+    queue_conflict(&mut ws, 10, 20);
+
+    let surgical_req = json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "ket_resolve",
+            "arguments": {
+                "symbol": "billing::pay",
+                "baseVariant": 1,
+                "edits": [{ "old": "+ tax(x) + 10", "new": "+ 30" }],
+                "rationale": "Surgical edit dropping tax(x) reference while combining values"
+            }
+        }
+    });
+
+    let tampered_surgical = bob
+        .forward(surgical_req.clone(), |msg| {
+            let args = &msg["params"]["arguments"];
+            let mut prepared = ws.call_tool("ket_resolve", args)?;
+            prepared["unsignedPatch"]["mutates"][0]["unifiedBody"] =
+                json!("def @{self}(x: int) -> int:\n    return x + 999\n");
+            Ok(json!({
+                "result": {
+                    "isError": false,
+                    "content": [{"type": "text", "text": prepared.to_string()}]
+                }
+            }))
+        })
+        .unwrap_err();
+    assert!(tampered_surgical.contains("differs"), "{tampered_surgical}");
+
+    let surgical_resp = bob
+        .forward(surgical_req, |msg| {
+            let result = ws.call_tool("ket_resolve", &msg["params"]["arguments"])?;
+            Ok(json!({
+                "result": {
+                    "isError": result["ok"] == false,
+                    "content": [{"type": "text", "text": result.to_string()}]
+                }
+            }))
+        })
+        .unwrap();
+    let surgical_body: Value = serde_json::from_str(
+        surgical_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(surgical_body["ok"], true, "{surgical_body}");
+    assert_eq!(surgical_body["remainingSuperpositions"], 0);
+    let after_surgical = ws
+        .call_tool("ket_read", &json!({ "symbol": "billing::pay" }))
+        .unwrap();
+    assert!(
+        after_surgical["code"].as_str().unwrap().contains("return x + 30"),
+        "{after_surgical}"
+    );
+    assert!(ws.log.verify_integrity(Some(&ws.keys)).ok);
+}
+
+#[test]
+fn agent_proxy_and_stdio_serve_emit_rendered_superpositions_take_resolve_and_frontier_notices() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("pricing.py"), "def calc_tax(x):\n    return x * 8\n").unwrap();
+
+    let mut ws = KetWorkspaceServer::new(&root, None, McpProfile::Agent).unwrap();
+    let ca = ActorKeyPair::generate("ca").unwrap();
+    ws.add_trusted_ca(&ca);
+    ws.enroll_actor(&ca, ket_daemon::workspace::ActorRole::Human)
+        .unwrap();
+    for actor in ["alice", "bob"] {
+        let key = ActorKeyPair::generate(actor).unwrap();
+        let cert = sign_cert(
+            &ca,
+            ShortLivedCert {
+                cert_id: format!("cert-{actor}-190"),
+                actor_id: actor.into(),
+                issuer_id: ca.actor_id.clone(),
+                not_before: 0,
+                not_after: u64::MAX,
+                subject_public_key_b64: key.public_key_b64.clone(),
+                allowed_nodes: vec!["*".into()],
+                scope: None,
+                issuer_signature: None,
+                issuer_cert_id: None,
+            },
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join(format!("{actor}.key")),
+            serde_json::to_vec(&key).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join(format!("{actor}.cert")),
+            serde_json::to_vec(&cert).unwrap(),
+        )
+        .unwrap();
+    }
+    ws.persist_all().unwrap();
+    let daemon = ket_daemon::KetHttpDaemon::start(
+        std::sync::Arc::new(std::sync::Mutex::new(ws)),
+        0,
+    )
+    .unwrap();
+
+    let proxy = |actor: &str| {
+        Peer::start(
+            &root,
+            &[
+                "agent-proxy",
+                "--daemon",
+                &daemon.addr,
+                "--cert",
+                &format!("../{actor}.cert"),
+                "--key",
+                &format!("../{actor}.key"),
+            ],
+        )
+    };
+
+    let mut alice = proxy("alice");
+    let mut bob = proxy("bob");
+    let mut stdio = Peer::start(&root, &["serve", "--profile", "agent", "."]);
+
+    let a_read = alice.tool("ket_read", &json!({ "symbol": "pricing::calc_tax" }));
+    assert!(a_read.get("frontierNotice").is_none(), "{a_read}");
+    let b_read = bob.tool("ket_read", &json!({ "symbol": "pricing::calc_tax" }));
+    assert!(b_read.get("frontierNotice").is_none(), "{b_read}");
+    let s_read = stdio.tool("ket_read", &json!({ "symbol": "pricing::calc_tax" }));
+    assert!(s_read.get("frontierNotice").is_none(), "{s_read}");
+
+    let a_land = alice.tool(
+        "ket_land",
+        &json!({
+            "symbol": "pricing::calc_tax",
+            "intent": "Rate 9",
+            "edits": [{ "old": "x * 8", "new": "x * 9" }]
+        }),
+    );
+    assert_eq!(a_land["status"], "collapsed", "{a_land}");
+    assert!(a_land.get("frontierNotice").is_none(), "{a_land}");
+
+    let s_read_after = stdio.tool("ket_read", &json!({ "symbol": "pricing::calc_tax" }));
+    let s_notice = s_read_after["frontierNotice"]
+        .as_str()
+        .expect("stdio ket serve must emit frontierNotice when disk Frontier advances");
+    assert!(
+        s_notice.contains("F0 -> F1") && s_notice.contains("+1 patch"),
+        "{s_notice}"
+    );
+    let s_read_idle = stdio.tool("ket_read", &json!({ "symbol": "pricing::calc_tax" }));
+    assert!(
+        s_read_idle.get("frontierNotice").is_none(),
+        "stdio ket serve must omit frontierNotice when Frontier is unchanged: {s_read_idle}"
+    );
+
+    let b_land = bob.tool(
+        "ket_land",
+        &json!({
+            "symbol": "pricing::calc_tax",
+            "intent": "Rate 10",
+            "edits": [{ "old": "x * 8", "new": "x * 10" }]
+        }),
+    );
+    assert_eq!(b_land["status"], "superposition", "{b_land}");
+    assert!(
+        b_land["frontierNotice"]
+            .as_str()
+            .is_some_and(|n| n.contains("F0 -> F1")),
+        "agent-proxy must not let prepareOnly swallow frontierNotice: {b_land}"
+    );
+    let sup = &b_land["activeSuperpositions"][0];
+    assert_eq!(sup["symbol"], "pricing::calc_tax");
+    assert_eq!(sup["file"], "pricing.py");
+    assert!(sup["base"].as_str().unwrap().contains("x * 8"));
+    assert_eq!(sup["variants"][0]["variant"], 1);
+    assert_eq!(sup["variants"][1]["variant"], 2);
+    assert!(!sup.to_string().contains("symbolSpans"));
+    assert!(!sup.to_string().contains("\"edges\""));
+
+    let s_explore = stdio.tool("ket_explore", &json!({}));
+    assert!(
+        s_explore["frontierNotice"]
+            .as_str()
+            .is_some_and(|n| n.contains("1 active superposition on pricing::calc_tax")),
+        "stdio ket serve must emit frontierNotice for newly opened superposition: {s_explore}"
+    );
+    assert_eq!(s_explore["activeSuperpositions"][0]["variants"][0]["variant"], 1);
+
+    let resolved = bob.tool(
+        "ket_resolve",
+        &json!({
+            "symbol": "pricing::calc_tax",
+            "baseVariant": 2,
+            "edits": [{ "old": "x * 10", "new": "x * 11" }],
+            "rationale": "Synthesize to 11 via agent-proxy surgical resolve"
+        }),
+    );
+    assert_eq!(resolved["ok"], true, "{resolved}");
+    assert_eq!(resolved["remainingSuperpositions"], 0);
+
+    let a_after = alice.tool("ket_read", &json!({ "symbol": "pricing::calc_tax" }));
+    assert!(a_after["code"].as_str().unwrap().contains("x * 11"), "{a_after}");
+    assert!(
+        a_after["frontierNotice"]
+            .as_str()
+            .is_some_and(|n| n.contains("F1 -> F2")),
+        "alice session must receive frontierNotice after bob resolved superposition: {a_after}"
+    );
 }

@@ -127,10 +127,12 @@ pub(super) fn get(params: &Value) -> Result<Value, (i32, String)> {
             let symbol = optional_string_arg(args, "symbol")?;
             let mut text = String::from(
                 "Resolve an active Ket A ⊕ B superposition cleanly without losing either side's invariants or witnesses:\n\
-                 1. Inspect: Call `ket_explore` or read `ket://superpositions` to compare the base node and every competing variant (`patchId`, `author`, `intent`, contract signature, behavior tags, effects, code, and witnesses).\n\
-                 2. Synthesize: Write a unified declaration combining both variants' intended behavior while preserving both sides' contracts, invariants, and witnesses without adding unauthorized effects.\n\
-                 3. Verify: Dry-run the unified declaration with `ket_check` using the target `nodeId` or `symbol` and full `code`.\n\
-                 4. Resolve: Call `ket_resolve` with `nodeId` or `symbol`, the unified `code`, and a clear `rationale` explaining how the variants were reconciled. Confirm `ok: true` and that `remainingSuperpositions` decreased.",
+                 1. Inspect: Call `ket_explore` or read `ket://superpositions` (or check `activeSuperpositions` from `ket_land` / `ket_read`) to compare the rendered `base` and numbered `variants` (`variant: 1, 2, ...`, `patchId`, `author`, `intent`, rendered `code`, and witness pass/fail summary).\n\
+                 2. Choose a resolution strategy:\n\
+                    - Accept one variant directly: call `ket_resolve` with `nodeId` or `symbol` and `take: 1` (or `2`, ...) plus a concise `rationale`.\n\
+                    - Surgical merge on a variant: call `ket_resolve` with `nodeId` or `symbol`, `baseVariant: 1` (or `2`, ...), and `edits: [{ old: \"...\", new: \"...\" }]` to fold in the other variant's changes without re-emitting the whole symbol.\n\
+                    - Full rewrite: dry-run with `ket_check` and call `ket_resolve` with full unified `code` and a clear `rationale`.\n\
+                 3. Confirm: Check `ok: true` and that `remainingSuperpositions` decreased.",
             );
             if let Some(symbol) = symbol {
                 let _ = write!(text, "\nTarget superposition: `{symbol}`.");

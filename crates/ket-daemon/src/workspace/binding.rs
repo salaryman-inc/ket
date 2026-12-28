@@ -3,7 +3,7 @@
 use ket_core::{
     extract_contract_refs, extract_node_refs, extract_span_refs, extract_template_refs, Assumption,
     BindingContext, BindingContextCacheHint, BindingSymbolStub, Contract, GraphOp, NodeId, NodeKind,
-    SemanticGraph, SymbolSpanRef, BINDING_CONTEXT_VERSION,
+    SemanticGraph, SuperpositionVariant, SymbolSpanRef, BINDING_CONTEXT_VERSION,
 };
 use ket_lang::BoundSymbol;
 use serde_json::Value;
@@ -83,6 +83,27 @@ fn collect_symbol_and_edge_stubs(
     }
 }
 
+/// Collect symbol stub IDs referenced by a [`SuperpositionVariant`] so local `AgentSigner`
+/// verification can render the variant body offline for `take` and `baseVariant` + `edits`.
+pub(super) fn collect_variant_stub_ids(
+    graph: &SemanticGraph,
+    variant: &SuperpositionVariant,
+    base_span_indexed: bool,
+) -> BTreeSet<NodeId> {
+    let mut stub_ids = BTreeSet::new();
+    let span_indexed = variant.symbol_spans.is_some() || base_span_indexed;
+    collect_symbol_and_edge_stubs(
+        graph,
+        &variant.body,
+        variant.symbol_spans.as_deref(),
+        span_indexed,
+        Some(&variant.contract),
+        &variant.edges,
+        &mut stub_ids,
+    );
+    stub_ids
+}
+
 /// Build a versioned, minimal binding context for a prepared patch and omit entries
 /// that the client already holds for the exact `(workspaceId, frontier, frontierRoot)`.
 #[allow(clippy::too_many_arguments)]
@@ -97,10 +118,47 @@ pub(super) fn build_binding_context(
     codes: &[String],
     args: &Value,
 ) -> Result<BindingContext, String> {
+    build_binding_context_with_extra_stubs(
+        graph,
+        workspace_id,
+        frontier,
+        target_node_ids,
+        ops,
+        assumes,
+        bound_symbols,
+        codes,
+        args,
+        None,
+    )
+}
+
+/// Build a versioned, minimal binding context while also ensuring `extra_stub_ids` (such as
+/// symbols referenced by a superposition variant being rendered client-side) are included.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_binding_context_with_extra_stubs(
+    graph: &SemanticGraph,
+    workspace_id: &str,
+    frontier: &str,
+    target_node_ids: &BTreeSet<NodeId>,
+    ops: &[GraphOp],
+    assumes: &[Assumption],
+    bound_symbols: &[BoundSymbol],
+    codes: &[String],
+    args: &Value,
+    extra_stub_ids: Option<&BTreeSet<NodeId>>,
+) -> Result<BindingContext, String> {
     let version = parse_binding_context_version(args)?;
     let frontier_root = graph.merkle_root_hex();
     let mut target_ids: BTreeSet<NodeId> = BTreeSet::new();
     let mut stub_ids: BTreeSet<NodeId> = BTreeSet::new();
+
+    if let Some(extra) = extra_stub_ids {
+        for id in extra {
+            if graph.get_node(id).is_some() {
+                stub_ids.insert(id.clone());
+            }
+        }
+    }
 
     for tid in target_node_ids {
         if graph.get_node(tid).is_some() {

@@ -8,8 +8,9 @@ use crate::registry::{BoundSymbol, LanguageBindRequest, LanguageRegistry};
 use crate::resource::{create_default_resource_registry, RESOURCE_LANGUAGE_PREFIX};
 use crate::storage_codec::StorageCodecRegistry;
 use ket_core::{
-    extract_contract_refs, extract_span_refs, extract_template_refs, Assumption, Contract, GraphOp,
-    NodeId, NodeKind, SemanticGraph, SemanticNode, SymbolSpanRef,
+    extract_contract_refs, extract_span_refs, extract_template_refs, render_variant_body,
+    Assumption, Contract, GraphOp, NodeId, NodeKind, SemanticGraph, SemanticNode,
+    SuperpositionNode, SymbolSpanRef,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -34,6 +35,27 @@ pub enum EditPayload {
     Code(String),
     Edits(Vec<TextReplacement>),
     Patch(String),
+}
+
+/// Payload specifying how `ket_resolve` computes the unified declaration for a superposition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvePayload {
+    Code(String),
+    Take(usize),
+    BaseVariantEdits {
+        base_variant: usize,
+        edits: Vec<TextReplacement>,
+    },
+}
+
+impl ResolvePayload {
+    /// Return the 0-based variant index when resolving via `take` or `baseVariant`.
+    pub const fn variant_index(&self) -> Option<usize> {
+        match self {
+            Self::Code(_) => None,
+            Self::Take(n) | Self::BaseVariantEdits { base_variant: n, .. } => n.checked_sub(1),
+        }
+    }
 }
 
 /// Target selector for a single change entry.
@@ -239,6 +261,137 @@ fn non_empty_str<'a>(val: &'a Value, key: &str) -> Result<Option<&'a str>, Strin
     }
 }
 
+fn parse_text_replacements(raw: &Value, context_label: &str) -> Result<Vec<TextReplacement>, String> {
+    let raw_edits = raw.as_array().ok_or_else(|| {
+        format!("{context_label}: `edits` must be an array of {{ old, new }} objects")
+    })?;
+    if raw_edits.is_empty() {
+        return Err(format!(
+            "{context_label}: `edits` must contain at least one {{ old, new }} replacement"
+        ));
+    }
+    let mut parsed = Vec::with_capacity(raw_edits.len());
+    for (idx, item) in raw_edits.iter().enumerate() {
+        let old = item
+            .get("old")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("{context_label}: edits[{idx}].old must be a string"))?;
+        let new = item
+            .get("new")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("{context_label}: edits[{idx}].new must be a string"))?;
+        if old.is_empty() {
+            return Err(format!(
+                "{context_label}: edits[{idx}].old must not be empty"
+            ));
+        }
+        parsed.push(TextReplacement {
+            old: old.to_string(),
+            new: new.to_string(),
+        });
+    }
+    Ok(parsed)
+}
+
+fn parse_positive_variant_number(
+    val: &Value,
+    field: &str,
+    tool_name: &str,
+) -> Result<usize, String> {
+    let n = val
+        .as_u64()
+        .filter(|&v| v >= 1)
+        .and_then(|v| usize::try_from(v).ok())
+        .ok_or_else(|| format!("{tool_name}: `{field}` must be a positive 1-indexed integer"))?;
+    Ok(n)
+}
+
+/// Parse `ket_resolve` / `ket_resolve_superposition` payload arguments (`code`, `take`, or
+/// `baseVariant` + `edits`), failing closed on missing, conflicting, or malformed inputs.
+pub fn parse_resolve_payload(args: &Value, tool_name: &str) -> Result<ResolvePayload, String> {
+    let has_code = args.get("code").is_some_and(|v| !v.is_null());
+    let has_take = args.get("take").is_some_and(|v| !v.is_null());
+    let has_base_variant = args.get("baseVariant").is_some_and(|v| !v.is_null());
+    let has_edits = args.get("edits").is_some_and(|v| !v.is_null());
+
+    if has_edits && !has_base_variant {
+        return Err(format!("{tool_name}: `edits` requires `baseVariant`"));
+    }
+
+    let mode_count =
+        usize::from(has_code) + usize::from(has_take) + usize::from(has_base_variant);
+    if mode_count == 0 {
+        return Err(format!(
+            "{tool_name} requires exactly one of `code`, `take`, or `baseVariant` + `edits`"
+        ));
+    }
+    if mode_count > 1 {
+        return Err(format!(
+            "{tool_name} accepts only one of `code`, `take`, or `baseVariant` + `edits` at a time"
+        ));
+    }
+
+    if has_code {
+        let code = args["code"]
+            .as_str()
+            .ok_or_else(|| format!("{tool_name}: `code` must be a string"))?;
+        return Ok(ResolvePayload::Code(code.to_string()));
+    }
+    if has_take {
+        let variant_num = parse_positive_variant_number(&args["take"], "take", tool_name)?;
+        return Ok(ResolvePayload::Take(variant_num));
+    }
+
+    if !has_edits {
+        return Err(format!(
+            "{tool_name}: `baseVariant` requires a non-empty `edits` array (use `take` to accept a variant unchanged)"
+        ));
+    }
+    let base_variant =
+        parse_positive_variant_number(&args["baseVariant"], "baseVariant", tool_name)?;
+    let edits = parse_text_replacements(&args["edits"], tool_name)?;
+    Ok(ResolvePayload::BaseVariantEdits {
+        base_variant,
+        edits,
+    })
+}
+
+/// Synthesize the concrete unified source code for `ket_resolve` from `payload`, `sup`, and
+/// `graph`, failing closed on out-of-range variant indices or ambiguous/missing surgical edits.
+pub fn synthesize_resolve_code(
+    payload: &ResolvePayload,
+    sup: &SuperpositionNode,
+    graph: &SemanticGraph,
+) -> Result<String, String> {
+    let variant_count = sup.variants.len();
+    let symbol = format!("{}::{}", sup.base.module, sup.base.name);
+    match payload {
+        ResolvePayload::Code(code) => Ok(code.clone()),
+        ResolvePayload::Take(variant_num) => {
+            if *variant_num == 0 || *variant_num > variant_count {
+                return Err(format!(
+                    "ket_resolve: variant {variant_num} is out of range (active superposition on '{symbol}' has {variant_count} variants: 1..={variant_count})"
+                ));
+            }
+            let variant = &sup.variants[*variant_num - 1];
+            render_variant_body(variant, graph, &sup.base)
+        }
+        ResolvePayload::BaseVariantEdits {
+            base_variant,
+            edits,
+        } => {
+            if *base_variant == 0 || *base_variant > variant_count {
+                return Err(format!(
+                    "ket_resolve: baseVariant {base_variant} is out of range (active superposition on '{symbol}' has {variant_count} variants: 1..={variant_count})"
+                ));
+            }
+            let variant = &sup.variants[*base_variant - 1];
+            let base_code = render_variant_body(variant, graph, &sup.base)?;
+            apply_text_edits(&base_code, edits)
+        }
+    }
+}
+
 fn parse_edit_payload(obj: &Value, context_label: &str) -> Result<EditPayload, String> {
     let has_code = obj.get("code").is_some_and(|v| !v.is_null());
     let has_edits = obj.get("edits").is_some_and(|v| !v.is_null());
@@ -269,35 +422,10 @@ fn parse_edit_payload(obj: &Value, context_label: &str) -> Result<EditPayload, S
         return Ok(EditPayload::Patch(patch.to_string()));
     }
 
-    let raw_edits = obj["edits"].as_array().ok_or_else(|| {
-        format!("{context_label}: `edits` must be an array of {{ old, new }} objects")
-    })?;
-    if raw_edits.is_empty() {
-        return Err(format!(
-            "{context_label}: `edits` must contain at least one {{ old, new }} replacement"
-        ));
-    }
-    let mut parsed = Vec::with_capacity(raw_edits.len());
-    for (idx, item) in raw_edits.iter().enumerate() {
-        let old = item
-            .get("old")
-            .and_then(Value::as_str)
-            .ok_or_else(|| format!("{context_label}: edits[{idx}].old must be a string"))?;
-        let new = item
-            .get("new")
-            .and_then(Value::as_str)
-            .ok_or_else(|| format!("{context_label}: edits[{idx}].new must be a string"))?;
-        if old.is_empty() {
-            return Err(format!(
-                "{context_label}: edits[{idx}].old must not be empty"
-            ));
-        }
-        parsed.push(TextReplacement {
-            old: old.to_string(),
-            new: new.to_string(),
-        });
-    }
-    Ok(EditPayload::Edits(parsed))
+    Ok(EditPayload::Edits(parse_text_replacements(
+        &obj["edits"],
+        context_label,
+    )?))
 }
 
 fn parse_single_change(obj: &Value, context_label: &str) -> Result<ChangeSpec, String> {

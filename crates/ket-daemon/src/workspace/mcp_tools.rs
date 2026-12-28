@@ -72,6 +72,7 @@ fn status_like_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
+            "raw": { "type": "boolean", "description": "When true, return raw SuperpositionNode AST structs instead of rendered code summaries" },
             "actorId": { "type": "string", "description": "Optional actor ID for capability-filtered status" },
             "cert": cert_prop("Optional short-lived ML-DSA-87 actor certificate")
         }
@@ -89,6 +90,7 @@ fn explore_schema() -> Value {
             "limit": { "type": "integer", "minimum": 1, "description": "Maximum number of nodes to return per page for deterministic pagination" },
             "cursor": { "type": "string", "description": "Pagination cursor returned in nextCursor from a previous ket_explore call" },
             "summaryOnly": { "type": "boolean", "description": "When true, return a compact module tree, node counts per module/kind, and active conflict counts without dumping every node" },
+            "raw": { "type": "boolean", "description": "When true, return raw SuperpositionNode AST structs instead of rendered code summaries" },
             "actorId": { "type": "string", "description": "Optional actor ID for capability-filtered exploration" },
             "cert": cert_prop("Optional short-lived ML-DSA-87 actor certificate")
         }
@@ -123,6 +125,7 @@ fn read_schema() -> Value {
             "file": { "type": "string", "description": "Workspace-relative file path to read as a line-numbered projected file with symbol map" },
             "module": { "type": "string", "description": "Module name to read as a line-numbered projected module with symbol map" },
             "includeContext": { "type": "boolean", "description": "When reading a single symbol, include direct caller/callee signatures, module imports/types, linked witnesses, and superposition status (defaults to true)" },
+            "raw": { "type": "boolean", "description": "When true, return raw SuperpositionNode AST structs instead of rendered code summaries" },
             "actorId": { "type": "string", "description": "Optional actor ID for capability-filtered or tracked reads" },
             "cert": cert_prop("Optional short-lived ML-DSA-87 actor certificate"),
             "timestamp": { "type": "integer", "description": "Unix timestamp in seconds required when readSignature is supplied" },
@@ -206,6 +209,7 @@ fn check_schema() -> Value {
                 "description": "Edit mode: optional witness IDs proposed for removal"
             },
             "injectSecrets": { "type": "boolean", "description": "Whether to check secret injection against allowed secret scopes" },
+            "raw": { "type": "boolean", "description": "When true, return raw SuperpositionNode AST structs instead of rendered code summaries" },
             "actorId": { "type": "string", "description": "Optional actor ID for capability-filtered checks (defaults to agent in edit mode)" },
             "cert": cert_prop("Optional short-lived ML-DSA-87 actor certificate"),
             "cosignerId": { "type": "string", "description": "Optional independent co-signer actor ID" },
@@ -262,6 +266,7 @@ fn edit_schema() -> Value {
                 "items": { "type": "string" },
                 "description": "Optional witness IDs to remove"
             },
+            "raw": { "type": "boolean", "description": "When true, return raw SuperpositionNode AST structs instead of rendered code summaries when a conflict occurs" },
             "cert": cert_prop("Optional short-lived ML-DSA-87 actor certificate"),
             "prepareOnly": { "type": "boolean", "description": "When true, returns unsignedPatch and authorization without mutating state" },
             "clientSignature": { "type": "string", "description": "ML-DSA-87 signature over unsignedPatch (required when prepareOnly is not true)" },
@@ -281,7 +286,14 @@ fn resolve_schema() -> Value {
         "type": "object",
         "properties": {
             "actorId": { "type": "string", "description": "Synthesizer actor ID resolving the superposition" },
-            "code": { "type": "string", "description": "Unified declaration source code reconciling the competing variants" },
+            "code": { "type": "string", "description": "Unified declaration source code reconciling the competing variants (provide exactly one of code, take, or baseVariant + edits)" },
+            "take": { "type": "integer", "minimum": 1, "description": "1-indexed competing variant number to accept directly without re-emitting code (mutually exclusive with code and baseVariant/edits)" },
+            "baseVariant": { "type": "integer", "minimum": 1, "description": "1-indexed competing variant number to start from before applying surgical edits (requires edits; mutually exclusive with code and take)" },
+            "edits": {
+                "type": "array",
+                "items": text_replacement_schema(),
+                "description": "Ordered exact unique { old, new } surgical replacements applied sequentially to the chosen baseVariant (requires baseVariant)"
+            },
             "nodeId": { "type": "string", "description": "Target superposed semantic node ID (provide nodeId or symbol)" },
             "symbol": { "type": "string", "description": "Target superposed symbol (name or module::name) (provide nodeId or symbol)" },
             "rationale": { "type": "string", "description": "Explanation of how the unified code reconciles both variants" },
@@ -300,7 +312,7 @@ fn resolve_schema() -> Value {
             "cosignature": { "type": "string", "description": "Optional ML-DSA-87 co-signature over landing authorization" },
             "cosignerCert": cert_prop("Optional short-lived ML-DSA-87 certificate for the co-signer")
         },
-        "required": ["actorId", "code"]
+        "required": ["actorId"]
     })
 }
 
@@ -335,7 +347,7 @@ pub(super) fn tool_definitions(profile: McpProfile) -> Vec<Value> {
             }),
             json!({
                 "name": "ket_resolve",
-                "description": "Resolve an A ⊕ B superposition with unified code",
+                "description": "Resolve an A ⊕ B superposition by accepting a variant (take: 1 | 2), surgically editing a variant (baseVariant + edits), or supplying unified code",
                 "inputSchema": resolve_schema()
             }),
         ];

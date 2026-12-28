@@ -5,9 +5,10 @@ use super::read::{
     classify_node_read_access, filter_status_payload_for_policy, render_safe_node_code,
     NodeReadAccess,
 };
+use super::superposition::format_superpositions_for_mcp;
 use ket_core::{
-    extract_contract_refs, extract_node_refs, EdgeKind, NodeId, NodeKind, SemanticGraph,
-    SemanticNode,
+    extract_contract_refs, extract_node_refs, EdgeKind, FinalityController, NodeId, NodeKind,
+    SemanticGraph, SemanticNode, SuperpositionNode,
 };
 use ket_crypto::CapabilityPolicy;
 use regex_automata::meta::{Builder as RegexBuilder, Config as RegexConfig, Regex};
@@ -397,6 +398,8 @@ fn node_explore_entry(node: &SemanticNode, access: NodeReadAccess) -> Value {
 pub(crate) fn build_explore_response(
     raw_status: &Value,
     graph: &SemanticGraph,
+    active_superpositions_source: &[SuperpositionNode],
+    finality: &FinalityController,
     policy: Option<&CapabilityPolicy>,
     args: &Value,
 ) -> Result<Value, String> {
@@ -420,6 +423,7 @@ pub(crate) fn build_explore_response(
     let limit = parse_positive_limit(args, MAX_EXPLORE_LIMIT)?;
     let cursor = parse_cursor(args)?;
     let summary_only = args["summaryOnly"].as_bool().unwrap_or(false);
+    let raw_superpositions = args["raw"].as_bool().unwrap_or(false);
 
     let has_node_filters = module_filter.is_some()
         || file_filter.is_some()
@@ -431,9 +435,19 @@ pub(crate) fn build_explore_response(
         Some(pol) => filter_status_payload_for_policy(raw_status, graph, pol),
         None => raw_status.clone(),
     };
+    let formatted_superpositions = format_superpositions_for_mcp(
+        active_superpositions_source,
+        graph,
+        policy,
+        None,
+        Some(finality),
+        raw_superpositions,
+    );
 
     let mut visible_nodes: Vec<(&SemanticNode, NodeReadAccess)> = Vec::new();
-    let mut acl_filtered = base_status["filtered"].as_bool().unwrap_or(false);
+    let mut acl_filtered = base_status["filtered"].as_bool().unwrap_or(false)
+        || (formatted_superpositions.len() < active_superpositions_source.len()
+            && policy.is_some());
     for node in graph.nodes.values() {
         let access = classify_node_read_access(node, policy);
         if access == NodeReadAccess::Denied {
@@ -463,6 +477,7 @@ pub(crate) fn build_explore_response(
         out["truncated"] = json!(false);
         out["nextCursor"] = Value::Null;
         out["nodes"] = Value::Array(nodes);
+        out["activeSuperpositions"] = Value::Array(formatted_superpositions);
         if acl_filtered {
             out["filtered"] = json!(true);
         }
@@ -499,19 +514,15 @@ pub(crate) fn build_explore_response(
 
     let matching_ids: BTreeSet<&str> = matching.iter().map(|(n, _)| n.id.as_str()).collect();
 
-    let active_superpositions: Vec<Value> = base_status["activeSuperpositions"]
-        .as_array()
-        .map_or_else(Vec::new, |arr| {
-            arr.iter()
-                .filter(|sup| {
-                    !has_node_filters
-                        || sup["nodeId"]
-                            .as_str()
-                            .is_some_and(|nid| matching_ids.contains(nid))
-                })
-                .cloned()
-                .collect()
-        });
+    let active_superpositions: Vec<Value> = formatted_superpositions
+        .into_iter()
+        .filter(|sup| {
+            !has_node_filters
+                || sup["nodeId"]
+                    .as_str()
+                    .is_some_and(|nid| matching_ids.contains(nid))
+        })
+        .collect();
     let active_causal_conflicts: Vec<Value> = base_status["activeCausalConflicts"]
         .as_array()
         .cloned()

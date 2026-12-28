@@ -1,8 +1,12 @@
 //! Stateful MCP Streamable HTTP. A session owns one resumable broadcast cursor
 //! and an independent set of resource subscriptions, never an actor key.
 use super::descriptor::random_token;
+use super::freshness::{
+    attach_frontier_notice, format_frontier_notice, had_concurrent_external_drift_during_call,
+    is_prepare_only_tool_call, response_allows_notice, SessionWatermark,
+};
 use super::resources::{self, Subscriptions};
-use super::state::{Dispatcher, Update};
+use super::state::{Dispatcher, Snapshot, Update};
 use super::VERSIONS;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
@@ -25,6 +29,7 @@ struct Session {
     version: String,
     subscriptions: Mutex<Subscriptions>,
     receiver: Arc<AsyncMutex<broadcast::Receiver<Update>>>,
+    watermark: Mutex<SessionWatermark>,
     closed: Notify,
 }
 
@@ -44,10 +49,12 @@ impl Sessions {
         if sessions.len() >= 256 {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
+        let initial_watermark = dispatcher.snapshot().watermark();
         let session = Session {
             version: version.into(),
             subscriptions: Mutex::default(),
             receiver: Arc::new(AsyncMutex::new(dispatcher.events.subscribe_live())),
+            watermark: Mutex::new(initial_watermark),
             closed: Notify::new(),
         };
         sessions.insert(id.clone(), (Instant::now(), Arc::new(session)));
@@ -133,6 +140,66 @@ async fn request(
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner),
             )
+        } else if method == "tools/call" {
+            let prepare_only = is_prepare_only_tool_call(&req);
+            if !prepare_only && state.snapshot().disk_changed() {
+                let _ = state.poll_external_refresh().await;
+            }
+            let pre_snapshot = state.snapshot();
+            let pre_watermark = pre_snapshot.watermark();
+            let tool_name = req["params"]["name"].as_str().unwrap_or_default().to_owned();
+            let req_args = req["params"]["arguments"].clone();
+            let mut rpc_resp = state
+                .rpc(req)
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            if !prepare_only && response_allows_notice(&rpc_resp) {
+                let post_snapshot = state.snapshot();
+                let post_watermark = post_snapshot.watermark();
+                let last_observed = {
+                    let mut guard = session
+                        .watermark
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let previous = guard.clone();
+                    *guard = post_watermark.clone();
+                    previous
+                };
+                let policy_opt = match resolve_caller_policy(&post_snapshot, &req_args) {
+                    CallerReadPolicy::Anonymous => Some(None),
+                    CallerReadPolicy::Policy(policy) => Some(Some(policy)),
+                    CallerReadPolicy::Denied => None,
+                };
+                if let Some(policy_opt) = policy_opt {
+                    let notice = if pre_watermark != last_observed {
+                        format_frontier_notice(
+                            &last_observed,
+                            &pre_watermark,
+                            &pre_snapshot.graph,
+                            &pre_snapshot.active_superpositions,
+                            policy_opt.as_ref(),
+                        )
+                    } else if had_concurrent_external_drift_during_call(
+                        &tool_name,
+                        &pre_watermark,
+                        &post_watermark,
+                    ) {
+                        format_frontier_notice(
+                            &last_observed,
+                            &post_watermark,
+                            &post_snapshot.graph,
+                            &post_snapshot.active_superpositions,
+                            policy_opt.as_ref(),
+                        )
+                    } else {
+                        None
+                    };
+                    if let Some(notice) = notice {
+                        attach_frontier_notice(&mut rpc_resp, &notice);
+                    }
+                }
+            }
+            rpc_resp
         } else {
             state
                 .rpc(req)
@@ -151,6 +218,27 @@ async fn request(
         return Ok((session_header, Sse::new(one)).into_response());
     }
     Ok((session_header, Json(response)).into_response())
+}
+
+enum CallerReadPolicy {
+    Anonymous,
+    Policy(ket_crypto::CapabilityPolicy),
+    Denied,
+}
+
+fn resolve_caller_policy(snapshot: &Snapshot, args: &Value) -> CallerReadPolicy {
+    let Some(actor_id) = args["actorId"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return CallerReadPolicy::Anonymous;
+    };
+    snapshot
+        .resolve_actor_policy(actor_id, &args["cert"])
+        .map_or(CallerReadPolicy::Denied, |(_, policy)| {
+            CallerReadPolicy::Policy(policy)
+        })
 }
 
 async fn terminate(
