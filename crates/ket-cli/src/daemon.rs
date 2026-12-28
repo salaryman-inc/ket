@@ -276,13 +276,6 @@ impl Start {
             .get("origin")
             .filter(|r| !self.offline && ket_daemon::remote::is_http_remote(&r.url))
             .cloned();
-        let subscription = origin
-            .map(|r| {
-                bridge::RemoteAuthArgs::default()
-                    .resolve()
-                    .map(|auth| (r.url, auth))
-            })
-            .transpose()?;
         let (stop, stopped) = std::sync::mpsc::sync_channel(1);
         ctrlc::set_handler(move || {
             let _ = stop.try_send(());
@@ -293,8 +286,8 @@ impl Start {
             self.port,
             std::env::var("KET_DAEMON_TOKEN").ok(),
         )?;
-        if let Some((url, auth)) = subscription {
-            daemon.subscribe_origin(url, auth)?;
+        if let Some(remote) = origin {
+            daemon.subscribe_origin_with(remote.url, |url| bridge::RemoteAuthArgs::default().resolve_for(url))?;
         }
         println!("ket Rust daemon listening at {}", daemon.addr);
         while !daemon.should_stop(Duration::from_secs(timeout))

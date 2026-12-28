@@ -115,6 +115,8 @@ pub struct SyncInventory {
     pub tracks: Option<TracksConfig>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub track_heads: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub required_plugins: BTreeMap<String, String>,
 }
 
 /// Response returned by `GET /v1/repos/{org}/{repo}/sync/refs` and `POST /v1/repos/{org}/{repo}/sync/pull`.
@@ -730,6 +732,14 @@ trait RemoteStore {
 }
 
 struct FsStore<'a>(&'a Path);
+
+/// Untrusted candidate keys for matching against independently held local identities.
+pub fn filesystem_public_keys(remote: &Path) -> Result<BTreeMap<String, String>> {
+    let head: SyncHead =
+        serde_json::from_slice(&fs::read(remote.join("HEAD")).map_err(err)?).map_err(err)?;
+    let inventory: SyncInventory = FsStore(remote).get_json(&head.manifest)?;
+    Ok(inventory.public_keys)
+}
 
 impl FsStore<'_> {
     fn chunk_store(&self) -> ket_lang::ChunkStore {
@@ -1685,6 +1695,7 @@ fn ready(ws: &KetWorkspaceServer) -> Result<()> {
 fn build_push_bundle(
     ws: &KetWorkspaceServer,
     auth: Option<&RemoteAuth>,
+    previous: &[ShortLivedCert],
 ) -> Result<(
     FrontierCheckpoint,
     FrontierCheckpoint,
@@ -1740,7 +1751,11 @@ fn build_push_bundle(
         .iter()
         .map(|entry| encode(entry).map(|data| digest(&data)))
         .collect::<Result<_>>()?;
-    let mut certs_by_id: BTreeMap<String, ShortLivedCert> = BTreeMap::new();
+    let mut certs_by_id: BTreeMap<String, ShortLivedCert> = previous.iter()
+        .filter(|cert| cert.actor_id != signer.actor_id && ws.keys.get(&cert.actor_id)
+            .is_some_and(|key| key.public_key_b64 == cert.subject_public_key_b64))
+        .map(|cert| (cert.cert_id.clone(), cert.clone()))
+        .collect();
     if let Some(a) = auth {
         if let Some(ref c) = a.cert {
             certs_by_id.insert(c.cert_id.clone(), c.clone());
@@ -1805,6 +1820,8 @@ fn build_push_bundle(
         excision_records: ws.excision_records.clone(),
         tracks: Some(ws.effective_tracks_config()),
         track_heads,
+        required_plugins: ws.external_plugins.iter()
+            .map(|pin| (pin.id.clone(), pin.expected_sha512.clone())).collect(),
     };
     let manifest = digest(&encode(&inventory)?);
     let payload = format!("ket-sync-v1:{manifest}");
@@ -1834,7 +1851,7 @@ pub fn push_with_lock_ttl(
 ) -> Result<Transfer> {
     let _lock = ws.lock_snapshot()?;
     ready(ws)?;
-    let (initial, checkpoint, inventory, head) = build_push_bundle(ws, None)?;
+    let (initial, checkpoint, inventory, head) = build_push_bundle(ws, None, &[])?;
     if !inventory.excision_records.is_empty() || inventory.excision_epoch > 0 {
         let entries = ws.log.entries.try_as_slice()?;
         let verified_excised = verify_excision_sync_records(
@@ -1956,21 +1973,21 @@ pub fn push_url_with_timeouts(
     )?;
     let _lock = ws.lock_snapshot()?;
     ready(ws)?;
-    let (initial, checkpoint, inventory, head) = build_push_bundle(ws, resolved_auth.as_ref())?;
+    let refs = store.fetch_refs()?;
+    let previous = refs.head.zip(refs.inventory)
+        .map(|(head, inventory)| {
+            verify_head_and_inventory(ws, &head, &inventory, refs.crl.as_ref())
+                .map(|(verified, _, _)| verified)
+        })
+        .transpose()?;
+    let previous_certs = previous.as_ref().map_or(&[][..], |inv| inv.certs.as_slice());
+    let (initial, checkpoint, inventory, head) =
+        build_push_bundle(ws, resolved_auth.as_ref(), previous_certs)?;
     let mut stats = Transfer {
         frontier: ws.repo.frontier_id(),
         ..Transfer::default()
     };
-    let refs = store.fetch_refs()?;
-    let existing_audit_len = if let (Some(prev_head), Some(prev_inv)) = (refs.head, refs.inventory)
-    {
-        if let Some(ref crl) = refs.crl {
-            if ws.trusted_cas.contains_key(&crl.issuer_id) {
-                verify_crl_offline(&ws.trusted_cas, crl)?;
-            }
-        }
-        let (prev, _, _) =
-            verify_head_and_inventory(ws, &prev_head, &prev_inv, refs.crl.as_ref())?;
+    let existing_audit_len = if let Some(prev) = previous {
         let authorized_excision_advance = inventory.excision_epoch > prev.excision_epoch
             && inventory.excision_records.starts_with(&prev.excision_records);
         if prev.genesis != inventory.genesis
@@ -2799,6 +2816,12 @@ fn pull_from_store_locked(
     crl: Option<&SignedCrl>,
 ) -> Result<Transfer> {
     ws.check_remote_sync_anchor(remote_key, inventory)?;
+    for (id, digest) in &inventory.required_plugins {
+        let pin = ws.external_plugins.iter()
+            .find(|pin| pin.id == *id && pin.expected_sha512 == *digest)
+            .ok_or_else(|| format!("Required plugin {id:?} (SHA-512 {digest:?}) missing. Install locally and pass --plugin-pin FILE to ket clone"))?;
+        ket_lang::verify_external_plugin_digest(pin)?;
+    }
     let genesis: FrontierCheckpoint = store.get_json(&inventory.genesis)?;
     let latest: FrontierCheckpoint = store.get_json(&inventory.latest)?;
     let local_excision_epoch = ws.excision_records.last().map_or(0, |r| r.epoch);

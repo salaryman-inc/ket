@@ -414,6 +414,14 @@ impl KetHttpDaemon {
         url: String,
         auth: Option<crate::remote::RemoteAuth>,
     ) -> Result<(), String> {
+        self.subscribe_origin_with(url, move |_| Ok(auth.clone()))
+    }
+
+    pub fn subscribe_origin_with(
+        &self,
+        url: String,
+        auth: impl Fn(&str) -> Result<Option<crate::remote::RemoteAuth>, String> + Send + 'static,
+    ) -> Result<(), String> {
         super::upstream::subscribe(Arc::downgrade(&self.events), url, auth)
     }
 

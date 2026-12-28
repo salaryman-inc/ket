@@ -17,9 +17,9 @@ pub(super) struct Options {
     #[arg(long)]
     daemon: Option<String>,
     #[arg(long)]
-    cert: PathBuf,
+    cert: Option<PathBuf>,
     #[arg(long)]
-    key: PathBuf,
+    key: Option<PathBuf>,
     /// Optional local or orchestrator command invoked to renew expiring certificates
     #[arg(long)]
     renew_cmd: Option<String>,
@@ -253,17 +253,37 @@ impl Options {
                 .and_then(|client| client.token_for(origin).map(String::from))
                 .ok_or("Set KET_DAEMON_TOKEN or run in the matching daemon workspace")?
         };
-        let key: ActorKeyPair =
-            serde_json::from_slice(&fs::read(&self.key).map_err(|e| e.to_string())?)
-                .map_err(|_| "Invalid agent key file")?;
-        let cert: ShortLivedCert =
-            serde_json::from_slice(&fs::read(&self.cert).map_err(|e| e.to_string())?)
-                .map_err(|_| "Invalid agent certificate file")?;
-        let renewal = self.build_renewal(&cert)?;
-        let mut signer = AgentSigner::new(key, cert)?;
-        if let Some((renewer, config)) = renewal {
-            signer = signer.with_cert_renewal(renewer, config);
-        }
+        let signer = match (&self.key, &self.cert) {
+            (None, None)
+                if self.daemon.is_none()
+                    && self.ca_url.is_none()
+                    && self.renew_cmd.is_none()
+                    && self.oidc_token_file.is_none()
+                    && self.oidc_token_env.is_none()
+                    && self.oidc_token_cmd.is_none()
+                    && self.ca_pubkey_file.is_none()
+                    && self.crl_file.is_none()
+                    && self.ca_org.is_none()
+                    && self.ca_repo.is_none()
+                    && self.renew_ttl_secs.is_none()
+                    && !self.ca_delegate =>
+            {
+                crate::onboarding::agent_signer(self.renew_margin_ratio, self.renew_margin_secs)?
+            }
+            (Some(key), Some(cert)) => {
+                let key: ActorKeyPair = serde_json::from_slice(&fs::read(key).map_err(|e| e.to_string())?)
+                    .map_err(|_| "Invalid agent key file")?;
+                let cert: ShortLivedCert = serde_json::from_slice(&fs::read(cert).map_err(|e| e.to_string())?)
+                    .map_err(|_| "Invalid agent certificate file")?;
+                let renewal = self.build_renewal(&cert)?;
+                let mut signer = AgentSigner::new(key, cert)?;
+                if let Some((renewer, config)) = renewal {
+                    signer = signer.with_cert_renewal(renewer, config);
+                }
+                signer
+            }
+            _ => return Err("Specify both --cert and --key or use the workspace login".into()),
+        };
         let mut client = AgentClient::new(daemon, &token, signer, |message| {
             let _ = emit(&message);
         })?;
