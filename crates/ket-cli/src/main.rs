@@ -220,11 +220,13 @@ fn parse_profile(s: &str) -> McpProfile {
 }
 
 fn main() {
-    let cli = Cli::parse();
     let result = std::thread::Builder::new()
         .name("ket-main".to_string())
         .stack_size(8 * 1024 * 1024)
-        .spawn(move || run(cli))
+        .spawn(|| {
+            let cli = Cli::parse();
+            run(cli)
+        })
         .map_err(|e| format!("Failed to spawn CLI execution thread: {e}"))
         .and_then(|handle| {
             handle
@@ -617,4 +619,53 @@ fn run(cli: Cli) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_types_stay_compact_and_init_fits_under_1mib_stack() {
+        assert!(
+            std::mem::size_of::<Cli>() <= 512,
+            "Cli enum grew too large ({} bytes); box large subcommand variants",
+            std::mem::size_of::<Cli>()
+        );
+        assert!(
+            std::mem::size_of::<daily::Command>() <= 128,
+            "daily::Command grew too large ({} bytes)",
+            std::mem::size_of::<daily::Command>()
+        );
+
+        let handle = std::thread::Builder::new()
+            .name("ket-init-1mib".to_string())
+            .stack_size(1024 * 1024)
+            .spawn(|| {
+                let tmp = tempfile::tempdir().unwrap();
+                let root = tmp.path().join("repo");
+                let home = tmp.path().join("home");
+                std::fs::create_dir_all(&root).unwrap();
+                std::fs::write(root.join("app.py"), "def f():\n    return 1\n").unwrap();
+                let envs = EnvironmentsConfig::from_env_names(&["main"], true).unwrap();
+                init_ket_workspace_with_options(
+                    &root,
+                    Some("alice"),
+                    Some(&home),
+                    &InitKeyMode::Default,
+                    Some(envs),
+                )
+                .unwrap();
+                let ws = KetWorkspaceServer::new_with_key_home(
+                    &root,
+                    None,
+                    McpProfile::Full,
+                    Some(home),
+                )
+                .unwrap();
+                assert_eq!(ws.default_landing_env(), "main");
+            })
+            .unwrap();
+        handle.join().unwrap();
+    }
 }

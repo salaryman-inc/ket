@@ -5,6 +5,69 @@ use ket_daemon::KetWorkspaceServer;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
+#[derive(Args)]
+pub(crate) struct CreateArgs {
+    name: String,
+    /// Seed initial patches from an existing environment instead of genesis
+    #[arg(long = "from")]
+    from_env: Option<String>,
+    /// Allowed upstream environments in the promotion DAG (comma-separated)
+    #[arg(long, value_delimiter = ',')]
+    promote_from: Vec<String>,
+    /// Require independent approval (approver != author)
+    #[arg(long)]
+    require_approval: bool,
+    /// Minimum verification attestation tier: `none`, `self_attested`, or `runner_attested`
+    #[arg(long)]
+    min_verification_tier: Option<String>,
+    /// Confidentiality secret scope (defaults to secrets/<name>; pass "none" to disable)
+    #[arg(long)]
+    secret_scope: Option<String>,
+    /// Protect environment from accidental deletion
+    #[arg(long)]
+    protected: bool,
+    /// Initialize the configured secretScope in .ket/keyring.json immediately
+    #[arg(long)]
+    init_secret_scope: bool,
+    #[arg(long)]
+    key_file: Option<PathBuf>,
+    #[arg(long)]
+    cert_file: Option<PathBuf>,
+}
+
+#[derive(Args)]
+pub(crate) struct UpdateArgs {
+    name: String,
+    #[arg(long, action = clap::ArgAction::Set)]
+    require_approval: Option<bool>,
+    /// Comma-separated allowed upstream environments (pass empty string "" to clear)
+    #[arg(long)]
+    promote_from: Option<String>,
+    /// Minimum verification attestation tier: `none`, `self_attested`, or `runner_attested`
+    #[arg(long)]
+    min_verification_tier: Option<String>,
+    /// Confidentiality secret scope ("none" to disable, "default" for secrets/<name>)
+    #[arg(long)]
+    secret_scope: Option<String>,
+    #[arg(long, action = clap::ArgAction::Set)]
+    protected: Option<bool>,
+    #[arg(long)]
+    key_file: Option<PathBuf>,
+    #[arg(long)]
+    cert_file: Option<PathBuf>,
+}
+
+#[derive(Args)]
+pub(crate) struct SetDefaultArgs {
+    name: String,
+    #[arg(long)]
+    proposal_base: Option<String>,
+    #[arg(long)]
+    key_file: Option<PathBuf>,
+    #[arg(long)]
+    cert_file: Option<PathBuf>,
+}
+
 #[derive(Subcommand)]
 pub(crate) enum Action {
     /// List environments, promotion graph, Frontier labels, active gates, secret scopes, and open proposals
@@ -19,65 +82,11 @@ pub(crate) enum Action {
         json: bool,
     },
     /// Create a new project environment (requires canManagePolicy + ML-DSA-87 signing)
-    Create {
-        name: String,
-        /// Seed initial patches from an existing environment instead of genesis
-        #[arg(long = "from")]
-        from_env: Option<String>,
-        /// Allowed upstream environments in the promotion DAG (comma-separated)
-        #[arg(long, value_delimiter = ',')]
-        promote_from: Vec<String>,
-        /// Require independent approval (approver != author)
-        #[arg(long)]
-        require_approval: bool,
-        /// Minimum verification attestation tier: `none`, `self_attested`, or `runner_attested`
-        #[arg(long)]
-        min_verification_tier: Option<String>,
-        /// Confidentiality secret scope (defaults to secrets/<name>; pass "none" to disable)
-        #[arg(long)]
-        secret_scope: Option<String>,
-        /// Protect environment from accidental deletion
-        #[arg(long)]
-        protected: bool,
-        /// Initialize the configured secretScope in .ket/keyring.json immediately
-        #[arg(long)]
-        init_secret_scope: bool,
-        #[arg(long)]
-        key_file: Option<PathBuf>,
-        #[arg(long)]
-        cert_file: Option<PathBuf>,
-    },
+    Create(Box<CreateArgs>),
     /// Update declarative gates on an existing environment (requires canManagePolicy + ML-DSA-87 signing)
-    Update {
-        name: String,
-        #[arg(long, action = clap::ArgAction::Set)]
-        require_approval: Option<bool>,
-        /// Comma-separated allowed upstream environments (pass empty string "" to clear)
-        #[arg(long)]
-        promote_from: Option<String>,
-        /// Minimum verification attestation tier: `none`, `self_attested`, or `runner_attested`
-        #[arg(long)]
-        min_verification_tier: Option<String>,
-        /// Confidentiality secret scope ("none" to disable, "default" for secrets/<name>)
-        #[arg(long)]
-        secret_scope: Option<String>,
-        #[arg(long, action = clap::ArgAction::Set)]
-        protected: Option<bool>,
-        #[arg(long)]
-        key_file: Option<PathBuf>,
-        #[arg(long)]
-        cert_file: Option<PathBuf>,
-    },
+    Update(Box<UpdateArgs>),
     /// Set defaultLanding and optionally defaultProposalBase (requires canManagePolicy + ML-DSA-87 signing)
-    SetDefault {
-        name: String,
-        #[arg(long)]
-        proposal_base: Option<String>,
-        #[arg(long)]
-        key_file: Option<PathBuf>,
-        #[arg(long)]
-        cert_file: Option<PathBuf>,
-    },
+    SetDefault(Box<SetDefaultArgs>),
     /// Delete a non-protected, non-default environment not targeted by active proposals
     Delete {
         name: String,
@@ -102,7 +111,7 @@ pub(crate) enum Action {
     /// Manage proposals
     Proposal {
         #[command(subcommand)]
-        action: Proposal,
+        action: Box<Proposal>,
     },
 }
 
@@ -408,18 +417,19 @@ pub(super) fn run(ws: &mut KetWorkspaceServer, action: Action) -> Result<(), Str
         } => {
             return show(ws, &name, as_json);
         }
-        Action::Create {
-            name,
-            from_env,
-            promote_from,
-            require_approval,
-            min_verification_tier,
-            secret_scope,
-            protected,
-            init_secret_scope,
-            key_file,
-            cert_file,
-        } => {
+        Action::Create(create) => {
+            let CreateArgs {
+                name,
+                from_env,
+                promote_from,
+                require_approval,
+                min_verification_tier,
+                secret_scope,
+                protected,
+                init_secret_scope,
+                key_file,
+                cert_file,
+            } = *create;
             if let Some(ref tier) = min_verification_tier {
                 let _ = VerificationTier::parse(tier)?;
             }
@@ -443,16 +453,17 @@ pub(super) fn run(ws: &mut KetWorkspaceServer, action: Action) -> Result<(), Str
             }
             call_signed_tool(ws, "ket_env_create", args, &key, cert.as_ref())?
         }
-        Action::Update {
-            name,
-            require_approval,
-            promote_from,
-            min_verification_tier,
-            secret_scope,
-            protected,
-            key_file,
-            cert_file,
-        } => {
+        Action::Update(update) => {
+            let UpdateArgs {
+                name,
+                require_approval,
+                promote_from,
+                min_verification_tier,
+                secret_scope,
+                protected,
+                key_file,
+                cert_file,
+            } = *update;
             if let Some(ref tier) = min_verification_tier {
                 let _ = VerificationTier::parse(tier)?;
             }
@@ -484,12 +495,13 @@ pub(super) fn run(ws: &mut KetWorkspaceServer, action: Action) -> Result<(), Str
             }
             call_signed_tool(ws, "ket_env_update", args, &key, cert.as_ref())?
         }
-        Action::SetDefault {
-            name,
-            proposal_base,
-            key_file,
-            cert_file,
-        } => {
+        Action::SetDefault(set_default) => {
+            let SetDefaultArgs {
+                name,
+                proposal_base,
+                key_file,
+                cert_file,
+            } = *set_default;
             let (key, cert) = load_signer_and_cert(ws, key_file, cert_file)?;
             let mut args = json!({
                 "defaultLanding": name,
@@ -536,7 +548,7 @@ pub(super) fn run(ws: &mut KetWorkspaceServer, action: Action) -> Result<(), Str
                 cert.as_ref(),
             )?
         }
-        Action::Proposal { action } => match proposal(ws, action)? {
+        Action::Proposal { action } => match proposal(ws, *action)? {
             Some(v) => v,
             None => return Ok(()),
         },

@@ -37,14 +37,14 @@ pub(super) enum Command {
     /// Inspect and promote environments or manage proposals
     Env {
         #[command(subcommand)]
-        action: Option<env::Action>,
+        action: Option<Box<env::Action>>,
     },
     /// Promote an environment or proposal
     Promote(env::Promote),
     /// Create, combine, approve, or list proposals
     Proposal {
         #[command(subcommand)]
-        action: env::Proposal,
+        action: Box<env::Proposal>,
     },
     /// Excise a compromised actor and causally tainted changes
     Excise {
@@ -133,7 +133,7 @@ pub(super) fn run(command: Command) -> Result<(), String> {
         Command::Revert { patch } => history::revert(&mut ws, &patch),
         Command::Resolve(args) => resolve::run(&mut ws, &args),
         Command::Env { action } => {
-            env::run(&mut ws, action.unwrap_or(env::Action::List { json: false }))
+            env::run(&mut ws, action.map_or(env::Action::List { json: false }, |a| *a))
         }
         Command::Promote(args) => env::run(&mut ws, env::Action::Promote(args)),
         Command::Proposal { action } => env::run(&mut ws, env::Action::Proposal { action }),
