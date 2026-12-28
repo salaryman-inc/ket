@@ -167,9 +167,9 @@ fn workflows_satisfy_security_audit_and_required_ruleset_checks() {
     let ci = fs::read_to_string(workflows_dir.join("ci.yml")).unwrap();
     for required_check in [
         "name: Workflow Security Audit",
-        "name: Lean 4, Clippy & Workspace Tests",
-        "name: Windows workspace persistence",
-        "name: macOS Clippy & Workspace Tests",
+        "name: Linux CI (Full Suite & Lean 4)",
+        "name: macOS CI (Clippy & OS Tests)",
+        "name: Windows CI (Clippy & OS Tests)",
     ] {
         assert!(
             ci.contains(required_check),
@@ -180,6 +180,19 @@ fn workflows_satisfy_security_audit_and_required_ruleset_checks() {
     assert!(ci.contains("runs-on: macos-latest"));
     assert!(ci.contains("runs-on: windows-latest"));
     assert!(ci.contains("KET_REQUIRE_LEAN_ORACLE: \"1\""));
+
+    let nightly = fs::read_to_string(workflows_dir.join("nightly.yml")).unwrap();
+    for expected in [
+        "ubuntu-latest",
+        "ubuntu-24.04-arm",
+        "macos-latest",
+        "windows-latest",
+    ] {
+        assert!(
+            nightly.contains(expected),
+            "nightly.yml missing matrix runner `{expected}`"
+        );
+    }
 
     let release = fs::read_to_string(workflows_dir.join("release.yml")).unwrap();
     for target in [

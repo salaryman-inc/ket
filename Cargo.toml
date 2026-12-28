@@ -28,6 +28,9 @@ dead_code = "deny"
 unreachable_pub = "deny"
 missing_debug_implementations = "deny"
 
+[workspace.lints.cargo]
+unused_dependencies = "deny"
+
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }
 pedantic = { level = "deny", priority = -1 }
@@ -104,6 +107,12 @@ codegen-units = 256
 opt-level = 2
 debug = false
 
+[profile.dev.package.ket-crypto]
+opt-level = 2
+
+[profile.dev.package.ket-core]
+opt-level = 2
+
 [profile.test]
 opt-level = 0
 debug = "line-tables-only"
@@ -113,6 +122,12 @@ codegen-units = 256
 [profile.test.package."*"]
 opt-level = 2
 debug = false
+
+[profile.test.package.ket-crypto]
+opt-level = 2
+
+[profile.test.package.ket-core]
+opt-level = 2
 
 [profile.release]
 opt-level = 3

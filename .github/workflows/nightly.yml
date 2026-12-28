@@ -1,0 +1,241 @@
+name: Nightly Full Matrix
+
+on:
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  full-matrix:
+    name: Nightly Full Tests (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Linux x86_64
+            os: ubuntu-latest
+            is_linux: true
+            is_windows: false
+          - label: Linux arm64
+            os: ubuntu-24.04-arm
+            is_linux: true
+            is_windows: false
+          - label: macOS arm64
+            os: macos-latest
+            is_linux: false
+            is_windows: false
+          - label: Windows x86_64
+            os: windows-latest
+            is_linux: false
+            is_windows: true
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - name: Exclude build and temp paths from Windows Defender
+        if: matrix.is_windows
+        shell: pwsh
+        run: |
+          Add-MpPreference -ExclusionPath "$PWD", "$env:USERPROFILE\.cargo", "$env:TEMP" -ErrorAction SilentlyContinue
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2
+        with:
+          tool: nextest
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: nightly-${{ matrix.label }}
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+
+      - name: Install pinned TypeScript compiler (scripts disabled)
+        shell: bash
+        run: npm install -g --ignore-scripts typescript@5.9.3
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install bubblewrap for Linux OS witness sandbox tests
+        if: matrix.is_linux
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap apparmor-profiles apparmor-utils
+          if [ -f /usr/share/apparmor/extra-profiles/bwrap-userns-restrict ]; then
+            sudo install -m 0644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/bwrap-userns-restrict
+            sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
+          fi
+          bwrap --unshare-net --ro-bind / / --dev /dev --proc /proc -- /bin/true
+
+      - name: Grant AppContainer access to NUL device and read-only toolchains
+        if: matrix.is_windows
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $code = @'
+          using System;
+          using System.Runtime.InteropServices;
+
+          public static class KetNulDeviceAcl {
+              private const int SE_FILE_OBJECT = 1;
+              private const uint DACL_SECURITY_INFORMATION = 0x00000004;
+              private const uint FILE_GENERIC_READ_WRITE = 0x001201BF;
+              private const int GRANT_ACCESS = 1;
+              private const int NO_INHERITANCE = 0;
+              private const int TRUSTEE_IS_SID = 0;
+              private const int TRUSTEE_IS_WELL_KNOWN_GROUP = 5;
+
+              [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+              private struct TRUSTEE {
+                  public IntPtr pMultipleTrustee;
+                  public int MultipleTrusteeOperation;
+                  public int TrusteeForm;
+                  public int TrusteeType;
+                  public IntPtr ptstrName;
+              }
+
+              [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+              private struct EXPLICIT_ACCESS {
+                  public uint grfAccessPermissions;
+                  public int grfAccessMode;
+                  public uint grfInheritance;
+                  public TRUSTEE Trustee;
+              }
+
+              [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+              private static extern bool ConvertStringSidToSidW(string StringSid, out IntPtr Sid);
+
+              [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+              private static extern uint GetNamedSecurityInfoW(
+                  string pObjectName, int ObjectType, uint SecurityInfo,
+                  out IntPtr ppsidOwner, out IntPtr ppsidGroup, out IntPtr ppDacl, out IntPtr ppSacl, out IntPtr ppSecurityDescriptor);
+
+              [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+              private static extern bool ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                  IntPtr SecurityDescriptor, uint RequestedStringSDRevision, uint SecurityInformation,
+                  out IntPtr StringSecurityDescriptor, out uint StringSecurityDescriptorLen);
+
+              [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+              private static extern uint SetEntriesInAclW(
+                  uint cCountOfExplicitEntries, ref EXPLICIT_ACCESS pListOfExplicitEntries, IntPtr OldAcl, out IntPtr NewAcl);
+
+              [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+              private static extern uint SetNamedSecurityInfoW(
+                  string pObjectName, int ObjectType, uint SecurityInfo,
+                  IntPtr psidOwner, IntPtr psidGroup, IntPtr pDacl, IntPtr pSacl);
+
+              [DllImport("kernel32.dll")]
+              private static extern IntPtr LocalFree(IntPtr hMem);
+
+              public static string EnsureAllAppPackagesReadWrite() {
+                  IntPtr o, g, oldDacl, s, sd;
+                  uint rc = GetNamedSecurityInfoW(@"\\.\NUL", SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, out o, out g, out oldDacl, out s, out sd);
+                  if (rc != 0) throw new InvalidOperationException("GetNamedSecurityInfoW(\\\\.\\NUL) failed: " + rc);
+                  try {
+                      IntPtr sddlPtr; uint sddlLen;
+                      if (ConvertSecurityDescriptorToStringSecurityDescriptorW(sd, 1, DACL_SECURITY_INFORMATION, out sddlPtr, out sddlLen)) {
+                          string sddl = Marshal.PtrToStringUni(sddlPtr);
+                          LocalFree(sddlPtr);
+                          if (sddl != null && (sddl.Contains(";;;AC)") || sddl.Contains(";;;S-1-15-2-1)"))) {
+                              return "already-present: " + sddl;
+                          }
+                      }
+                      IntPtr sid;
+                      if (!ConvertStringSidToSidW("S-1-15-2-1", out sid)) {
+                          throw new InvalidOperationException("ConvertStringSidToSidW failed: " + Marshal.GetLastWin32Error());
+                      }
+                      try {
+                          EXPLICIT_ACCESS ea = new EXPLICIT_ACCESS {
+                              grfAccessPermissions = FILE_GENERIC_READ_WRITE,
+                              grfAccessMode = GRANT_ACCESS,
+                              grfInheritance = NO_INHERITANCE,
+                              Trustee = new TRUSTEE {
+                                  pMultipleTrustee = IntPtr.Zero,
+                                  MultipleTrusteeOperation = 0,
+                                  TrusteeForm = TRUSTEE_IS_SID,
+                                  TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP,
+                                  ptstrName = sid
+                              }
+                          };
+                          IntPtr newDacl;
+                          rc = SetEntriesInAclW(1, ref ea, oldDacl, out newDacl);
+                          if (rc != 0) throw new InvalidOperationException("SetEntriesInAclW failed: " + rc);
+                          try {
+                              rc = SetNamedSecurityInfoW(@"\\.\NUL", SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, IntPtr.Zero, IntPtr.Zero, newDacl, IntPtr.Zero);
+                              if (rc != 0) throw new InvalidOperationException("SetNamedSecurityInfoW(\\\\.\\NUL) failed: " + rc);
+                              return "granted-S-1-15-2-1";
+                          } finally { LocalFree(newDacl); }
+                      } finally { LocalFree(sid); }
+                  } finally { LocalFree(sd); }
+              }
+          }
+          '@
+          Add-Type -TypeDefinition $code
+          Write-Host "Windows NUL device AppContainer ACL: $([KetNulDeviceAcl]::EnsureAllAppPackagesReadWrite())"
+
+          $roDirs = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+          $candidates = [System.Collections.Generic.List[string]]::new()
+          foreach ($d in @(
+            $env:RUSTUP_HOME,
+            (Join-Path $env:USERPROFILE ".rustup"),
+            (Split-Path (Get-Command python).Source),
+            (Split-Path (Get-Command node).Source),
+            (Split-Path (Get-Command tsc.cmd).Source)
+          )) {
+            if ($d) { $candidates.Add($d) }
+          }
+          foreach ($cargoHome in @($env:CARGO_HOME, (Join-Path $env:USERPROFILE ".cargo"))) {
+            if ($cargoHome -and (Test-Path $cargoHome)) {
+              $regDir = Join-Path $cargoHome "registry"
+              if (-not (Test-Path $regDir)) { New-Item -ItemType Directory -Path $regDir -Force | Out-Null }
+              foreach ($sub in @("bin", "registry", "git")) {
+                $candidates.Add((Join-Path $cargoHome $sub))
+              }
+            }
+          }
+          foreach ($candidate in $candidates) {
+            if ($candidate -and (Test-Path $candidate)) {
+              $null = $roDirs.Add((Resolve-Path $candidate).Path)
+            }
+          }
+          $procs = foreach ($dir in $roDirs) {
+            Write-Host "Pre-granting S-1-15-2-1 RX on read-only toolchain: $dir"
+            Start-Process -FilePath "$env:SystemRoot\System32\icacls.exe" `
+              -ArgumentList @("`"$dir`"", "/grant", "*S-1-15-2-1:(OI)(CI)(RX)", "/Q", "/C") `
+              -NoNewWindow -PassThru
+          }
+          foreach ($p in $procs) { $p.WaitForExit() }
+
+      - name: Run full Rust test suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo nextest run --locked --workspace --no-fail-fast
+          cargo test --doc --workspace --locked
