@@ -29,6 +29,14 @@ Ket enforces a strict separation between **client/edge execution**, **multi-tena
 | **Outbound Verifier (`ket runner`, planned #199)** | Runner cert key only (never author keys) | **Yes** (inside OS sandbox) | Optional self-hostable worker connecting outbound to `ket-server` to run Loop-1/Loop-2 checks, remote Setup A MCP verification, and sign independent `runner_attested` `VerificationAttestation`s (`verifier != author`). |
 | **External Platforms (KetHub, CI, Sentinel Agents, Deployers)** | Own service identities only | Optional (managed microVMs / deploy pipelines) | Consumes Ket's unified `KetEvent` stream (#201), `SecurityEvent` signals & actuators (#200), semantic Frontier diffs (#203), and `ket.verifier/v1` protocol (#199) for hosted microVM fleets, deployment preview URLs (#210), billing, anomaly detection, and multi-repo web UI. |
 
+### Plugin distribution and execution (planned)
+
+The [repository lock](https://github.com/salaryman-inc/ket/issues/242) belongs to the selected Frontier and works offline. Clients and authorized runners verify platform artifacts against the lock and current trust policy. A repository cannot grant itself permission to execute a new publisher’s code.
+
+`ket-server` distributes requirements and may mirror signed packages under access and retention policies. Push replay validates recorded operations without loading handlers. When the server lacks the bytes for a text merge, an authorized client can submit an explicit resolution. The server cannot infer one from digests alone.
+
+External platforms such as KetHub can use the same interfaces to propose upgrades and request analysis in isolated workers. Apply source permissions to worker inputs, cached results and historical indexes. See the [plugin lifecycle](languages-and-polyglot.md#plugin-lifecycle-roadmap) for fallback and migration behavior.
+
 ## Hosted Multi-Tenant Server (`ket-server`)
 
 `ket-server` extends Ket from single-repo local workspaces to multi-developer teams and cloud agent fleets while preserving every zero-trust invariant:
