@@ -413,6 +413,7 @@ fn direct_ket_resolve_supports_take_and_base_variant_surgical_edits_fail_closed(
         json!({
             "symbol": "pricing::calcTax",
             "take": 2,
+            "goalId":"tax", "sessionId":"resolver", "metadata":{"task":"42"},
             "rationale": "Accept variant 2 with Math.round"
         }),
         &alice,
@@ -420,6 +421,10 @@ fn direct_ket_resolve_supports_take_and_base_variant_surgical_edits_fail_closed(
     .unwrap();
     assert_eq!(resolved_take["ok"], true, "{resolved_take}");
     assert_eq!(resolved_take["remainingSuperpositions"], 0);
+    let resolution = &ws.log.entries.last().unwrap().patch;
+    assert_eq!(resolution.goal_id.as_deref(), Some("tax"));
+    assert_eq!(resolution.session_id(), Some("resolver"));
+    assert_eq!(resolution.metadata["task"], "42");
     let after_take = ws
         .call_tool("ket_read", &json!({ "symbol": "pricing::calcTax" }))
         .unwrap();

@@ -62,7 +62,7 @@ impl EventHub {
         &self,
         event_type: impl Into<String>,
         actor_id: Option<String>,
-        goal_id: Option<String>,
+        correlation: Option<ket_core::PatchCorrelation>,
         payload: Value,
     ) -> KetEvent {
         let mut guard = self
@@ -73,7 +73,7 @@ impl EventHub {
         let (_seq, event) = guard.buffer.push_with(|seq| {
             KetEvent::new(seq, event_type, tenant, payload)
                 .with_actor_id(actor_id)
-                .with_goal_id(goal_id)
+                .with_correlation(correlation)
         });
         if event.event_type == "upstream.frontier" {
             guard.upstream = Some(event.payload.clone());
@@ -183,7 +183,7 @@ pub(super) struct Snapshot {
     authority: ReadAuthoritySnapshot,
     excised: BTreeSet<String>,
     finality: ket_core::FinalityController,
-    patch_meta: BTreeMap<String, (String, Option<String>)>,
+    patch_meta: BTreeMap<String, (String, ket_core::PatchCorrelation)>,
     latest_patch_id: Option<String>,
     store_root: PathBuf,
     fingerprint: WorkspaceDirFingerprint,
@@ -266,6 +266,8 @@ fn build_ui_state(
                 "author": patch.author,
                 "intent": patch.intent,
                 "goalId": patch.goal_id,
+                "sessionId": patch.session_id(),
+                "metadata": patch.metadata,
                 "baseFrontier": patch.base_frontier,
                 "signatureVerified": signature_verified,
             });
@@ -282,6 +284,8 @@ fn build_ui_state(
             "author": patch.author,
             "intent": patch.intent,
             "goalId": patch.goal_id,
+            "sessionId": patch.session_id(),
+            "metadata": patch.metadata,
             "baseFrontier": patch.base_frontier,
             "parents": patch.parents,
             "mutatedNodes": mutated_nodes,
@@ -365,6 +369,8 @@ fn build_ui_state(
                 "author": p.author,
                 "intent": p.intent,
                 "goalId": p.goal_id,
+                "sessionId": p.session_id(),
+                "metadata": p.metadata,
                 "baseFrontier": p.base_frontier,
                 "parents": p.parents,
                 "mutatedNodes": p.mutates.iter().map(GraphOp::target_node_id).collect::<Vec<_>>(),
@@ -486,7 +492,13 @@ impl Snapshot {
         for entry in entries {
             patch_meta.insert(
                 entry.patch.id.clone(),
-                (entry.patch.author.clone(), entry.patch.goal_id.clone()),
+                (entry.patch.author.clone(), entry.patch.correlation()),
+            );
+        }
+        for patch in &ws.repo.pending_patches {
+            patch_meta.insert(
+                patch.id.clone(),
+                (patch.author.clone(), patch.correlation()),
             );
         }
         let latest_patch_id = entries.last().map(|e| e.patch.id.clone());
@@ -534,16 +546,25 @@ impl Snapshot {
         })
     }
     pub(super) fn changes(&self, previous: &Self, events: &EventHub) {
-        let (latest_actor, latest_goal) = if self.latest_patch_id == previous.latest_patch_id {
+        let (latest_actor, latest_correlation) = if self.latest_patch_id == previous.latest_patch_id
+        {
             (None, None)
         } else {
             self.latest_patch_id
                 .as_deref()
                 .and_then(|pid| self.patch_meta.get(pid))
-                .map_or((None, None), |(actor, goal)| {
-                    (Some(actor.clone()), goal.clone())
+                .map_or((None, None), |(actor, tags)| {
+                    (Some(actor.clone()), Some(tags.clone()))
                 })
         };
+        let pending = self.status["pendingPatches"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .rev()
+            .filter_map(Value::as_str)
+            .find(|id| !previous.patch_meta.contains_key(*id))
+            .and_then(|id| self.patch_meta.get(id));
         for bundle in &self.escalations {
             if !previous.escalations.iter().any(|old| {
                 old["nodeId"] == bundle["nodeId"]
@@ -570,8 +591,8 @@ impl Snapshot {
         if self.frontier != previous.frontier {
             events.publish(
                 event_types::FRONTIER_ADVANCED,
-                latest_actor,
-                latest_goal,
+                latest_actor.clone(),
+                latest_correlation.clone(),
                 json!({
                     "frontier": self.frontier,
                     "previousFrontier": previous.frontier,
@@ -605,8 +626,8 @@ impl Snapshot {
             };
             events.publish(
                 event_type,
-                None,
-                None,
+                pending.map(|(actor, _)| actor.clone()).or(latest_actor),
+                pending.map(|(_, tags)| tags.clone()).or(latest_correlation),
                 json!({
                     "frontier": self.frontier,
                     "count": curr_sup,
@@ -622,8 +643,8 @@ impl Snapshot {
                 .map_or(0, Vec::len);
             events.publish(
                 event_types::FRONTIER_PENDING,
-                None,
-                None,
+                pending.map(|(actor, _)| actor.clone()),
+                pending.map(|(_, tags)| tags.clone()),
                 json!({ "frontier": self.frontier, "count": count }),
             );
         }
@@ -672,13 +693,13 @@ impl Snapshot {
             crate::workspace::finality_events(&previous.finality, &self.finality)
         {
             let payload = serde_json::from_str::<Value>(&payload_json).unwrap_or(Value::Null);
-            let (actor_id, goal_id) = payload["patchId"]
+            let (actor_id, correlation) = payload["patchId"]
                 .as_str()
                 .and_then(|pid| self.patch_meta.get(pid))
-                .map_or((None, None), |(actor, goal)| {
-                    (Some(actor.clone()), goal.clone())
+                .map_or((None, None), |(actor, tags)| {
+                    (Some(actor.clone()), Some(tags.clone()))
                 });
-            events.publish(event_type, actor_id, goal_id, payload);
+            events.publish(event_type, actor_id, correlation, payload);
         }
     }
     pub(super) fn resolve_actor_policy(

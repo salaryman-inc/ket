@@ -1,6 +1,85 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+pub fn validate_metadata(metadata: &BTreeMap<String, String>) -> Result<(), String> {
+    if metadata.len() > 16 {
+        return Err("metadata accepts at most 16 entries".into());
+    }
+    for (key, value) in metadata {
+        if key.is_empty() || key.len() > 64 || !key.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err("metadata keys must contain 1–64 visible ASCII characters".into());
+        }
+        if value.chars().count() > 256 || value.chars().any(char::is_control) {
+            return Err(
+                "metadata values must contain at most 256 characters without controls".into(),
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn deserialize_metadata<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeMap<String, String>, D::Error> {
+    use serde::de::{Error, MapAccess, Visitor};
+    struct MetadataVisitor;
+    impl<'de> Visitor<'de> for MetadataVisitor {
+        type Value = BTreeMap<String, String>;
+        fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            fmt.write_str("a metadata object with string values")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut entries = BTreeMap::new();
+            while let Some((key, value)) = map.next_entry::<String, String>()? {
+                if entries.insert(key, value).is_some() {
+                    return Err(A::Error::custom("duplicate metadata key"));
+                }
+                if entries.len() > 16 {
+                    return Err(A::Error::custom("metadata accepts at most 16 entries"));
+                }
+            }
+            validate_metadata(&entries).map_err(A::Error::custom)?;
+            Ok(entries)
+        }
+    }
+    d.deserialize_map(MetadataVisitor)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PatchCorrelation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "deserialize_metadata"
+    )]
+    pub metadata: BTreeMap<String, String>,
+}
+
+impl PatchCorrelation {
+    pub fn from_args(args: &serde_json::Value) -> Result<Self, String> {
+        Self::deserialize(args).map_err(|e| format!("Invalid patch correlation: {e}"))
+    }
+}
+
+impl CausalPatch {
+    pub fn session_id(&self) -> Option<&str> {
+        self.principal.as_ref()?.session_id.as_deref()
+    }
+
+    pub fn correlation(&self) -> PatchCorrelation {
+        PatchCorrelation {
+            goal_id: self.goal_id.clone(),
+            session_id: self.session_id().map(str::to_owned),
+            metadata: self.metadata.clone(),
+        }
+    }
+}
+
 pub type NodeId = String;
 pub type ModuleName = String;
 pub type PatchId = String;
@@ -331,6 +410,14 @@ pub struct Witness {
 pub struct SuperpositionVariant {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "crate::deserialize_metadata"
+    )]
+    pub metadata: BTreeMap<String, String>,
     pub patch_id: PatchId,
     pub author: ActorId,
     pub intent: String,
@@ -667,6 +754,12 @@ pub struct CausalPatch {
     pub intent: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal_id: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "deserialize_metadata"
+    )]
+    pub metadata: BTreeMap<String, String>,
     pub base_frontier: FrontierId,
     #[serde(default)]
     pub parents: Vec<PatchId>,

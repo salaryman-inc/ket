@@ -1182,6 +1182,7 @@ fn opentelemetry_structured_telemetry_and_otlp_export_capture_solve_verify_confl
         )]);
         let mut repo = KetRepo::new(base.clone(), vec![]);
         repo.submit_patch(CausalPatch {
+            metadata: std::collections::BTreeMap::new(),
             id: "p_a".to_string(),
             author: "agent-a".to_string(),
             intent: "variant a".to_string(),
@@ -1205,6 +1206,7 @@ fn opentelemetry_structured_telemetry_and_otlp_export_capture_solve_verify_confl
             authorization: None,
         });
         repo.submit_patch(CausalPatch {
+            metadata: std::collections::BTreeMap::new(),
             id: "p_b".to_string(),
             author: "agent-b".to_string(),
             intent: "variant b".to_string(),
@@ -1232,6 +1234,7 @@ fn opentelemetry_structured_telemetry_and_otlp_export_capture_solve_verify_confl
 
         let mut repo2 = KetRepo::new(base, vec![]);
         repo2.submit_patch(CausalPatch {
+            metadata: std::collections::BTreeMap::new(),
             id: "p_bad_assume".to_string(),
             author: "agent-c".to_string(),
             intent: "stale assumption".to_string(),

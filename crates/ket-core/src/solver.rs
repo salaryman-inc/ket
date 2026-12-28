@@ -908,6 +908,8 @@ impl KetRepo {
             "ket.solve",
             previous_frontier = %previous_frontier,
             pending = self.pending_patches.len(),
+            goalId = self.pending_patches.last().and_then(|p| p.goal_id.as_deref()),
+            sessionId = self.pending_patches.last().and_then(CausalPatch::session_id),
         )
         .entered();
         if self.pending_patches.is_empty() {
@@ -1205,6 +1207,10 @@ impl KetRepo {
                                     variants: vec![
                                         SuperpositionVariant {
                                             goal_id: head_writer.and_then(|w| w.goal_id.clone()),
+                                            session_id: head_writer
+                                                .and_then(|w| w.session_id().map(str::to_owned)),
+                                            metadata: head_writer
+                                                .map_or_else(BTreeMap::new, |w| w.metadata.clone()),
                                             patch_id: head_writer.map_or_else(
                                                 || format!("frontier:{current_frontier}"),
                                                 |w| w.id.clone(),
@@ -1230,6 +1236,8 @@ impl KetRepo {
                                         },
                                         SuperpositionVariant {
                                             goal_id: p.goal_id.clone(),
+                                            session_id: p.session_id().map(str::to_owned),
+                                            metadata: p.metadata.clone(),
                                             patch_id: p.id.clone(),
                                             author: p.author.clone(),
                                             intent: p.intent.clone(),
@@ -1277,6 +1285,10 @@ impl KetRepo {
                                     variants: vec![
                                         SuperpositionVariant {
                                             goal_id: head_writer.and_then(|w| w.goal_id.clone()),
+                                            session_id: head_writer
+                                                .and_then(|w| w.session_id().map(str::to_owned)),
+                                            metadata: head_writer
+                                                .map_or_else(BTreeMap::new, |w| w.metadata.clone()),
                                             patch_id: head_writer.map_or_else(
                                                 || format!("frontier:{current_frontier}"),
                                                 |w| w.id.clone(),
@@ -1302,6 +1314,8 @@ impl KetRepo {
                                         },
                                         SuperpositionVariant {
                                             goal_id: p.goal_id.clone(),
+                                            session_id: p.session_id().map(str::to_owned),
+                                            metadata: p.metadata.clone(),
                                             patch_id: p.id.clone(),
                                             author: p.author.clone(),
                                             intent: p.intent.clone(),

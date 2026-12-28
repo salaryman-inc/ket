@@ -180,6 +180,7 @@ fn ket_server_sync_push_rejects_write_down_and_redacts_prometheus_metrics() {
     remote::push_target(&ws, &repo_url, Some(&auth)).unwrap();
 
     let mut malicious_patch = ket_core::CausalPatch {
+        metadata: std::collections::BTreeMap::new(),
         id: "p_malicious_writedown".to_string(),
         author: "alice".to_string(),
         intent: format!("Write-down referencing {opaque_id}"),

@@ -89,8 +89,8 @@ fn listen(
             };
             hub.publish(
                 "upstream.frontier",
-                None,
-                None,
+                event["actorId"].as_str().map(str::to_owned),
+                ket_core::PatchCorrelation::from_args(&event).ok(),
                 json!({"remote":"origin", "frontier":frontier, "seq":cursor}),
             );
         }

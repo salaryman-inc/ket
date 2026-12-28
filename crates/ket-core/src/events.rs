@@ -5,7 +5,7 @@ use crate::finality::FinalityState;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -141,6 +141,14 @@ pub struct KetEvent {
     pub actor_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "crate::deserialize_metadata"
+    )]
+    pub metadata: BTreeMap<String, String>,
     pub payload: Value,
 }
 
@@ -198,6 +206,8 @@ impl KetEvent {
             tenant,
             actor_id: None,
             goal_id: None,
+            session_id: None,
+            metadata: BTreeMap::new(),
             payload,
         }
     }
@@ -227,6 +237,16 @@ impl KetEvent {
     #[must_use]
     pub fn with_actor_id(mut self, actor_id: Option<String>) -> Self {
         self.actor_id = actor_id.filter(|s| !s.trim().is_empty());
+        self
+    }
+
+    #[must_use]
+    pub fn with_correlation(mut self, correlation: Option<crate::PatchCorrelation>) -> Self {
+        if let Some(tags) = correlation {
+            self = self.with_goal_id(tags.goal_id);
+            self.session_id = tags.session_id;
+            self.metadata = tags.metadata;
+        }
         self
     }
 

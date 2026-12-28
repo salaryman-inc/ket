@@ -90,9 +90,8 @@ pub(super) struct SpawnArgs {
     /// Comma-separated allowed target tracks (default: workspace defaultLanding track)
     #[arg(long, value_delimiter = ',')]
     tracks: Vec<String>,
-    /// Optional default narrative/story goalId attached to patches landed from this lens
-    #[arg(long)]
-    goal: Option<String>,
+    #[command(flatten)]
+    correlation: crate::CorrelationArgs,
     /// Certificate lifetime in seconds (1..=86400, default: 3600)
     #[arg(long, default_value_t = 3600)]
     ttl: u64,
@@ -506,6 +505,7 @@ fn spawn_watch_helper(src_dir: &Path, store_root: &Path, lens_dir: &Path) -> Res
 }
 
 fn spawn(args: SpawnArgs) -> Result<(), String> {
+    let correlation = args.correlation.parse()?;
     validate_actor_name(&args.actor)?;
     let cwd_lens = daily::discover_lens_cwd()?;
     let (src_dir, store_opt, _, _) =
@@ -639,7 +639,9 @@ fn spawn(args: SpawnArgs) -> Result<(), String> {
         store_root: Some(canon_store.clone()),
         source_dir: Some(canon_source.clone()),
         actor_id: Some(args.actor.clone()),
-        goal_id: args.goal.clone(),
+        goal_id: correlation.goal_id.clone(),
+        session_id: correlation.session_id.clone(),
+        metadata: correlation.metadata.clone(),
         key_file: Some(key_path.clone()),
         cert_file: Some(cert_path.clone()),
     };
@@ -656,7 +658,7 @@ fn spawn(args: SpawnArgs) -> Result<(), String> {
         LensRegistryEntry {
             path: canon_lens.clone(),
             actor_id: Some(args.actor.clone()),
-            goal_id: args.goal.clone(),
+            goal_id: correlation.goal_id.clone(),
             cert_id: Some(cert.cert_id.clone()),
             cert_file: Some(cert_path.clone()),
             key_file: Some(key_path.clone()),
@@ -693,7 +695,9 @@ fn spawn(args: SpawnArgs) -> Result<(), String> {
                 "storeRoot": canon_store,
                 "sourceDir": canon_source,
                 "actorId": args.actor,
-                "goalId": args.goal,
+                "goalId": correlation.goal_id,
+                "sessionId": correlation.session_id,
+                "metadata": correlation.metadata,
                 "baseFrontier": manifest.base_frontier,
                 "files": manifest.file_hashes.len(),
                 "certId": cert.cert_id,
@@ -721,7 +725,7 @@ fn spawn(args: SpawnArgs) -> Result<(), String> {
             allowed_modules.join(","),
             allowed_tracks.join(",")
         );
-        if let Some(ref g) = args.goal {
+        if let Some(ref g) = correlation.goal_id {
             println!("  goalId:  {g}");
         }
         println!("  keyFile: {}", key_path.display());
@@ -853,6 +857,8 @@ fn list(args: &ListArgs) -> Result<(), String> {
             "dirtySymbols": dirty_symbols,
             "actorId": actor_id,
             "goalId": goal_id,
+            "sessionId": manifest.session_id,
+            "metadata": manifest.metadata,
             "certId": cert_id,
             "certStatus": cert_status,
             "certExpiresAt": cert_expires_at,

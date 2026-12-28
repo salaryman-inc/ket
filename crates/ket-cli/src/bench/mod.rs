@@ -227,6 +227,7 @@ fn body(value: usize) -> String {
 
 fn patch(i: usize, op: GraphOp) -> CausalPatch {
     CausalPatch {
+        metadata: std::collections::BTreeMap::new(),
         id: format!("p{i}"),
         author: format!("agent{i}"),
         intent: "bench".into(),

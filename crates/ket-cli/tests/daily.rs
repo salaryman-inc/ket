@@ -449,6 +449,12 @@ fn resolve_agent_conflict_across_processes_with_enrolled_human() {
         &[
             "resolve",
             "b::tax",
+            "--goal",
+            "billing",
+            "--session",
+            "decision",
+            "--meta",
+            "issue=42",
             "--file",
             answer.path().to_str().unwrap(),
         ],
@@ -460,6 +466,9 @@ fn resolve_agent_conflict_across_processes_with_enrolled_human() {
         .contains("return 13"));
     let resolution = &ws.log.entries.last().unwrap().patch;
     assert_eq!(resolution.author, "alice");
+    assert_eq!(resolution.goal_id.as_deref(), Some("billing"));
+    assert_eq!(resolution.session_id(), Some("decision"));
+    assert_eq!(resolution.metadata["issue"], "42");
     assert!(matches!(
         resolution.mutates[0],
         ket_core::GraphOp::ResolveSuperposition { .. }

@@ -109,6 +109,12 @@ fn two_spawned_agent_lenses_work_concurrently_on_live_http_daemon_with_scoped_mo
             "dev",
             "--goal",
             "goal-billing",
+            "--session",
+            "billing-session",
+            "--meta",
+            "ticket=123",
+            "--meta",
+            "run=original",
             "--ttl",
             "3600",
             "--json",
@@ -176,9 +182,23 @@ fn two_spawned_agent_lenses_work_concurrently_on_live_http_daemon_with_scoped_mo
     let watch_once = h.ket(&billing_subdir, &["watch", "--once"]);
     assert!(watch_once.contains("billing.py"), "{watch_once}");
 
-    let land_a = h.ket(&billing_subdir, &["land", "-m", "Update invoice total"]);
+    h.fails(&billing_subdir, &["land", "--meta", "invalid"]);
+    h.fails(&billing_subdir, &["land", "--meta", "a=b", "--meta", "a=c"]);
+    let land_a = h.ket(
+        &billing_subdir,
+        &["land", "-m", "Update invoice total", "--meta", "run=a=b"],
+    );
     assert!(land_a.contains("Landed 1 patch(es)"), "{land_a}");
     assert!(land_a.contains("-> F1"), "{land_a}");
+    for args in [&["log", "--json"][..], &["show", "F1", "--json"][..]] {
+        let output: Value = serde_json::from_str(&h.ket(&h.root, args)).unwrap();
+        let entry = &output["entries"][0];
+        assert_eq!(entry["sessionId"], "billing-session");
+        assert_eq!(entry["goalId"], "goal-billing");
+        assert_eq!(entry["metadata"]["ticket"], "123");
+        assert_eq!(entry["metadata"]["run"], "a=b");
+        assert_eq!(entry["signatureVerified"], true);
+    }
 
     let list_mid: Value =
         serde_json::from_str(&h.ket(&h.root, &["lens", "list", "--json"])).unwrap();

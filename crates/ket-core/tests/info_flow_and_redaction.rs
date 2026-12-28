@@ -107,6 +107,7 @@ fn make_opaque_node(id: &str, scope_id: &str) -> SemanticNode {
 
 fn make_patch(intent: &str, assumes: Vec<Assumption>, mutates: Vec<GraphOp>) -> CausalPatch {
     CausalPatch {
+        metadata: std::collections::BTreeMap::new(),
         id: "p_test".to_string(),
         author: "alice".to_string(),
         intent: intent.to_string(),

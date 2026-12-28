@@ -2919,6 +2919,7 @@ impl KetWorkspaceServer {
                 Vec::new()
             };
         let mut dry_patch = CausalPatch {
+            metadata: std::collections::BTreeMap::new(),
             id: "__ket_check_dry_run__".to_string(),
             author: actor_id.clone(),
             intent: args["intent"]
@@ -3179,14 +3180,16 @@ impl KetWorkspaceServer {
                         Vec::new()
                     };
                 let witnesses = parse_witnesses_arg(args).ok()?;
+                let correlation = ket_core::PatchCorrelation::from_args(args).ok()?;
                 let mut patch = CausalPatch {
+                    metadata: correlation.metadata,
                     id: patch_id.clone(),
                     author: actor_id.clone(),
                     intent: args["intent"]
                         .as_str()
                         .unwrap_or("Semantic edit")
                         .to_string(),
-                    goal_id: args["goalId"].as_str().map(String::from),
+                    goal_id: correlation.goal_id,
                     base_frontier: effective_base_frontier,
                     parents,
                     assumes: compiled.assumes,
@@ -3200,7 +3203,7 @@ impl KetWorkspaceServer {
                             ActorType::Agent
                         },
                         delegated_by: "ket-operator".to_string(),
-                        session_id: None,
+                        session_id: correlation.session_id,
                     }),
                     signature: args["clientSignature"].as_str().map(String::from),
                     read_deps,
@@ -3390,14 +3393,16 @@ impl KetWorkspaceServer {
                 if parents != supersedes {
                     return None;
                 }
+                let correlation = ket_core::PatchCorrelation::from_args(args).ok()?;
                 let mut synth_patch = CausalPatch {
+                    metadata: correlation.metadata,
                     id: synth_id.clone(),
                     author: synth_actor.to_string(),
                     intent: args["rationale"]
                         .as_str()
                         .unwrap_or("Synthesize superposition")
                         .to_string(),
-                    goal_id: None,
+                    goal_id: correlation.goal_id,
                     base_frontier: self.repo.frontier_id(),
                     parents,
                     assumes: bound.assumes,
@@ -3415,7 +3420,7 @@ impl KetWorkspaceServer {
                         actor_id: synth_actor.to_string(),
                         actor_type: ActorType::Synthesizer,
                         delegated_by: "ket-operator".to_string(),
-                        session_id: None,
+                        session_id: correlation.session_id,
                     }),
                     signature: args["clientSignature"].as_str().map(String::from),
                     read_deps: vec![],
@@ -3492,7 +3497,7 @@ impl KetWorkspaceServer {
             .lens_patch(
                 &patch.author,
                 &patch.intent,
-                patch.goal_id.clone(),
+                patch.correlation(),
                 patch.base_frontier.clone(),
                 patch.assumes.clone(),
                 patch.mutates.clone(),
@@ -4192,6 +4197,7 @@ impl KetWorkspaceServer {
     }
 
     fn validate_patch_paths(&self, patch: &CausalPatch) -> Result<(), String> {
+        ket_core::validate_metadata(&patch.metadata)?;
         for op in &patch.mutates {
             ket_core::validate_graph_op_paths(op, Some(&self.repo.graph))?;
             if let Some(blob_ref) = op.blob_ref() {
@@ -4287,6 +4293,8 @@ impl KetWorkspaceServer {
             if let Some(ref gid) = landed_patch.goal_id {
                 self.narrative.append(NarrativeEntry {
                     goal_id: gid.clone(),
+                    session_id: landed_patch.session_id().map(str::to_owned),
+                    metadata: landed_patch.metadata.clone(),
                     frontier: report.new_frontier.clone(),
                     actor_id: landed_patch.author.clone(),
                     patch_id: pid.clone(),
@@ -4363,7 +4371,7 @@ impl KetWorkspaceServer {
         self.land_ops_locked_with_options(
             actor_id,
             intent,
-            None,
+            ket_core::PatchCorrelation::default(),
             base_frontier,
             assumes,
             mutates,
@@ -4378,7 +4386,7 @@ impl KetWorkspaceServer {
         &mut self,
         actor_id: &str,
         intent: &str,
-        goal_id: Option<String>,
+        correlation: ket_core::PatchCorrelation,
         base_frontier: FrontierId,
         assumes: Vec<Assumption>,
         mutates: Vec<GraphOp>,
@@ -4394,7 +4402,7 @@ impl KetWorkspaceServer {
         let mut patch = self.lens_patch(
             actor_id,
             intent,
-            goal_id,
+            correlation,
             base_frontier,
             assumes,
             mutates,
@@ -4417,7 +4425,7 @@ impl KetWorkspaceServer {
         &self,
         actor_id: &str,
         intent: &str,
-        goal_id: Option<String>,
+        correlation: ket_core::PatchCorrelation,
         base_frontier: FrontierId,
         assumes: Vec<Assumption>,
         mutates: Vec<GraphOp>,
@@ -4427,10 +4435,11 @@ impl KetWorkspaceServer {
         let parents = self.repo.tip_patch_ids_at(&base_frontier);
 
         let mut patch = CausalPatch {
+            metadata: correlation.metadata,
             id: patch_id,
             author: actor_id.to_string(),
             intent: intent.to_string(),
-            goal_id,
+            goal_id: correlation.goal_id,
             base_frontier,
             parents,
             assumes,
@@ -4444,7 +4453,7 @@ impl KetWorkspaceServer {
                     ActorType::Agent
                 },
                 delegated_by: "ket-operator".to_string(),
-                session_id: None,
+                session_id: correlation.session_id,
             }),
             signature: None,
             read_deps,
@@ -4691,7 +4700,7 @@ impl KetWorkspaceServer {
             let mut expected = ws.lens_patch(
                 &patch.author,
                 &patch.intent,
-                patch.goal_id.clone(),
+                patch.correlation(),
                 patch.base_frontier.clone(),
                 patch.assumes.clone(),
                 patch.mutates.clone(),
@@ -6936,7 +6945,6 @@ impl KetWorkspaceServer {
                     .as_str()
                     .unwrap_or("Semantic edit")
                     .to_string();
-                let goal_id = args["goalId"].as_str().map(String::from);
                 let solve_mode = args["solveMode"].as_str().unwrap_or_else(|| {
                     if args["solve"].as_bool() == Some(false) {
                         "queue"
@@ -7015,11 +7023,13 @@ impl KetWorkspaceServer {
                         Vec::new()
                     };
 
+                let correlation = ket_core::PatchCorrelation::from_args(args)?;
                 let mut patch = CausalPatch {
+                    metadata: correlation.metadata,
                     id: patch_id.clone(),
                     author: actor_id.clone(),
                     intent,
-                    goal_id,
+                    goal_id: correlation.goal_id,
                     base_frontier: effective_base_frontier,
                     parents,
                     assumes: compiled.assumes,
@@ -7033,7 +7043,7 @@ impl KetWorkspaceServer {
                             ActorType::Agent
                         },
                         delegated_by: "ket-operator".to_string(),
-                        session_id: None,
+                        session_id: correlation.session_id,
                     }),
                     signature: args["clientSignature"].as_str().map(String::from),
                     read_deps,
@@ -7169,6 +7179,9 @@ impl KetWorkspaceServer {
                     self.repo.submit_patch(patch);
                     return Ok(json!({
                         "ok": true,
+                        "goalId": args["goalId"],
+                        "sessionId": args["sessionId"],
+                        "metadata": args.get("metadata").cloned().unwrap_or_else(|| json!({})),
                         "status": "queued",
                         "patchId": patch_id,
                         "frontier": self.repo.frontier_id(),
@@ -7216,6 +7229,9 @@ impl KetWorkspaceServer {
 
                 let mut response = json!({
                     "ok": landed,
+                    "goalId": args["goalId"],
+                    "sessionId": args["sessionId"],
+                    "metadata": args.get("metadata").cloned().unwrap_or_else(|| json!({})),
                     "status": if landed { "collapsed" } else if !report.active_superpositions.is_empty() { "superposition" } else { "held" },
                     "patchId": patch_id,
                     "frontier": report.new_frontier,
@@ -7483,14 +7499,16 @@ impl KetWorkspaceServer {
                     }
                     None => supersedes.clone(),
                 };
+                let correlation = ket_core::PatchCorrelation::from_args(args)?;
                 let mut synth_patch = CausalPatch {
+                    metadata: correlation.metadata,
                     id: synth_id.clone(),
                     author: synth_actor.to_string(),
                     intent: args["rationale"]
                         .as_str()
                         .unwrap_or("Synthesize superposition")
                         .to_string(),
-                    goal_id: None,
+                    goal_id: correlation.goal_id,
                     base_frontier: self.repo.frontier_id(),
                     parents,
                     assumes: bound.assumes,
@@ -7508,7 +7526,7 @@ impl KetWorkspaceServer {
                         actor_id: synth_actor.to_string(),
                         actor_type: ActorType::Synthesizer,
                         delegated_by: "ket-operator".to_string(),
-                        session_id: None,
+                        session_id: correlation.session_id,
                     }),
                     signature: args["clientSignature"].as_str().map(String::from),
                     read_deps: vec![],
@@ -7664,6 +7682,9 @@ impl KetWorkspaceServer {
                 }
                 let mut payload = json!({
                     "ok": ok,
+                    "goalId": args["goalId"],
+                    "sessionId": args["sessionId"],
+                    "metadata": args.get("metadata").cloned().unwrap_or_else(|| json!({})),
                     "resolutionPatchId": synth_id,
                     "resolvedNodeId": if ok { Some(&node_id) } else { None },
                     "resolverActorId": synth_actor,
@@ -7787,7 +7808,15 @@ impl KetWorkspaceServer {
                 } else {
                     None
                 };
+                let filters = ket_core::PatchCorrelation::from_args(args)?;
                 let mut entries = self.narrative.story_for_goal(gid);
+                entries.retain(|entry| {
+                    (filters.session_id.is_none() || filters.session_id == entry.session_id)
+                        && filters
+                            .metadata
+                            .iter()
+                            .all(|(key, value)| entry.metadata.get(key) == Some(value))
+                });
                 let filtered = if let Some(ref pol) = actor_policy {
                     let before = entries.len();
                     let log_slice = self.log.entries.try_as_slice()?;
@@ -9272,6 +9301,7 @@ impl KetWorkspaceServer {
         let prepare_only = args["prepareOnly"].as_bool() == Some(true);
         let patch_id = format!("p_{}_{}", self.patch_counter + 1, actor_id);
         let mut patch = CausalPatch {
+            metadata: std::collections::BTreeMap::new(),
             id: patch_id.clone(),
             author: actor_id.clone(),
             intent: format!("Pin counterexample regression witness {}", witness.id),

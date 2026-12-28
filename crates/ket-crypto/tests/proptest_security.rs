@@ -286,6 +286,7 @@ fn build_patch_log(specs: &[PatchSpec]) -> Vec<CausalPatch> {
         });
 
         log.push(CausalPatch {
+            metadata: std::collections::BTreeMap::new(),
             id,
             author,
             intent: format!("edit {idx}"),
@@ -527,6 +528,7 @@ fn build_rich_patch_log(specs: &[RichPatchSpec]) -> Vec<CausalPatch> {
         };
 
         log.push(CausalPatch {
+            metadata: std::collections::BTreeMap::new(),
             id,
             author: actor,
             intent: format!("rich {idx}"),
@@ -837,6 +839,7 @@ proptest! {
             });
         }
         let patch = CausalPatch {
+            metadata: std::collections::BTreeMap::new(),
             id: "p1".to_string(),
             author: "alice".to_string(),
             intent: "edit".to_string(),

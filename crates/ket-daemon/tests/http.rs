@@ -537,6 +537,8 @@ fn sse_reconnect_replays_via_last_event_id_and_since_query_and_emits_stream_rese
                 "symbol": "f",
                 "module": "m",
                 "goalId": goal,
+                "sessionId": "runner",
+                "metadata": {"job": goal},
                 "code": format!("export function f() {{ return {value}; }}")
             }),
             &key_a,
@@ -556,6 +558,10 @@ fn sse_reconnect_replays_via_last_event_id_and_since_query_and_emits_stream_rese
     assert_eq!(id2, Some(2));
     assert_eq!(name2, "finality.settled");
     assert_eq!(ev2.seq, 2);
+    for event in [&ev1, &ev2] {
+        assert_eq!(event.session_id.as_deref(), Some("runner"));
+        assert_eq!(event.metadata["job"], "goal_replay_1");
+    }
     drop(fresh);
 
     land(2, "goal_replay_2");
