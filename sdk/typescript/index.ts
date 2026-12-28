@@ -164,3 +164,44 @@ export async function connectAgent(options: AgentOptions) {
     close: () => close(),
   };
 }
+
+export interface SubmissionStatus {
+  slug: string;
+  target: string;
+  revision: number;
+  status: "submitted" | "admitted" | "changes_requested" | "target_changed" | "rejected" | "integrated";
+  cursor: number;
+  reset: boolean;
+  events: Array<Omit<ProposalEvent, "payload"> & {
+    payload: { slug: string; target: string; revision: number; status: string };
+  }>;
+}
+
+/** Use a repository read token with an explicit intake grant. Keep signing keys local. */
+export function hostedProposals(remote: string, token: string) {
+  const url = new URL(remote);
+  const match = /^\/v1\/repos\/([\w-]+\/[\w-]+)\/?$/.exec(url.pathname);
+  const local = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+  if (!match || url.username || url.password || url.search || url.hash ||
+      !(url.protocol === "https:" || (local && url.protocol === "http:"))) {
+    throw new Error("Expected a secure hosted repository URL");
+  }
+  const repository = match[1];
+  async function request(action: string, body: object): Promise<SubmissionStatus> {
+    const response = await fetch(`${url.origin}/v1/repos/${repository}/intake/${action}`, {
+      method: "POST", redirect: "error",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (!response.ok) throw new Error(`Proposal ${action} failed (${response.status})`);
+    return response.json() as Promise<SubmissionStatus>;
+  }
+  return {
+    submit(bundle: string, target: string) {
+      return request("submit", { repository, target, bundle });
+    },
+    status(slug: string, after = 0) {
+      return request("status", { slug, after });
+    },
+  };
+}

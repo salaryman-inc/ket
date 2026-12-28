@@ -13,7 +13,7 @@ use std::{
 pub(crate) struct CloneArgs {
     remote: String,
     dir: Option<PathBuf>,
-    /// Local signing actor for filesystem remotes
+    /// Independent local signing actor (hosted clones require `KET_REMOTE_TOKEN` and trust pins)
     #[arg(long)]
     actor: Option<String>,
     /// Out-of-band trusted public actor key (repeatable)
@@ -47,10 +47,20 @@ impl CloneArgs {
         {
             return Err("Clone destination must be absent or an empty directory".into());
         }
-        let login = if remote::is_http_remote(&origin.url) {
-            if self.actor.is_some() {
-                return Err("Hosted clones use the login actor".into());
+        let independent = remote::is_http_remote(&origin.url) && self.actor.is_some();
+        let read_auth = if independent {
+            if self.trusted_keys.is_empty() && self.trusted_cas.is_empty() {
+                return Err("Pin a trusted public key or CA for independent clones".into());
             }
+            let token = std::env::var("KET_REMOTE_TOKEN")
+                .ok()
+                .filter(|t| !t.is_empty())
+                .ok_or("Independent hosted clones require KET_REMOTE_TOKEN")?;
+            Some(remote::RemoteAuth::bearer(token))
+        } else {
+            None
+        };
+        let login = if remote::is_http_remote(&origin.url) && !independent {
             Some(credentials(&origin.url, None)?.ok_or("Run ket login for this repository first")?)
         } else {
             None
@@ -109,7 +119,7 @@ impl CloneArgs {
                 return Err("Login certificate revoked".into());
             }
         }
-        let auth = login.map(Credentials::auth);
+        let auth = login.map(Credentials::auth).or(read_auth);
         let url = origin.url.clone();
         ws.remotes.insert("origin".into(), origin);
         remote::pull_target(&mut ws, &url, auth.as_ref())?;

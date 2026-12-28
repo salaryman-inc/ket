@@ -119,7 +119,16 @@ impl Offer {
     }
 }
 
+/// Validated public inputs, with foreign landing authority removed.
+#[derive(Debug)]
+pub struct ReviewedOffer {
+    pub view: Value,
+    pub patches: Vec<CausalPatch>,
+    pub keys: BTreeMap<String, String>,
+}
+
 struct Review {
+    keys: BTreeMap<String, String>,
     view: Value,
     selected: Vec<CausalPatch>,
     slug: String,
@@ -142,6 +151,13 @@ impl KetWorkspaceServer {
 
     /// Export only signed public changes and digest references to the shared prefix.
     pub fn export_proposal(&self, slug: &str, out: &Path) -> Result<Value, String> {
+        let (data, receipt) = self.signed_proposal(slug)?;
+        publish(out, &data)?;
+        Ok(receipt)
+    }
+
+    /// Return exactly the bytes exported for offline admission and the local receipt.
+    pub fn signed_proposal(&self, slug: &str) -> Result<(Vec<u8>, Value), String> {
         let (signer, eff) = self.bundle_authority()?;
         let revision = self
             .proposal_journal
@@ -212,8 +228,10 @@ impl KetWorkspaceServer {
         let signature = signer.sign_bytes(&offer.payload()?)?;
         let data = encode(&Bundle { offer, signature })?;
         let review = self.review_bytes(&data, &revision.base_track, &[])?;
-        publish(out, &data)?;
-        Ok(json!({"ok":true,"bundle":review.id,"revision":revision.revision}))
+        Ok((
+            data,
+            json!({"ok":true,"bundle":review.id,"revision":revision.revision}),
+        ))
     }
 
     fn public_change(&self, p: &CausalPatch, eff: &access::EffectivePolicy) -> Result<(), String> {
@@ -284,6 +302,25 @@ impl KetWorkspaceServer {
             cert: None,
         };
         Ok(self.validate_offer(data, target, selection, &eff)?.view)
+    }
+
+    /// Reuse offline admission without importing foreign keys into upstream trust.
+    pub fn hosted_offer(
+        &self,
+        data: &[u8],
+        target: &str,
+        policy: &super::CapabilityPolicy,
+    ) -> Result<ReviewedOffer, String> {
+        let eff = access::EffectivePolicy {
+            policy: policy.clone(),
+            cert: None,
+        };
+        let review = self.validate_offer(data, target, &[], &eff)?;
+        Ok(ReviewedOffer {
+            view: review.view,
+            patches: review.selected,
+            keys: review.keys,
+        })
     }
 
     fn validate_offer(
@@ -486,6 +523,7 @@ impl KetWorkspaceServer {
         });
         self.redaction_snapshot().redact_json_value(&mut view);
         Ok(Review {
+            keys: bundle.offer.public_keys,
             view,
             selected,
             slug,

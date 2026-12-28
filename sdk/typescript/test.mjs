@@ -590,3 +590,28 @@ test("CLI and replacement SDK signer replay the same signed proposal history", {
   assert.equal(replay.events[1].type, "proposal.verification");
   assert.deepEqual((await agent.inspectProposal(slug,replay.cursor)).events,[]);
 });
+
+test("hosted Proposal client preserves signed bytes and reconnects with an exclusive cursor", async t => {
+  const { hostedProposals } = await import("./dist/index.js");
+  assert.throws(() => hostedProposals("http://example.com/v1/repos/org/repo", "read"));
+  const requests = [];
+  const server = http.createServer(async (req, res) => {
+    let body = "";
+    for await (const part of req) body += part;
+    requests.push([req.url, req.headers.authorization, JSON.parse(body)]);
+    res.writeHead(req.headers.authorization === "Bearer read" ? 200 : 403);
+    res.end(JSON.stringify({ slug: "external-x", cursor: 7 }));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+  const url = `http://127.0.0.1:${server.address().port}/v1/repos/org/repo`;
+  const client = hostedProposals(url, "read");
+  const { slug, cursor } = await client.submit('{"signed":"a+b"}', "prod");
+  await client.status(slug, cursor);
+  assert.deepEqual(requests, [
+    ["/v1/repos/org/repo/intake/submit", "Bearer read", { repository: "org/repo", target: "prod", bundle: '{"signed":"a+b"}' }],
+    ["/v1/repos/org/repo/intake/status", "Bearer read", { slug, after: 7 }],
+  ]);
+  await assert.rejects(hostedProposals(url, "other").status(slug), /403/);
+});
