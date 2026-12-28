@@ -1218,3 +1218,167 @@ fn lens_record_read_is_fast_lock_free_caps_bulk_reads_and_resets_only_on_success
     assert!(last_patch.read_deps.contains(&"fn_bulk_f_39".to_string()));
     assert!(!clear_lens_reads(lens.path()).unwrap());
 }
+
+#[test]
+fn text_lens_sync_and_land_signs_a_separate_resolution() {
+    let (root, mut ws, a) = setup(&[("example.zig", "a\nb\nc\n")]);
+    let b = open(&ws);
+    let id = ws
+        .repo
+        .graph
+        .find_asset_by_path("example.zig")
+        .unwrap()
+        .id
+        .clone();
+    fs::write(a.path().join("example.zig"), "A\nb\nc\n").unwrap();
+    land(&mut ws, &a);
+    fs::write(b.path().join("example.zig"), "a\nb\nC\n").unwrap();
+    sync(&ws, &b);
+    let report = land_human_lens_detailed(b.path(), &mut ws, "dev", "second").unwrap();
+    assert!(
+        report.ok,
+        "{report:?} {:?}",
+        ws.repo
+            .active_superpositions
+            .first()
+            .map(|s| ws.text_merge(s))
+    );
+    assert_eq!(report.landed_patches.len(), 2);
+    assert_eq!(
+        fs::read_to_string(b.path().join("example.zig")).unwrap(),
+        "A\nb\nC\n"
+    );
+    let fresh = server(root.path());
+    assert_eq!(fresh.repo.graph.get_node(&id).unwrap().body, "A\nb\nC\n");
+    assert!(fresh.repo.active_superpositions.is_empty());
+    assert!(fresh.log.verify_integrity(Some(&fresh.keys)).ok);
+}
+
+#[test]
+fn text_asset_threshold_crossings_roundtrip_and_missing_blobs_fail_closed() {
+    let padding = "123456789abcdef\n".repeat(65535);
+    let initial = format!("a\n{padding}z");
+    let (root, mut ws, a) = setup(&[("notes.xyz", &initial)]);
+    let b = open(&ws);
+    let left = format!("a long enough first line\n{padding}z");
+    let right = format!("a\n{padding}Z");
+    fs::write(a.path().join("notes.xyz"), &left).unwrap();
+    land(&mut ws, &a);
+    let node = ws.repo.graph.find_asset_by_path("notes.xyz").unwrap();
+    assert!(node.blob_ref.is_some());
+    assert_eq!(ws.text_asset(node).unwrap(), left);
+    let mut unavailable = node.clone();
+    unavailable.blob_ref.as_mut().unwrap().chunk_manifest = None;
+    assert!(ws
+        .text_asset(&unavailable)
+        .unwrap_err()
+        .contains("unavailable"));
+    fs::write(b.path().join("notes.xyz"), right).unwrap();
+    sync(&ws, &b);
+    land(&mut ws, &b);
+    let mut fresh = server(root.path());
+    let node = fresh.repo.graph.find_asset_by_path("notes.xyz").unwrap();
+    assert_eq!(
+        fresh.text_asset(node).unwrap(),
+        format!("a long enough first line\n{padding}Z")
+    );
+    fs::write(b.path().join("notes.xyz"), "").unwrap();
+    land(&mut fresh, &b);
+    let empty = fresh.repo.graph.find_asset_by_path("notes.xyz").unwrap();
+    assert_eq!(fresh.text_asset(empty).unwrap(), "");
+    assert!(empty.blob_ref.is_none());
+}
+
+#[test]
+fn text_policy_and_unverified_variants_fail_closed() {
+    let (_root, mut ws, a) = setup(&[("demo.zig", "a\nb\nc\n")]);
+    let b = open(&ws);
+    let mut policy = ws.superposition_policy.clone();
+    policy.opaque_paths.insert("demo.zig".into());
+    ws.set_superposition_policy(policy).unwrap();
+    fs::write(a.path().join("demo.zig"), "A\nb\nc\n").unwrap();
+    land(&mut ws, &a);
+    fs::write(b.path().join("demo.zig"), "a\nb\nC\n").unwrap();
+    sync(&ws, &b);
+    assert!(land_human_lens(b.path(), &mut ws, "dev", "opaque").is_err());
+    let sup = ws.repo.active_superpositions[0].clone();
+    assert!(ws.text_merge(&sup).unwrap_err().contains("Opaque"));
+    ws.set_superposition_policy(ket_daemon::workspace::SuperpositionPolicy::default())
+        .unwrap();
+    assert_eq!(
+        ws.text_merge(&sup).unwrap().resolve(&[]).unwrap(),
+        "A\nb\nC\n"
+    );
+    let preview = serde_json::json!({
+        "nodeId":sup.node_id, "actorId":"dev", "prepareOnly":true, "previewText":true
+    });
+    let result = ws.call_tool("ket_resolve", &preview).unwrap();
+    assert_eq!(result["textMerge"]["clean"][0], "A\nb\nC\n");
+    assert!(result.get("unsignedPatch").is_none());
+    let mut stale = sup.clone();
+    stale.base.body.clear();
+    assert!(ws.text_merge(&stale).is_err());
+    let mut three = sup.clone();
+    three.variants.push(sup.variants[0].clone());
+    assert!(ws.text_merge(&three).is_err());
+    for path in [".env", "foo.key", "lib.ts"] {
+        let node = ket_lang::asset_node(path, b"protected");
+        assert!(ws.text_asset(&node).is_err());
+    }
+    let mut promoted = sup.base.clone();
+    promoted.language = "missing-handler".into();
+    assert!(ws.text_asset(&promoted).is_err());
+    let request = serde_json::json!({"nodeId":sup.node_id,"actorId":"dev","prepareOnly":true,"textMerge":{"strategy":"ket-lines-v2","parents":[],"choices":[]}});
+    assert!(ws.call_tool("ket_resolve", &request).is_err());
+    assert_eq!(ws.repo.active_superpositions.len(), 1);
+    ws.policies
+        .get_mut("dev")
+        .unwrap()
+        .allowed_read_modules
+        .clear();
+    ws.persist_all().unwrap();
+    let denied = ws.call_tool("ket_resolve", &preview).unwrap();
+    assert_ne!(denied["ok"], true);
+    assert!(denied.get("textMerge").is_none());
+    assert!(
+        ws.repo.active_superpositions[0]
+            .resolution
+            .as_ref()
+            .unwrap()
+            .escalated
+    );
+}
+
+#[test]
+fn text_history_keeps_assigned_handlers_and_missing_pins_fail_closed() {
+    let (root, mut ws, lens) = setup(&[("module.zig", "before\n")]);
+    let initial = ws.repo.graph.merkle_root_hex();
+    fs::write(lens.path().join("module.zig"), "after\n").unwrap();
+    land(&mut ws, &lens);
+    let historical = ws.load_frontier_snapshot_readonly("F0").unwrap().unwrap();
+    let old = historical.find_asset_by_path("module.zig").unwrap();
+    let live = ws.repo.graph.find_asset_by_path("module.zig").unwrap();
+    assert_eq!(old.id, live.id);
+    assert_eq!(ws.text_asset(old).unwrap(), "before\n");
+    let prior = ws.registry.clone();
+    let mut claimed = ket_lang::create_default_language_registry();
+    claimed.register_lazy("zig", &[".zig"], || {
+        panic!("must not load a handler for fallback")
+    });
+    ws.registry = Arc::new(claimed);
+    assert!(ws.text_asset(old).is_err());
+    assert!(ws.text_asset(live).is_err());
+    ws.registry = prior;
+    assert_eq!(ws.text_asset(live).unwrap(), "after\n");
+    assert_eq!(initial, historical.merkle_root_hex());
+    ws.external_plugins
+        .push(ket_lang::registry::ExternalLanguagePluginPin {
+            id: "zig".into(),
+            extensions: vec![".zig".into()],
+            entry_path: root.path().join("missing-plugin").display().to_string(),
+            expected_sha512: "0".repeat(128),
+        });
+    ws.persist_all().unwrap();
+    let result = KetWorkspaceServer::new(root.path().join("project"), None, McpProfile::Full);
+    assert!(matches!(result, Err(reason) if reason.contains("Plugin entry not found")));
+}

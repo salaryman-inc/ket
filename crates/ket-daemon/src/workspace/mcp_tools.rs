@@ -289,9 +289,22 @@ fn resolve_schema() -> Value {
         "type": "object",
         "properties": {
             "actorId": { "type": "string", "description": "Synthesizer actor ID resolving the superposition" },
-            "code": { "type": "string", "description": "Unified declaration source code reconciling the competing variants (provide exactly one of code, take, or baseVariant + edits)" },
-            "take": { "type": "integer", "minimum": 1, "description": "1-indexed competing variant number to accept directly without re-emitting code (mutually exclusive with code and baseVariant/edits)" },
-            "baseVariant": { "type": "integer", "minimum": 1, "description": "1-indexed competing variant number to start from before applying surgical edits (requires edits; mutually exclusive with code and take)" },
+            "previewText":{"type":"boolean","description":"Return clean text and ordered conflicts with prepareOnly, without preparing a patch"},
+            "textMerge": {
+                "description": "Merge text using the ordered parent IDs from previewText. Supply one choice per conflicting hunk in preview order, or an empty choices array for a clean merge. Use this mode alone.",
+                "type":"object", "required":["strategy","parents","choices"],
+                "properties":{
+                    "strategy":{"const":"ket-lines-v1"},
+                    "parents":{"type":"array","items":{"type":"string"},"minItems":2,"maxItems":2},
+                    "choices":{"type":"array","items":{"oneOf":[
+                        {"type":"object","required":["take"],"properties":{"take":{"enum":[1,2]}}},
+                        {"type":"object","required":["manual"],"properties":{"manual":{"type":"string"}}}
+                    ]}}
+                }
+            },
+            "code": { "type": "string", "description": "Unified declaration source code reconciling the competing variants (provide exactly one of code, textMerge, take, or baseVariant + edits)" },
+            "take": { "type": "integer", "minimum": 1, "description": "1-indexed competing variant number to accept directly without re-emitting code (mutually exclusive with code, textMerge and baseVariant/edits)" },
+            "baseVariant": { "type": "integer", "minimum": 1, "description": "1-indexed competing variant number to start from before applying surgical edits (requires edits; mutually exclusive with code, textMerge and take)" },
             "edits": {
                 "type": "array",
                 "items": text_replacement_schema(),
@@ -350,7 +363,7 @@ pub(super) fn tool_definitions(profile: McpProfile) -> Vec<Value> {
             }),
             json!({
                 "name": "ket_resolve",
-                "description": "Resolve an A ⊕ B superposition by accepting a variant (take: 1 | 2), surgically editing a variant (baseVariant + edits), or supplying unified code",
+                "description": "Resolve an A ⊕ B superposition by accepting a variant (take), editing a variant (baseVariant + edits), merging text hunks (previewText then textMerge), or supplying unified code",
                 "inputSchema": resolve_schema()
             }),
         ];
@@ -424,7 +437,7 @@ pub(super) fn tool_definitions(profile: McpProfile) -> Vec<Value> {
         }),
         json!({
             "name": "ket_resolve_superposition",
-            "description": "Resolve an active A ⊕ B superposition",
+            "description": "Resolve an active A ⊕ B superposition using a variant, edits, unified code, or text hunks (previewText then textMerge)",
             "inputSchema": resolve_schema()
         }),
         json!({

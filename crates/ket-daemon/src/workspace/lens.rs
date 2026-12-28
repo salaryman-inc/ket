@@ -388,7 +388,7 @@ impl LocalLensManifest {
             .map_or(self.base_frontier.as_str(), |pb| pb.base_frontier.as_str())
     }
 
-    pub(crate) fn effective_file_hash(&self, rel: &str) -> Option<&str> {
+    pub fn effective_file_hash(&self, rel: &str) -> Option<&str> {
         self.preserved_file_bases
             .get(rel)
             .and_then(|pb| pb.file_hash.as_deref())
@@ -1229,7 +1229,12 @@ fn reconcile(
             }
             let base = old.effective_file_hash(rel);
             let was_lazy = old.lazy_assets.contains_key(rel) && local_hash.is_none();
-            if was_lazy || local_hash.as_deref() == base {
+            if was_lazy
+                || local_hash.as_deref() == base
+                || local_hash
+                    .as_ref()
+                    .is_some_and(|h| accepted.get(rel) == Some(h))
+            {
                 let cs = chunk_store.as_ref().ok_or_else(|| {
                     format!(
                         "Cannot materialize BlobRef asset '{rel}' without a graph store_root"
@@ -1292,7 +1297,10 @@ fn reconcile(
         }
         let base = old.effective_file_hash(rel);
         if let (Some(hash), Some(local), Some(remote)) = (accepted.get(rel), &local, remote) {
-            if local_hash.as_ref() == Some(hash) && next.projection_hashes.contains_key(rel) {
+            if local_hash.as_ref() == Some(hash)
+                && (next.projection_hashes.contains_key(rel)
+                    || graph.find_asset_by_path(rel).is_some())
+            {
                 write_file(work_dir, rel, remote)?;
                 updated.push(rel.clone());
                 continue;

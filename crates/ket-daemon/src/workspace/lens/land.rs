@@ -1839,6 +1839,7 @@ pub fn land_human_lens_with_options(
     let mut edits = Vec::new();
     let mut processed = Vec::new();
     let mut accepted = Hashes::new();
+    let mut submitted = Hashes::new();
     let live_frontier = server.repo.frontier_id();
     let current = manifest.base_frontier == live_frontier;
     for (rel, file_hash) in manifest.changed_paths(work_dir)? {
@@ -1854,6 +1855,9 @@ pub fn land_human_lens_with_options(
             &codecs,
         )?;
         if !edit.ops.is_empty() {
+            if let Some(hash) = &file_hash {
+                submitted.insert(rel.clone(), hash.clone());
+            }
             if current && !manifest.has_preserved_for(&rel) {
                 if let Some(hash) = file_hash {
                     accepted.insert(rel.clone(), hash);
@@ -1990,6 +1994,38 @@ pub fn land_human_lens_with_options(
         };
         match result {
             Ok(mut outcome) => {
+                if let Some((mut request, code)) = server.clean_resolution(&outcome, actor_id) {
+                    if let Some(key) = signer
+                        .as_ref()
+                        .or_else(|| server.keys.get(actor_id))
+                        .cloned()
+                    {
+                        if let Some(cert) = &cert {
+                            request["cert"] = serde_json::json!(cert);
+                        }
+                        let merged_path = request["nodeId"]
+                            .as_str()
+                            .and_then(|id| server.repo.graph.get_node(id))
+                            .and_then(|n| n.file_path.clone());
+                        drop(lock);
+                        let resolved = server.submit_clean_resolution(daemon, &key, request, &code);
+                        lock = server.lock_current()?;
+                        if let Some(patch_id) = resolved? {
+                            if let Some(path) = merged_path {
+                                if let Some(hash) = submitted.remove(&path) {
+                                    accepted.insert(path, hash);
+                                }
+                            }
+                            if let LensPatchOutcome::Superposition { patch_id, .. } = &outcome {
+                                landed.push(patch_id.clone());
+                            }
+                            outcome = LensPatchOutcome::Landed {
+                                patch_id,
+                                frontier: server.repo.frontier_id(),
+                            };
+                        }
+                    }
+                }
                 if let LensPatchOutcome::CausalConflict {
                     causal_conflicts: ref mut cc,
                     ..

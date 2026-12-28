@@ -380,3 +380,121 @@ fn concurrent_ket_sync_races_converge_via_cas_retries_without_lost_patches() {
 
     server.stop();
 }
+
+fn make_text_ws(actor: &str) -> (TempDir, KetWorkspaceServer, ActorKeyPair) {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("project");
+    let home = dir.path().join("ket-home");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("lib.zig"), "a\nb\nc\n").unwrap();
+    let (_, _, key) = init_ket_workspace_in(&root, actor, Some(&home)).unwrap();
+    let ws = open_ws(dir.path());
+    (dir, ws, key)
+}
+
+#[test]
+fn offline_text_merge_requires_independent_signature_and_replays_on_host() {
+    let (_dir_a, mut ws_a, key_a) = make_text_ws("alice");
+    let (_dir_b, mut ws_b, key_b) = make_text_ws("bob");
+
+    let resolver = ActorKeyPair::generate("resolver").unwrap();
+    ws_a.enroll_actor(&resolver, ActorRole::Agent).unwrap();
+    ws_a.enroll_actor(&key_b, ActorRole::Agent).unwrap();
+    ws_b.keys
+        .register_public_key(&resolver.actor_id, &resolver.public_key_b64);
+    ws_b.keys
+        .register_public_key(&key_a.actor_id, &key_a.public_key_b64);
+    ws_a.persist_all().unwrap();
+    ws_b.persist_all().unwrap();
+
+    let (_srv_dir, mut server, repo_url, tokens) = setup_server_and_repo(
+        "adm-172-collide",
+        "acme",
+        "billing",
+        &[&key_a, &key_b, &resolver],
+    );
+    let auth_a = RemoteAuth::bearer(&tokens[0]);
+    let auth_b = RemoteAuth::bearer(&tokens[1]);
+
+    let id = ws_a
+        .repo
+        .graph
+        .find_asset_by_path("lib.zig")
+        .unwrap()
+        .id
+        .clone();
+    for (ws, key, body) in [
+        (&mut ws_a, &key_a, "A\nb\nc\n"),
+        (&mut ws_b, &key_b, "a\nb\nC\n"),
+    ] {
+        let op = GraphOp::MutateBody {
+            node_id: id.clone(),
+            new_body: body.into(),
+            new_edges: vec![],
+            new_symbol_spans: Some(vec![]),
+            new_blob_ref: None,
+        };
+        ws.land_ops_patch_with_signer(
+            &key.actor_id,
+            "edit",
+            ws.repo.frontier_id(),
+            vec![],
+            vec![op],
+            Some(key),
+        )
+        .unwrap()
+        .unwrap();
+        ws.persist_all().unwrap();
+    }
+
+    remote::push_url(&ws_b, &repo_url, Some(&auth_b)).unwrap();
+
+    let sync_a = remote::sync_url(&mut ws_a, &repo_url, Some(&auth_a)).unwrap();
+    assert_eq!(sync_a.new_entries, 1);
+    assert_eq!(sync_a.superpositions, 1);
+    assert_eq!(
+        sync_a.pushed_entries, 0,
+        "must not push unresolved superposition"
+    );
+    assert_eq!(ws_a.repo.active_superpositions.len(), 1);
+    let sup = &ws_a.repo.active_superpositions[0];
+    assert_eq!(sup.node_id, id);
+    assert_eq!(sup.variants.len(), 2);
+
+    let mut args = json!({
+        "nodeId": id,
+        "textMerge":{"strategy":"ket-lines-v1","parents":sup.variants.iter().map(|v|&v.patch_id).collect::<Vec<_>>(),"choices":[]},
+        "prepareOnly": true,
+    });
+    for author in [&key_a, &key_b] {
+        args["actorId"] = json!(author.actor_id);
+        let denied = ws_a.call_tool("ket_resolve_superposition", &args).unwrap();
+        assert_eq!(
+            denied["reason"], "independent_resolver_required",
+            "{denied}"
+        );
+        assert!(denied.get("unsignedPatch").is_none());
+    }
+    args["actorId"] = json!(resolver.actor_id);
+    let prep = ws_a.call_tool("ket_resolve_superposition", &args).unwrap();
+    assert!(prep["unsignedPatch"].is_object(), "{prep}");
+    let mut synth: ket_core::CausalPatch =
+        serde_json::from_value(prep["unsignedPatch"].clone()).unwrap();
+    sign_patch(&mut synth, &resolver).unwrap();
+    args["prepareOnly"] = json!(false);
+    args["clientSignature"] = json!(synth.signature.unwrap());
+    let res = ws_a.call_tool("ket_resolve_superposition", &args).unwrap();
+    assert_eq!(res["ok"].as_bool(), Some(true), "resolve failed: {res}");
+    assert!(ws_a.repo.active_superpositions.is_empty());
+
+    let pushed = remote::push_url(&ws_a, &repo_url, Some(&auth_a)).unwrap();
+    assert_eq!(pushed.frontier, "F2");
+    assert_eq!(pushed.new_entries, 2);
+
+    let pull_b = remote::pull_url(&mut ws_b, &repo_url, Some(&auth_b)).unwrap();
+    assert_eq!(pull_b.frontier, "F2");
+    assert_eq!(ws_b.repo.graph.get_node(&id).unwrap().body, "A\nb\nC\n");
+    assert!(ws_b.log.verify_integrity(Some(&ws_b.keys)).ok);
+
+    server.stop();
+}

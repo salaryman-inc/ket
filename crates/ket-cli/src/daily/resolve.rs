@@ -62,6 +62,12 @@ pub(crate) struct Args {
     /// Select a variant by its displayed number (starting at 1)
     #[arg(long)]
     take: Option<usize>,
+    /// Merge independent asset lines, requiring a choice for each conflicting hunk
+    #[arg(long, conflicts_with_all = ["editor","take","file","from_lens","from_file"])]
+    merge: bool,
+    /// In base order, choose 1, 2 or @FILE for each conflicting hunk (repeatable)
+    #[arg(long, requires = "merge")]
+    hunk: Vec<String>,
     #[arg(short, long, default_value = "Resolve superposition")]
     message: String,
     /// Emit structured JSON output
@@ -77,6 +83,18 @@ pub(super) fn matches(s: &SuperpositionNode, target: &str) -> bool {
 }
 
 fn bodies(ws: &KetWorkspaceServer, s: &SuperpositionNode) -> Result<Vec<String>, String> {
+    if s.base.kind == NodeKind::Asset {
+        return s
+            .variants
+            .iter()
+            .map(|v| {
+                let mut node = s.base.clone();
+                node.body.clone_from(&v.body);
+                node.blob_ref.clone_from(&v.blob_ref);
+                ws.text_asset(&node)
+            })
+            .collect();
+    }
     s.variants
         .iter()
         .map(|v| render_variant_body(v, &ws.repo.graph, &s.base))
@@ -142,6 +160,26 @@ pub(super) fn superposition_json(
     ws: &KetWorkspaceServer,
     s: &SuperpositionNode,
 ) -> Result<Value, String> {
+    if s.base.kind == NodeKind::Asset {
+        let mut out = json!({
+            "nodeId":s.node_id,"filePath":s.base.file_path,"name":s.base.name,
+            "language":s.base.language,"resolution":s.resolution,
+            "variants":s.variants.iter().enumerate().map(|(i,v)|json!({
+                "index":i+1,"patchId":v.patch_id,"author":v.author,"intent":v.intent
+            })).collect::<Vec<_>>()
+        });
+        match ws.text_merge(s) {
+            Ok(plan) => {
+                out["textMerge"] = json!(plan);
+                out["baseCode"] = json!(ws.text_asset(&s.base)?);
+                for (index, code) in bodies(ws, s)?.into_iter().enumerate() {
+                    out["variants"][index]["code"] = json!(code);
+                }
+            }
+            Err(reason) => out["textUnavailable"] = json!(reason),
+        }
+        return Ok(out);
+    }
     let code = bodies(ws, s)?;
     let affected: Vec<Value> = affected_witness_summaries(ws, s)
         .into_iter()
@@ -203,6 +241,37 @@ pub(super) fn display_with_format(
         );
         for (i, v) in s.variants.iter().enumerate() {
             println!("  [{}] {} by {}: {}", i + 1, v.patch_id, v.author, v.intent);
+        }
+        return Ok(());
+    }
+    if s.base.kind == NodeKind::Asset && format != DiffFormat::Json {
+        display_with_format(ws, s, false, format)?;
+        match ws.text_merge(s) {
+            Ok(plan) => {
+                let base = ws.text_asset(&s.base)?;
+                for (i, code) in bodies(ws, s)?.iter().enumerate() {
+                    let diff = similar::TextDiff::configure()
+                        .timeout(std::time::Duration::from_millis(300))
+                        .diff_lines(&base, code);
+                    print!("{}", diff.unified_diff().header("base", &format!("variant-{}", i+1)));
+                }
+                for (i, h) in plan.conflicts.iter().enumerate() {
+                    println!(
+                        "Hunk {} at base line {}\nBase\n{}\n[1]\n{}\n[2]\n{}",
+                        i + 1,
+                        h.base_start,
+                        h.base,
+                        h.first,
+                        h.second
+                    );
+                }
+                println!(
+                    "ket resolve {} --merge{}",
+                    s.node_id,
+                    " --hunk <1|2|@FILE>".repeat(plan.conflicts.len())
+                );
+            }
+            Err(reason) => println!("Text merge unavailable: {reason}"),
         }
         return Ok(());
     }
@@ -567,7 +636,45 @@ pub(super) fn run(
     if !args.json && args.from_lens.is_none() && args.from_file.is_none() {
         display_with_format(ws, &sup_cloned, true, resolve_diff_format(None))?;
     }
-    let (code, lens_context) = choose(ws, &sup_cloned, args)?;
+    let mut choices = Vec::new();
+    let (code, lens_context) = if args.merge {
+        use ket_lang::text_merge::Choice;
+        let plan = ws.text_merge(&sup_cloned)?;
+        if args.hunk.len() != plan.conflicts.len() {
+            return Err(format!("Expected {} --hunk choices", plan.conflicts.len()));
+        }
+        let mut remaining = ket_lang::text_merge::MAX_BYTES;
+        for choice in &args.hunk {
+            choices.push(match choice.as_str() {
+                "1" => Choice::Take(1),
+                "2" => Choice::Take(2),
+                value => {
+                    let path = value.strip_prefix('@').ok_or("Use --hunk 1, 2 or @FILE")?;
+                    let bytes = super::tree::read_bounded(Path::new(path))?;
+                    remaining = remaining.checked_sub(bytes.len()).ok_or("Manual hunks exceed byte budget")?;
+                    Choice::Manual(ket_lang::text_merge::validate(&bytes)?.to_owned())
+                }
+            });
+        }
+        let context = lens_hint.and_then(|lens| {
+            let rel = sup_cloned.base.file_path.as_ref()?;
+            let file = ket_lang::resolve_output_file(&lens.lens_root, rel).ok()?;
+            let local = super::tree::read_bounded(&file).ok()?;
+            sup_cloned
+                .variants
+                .iter()
+                .any(|v| {
+                    v.blob_ref.as_ref().map_or_else(
+                        || v.body.as_bytes() == local,
+                        |blob| blob.sha512 == ket_lang::sha512_hex(&local),
+                    )
+                })
+                .then(|| (lens.lens_root.clone(), rel.clone()))
+        });
+        (plan.resolve(&choices)?, context)
+    } else {
+        choose(ws, &sup_cloned, args)?
+    };
     let latest =
         KetWorkspaceServer::new(&ws.source_dir, Some(ws.store_root.clone()), ws.profile)?;
     if latest.log.tip_hash() != ws.log.tip_hash()
@@ -593,6 +700,12 @@ pub(super) fn run(
         "rationale": args.message,
         "prepareOnly": true,
     });
+    if args.merge {
+        request.as_object_mut().unwrap().remove("code");
+        request["textMerge"] = json!({
+            "strategy":ket_lang::text_merge::STRATEGY, "parents":expected, "choices":choices,
+        });
+    }
     if let Some(ref c) = cert {
         request["cert"] = serde_json::to_value(c).map_err(|e| e.to_string())?;
     }
@@ -610,6 +723,13 @@ pub(super) fn run(
         [GraphOp::ResolveSuperposition { node_id: target, supersedes, .. }] if *target == node_id && *supersedes == expected)
     {
         return Err("Prepared patch does not match the reviewed superposition".into());
+    }
+    if args.merge
+        && !matches!(patch.mutates.as_slice(),
+        [GraphOp::ResolveSuperposition { unified_body, unified_blob_ref, .. }]
+        if unified_blob_ref.as_ref().map_or(unified_body == &code, |b| unified_body.is_empty() && b.sha512 == ket_lang::sha512_hex(code.as_bytes())))
+    {
+        return Err("Prepared content differs from reviewed text merge".into());
     }
     request["clientSignature"] = sign_patch(&mut patch, &key)?.into();
     request["prepareOnly"] = false.into();
