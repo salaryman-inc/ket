@@ -1,4 +1,5 @@
 mod binding;
+mod mcp_tools;
 mod probes;
 mod read;
 mod readonly;
@@ -5297,39 +5298,7 @@ impl KetWorkspaceServer {
     }
 
     pub fn get_tool_definitions(&self) -> Vec<Value> {
-        if self.profile == McpProfile::Agent {
-            return vec![
-                json!({ "name": "ket_explore", "description": "Explore semantic graph nodes, Frontier status & active superpositions" }),
-                json!({ "name": "ket_read", "description": "Read a semantic node by nodeId or module::name symbol alias" }),
-                json!({ "name": "ket_check", "description": "Dry-run check a plain-code edit against typechecker & capabilities" }),
-                json!({ "name": "ket_land", "description": "Prepare an edit with prepareOnly, then submit or queue it with a clientSignature over unsignedPatch" }),
-                json!({ "name": "ket_resolve", "description": "Resolve an A ⊕ B superposition with unified code" }),
-            ];
-        }
-        vec![
-            json!({ "name": "ket_status", "description": "Inspect Frontier, superpositions, pending patches & SHA-512 log integrity" }),
-            json!({ "name": "ket_list_nodes", "description": "List semantic nodes in the active Frontier" }),
-            json!({ "name": "ket_read", "description": "Read a node by nodeId or module::name alias" }),
-            json!({ "name": "ket_diff", "description": "Inspect semantic diff between frontiers subject to read capabilities" }),
-            json!({ "name": "ket_edit", "description": "Prepare an edit with prepareOnly, then submit or queue it with a clientSignature over unsignedPatch" }),
-            json!({ "name": "ket_solve", "description": "Solve queued patches component-by-component" }),
-            json!({ "name": "ket_resolve_superposition", "description": "Resolve an active A ⊕ B superposition" }),
-            json!({ "name": "ket_withdraw", "description": "Withdraw a pending patch" }),
-            json!({ "name": "ket_story", "description": "Read intent-grouped narrative entries for a goalId" }),
-            json!({ "name": "ket_envs", "description": "List dev/staging/prod environments and active preview Lenses" }),
-            json!({ "name": "ket_preview_create", "description": "Create an auto-rebasing Preview Lens" }),
-            json!({ "name": "ket_preview_combine", "description": "Algebraically combine multiple previews onto a shared base environment" }),
-            json!({ "name": "ket_preview_approve", "description": "Record authorized approval on a Preview Lens" }),
-            json!({ "name": "ket_preview_set_deployment", "description": "Callback to record live preview URL & deployment status (Issue #9)" }),
-            json!({ "name": "ket_promote", "description": "Promote an environment or approved preview to staging/prod" }),
-            json!({ "name": "ket_excise_actor", "description": "Excise a compromised actor via transitive causal taint tracing" }),
-            json!({ "name": "ket_metrics", "description": "Return dogfood telemetry summary" }),
-            json!({ "name": "ket_migration_register", "description": "Register a node or module bilingual migration pair (old -> new)" }),
-            json!({ "name": "ket_migration_verify", "description": "Run or record differential equivalence verification for a migrating node" }),
-            json!({ "name": "ket_migration_status", "description": "Inspect bilingual migration status, staleness, and dependency blockers" }),
-            json!({ "name": "ket_migration_cutover", "description": "Perform bottom-up safe cutover once equivalence and dependency prerequisites hold" }),
-            json!({ "name": "ket_pin_counterexample", "description": "Pin a captured model-checker or property-based counterexample trace as a fast deterministic Layer-1 regression witness" }),
-        ]
+        mcp_tools::tool_definitions(self.profile)
     }
 
     /// Configure bounded eviction limits for authenticated read tracking.

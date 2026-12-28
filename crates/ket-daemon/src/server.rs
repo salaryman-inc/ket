@@ -1,6 +1,7 @@
 mod descriptor;
 mod http;
 mod mcp;
+mod prompts;
 mod resources;
 mod state;
 mod ui;
@@ -16,33 +17,6 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
-
-fn tool_schema(mut tool: Value) -> Value {
-    let mut schema = json!({"type":"object","properties":{}});
-    if matches!(
-        tool["name"].as_str(),
-        Some(
-            "ket_read"
-                | "ket_check"
-                | "ket_edit"
-                | "ket_land"
-                | "ket_resolve"
-                | "ket_resolve_superposition"
-        )
-    ) {
-        schema["properties"] = json!({
-            "nodeId":{"type":"string"}, "symbol":{"type":"string"}, "actorId":{"type":"string"},
-            "module":{"type":"string"}, "language":{"type":"string"},
-            "code":{"type":"string"}, "intent":{"type":"string"}, "rationale":{"type":"string"},
-            "baseFrontier":{"type":"string"}, "goalId":{"type":"string"}
-        });
-        if tool["name"] != "ket_read" {
-            schema["required"] = json!(["code"]);
-        }
-    }
-    tool["inputSchema"] = schema;
-    tool
-}
 
 fn handle_json_rpc(
     req: &Value,
@@ -61,14 +35,35 @@ fn handle_json_rpc(
             "result": {
                 "protocolVersion": params["protocolVersion"].as_str().filter(|v| VERSIONS.contains(v)).unwrap_or(VERSIONS[0]),
                 "serverInfo": { "name": "ket-rust", "version": "0.2.0" },
-                "capabilities": { "tools": {}, "resources": {"subscribe":true} }
+                "capabilities": {
+                    "tools": {},
+                    "resources": {"subscribe": true},
+                    "prompts": {"listChanged": false}
+                }
             }
         }),
         "tools/list" => json!({
             "jsonrpc": "2.0",
             "id": id,
-            "result": { "tools": tools.iter().cloned().map(tool_schema).collect::<Vec<_>>() }
+            "result": { "tools": tools }
         }),
+        "prompts/list" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": prompts::list()
+        }),
+        "prompts/get" => match prompts::get(&params) {
+            Ok(result) => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": result
+            }),
+            Err((code, message)) => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": code, "message": message }
+            }),
+        },
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or("");
             let args = params
