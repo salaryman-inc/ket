@@ -8,6 +8,7 @@ mod lens;
 mod maintenance;
 mod migration;
 mod onboarding;
+mod private_lens;
 mod provenance;
 mod release;
 mod remotes;
@@ -201,6 +202,8 @@ enum Commands {
     Watch(Box<watch::Watch>),
     /// Spawn, inspect, and close self-contained agent lens workspaces
     Lens(Box<lens::LensCommand>),
+    /// Collaborate on a client-encrypted hosted proposal
+    PrivateLens(Box<private_lens::Args>),
     /// Sign in with an OIDC device code or workload token
     Login(Box<onboarding::Login>),
     /// Display the current login and certificate scope
@@ -417,6 +420,7 @@ fn run(cli: Cli) -> Result<(), String> {
         Commands::Server(command) => return server::run(*command),
         Commands::Witness(command) => return witness::run(*command),
         Commands::Watch(options) => return options.run(),
+        Commands::PrivateLens(command) => return private_lens::run(*command),
         Commands::Lens(command) => return lens::run(*command),
         Commands::AgentProxy(options) => return options.run(),
         Commands::Lsp { workspace } => {

@@ -422,6 +422,7 @@ fn build_ui_state(
                     "canExciseActors": p.can_excise_actors,
                     "canManagePolicy": p.can_manage_policy,
                     "canManageScopes": p.can_manage_scopes,
+                    "canDeclassify": p.can_declassify,
                     "canRotateDeks": p.can_rotate_deks,
                     "requireApproval": ws.access.require_approval.contains(id),
                 })),

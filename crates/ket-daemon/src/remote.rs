@@ -1301,6 +1301,7 @@ fn policy_from_sync_cert(cert: &ShortLivedCert, local_enrolled: Option<&Capabili
             can_excise_actors: scope.can_excise_actors,
             can_manage_policy: false,
             can_manage_scopes: scope.can_manage_scopes,
+            can_declassify: false,
             can_rotate_deks: scope.can_rotate_deks,
         }
     } else {
@@ -3588,6 +3589,33 @@ fn pull_from_store_locked(
     stats.superpositions = ws.repo.active_superpositions.len();
     stats.conflicts = ws.repo.active_causal_conflicts.len();
     Ok(stats)
+}
+
+/// Transfer only opaque proposals using the pinned remote transport and authentication.
+pub fn sync_private_lenses(
+    repo_url: &str,
+    auth: &RemoteAuth,
+    update: Option<&crate::workspace::private_lens::PrivateLens>,
+) -> Result<Vec<crate::workspace::private_lens::PrivateLens>> {
+    validate_remote_http_url(repo_url, allow_insecure_http_from_env())?;
+    let url = format!("{}/private-lenses", repo_url.trim_end_matches('/'));
+    let agent = build_remote_http_agent(
+        DEFAULT_REMOTE_CONNECT_TIMEOUT,
+        DEFAULT_REMOTE_REQUEST_TIMEOUT,
+    );
+    let mut response = if let Some(lens) = update {
+        let body = serde_json::to_vec(lens).map_err(err)?;
+        auth.apply_headers("POST", &url, &body, agent.post(&url))?
+            .header("Content-Type", "application/json")
+            .send(&body[..])
+            .map_err(err)?
+    } else {
+        auth.apply_headers("GET", &url, &[], agent.get(&url))?
+            .call()
+            .map_err(err)?
+    };
+    HttpStore::check_status(&mut response, "private lens sync")?;
+    response.body_mut().read_json().map_err(err)
 }
 
 #[cfg(test)]

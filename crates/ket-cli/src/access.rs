@@ -186,6 +186,8 @@ pub(super) enum Policy {
         can_manage_scopes: Option<bool>,
         #[arg(long, action = clap::ArgAction::Set)]
         can_rotate_deks: Option<bool>,
+        #[arg(long, action = clap::ArgAction::Set)]
+        can_declassify: Option<bool>,
     },
 }
 
@@ -299,6 +301,7 @@ fn policy(ws: &mut KetWorkspaceServer, action: Policy) -> Result<(), String> {
             can_manage_policy,
             can_manage_scopes,
             can_rotate_deks,
+            can_declassify,
         } => {
             ws.update_policy(&actor, |policy, approval| {
                 if let Some(nodes) = allowed_nodes {
@@ -355,6 +358,9 @@ fn policy(ws: &mut KetWorkspaceServer, action: Policy) -> Result<(), String> {
                 if let Some(v) = can_manage_scopes {
                     policy.can_manage_scopes = v;
                 }
+                if let Some(v) = can_declassify {
+                    policy.can_declassify = v;
+                }
                 if let Some(v) = can_rotate_deks {
                     policy.can_rotate_deks = v;
                 }
@@ -395,6 +401,7 @@ fn policy(ws: &mut KetWorkspaceServer, action: Policy) -> Result<(), String> {
                         "canExciseActors": p.can_excise_actors,
                         "canManagePolicy": p.can_manage_policy,
                         "canManageScopes": p.can_manage_scopes,
+                        "canDeclassify": p.can_declassify,
                         "canRotateDeks": p.can_rotate_deks,
                     }),
                 );
