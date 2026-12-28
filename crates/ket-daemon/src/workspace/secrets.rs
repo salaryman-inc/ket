@@ -482,6 +482,7 @@ impl KetWorkspaceServer {
                     new_body,
                     new_edges: existing.edges.clone(),
                     new_symbol_spans: Some(vec![]),
+                    new_blob_ref: None,
                 }
             } else {
                 GraphOp::ChangeContract {
@@ -490,6 +491,7 @@ impl KetWorkspaceServer {
                     new_body,
                     new_edges: existing.edges.clone(),
                     new_symbol_spans: Some(vec![]),
+                    new_blob_ref: None,
                 }
             }
         } else {
@@ -830,6 +832,7 @@ impl KetWorkspaceServer {
                         new_body: encrypted.body,
                         new_edges: encrypted.edges,
                         new_symbol_spans: Some(vec![]),
+                        new_blob_ref: None,
                     });
                 }
                 ConfidentialityMode::OpaqueScope => {

@@ -213,6 +213,7 @@ impl LanguageAdapter for PythonLanguageAdapter {
                     symbol_spans: vec![],
                     span_indexed: true,
                     assumptions: vec![],
+                    blob_ref: None,
                     secret_metadata: None,
                     confidentiality: None,
                 });
@@ -266,6 +267,7 @@ impl LanguageAdapter for PythonLanguageAdapter {
                     symbol_spans,
                     span_indexed: true,
                     assumptions: vec![],
+                    blob_ref: None,
                     secret_metadata: None,
                     confidentiality: None,
                 });
@@ -402,6 +404,7 @@ impl LanguageAdapter for PythonLanguageAdapter {
                         new_body: item.body,
                         new_edges: edges,
                         new_symbol_spans: Some(symbol_spans),
+                        new_blob_ref: None,
                     });
                 } else if body_changed || !renamed {
                     ops.push(GraphOp::MutateBody {
@@ -409,6 +412,7 @@ impl LanguageAdapter for PythonLanguageAdapter {
                         new_body: item.body,
                         new_edges: edges,
                         new_symbol_spans: Some(symbol_spans),
+                        new_blob_ref: None,
                     });
                 }
             } else {
@@ -449,6 +453,7 @@ impl LanguageAdapter for PythonLanguageAdapter {
                         symbol_spans,
                         span_indexed: true,
                         assumptions: vec![],
+                        blob_ref: None,
                     secret_metadata: None,
                     confidentiality: None,
                     },

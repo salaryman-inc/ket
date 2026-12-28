@@ -357,6 +357,7 @@ fn external_tier2_plugin_ingests_edits_projects_verifies_and_fails_closed_on_tam
                 new_body: "fn platform_fee(x: int) -> int { TYPE_ERROR }".to_string(),
                 new_edges: vec![],
                 new_symbol_spans: Some(vec![]),
+                new_blob_ref: None,
             }],
         )],
     );
@@ -675,6 +676,7 @@ fn openapi_extractors_and_linker_handle_multibyte_utf8_across_window_boundaries(
             symbol_spans: vec![],
             span_indexed: true,
             assumptions: vec![],
+            blob_ref: None,
         secret_metadata: None,
         confidentiality: None,
         };
@@ -914,6 +916,7 @@ fn plugin_ok_false_without_diagnostics_missing_adapters_and_extract_resources_fa
         symbol_spans: vec![],
         span_indexed: false,
         assumptions: vec![],
+        blob_ref: None,
         secret_metadata: None,
         confidentiality: None,
     };

@@ -12,7 +12,10 @@ use ket_core::{
 };
 use ket_crypto::persistence::{ensure_directory, write_atomic, WorkspaceLock};
 use ket_crypto::schema;
-use ket_lang::{asset_bytes, asset_node, binary_asset_digest};
+use ket_lang::{
+    asset_bytes, asset_bytes_with_store, encode_legacy_binary_asset_body,
+    legacy_binary_asset_digest, ChunkStore, StorageCodecRegistry,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha384, Sha512};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -268,14 +271,17 @@ pub(crate) fn validate_checkpoint_label(label: &str) -> Result<(), String> {
 /// Content-addressed `.ket/objects/` and `.ket/checkpoints/` store.
 #[derive(Debug, Clone)]
 pub struct ContentObjectStore {
+    store_root: PathBuf,
     root: PathBuf,
     objects_dir: PathBuf,
     checkpoints_dir: PathBuf,
+    chunks: ChunkStore,
 }
 
 impl ContentObjectStore {
     pub fn open(store_root: impl AsRef<Path>) -> Result<Self, String> {
-        let ket_dir = store_root.as_ref().join(".ket");
+        let store_root_buf = store_root.as_ref().to_path_buf();
+        let ket_dir = store_root_buf.join(".ket");
         let objects_dir = ket_dir.join("objects");
         let checkpoints_dir = ket_dir.join("checkpoints");
         let new_store = !objects_dir.try_exists().map_err(|e| e.to_string())?;
@@ -287,28 +293,60 @@ impl ContentObjectStore {
             schema::read::<serde_json::Value>(&schema_path)?;
         }
         ensure_directory(&checkpoints_dir)?;
+        let chunks = ChunkStore::open(&store_root_buf)?;
         Ok(Self {
+            store_root: store_root_buf,
             root: ket_dir,
             objects_dir,
             checkpoints_dir,
+            chunks,
         })
     }
 
     /// Open an existing `.ket/objects` and `.ket/checkpoints` store strictly read-only.
     /// Never creates directories, never writes `schema.json`, and never acquires `.ket/lock`.
     pub fn open_readonly(store_root: impl AsRef<Path>) -> Result<Self, String> {
-        let ket_dir = store_root.as_ref().join(".ket");
+        let store_root_buf = store_root.as_ref().to_path_buf();
+        let ket_dir = store_root_buf.join(".ket");
         let objects_dir = ket_dir.join("objects");
         let checkpoints_dir = ket_dir.join("checkpoints");
         let schema_path = objects_dir.join("schema.json");
         if schema_path.try_exists().map_err(|e| e.to_string())? {
             schema::read::<serde_json::Value>(&schema_path)?;
         }
+        let chunks = ChunkStore::open_readonly(&store_root_buf);
         Ok(Self {
+            store_root: store_root_buf,
             root: ket_dir,
             objects_dir,
             checkpoints_dir,
+            chunks,
         })
+    }
+
+    /// Workspace root containing `.ket/`.
+    pub fn store_root(&self) -> &Path {
+        &self.store_root
+    }
+
+    /// Content-addressed `SHA-512` chunk and manifest store under `.ket/objects/chunks/`.
+    pub const fn chunk_store(&self) -> &ChunkStore {
+        &self.chunks
+    }
+
+    /// Read bytes for any asset node (inline text, pointer-only [`ket_core::BlobRef`],
+    /// or legacy `\0ket-blob:sha384:` asset).
+    pub fn read_asset_bytes(&self, node: &SemanticNode) -> Result<Vec<u8>, String> {
+        self.read_asset_bytes_with_registry(node, &StorageCodecRegistry::default())
+    }
+
+    /// Read bytes for any asset node using an explicit [`StorageCodecRegistry`].
+    pub fn read_asset_bytes_with_registry(
+        &self,
+        node: &SemanticNode,
+        registry: &StorageCodecRegistry,
+    ) -> Result<Vec<u8>, String> {
+        asset_bytes_with_store(node, Some(&self.chunks), registry)
     }
 
     /// Both native sync and the checkpoint index use the SHA-384 of the exact raw
@@ -324,7 +362,7 @@ impl ContentObjectStore {
 
     pub(crate) fn stored_node(node: &SemanticNode) -> SemanticNode {
         let mut stored = node.clone();
-        if binary_asset_digest(node).is_some() {
+        if legacy_binary_asset_digest(node).is_some() {
             if let Some(index) = stored.body.rfind(':') {
                 stored.body.truncate(index);
             }
@@ -333,17 +371,20 @@ impl ContentObjectStore {
     }
 
     fn hydrate_asset(&self, mut node: SemanticNode) -> Result<SemanticNode, String> {
-        if let Some(hash) = binary_asset_digest(&node) {
+        if let Some(ref blob_ref) = node.blob_ref {
+            blob_ref.validate()?;
+            return Ok(node);
+        }
+        if let Some(hash) = legacy_binary_asset_digest(&node) {
             if hash.len() != 96 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err(format!("Invalid binary digest for {}", node.name));
             }
             let path = self.blob_path(hash).with_extension("bin");
             let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            let hydrated = asset_node(&node.name, &bytes);
-            if binary_asset_digest(&hydrated) != Some(hash) {
+            if hex::encode(Sha384::digest(&bytes)) != hash {
                 return Err(format!("Corrupt binary asset {}", node.name));
             }
-            node.body = hydrated.body;
+            node.body = encode_legacy_binary_asset_body(&bytes);
         }
         Ok(node)
     }
@@ -367,7 +408,9 @@ impl ContentObjectStore {
         node: &SemanticNode,
     ) -> Result<(String, bool, usize), String> {
         let mut bytes_written = 0usize;
-        if let Some(hash) = binary_asset_digest(node) {
+        if let Some(ref blob_ref) = node.blob_ref {
+            blob_ref.validate()?;
+        } else if let Some(hash) = legacy_binary_asset_digest(node) {
             let bytes = asset_bytes(node)?;
             let path = self.blob_path(hash).with_extension("bin");
             if !path.exists() {
@@ -995,7 +1038,7 @@ impl ContentObjectStore {
                 .into_iter()
                 .map(|n| self.hydrate_asset(n))
                 .collect::<Result<Vec<_>, _>>()?;
-            let graph = SemanticGraph::new(hydrated);
+            let graph = SemanticGraph::new(hydrated).with_store_root(&self.store_root);
             if graph.merkle_root_hex() == checkpoint.merkle_root_hex {
                 return Ok(graph);
             }
@@ -1006,7 +1049,7 @@ impl ContentObjectStore {
         for header in headers.values() {
             loaded.push(self.get_node_blob(&header.blob_hash)?);
         }
-        let graph = SemanticGraph::new(loaded);
+        let graph = SemanticGraph::new(loaded).with_store_root(&self.store_root);
         if graph.merkle_root_hex() != checkpoint.merkle_root_hex {
             return Err(format!(
                 "Checkpoint Merkle root mismatch: expected {}, got {}",
@@ -1023,7 +1066,7 @@ impl ContentObjectStore {
         checkpoint: &FrontierCheckpoint,
         node_ids: &[NodeId],
     ) -> Result<SemanticGraph, String> {
-        let mut graph = SemanticGraph::default();
+        let mut graph = SemanticGraph::default().with_store_root(&self.store_root);
         let removed: BTreeSet<&str> = checkpoint
             .removed_node_ids
             .iter()

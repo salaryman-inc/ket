@@ -1134,6 +1134,7 @@ pub fn encrypt_body_only_node(
         symbol_spans: vec![],
         span_indexed: true,
         assumptions: node.assumptions.clone(),
+        blob_ref: None,
         secret_metadata: None,
         confidentiality: Some(conf),
     })
@@ -1245,6 +1246,7 @@ pub fn encrypt_opaque_node(
         symbol_spans: vec![],
         span_indexed: true,
         assumptions: vec![],
+        blob_ref: None,
         secret_metadata: None,
         confidentiality: Some(conf),
     })

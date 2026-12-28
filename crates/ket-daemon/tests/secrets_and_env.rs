@@ -243,6 +243,7 @@ fn secret_nodes_commute_across_disjoint_keys_and_envs_and_superpose_on_same_key_
             new_body: meta_a_staging.canonical_body().unwrap(),
             new_edges: vec![],
             new_symbol_spans: Some(vec![]),
+            new_blob_ref: None,
         }],
     );
     let p_disjoint_env_2 = make_patch(
@@ -253,6 +254,7 @@ fn secret_nodes_commute_across_disjoint_keys_and_envs_and_superpose_on_same_key_
             new_body: meta_a_prod_rot.canonical_body().unwrap(),
             new_edges: vec![],
             new_symbol_spans: Some(vec![]),
+            new_blob_ref: None,
         }],
     );
     let disjoint_12 = apply_patch_set(
@@ -326,6 +328,7 @@ fn secret_nodes_commute_across_disjoint_keys_and_envs_and_superpose_on_same_key_
                     new_body: collide_1.canonical_body().unwrap(),
                     new_edges: vec![],
                     new_symbol_spans: Some(vec![]),
+                    new_blob_ref: None,
                 }],
             ),
             make_patch(
@@ -336,6 +339,7 @@ fn secret_nodes_commute_across_disjoint_keys_and_envs_and_superpose_on_same_key_
                     new_body: collide_2.canonical_body().unwrap(),
                     new_edges: vec![],
                     new_symbol_spans: Some(vec![]),
+                    new_blob_ref: None,
                 }],
             ),
         ],

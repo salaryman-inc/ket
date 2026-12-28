@@ -722,6 +722,7 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
                     symbol_spans,
                     span_indexed: true,
                     assumptions: vec![],
+                    blob_ref: None,
                     secret_metadata: None,
                     confidentiality: None,
                 });
@@ -899,6 +900,7 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
                         new_body: d.text,
                         new_edges: edges,
                         new_symbol_spans: Some(symbol_spans),
+                        new_blob_ref: None,
                     });
                 } else if body_changed || !renamed {
                     ops.push(GraphOp::MutateBody {
@@ -906,6 +908,7 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
                         new_body: d.text,
                         new_edges: edges,
                         new_symbol_spans: Some(symbol_spans),
+                        new_blob_ref: None,
                     });
                 }
             } else {
@@ -936,6 +939,7 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
                         symbol_spans,
                         span_indexed: true,
                         assumptions: vec![],
+                        blob_ref: None,
                     secret_metadata: None,
                     confidentiality: None,
                     },
@@ -1100,6 +1104,7 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
             }
             planned.insert(dest, (m.module_name, m.code.into_bytes()));
         }
+        let mut blob_assets: Vec<(&ket_core::SemanticNode, std::path::PathBuf)> = Vec::new();
         for asset in graph.nodes.values().filter(|n| n.kind == NodeKind::Asset) {
             let rel = asset.file_path.as_deref().unwrap_or(&asset.name);
             let dest = crate::files::output_path(out_dir, rel)?;
@@ -1108,9 +1113,13 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
                     "Export path collision at {rel}: conflicts with module {other_mod}"
                 ));
             }
-            planned.insert(dest, ("__assets__".to_string(), crate::asset_bytes(asset)?));
+            if asset.blob_ref.is_some() {
+                blob_assets.push((asset, dest));
+            } else {
+                planned.insert(dest, ("__assets__".to_string(), crate::asset_bytes(asset)?));
+            }
         }
-        let mut written = Vec::with_capacity(planned.len());
+        let mut written = Vec::with_capacity(planned.len() + blob_assets.len());
         for (dest, (_, code)) in planned {
             if let Some(parent) = dest.parent() {
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -1118,6 +1127,12 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
             crate::files::verify_canonical_parent_within_root(out_dir, &dest)?;
             fs::write(&dest, code).map_err(|e| e.to_string())?;
             written.push(dest.to_string_lossy().to_string());
+        }
+        for (asset, _) in blob_assets {
+            if let Some(path) = crate::assets::write_asset_for_graph(out_dir, graph, asset, false)?
+            {
+                written.push(path);
+            }
         }
         Ok(written)
     }

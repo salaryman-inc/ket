@@ -475,8 +475,9 @@ fn sync_assets_incremental(
                         let _ = fs::remove_file(old_path);
                     }
                 }
-                crate::assets::write_asset(sources, node)?;
-                written_assets.insert(id.clone(), dest);
+                if crate::assets::write_asset_for_graph(sources, graph, node, true)?.is_some() {
+                    written_assets.insert(id.clone(), dest);
+                }
             } else if let Some(old_path) = written_assets.remove(id) {
                 let _ = fs::remove_file(&old_path);
             }
@@ -485,8 +486,9 @@ fn sync_assets_incremental(
         for node in graph.nodes.values().filter(|n| n.kind == NodeKind::Asset) {
             let rel = node.file_path.as_deref().unwrap_or(&node.name);
             let dest = output_path(sources, rel)?;
-            crate::assets::write_asset(sources, node)?;
-            written_assets.insert(node.id.clone(), dest);
+            if crate::assets::write_asset_for_graph(sources, graph, node, true)?.is_some() {
+                written_assets.insert(node.id.clone(), dest);
+            }
         }
     }
     Ok(())
@@ -3634,6 +3636,7 @@ mod tests {
                     new_body: "def @{self}(x: int) -> int:\n    return (".into(),
                     new_edges: vec![],
                     new_symbol_spans: None,
+                    new_blob_ref: None,
                 }],
             )],
         )
@@ -3653,6 +3656,7 @@ mod tests {
                     new_body: "def @{self}() -> int:\n    return 9".into(),
                     new_edges: vec![],
                     new_symbol_spans: None,
+                    new_blob_ref: None,
                 }],
             )],
         )
@@ -3764,6 +3768,7 @@ mod tests {
                     new_body: "pub fn @{self}(subtotal: i64, rate: i64) -> i64 {\n    subtotal * rate / 100\n}".into(),
                     new_edges: vec![],
                     new_symbol_spans: None,
+                    new_blob_ref: None,
                 }],
             )],
         )
@@ -3847,6 +3852,7 @@ mod tests {
                     new_body: "pub fn @{self}() -> i32 { \"bad\" }".into(),
                     new_edges: vec![],
                     new_symbol_spans: None,
+                    new_blob_ref: None,
                 }],
             )],
         )
@@ -3865,6 +3871,7 @@ mod tests {
                     new_body: "pub fn @{self}() -> i32 { 2 }".into(),
                     new_edges: vec![],
                     new_symbol_spans: None,
+                    new_blob_ref: None,
                 }],
             )],
         )
@@ -3933,6 +3940,7 @@ mod tests {
                     new_body: "export function @{self}(a: number, b: number): number { return \"bad\"; }".into(),
                     new_edges: vec![],
                     new_symbol_spans: None,
+                    new_blob_ref: None,
                 }],
             )],
         )
@@ -3957,6 +3965,7 @@ mod tests {
                     new_body: "export function @{self}(a: number, b: number, c: number): number { return a + b + c; }".into(),
                     new_edges: vec![],
                     new_symbol_spans: None,
+                    new_blob_ref: None,
                 }],
             )],
         )

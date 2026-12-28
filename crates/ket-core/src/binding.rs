@@ -67,6 +67,7 @@ impl BindingSymbolStub {
             symbol_spans: Vec::new(),
             span_indexed: true,
             assumptions: Vec::new(),
+            blob_ref: None,
             secret_metadata: None,
             confidentiality: None,
         }

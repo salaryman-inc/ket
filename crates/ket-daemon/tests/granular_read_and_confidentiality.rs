@@ -488,6 +488,7 @@ fn opaque_scope_hides_names_paths_contracts_and_passes_zero_key_fsck() {
         symbol_spans: vec![],
         span_indexed: false,
         assumptions: vec![],
+        blob_ref: None,
         secret_metadata: None,
         confidentiality: None,
     };

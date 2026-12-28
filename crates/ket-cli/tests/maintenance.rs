@@ -188,6 +188,9 @@ fn persistence_fsck_checks_raw_blobs_and_all_checkpoints_and_only_repairs_packs(
     {
         for object in fs::read_dir(shard.path()).unwrap().flatten() {
             let path = object.path();
+            if !path.is_file() {
+                continue;
+            }
             let data = fs::read(&path).unwrap();
             fs::write(&path, "tamper").unwrap();
             ket(root, &["fsck", "--repair"], false);
@@ -613,6 +616,7 @@ fn legacy_request_signed_history_inspection_backup_and_explicit_resigning() {
         new_body: "def @{self}():\n    return 3".into(),
         new_edges: vec![],
         new_symbol_spans: None,
+        new_blob_ref: None,
     }];
     dependent_patch.signature = None;
     let digest = ket_crypto::patch_digest_sha512(&dependent_patch).unwrap();
@@ -631,6 +635,7 @@ fn legacy_request_signed_history_inspection_backup_and_explicit_resigning() {
         new_body: "def @{self}():\n    return 99".into(),
         new_edges: vec![],
         new_symbol_spans: None,
+        new_blob_ref: None,
     }];
     forged_patch.signature = Some("not-a-valid-signature".into());
     ws.log.append(forged_patch).unwrap();

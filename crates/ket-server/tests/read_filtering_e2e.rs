@@ -177,6 +177,7 @@ fn ket_server_enforces_read_filtering_on_sync_mcp_and_sse() {
         symbol_spans: vec![],
         span_indexed: false,
         assumptions: vec![],
+        blob_ref: None,
         secret_metadata: None,
         confidentiality: None,
     };
@@ -495,6 +496,7 @@ fn ket_server_enforces_read_filtering_on_sync_mcp_and_sse() {
         symbol_spans: vec![],
         span_indexed: false,
         assumptions: vec![],
+        blob_ref: None,
         secret_metadata: None,
         confidentiality: None,
     };
@@ -547,6 +549,7 @@ fn ket_server_enforces_read_filtering_on_sync_mcp_and_sse() {
         new_body: "export function @{self}(): string { return 'hello v2'; }".to_string(),
         new_edges: pub_node.edges,
         new_symbol_spans: None,
+        new_blob_ref: None,
     };
     ws.land_ops_patch_with_signer(
         "alice",

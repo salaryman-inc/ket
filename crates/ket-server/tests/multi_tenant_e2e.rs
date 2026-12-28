@@ -101,6 +101,7 @@ fn land_price_edit(ws: &mut KetWorkspaceServer, key: &ActorKeyPair, value: usize
         new_body: format!("export function @{{self}}(): number {{ return {value}; }}"),
         new_edges: node.edges.clone(),
         new_symbol_spans: None,
+        new_blob_ref: None,
     };
     assert!(ws
         .land_ops_patch_with_signer(
@@ -182,6 +183,7 @@ fn make_fn_node(id: &str, module: &str, name: &str, body: &str) -> SemanticNode 
         symbol_spans: vec![],
         span_indexed: false,
         assumptions: vec![],
+        blob_ref: None,
         secret_metadata: None,
         confidentiality: None,
     }
@@ -1231,6 +1233,7 @@ fn opentelemetry_structured_telemetry_and_otlp_export_capture_solve_verify_confl
                 new_body: "export function computeTax(): number { return 2; }".to_string(),
                 new_edges: vec![],
                 new_symbol_spans: None,
+                new_blob_ref: None,
             }],
             witnesses: vec![],
             principal: None,
@@ -1253,6 +1256,7 @@ fn opentelemetry_structured_telemetry_and_otlp_export_capture_solve_verify_confl
                 new_body: "export function computeTax(): number { return 3; }".to_string(),
                 new_edges: vec![],
                 new_symbol_spans: None,
+                new_blob_ref: None,
             }],
             witnesses: vec![],
             principal: None,
@@ -1328,6 +1332,7 @@ fn opentelemetry_structured_telemetry_and_otlp_export_capture_solve_verify_confl
             symbol_spans: vec![],
             span_indexed: true,
             assumptions: vec![],
+            blob_ref: None,
         secret_metadata: None,
         confidentiality: None,
         }]);

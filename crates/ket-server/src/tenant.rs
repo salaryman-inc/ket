@@ -9,7 +9,7 @@ use crate::storage::{
     RepoRecord, RepoTipVerificationState, StorageError, SyncCommit, TenantTokenRecord,
 };
 use ket_core::{
-    validate_preview_url, CausalPatch, ConfidentialityEnvelope, ConfidentialityMode,
+    validate_preview_url, BlobRef, CausalPatch, ConfidentialityEnvelope, ConfidentialityMode,
     EnvironmentManager, GraphOp, KetRepo, NodeKind, PreviewApprovalRecord, PreviewDeployStatus,
     PreviewEnvironment, SemanticGraph, SemanticNode, TelemetryCollector,
 };
@@ -25,7 +25,12 @@ use ket_crypto::{
 };
 use ket_daemon::object_store::FrontierCheckpoint;
 use ket_daemon::remote::{
-    verify_excision_sync_records, SyncPushRequest, SyncPushResponse, SyncRefsResponse,
+    verify_excision_sync_records, MissingChunksRequest, MissingChunksResponse, SyncPushRequest,
+    SyncPushResponse, SyncRefsResponse,
+};
+use ket_lang::{
+    encode_legacy_binary_asset_body, legacy_binary_asset_digest, sha512_hex, validate_sha512_hex,
+    ChunkManifest, ChunkResolver, StorageCodecRegistry, DEFAULT_MAX_DELTA_CHAIN_DEPTH,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -1106,6 +1111,244 @@ impl TenantManager {
             }
         }
         Ok(bytes)
+    }
+
+    /// Report which chunk and manifest `SHA-512` addresses are absent in `<org>/<repo>`
+    /// so resumable/incremental pushes upload only missing chunks and manifests.
+    pub fn find_missing_sync_chunks_and_manifests(
+        &self,
+        caller: &TenantCaller,
+        req: MissingChunksRequest,
+    ) -> Result<MissingChunksResponse, TenantError> {
+        let ns = format!("{}/{}", caller.org, caller.repo);
+        let mut missing_chunks = Vec::new();
+        for ch in req.chunks {
+            validate_sha512_hex(&ch).map_err(TenantError::BadRequest)?;
+            let key = format!("chunk-{ch}.bin");
+            if !self.objects.has_object(&ns, &key)? {
+                missing_chunks.push(ch);
+            }
+        }
+        let mut missing_manifests = Vec::new();
+        for mf in req.manifests {
+            validate_sha512_hex(&mf).map_err(TenantError::BadRequest)?;
+            let key = format!("manifest-{mf}.json");
+            if !self.objects.has_object(&ns, &key)? {
+                missing_manifests.push(mf);
+            }
+        }
+        Ok(MissingChunksResponse {
+            missing_chunks,
+            missing_manifests,
+        })
+    }
+
+    /// Check whether a content-addressed `SHA-512` chunk exists in `<org>/<repo>`.
+    pub fn has_sync_chunk(
+        &self,
+        caller: &TenantCaller,
+        sha512: &str,
+    ) -> Result<bool, TenantError> {
+        validate_sha512_hex(sha512).map_err(TenantError::BadRequest)?;
+        let ns = format!("{}/{}", caller.org, caller.repo);
+        let key = format!("chunk-{sha512}.bin");
+        Ok(self.objects.has_object(&ns, &key)?)
+    }
+
+    /// Store a content-addressed `SHA-512` chunk in `<org>/<repo>` after verifying its digest.
+    pub fn put_sync_chunk(
+        &self,
+        caller: &TenantCaller,
+        sha512: &str,
+        bytes: &[u8],
+    ) -> Result<bool, TenantError> {
+        validate_sha512_hex(sha512).map_err(TenantError::BadRequest)?;
+        let actual = sha512_hex(bytes);
+        if actual != sha512 {
+            self.record_security_denial(
+                "invalid_signature",
+                &caller.actor_id,
+                &format!("chunk SHA-512 mismatch for {sha512}"),
+                Some(format!("{}/{}", caller.org, caller.repo)),
+            );
+            return Err(TenantError::BadRequest(format!(
+                "SHA-512 digest mismatch for chunk {sha512}"
+            )));
+        }
+        let ns = format!("{}/{}", caller.org, caller.repo);
+        let key = format!("chunk-{sha512}.bin");
+        Ok(self.objects.put_object(&ns, &key, bytes)?)
+    }
+
+    /// Retrieve and verify a content-addressed `SHA-512` chunk from `<org>/<repo>`.
+    pub fn get_sync_chunk(
+        &self,
+        caller: &TenantCaller,
+        sha512: &str,
+    ) -> Result<Vec<u8>, TenantError> {
+        validate_sha512_hex(sha512).map_err(TenantError::BadRequest)?;
+        let ns = format!("{}/{}", caller.org, caller.repo);
+        let key = format!("chunk-{sha512}.bin");
+        let Some(bytes) = self.objects.get_object(&ns, &key)? else {
+            return Err(TenantError::NotFound(format!("chunk {sha512} not found")));
+        };
+        if sha512_hex(&bytes) != sha512 {
+            return Err(TenantError::Internal(format!(
+                "corrupt stored chunk {sha512}"
+            )));
+        }
+        Ok(bytes)
+    }
+
+    /// Store a validated content-addressed `SHA-512` [`ChunkManifest`] in `<org>/<repo>`.
+    pub fn put_sync_manifest(
+        &self,
+        caller: &TenantCaller,
+        sha512: &str,
+        bytes: &[u8],
+    ) -> Result<bool, TenantError> {
+        validate_sha512_hex(sha512).map_err(TenantError::BadRequest)?;
+        let actual = sha512_hex(bytes);
+        if actual != sha512 {
+            self.record_security_denial(
+                "invalid_signature",
+                &caller.actor_id,
+                &format!("chunk manifest SHA-512 mismatch for {sha512}"),
+                Some(format!("{}/{}", caller.org, caller.repo)),
+            );
+            return Err(TenantError::BadRequest(format!(
+                "SHA-512 digest mismatch for chunk manifest {sha512}"
+            )));
+        }
+        let manifest: ChunkManifest = serde_json::from_slice(bytes).map_err(|e| {
+            TenantError::BadRequest(format!("invalid ChunkManifest JSON {sha512}: {e}"))
+        })?;
+        manifest
+            .validate_structure()
+            .map_err(TenantError::BadRequest)?;
+        let ns = format!("{}/{}", caller.org, caller.repo);
+        let key = format!("manifest-{sha512}.json");
+        Ok(self.objects.put_object(&ns, &key, bytes)?)
+    }
+
+    /// Retrieve and verify a content-addressed `SHA-512` [`ChunkManifest`] from `<org>/<repo>`.
+    pub fn get_sync_manifest(
+        &self,
+        caller: &TenantCaller,
+        sha512: &str,
+    ) -> Result<Vec<u8>, TenantError> {
+        validate_sha512_hex(sha512).map_err(TenantError::BadRequest)?;
+        let ns = format!("{}/{}", caller.org, caller.repo);
+        let key = format!("manifest-{sha512}.json");
+        let Some(bytes) = self.objects.get_object(&ns, &key)? else {
+            return Err(TenantError::NotFound(format!(
+                "chunk manifest {sha512} not found"
+            )));
+        };
+        if sha512_hex(&bytes) != sha512 {
+            return Err(TenantError::Internal(format!(
+                "corrupt stored chunk manifest {sha512}"
+            )));
+        }
+        Ok(bytes)
+    }
+
+    /// Reconstruct a non-streaming (e.g. `ZstdCausalDelta` or `Custom`) blob manifest in `<org>/<repo>`.
+    pub fn reconstruct_sync_blob(
+        &self,
+        caller: &TenantCaller,
+        manifest_sha512: &str,
+    ) -> Result<(ChunkManifest, Vec<u8>), TenantError> {
+        let raw = self.get_sync_manifest(caller, manifest_sha512)?;
+        let manifest: ChunkManifest = serde_json::from_slice(&raw)
+            .map_err(|e| TenantError::Internal(format!("corrupt manifest {manifest_sha512}: {e}")))?;
+        let ns = format!("{}/{}", caller.org, caller.repo);
+        let resolver = ObjectStoreChunkResolver {
+            objects: &self.objects,
+            ns: &ns,
+        };
+        let bytes = StorageCodecRegistry::default()
+            .reconstruct_from_manifest(&manifest, &resolver)
+            .map_err(TenantError::Internal)?;
+        Ok((manifest, bytes))
+    }
+
+    /// Verify a [`BlobRef`] against stored manifests and chunks in `ns` without buffering
+    /// entire multi-MB files in RAM.
+    fn verify_blob_ref_in_objects(&self, ns: &str, blob_ref: &BlobRef) -> Result<(), TenantError> {
+        blob_ref.validate().map_err(TenantError::BadRequest)?;
+        let manifest_hash = blob_ref.chunk_manifest.as_deref().ok_or_else(|| {
+            TenantError::BadRequest(format!(
+                "BlobRef {} missing chunk_manifest address",
+                blob_ref.sha512
+            ))
+        })?;
+        let mut seen = BTreeSet::new();
+        let mut cur_hash = manifest_hash.to_string();
+        let mut prev_depth: Option<u32> = None;
+        let max_depth = DEFAULT_MAX_DELTA_CHAIN_DEPTH * 4;
+        let mut is_root = true;
+
+        loop {
+            if !seen.insert(cur_hash.clone()) {
+                return Err(TenantError::BadRequest(format!(
+                    "cycle in chunk manifest delta chain at {cur_hash}"
+                )));
+            }
+            let key = format!("manifest-{cur_hash}.json");
+            let raw = self.objects.get_object(ns, &key)?.ok_or_else(|| {
+                TenantError::BadRequest(format!("missing chunk manifest {cur_hash}"))
+            })?;
+            if sha512_hex(&raw) != cur_hash {
+                return Err(TenantError::BadRequest(format!(
+                    "corrupt chunk manifest {cur_hash}"
+                )));
+            }
+            let manifest: ChunkManifest = serde_json::from_slice(&raw).map_err(|e| {
+                TenantError::BadRequest(format!("invalid chunk manifest {cur_hash}: {e}"))
+            })?;
+            manifest
+                .validate_structure()
+                .map_err(TenantError::BadRequest)?;
+            if is_root {
+                manifest
+                    .verify_matches_blob_ref(&cur_hash, blob_ref)
+                    .map_err(TenantError::BadRequest)?;
+                is_root = false;
+            }
+            let depth = manifest.recipe.delta_chain_depth();
+            if depth > max_depth {
+                return Err(TenantError::BadRequest(format!(
+                    "delta chain depth {depth} exceeds maximum {max_depth} at {cur_hash}"
+                )));
+            }
+            if let Some(child_depth) = prev_depth {
+                if child_depth != depth + 1 {
+                    return Err(TenantError::BadRequest(format!(
+                        "inconsistent delta chain depth at {cur_hash}"
+                    )));
+                }
+            }
+            for ch in manifest.referenced_chunks() {
+                let ckey = format!("chunk-{ch}.bin");
+                let cbytes = self.objects.get_object(ns, &ckey)?.ok_or_else(|| {
+                    TenantError::BadRequest(format!("missing binary chunk {ch}"))
+                })?;
+                if sha512_hex(&cbytes) != ch {
+                    return Err(TenantError::BadRequest(format!(
+                        "corrupt binary chunk {ch}"
+                    )));
+                }
+            }
+            match manifest.recipe.parent_manifest() {
+                Some(parent_mf) => {
+                    prev_depth = Some(depth);
+                    cur_hash = parent_mf.to_string();
+                }
+                None => break,
+            }
+        }
+        Ok(())
     }
 
     /// Return current signed head, inventory, latest Frontier ID, and signed CRL for `<org>/<repo>`,
@@ -2281,6 +2524,11 @@ impl TenantManager {
                 Some(ns.to_string()),
             );
             return Err(TenantError::Forbidden(msg));
+        }
+        for op in &entry.patch.mutates {
+            if let Some(blob_ref) = op.blob_ref() {
+                self.verify_blob_ref_in_objects(ns, blob_ref)?;
+            }
         }
         for op in &entry.patch.mutates {
             ket_core::validate_graph_op_paths(op, None).map_err(TenantError::BadRequest)?;
@@ -3688,7 +3936,9 @@ impl TenantManager {
                     "node id mismatch in checkpoint for '{id}'"
                 )));
             }
-            if let Some(asset_hash) = ket_lang::binary_asset_digest(&node) {
+            if let Some(ref blob_ref) = node.blob_ref {
+                self.verify_blob_ref_in_objects(ns, blob_ref)?;
+            } else if let Some(asset_hash) = legacy_binary_asset_digest(&node) {
                 validate_sha384(asset_hash)?;
                 let asset_key = format!("{asset_hash}.bin");
                 let asset_bytes = self
@@ -3702,8 +3952,7 @@ impl TenantManager {
                         "corrupt binary asset {asset_hash}"
                     )));
                 }
-                let hydrated = ket_lang::asset_node(&node.name, &asset_bytes);
-                node.body = hydrated.body;
+                node.body = encode_legacy_binary_asset_body(&asset_bytes);
             }
             nodes.push(node);
         }
@@ -4153,4 +4402,61 @@ fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+struct ObjectStoreChunkResolver<'a> {
+    objects: &'a Arc<dyn ObjectStore>,
+    ns: &'a str,
+}
+
+impl ChunkResolver for ObjectStoreChunkResolver<'_> {
+    fn get_chunk(&self, sha512: &str) -> Result<Vec<u8>, String> {
+        validate_sha512_hex(sha512)?;
+        let key = format!("chunk-{sha512}.bin");
+        let bytes = self
+            .objects
+            .get_object(self.ns, &key)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("missing chunk {sha512}"))?;
+        if sha512_hex(&bytes) != sha512 {
+            return Err(format!("corrupt chunk {sha512}"));
+        }
+        Ok(bytes)
+    }
+
+    fn get_manifest(&self, manifest_sha512: &str) -> Result<ChunkManifest, String> {
+        validate_sha512_hex(manifest_sha512)?;
+        let key = format!("manifest-{manifest_sha512}.json");
+        let raw = self
+            .objects
+            .get_object(self.ns, &key)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("missing manifest {manifest_sha512}"))?;
+        if sha512_hex(&raw) != manifest_sha512 {
+            return Err(format!("corrupt manifest {manifest_sha512}"));
+        }
+        let manifest: ChunkManifest = serde_json::from_slice(&raw)
+            .map_err(|e| format!("invalid manifest {manifest_sha512}: {e}"))?;
+        manifest.validate_structure()?;
+        Ok(manifest)
+    }
+
+    fn has_chunk(&self, sha512: &str) -> bool {
+        validate_sha512_hex(sha512).is_ok()
+            && self
+                .objects
+                .has_object(self.ns, &format!("chunk-{sha512}.bin"))
+                .unwrap_or(false)
+    }
+
+    fn reconstruct_blob(&self, blob_ref: &BlobRef) -> Result<Vec<u8>, String> {
+        blob_ref.validate()?;
+        let mf_hash = blob_ref
+            .chunk_manifest
+            .as_deref()
+            .ok_or_else(|| format!("BlobRef {} missing chunk_manifest", blob_ref.sha512))?;
+        let manifest = self.get_manifest(mf_hash)?;
+        manifest.verify_matches_blob_ref(mf_hash, blob_ref)?;
+        StorageCodecRegistry::default().reconstruct_from_manifest(&manifest, self)
+    }
 }

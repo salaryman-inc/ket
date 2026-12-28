@@ -16,16 +16,17 @@ pub use workspace::{canonical_client_edit_payload, canonical_human_cosign_payloa
 pub use workspace::{
     canonical_preview_approval_payload, canonical_read_payload, canonical_rpc_action_payload,
     compute_webhook_signature, deliver_webhook_json, export_frontier_to_git,
-    generate_action_nonce, human_lens_status, init_ket_workspace, init_ket_workspace_in,
-    init_ket_workspace_with_mode, land_human_lens, load_pinned_release_trust_roots,
-    open_agent_lens, open_human_lens, open_lens_for_actor, sign_read_args, sign_rpc_action,
-    sync_human_lens, verify_webhook_signature, DecryptedGraphView, FileMetadataStamp,
-    GrantScopeReport, HttpPreviewWebhookHook, InitKeyMode, KetWorkspaceServer, LocalLensManifest,
-    McpProfile, PersistedKetConfig, QuarantinedPatch, ReadOnlyWorkspaceSnapshot, RevokeScopeReport,
-    ScopeAuditEntry, SecretAuditReport, SecretKeyAuditEntry, SecretNeedsRotationEntry,
-    SetConfidentialityReport, SetSecretReport, SetSecretRequest, StartupTimings, WebhookConfig,
-    WebhookFlushReport, WebhookOutbox, WebhookOutboxEntry, WebhookOutboxStatus,
-    WorkspaceDirFingerprint,
+    generate_action_nonce, human_lens_status, hydrate_lens_asset, hydrate_lens_cone,
+    init_ket_workspace, init_ket_workspace_in, init_ket_workspace_with_mode, land_human_lens,
+    load_pinned_release_trust_roots, open_agent_lens, open_human_lens, open_human_lens_with_mode,
+    open_lens_for_actor, sign_read_args, sign_rpc_action, sync_human_lens,
+    sync_human_lens_with_mode, verify_webhook_signature, DecryptedGraphView, FileMetadataStamp,
+    GrantScopeReport, HttpPreviewWebhookHook, InitKeyMode, KetWorkspaceServer,
+    LensMaterializationMode, LocalLensManifest, McpProfile, PersistedKetConfig, QuarantinedPatch,
+    ReadOnlyWorkspaceSnapshot, RevokeScopeReport, ScopeAuditEntry, SecretAuditReport,
+    SecretKeyAuditEntry, SecretNeedsRotationEntry, SetConfidentialityReport, SetSecretReport,
+    SetSecretRequest, StartupTimings, WebhookConfig, WebhookFlushReport, WebhookOutbox,
+    WebhookOutboxEntry, WebhookOutboxStatus, WorkspaceDirFingerprint,
 };
 
 #[cfg(test)]
@@ -1869,6 +1870,7 @@ mod tests {
             symbol_spans: vec![],
             span_indexed: true,
             assumptions: vec![],
+            blob_ref: None,
             secret_metadata: None,
             confidentiality: None,
         };
@@ -1942,6 +1944,7 @@ mod tests {
             symbol_spans: vec![evil_span],
             span_indexed: true,
             assumptions: vec![],
+            blob_ref: None,
             secret_metadata: None,
             confidentiality: None,
         };
@@ -1999,6 +2002,7 @@ mod tests {
             symbol_spans: vec![],
             span_indexed: false,
             assumptions: vec![],
+            blob_ref: None,
             secret_metadata: None,
             confidentiality: None,
         };
@@ -2051,6 +2055,7 @@ mod tests {
                         .to_string(),
                     new_edges: vec![],
                     new_symbol_spans: Some(vec![]),
+                    new_blob_ref: None,
                 }],
                 witnesses: vec![],
                 principal: Some(ket_core::Principal {
@@ -2230,6 +2235,7 @@ mod tests {
                 new_body: "export function keep(x: number): number { return x + 999; }".to_string(),
                 new_edges: vec![],
                 new_symbol_spans: Some(vec![]),
+                new_blob_ref: None,
             }],
             witnesses: vec![],
             principal: Some(ket_core::Principal {
@@ -2312,6 +2318,7 @@ mod tests {
                 symbol_spans: vec![],
                 span_indexed: false,
                 assumptions: vec![],
+                blob_ref: None,
             secret_metadata: None,
             confidentiality: None,
             });
@@ -2982,6 +2989,7 @@ mod tests {
                             symbol_spans: vec![],
                             span_indexed: false,
                             assumptions: vec![],
+                            blob_ref: None,
             secret_metadata: None,
             confidentiality: None,
                         },
@@ -2992,6 +3000,7 @@ mod tests {
                         new_body: format!("pub fn @{{self}}() -> usize {{ {i} }}"),
                         new_edges: vec![],
                         new_symbol_spans: None,
+                        new_blob_ref: None,
                     }
                 };
                 let mut p = ket_core::CausalPatch {
@@ -3109,12 +3118,20 @@ mod tests {
                 symbol_spans: vec![],
                 span_indexed: false,
                 assumptions: vec![],
+                blob_ref: None,
             secret_metadata: None,
             confidentiality: None,
             });
         }
         let binary_payload = vec![0x00, 0xff, 0x13, 0x37, 0x42];
-        let asset = ket_lang::asset_node("logo.bin", &binary_payload);
+        let asset = ket_lang::try_asset_node_with_store(
+            "logo.bin",
+            &binary_payload,
+            store.chunk_store(),
+            None,
+            &ket_lang::StorageCodecRegistry::default(),
+        )
+        .unwrap();
         let asset_id = asset.id.clone();
         nodes.push(asset);
 
@@ -3166,6 +3183,7 @@ mod tests {
             symbol_spans: vec![],
             span_indexed: false,
             assumptions: vec![],
+            blob_ref: None,
             secret_metadata: None,
             confidentiality: None,
         });
@@ -3193,7 +3211,9 @@ mod tests {
         assert!(hydrated_delta.get_node("fn_m_1").is_none());
         assert!(hydrated_delta.get_node("fn_m_new").is_some());
         assert_eq!(
-            ket_lang::asset_bytes(hydrated_delta.get_node(&asset_id).unwrap()).unwrap(),
+            store
+                .read_asset_bytes(hydrated_delta.get_node(&asset_id).unwrap())
+                .unwrap(),
             binary_payload
         );
 

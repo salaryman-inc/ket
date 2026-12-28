@@ -62,6 +62,7 @@ fn edit(ws: &mut KetWorkspaceServer, key: &ActorKeyPair, name: &str, num: usize)
         new_body: format!("export function @{{self}}(): number {{ return {num}; }}"),
         new_edges: node.edges.clone(),
         new_symbol_spans: None,
+        new_blob_ref: None,
     };
     assert!(ws
         .land_ops_patch_with_signer(
@@ -418,9 +419,9 @@ fn native_sync_preserves_binary_blobs_and_batched_frontiers_after_restart() {
     let asset = copy
         .repo
         .graph
-        .find_by_module_and_name("__assets__", "image.bin")
+        .find_asset_by_path("image.bin")
         .unwrap();
-    assert_eq!(ket_lang::asset_bytes(asset).unwrap(), bytes);
+    assert_eq!(copy.read_asset_bytes(asset).unwrap(), bytes);
 }
 
 #[test]

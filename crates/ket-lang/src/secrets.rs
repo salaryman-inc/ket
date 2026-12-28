@@ -543,6 +543,7 @@ fn collect_declared_env_contracts(
                 symbol_spans: vec![],
                 span_indexed: true,
                 assumptions: vec![],
+                blob_ref: None,
                 secret_metadata: None,
             confidentiality: None,
             };
@@ -1144,6 +1145,7 @@ mod tests {
             symbol_spans: vec![],
             span_indexed: true,
             assumptions: vec![],
+            blob_ref: None,
             secret_metadata: None,
             confidentiality: None,
         }

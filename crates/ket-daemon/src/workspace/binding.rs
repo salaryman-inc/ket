@@ -115,6 +115,7 @@ pub(super) fn build_binding_context(
                 new_body,
                 new_edges,
                 new_symbol_spans,
+                ..
             } => {
                 if graph.get_node(node_id).is_some() {
                     target_ids.insert(node_id.clone());
@@ -135,6 +136,7 @@ pub(super) fn build_binding_context(
                 new_body,
                 new_edges,
                 new_symbol_spans,
+                ..
             } => {
                 if let Some(node) = graph.get_node(node_id) {
                     if node.kind.is_polyglot_resource() {

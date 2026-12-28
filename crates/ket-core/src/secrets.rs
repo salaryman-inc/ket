@@ -2,8 +2,8 @@
 //! code-module confidentiality envelopes (`BodyOnly` and `OpaqueScope`).
 
 use crate::types::{
-    ActorId, Assumption, Contract, Edge, ExternalImport, ModuleName, NodeId, NodeKind, PatchId,
-    SemanticNode, SymbolSpanRef,
+    ActorId, Assumption, BlobRef, Contract, Edge, ExternalImport, ModuleName, NodeId, NodeKind,
+    PatchId, SemanticNode, SymbolSpanRef,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha384};
@@ -134,6 +134,8 @@ pub struct OpaqueNodePlaintext {
     pub span_indexed: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assumptions: Vec<Assumption>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob_ref: Option<BlobRef>,
 }
 
 impl OpaqueNodePlaintext {
@@ -159,6 +161,7 @@ impl OpaqueNodePlaintext {
             symbol_spans: node.symbol_spans.clone(),
             span_indexed: node.span_indexed,
             assumptions: node.assumptions.clone(),
+            blob_ref: node.blob_ref.clone(),
         }
     }
 
@@ -184,6 +187,7 @@ impl OpaqueNodePlaintext {
             symbol_spans: self.symbol_spans,
             span_indexed: self.span_indexed,
             assumptions: self.assumptions,
+            blob_ref: self.blob_ref,
             secret_metadata: None,
             confidentiality: None,
         }
@@ -552,6 +556,7 @@ impl SecretMetadata {
             symbol_spans: vec![],
             span_indexed: true,
             assumptions: vec![],
+            blob_ref: None,
             secret_metadata: Some(self.clone()),
             confidentiality: None,
         })

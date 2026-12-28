@@ -523,9 +523,9 @@ fn revert_git_move_restores_original_path_and_binary_asset() {
     let asset = ws
         .repo
         .graph
-        .find_by_module_and_name("__assets__", "icon.bin")
+        .find_asset_by_path("icon.bin")
         .unwrap();
-    assert_eq!(ket_lang::asset_bytes(asset).unwrap(), [0, 255, 77]);
+    assert_eq!(ws.read_asset_bytes(asset).unwrap(), [0, 255, 77]);
     let original = ws.genesis_graph.find_by_name("price")[0].clone();
     let id = ws.log.entries[0].patch.id.clone();
     drop(ws);

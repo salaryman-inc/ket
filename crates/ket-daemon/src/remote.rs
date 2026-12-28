@@ -7,8 +7,8 @@ use crate::{write_atomic, ContentObjectStore, FrontierCheckpoint, KetWorkspaceSe
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use ket_core::{
-    apply_patch_set, ActorType, CausalPatch, EnvironmentManager, FinalityState, GraphOp, KetRepo,
-    LandingAuthorization, NodeKind, Principal, SemanticGraph, SemanticNode,
+    apply_patch_set, ActorType, BlobRef, CausalPatch, EnvironmentManager, FinalityState, GraphOp,
+    KetRepo, LandingAuthorization, NodeKind, Principal, SemanticGraph, SemanticNode,
 };
 use ket_crypto::{
     allows_pattern, authorize_cosigner_with_context, authorize_patch_with_context,
@@ -155,6 +155,26 @@ pub struct SyncPushResponse {
     pub unchanged: bool,
 }
 
+/// Request payload for `POST /v1/repos/{org}/{repo}/sync/chunks/missing`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MissingChunksRequest {
+    #[serde(default)]
+    pub chunks: Vec<String>,
+    #[serde(default)]
+    pub manifests: Vec<String>,
+}
+
+/// Response payload for `POST /v1/repos/{org}/{repo}/sync/chunks/missing`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MissingChunksResponse {
+    #[serde(default)]
+    pub missing_chunks: Vec<String>,
+    #[serde(default)]
+    pub missing_manifests: Vec<String>,
+}
+
 /// Optional authentication credentials presented to a hosted `ket-server` remote.
 #[derive(Debug, Clone, Default)]
 pub struct RemoteAuth {
@@ -269,6 +289,12 @@ pub struct Transfer {
     pub conflicts: usize,
     #[serde(default)]
     pub pushed_entries: usize,
+    #[serde(default)]
+    pub uploaded_chunks: usize,
+    #[serde(default)]
+    pub downloaded_chunks: usize,
+    #[serde(default)]
+    pub transferred_chunk_bytes: u64,
 }
 
 /// Default maximum CAS retry attempts for [`sync`] / [`sync_url`] / [`sync_target`].
@@ -416,6 +442,157 @@ trait RemoteStore {
     fn get_bytes(&self, hash: &str, ext: &str) -> Result<Vec<u8>>;
     fn put_bytes(&self, hash: &str, ext: &str, data: &[u8], stats: &mut Transfer) -> Result<()>;
 
+    fn has_chunk(&self, sha512: &str) -> Result<bool>;
+    fn get_chunk(&self, sha512: &str) -> Result<Vec<u8>>;
+    fn put_chunk(&self, sha512: &str, data: &[u8], stats: &mut Transfer) -> Result<bool>;
+    fn has_manifest(&self, manifest_sha512: &str) -> Result<bool>;
+    fn get_manifest_raw(&self, manifest_sha512: &str) -> Result<Vec<u8>>;
+    fn put_manifest_raw(
+        &self,
+        manifest_sha512: &str,
+        raw: &[u8],
+        stats: &mut Transfer,
+    ) -> Result<bool>;
+
+    fn find_missing_chunks_and_manifests(
+        &self,
+        chunks: &[String],
+        manifests: &[String],
+    ) -> Result<(Vec<String>, Vec<String>)> {
+        let mut missing_chunks = Vec::new();
+        for ch in chunks {
+            if !self.has_chunk(ch)? {
+                missing_chunks.push(ch.clone());
+            }
+        }
+        let mut missing_manifests = Vec::new();
+        for mf in manifests {
+            if !self.has_manifest(mf)? {
+                missing_manifests.push(mf.clone());
+            }
+        }
+        Ok((missing_chunks, missing_manifests))
+    }
+
+    fn upload_blob_refs(
+        &self,
+        ws: &KetWorkspaceServer,
+        blob_refs: &[BlobRef],
+        stats: &mut Transfer,
+    ) -> Result<()> {
+        if blob_refs.is_empty() {
+            return Ok(());
+        }
+        let chunk_store = ws.object_store.chunk_store();
+        let mut manifest_order = Vec::new();
+        let mut manifest_seen = BTreeSet::new();
+        let mut chunk_order = Vec::new();
+        let mut chunk_seen = BTreeSet::new();
+        for br in blob_refs {
+            let (mfs, chs) = chunk_store.collect_closure_for_blob_ref(br)?;
+            for mf in mfs {
+                if manifest_seen.insert(mf.clone()) {
+                    manifest_order.push(mf);
+                }
+            }
+            for ch in chs {
+                if chunk_seen.insert(ch.clone()) {
+                    chunk_order.push(ch);
+                }
+            }
+        }
+        let (missing_chunks, missing_manifests) =
+            self.find_missing_chunks_and_manifests(&chunk_order, &manifest_order)?;
+        for ch in &missing_chunks {
+            let bytes = chunk_store.get_chunk_verified(ch)?;
+            self.put_chunk(ch, &bytes, stats)?;
+        }
+        for mf in &missing_manifests {
+            let raw = chunk_store.get_manifest_raw(mf)?;
+            self.put_manifest_raw(mf, &raw, stats)?;
+        }
+        Ok(())
+    }
+
+    fn download_blob_refs(
+        &self,
+        ws: &KetWorkspaceServer,
+        blob_refs: &[BlobRef],
+        stats: &mut Transfer,
+    ) -> Result<()> {
+        if blob_refs.is_empty() {
+            return Ok(());
+        }
+        let chunk_store = ws.object_store.chunk_store();
+        let mut staged_manifests: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut visited_manifests = BTreeSet::new();
+        let mut needed_chunks: Vec<String> = Vec::new();
+        let mut seen_chunks = BTreeSet::new();
+
+        for br in blob_refs {
+            br.validate()?;
+            let manifest_hash = br.chunk_manifest.as_deref().ok_or_else(|| {
+                format!("Remote BlobRef {} missing chunk_manifest", br.sha512)
+            })?;
+            let mut stack = vec![(manifest_hash.to_string(), Some(br))];
+            let mut chain_order: Vec<(String, Vec<u8>)> = Vec::new();
+            let mut chain_visited = BTreeSet::new();
+            while let Some((cur_hash, expected_br)) = stack.pop() {
+                if !chain_visited.insert(cur_hash.clone()) {
+                    return Err(format!("Cycle in remote chunk manifest delta chain at {cur_hash}"));
+                }
+                let (raw, manifest) = if chunk_store.has_manifest_file(&cur_hash) {
+                    let mf = chunk_store.get_manifest_verified(&cur_hash)?;
+                    (None, mf)
+                } else {
+                    let raw = self.get_manifest_raw(&cur_hash)?;
+                    if ket_lang::sha512_hex(&raw) != cur_hash {
+                        return Err(format!("Corrupt remote chunk manifest {cur_hash}"));
+                    }
+                    let mf: ket_lang::ChunkManifest = serde_json::from_slice(&raw)
+                        .map_err(|e| format!("Invalid remote chunk manifest {cur_hash}: {e}"))?;
+                    mf.validate_structure()?;
+                    (Some(raw), mf)
+                };
+                if let Some(expected) = expected_br {
+                    manifest.verify_matches_blob_ref(&cur_hash, expected)?;
+                }
+                for ch in manifest.referenced_chunks() {
+                    if !chunk_store.has_chunk_file(&ch) && seen_chunks.insert(ch.clone()) {
+                        needed_chunks.push(ch);
+                    }
+                }
+                if let Some(parent_mf) = manifest.recipe.parent_manifest() {
+                    stack.push((parent_mf.to_string(), None));
+                }
+                if let Some(raw_bytes) = raw {
+                    if visited_manifests.insert(cur_hash.clone()) {
+                        chain_order.push((cur_hash, raw_bytes));
+                    }
+                }
+            }
+            chain_order.reverse();
+            staged_manifests.extend(chain_order);
+        }
+
+        for ch in &needed_chunks {
+            let bytes = self.get_chunk(ch)?;
+            let len = bytes.len() as u64;
+            if chunk_store.put_chunk(ch, &bytes)? {
+                stats.new_objects += 1;
+                stats.downloaded_chunks += 1;
+                stats.transferred_chunk_bytes =
+                    stats.transferred_chunk_bytes.saturating_add(len);
+            }
+        }
+        for (mf_hash, raw) in staged_manifests {
+            if chunk_store.put_manifest_raw(&mf_hash, &raw)? {
+                stats.new_objects += 1;
+            }
+        }
+        Ok(())
+    }
+
     fn get_json<T: DeserializeOwned>(&self, hash: &str) -> Result<T> {
         let bytes = self.get_bytes(hash, "json")?;
         if digest(&bytes) != hash {
@@ -437,10 +614,13 @@ trait RemoteStore {
         cp: &FrontierCheckpoint,
         stats: &mut Transfer,
     ) -> Result<()> {
+        let mut blob_refs = Vec::new();
         for header in cp.node_headers.values() {
             validate(&header.blob_hash)?;
             let node = ws.object_store.get_node_blob(&header.blob_hash)?;
-            if let Some(hash) = ket_lang::binary_asset_digest(&node) {
+            if let Some(ref blob_ref) = node.blob_ref {
+                blob_refs.push(blob_ref.clone());
+            } else if let Some(hash) = ket_lang::legacy_binary_asset_digest(&node) {
                 let bytes = ket_lang::asset_bytes(&node)?;
                 self.put_bytes(hash, "bin", &bytes, stats)?;
             }
@@ -448,6 +628,7 @@ trait RemoteStore {
                 return Err("invalid local blob".into());
             }
         }
+        self.upload_blob_refs(ws, &blob_refs, stats)?;
         self.put_json(cp, stats)?;
         Ok(())
     }
@@ -459,6 +640,7 @@ trait RemoteStore {
         stats: &mut Transfer,
     ) -> Result<SemanticGraph> {
         let mut nodes = Vec::new();
+        let mut blob_refs = Vec::new();
         for (id, header) in &cp.node_headers {
             let hash = &header.blob_hash;
             validate(hash)?;
@@ -472,13 +654,14 @@ trait RemoteStore {
                 if digest(&encode(&n)?) != *hash {
                     return Err("noncanonical remote blob".into());
                 }
-                if let Some(address) = ket_lang::binary_asset_digest(&n) {
+                if let Some(ref blob_ref) = n.blob_ref {
+                    blob_ref.validate()?;
+                } else if let Some(address) = ket_lang::legacy_binary_asset_digest(&n) {
                     let bytes = self.get_bytes(address, "bin")?;
-                    let asset = ket_lang::asset_node(&n.name, &bytes);
-                    if ket_lang::binary_asset_digest(&asset) != Some(address) {
+                    if digest(&bytes) != address {
                         return Err(format!("corrupt remote asset {address}"));
                     }
-                    n.body = asset.body;
+                    n.body = ket_lang::encode_legacy_binary_asset_body(&bytes);
                 }
                 if ws.object_store.put_node_blob_locked(&n)?.1 {
                     stats.new_objects += 1;
@@ -489,9 +672,13 @@ trait RemoteStore {
                 return Err("inconsistent checkpoint node ID".into());
             }
             ket_core::validate_node_paths(&node)?;
+            if let Some(ref br) = node.blob_ref {
+                blob_refs.push(br.clone());
+            }
             nodes.push(node);
         }
-        let graph = SemanticGraph::new(nodes);
+        self.download_blob_refs(ws, &blob_refs, stats)?;
+        let graph = SemanticGraph::new(nodes).with_store_root(&ws.store_root);
         if graph.merkle_root_hex() != cp.merkle_root_hex {
             return Err("remote checkpoint root mismatch".into());
         }
@@ -502,6 +689,10 @@ trait RemoteStore {
 struct FsStore<'a>(&'a Path);
 
 impl FsStore<'_> {
+    fn chunk_store(&self) -> ket_lang::ChunkStore {
+        ket_lang::ChunkStore::from_chunks_dir(self.0.join("objects").join("chunks"))
+    }
+
     fn path(&self, hash: &str, ext: &str) -> Result<PathBuf> {
         validate(hash)?;
         Ok(self
@@ -543,6 +734,49 @@ impl RemoteStore for FsStore<'_> {
             stats.new_objects += 1;
         }
         Ok(())
+    }
+
+    fn has_chunk(&self, sha512: &str) -> Result<bool> {
+        ket_lang::validate_sha512_hex(sha512)?;
+        Ok(self.chunk_store().has_chunk_file(sha512))
+    }
+
+    fn get_chunk(&self, sha512: &str) -> Result<Vec<u8>> {
+        self.chunk_store().get_chunk_verified(sha512)
+    }
+
+    fn put_chunk(&self, sha512: &str, data: &[u8], stats: &mut Transfer) -> Result<bool> {
+        let created = self.chunk_store().put_chunk(sha512, data)?;
+        if created {
+            stats.new_objects += 1;
+            stats.uploaded_chunks += 1;
+            stats.transferred_chunk_bytes = stats
+                .transferred_chunk_bytes
+                .saturating_add(data.len() as u64);
+        }
+        Ok(created)
+    }
+
+    fn has_manifest(&self, manifest_sha512: &str) -> Result<bool> {
+        ket_lang::validate_sha512_hex(manifest_sha512)?;
+        Ok(self.chunk_store().has_manifest_file(manifest_sha512))
+    }
+
+    fn get_manifest_raw(&self, manifest_sha512: &str) -> Result<Vec<u8>> {
+        self.chunk_store().get_manifest_raw(manifest_sha512)
+    }
+
+    fn put_manifest_raw(
+        &self,
+        manifest_sha512: &str,
+        raw: &[u8],
+        stats: &mut Transfer,
+    ) -> Result<bool> {
+        let created = self.chunk_store().put_manifest_raw(manifest_sha512, raw)?;
+        if created {
+            stats.new_objects += 1;
+        }
+        Ok(created)
     }
 }
 
@@ -666,6 +900,163 @@ impl RemoteStore for HttpStore {
             stats.new_objects += 1;
         }
         Ok(())
+    }
+
+    fn find_missing_chunks_and_manifests(
+        &self,
+        chunks: &[String],
+        manifests: &[String],
+    ) -> Result<(Vec<String>, Vec<String>)> {
+        const BATCH: usize = 2048;
+        let mut missing_chunks = Vec::new();
+        let mut missing_manifests = Vec::new();
+        let url = format!("{}/sync/chunks/missing", self.base_url);
+        let max_len = chunks.len().max(manifests.len());
+        let mut offset = 0usize;
+        while offset < max_len || (max_len == 0 && offset == 0) {
+            let chunk_slice = if offset < chunks.len() {
+                chunks[offset..(offset + BATCH).min(chunks.len())].to_vec()
+            } else {
+                Vec::new()
+            };
+            let manifest_slice = if offset < manifests.len() {
+                manifests[offset..(offset + BATCH).min(manifests.len())].to_vec()
+            } else {
+                Vec::new()
+            };
+            if chunk_slice.is_empty() && manifest_slice.is_empty() {
+                break;
+            }
+            let payload = encode(&MissingChunksRequest {
+                chunks: chunk_slice,
+                manifests: manifest_slice,
+            })?;
+            let req = self
+                .auth
+                .apply_headers("POST", &url, &payload, self.agent.post(&url))?
+                .header("Content-Type", "application/json");
+            let mut resp = req
+                .send(&payload[..])
+                .map_err(|e| format!("POST {url}: {e}"))?;
+            Self::check_status(&mut resp, "POST sync/chunks/missing")?;
+            let parsed: MissingChunksResponse = resp
+                .body_mut()
+                .read_json()
+                .map_err(|e| format!("Invalid sync/chunks/missing JSON: {e}"))?;
+            missing_chunks.extend(parsed.missing_chunks);
+            missing_manifests.extend(parsed.missing_manifests);
+            offset += BATCH;
+        }
+        Ok((missing_chunks, missing_manifests))
+    }
+
+    fn has_chunk(&self, sha512: &str) -> Result<bool> {
+        ket_lang::validate_sha512_hex(sha512)?;
+        let url = format!("{}/sync/chunks/{sha512}", self.base_url);
+        let req = self
+            .auth
+            .apply_headers("HEAD", &url, &[], self.agent.head(&url))?;
+        let resp = req.call().map_err(|e| format!("HEAD {url}: {e}"))?;
+        let status = resp.status().as_u16();
+        if status == 200 {
+            Ok(true)
+        } else if status == 404 {
+            Ok(false)
+        } else {
+            Err(format!("HEAD sync/chunks/{sha512} failed with HTTP {status}"))
+        }
+    }
+
+    fn get_chunk(&self, sha512: &str) -> Result<Vec<u8>> {
+        ket_lang::validate_sha512_hex(sha512)?;
+        let url = format!("{}/sync/chunks/{sha512}", self.base_url);
+        let req = self
+            .auth
+            .apply_headers("GET", &url, &[], self.agent.get(&url))?;
+        let mut resp = req.call().map_err(|e| format!("GET {url}: {e}"))?;
+        Self::check_status(&mut resp, &format!("GET chunk {sha512}"))?;
+        let bytes = resp
+            .body_mut()
+            .read_to_vec()
+            .map_err(|e| format!("Read chunk {sha512}: {e}"))?;
+        if ket_lang::sha512_hex(&bytes) != sha512 {
+            return Err(format!("corrupt remote chunk {sha512}"));
+        }
+        Ok(bytes)
+    }
+
+    fn put_chunk(&self, sha512: &str, data: &[u8], stats: &mut Transfer) -> Result<bool> {
+        ket_lang::validate_sha512_hex(sha512)?;
+        let url = format!("{}/sync/chunks/{sha512}", self.base_url);
+        let req = self
+            .auth
+            .apply_headers("PUT", &url, data, self.agent.put(&url))?
+            .header("Content-Type", "application/octet-stream");
+        let mut resp = req.send(data).map_err(|e| format!("PUT {url}: {e}"))?;
+        Self::check_status(&mut resp, &format!("PUT chunk {sha512}"))?;
+        let body: serde_json::Value = resp
+            .body_mut()
+            .read_json()
+            .unwrap_or_else(|_| serde_json::json!({"created": true}));
+        let created = body["created"].as_bool().unwrap_or(false);
+        if created {
+            stats.new_objects += 1;
+            stats.uploaded_chunks += 1;
+            stats.transferred_chunk_bytes = stats
+                .transferred_chunk_bytes
+                .saturating_add(data.len() as u64);
+        }
+        Ok(created)
+    }
+
+    fn has_manifest(&self, manifest_sha512: &str) -> Result<bool> {
+        ket_lang::validate_sha512_hex(manifest_sha512)?;
+        let (_, missing) =
+            self.find_missing_chunks_and_manifests(&[], &[manifest_sha512.to_string()])?;
+        Ok(missing.is_empty())
+    }
+
+    fn get_manifest_raw(&self, manifest_sha512: &str) -> Result<Vec<u8>> {
+        ket_lang::validate_sha512_hex(manifest_sha512)?;
+        let url = format!("{}/sync/manifests/{manifest_sha512}", self.base_url);
+        let req = self
+            .auth
+            .apply_headers("GET", &url, &[], self.agent.get(&url))?;
+        let mut resp = req.call().map_err(|e| format!("GET {url}: {e}"))?;
+        Self::check_status(&mut resp, &format!("GET manifest {manifest_sha512}"))?;
+        let bytes = resp
+            .body_mut()
+            .read_to_vec()
+            .map_err(|e| format!("Read manifest {manifest_sha512}: {e}"))?;
+        if ket_lang::sha512_hex(&bytes) != manifest_sha512 {
+            return Err(format!("corrupt remote chunk manifest {manifest_sha512}"));
+        }
+        Ok(bytes)
+    }
+
+    fn put_manifest_raw(
+        &self,
+        manifest_sha512: &str,
+        raw: &[u8],
+        stats: &mut Transfer,
+    ) -> Result<bool> {
+        ket_lang::validate_sha512_hex(manifest_sha512)?;
+        let url = format!("{}/sync/manifests/{manifest_sha512}", self.base_url);
+        let req = self
+            .auth
+            .apply_headers("PUT", &url, raw, self.agent.put(&url))?
+            .header("Content-Type", "application/json");
+        let mut resp = req.send(raw).map_err(|e| format!("PUT {url}: {e}"))?;
+        Self::check_status(&mut resp, &format!("PUT manifest {manifest_sha512}"))?;
+        let body: serde_json::Value = resp
+            .body_mut()
+            .read_json()
+            .unwrap_or_else(|_| serde_json::json!({"created": true}));
+        let created = body["created"].as_bool().unwrap_or(false);
+        if created {
+            stats.new_objects += 1;
+        }
+        Ok(created)
     }
 }
 
@@ -1442,9 +1833,16 @@ pub fn push_with_lock_ttl(
     };
     store.upload_checkpoint(ws, &initial, &mut stats)?;
     store.upload_checkpoint(ws, &checkpoint, &mut stats)?;
+    let mut entry_blob_refs = Vec::new();
     for entry in &ws.log.entries {
+        for op in &entry.patch.mutates {
+            if let Some(br) = op.blob_ref() {
+                entry_blob_refs.push(br.clone());
+            }
+        }
         store.put_json(entry, &mut stats)?;
     }
+    store.upload_blob_refs(ws, &entry_blob_refs, &mut stats)?;
     store.put_json(&inventory, &mut stats)?;
     if unchanged {
         return Ok(stats);
@@ -1546,9 +1944,16 @@ pub fn push_url_with_timeouts(
 
     store.upload_checkpoint(ws, &initial, &mut stats)?;
     store.upload_checkpoint(ws, &checkpoint, &mut stats)?;
+    let mut entry_blob_refs = Vec::new();
     for entry in ws.log.entries.iter().skip(existing_audit_len) {
+        for op in &entry.patch.mutates {
+            if let Some(br) = op.blob_ref() {
+                entry_blob_refs.push(br.clone());
+            }
+        }
         store.put_json(entry, &mut stats)?;
     }
+    store.upload_blob_refs(ws, &entry_blob_refs, &mut stats)?;
     store.put_json(&inventory, &mut stats)?;
     let actor_certs = inventory.certs.clone();
     let push_resp = store.commit_push(&SyncPushRequest {
@@ -2444,6 +2849,9 @@ fn pull_from_store_locked(
         }
         for op in &entry.patch.mutates {
             ket_core::validate_graph_op_paths(op, None)?;
+            if let Some(br) = op.blob_ref() {
+                br.validate()?;
+            }
         }
         if !unique.insert(entry.patch.id.clone()) {
             return Err("duplicate remote patch ID".into());
@@ -2452,13 +2860,24 @@ fn pull_from_store_locked(
         stats.new_entries += 1;
     }
 
+    let mut pulled_entry_blobs = Vec::new();
+    for entry in &log.entries[common_prefix_len..] {
+        for op in &entry.patch.mutates {
+            if let Some(br) = op.blob_ref() {
+                pulled_entry_blobs.push(br.clone());
+            }
+        }
+    }
+    store.download_blob_refs(ws, &pulled_entry_blobs, &mut stats)?;
+
     let report = log.verify_integrity(Some(keys));
     if !report.ok {
         return Err(report.errors.join("\n"));
     }
     let initial = store
         .download_checkpoint(ws, &genesis, &mut stats)?
-        .with_project_root(&ws.source_dir);
+        .with_project_root(&ws.source_dir)
+        .with_store_root(&ws.store_root);
     let verified_excised = verify_excision_sync_records(
         &initial,
         log.entries.try_as_slice()?,

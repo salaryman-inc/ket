@@ -38,6 +38,7 @@ fn sample_code_node(id: &str, module: &str, name: &str, body: &str) -> SemanticN
         symbol_spans: vec![],
         span_indexed: false,
         assumptions: vec![],
+        blob_ref: None,
         secret_metadata: None,
         confidentiality: None,
     }

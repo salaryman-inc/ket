@@ -17,12 +17,12 @@ use crate::tenant::{
     IssuedTenantToken, TenantCaller, TenantError, TenantManager, UpdatePreviewDeploymentRequest,
     DEFAULT_TENANT_TOKEN_TTL_SECS,
 };
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::{header, HeaderMap, Method, StatusCode, Uri};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::response::sse::{Event, KeepAlive};
 use axum::response::{IntoResponse, Response, Sse};
-use axum::routing::{delete, get, post, put};
+use axum::routing::{delete, get, head, post, put};
 use axum::{Json, Router};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
@@ -33,7 +33,7 @@ use ket_crypto::{
     ActorKeyPair, CapabilityPolicy, OrgCapabilityPolicy, ReleaseTrustRoot, RepoCapabilityOverride,
     ShortLivedCert,
 };
-use ket_daemon::remote::SyncPushRequest;
+use ket_daemon::remote::{MissingChunksRequest, SyncPushRequest};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -1354,6 +1354,403 @@ async fn sync_put_object(
     }
 }
 
+async fn sync_missing_chunks(
+    State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    Path((org, repo)): Path<(String, String)>,
+    body: Bytes,
+) -> Response {
+    let state_clone = state.clone();
+    match run_blocking(&state, move || {
+        let caller = match authenticate_repo(
+            &state_clone,
+            &org,
+            &repo,
+            &method,
+            &uri,
+            &headers,
+            &body,
+            false,
+        ) {
+            Ok(c) => c,
+            Err(err) => return error_response(&err),
+        };
+        let req: MissingChunksRequest = match parse_json_body(&body) {
+            Ok(r) => r,
+            Err(err) => return error_response(&err),
+        };
+        match state_clone
+            .manager
+            .find_missing_sync_chunks_and_manifests(&caller, req)
+        {
+            Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+            Err(err) => error_response(&err),
+        }
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(err) => error_response(&err),
+    }
+}
+
+async fn sync_head_chunk(
+    State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    Path((org, repo, sha512)): Path<(String, String, String)>,
+) -> Response {
+    let state_clone = state.clone();
+    match run_blocking(&state, move || {
+        let caller = match authenticate_repo(
+            &state_clone,
+            &org,
+            &repo,
+            &method,
+            &uri,
+            &headers,
+            &[],
+            false,
+        ) {
+            Ok(c) => c,
+            Err(err) => return error_response(&err),
+        };
+        match state_clone.manager.has_sync_chunk(&caller, &sha512) {
+            Ok(true) => StatusCode::OK.into_response(),
+            Ok(false) => StatusCode::NOT_FOUND.into_response(),
+            Err(err) => error_response(&err),
+        }
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(err) => error_response(&err),
+    }
+}
+
+fn parse_byte_range(header_val: &str, total_len: usize) -> Option<(usize, usize)> {
+    let spec = header_val.trim().strip_prefix("bytes=")?;
+    let (start_str, end_str) = spec.split_once('-')?;
+    if total_len == 0 {
+        return None;
+    }
+    let start: usize = start_str.parse().ok()?;
+    let end: usize = if end_str.is_empty() {
+        total_len - 1
+    } else {
+        end_str.parse::<usize>().ok()?.min(total_len - 1)
+    };
+    (start <= end && start < total_len).then_some((start, end))
+}
+
+async fn sync_get_chunk(
+    State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    Path((org, repo, sha512)): Path<(String, String, String)>,
+) -> Response {
+    let range_header = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(ToOwned::to_owned);
+    let state_clone = state.clone();
+    match run_blocking(&state, move || {
+        let caller = match authenticate_repo(
+            &state_clone,
+            &org,
+            &repo,
+            &method,
+            &uri,
+            &headers,
+            &[],
+            false,
+        ) {
+            Ok(c) => c,
+            Err(err) => return error_response(&err),
+        };
+        match state_clone.manager.get_sync_chunk(&caller, &sha512) {
+            Ok(bytes) => {
+                let total = bytes.len();
+                let mut resp = if let Some(ref rh) = range_header {
+                    if let Some((start, end)) = parse_byte_range(rh, total) {
+                        let slice = bytes[start..=end].to_vec();
+                        let mut r = (StatusCode::PARTIAL_CONTENT, slice).into_response();
+                        if let Ok(val) =
+                            HeaderValue::from_str(&format!("bytes {start}-{end}/{total}"))
+                        {
+                            r.headers_mut().insert(header::CONTENT_RANGE, val);
+                        }
+                        r
+                    } else {
+                        return StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+                    }
+                } else {
+                    (StatusCode::OK, bytes).into_response()
+                };
+                resp.headers_mut().insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/octet-stream"),
+                );
+                resp.headers_mut().insert(
+                    header::ACCEPT_RANGES,
+                    HeaderValue::from_static("bytes"),
+                );
+                resp
+            }
+            Err(err) => error_response(&err),
+        }
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(err) => error_response(&err),
+    }
+}
+
+async fn sync_put_chunk(
+    State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    Path((org, repo, sha512)): Path<(String, String, String)>,
+    body: Bytes,
+) -> Response {
+    let state_clone = state.clone();
+    match run_blocking(&state, move || {
+        let caller = match authenticate_repo(
+            &state_clone,
+            &org,
+            &repo,
+            &method,
+            &uri,
+            &headers,
+            &body,
+            true,
+        ) {
+            Ok(c) => c,
+            Err(err) => return error_response(&err),
+        };
+        let byte_len = body.len();
+        match state_clone.manager.put_sync_chunk(&caller, &sha512, &body) {
+            Ok(created) => (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "created": created,
+                    "sha512": sha512,
+                    "byteLen": byte_len
+                })),
+            )
+                .into_response(),
+            Err(err) => error_response(&err),
+        }
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(err) => error_response(&err),
+    }
+}
+
+async fn sync_get_manifest(
+    State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    Path((org, repo, sha512)): Path<(String, String, String)>,
+) -> Response {
+    let state_clone = state.clone();
+    match run_blocking(&state, move || {
+        let caller = match authenticate_repo(
+            &state_clone,
+            &org,
+            &repo,
+            &method,
+            &uri,
+            &headers,
+            &[],
+            false,
+        ) {
+            Ok(c) => c,
+            Err(err) => return error_response(&err),
+        };
+        match state_clone.manager.get_sync_manifest(&caller, &sha512) {
+            Ok(bytes) => (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "application/json")],
+                bytes,
+            )
+                .into_response(),
+            Err(err) => error_response(&err),
+        }
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(err) => error_response(&err),
+    }
+}
+
+async fn sync_put_manifest(
+    State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    Path((org, repo, sha512)): Path<(String, String, String)>,
+    body: Bytes,
+) -> Response {
+    let state_clone = state.clone();
+    match run_blocking(&state, move || {
+        let caller = match authenticate_repo(
+            &state_clone,
+            &org,
+            &repo,
+            &method,
+            &uri,
+            &headers,
+            &body,
+            true,
+        ) {
+            Ok(c) => c,
+            Err(err) => return error_response(&err),
+        };
+        match state_clone
+            .manager
+            .put_sync_manifest(&caller, &sha512, &body)
+        {
+            Ok(created) => (
+                StatusCode::OK,
+                Json(json!({ "ok": true, "created": created, "sha512": sha512 })),
+            )
+                .into_response(),
+            Err(err) => error_response(&err),
+        }
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(err) => error_response(&err),
+    }
+}
+
+async fn sync_stream_blob(
+    State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    Path((org, repo, manifest_sha512)): Path<(String, String, String)>,
+) -> Response {
+    let state_clone = state.clone();
+    let manifest_sha_clone = manifest_sha512.clone();
+    let prep = run_blocking(&state, move || {
+        let caller = authenticate_repo(
+            &state_clone,
+            &org,
+            &repo,
+            &method,
+            &uri,
+            &headers,
+            &[],
+            false,
+        )?;
+        let raw = state_clone
+            .manager
+            .get_sync_manifest(&caller, &manifest_sha_clone)?;
+        let manifest: ket_lang::ChunkManifest = serde_json::from_slice(&raw).map_err(|e| {
+            TenantError::Internal(format!("corrupt manifest {manifest_sha_clone}: {e}"))
+        })?;
+        Ok((caller, manifest))
+    })
+    .await;
+
+    let (caller, manifest) = match prep {
+        Ok(Ok(v)) => v,
+        Ok(Err(err)) | Err(err) => return error_response(&err),
+    };
+
+    let media_type = manifest.media_type.clone();
+    let total_len = manifest.byte_len;
+    match manifest.recipe {
+        ket_lang::StorageRecipe::FastCdc { chunks, .. } => {
+            let manager = state.manager.clone();
+            let body_stream = stream::unfold(
+                (chunks.into_iter().map(|c| c.sha512), manager, caller),
+                |(mut iter, mgr, clr)| async move {
+                    let next_hash = iter.next()?;
+                    let mgr_c = mgr.clone();
+                    let clr_c = clr.clone();
+                    let res = tokio::task::spawn_blocking(move || {
+                        mgr_c.get_sync_chunk(&clr_c, &next_hash)
+                    })
+                    .await;
+                    let item: Result<Bytes, std::io::Error> = match res {
+                        Ok(Ok(bytes)) => Ok(Bytes::from(bytes)),
+                        Ok(Err(err)) => Err(std::io::Error::other(err.to_string())),
+                        Err(err) => Err(std::io::Error::other(err.to_string())),
+                    };
+                    Some((item, (iter, mgr, clr)))
+                },
+            );
+            let mut resp = Response::new(Body::from_stream(body_stream));
+            if let Ok(ct) = HeaderValue::from_str(&media_type) {
+                resp.headers_mut().insert(header::CONTENT_TYPE, ct);
+            }
+            if let Ok(cl) = HeaderValue::from_str(&total_len.to_string()) {
+                resp.headers_mut().insert(header::CONTENT_LENGTH, cl);
+            }
+            resp
+        }
+        ket_lang::StorageRecipe::Raw { chunk_sha512, .. } => {
+            let state_c = state.clone();
+            match run_blocking(&state, move || {
+                match state_c.manager.get_sync_chunk(&caller, &chunk_sha512) {
+                    Ok(bytes) => {
+                        let mut resp = (StatusCode::OK, bytes).into_response();
+                        if let Ok(ct) = HeaderValue::from_str(&media_type) {
+                            resp.headers_mut().insert(header::CONTENT_TYPE, ct);
+                        }
+                        resp
+                    }
+                    Err(err) => error_response(&err),
+                }
+            })
+            .await
+            {
+                Ok(resp) => resp,
+                Err(err) => error_response(&err),
+            }
+        }
+        ket_lang::StorageRecipe::ZstdCausalDelta { .. }
+        | ket_lang::StorageRecipe::Custom { .. } => {
+            let state_c = state.clone();
+            match run_blocking(&state, move || {
+                match state_c
+                    .manager
+                    .reconstruct_sync_blob(&caller, &manifest_sha512)
+                {
+                    Ok((_, bytes)) => {
+                        let mut resp = (StatusCode::OK, bytes).into_response();
+                        if let Ok(ct) = HeaderValue::from_str(&media_type) {
+                            resp.headers_mut().insert(header::CONTENT_TYPE, ct);
+                        }
+                        resp
+                    }
+                    Err(err) => error_response(&err),
+                }
+            })
+            .await
+            {
+                Ok(resp) => resp,
+                Err(err) => error_response(&err),
+            }
+        }
+    }
+}
+
 async fn sync_push(
     State(state): State<AppState>,
     method: Method,
@@ -1828,6 +2225,27 @@ fn build_router(state: AppState) -> Router {
         .route(
             "/v1/repos/{org}/{repo}/sync/objects/{hash}",
             get(sync_get_object).post(sync_put_object),
+        )
+        .route(
+            "/v1/repos/{org}/{repo}/sync/chunks/missing",
+            post(sync_missing_chunks),
+        )
+        .route(
+            "/v1/repos/{org}/{repo}/sync/chunks/{sha512}",
+            head(sync_head_chunk)
+                .get(sync_get_chunk)
+                .put(sync_put_chunk)
+                .post(sync_put_chunk),
+        )
+        .route(
+            "/v1/repos/{org}/{repo}/sync/manifests/{sha512}",
+            get(sync_get_manifest)
+                .put(sync_put_manifest)
+                .post(sync_put_manifest),
+        )
+        .route(
+            "/v1/repos/{org}/{repo}/sync/blobs/{manifest_sha512}",
+            get(sync_stream_blob),
         )
         .route("/v1/repos/{org}/{repo}/sync/push", post(sync_push))
         .route("/v1/repos/{org}/{repo}/sync/pull", post(sync_pull))

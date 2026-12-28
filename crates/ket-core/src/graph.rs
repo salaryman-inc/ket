@@ -79,6 +79,15 @@ impl MerkleValue for SemanticNode {
             h.update(b"ket-node-assumptions-v1:");
             feed_assumptions(&mut h, &self.assumptions);
         }
+        if let Some(ref blob_ref) = self.blob_ref {
+            h.update(b"ket-node-blobref-v1:");
+            feed_str(&mut h, &blob_ref.sha512);
+            h.update(blob_ref.byte_len.to_be_bytes());
+            feed_str(&mut h, &blob_ref.media_type);
+            feed_str(&mut h, &blob_ref.tree_root);
+            feed_str(&mut h, &blob_ref.codec_id);
+            feed_opt_str(&mut h, blob_ref.chunk_manifest.as_deref());
+        }
         if let Some(ref sm) = self.secret_metadata {
             h.update(b"ket-node-secret-meta-v1:");
             feed_secret_metadata(&mut h, sm);
@@ -727,6 +736,7 @@ pub fn render_contract_signature_normalized(
             symbol_spans: Vec::new(),
             span_indexed: false,
             assumptions: Vec::new(),
+            blob_ref: None,
             secret_metadata: None,
             confidentiality: None,
         };
@@ -837,6 +847,7 @@ pub struct SemanticGraph {
     nodes_with_assumptions: PersistentNodeSet,
     tombstones: PersistentMap<bool>,
     project_root: Option<Arc<std::path::Path>>,
+    store_root: Option<Arc<std::path::Path>>,
 }
 
 impl PartialEq for SemanticGraph {
@@ -878,6 +889,18 @@ impl SemanticGraph {
 
     pub fn project_root(&self) -> Option<&std::path::Path> {
         self.project_root.as_deref()
+    }
+
+    /// Local `.ket` store root context for out-of-band `BlobRef` chunk resolution.
+    /// Excluded from hashes, equality, and serialized graphs.
+    pub fn with_store_root(mut self, root: &std::path::Path) -> Self {
+        self.store_root = Some(Arc::from(root));
+        self
+    }
+
+    /// Return the local workspace/store root associated with this graph, if any.
+    pub fn store_root(&self) -> Option<&std::path::Path> {
+        self.store_root.as_deref().or(self.project_root.as_deref())
     }
 
     /// Bulk-construct a `SemanticGraph` with in-place index building and a single
@@ -974,6 +997,7 @@ impl SemanticGraph {
             nodes_with_assumptions,
             tombstones: PersistentMap::new(),
             project_root: None,
+            store_root: None,
         }
     }
 
@@ -1398,6 +1422,21 @@ impl SemanticGraph {
             .find(|n| n.module == module)
     }
 
+    /// Lookup an asset node by its current `file_path` (or legacy `name` fallback),
+    /// supporting stable creation `NodeId`s that survive `MoveNode` / `SetProjection`.
+    pub fn find_asset_by_path(&self, rel_path: &str) -> Option<&SemanticNode> {
+        self.get_nodes_by_module("__assets__")
+            .into_iter()
+            .find(|n| {
+                n.kind == NodeKind::Asset
+                    && n.file_path.as_deref().unwrap_or(&n.name) == rel_path
+            })
+            .or_else(|| {
+                self.find_by_module_and_name("__assets__", rel_path)
+                    .filter(|n| n.kind == NodeKind::Asset)
+            })
+    }
+
     /// Return all node IDs referencing `target_id` via edges or `@{target_id}` templates.
     pub fn incoming_referrers(&self, target_id: &str) -> BTreeSet<NodeId> {
         if let Some(referrers) = self.reverse_edges.get(target_id) {
@@ -1773,6 +1812,7 @@ impl SemanticGraph {
                     symbol_spans: old.symbol_spans.clone(),
                     span_indexed: old.span_indexed,
                     assumptions: old.assumptions.clone(),
+                    blob_ref: old.blob_ref.clone(),
                     secret_metadata: old.secret_metadata.clone(),
                     confidentiality: old.confidentiality.clone(),
                 };
@@ -1783,6 +1823,7 @@ impl SemanticGraph {
                 new_body,
                 new_edges,
                 new_symbol_spans,
+                new_blob_ref,
             } => {
                 let (symbol_spans, span_indexed) = match new_symbol_spans {
                     Some(spans) => (spans.clone(), true),
@@ -1817,6 +1858,7 @@ impl SemanticGraph {
                     symbol_spans,
                     span_indexed,
                     assumptions: old.assumptions.clone(),
+                    blob_ref: new_blob_ref.clone(),
                     secret_metadata,
                     confidentiality,
                 };
@@ -1829,6 +1871,7 @@ impl SemanticGraph {
                 new_body,
                 new_edges,
                 new_symbol_spans,
+                new_blob_ref,
             } => {
                 let (symbol_spans, span_indexed) = match new_symbol_spans {
                     Some(spans) => (spans.clone(), true),
@@ -1863,6 +1906,7 @@ impl SemanticGraph {
                     symbol_spans,
                     span_indexed,
                     assumptions: old.assumptions.clone(),
+                    blob_ref: new_blob_ref.clone(),
                     secret_metadata,
                     confidentiality,
                 };
@@ -1972,6 +2016,7 @@ impl SemanticGraph {
                 unified_body,
                 unified_edges,
                 unified_symbol_spans,
+                unified_blob_ref,
                 ..
             } => {
                 let kh = MerkleNodeMap::<SemanticNode>::key_hash(node_id);
@@ -2012,6 +2057,7 @@ impl SemanticGraph {
                     symbol_spans,
                     span_indexed,
                     assumptions: old.assumptions.clone(),
+                    blob_ref: unified_blob_ref.clone(),
                     secret_metadata,
                     confidentiality,
                 };
@@ -2171,6 +2217,7 @@ mod verification_cone_tests {
             symbol_spans: vec![],
             span_indexed: true,
             assumptions: vec![],
+            blob_ref: None,
             secret_metadata: None,
             confidentiality: None,
         }
@@ -2201,6 +2248,7 @@ mod verification_cone_tests {
             symbol_spans: vec![],
             span_indexed: false,
             assumptions: vec![],
+            blob_ref: None,
             secret_metadata: None,
             confidentiality: None,
         }

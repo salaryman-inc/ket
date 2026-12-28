@@ -578,7 +578,13 @@ impl AgentSigner {
             {
                 return Err("Unexpected resolution target".into());
             }
-            let (unified_body, unified_edges, unified_contract, unified_symbol_spans) = bound
+            let (
+                unified_body,
+                unified_edges,
+                unified_contract,
+                unified_symbol_spans,
+                unified_blob_ref,
+            ) = bound
                 .ops
                 .into_iter()
                 .find_map(|op| match op {
@@ -587,11 +593,13 @@ impl AgentSigner {
                         new_body,
                         new_edges,
                         new_symbol_spans,
+                        new_blob_ref,
                     } if node_id == node.id => Some((
                         new_body,
                         new_edges,
                         sup.base.contract.clone(),
                         new_symbol_spans,
+                        new_blob_ref,
                     )),
                     GraphOp::ChangeContract {
                         node_id,
@@ -599,9 +607,14 @@ impl AgentSigner {
                         new_edges,
                         new_contract,
                         new_symbol_spans,
-                    } if node_id == node.id => {
-                        Some((new_body, new_edges, new_contract, new_symbol_spans))
-                    }
+                        new_blob_ref,
+                    } if node_id == node.id => Some((
+                        new_body,
+                        new_edges,
+                        new_contract,
+                        new_symbol_spans,
+                        new_blob_ref,
+                    )),
                     _ => None,
                 })
                 .ok_or("Missing unified body")?;
@@ -622,6 +635,7 @@ impl AgentSigner {
                 unified_contract,
                 supersedes: expected.parents.clone(),
                 unified_symbol_spans,
+                unified_blob_ref,
             }];
         } else {
             expected.goal_id = args["goalId"].as_str().map(String::from);
@@ -845,6 +859,7 @@ mod tests {
             symbol_spans: vec![],
             span_indexed: false,
             assumptions: vec![],
+            blob_ref: None,
             secret_metadata: None,
             confidentiality: None,
         }
