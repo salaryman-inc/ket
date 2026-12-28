@@ -224,6 +224,8 @@ pub struct SuperpositionPolicy {
     pub max_failed_attempts: u32,
     pub independent_resolver_modules: BTreeSet<String>,
     pub independent_resolver_tracks: BTreeSet<String>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub opaque_paths: BTreeSet<String>,
     pub webhook_urls: Vec<String>,
 }
 
@@ -234,6 +236,7 @@ impl Default for SuperpositionPolicy {
             max_failed_attempts: 3,
             independent_resolver_modules: BTreeSet::new(),
             independent_resolver_tracks: BTreeSet::new(),
+            opaque_paths: BTreeSet::new(),
             webhook_urls: Vec::new(),
         }
     }

@@ -11,6 +11,7 @@ mod read;
 mod readonly;
 mod secrets;
 mod superposition;
+mod text;
 pub use superposition::SuperpositionPolicy;
 pub(crate) use superposition::{add_ownership, format_superpositions_for_mcp};
 mod webhook;
@@ -7206,7 +7207,7 @@ impl KetWorkspaceServer {
                 if !prepare_only {
                     self.refresh_ownership(None, false);
                 }
-                let resolve_payload = ket_lang::surgical::parse_resolve_payload(args, name)?;
+
                 let sup = self
                     .repo
                     .active_superpositions
@@ -7225,6 +7226,55 @@ impl KetWorkspaceServer {
                 if self.resolver_denied(&sup, synth_actor) {
                     return Ok(self.reject(synth_actor, "independent_resolver_required"));
                 }
+                if args["previewText"] == true {
+                    if !prepare_only || access != NodeReadAccess::Full {
+                        return Ok(self.reject(
+                            synth_actor,
+                            "text_preview_requires_full_read_and_prepare_only",
+                        ));
+                    }
+                    return Ok(json!({
+                        "ok":true,
+                        "parents":sup.variants.iter().map(|v|&v.patch_id).collect::<Vec<_>>(),
+                        "textMerge":self.text_merge(&sup)?,
+                    }));
+                }
+                let text_request = args.get("textMerge");
+                let resolve_payload = if let Some(request) = text_request {
+                    if access != NodeReadAccess::Full
+                        || ["code", "take", "baseVariant", "edits"]
+                            .iter()
+                            .any(|k| !args[*k].is_null())
+                    {
+                        return Err(
+                            "textMerge requires full read access and no other resolution mode"
+                                .into(),
+                        );
+                    }
+                    let request: text::Request =
+                        serde_json::from_value(request.clone()).map_err(|e| e.to_string())?;
+                    if request.strategy != ket_lang::text_merge::STRATEGY
+                        || request.parents
+                            != sup
+                                .variants
+                                .iter()
+                                .map(|v| v.patch_id.clone())
+                                .collect::<Vec<_>>()
+                    {
+                        return Err("Stale variants or incompatible text strategy".into());
+                    }
+                    let plan = self.text_merge(&sup)?;
+                    let merged = plan.resolve(&request.choices)?;
+                    if self.registry.claims_path(
+                        sup.base.file_path.as_deref().unwrap_or_default(),
+                        merged.as_bytes(),
+                    ) {
+                        return Err("Merged bytes belong to another handler".into());
+                    }
+                    ket_lang::surgical::ResolvePayload::Code(merged)
+                } else {
+                    ket_lang::surgical::parse_resolve_payload(args, name)?
+                };
                 if !matches!(
                     resolve_payload,
                     ket_lang::surgical::ResolvePayload::Code(_)
@@ -7235,11 +7285,29 @@ impl KetWorkspaceServer {
                         "Cannot resolve redacted or confidential node using take or baseVariant",
                     ));
                 }
-                let code = ket_lang::surgical::synthesize_resolve_code(
-                    &resolve_payload,
-                    &sup,
-                    &self.repo.graph,
-                )?;
+                let code = if sup.base.kind == NodeKind::Asset
+                    && resolve_payload.variant_index().is_some()
+                {
+                    let mut hydrated = sup.clone();
+                    for variant in &mut hydrated.variants {
+                        let mut node = sup.base.clone();
+                        node.body.clone_from(&variant.body);
+                        node.blob_ref.clone_from(&variant.blob_ref);
+                        variant.body = self.text_asset(&node)?;
+                        variant.blob_ref = None;
+                    }
+                    ket_lang::surgical::synthesize_resolve_code(
+                        &resolve_payload,
+                        &hydrated,
+                        &self.repo.graph,
+                    )?
+                } else {
+                    ket_lang::surgical::synthesize_resolve_code(
+                        &resolve_payload,
+                        &sup,
+                        &self.repo.graph,
+                    )?
+                };
 
                 let lang = sup.base.language.clone();
                 let bound = if lang == "asset" {

@@ -33,3 +33,45 @@ Use a dedicated, trusted directory outside the project. Push requires an active 
 Protocol v1 stores immutable JSON objects under `objects/<first two hex digits>/<SHA-384>.json`. A signed `HEAD` contains the signer ID, inventory digest and ML-DSA-87 signature over `ket-sync-v1:<digest>`. The inventory links genesis and latest checkpoint manifests, public keys, frontier boundaries, and the ordered addresses of the signed audit entries. Each entry carries the causal patch ID, parents and operations, so it doubles as the DAG node. Checkpoint headers address individual semantic node blobs. Binary assets use their own SHA-384-addressed .bin objects. Sequential packs are rebuilt locally.
 
 Push serializes writers via exclusive creation of `LOCK` and publishes HEAD last by atomic replacement. After an interrupted process, check that no writer is active before clearing a stale lock. Pull checks object hashes, signatures, the log chain, checkpoint roots and replayed graph before advancing. Both commands require a settled history without excisions and reject divergent histories. The transport supports bootstrap and fast-forward replication on a local or mounted filesystem. Network daemons and merging divergent native logs are outside v1.
+
+## Reviewing and merging unclaimed text
+
+An unsupported source file such as `lib.zig` or an extensionless `Buildfile` keeps its Asset ID. Use `ket diff lib.zig` for a unified working diff. Use `ket diff lib.zig --format json` to read `unifiedDiff`, an active conflict's `textMerge` plan, or a `textUnavailable` reason. No Git executable or language plugin is needed.
+
+Sync a dirty lens normally. Ket preserves its original file base. When landing a batch with one two-writer text conflict, the client can sign a separate resolution if the merge is clean and the current signer is the eligible local owner. The original signed edits remain in history. The selected landing Track, actor capabilities, approval requirements, witness checks and escalation rules still apply. A remote sync escalates a collision to an independent resolver even when the lines compose cleanly. Review it and use `ket resolve lib.zig --merge` as that resolver, then sync again.
+
+For overlapping edits, read the hunks in base order. Supply exactly one choice per hunk. The following command takes variant 1 for the first hunk and uses the exact bytes of a file for the second. Include the final newline in that file when the replacement needs one. An empty file deletes the hunk.
+
+```sh
+ket diff lib.zig
+ket resolve lib.zig --merge --hunk 1 --hunk @replacement.txt
+```
+
+Use `--hunk 2` for the second displayed variant. Clean segments are retained automatically. Ket never writes display markers into the source. Whole-file resolution remains available through `--file`. A clean textual result makes no claim about parsing, types or program behavior.
+
+### Workspace API and replay
+
+Call `ket_resolve` with `actorId`, `nodeId`, `prepareOnly: true` and `previewText: true` to inspect an authorized plan. Keep its ordered parent IDs. Pass a single resolution mode like the following through the usual prepare, review, sign and submit flow.
+
+```json
+{
+  "actorId": "resolver",
+  "nodeId": "asset_example",
+  "prepareOnly": true,
+  "textMerge": {
+    "strategy": "ket-lines-v1",
+    "parents": ["p_1_a", "p_2_b"],
+    "choices": [{"take": 1}, {"manual": "chosen\n"}]
+  }
+}
+```
+
+Use an empty choices array for a clean merge. The workspace checks the exact active parents and verifies both body writes against their recorded base nodes. A changed handler, missing base or blob, incompatible strategy, additional writer or exhausted budget leaves the variants available. Core and hosted replay apply the signed `ResolveSuperposition` with its inline body or BlobRef. They never infer text from an empty pointer body or recompute a merge. Historical roots and patch formats are unchanged.
+
+### Eligibility and limits
+
+The strategy accepts public, NUL-free UTF-8 including empty files, retaining BOM, whitespace, LF, CRLF and missing final newlines. The 1 MiB storage threshold only selects storage. To opt out for an exact repository-relative path, add `"opaquePaths": ["fixtures/raw.data"]` inside `superposition` in the local `.ket/config.json`. Secret and confidential nodes, environment files and key material are excluded. Assigned language and resource handlers take precedence. Never drop a required plugin to use text resolution.
+
+Each input and result is limited to 4 MiB, 100,000 lines and 256 KiB per line. Unified display uses a 300 ms diff deadline. Merge trims common ends and compares interned lines using at most four million longest-common-subsequence cells per side. It coalesces identical edits, handles adjacent line replacements independently and groups moves and ambiguous repeated deletions conservatively. Git may group adjacent edits or align repeated lines differently. File moves and removals continue through the existing structural conflict rules.
+
+Source adapters can reuse `ket_lang::text_merge::merge(base, first, second)` and the fixtures in `crates/ket-lang/tests/text_merge.rs`. The returned clean segments alternate with conflicts starting at one-based base lines. Call `resolve` with ordered choices. The caller owns base verification, parsing, binding and semantic verification. This operation makes no handler assignment or schema changes.

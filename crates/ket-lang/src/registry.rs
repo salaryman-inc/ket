@@ -322,6 +322,21 @@ impl LanguageRegistry {
         Ok(instance)
     }
 
+    pub fn claims_path(&self, path: &str, bytes: &[u8]) -> bool {
+        Path::new(path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| {
+                self.ext_to_lang
+                    .contains_key(&format!(".{}", ext.to_ascii_lowercase()))
+            })
+            || self.resource_registry().is_some_and(|registry| {
+                registry
+                    .resolve_adapter_id(path, &crate::infer_media_type(path, bytes), bytes)
+                    .is_some_and(|id| id != crate::resource::RESOURCE_ADAPTER_OPAQUE)
+            })
+    }
+
     pub fn detect_languages_in_dir(&self, root_dir: &Path) -> Vec<String> {
         crate::project_files(root_dir)
             .and_then(|files| self.sources_by_language(&files))

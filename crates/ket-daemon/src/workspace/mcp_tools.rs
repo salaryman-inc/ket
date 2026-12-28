@@ -289,7 +289,19 @@ fn resolve_schema() -> Value {
         "type": "object",
         "properties": {
             "actorId": { "type": "string", "description": "Synthesizer actor ID resolving the superposition" },
-            "code": { "type": "string", "description": "Unified declaration source code reconciling the competing variants (provide exactly one of code, take, or baseVariant + edits)" },
+            "previewText":{"type":"boolean","description":"Return clean text and ordered conflicts with prepareOnly, without preparing a patch"},
+            "textMerge": {
+                "type":"object", "required":["strategy","parents","choices"],
+                "properties":{
+                    "strategy":{"const":"ket-lines-v1"},
+                    "parents":{"type":"array","items":{"type":"string"},"minItems":2,"maxItems":2},
+                    "choices":{"type":"array","items":{"oneOf":[
+                        {"type":"object","required":["take"],"properties":{"take":{"enum":[1,2]}}},
+                        {"type":"object","required":["manual"],"properties":{"manual":{"type":"string"}}}
+                    ]}}
+                }
+            },
+            "code": { "type": "string", "description": "Unified declaration source code reconciling the competing variants (provide exactly one of code, textMerge, take, or baseVariant + edits)" },
             "take": { "type": "integer", "minimum": 1, "description": "1-indexed competing variant number to accept directly without re-emitting code (mutually exclusive with code and baseVariant/edits)" },
             "baseVariant": { "type": "integer", "minimum": 1, "description": "1-indexed competing variant number to start from before applying surgical edits (requires edits; mutually exclusive with code and take)" },
             "edits": {

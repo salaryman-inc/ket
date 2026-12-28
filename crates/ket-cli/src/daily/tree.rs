@@ -175,6 +175,19 @@ fn summarize_entries(base: &SemanticGraph, ops: &[GraphOp]) -> Vec<(String, Valu
     lines
 }
 
+pub(super) fn read_bounded(path: &Path) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    let file = fs::File::open(path).map_err(|e| e.to_string())?;
+    file.take(ket_lang::text_merge::MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() > ket_lang::text_merge::MAX_BYTES {
+        return Err("Text byte budget exceeded".into());
+    }
+    Ok(bytes)
+}
+
 pub(super) fn inspect(
     ws: &KetWorkspaceServer,
     lens_dir: &Path,
@@ -230,7 +243,7 @@ pub(super) fn inspect(
             m.base_frontier
         );
     }
-    let files = m.changes(root)?;
+    let files = m.changed_paths(root)?;
     let mut ops = vec![];
     let mut changed = 0;
     let mut projection = None;
@@ -243,7 +256,7 @@ pub(super) fn inspect(
                 .map(|p| p.to_string_lossy().replace('\\', "/"))
         });
     let mut json_files: Vec<Value> = Vec::new();
-    for (rel, current) in files {
+    for (rel, changed_hash) in files {
         if target.is_some_and(|s| {
             s.replace('\\', "/") != rel
                 && selected_file.as_ref() != Some(&rel)
@@ -255,9 +268,9 @@ pub(super) fn inspect(
         }) {
             continue;
         }
-        let old = m.file_hashes.get(&rel);
+        let old = m.effective_file_hash(&rel);
         changed += 1;
-        let change = if current.is_none() {
+        let change = if changed_hash.is_none() {
             "D"
         } else if old.is_none() {
             "A"
@@ -267,48 +280,85 @@ pub(super) fn inspect(
         if !emit_json {
             println!("{change} {rel}");
         }
-        let text = current.as_deref().map(std::str::from_utf8).transpose();
-        ops.extend(m.file_ops(&ws.registry, &base, &rel, current.as_deref())?);
-        let mut unified_diff_text: Option<String> = None;
-        let mut is_binary = false;
-        if diff {
-            let bytes = if let Some(digest) = old {
-                if digest.len() != 128 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    return Err(format!("Invalid base hash for {rel}"));
-                }
-                if let Ok(bytes) = fs::read(root.join(".ket-lens/base").join(digest)) {
-                    bytes
+        let current = changed_hash
+            .map(|_| {
+                let path = ket_lang::resolve_output_file(root, &rel)?;
+                if diff {
+                    read_bounded(&path)
                 } else {
-                    if projection.is_none() {
-                        let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
-                        open_raw_lens(&ws.registry, &base, tmp.path(), &m.base_frontier)?;
-                        projection = Some(tmp);
+                    fs::read(path).map_err(|e| e.to_string())
+                }
+            })
+            .transpose();
+        let mut unavailable = None;
+        let mut unified_diff_text = None;
+        if let Ok(current) = &current {
+            ops.extend(m.file_ops(&ws.registry, &base, &rel, current.as_deref())?);
+        } else if !diff {
+            return Err(current.unwrap_err());
+        }
+        if diff {
+            let mut render = || -> Result<String, String> {
+                ws.check_text_path(&rel)?;
+                if base
+                    .nodes
+                    .values()
+                    .chain(ws.repo.graph.nodes.values())
+                    .any(|node| {
+                        node.file_path.as_deref() == Some(&rel)
+                            && (node.kind.is_secret()
+                                || node.confidentiality.is_some()
+                                || node.secret_metadata.is_some())
+                    })
+                {
+                    return Err("Protected content".into());
+                }
+                let current = current.as_ref().map_err(Clone::clone)?;
+                let after = ket_lang::text_merge::validate(current.as_deref().unwrap_or_default())?;
+                let bytes = if let Some(digest) = old {
+                    if digest.len() != 128 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Err(format!("Invalid base hash for {rel}"));
                     }
-                    fs::read(projection.as_ref().unwrap().path().join(&rel))
-                        .map_err(|e| format!("{rel}: {e}"))?
-                }
-            } else {
-                vec![]
-            };
-            if bytes.contains(&0) || current.as_ref().is_some_and(|data| data.contains(&0)) {
-                is_binary = true;
-                if !emit_json {
-                    println!("Binary files differ");
-                }
-            } else if let (Ok(before), Ok(after)) = (std::str::from_utf8(&bytes), text) {
-                let rendered = TextDiff::from_lines(before, after.unwrap_or_default())
+                    let cache = root.join(".ket-lens/base").join(digest);
+                    if cache.is_file() {
+                        let bytes = read_bounded(&cache)?;
+                        if hash(&bytes) != digest {
+                            return Err("Base hash mismatch".into());
+                        }
+                        bytes
+                    } else if let Some(node) = base.find_asset_by_path(&rel) {
+                        let bytes = ws.text_asset(node)?.into_bytes();
+                        if hash(&bytes) != digest {
+                            return Err("Base hash mismatch".into());
+                        }
+                        bytes
+                    } else {
+                        if projection.is_none() {
+                            let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+                            open_raw_lens(&ws.registry, &base, tmp.path(), &m.base_frontier)?;
+                            projection = Some(tmp);
+                        }
+                        read_bounded(&projection.as_ref().unwrap().path().join(&rel))?
+                    }
+                } else {
+                    vec![]
+                };
+                let before = ket_lang::text_merge::validate(&bytes)?;
+                Ok(TextDiff::configure()
+                    .timeout(std::time::Duration::from_millis(300))
+                    .diff_lines(before, after)
                     .unified_diff()
                     .header(&format!("a/{rel}"), &format!("b/{rel}"))
-                    .to_string();
-                if emit_json {
-                    unified_diff_text = Some(rendered);
-                } else {
-                    print!("{rendered}");
-                }
-            } else {
-                is_binary = true;
-                if !emit_json {
-                    println!("  Binary files differ");
+                    .to_string())
+            };
+            match render() {
+                Ok(rendered) if emit_json => unified_diff_text = Some(rendered),
+                Ok(rendered) => print!("{rendered}"),
+                Err(reason) => {
+                    if !emit_json {
+                        println!("Binary files differ or text unavailable: {reason}");
+                    }
+                    unavailable = Some(reason);
                 }
             }
         }
@@ -321,7 +371,10 @@ pub(super) fn inspect(
                 item["preservedBaseFrontier"] = json!(m.effective_file_base_frontier(&rel));
             }
             if diff {
-                item["binary"] = json!(is_binary);
+                item["binary"] = json!(unavailable.is_some());
+                if let Some(reason) = unavailable {
+                    item["textUnavailable"] = json!(reason);
+                }
                 if let Some(d) = unified_diff_text {
                     item["unifiedDiff"] = json!(d);
                 }

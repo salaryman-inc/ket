@@ -1389,3 +1389,138 @@ fn resolve_from_lens_enforces_both_competing_variants_witnesses() {
         .body
         .contains("min(max(x, 10), 100)"));
 }
+
+#[test]
+fn unsupported_asset_diff_and_numbered_hunk_choices() {
+    let tmp = workspace();
+    let root = tmp.path();
+    let path = root.join("Buildfile");
+    fs::write(&path, "a\nb\nc\nd\ne").unwrap();
+    ket(root, &["land"]);
+    let lens = tempfile::tempdir().unwrap();
+    let ws = server(root);
+    ket_daemon::open_human_lens(
+        &ws.registry,
+        &ws.repo.graph,
+        lens.path(),
+        &ws.repo.frontier_id(),
+    )
+    .unwrap();
+    fs::write(&path, "A\nb\nC\nd\nE").unwrap();
+    let diff = ket(root, &["diff", "Buildfile"]);
+    assert!(
+        diff.contains("--- a/Buildfile") && diff.contains("-a") && diff.contains("+A"),
+        "{diff}"
+    );
+    ket(root, &["land"]);
+    fs::write(lens.path().join("Buildfile"), "x\nb\ny\nd\ne").unwrap();
+    let src = root.to_str().unwrap();
+    let other = lens.path().to_str().unwrap();
+    ket(root, &["sync", src, other]);
+    fails(root, &["land", other, "--src", src]);
+    let diff = ket(root, &["diff", "Buildfile", "--format", "json"]);
+    let data: serde_json::Value = serde_json::from_str(&diff).unwrap();
+    assert_eq!(
+        data["superpositions"][0]["textMerge"]["conflicts"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    fails(root, &["resolve", "Buildfile", "--merge", "--hunk", "1"]);
+    let manual = root.parent().unwrap().join("hunk");
+    fs::write(&manual, "chosen\r\n").unwrap();
+    ket(
+        root,
+        &[
+            "resolve",
+            "Buildfile",
+            "--merge",
+            "--hunk",
+            "1",
+            "--hunk",
+            &format!("@{}", manual.display()),
+            "--json",
+        ],
+    );
+    let fresh = server(root);
+    assert!(fresh.repo.active_superpositions.is_empty());
+    assert_eq!(
+        fresh
+            .repo
+            .graph
+            .find_asset_by_path("Buildfile")
+            .unwrap()
+            .body,
+        "A\nb\nchosen\r\nd\nE"
+    );
+}
+
+#[test]
+fn disjoint_text_lands_on_two_tracks() {
+    let tmp = workspace();
+    let root = tmp.path();
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(server(root)));
+    let mut daemon = ket_daemon::KetHttpDaemon::start(shared.clone(), 0).unwrap();
+    fs::write(root.join("lib.zig"), "one\ntwo\nthree\n").unwrap();
+    ket(root, &["land"]);
+    ket(root, &["track", "create", "topic", "--from", "dev"]);
+    let lens = tempfile::tempdir().unwrap();
+    let ws = server(root);
+    ket_daemon::open_human_lens(
+        &ws.registry,
+        &ws.repo.graph,
+        lens.path(),
+        &ws.repo.frontier_id(),
+    )
+    .unwrap();
+    fs::write(root.join("lib.zig"), "ONE\ntwo\nthree\n").unwrap();
+    ket(root, &["land"]);
+    ket(root, &["track", "set-default", "topic"]);
+    fs::write(lens.path().join("lib.zig"), "one\ntwo\nTHREE\n").unwrap();
+    let src = root.to_str().unwrap();
+    let other = lens.path().to_str().unwrap();
+    ket(root, &["sync", src, other]);
+    ket(root, &["land", other, "--src", src]);
+    assert!(!shared.lock().unwrap().keys.has_private_key("alice"));
+    daemon.stop();
+    let fresh = server(root);
+    assert_eq!(
+        fresh.repo.graph.find_asset_by_path("lib.zig").unwrap().body,
+        "ONE\ntwo\nTHREE\n"
+    );
+    assert!(fresh.repo.active_superpositions.is_empty());
+    assert!(fresh.tracks.tracks["topic"]
+        .patch_ids
+        .iter()
+        .any(|id| id.starts_with("p_synth_")));
+    assert!(!fresh.tracks.tracks["dev"]
+        .patch_ids
+        .iter()
+        .any(|id| id.starts_with("p_synth_")));
+}
+
+#[test]
+fn diff_withholds_opaque_and_over_budget_content() {
+    let tmp = workspace();
+    let root = tmp.path();
+    let mut ws = server(root);
+    let mut policy = ws.superposition_policy.clone();
+    policy.opaque_paths.insert("private.data".into());
+    ws.set_superposition_policy(policy).unwrap();
+    for (name, bytes) in [
+        ("private.data", b"sensitive".to_vec()),
+        (
+            "oversized.xyz",
+            vec![65; ket_lang::text_merge::MAX_BYTES + 1],
+        ),
+        ("binary.xyz", vec![0xff]),
+    ] {
+        fs::write(root.join(name), bytes).unwrap();
+        let output = ket(root, &["diff", name, "--format", "json"]);
+        let diff: serde_json::Value = serde_json::from_str(&output).unwrap();
+        assert!(diff["files"][0]["textUnavailable"].is_string(), "{output}");
+        assert!(diff["files"][0].get("unifiedDiff").is_none());
+        assert!(!output.contains("sensitive"));
+    }
+}
