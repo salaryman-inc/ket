@@ -17,6 +17,29 @@ const SKIP: &[&str] = &[
     ".cargo",
 ];
 
+const IGNORED_LOCAL_FILES: &[&str] = &[
+    ".claude/settings.local.json",
+    ".cursor/hooks.json",
+    ".codex/hooks.json",
+];
+
+fn is_ignored_local_file(relative: &Path) -> bool {
+    let mut parts = Vec::new();
+    for part in relative.components() {
+        let Component::Normal(name) = part else {
+            return false;
+        };
+        let Some(s) = name.to_str() else {
+            return false;
+        };
+        parts.push(s);
+    }
+    let normalized = parts.join("/");
+    IGNORED_LOCAL_FILES
+        .iter()
+        .any(|ignored| normalized.eq_ignore_ascii_case(ignored))
+}
+
 #[allow(clippy::missing_const_for_fn)]
 fn strip_verbatim(path: PathBuf) -> PathBuf {
     #[cfg(windows)]
@@ -138,6 +161,9 @@ impl ProjectIgnores {
         let mut parts = relative.components().peekable();
         if parts.peek().is_none() {
             return Err("Invalid empty project path".into());
+        }
+        if !is_dir && is_ignored_local_file(relative) {
+            return Ok(true);
         }
         while let Some(part) = parts.next() {
             let Component::Normal(name) = part else {

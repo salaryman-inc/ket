@@ -599,10 +599,10 @@ impl LensCheckReport {
 }
 
 #[derive(Default)]
-struct Edit {
-    rel: Option<String>,
-    ops: Vec<GraphOp>,
-    assumes: Vec<Assumption>,
+pub(super) struct Edit {
+    pub(super) rel: Option<String>,
+    pub(super) ops: Vec<GraphOp>,
+    pub(super) assumes: Vec<Assumption>,
 }
 
 struct PlannedBatch {
@@ -702,7 +702,7 @@ fn asset_edit(
     ))
 }
 
-fn node_matches_op(
+pub(super) fn node_matches_op(
     node: &SemanticNode,
     graph: &SemanticGraph,
     new_body: &str,
@@ -736,7 +736,7 @@ fn node_matches_op(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn plan_file_with_store(
+pub(super) fn plan_file_with_store(
     registry: &LanguageRegistry,
     graph: &SemanticGraph,
     live_graph: Option<&SemanticGraph>,
@@ -1132,7 +1132,7 @@ fn detect_moves(edits: &mut Vec<Edit>, graph: &SemanticGraph) {
     edits.push(batch);
 }
 
-fn effective_op_base_frontier(
+pub(super) fn effective_op_base_frontier(
     manifest: &LocalLensManifest,
     rel_hint: Option<&str>,
     op: &GraphOp,
@@ -1159,7 +1159,7 @@ fn effective_op_base_frontier(
     manifest.base_frontier.clone()
 }
 
-fn filter_assumes_for_ops(assumes: &[Assumption], ops: &[GraphOp]) -> Vec<Assumption> {
+pub(super) fn filter_assumes_for_ops(assumes: &[Assumption], ops: &[GraphOp]) -> Vec<Assumption> {
     let mut referenced = BTreeSet::new();
     for op in ops {
         match op {

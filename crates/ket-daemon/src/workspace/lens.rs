@@ -10,10 +10,18 @@ use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
+mod check_edit;
 mod land;
 mod merge;
 mod registry;
 
+pub use check_edit::{
+    check_lens_edit_offline, compute_node_provenance, evaluate_lens_check_edit,
+    load_lens_conflicts_sidecar, refresh_lens_conflicts_sidecar, update_lens_conflicts_sidecar,
+    ConcurrentChangeKind, ConcurrentModificationWarning, ContractDriftWarning,
+    LensCheckEditReport, LensCheckEditRequest, LensConflictsSidecar, LensFileConflicts,
+    NodeChangeProvenance, LENS_CONFLICTS_SCHEMA_VERSION,
+};
 pub use land::{
     dry_check_human_lens, land_human_lens, land_human_lens_detailed, land_human_lens_with_daemon,
     land_human_lens_with_options, CausalConflictDetail, LensCheckReport, LensLandOptions,

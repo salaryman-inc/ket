@@ -1,16 +1,21 @@
 use super::handle_json_rpc;
 use crate::workspace::{
-    build_explore_response, check_tool_profile, execute_search, filter_status_payload_for_policy,
-    reject_read, render_safe_node_code, unix_now_secs, KetWorkspaceServer, LensPatchOutcome,
-    McpProfile, PreparedCheck, ReadAuthoritySnapshot, ReadContextData, ReadTracking,
+    build_explore_response, check_lens_edit_offline, check_tool_profile, compute_node_provenance,
+    evaluate_lens_check_edit, execute_search, filter_status_payload_for_policy, reject_read,
+    render_safe_node_code, replay_frontier_graph_readonly, unix_now_secs, KetWorkspaceServer,
+    LensCheckEditReport, LensCheckEditRequest, LensPatchOutcome, McpProfile, NodeChangeProvenance,
+    PreparedCheck, ReadAuthoritySnapshot, ReadContextData, ReadTracking, WorkspaceDirFingerprint,
 };
 use ket_core::{
-    event_types, CausalPatch, EdgeKind, EventReplayBuffer, GraphOp, KetEvent, ReplayPlan,
-    SemanticGraph, SseCursor, StreamConnectedPayload,
+    event_types, CausalPatch, EdgeKind, EventReplayBuffer, FrontierId, GraphOp, KetEvent, NodeId,
+    PatchId, ReplayPlan, SemanticGraph, SseCursor, StreamConnectedPayload, SuperpositionNode,
 };
-use ket_crypto::{verify_landing_approval, verify_patch_signature};
+use ket_crypto::persistence::parse_json_lines_slice;
+use ket_crypto::{verify_landing_approval, verify_patch_signature, LogEntry};
+use ket_lang::{create_default_language_registry, LanguageRegistry};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use tokio::sync::{broadcast, Mutex as AsyncMutex};
 
@@ -168,6 +173,13 @@ pub(super) struct Snapshot {
     finality: ket_core::FinalityController,
     patch_meta: BTreeMap<String, (String, Option<String>)>,
     latest_patch_id: Option<String>,
+    store_root: PathBuf,
+    fingerprint: WorkspaceDirFingerprint,
+    frontier_index: usize,
+    frontier_snapshots: BTreeMap<FrontierId, SemanticGraph>,
+    frontier_tips: BTreeMap<FrontierId, Vec<PatchId>>,
+    active_superpositions: Vec<SuperpositionNode>,
+    node_provenance: BTreeMap<NodeId, NodeChangeProvenance>,
     pub(super) revision: String,
 }
 
@@ -462,6 +474,15 @@ impl Snapshot {
             );
         }
         let latest_patch_id = entries.last().map(|e| e.patch.id.clone());
+        let node_provenance =
+            compute_node_provenance(entries, &ws.excised_patch_ids, &ws.repo.frontier_tips);
+        let mut frontier_snapshots = ws.repo.frontier_snapshots.clone();
+        frontier_snapshots
+            .entry("F0".to_string())
+            .or_insert_with(|| ws.genesis_graph.clone().with_store_root(&ws.store_root));
+        frontier_snapshots.insert(frontier.clone(), ws.repo.graph.clone());
+        let store_root = ws.store_root.clone();
+        let fingerprint = WorkspaceDirFingerprint::capture(&store_root);
         Ok(Self {
             status,
             envs,
@@ -476,6 +497,13 @@ impl Snapshot {
             finality: ws.finality.clone(),
             patch_meta,
             latest_patch_id,
+            store_root,
+            fingerprint,
+            frontier_index: ws.repo.frontier_index,
+            frontier_snapshots,
+            frontier_tips: ws.repo.frontier_tips.clone(),
+            active_superpositions: ws.repo.active_superpositions.clone(),
+            node_provenance,
             revision: ws.revision_id()?,
         })
     }
@@ -680,6 +708,7 @@ pub(super) struct Dispatcher {
     workspace: Arc<Mutex<KetWorkspaceServer>>,
     writer: Arc<AsyncMutex<()>>,
     snapshot: RwLock<Arc<Snapshot>>,
+    registry: Arc<LanguageRegistry>,
     profile: McpProfile,
     tools: Vec<Value>,
     pub(super) events: Arc<EventHub>,
@@ -707,6 +736,7 @@ impl Dispatcher {
             workspace,
             writer: Arc::default(),
             snapshot: RwLock::new(Arc::new(snapshot)),
+            registry: Arc::new(create_default_language_registry()),
             profile,
             tools,
             events: Arc::new(EventHub::new("local", event_replay_capacity)),
@@ -721,6 +751,62 @@ impl Dispatcher {
                 poisoned.into_inner()
             })
             .clone()
+    }
+
+    /// Evaluate a single-file lens edit strictly read-only against the in-memory `Snapshot`,
+    /// never acquiring `Mutex<KetWorkspaceServer>`, `self.writer`, or `.ket/lock`.
+    pub(super) async fn check_edit(
+        self: &Arc<Self>,
+        req: LensCheckEditRequest,
+    ) -> Result<LensCheckEditReport, String> {
+        let view = self.snapshot();
+        let registry = self.registry.clone();
+        tokio::task::spawn_blocking(move || {
+            if WorkspaceDirFingerprint::capture(&view.store_root) != view.fingerprint {
+                let mut report = check_lens_edit_offline(&view.store_root, &req)?;
+                report.via_daemon = true;
+                return Ok(report);
+            }
+            evaluate_lens_check_edit(
+                &registry,
+                &view.frontier,
+                &view.graph,
+                &view.active_superpositions,
+                &view.node_provenance,
+                true,
+                &req,
+                |fid| {
+                    if let Some(graph) = view.frontier_snapshots.get(fid) {
+                        return Ok(Some(graph.clone()));
+                    }
+                    let Some(genesis) = view.frontier_snapshots.get("F0") else {
+                        return Ok(None);
+                    };
+                    let log_path = view.store_root.join(".ket/log.jsonl");
+                    let log_entries = if log_path.try_exists().map_err(|e| e.to_string())? {
+                        let raw = std::fs::read(&log_path)
+                            .map_err(|e| format!("{}: {e}", log_path.display()))?;
+                        let (entries, _, _) =
+                            parse_json_lines_slice::<LogEntry>(&log_path, &raw, 0)?;
+                        entries
+                    } else {
+                        Vec::new()
+                    };
+                    replay_frontier_graph_readonly(
+                        &registry,
+                        genesis,
+                        &view.store_root,
+                        &log_entries,
+                        &view.excised,
+                        &view.frontier_tips,
+                        view.frontier_index,
+                        fid,
+                    )
+                },
+            )
+        })
+        .await
+        .map_err(|e| format!("Check-edit task failed: {e}"))?
     }
 
     fn lock_workspace_recovered(

@@ -1,6 +1,9 @@
 use clap::Args;
 use ket_daemon::server::DaemonClient;
-use ket_daemon::{human_lens_status, sync_human_lens, KetWorkspaceServer, McpProfile};
+use ket_daemon::{
+    human_lens_status, refresh_lens_conflicts_sidecar, sync_human_lens, KetWorkspaceServer,
+    McpProfile,
+};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
@@ -280,6 +283,7 @@ impl Watch {
     ) -> Result<(), String> {
         let mut status = human_lens_status(work_dir)?;
         let stamp = fs::metadata(log).ok().map(|m| (m.len(), m.modified().ok()));
+        let mut refreshed_sidecar = false;
         if force_reload
             || state.frontier.is_empty()
             || stamp != state.last_log
@@ -304,9 +308,23 @@ impl Watch {
                 let _ = io::stdout().flush();
                 status = human_lens_status(work_dir)?;
             }
+            if self.sync {
+                let _ = refresh_lens_conflicts_sidecar(&server, work_dir);
+                refreshed_sidecar = true;
+            }
         }
         let current = (status, state.frontier.clone());
         if state.previous.as_ref() != Some(&current) {
+            if self.sync
+                && !refreshed_sidecar
+                && work_dir.join(".ket-lens/conflicts.json").is_file()
+            {
+                if let Ok(server) =
+                    KetWorkspaceServer::new(src_dir, store.cloned(), McpProfile::Full)
+                {
+                    let _ = refresh_lens_conflicts_sidecar(&server, work_dir);
+                }
+            }
             let ((base, dirty), head) = &current;
             println!(
                 "Lens {base}, Frontier {head}, local changes={}",

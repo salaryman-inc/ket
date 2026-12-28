@@ -1,6 +1,6 @@
 use super::descriptor::{random_token, Registration};
 use super::state::Dispatcher;
-use crate::workspace::LensPatchOutcome;
+use crate::workspace::{LensCheckEditReport, LensCheckEditRequest, LensPatchOutcome};
 use crate::KetWorkspaceServer;
 use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
@@ -133,6 +133,13 @@ async fn land(
     Json(state.land_lens(patch, cert).await)
 }
 
+async fn check_edit(
+    State(state): State<Shared>,
+    Json(req): Json<LensCheckEditRequest>,
+) -> Json<Result<LensCheckEditReport, String>> {
+    Json(state.check_edit(req).await)
+}
+
 async fn sync(State(state): State<Shared>) -> Json<Result<Option<String>, String>> {
     Json(
         state
@@ -202,6 +209,7 @@ fn router(state: Shared, access: Arc<Access>) -> Router {
         .merge(super::ui::routes())
         .route("/rpc", post(rpc))
         .route("/api/lens/land", post(land))
+        .route("/api/lens/check-edit", post(check_edit))
         .route("/api/lens/sync", post(sync))
         .route("/api/snapshot", get(snapshot))
         .route("/events", get(events))

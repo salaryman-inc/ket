@@ -1,27 +1,58 @@
 use crate::daily;
-use clap::{Args, Subcommand};
+use clap::{Args, Subcommand, ValueEnum};
 use ket_crypto::{
     persistence::{ensure_directory, write_private},
     ActorKeyPair, CertDecision, CertScope, ShortLivedCert,
 };
+use ket_daemon::server::DaemonClient;
 use ket_daemon::{
-    load_lens_registry, open_lens_for_actor, register_lens, unregister_lens,
-    validate_external_key_path, write_atomic, KetWorkspaceServer, LensBinding, LensRegistryEntry,
+    check_lens_edit_offline, load_lens_registry, open_lens_for_actor, register_lens,
+    unregister_lens, update_lens_conflicts_sidecar, validate_external_key_path, write_atomic,
+    KetWorkspaceServer, LensBinding, LensCheckEditReport, LensCheckEditRequest, LensRegistryEntry,
     LocalLensManifest, McpProfile,
 };
+use ket_lang::ProjectIgnores;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::path::{Path, PathBuf};
+use std::io::{self, Read as _};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const WATCH_PID_FILE: &str = ".ket-lens/watch.pid";
 const WATCH_LOG_FILE: &str = ".ket-lens/watch.log";
+const CHECK_EDIT_HOOK_COMMAND: &str = "ket lens check-edit --stdin";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum HookHarness {
+    Claude,
+    Codex,
+    Cursor,
+}
+
+impl HookHarness {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Cursor => "cursor",
+        }
+    }
+
+    const fn rel_config_path(self) -> &'static str {
+        match self {
+            Self::Claude => ".claude/settings.local.json",
+            Self::Codex => ".codex/hooks.json",
+            Self::Cursor => ".cursor/hooks.json",
+        }
+    }
+}
 
 #[derive(Args)]
 pub(super) struct LensCommand {
@@ -37,6 +68,10 @@ pub(super) enum LensAction {
     List(Box<ListArgs>),
     /// Safely close a lens directory, stopping watchers and optionally revoking credentials
     Close(Box<CloseArgs>),
+    /// Fast, read-only conflict and contract-drift check on a single edited lens file
+    CheckEdit(Box<CheckEditArgs>),
+    /// Generate local agent harness hook configs for real-time conflict warnings
+    InitHooks(Box<InitHooksArgs>),
 }
 
 #[derive(Args)]
@@ -60,6 +95,9 @@ pub(super) struct SpawnArgs {
     /// Spawn a background SSE-backed `ket watch --sync` helper tied to this lens
     #[arg(long)]
     watch: bool,
+    /// Generate local agent harness hook config(s) inside the spawned lens (claude, codex, cursor)
+    #[arg(long, value_enum, value_delimiter = ',')]
+    hooks: Vec<HookHarness>,
     /// Backing workspace source directory (auto-discovered when omitted)
     #[arg(long)]
     src: Option<PathBuf>,
@@ -72,6 +110,40 @@ pub(super) struct SpawnArgs {
     /// Optional issuer certificate when sub-delegating from a cert-authenticated orchestrator
     #[arg(long)]
     issuer_cert: Option<PathBuf>,
+    /// Emit structured JSON output
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+pub(super) struct CheckEditArgs {
+    /// Path to the edited file inside a lens workspace (omit when using --stdin)
+    #[arg(required_unless_present = "stdin")]
+    file: Option<PathBuf>,
+    /// Read an agent harness JSON hook payload (Claude Code, Cursor, Codex) from stdin
+    #[arg(long)]
+    stdin: bool,
+    /// Backing workspace source directory (auto-discovered from lens manifest when omitted)
+    #[arg(long)]
+    src: Option<PathBuf>,
+    /// Optional explicit backing store root
+    #[arg(long)]
+    store: Option<PathBuf>,
+    /// Emit structured JSON output
+    #[arg(long)]
+    json: bool,
+    /// Exit with a non-zero status code when conflicts, contract drift, or active superpositions are detected
+    #[arg(long)]
+    fail_on_conflict: bool,
+}
+
+#[derive(Args)]
+pub(super) struct InitHooksArgs {
+    /// Agent harness to configure (claude, codex, or cursor)
+    #[arg(long, value_enum)]
+    harness: HookHarness,
+    /// Target lens directory (defaults to enclosing lens directory or current working directory)
+    dir: Option<PathBuf>,
     /// Emit structured JSON output
     #[arg(long)]
     json: bool,
@@ -571,6 +643,14 @@ fn spawn(args: SpawnArgs) -> Result<(), String> {
         None
     };
 
+    let mut hook_files = Vec::new();
+    for harness in &args.hooks {
+        let path = install_harness_hook(&canon_lens, *harness)?;
+        if !hook_files.contains(&path) {
+            hook_files.push(path);
+        }
+    }
+
     if args.json {
         println!(
             "{}",
@@ -590,6 +670,7 @@ fn spawn(args: SpawnArgs) -> Result<(), String> {
                 "keyFile": key_path,
                 "certFile": cert_path,
                 "watchPid": watch_pid,
+                "hookFiles": hook_files,
             }))
             .map_err(|e| e.to_string())?
         );
@@ -613,6 +694,9 @@ fn spawn(args: SpawnArgs) -> Result<(), String> {
         println!("  keyFile: {}", key_path.display());
         if let Some(pid) = watch_pid {
             println!("  watch:   pid={pid} (SSE --sync)");
+        }
+        for hf in &hook_files {
+            println!("  hook:    {}", hf.display());
         }
     }
     Ok(())
@@ -949,10 +1033,526 @@ fn close(args: &CloseArgs) -> Result<(), String> {
     Ok(())
 }
 
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    if let Ok(canon) = path.canonicalize() {
+        return canon;
+    }
+    let normalized = normalize_lexical(path);
+    let mut suffix = Vec::new();
+    let mut cur = normalized.as_path();
+    while let Some(name) = cur.file_name() {
+        suffix.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if let Ok(canon_parent) = parent.canonicalize() {
+            let mut result = canon_parent;
+            for part in suffix.into_iter().rev() {
+                result.push(part);
+            }
+            return result;
+        }
+        cur = parent;
+    }
+    normalized
+}
+
+fn relative_lens_path(lens_root: &Path, target: &Path) -> Result<Option<String>, String> {
+    let canon_root = canonicalize_best_effort(lens_root);
+    let canon_target = canonicalize_best_effort(target);
+    let Ok(rel) = canon_target.strip_prefix(&canon_root) else {
+        return Ok(None);
+    };
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg
+                    .to_str()
+                    .ok_or_else(|| format!("Non-UTF-8 path: {}", target.display()))?;
+                parts.push(s);
+            }
+            Component::CurDir => {}
+            _ => return Ok(None),
+        }
+    }
+    if parts.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(parts.join("/")))
+}
+
+fn extract_patch_file_paths(patch: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in patch.lines() {
+        let trimmed = line.trim();
+        for prefix in [
+            "*** Update File:",
+            "*** Add File:",
+            "*** Delete File:",
+            "*** Move to:",
+        ] {
+            if let Some(rest) = trimmed.strip_prefix(prefix) {
+                let file_rel = rest.trim();
+                if !file_rel.is_empty() && !out.iter().any(|p| p == file_rel) {
+                    out.push(file_rel.to_owned());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn push_resolved_path(out: &mut Vec<PathBuf>, raw: &str, base_cwd: &Path) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let p = Path::new(trimmed);
+    let resolved = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        base_cwd.join(p)
+    };
+    if !out.contains(&resolved) {
+        out.push(resolved);
+    }
+}
+
+fn extract_paths_from_hook_payload(raw: &str, fallback_cwd: &Path) -> Vec<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let Ok(payload) = serde_json::from_str::<Value>(trimmed) else {
+        return Vec::new();
+    };
+    let base_cwd = payload
+        .get("cwd")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map_or_else(|| fallback_cwd.to_path_buf(), PathBuf::from);
+
+    let mut paths = Vec::new();
+    for key in ["file_path", "filePath", "path", "file"] {
+        if let Some(s) = payload.get(key).and_then(Value::as_str) {
+            push_resolved_path(&mut paths, s, &base_cwd);
+        }
+    }
+    if let Some(tool_input) = payload.get("tool_input").or_else(|| payload.get("toolInput")) {
+        for key in ["file_path", "filePath", "path", "file", "target_file"] {
+            if let Some(s) = tool_input.get(key).and_then(Value::as_str) {
+                push_resolved_path(&mut paths, s, &base_cwd);
+            }
+        }
+        if let Some(edits) = tool_input.get("edits").and_then(Value::as_array) {
+            for item in edits {
+                for key in ["file_path", "filePath", "path", "file"] {
+                    if let Some(s) = item.get(key).and_then(Value::as_str) {
+                        push_resolved_path(&mut paths, s, &base_cwd);
+                    }
+                }
+            }
+        }
+        for key in ["patch", "input"] {
+            if let Some(patch) = tool_input.get(key).and_then(Value::as_str) {
+                for rel in extract_patch_file_paths(patch) {
+                    push_resolved_path(&mut paths, &rel, &base_cwd);
+                }
+            }
+        }
+    }
+    paths
+}
+
+fn check_single_file(
+    target_path: &Path,
+    explicit_src: Option<&Path>,
+    explicit_store: Option<&Path>,
+    ignore_missing_lens: bool,
+) -> Result<Option<LensCheckEditReport>, String> {
+    let abs_path = absolutize(target_path)?;
+    let discovered = daily::discover_lens_from(&abs_path)?
+        .or(daily::discover_lens_cwd()?);
+    let Some(lens) = discovered else {
+        if ignore_missing_lens {
+            return Ok(None);
+        }
+        return Err(format!(
+            "No .ket-lens workspace found for '{}'. Open or spawn a lens first.",
+            abs_path.display()
+        ));
+    };
+    let Some(rel_path) = relative_lens_path(&lens.lens_root, &abs_path)? else {
+        if ignore_missing_lens {
+            return Ok(None);
+        }
+        return Err(format!(
+            "File '{}' is outside lens root '{}'",
+            abs_path.display(),
+            lens.lens_root.display()
+        ));
+    };
+    let mut ignores = ProjectIgnores::new(&lens.lens_root);
+    if ignores.ignored(Path::new(&rel_path), false)? {
+        return Ok(None);
+    }
+
+    let store_root = explicit_store
+        .map(Path::to_path_buf)
+        .or_else(|| lens.manifest.store_root.clone())
+        .or_else(|| explicit_src.map(Path::to_path_buf))
+        .or_else(|| lens.manifest.source_dir.clone())
+        .or_else(|| daily::find_ket_store_root(&lens.lens_root))
+        .ok_or_else(|| {
+            format!(
+                "Lens at {} has no bound storeRoot/sourceDir. Pass --src <workspace> or --store <dir>.",
+                lens.lens_root.display()
+            )
+        })?;
+
+    let req = LensCheckEditRequest::from_lens_file(&lens.lens_root, &lens.manifest, &rel_path)?;
+    let report = match DaemonClient::discover(&store_root) {
+        Ok(Some(client)) => match client.check_edit(&req) {
+            Ok(report) => report,
+            Err(_) => check_lens_edit_offline(&store_root, &req)?,
+        },
+        Ok(None) | Err(_) => check_lens_edit_offline(&store_root, &req)?,
+    };
+    update_lens_conflicts_sidecar(&lens.lens_root, &report)?;
+    Ok(Some(report))
+}
+
+fn check_edit(args: &CheckEditArgs) -> Result<(), String> {
+    let mut targets = Vec::new();
+    if args.stdin {
+        let cwd = env::current_dir().map_err(|e| e.to_string())?;
+        let mut raw = String::new();
+        io::stdin()
+            .read_to_string(&mut raw)
+            .map_err(|e| format!("Read hook payload from stdin: {e}"))?;
+        targets.extend(extract_paths_from_hook_payload(&raw, &cwd));
+    }
+    if let Some(ref file) = args.file {
+        let abs = absolutize(file)?;
+        if !targets.contains(&abs) {
+            targets.push(abs);
+        }
+    }
+
+    if targets.is_empty() {
+        if args.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "clean": true,
+                    "file": null,
+                    "concurrentModifications": [],
+                    "contractDrifts": [],
+                    "activeSuperpositions": [],
+                }))
+                .map_err(|e| e.to_string())?
+            );
+        }
+        return Ok(());
+    }
+
+    let ignore_missing_lens = args.stdin && args.file.is_none();
+    let mut reports = Vec::new();
+    for target in &targets {
+        if let Some(report) = check_single_file(
+            target,
+            args.src.as_deref(),
+            args.store.as_deref(),
+            ignore_missing_lens,
+        )? {
+            reports.push(report);
+        }
+    }
+
+    let any_warnings = reports.iter().any(LensCheckEditReport::has_warnings);
+    if args.json {
+        if reports.len() == 1 {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&reports[0]).map_err(|e| e.to_string())?
+            );
+        } else if reports.is_empty() {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "clean": true,
+                    "file": null,
+                    "concurrentModifications": [],
+                    "contractDrifts": [],
+                    "activeSuperpositions": [],
+                }))
+                .map_err(|e| e.to_string())?
+            );
+        } else {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": !any_warnings,
+                    "clean": !any_warnings,
+                    "reports": reports,
+                }))
+                .map_err(|e| e.to_string())?
+            );
+        }
+    } else {
+        for report in &reports {
+            let formatted = report.format_human();
+            if !formatted.is_empty() {
+                println!("{formatted}");
+            }
+        }
+    }
+
+    if any_warnings && args.fail_on_conflict {
+        std::process::exit(2);
+    }
+    Ok(())
+}
+
+fn is_ket_check_edit_hook_entry(entry: &Value) -> bool {
+    if entry
+        .get("command")
+        .and_then(Value::as_str)
+        .is_some_and(|cmd| cmd.contains("ket lens check-edit"))
+    {
+        return true;
+    }
+    entry
+        .get("hooks")
+        .and_then(Value::as_array)
+        .is_some_and(|hooks| {
+            hooks.iter().any(|h| {
+                h.get("command")
+                    .and_then(Value::as_str)
+                    .is_some_and(|cmd| cmd.contains("ket lens check-edit"))
+            })
+        })
+}
+
+fn ensure_git_local_exclude(root: &Path, patterns: &[&str]) -> Result<(), String> {
+    let git_dir = root.join(".git");
+    if !git_dir.is_dir() || git_dir.is_symlink() {
+        return Ok(());
+    }
+    let info_dir = git_dir.join("info");
+    if info_dir.is_symlink() {
+        return Ok(());
+    }
+    fs::create_dir_all(&info_dir).map_err(|e| format!("Create {}: {e}", info_dir.display()))?;
+    let exclude_path = info_dir.join("exclude");
+    if exclude_path.is_symlink() {
+        return Ok(());
+    }
+    let mut content = if exclude_path.try_exists().map_err(|e| e.to_string())? {
+        fs::read_to_string(&exclude_path)
+            .map_err(|e| format!("Read {}: {e}", exclude_path.display()))?
+    } else {
+        String::new()
+    };
+    let existing_lines: BTreeSet<String> = content
+        .lines()
+        .map(|line| line.trim().to_owned())
+        .collect();
+    let mut added = false;
+    for pattern in patterns {
+        if !existing_lines.contains(*pattern) {
+            if !content.is_empty() && !content.ends_with('\n') {
+                content.push('\n');
+            }
+            content.push_str(pattern);
+            content.push('\n');
+            added = true;
+        }
+    }
+    if added {
+        write_atomic(&exclude_path, content.as_bytes())?;
+    }
+    Ok(())
+}
+
+fn install_harness_hook(lens_dir: &Path, harness: HookHarness) -> Result<PathBuf, String> {
+    if !lens_dir.is_dir() {
+        return Err(format!(
+            "Target directory '{}' does not exist or is not a directory",
+            lens_dir.display()
+        ));
+    }
+    let rel = harness.rel_config_path();
+    let target_path = lens_dir.join(rel);
+    let parent_dir = target_path
+        .parent()
+        .ok_or_else(|| format!("Invalid hook path {rel}"))?;
+    if parent_dir.is_symlink() {
+        return Err(format!(
+            "Refusing to write hook config through symlink directory '{}'",
+            parent_dir.display()
+        ));
+    }
+    if target_path.is_symlink() {
+        return Err(format!(
+            "Refusing to overwrite symlinked hook config '{}'",
+            target_path.display()
+        ));
+    }
+    fs::create_dir_all(parent_dir)
+        .map_err(|e| format!("Create {}: {e}", parent_dir.display()))?;
+
+    let mut root_obj = if target_path.try_exists().map_err(|e| e.to_string())? {
+        let existing_bytes = fs::read(&target_path)
+            .map_err(|e| format!("Read {}: {e}", target_path.display()))?;
+        let parsed: Value = serde_json::from_slice(&existing_bytes)
+            .map_err(|e| format!("Invalid existing JSON in {}: {e}", target_path.display()))?;
+        parsed
+            .as_object()
+            .cloned()
+            .ok_or_else(|| format!("Expected JSON object in {}", target_path.display()))?
+    } else {
+        serde_json::Map::new()
+    };
+
+    match harness {
+        HookHarness::Claude => {
+            let hooks_obj = root_obj
+                .entry("hooks")
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .ok_or_else(|| format!("Expected 'hooks' object in {}", target_path.display()))?;
+            let entries = hooks_obj
+                .entry("PostToolUse")
+                .or_insert_with(|| json!([]))
+                .as_array_mut()
+                .ok_or_else(|| {
+                    format!("Expected 'hooks.PostToolUse' array in {}", target_path.display())
+                })?;
+            entries.retain(|entry| !is_ket_check_edit_hook_entry(entry));
+            entries.push(json!({
+                "matcher": "Edit|Write|MultiEdit",
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": CHECK_EDIT_HOOK_COMMAND
+                    }
+                ]
+            }));
+        }
+        HookHarness::Codex => {
+            let hooks_obj = root_obj
+                .entry("hooks")
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .ok_or_else(|| format!("Expected 'hooks' object in {}", target_path.display()))?;
+            let entries = hooks_obj
+                .entry("PostToolUse")
+                .or_insert_with(|| json!([]))
+                .as_array_mut()
+                .ok_or_else(|| {
+                    format!("Expected 'hooks.PostToolUse' array in {}", target_path.display())
+                })?;
+            entries.retain(|entry| !is_ket_check_edit_hook_entry(entry));
+            entries.push(json!({
+                "matcher": "apply_patch|edit_file|write_file|Edit|Write",
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": CHECK_EDIT_HOOK_COMMAND
+                    }
+                ]
+            }));
+        }
+        HookHarness::Cursor => {
+            root_obj.entry("version").or_insert_with(|| json!(1));
+            let hooks_obj = root_obj
+                .entry("hooks")
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .ok_or_else(|| format!("Expected 'hooks' object in {}", target_path.display()))?;
+            let entries = hooks_obj
+                .entry("afterFileEdit")
+                .or_insert_with(|| json!([]))
+                .as_array_mut()
+                .ok_or_else(|| {
+                    format!(
+                        "Expected 'hooks.afterFileEdit' array in {}",
+                        target_path.display()
+                    )
+                })?;
+            entries.retain(|entry| !is_ket_check_edit_hook_entry(entry));
+            entries.push(json!({
+                "command": CHECK_EDIT_HOOK_COMMAND
+            }));
+        }
+    }
+
+    let mut encoded =
+        serde_json::to_string_pretty(&Value::Object(root_obj)).map_err(|e| e.to_string())?;
+    encoded.push('\n');
+    write_atomic(&target_path, encoded.as_bytes())?;
+    ensure_git_local_exclude(lens_dir, &[".ket-lens/", rel])?;
+    Ok(target_path)
+}
+
+fn init_hooks(args: &InitHooksArgs) -> Result<(), String> {
+    let target_dir = if let Some(ref dir) = args.dir {
+        absolutize(dir)?
+    } else if let Some(lens) = daily::discover_lens_cwd()? {
+        lens.lens_root
+    } else {
+        env::current_dir().map_err(|e| e.to_string())?
+    };
+    let written = install_harness_hook(&target_dir, args.harness)?;
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "harness": args.harness.as_str(),
+                "dir": target_dir,
+                "hookFile": written,
+                "command": CHECK_EDIT_HOOK_COMMAND,
+            }))
+            .map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "Initialized {} hook config at {} (command: `{}`)",
+            args.harness.as_str(),
+            written.display(),
+            CHECK_EDIT_HOOK_COMMAND
+        );
+    }
+    Ok(())
+}
+
 pub(super) fn run(cmd: LensCommand) -> Result<(), String> {
     match *cmd.action {
         LensAction::Spawn(args) => spawn(*args),
         LensAction::List(args) => list(&args),
         LensAction::Close(args) => close(&args),
+        LensAction::CheckEdit(args) => check_edit(&args),
+        LensAction::InitHooks(args) => init_hooks(&args),
     }
 }

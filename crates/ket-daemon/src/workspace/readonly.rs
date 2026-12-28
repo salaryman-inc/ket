@@ -11,11 +11,14 @@ use super::{
     identity, read_optional_bytes, KetWorkspaceServer, PersistedKetConfig, WorkspaceState,
 };
 use crate::object_store::ContentObjectStore;
-use ket_core::{CausalConflict, KetRepo, SemanticGraph, SuperpositionNode};
+use ket_core::{CausalConflict, FrontierId, KetRepo, PatchId, SemanticGraph, SuperpositionNode};
 use ket_crypto::persistence::parse_json_lines_slice;
 use ket_crypto::{schema, LogEntry};
-use ket_lang::{create_default_language_registry, replay_frontier_batch_on_repo};
-use std::collections::BTreeSet;
+use ket_lang::{
+    create_default_language_registry, replay_frontier_batch_on_graph,
+    replay_frontier_batch_on_repo, LanguageRegistry,
+};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -97,8 +100,12 @@ impl WorkspaceDirFingerprint {
 pub struct ReadOnlyWorkspaceSnapshot {
     pub source_dir: PathBuf,
     pub frontier: String,
+    pub frontier_index: usize,
     pub merkle_root: String,
     pub graph: SemanticGraph,
+    pub genesis_graph: SemanticGraph,
+    pub frontier_tips: BTreeMap<FrontierId, Vec<PatchId>>,
+    pub frontier_snapshots: BTreeMap<FrontierId, SemanticGraph>,
     pub pending_patch_count: usize,
     pub active_superpositions: Vec<SuperpositionNode>,
     pub active_causal_conflicts: Vec<CausalConflict>,
@@ -109,7 +116,83 @@ pub struct ReadOnlyWorkspaceSnapshot {
     pub fingerprint: WorkspaceDirFingerprint,
 }
 
+/// Replay a historical frontier graph strictly read-only from `genesis_graph` and `log_entries`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn replay_frontier_graph_readonly(
+    registry: &LanguageRegistry,
+    genesis_graph: &SemanticGraph,
+    store_root: &Path,
+    log_entries: &[LogEntry],
+    excised_patch_ids: &BTreeSet<String>,
+    frontier_tips: &BTreeMap<FrontierId, Vec<PatchId>>,
+    max_frontier_index: usize,
+    frontier: &str,
+) -> Result<Option<SemanticGraph>, String> {
+    let Some(target_idx) = frontier
+        .strip_prefix('F')
+        .and_then(|s| s.parse::<usize>().ok())
+    else {
+        return Ok(None);
+    };
+    if target_idx > max_frontier_index {
+        return Ok(None);
+    }
+    if target_idx == 0 {
+        return Ok(Some(genesis_graph.clone().with_store_root(store_root)));
+    }
+    let mut patches = log_entries
+        .iter()
+        .map(|entry| &entry.patch)
+        .filter(|patch| !excised_patch_ids.contains(&patch.id))
+        .peekable();
+    let mut graph = genesis_graph.clone().with_store_root(store_root);
+    for step in 1..=target_idx {
+        let Some(first) = patches.peek() else {
+            return Ok(None);
+        };
+        let next = format!("F{step}");
+        let mut tips = frontier_tips.get(&next).cloned().unwrap_or_default();
+        if tips.is_empty() {
+            tips.push(first.id.clone());
+        }
+        let mut batch = Vec::with_capacity(tips.len());
+        for id in &tips {
+            let Some(patch) = patches.next().filter(|patch| &patch.id == id) else {
+                return Ok(None);
+            };
+            batch.push(patch.clone());
+        }
+        let (next_graph, _) = replay_frontier_batch_on_graph(registry, &graph, &batch)?;
+        graph = next_graph.with_store_root(store_root);
+    }
+    Ok(Some(graph))
+}
+
 impl ReadOnlyWorkspaceSnapshot {
+    /// Resolve `frontier`'s [`SemanticGraph`] read-only from cached snapshots or by replaying
+    /// `genesis_graph` + `log_entries` without acquiring `.ket/lock` or mutating `.ket/`.
+    pub fn load_frontier_graph(
+        &self,
+        registry: &LanguageRegistry,
+        frontier: &str,
+    ) -> Result<Option<SemanticGraph>, String> {
+        if let Some(graph) = self.frontier_snapshots.get(frontier) {
+            return Ok(Some(graph.clone()));
+        }
+        if frontier == self.frontier {
+            return Ok(Some(self.graph.clone()));
+        }
+        replay_frontier_graph_readonly(
+            registry,
+            &self.genesis_graph,
+            &self.source_dir,
+            &self.log_entries,
+            &self.excised_patch_ids,
+            &self.frontier_tips,
+            self.frontier_index,
+            frontier,
+        )
+    }
     /// Load a consistent read-only snapshot of `root`, retrying briefly if concurrent
     /// writers rotate `.ket/` files mid-read.
     pub fn load(root: &Path) -> Result<Self, String> {
@@ -183,11 +266,15 @@ impl ReadOnlyWorkspaceSnapshot {
             object_store
                 .hydrate_graph(&genesis_cp)?
                 .with_project_root(&source_dir)
+                .with_store_root(&source_dir)
         } else {
-            registry.ingest_polyglot_repo(&source_dir)?.graph
+            registry
+                .ingest_polyglot_repo(&source_dir)?
+                .graph
+                .with_store_root(&source_dir)
         };
 
-        let mut repo = KetRepo::new(genesis_graph, vec![]);
+        let mut repo = KetRepo::new(genesis_graph.clone(), vec![]);
         let mut excised_patch_ids = BTreeSet::new();
         if let Some(st) = parsed_state {
             excised_patch_ids = st.env.excised_patch_ids;
@@ -211,7 +298,9 @@ impl ReadOnlyWorkspaceSnapshot {
                     KetWorkspaceServer::prefix_hash_from_tip(tip, &excised_patch_ids);
                 if cp.history_hash.as_deref() == Some(expected_history_hash.as_str()) {
                     if let Ok(hydrated) = object_store.hydrate_graph(&cp) {
-                        repo.graph = hydrated.with_project_root(&source_dir);
+                        repo.graph = hydrated
+                            .with_project_root(&source_dir)
+                            .with_store_root(&source_dir);
                         repo.frontier_index = cp.frontier_index;
                         repo.record_current_snapshot();
                         replayed_from = cp.log_entry_count;
@@ -244,14 +333,19 @@ impl ReadOnlyWorkspaceSnapshot {
         }
 
         let frontier = repo.frontier_id();
+        let frontier_index = repo.frontier_index;
         let merkle_root = repo.graph.merkle_root_hex();
         let pending_patch_count = repo.pending_patches.len();
 
         Ok(Self {
             source_dir,
             frontier,
+            frontier_index,
             merkle_root,
             graph: repo.graph,
+            genesis_graph,
+            frontier_tips: repo.frontier_tips,
+            frontier_snapshots: repo.frontier_snapshots,
             pending_patch_count,
             active_superpositions: repo.active_superpositions,
             active_causal_conflicts: repo.active_causal_conflicts,

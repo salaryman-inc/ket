@@ -14,6 +14,7 @@ pub(crate) use read::{
     reject_read, render_safe_node_code, NodeReadAccess, ReadContextData, ReadTracking,
     WitnessSummary,
 };
+pub(crate) use readonly::replay_frontier_graph_readonly;
 pub use readonly::{FileMetadataStamp, ReadOnlyWorkspaceSnapshot, WorkspaceDirFingerprint};
 pub use secrets::{
     DecryptedGraphView, GrantScopeReport, RevokeScopeReport, ScopeAuditEntry, SecretAuditReport,
@@ -8832,15 +8833,20 @@ pub(crate) mod identity;
 pub use identity::InitKeyMode;
 mod lens;
 pub use lens::{
-    dry_check_human_lens, human_lens_status, hydrate_lens_asset, hydrate_lens_cone,
+    check_lens_edit_offline, compute_node_provenance, dry_check_human_lens,
+    evaluate_lens_check_edit, human_lens_status, hydrate_lens_asset, hydrate_lens_cone,
     land_human_lens, land_human_lens_detailed, land_human_lens_with_daemon,
-    land_human_lens_with_options, load_lens_registry, open_agent_lens, open_human_lens,
-    open_human_lens_with_mode, open_lens_for_actor, refresh_lens_after_resolve, register_lens,
-    sync_human_lens, sync_human_lens_with_mode, unregister_lens, validate_external_key_path,
-    CausalConflictDetail, LensBinding, LensCheckReport, LensLandOptions, LensLandReport,
-    LensLandStatus, LensMaterializationMode, LensPatchOutcome, LensRegistry, LensRegistryEntry,
-    LocalLensManifest, PreservedBase, StructuralConflictDetail, SuperpositionDetail,
-    SuperpositionVariantSummary, VerificationFailureDetail,
+    land_human_lens_with_options, load_lens_conflicts_sidecar, load_lens_registry,
+    open_agent_lens, open_human_lens, open_human_lens_with_mode, open_lens_for_actor,
+    refresh_lens_after_resolve, refresh_lens_conflicts_sidecar, register_lens, sync_human_lens,
+    sync_human_lens_with_mode, unregister_lens, update_lens_conflicts_sidecar,
+    validate_external_key_path, CausalConflictDetail, ConcurrentChangeKind,
+    ConcurrentModificationWarning, ContractDriftWarning, LensBinding, LensCheckEditReport,
+    LensCheckEditRequest, LensCheckReport, LensConflictsSidecar, LensFileConflicts,
+    LensLandOptions, LensLandReport, LensLandStatus, LensMaterializationMode, LensPatchOutcome,
+    LensRegistry, LensRegistryEntry, LocalLensManifest, NodeChangeProvenance, PreservedBase,
+    StructuralConflictDetail, SuperpositionDetail, SuperpositionVariantSummary,
+    VerificationFailureDetail, LENS_CONFLICTS_SCHEMA_VERSION,
 };
 
 pub fn init_ket_workspace(

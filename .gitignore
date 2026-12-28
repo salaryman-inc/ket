@@ -11,6 +11,11 @@ spec/.lake/
 .ket-*/
 .tmp-*/
 
+# Local agent harness hook configs
+.claude/settings.local.json
+.cursor/hooks.json
+.codex/hooks.json
+
 # Logs & OS clutter
 *.log
 .DS_Store
