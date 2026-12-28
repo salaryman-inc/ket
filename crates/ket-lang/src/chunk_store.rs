@@ -11,7 +11,7 @@ use crate::storage_codec::{
     FASTCDC_AVG_SIZE, FASTCDC_MAX_SIZE, FASTCDC_MIN_SIZE,
 };
 use ket_core::BlobRef;
-use sha2::{Digest, Sha512};
+use sha2::{Digest, Sha256, Sha512};
 use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
@@ -466,6 +466,35 @@ impl ChunkStore {
         tmp.persist(dest)
             .map_err(|e| format!("{}: {}", dest.display(), e.error))?;
         Ok(written)
+    }
+
+    /// Compute the exact `SHA-256` hex digest and byte length of `blob_ref` by streaming chunks
+    /// from the store without buffering the entire binary in RAM, while enforcing fail-closed
+    /// `SHA-512` verification.
+    pub fn compute_blob_sha256_streaming(
+        &self,
+        blob_ref: &BlobRef,
+        registry: &StorageCodecRegistry,
+    ) -> Result<(String, u64), String> {
+        struct Sha256Sink(Sha256);
+        impl Write for Sha256Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.update(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut sink = Sha256Sink(Sha256::new());
+        let streamed_len = self.stream_blob_to_writer(blob_ref, &mut sink, registry)?;
+        if streamed_len != blob_ref.byte_len {
+            return Err(format!(
+                "Streamed blob {} length mismatch: expected {}, got {streamed_len}",
+                blob_ref.sha512, blob_ref.byte_len
+            ));
+        }
+        Ok((hex::encode(sink.0.finalize()), streamed_len))
     }
 
     /// Collect all manifests (ordered parent-before-child) and unique chunk `SHA-512`s required

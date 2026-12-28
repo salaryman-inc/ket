@@ -1963,6 +1963,18 @@ impl TenantManager {
                         .ok_or_else(|| {
                             TenantError::BadRequest(format!("inconsistent frontier {fid}"))
                         })?;
+                    if let Err(violations) =
+                        ket_core::validate_patch_info_flow(&working_graph, &entry.patch, None)
+                    {
+                        let err = ket_core::format_info_flow_violations(&violations);
+                        self.record_security_denial(
+                            "information_flow_violation",
+                            &entry.patch.author,
+                            &err,
+                            Some(ns),
+                        );
+                        return Err(TenantError::Forbidden(err));
+                    }
                     if let Err(err) = authorize_hosted_synced_patch(
                         &repo,
                         &repo_policy,
@@ -2255,6 +2267,20 @@ impl TenantManager {
                             TenantError::BadRequest(format!("inconsistent frontier {fid}"))
                         })?;
                     if entry_idx >= prev_audit_len {
+                        if let Err(violations) = ket_core::validate_patch_info_flow(
+                            &replay_repo.graph,
+                            &entry.patch,
+                            None,
+                        ) {
+                            let err = ket_core::format_info_flow_violations(&violations);
+                            self.record_security_denial(
+                                "information_flow_violation",
+                                &entry.patch.author,
+                                &err,
+                                Some(ns),
+                            );
+                            return Err(TenantError::Forbidden(err));
+                        }
                         if let Err(err) = authorize_hosted_synced_patch(
                             &repo,
                             &repo_policy,
@@ -2398,6 +2424,15 @@ impl TenantManager {
                 new_audit_entries: new_index_rows,
             })
             .map_err(map_storage_error)?;
+
+        for node in new_tip_graph.nodes.values() {
+            if ket_core::node_confidentiality_level(node).is_restricted_target() {
+                self.telemetry.register_opaque_identifier(&node.id);
+                if let Some(ref fp) = node.file_path {
+                    self.telemetry.register_opaque_identifier(fp);
+                }
+            }
+        }
 
         let mut touched_modules = BTreeSet::new();
         let mut touched_secret_scopes = BTreeSet::new();

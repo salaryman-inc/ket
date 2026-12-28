@@ -1,18 +1,51 @@
-//! Bidirectional Git bridge. A cursor stores the Git-only graph, independent of local edits.
+//! Bidirectional Git bridge with fail-closed public-surface export boundary, pre-commit
+//! redaction/leak gate, and configurable `BlobRef` size policies.
+
 mod reconcile;
 pub(crate) use reconcile::align;
 mod transport;
 
 use crate::KetWorkspaceServer;
-use ket_core::{GraphOp, SemanticGraph};
+use ket_core::{
+    hash_contract, is_restricted_export_path, node_confidentiality_level, BodyOnlyExportPolicy,
+    ConfidentialityLevel, GitBlobManifest, GitBlobManifestEntry, GitExportPolicy, GraphOp,
+    NodeKind, OversizedBlobMode, RedactionRegistry, SecretEnvelopeAad, SemanticGraph,
+    PRIVATE_LENS_DIR_PREFIX, PRIVATE_LENS_MODULE_PREFIX, SECRET_ENVELOPE_ALGORITHM,
+};
+use ket_crypto::{
+    decrypt_body_only_node, decrypt_opaque_node, decrypt_secret_value, ActorEncryptionKeyPair,
+};
+use ket_lang::StorageCodecRegistry;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha384};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use transport::Git;
+use transport::{Git, GitBlobContent};
 
 type Result<T> = std::result::Result<T, String>;
+
+/// Deterministic filename written when `OversizedBlobMode::SkipWithManifest` omits oversized blobs.
+pub const GIT_BLOB_MANIFEST_FILE: &str = ".ket-blob-manifest.json";
+
+/// Runtime options controlling `git-export` and `git-sync` public-surface policy and leak checks.
+#[derive(Debug, Clone, Default)]
+pub struct GitExportOptions {
+    pub policy: GitExportPolicy,
+    pub extra_redaction: Option<RedactionRegistry>,
+    pub local_encryption_key: Option<ActorEncryptionKeyPair>,
+}
+
+impl GitExportOptions {
+    /// Construct export options initialized from a [`GitExportPolicy`].
+    pub const fn from_policy(policy: GitExportPolicy) -> Self {
+        Self {
+            policy,
+            extra_redaction: None,
+            local_encryption_key: None,
+        }
+    }
+}
 
 fn io(e: impl std::fmt::Display) -> String {
     e.to_string()
@@ -97,18 +130,79 @@ fn verify(ws: &KetWorkspaceServer) -> Result<()> {
     Ok(())
 }
 
-fn project(ws: &KetWorkspaceServer, graph: &SemanticGraph) -> Result<BTreeMap<String, Vec<u8>>> {
+fn build_public_surface_graph(
+    graph: &SemanticGraph,
+    policy: &GitExportPolicy,
+) -> (SemanticGraph, Vec<(String, ket_core::BlobRef)>) {
+    let mut public_nodes = Vec::new();
+    let mut blob_assets = Vec::new();
+
+    for node in graph.nodes.values() {
+        let level = node_confidentiality_level(node);
+        if level.is_restricted_target() {
+            continue;
+        }
+        if node.kind.is_secret() {
+            continue;
+        }
+        if level == ConfidentialityLevel::BodyOnly
+            && policy.body_only_policy == BodyOnlyExportPolicy::Omit
+        {
+            continue;
+        }
+        if let Some(ref fp) = node.file_path {
+            if is_restricted_export_path(fp) {
+                continue;
+            }
+        }
+        if node.kind == NodeKind::Asset {
+            let rel = node.file_path.as_deref().unwrap_or(&node.name);
+            if is_restricted_export_path(rel) {
+                continue;
+            }
+            if let Some(ref blob_ref) = node.blob_ref {
+                blob_assets.push((rel.to_string(), blob_ref.clone()));
+                continue;
+            }
+        }
+        public_nodes.push(node.clone());
+    }
+
+    blob_assets.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut filtered = SemanticGraph::new(public_nodes);
+    if let Some(root) = graph.project_root() {
+        filtered = filtered.with_project_root(root);
+    }
+    if let Some(store) = graph.store_root() {
+        filtered = filtered.with_store_root(store);
+    }
+    (filtered, blob_assets)
+}
+
+fn format_git_lfs_v1_pointer(sha256_hex: &str, byte_len: u64) -> String {
+    format!("version https://git-lfs.github.com/spec/v1\noid sha256:{sha256_hex}\nsize {byte_len}\n")
+}
+
+fn project_public_surface(
+    ws: &KetWorkspaceServer,
+    graph: &SemanticGraph,
+    policy: &GitExportPolicy,
+    enforce_blob_policy: bool,
+) -> Result<BTreeMap<String, GitBlobContent>> {
     let graph = graph.clone().with_store_root(&ws.store_root);
+    let (public_graph, blob_assets) = build_public_surface_graph(&graph, policy);
     let dir = tempfile::tempdir().map_err(io)?;
     let mut files = BTreeMap::new();
-    for node in graph.nodes.values() {
+
+    for node in public_graph.nodes.values() {
         if let Some(path) = &node.file_path {
             check_path(path)?;
         } else {
             check_path(&node.module)?;
         }
     }
-    for file in ws.registry.export_polyglot_graph(&graph, dir.path())? {
+
+    for file in ws.registry.export_polyglot_graph(&public_graph, dir.path())? {
         let path = Path::new(&file);
         let rel = path
             .strip_prefix(dir.path())
@@ -117,9 +211,345 @@ fn project(ws: &KetWorkspaceServer, graph: &SemanticGraph) -> Result<BTreeMap<St
             .ok_or("invalid projection path")?
             .replace('\\', "/");
         check_path(&rel)?;
-        files.insert(rel, fs::read(path).map_err(io)?);
+        if is_restricted_export_path(&rel) {
+            continue;
+        }
+        files.insert(rel, GitBlobContent::Bytes(fs::read(path).map_err(io)?));
     }
+
+    if let Some(redacted_env) = ket_lang::render_redacted_env_projection(&graph) {
+        files.insert(
+            ".env.example".to_string(),
+            GitBlobContent::Bytes(redacted_env.into_bytes()),
+        );
+    }
+
+    let chunk_store = ws.object_store.chunk_store();
+    let codecs = StorageCodecRegistry::default();
+    let mut skipped_entries = Vec::new();
+
+    for (rel, blob_ref) in blob_assets {
+        check_path(&rel)?;
+        blob_ref.validate()?;
+        if !enforce_blob_policy || blob_ref.byte_len <= policy.blob_policy.max_blob_bytes {
+            if enforce_blob_policy {
+                let manifest_hash = blob_ref.chunk_manifest.as_deref().ok_or_else(|| {
+                    format!(
+                        "BlobRef asset '{rel}' ({}) missing chunk_manifest",
+                        blob_ref.sha512
+                    )
+                })?;
+                let manifest = chunk_store.get_manifest_verified(manifest_hash)?;
+                manifest.verify_matches_blob_ref(manifest_hash, &blob_ref)?;
+            }
+            files.insert(rel, GitBlobContent::StreamBlob(blob_ref));
+        } else {
+            match policy.blob_policy.oversized_mode {
+                OversizedBlobMode::FailClosed => {
+                    return Err(format!(
+                        "Git export rejected (fail-closed): BlobRef asset '{rel}' size {} bytes exceeds max_blob_bytes threshold of {} bytes",
+                        blob_ref.byte_len, policy.blob_policy.max_blob_bytes
+                    ));
+                }
+                OversizedBlobMode::SkipWithManifest => {
+                    skipped_entries.push(GitBlobManifestEntry {
+                        path: rel,
+                        sha512: blob_ref.sha512,
+                        byte_len: blob_ref.byte_len,
+                        media_type: blob_ref.media_type,
+                        codec_id: blob_ref.codec_id,
+                    });
+                }
+                OversizedBlobMode::GitLfsPointer => {
+                    let (sha256_hex, streamed_len) =
+                        chunk_store.compute_blob_sha256_streaming(&blob_ref, &codecs)?;
+                    let pointer = format_git_lfs_v1_pointer(&sha256_hex, streamed_len);
+                    files.insert(rel, GitBlobContent::Bytes(pointer.into_bytes()));
+                }
+            }
+        }
+    }
+
+    if !skipped_entries.is_empty() {
+        skipped_entries.sort_by(|a, b| a.path.cmp(&b.path));
+        let manifest = GitBlobManifest {
+            version: 1,
+            max_blob_bytes: policy.blob_policy.max_blob_bytes,
+            entries: skipped_entries,
+        };
+        let mut encoded = serde_json::to_string_pretty(&manifest)
+            .map_err(|e| format!("Serialize {GIT_BLOB_MANIFEST_FILE}: {e}"))?;
+        encoded.push('\n');
+        files.insert(
+            GIT_BLOB_MANIFEST_FILE.to_string(),
+            GitBlobContent::Bytes(encoded.into_bytes()),
+        );
+    }
+
     Ok(files)
+}
+
+#[derive(Default)]
+struct LeakGateContext {
+    redaction: RedactionRegistry,
+    opaque_paths: BTreeSet<String>,
+    opaque_tokens: BTreeSet<String>,
+    raw_body_only_snippets: Vec<String>,
+    envelope_markers: BTreeSet<String>,
+}
+
+const fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn contains_token_boundary(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    let bytes = haystack.as_bytes();
+    for (idx, _) in haystack.match_indices(needle) {
+        let left_ok = idx == 0 || !is_ident_byte(bytes[idx - 1]);
+        let right_idx = idx + needle.len();
+        let right_ok = right_idx == bytes.len() || !is_ident_byte(bytes[right_idx]);
+        if left_ok && right_ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn build_leak_gate_context(
+    ws: &KetWorkspaceServer,
+    graph: &SemanticGraph,
+    options: &GitExportOptions,
+) -> LeakGateContext {
+    let mut ctx = LeakGateContext::default();
+    ctx.redaction.merge(&ws.redaction_snapshot());
+    if let Some(ref extra) = options.extra_redaction {
+        ctx.redaction.merge(extra);
+    }
+    ctx.redaction.register_graph_opaque_nodes(graph);
+
+    for ident in ctx.redaction.opaque_identifiers().clone() {
+        if ident.contains('/') || ident.contains('.') {
+            ctx.opaque_paths.insert(ident);
+        } else if ident.len() >= 3 {
+            ctx.opaque_tokens.insert(ident);
+        }
+    }
+
+    for node in graph.nodes.values() {
+        let level = node_confidentiality_level(node);
+        if level.is_restricted_target() {
+            ctx.opaque_tokens.insert(node.id.clone());
+            if let Some(ref fp) = node.file_path {
+                ctx.opaque_paths.insert(fp.clone());
+            }
+        }
+        if let Some(ref conf) = node.confidentiality {
+            if conf.envelope.ciphertext_b64.len() >= 16 {
+                ctx.envelope_markers
+                    .insert(conf.envelope.ciphertext_b64.clone());
+            }
+            if conf.envelope.envelope_sha512.len() >= 32 {
+                ctx.envelope_markers
+                    .insert(conf.envelope.envelope_sha512.clone());
+            }
+        }
+        if let Some(ref meta) = node.secret_metadata {
+            for env in meta.encrypted_values.values() {
+                if env.ciphertext_b64.len() >= 16 {
+                    ctx.envelope_markers.insert(env.ciphertext_b64.clone());
+                }
+            }
+        }
+    }
+
+    let enc_kp = options
+        .local_encryption_key
+        .clone()
+        .or_else(|| ws.local_encryption_key().ok());
+    if let Some(ref kp) = enc_kp {
+        if let Ok(Some(manifest)) = ws.load_verified_keyring() {
+            let workspace_id = ws.workspace_id();
+            for node in graph.nodes.values() {
+                if node.kind.is_secret() {
+                    if let Some(ref meta) = node.secret_metadata {
+                        for env in meta.encrypted_values.values() {
+                            if let Ok(dek) = manifest.unwrap_dek(&env.scope_id, env.dek_epoch, kp) {
+                                let author_pk = ws.keys.get(&env.author);
+                                let aad = SecretEnvelopeAad {
+                                    workspace_id: workspace_id.clone(),
+                                    node_id: node.id.clone(),
+                                    scope_id: env.scope_id.clone(),
+                                    dek_epoch: env.dek_epoch,
+                                    contract_hash: hash_contract(&node.contract),
+                                    author: env.author.clone(),
+                                };
+                                if let Ok(plain) = decrypt_secret_value(&dek, env, &aad, author_pk) {
+                                    let is_sensitive = meta.value_kind
+                                        == ket_core::SecretValueKind::Secret
+                                        || (!meta.client_exposed
+                                            && meta.default_value.as_deref()
+                                                != std::str::from_utf8(&plain).ok());
+                                    if is_sensitive {
+                                        ctx.redaction.register_secret_bytes(&plain);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(ref conf) = node.confidentiality {
+                    if let Ok(dek) =
+                        manifest.unwrap_dek(&conf.scope_id, conf.envelope.dek_epoch, kp)
+                    {
+                        let author_pk = ws.keys.get(&conf.envelope.author);
+                        match conf.mode {
+                            ket_core::ConfidentialityMode::OpaqueScope => {
+                                if let Ok(plain) =
+                                    decrypt_opaque_node(node, &dek, &workspace_id, author_pk)
+                                {
+                                    ctx.opaque_tokens.insert(plain.id.clone());
+                                    if plain.name.len() >= 3 {
+                                        ctx.opaque_tokens.insert(plain.name.clone());
+                                    }
+                                    if plain.module.len() >= 3 {
+                                        ctx.opaque_tokens.insert(plain.module.clone());
+                                    }
+                                    if let Some(ref fp) = plain.file_path {
+                                        ctx.opaque_paths.insert(fp.clone());
+                                    }
+                                    let trimmed = plain.body.trim();
+                                    if trimmed.len() >= 12 {
+                                        ctx.raw_body_only_snippets.push(trimmed.to_string());
+                                    }
+                                }
+                            }
+                            ket_core::ConfidentialityMode::BodyOnly => {
+                                if let Ok(plain) =
+                                    decrypt_body_only_node(node, &dek, &workspace_id, author_pk)
+                                {
+                                    let trimmed = plain.body.trim();
+                                    if trimmed.len() >= 12 {
+                                        ctx.raw_body_only_snippets.push(trimmed.to_string());
+                                    }
+                                }
+                            }
+                            ket_core::ConfidentialityMode::Public => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    ctx
+}
+
+fn run_pre_commit_leak_gate(
+    ws: &KetWorkspaceServer,
+    graph: &SemanticGraph,
+    files: &BTreeMap<String, GitBlobContent>,
+    options: &GitExportOptions,
+) -> Result<()> {
+    let ctx = build_leak_gate_context(ws, graph, options);
+    let secret_needles = ctx.redaction.expanded_secret_needles();
+
+    for (path, content) in files {
+        if is_restricted_export_path(path) {
+            return Err(format!(
+                "Pre-commit redaction gate blocked Git export (fail-closed): restricted path '{path}' cannot be exported"
+            ));
+        }
+        for op_path in &ctx.opaque_paths {
+            if !op_path.is_empty() && path.contains(op_path.as_str()) {
+                return Err(
+                    "Pre-commit redaction gate blocked Git export (fail-closed): exported file path leaks an OpaqueScope/PrivateLens path (<REDACTED:opaque_scope>)"
+                        .to_string(),
+                );
+            }
+        }
+        for tok in &ctx.opaque_tokens {
+            if contains_token_boundary(path, tok) {
+                return Err(
+                    "Pre-commit redaction gate blocked Git export (fail-closed): exported file path leaks an OpaqueScope/PrivateLens identifier (<REDACTED:opaque_scope>)"
+                        .to_string(),
+                );
+            }
+        }
+
+        let GitBlobContent::Bytes(bytes) = content else {
+            continue;
+        };
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            continue;
+        };
+
+        let findings = ket_lang::scan_text_for_plaintext_secrets(path, text);
+        if let Some(first) = findings.first() {
+            return Err(format!(
+                "Pre-commit redaction gate blocked Git export (fail-closed): {}",
+                first.message
+            ));
+        }
+
+        for needle in &secret_needles {
+            if !needle.is_empty() && text.contains(needle.as_str()) {
+                return Err(format!(
+                    "Pre-commit redaction gate blocked Git export (fail-closed): exported file '{path}' contains a decrypted secret value (<REDACTED:secret>)"
+                ));
+            }
+        }
+
+        for op_path in &ctx.opaque_paths {
+            if !op_path.is_empty() && text.contains(op_path.as_str()) {
+                return Err(format!(
+                    "Pre-commit redaction gate blocked Git export (fail-closed): exported file '{path}' leaks an OpaqueScope/PrivateLens path (<REDACTED:opaque_scope>)"
+                ));
+            }
+        }
+
+        for tok in &ctx.opaque_tokens {
+            if contains_token_boundary(text, tok) {
+                return Err(format!(
+                    "Pre-commit redaction gate blocked Git export (fail-closed): exported file '{path}' leaks an OpaqueScope/PrivateLens identifier (<REDACTED:opaque_scope>)"
+                ));
+            }
+        }
+
+        for snippet in &ctx.raw_body_only_snippets {
+            if text.contains(snippet.as_str()) {
+                return Err(format!(
+                    "Pre-commit redaction gate blocked Git export (fail-closed): exported file '{path}' contains a decrypted confidential BodyOnly/OpaqueScope body"
+                ));
+            }
+        }
+
+        for marker in &ctx.envelope_markers {
+            if text.contains(marker.as_str()) {
+                return Err(format!(
+                    "Pre-commit redaction gate blocked Git export (fail-closed): exported file '{path}' contains raw encrypted envelope ciphertext"
+                ));
+            }
+        }
+
+        for forbidden_marker in [
+            SECRET_ENVELOPE_ALGORITHM,
+            "\"mode\":\"body_only\"",
+            "\"mode\":\"opaque_scope\"",
+            PRIVATE_LENS_MODULE_PREFIX,
+            PRIVATE_LENS_DIR_PREFIX,
+        ] {
+            if text.contains(forbidden_marker) {
+                return Err(format!(
+                    "Pre-commit redaction gate blocked Git export (fail-closed): exported file '{path}' contains restricted confidentiality/private-lens marker"
+                ));
+            }
+        }
+    }
+
+    Ok(())
 }
 
 fn provenance(ws: &KetWorkspaceServer) -> String {
@@ -140,10 +570,26 @@ fn save_export(ws: &KetWorkspaceServer, git: &Git<'_>, sha: &str) -> Result<()> 
     .save(ws, git.0)
 }
 
-/// Preserve the original export API and populate the checkout by fast-forward only.
+/// Export the verified public-surface Frontier to a Git commit using the workspace's configured
+/// [`GitExportPolicy`], failing closed on any secret, confidential-body, opaque-scope,
+/// private-lens, or oversized-`BlobRef` violation before staging or creating any commit.
 pub(crate) fn export(ws: &KetWorkspaceServer, dir: &Path) -> Result<(String, usize, bool)> {
+    let options = GitExportOptions::from_policy(ws.git_export_policy.clone());
+    export_with_options(ws, dir, &options)
+}
+
+/// Export the verified public-surface Frontier to a Git commit with explicit [`GitExportOptions`].
+pub fn export_with_options(
+    ws: &KetWorkspaceServer,
+    dir: &Path,
+    options: &GitExportOptions,
+) -> Result<(String, usize, bool)> {
     let _lock = ws.lock_snapshot()?;
     verify(ws)?;
+
+    let files = project_public_surface(ws, &ws.repo.graph, &options.policy, true)?;
+    run_pre_commit_leak_gate(ws, &ws.repo.graph, &files, options)?;
+
     fs::create_dir_all(dir).map_err(io)?;
     let git = Git(dir);
     if !dir.join(".git").exists() {
@@ -164,18 +610,24 @@ pub(crate) fn export(ws: &KetWorkspaceServer, dir: &Path) -> Result<(String, usi
         }
         modes = git.checkout(sha)?.modes;
     }
-    let files = project(ws, &ws.repo.graph)?;
+
     let count = files.len();
     let mut changes: BTreeMap<_, _> = files
         .into_iter()
         .map(|(path, data)| (path, Some(data)))
         .collect();
     if !cursor.sha.is_empty() {
-        for path in project(ws, &cursor.graph)?.into_keys() {
+        for path in project_public_surface(ws, &cursor.graph, &options.policy, false)?.into_keys() {
             changes.entry(path).or_insert(None);
         }
     }
-    let sha = git.commit(parent.as_deref(), &modes, &changes, &provenance(ws))?;
+    let sha = git.commit(
+        parent.as_deref(),
+        &modes,
+        &changes,
+        Some(ws.object_store.chunk_store()),
+        &provenance(ws),
+    )?;
     if parent.as_ref() != Some(&sha) {
         git.run(&["merge", "--ff-only", &sha])?;
     }
@@ -319,16 +771,30 @@ pub fn import(
     Ok(reconcile_commit(ws, &git, tip)?.sha)
 }
 
-/// Fetch, reconcile, verify, then push a direct descendant of the fetched tip.
+/// Fetch, reconcile, verify, and push a public-surface direct descendant of the fetched tip.
 /// A racing remote update fails the push, leaving the import cursor safe for retry.
 pub fn sync(ws: &mut KetWorkspaceServer, dir: &Path, remote: &str, branch: &str) -> Result<String> {
+    let options = GitExportOptions::from_policy(ws.git_export_policy.clone());
+    sync_with_options(ws, dir, remote, branch, &options)
+}
+
+/// Fetch, reconcile, verify, and push a public-surface direct descendant with explicit [`GitExportOptions`].
+pub fn sync_with_options(
+    ws: &mut KetWorkspaceServer,
+    dir: &Path,
+    remote: &str,
+    branch: &str,
+    options: &GitExportOptions,
+) -> Result<String> {
     let git = Git(dir);
     let _lock = ws.lock_current()?;
     let tip = git.tip(Some(remote), branch)?;
     let base = reconcile_commit(ws, &git, tip)?;
     verify(ws)?;
-    let before = project(ws, &base.graph)?;
-    let mut after = project(ws, &ws.repo.graph)?;
+    let before = project_public_surface(ws, &base.graph, &options.policy, false)?;
+    let mut after = project_public_surface(ws, &ws.repo.graph, &options.policy, true)?;
+    run_pre_commit_leak_gate(ws, &ws.repo.graph, &after, options)?;
+
     let mut changes = BTreeMap::new();
     for (path, data) in before {
         let next = after.remove(&path);
@@ -348,7 +814,13 @@ pub fn sync(ws: &mut KetWorkspaceServer, dir: &Path, remote: &str, branch: &str)
         }
         changes.insert(path, Some(contents));
     }
-    let sha = git.commit(Some(&base.sha), &checkout.modes, &changes, &provenance(ws))?;
+    let sha = git.commit(
+        Some(&base.sha),
+        &checkout.modes,
+        &changes,
+        Some(ws.object_store.chunk_store()),
+        &provenance(ws),
+    )?;
     if sha != base.sha {
         git.run(&["push", "--", remote, &format!("{sha}:refs/heads/{branch}")])?;
         save_export(ws, &git, &sha)?;

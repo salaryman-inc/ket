@@ -189,6 +189,8 @@ pub struct SandboxPolicy {
     pub bypass_verification_cache: bool,
     /// Known decrypted secret byte sequences to scrub from compiler/witness `stdout`/`stderr`.
     pub secret_redaction_values: Vec<Vec<u8>>,
+    /// Known `OpaqueScope` / private-lens identifiers to scrub from compiler/witness diagnostics.
+    pub opaque_redaction_identifiers: Vec<String>,
 }
 
 impl fmt::Debug for SandboxPolicy {
@@ -211,6 +213,10 @@ impl fmt::Debug for SandboxPolicy {
             .field(
                 "secret_redaction_values_count",
                 &self.secret_redaction_values.len(),
+            )
+            .field(
+                "opaque_redaction_identifiers_count",
+                &self.opaque_redaction_identifiers.len(),
             )
             .finish()
     }
@@ -242,6 +248,7 @@ impl SandboxPolicy {
             force_unavailable_for_test: false,
             bypass_verification_cache: false,
             secret_redaction_values: Vec::new(),
+            opaque_redaction_identifiers: Vec::new(),
         }
     }
 
@@ -322,6 +329,37 @@ impl SandboxPolicy {
             }
         }
         self
+    }
+
+    /// Return a copy of this policy with additional `OpaqueScope` / private-lens identifiers to scrub.
+    pub fn with_opaque_redaction_identifiers(
+        mut self,
+        idents: impl IntoIterator<Item = String>,
+    ) -> Self {
+        for id in idents {
+            if !id.trim().is_empty() {
+                self.opaque_redaction_identifiers.push(id);
+                self.bypass_verification_cache = true;
+            }
+        }
+        self
+    }
+
+    /// Returns `true` when this policy has any secret or `OpaqueScope` redaction entries configured.
+    pub const fn has_redactions(&self) -> bool {
+        !self.secret_redaction_values.is_empty() || !self.opaque_redaction_identifiers.is_empty()
+    }
+
+    /// Build a [`ket_core::RedactionRegistry`] from all secret values and opaque identifiers on this policy.
+    pub fn redaction_registry(&self) -> ket_core::RedactionRegistry {
+        let mut reg = ket_core::RedactionRegistry::new();
+        for secret in &self.secret_redaction_values {
+            reg.register_secret_bytes(secret);
+        }
+        for ident in &self.opaque_redaction_identifiers {
+            reg.register_opaque_identifier(ident);
+        }
+        reg
     }
 
     /// Return a copy of this policy with an additional validated read-only path.
@@ -555,18 +593,13 @@ fn run_sandboxed_inner(
             output.telemetry.violations
         );
     }
-    if !policy.secret_redaction_values.is_empty() {
-        output.stdout =
-            crate::secrets::scrub_secrets_from_text(&output.stdout, &policy.secret_redaction_values);
-        output.stderr =
-            crate::secrets::scrub_secrets_from_text(&output.stderr, &policy.secret_redaction_values);
-        output.status_desc = crate::secrets::scrub_secrets_from_text(
-            &output.status_desc,
-            &policy.secret_redaction_values,
-        );
+    if policy.has_redactions() {
+        let reg = policy.redaction_registry();
+        output.stdout = reg.redact_text(&output.stdout);
+        output.stderr = reg.redact_text(&output.stderr);
+        output.status_desc = reg.redact_text(&output.status_desc);
         if let Some(ref mut detail) = output.telemetry.detail {
-            *detail =
-                crate::secrets::scrub_secrets_from_text(detail, &policy.secret_redaction_values);
+            *detail = reg.redact_text(detail);
         }
     }
     Ok(output)

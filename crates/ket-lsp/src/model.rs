@@ -1,6 +1,7 @@
 //! Workspace state model, symbol-to-file mapping, and source range discovery for `ket-lsp`.
 
 use crate::uri::{normalize_path_key, path_to_uri, uri_to_path};
+use ket_core::{node_confidentiality_level, RedactionRegistry};
 use ket_crypto::{
     verify_landing_approval, verify_patch_signature, KeyRegistry, LogEntry, PatchLogStore,
     SignedCrl,
@@ -282,20 +283,20 @@ fn extension_for_language(language: &str) -> &str {
     }
 }
 
-fn parse_provenance(v: &Value) -> Option<ProvenanceRecord> {
+fn parse_provenance(v: &Value, redaction: &RedactionRegistry) -> Option<ProvenanceRecord> {
     if v.is_null() {
         return None;
     }
     Some(ProvenanceRecord {
         patch_id: v["patchId"].as_str()?.to_string(),
         author: v["author"].as_str().unwrap_or("unknown").to_string(),
-        intent: v["intent"].as_str().unwrap_or_default().to_string(),
+        intent: redaction.redact_text(v["intent"].as_str().unwrap_or_default()),
         base_frontier: v["baseFrontier"].as_str().unwrap_or_default().to_string(),
         signature_verified: v["signatureVerified"].as_bool().unwrap_or(false),
     })
 }
 
-fn parse_conflict(v: &Value) -> CausalConflictRecord {
+fn parse_conflict(v: &Value, redaction: &RedactionRegistry) -> CausalConflictRecord {
     let target = v["assumption"]["nodeId"]
         .as_str()
         .or_else(|| v["assumption"]["target"].as_str())
@@ -308,18 +309,16 @@ fn parse_conflict(v: &Value) -> CausalConflictRecord {
     CausalConflictRecord {
         patch_id: v["patchId"].as_str().unwrap_or("unknown").to_string(),
         target_node_id: target,
-        reason: v["reason"]
-            .as_str()
-            .unwrap_or("Causal conflict")
-            .to_string(),
+        reason: redaction.redact_text(v["reason"].as_str().unwrap_or("Causal conflict")),
         caused_by,
-        old_reality: v["oldReality"].as_str().unwrap_or_default().to_string(),
-        new_reality: v["newReality"].as_str().unwrap_or_default().to_string(),
+        old_reality: redaction.redact_text(v["oldReality"].as_str().unwrap_or_default()),
+        new_reality: redaction.redact_text(v["newReality"].as_str().unwrap_or_default()),
     }
 }
 
 impl LspWorkspaceState {
     pub(crate) fn from_ui_state(ui: &Value, daemon_url: Option<String>, sync_state: &str) -> Self {
+        let redaction = RedactionRegistry::new();
         let frontier = ui["frontier"].as_str().unwrap_or("F0").to_string();
         let merkle_root = ui["merkleRoot"].as_str().unwrap_or_default().to_string();
         let source_dir = ui["sourceDir"]
@@ -331,21 +330,31 @@ impl LspWorkspaceState {
         let nodes = ui["nodes"].as_array().map_or_default(|arr| {
             arr.iter()
                 .filter_map(|n| {
+                    let module = n["module"].as_str().unwrap_or_default();
+                    let language = n["language"].as_str().unwrap_or("ts");
+                    if module == ket_core::OPAQUE_SCOPE_MODULE
+                        || module.starts_with(ket_core::PRIVATE_LENS_MODULE_PREFIX)
+                        || language == ket_core::OPAQUE_SCOPE_LANGUAGE
+                        || language == ket_core::PRIVATE_LENS_LANGUAGE
+                    {
+                        return None;
+                    }
                     Some(NodeRecord {
                         id: n["id"].as_str()?.to_string(),
-                        symbol: n["symbol"].as_str().unwrap_or_default().to_string(),
-                        module: n["module"].as_str().unwrap_or_default().to_string(),
-                        name: n["name"].as_str().unwrap_or_default().to_string(),
+                        symbol: redaction.redact_text(n["symbol"].as_str().unwrap_or_default()),
+                        module: module.to_string(),
+                        name: redaction.redact_text(n["name"].as_str().unwrap_or_default()),
                         kind: n["kind"].as_str().unwrap_or("function").to_string(),
-                        language: n["language"].as_str().unwrap_or("ts").to_string(),
+                        language: language.to_string(),
                         file_path: n["filePath"].as_str().map(String::from),
-                        signature: n["signature"].as_str().unwrap_or_default().to_string(),
+                        signature: redaction
+                            .redact_text(n["signature"].as_str().unwrap_or_default()),
                         behavior_tags: n["behaviorTags"].as_array().map_or_default(|tags| {
                             tags.iter()
-                                .filter_map(|t| t.as_str().map(String::from))
+                                .filter_map(|t| t.as_str().map(|s| redaction.redact_text(s)))
                                 .collect()
                         }),
-                        recent_provenance: parse_provenance(&n["recentProvenance"]),
+                        recent_provenance: parse_provenance(&n["recentProvenance"], &redaction),
                     })
                 })
                 .collect()
@@ -354,21 +363,31 @@ impl LspWorkspaceState {
         let superpositions = ui["superpositions"].as_array().map_or_default(|arr| {
             arr.iter()
                 .filter_map(|s| {
+                    let module = s["module"].as_str().unwrap_or_default();
+                    let language = s["language"].as_str().unwrap_or("ts");
+                    if module == ket_core::OPAQUE_SCOPE_MODULE
+                        || module.starts_with(ket_core::PRIVATE_LENS_MODULE_PREFIX)
+                        || language == ket_core::OPAQUE_SCOPE_LANGUAGE
+                        || language == ket_core::PRIVATE_LENS_LANGUAGE
+                    {
+                        return None;
+                    }
                     let variants = s["variants"].as_array().map_or_default(|vs| {
                         vs.iter()
                             .map(|v| VariantSummary {
                                 patch_id: v["patchId"].as_str().unwrap_or_default().to_string(),
                                 author: v["author"].as_str().unwrap_or("unknown").to_string(),
-                                intent: v["intent"].as_str().unwrap_or_default().to_string(),
+                                intent: redaction
+                                    .redact_text(v["intent"].as_str().unwrap_or_default()),
                             })
                             .collect()
                     });
                     Some(SuperpositionRecord {
                         node_id: s["nodeId"].as_str()?.to_string(),
-                        symbol: s["symbol"].as_str().unwrap_or_default().to_string(),
-                        module: s["module"].as_str().unwrap_or_default().to_string(),
-                        name: s["name"].as_str().unwrap_or_default().to_string(),
-                        language: s["language"].as_str().unwrap_or("ts").to_string(),
+                        symbol: redaction.redact_text(s["symbol"].as_str().unwrap_or_default()),
+                        module: module.to_string(),
+                        name: redaction.redact_text(s["name"].as_str().unwrap_or_default()),
+                        language: language.to_string(),
                         file_path: s["filePath"].as_str().map(String::from),
                         variants,
                     })
@@ -378,7 +397,7 @@ impl LspWorkspaceState {
 
         let causal_conflicts = ui["causalConflicts"]
             .as_array()
-            .map_or_default(|arr| arr.iter().map(parse_conflict).collect());
+            .map_or_default(|arr| arr.iter().map(|v| parse_conflict(v, &redaction)).collect());
 
         Self {
             frontier,
@@ -411,6 +430,9 @@ impl LspWorkspaceState {
             }
         }
 
+        let mut redaction = RedactionRegistry::new();
+        redaction.register_graph_opaque_nodes(&snapshot.graph);
+
         let now = unix_now_secs();
         let mut provenance_by_node: BTreeMap<String, ProvenanceRecord> = BTreeMap::new();
         let mut expected_prev = PatchLogStore::genesis_hash();
@@ -440,7 +462,7 @@ impl LspWorkspaceState {
             let prov = ProvenanceRecord {
                 patch_id: entry.patch.id.clone(),
                 author: entry.patch.author.clone(),
-                intent: entry.patch.intent.clone(),
+                intent: redaction.redact_text(&entry.patch.intent),
                 base_frontier: entry.patch.base_frontier.clone(),
                 signature_verified,
             };
@@ -453,27 +475,34 @@ impl LspWorkspaceState {
             .graph
             .nodes
             .values()
+            .filter(|n| !node_confidentiality_level(n).is_restricted_target())
             .map(|n| NodeRecord {
                 id: n.id.clone(),
-                symbol: format!("{}::{}", n.module, n.name),
+                symbol: redaction.redact_text(&format!("{}::{}", n.module, n.name)),
                 module: n.module.clone(),
-                name: n.name.clone(),
+                name: redaction.redact_text(&n.name),
                 kind: format!("{:?}", n.kind).to_ascii_lowercase(),
                 language: n.language.clone(),
                 file_path: n.file_path.clone(),
-                signature: n.contract.signature.clone(),
-                behavior_tags: n.contract.behavior_tags.clone(),
+                signature: redaction.redact_text(&n.contract.signature),
+                behavior_tags: n
+                    .contract
+                    .behavior_tags
+                    .iter()
+                    .map(|t| redaction.redact_text(t))
+                    .collect(),
                 recent_provenance: provenance_by_node.get(&n.id).cloned(),
             })
             .collect();
         let superpositions = snapshot
             .active_superpositions
             .iter()
+            .filter(|s| !node_confidentiality_level(&s.base).is_restricted_target())
             .map(|s| SuperpositionRecord {
                 node_id: s.node_id.clone(),
-                symbol: format!("{}::{}", s.base.module, s.base.name),
+                symbol: redaction.redact_text(&format!("{}::{}", s.base.module, s.base.name)),
                 module: s.base.module.clone(),
-                name: s.base.name.clone(),
+                name: redaction.redact_text(&s.base.name),
                 language: s.base.language.clone(),
                 file_path: s.base.file_path.clone(),
                 variants: s
@@ -482,7 +511,7 @@ impl LspWorkspaceState {
                     .map(|v| VariantSummary {
                         patch_id: v.patch_id.clone(),
                         author: v.author.clone(),
-                        intent: v.intent.clone(),
+                        intent: redaction.redact_text(&v.intent),
                     })
                     .collect(),
             })
@@ -499,10 +528,10 @@ impl LspWorkspaceState {
                 CausalConflictRecord {
                     patch_id: c.patch_id.clone(),
                     target_node_id,
-                    reason: c.reason.clone(),
+                    reason: redaction.redact_text(&c.reason),
                     caused_by: c.caused_by_patch_ids.clone(),
-                    old_reality: c.old_reality.clone(),
-                    new_reality: c.new_reality.clone(),
+                    old_reality: redaction.redact_text(&c.old_reality),
+                    new_reality: redaction.redact_text(&c.new_reality),
                 }
             })
             .collect();
@@ -1269,5 +1298,109 @@ mod tests {
             !revoked_prov.signature_verified,
             "revoked actor signature must report signature_verified == false even when cached"
         );
+    }
+
+    #[test]
+    fn lsp_state_hides_opaque_and_private_lens_nodes_and_redacts_tokens_in_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("pub_mod.ts"),
+            "export function greet(): string { return 'ok'; }\n",
+        )
+        .unwrap();
+        let (_, _, alice_kp) =
+            ket_daemon::init_ket_workspace_in(dir.path(), "alice", Some(home.path())).unwrap();
+        let alice_enc = ket_crypto::ActorEncryptionKeyPair::generate_bound(&alice_kp).unwrap();
+        let opaque_id = {
+            let mut ws = KetWorkspaceServer::new(dir.path(), None, McpProfile::Full)
+                .unwrap()
+                .with_key_home(home.path());
+            ws.set_custom_verifier(Some(std::sync::Arc::new(|graph, witnesses| {
+                ket_lang::verify_ts_syntax_and_witnesses(graph, witnesses).unwrap()
+            })));
+            let stealth = ket_core::SemanticNode {
+                id: "fn_lsp_stealth".to_string(),
+                module: "stealth_lsp".to_string(),
+                kind: ket_core::NodeKind::Function,
+                name: "secretLspKernel".to_string(),
+                language: "ts".to_string(),
+                file_path: Some("stealth/lsp.ts".to_string()),
+                directive: None,
+                order_rank: None,
+                leading_trivia: None,
+                previous_names: vec![],
+                exported: true,
+                is_default_export: false,
+                contract: ket_core::Contract {
+                    signature: "export function secretLspKernel(): number".to_string(),
+                    behavior_tags: vec![],
+                    signature_spans: vec![],
+                },
+                body: "export function secretLspKernel(): number { return 777; }".to_string(),
+                edges: vec![],
+                external_imports: vec![],
+                symbol_spans: vec![],
+                span_indexed: true,
+                assumptions: vec![],
+                blob_ref: None,
+                secret_metadata: None,
+                confidentiality: None,
+            };
+            ws.add_confidential_node(
+                "code/stealth",
+                &stealth,
+                ket_core::ConfidentialityMode::OpaqueScope,
+                Some(&alice_kp),
+                Some(&alice_enc),
+            )
+            .unwrap()
+            .encrypted_node_ids[0]
+                .clone()
+        };
+
+        let lsp_state = LspWorkspaceState::from_local_workspace(dir.path()).unwrap();
+        assert!(lsp_state.nodes.iter().any(|n| n.module == "pub_mod"));
+        assert!(!lsp_state.nodes.iter().any(|n| n.id == opaque_id));
+        assert!(!lsp_state.nodes.iter().any(|n| n.name == "secretLspKernel"));
+
+        let stripe_tok = format!("{}{}", "sk_live_", "11223344556677889900aabbcc");
+        let ui_json = json!({
+            "frontier": "F1",
+            "merkleRoot": "abc",
+            "nodes": [
+                {
+                    "id": "fn_pub",
+                    "symbol": "pub_mod::greet",
+                    "module": "pub_mod",
+                    "name": "greet",
+                    "kind": "function",
+                    "language": "ts",
+                    "signature": "export function greet(): string",
+                    "recentProvenance": {
+                        "patchId": "p_1",
+                        "author": "alice",
+                        "intent": format!("token leaked {stripe_tok}"),
+                        "baseFrontier": "F0",
+                        "signatureVerified": true
+                    }
+                },
+                {
+                    "id": "opaque_999",
+                    "symbol": "__opaque__::opaque_999",
+                    "module": "__opaque__",
+                    "name": "opaque_999",
+                    "kind": "statement",
+                    "language": "opaque"
+                }
+            ],
+            "superpositions": [],
+            "causalConflicts": []
+        });
+        let from_ui = LspWorkspaceState::from_ui_state(&ui_json, None, "connected_sse");
+        assert_eq!(from_ui.nodes.len(), 1);
+        let prov = from_ui.nodes[0].recent_provenance.as_ref().unwrap();
+        assert!(!prov.intent.contains(&stripe_tok));
+        assert!(prov.intent.contains(ket_core::REDACTED_SECRET_MARKER));
     }
 }

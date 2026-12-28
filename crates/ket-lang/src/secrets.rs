@@ -1033,46 +1033,30 @@ pub fn render_redacted_env_projection(graph: &SemanticGraph) -> Option<String> {
 
 /// Replacement marker inserted whenever a known decrypted secret byte sequence is scrubbed
 /// from compiler/witness diagnostics or UI logs.
-pub const SCRUBBED_SECRET_PLACEHOLDER: &str = "[REDACTED_SECRET]";
+pub const SCRUBBED_SECRET_PLACEHOLDER: &str = ket_core::REDACTED_SECRET_MARKER;
 
-/// Scrub every known decrypted secret byte sequence (including UTF-8 and base64-encoded forms)
-/// from `text` before returning diagnostics to agents or UI logs.
+/// Scrub every known decrypted secret byte sequence (raw UTF-8, base64, URL-encoded, and
+/// high-confidence token patterns) from `text` before returning diagnostics to agents or UI logs.
 pub fn scrub_secrets_from_text(text: &str, secret_values: &[Vec<u8>]) -> String {
-    use base64::engine::general_purpose::STANDARD as B64;
-    use base64::Engine;
-
     if text.is_empty() || secret_values.is_empty() {
         return text.to_string();
     }
-
-    let mut needles: Vec<String> = Vec::new();
+    let mut registry = ket_core::RedactionRegistry::new();
     for raw in secret_values {
-        if raw.is_empty() {
-            continue;
-        }
-        if let Ok(s) = std::str::from_utf8(raw) {
-            if !s.is_empty() {
-                needles.push(s.to_string());
-                let trimmed = s.trim();
-                if !trimmed.is_empty() && trimmed != s {
-                    needles.push(trimmed.to_string());
-                }
-            }
-        }
-        if raw.len() >= 8 {
-            needles.push(B64.encode(raw));
-        }
+        registry.register_secret_bytes(raw);
     }
-    needles.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-    needles.dedup();
+    registry.redact_text(text)
+}
 
-    let mut out = text.to_string();
-    for needle in &needles {
-        if !needle.is_empty() && out.contains(needle.as_str()) {
-            out = out.replace(needle.as_str(), SCRUBBED_SECRET_PLACEHOLDER);
-        }
-    }
-    out
+/// Scrub secrets and `OpaqueScope` identifiers from a [`ket_core::VerificationResult`].
+///
+/// Redacts compiler errors, witness errors, counterexamples, and sandbox telemetry details
+/// using the provided [`ket_core::RedactionRegistry`].
+pub fn scrub_verification_result_with_registry(
+    result: &mut ket_core::VerificationResult,
+    registry: &ket_core::RedactionRegistry,
+) {
+    registry.redact_verification_result(result);
 }
 
 /// Scrub every known decrypted secret byte sequence from all compiler errors, witness errors,
@@ -1084,42 +1068,11 @@ pub fn scrub_verification_result(
     if secret_values.is_empty() {
         return;
     }
-    for err in &mut result.type_errors {
-        *err = scrub_secrets_from_text(err, secret_values);
+    let mut registry = ket_core::RedactionRegistry::new();
+    for raw in secret_values {
+        registry.register_secret_bytes(raw);
     }
-    for w in &mut result.witness_results {
-        w.description = scrub_secrets_from_text(&w.description, secret_values);
-        if let Some(ref mut err) = w.error {
-            *err = scrub_secrets_from_text(err, secret_values);
-        }
-        if let Some(ref mut tel) = w.sandbox {
-            if let Some(ref mut detail) = tel.detail {
-                *detail = scrub_secrets_from_text(detail, secret_values);
-            }
-        }
-        if let Some(ref mut ce) = w.counterexample {
-            if let Some(ref mut inp) = ce.minimal_input {
-                *inp = scrub_secrets_from_text(inp, secret_values);
-            }
-            if let Some(ref mut raw) = ce.raw_excerpt {
-                *raw = scrub_secrets_from_text(raw, secret_values);
-            }
-            if let Some(ref mut code) = ce.replay_code {
-                *code = scrub_secrets_from_text(code, secret_values);
-            }
-            for step in &mut ce.steps {
-                step.state = scrub_secrets_from_text(&step.state, secret_values);
-                if let Some(ref mut act) = step.action {
-                    *act = scrub_secrets_from_text(act, secret_values);
-                }
-            }
-        }
-    }
-    if let Some(ref mut tel) = result.sandbox {
-        if let Some(ref mut detail) = tel.detail {
-            *detail = scrub_secrets_from_text(detail, secret_values);
-        }
-    }
+    registry.redact_verification_result(result);
 }
 
 #[cfg(test)]

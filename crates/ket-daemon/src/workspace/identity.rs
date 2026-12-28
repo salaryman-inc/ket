@@ -200,7 +200,7 @@ pub(crate) fn compute_config_trust_anchor_mac(
     key: &[u8],
     cfg: &PersistedKetConfig,
 ) -> Result<String, String> {
-    let canonical = serde_json::json!({
+    let mut canonical = serde_json::json!({
         "version": cfg.version,
         "policies": &cfg.policies,
         "publicKeys": &cfg.public_keys,
@@ -212,6 +212,9 @@ pub(crate) fn compute_config_trust_anchor_mac(
         "releaseTrustRoots": &cfg.release_trust_roots,
         "externalPlugins": &cfg.external_plugins,
     });
+    if cfg.git_export != ket_core::GitExportPolicy::default() {
+        canonical["gitExport"] = serde_json::json!(&cfg.git_export);
+    }
     let payload = serde_json::to_vec(&canonical).map_err(|e| e.to_string())?;
     hmac_sha512_hex(key, b"ket-trust-anchor-config-v1:", &payload)
 }

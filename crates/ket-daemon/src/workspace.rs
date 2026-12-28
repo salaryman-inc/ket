@@ -19,9 +19,10 @@ pub use ket_crypto::{
     canonical_preview_approval_payload, canonical_read_payload, canonical_rpc_action_payload,
 };
 pub use webhook::{
-    compute_webhook_signature, deliver_webhook_json, flush_webhook_outbox, load_webhook_outbox,
-    verify_webhook_signature, HttpPreviewWebhookHook, WebhookConfig, WebhookFlushReport,
-    WebhookOutbox, WebhookOutboxEntry, WebhookOutboxStatus,
+    compute_webhook_signature, deliver_webhook_json, flush_webhook_outbox,
+    flush_webhook_outbox_redacted, load_webhook_outbox, verify_webhook_signature,
+    HttpPreviewWebhookHook, WebhookConfig, WebhookFlushReport, WebhookOutbox, WebhookOutboxEntry,
+    WebhookOutboxStatus,
 };
 use webhook::{spawn_outbox_flush, stage_outbox_for_transaction, StagingPreviewWebhookHook};
 
@@ -39,10 +40,12 @@ use crate::transaction::{
 };
 use crate::write_atomic;
 use ket_core::{
-    apply_patch_set, hash_body, hash_contract, preview_patch_ids_digest, ActorType, Assumption,
+    apply_patch_set, format_info_flow_violations, hash_body, hash_contract,
+    preview_patch_ids_digest, validate_patch_info_flow, ActorType, Assumption,
     BilingualMigrationTracker, BilingualNode, CausalPatch, CounterexampleTrace, DataWitness,
-    EdgeKind, EnvironmentManager, EnvironmentState, FinalityController, FrontierId, GraphOp,
-    KetRepo, LandingAuthorization, LivePairState, MetricsTracker, MigrationStatus, NarrativeEntry,
+    EdgeKind, EnvironmentManager, EnvironmentState, FinalityController, FrontierId,
+    GitExportPolicy, GraphOp, InfoFlowContext, KetRepo, LandingAuthorization, LivePairState,
+    MetricsTracker, MigrationStatus, NarrativeEntry, RedactionRegistry,
     NarrativeLedger, NodeId, NodeKind, PatchId, PersistedEnvState, PreviewApprovalRecord,
     PreviewDeployEvent, PreviewDeployStatus, PreviewEnvironment, Principal, SemanticGraph,
     SolveReport, VerificationResult, VerificationTimings, Witness,
@@ -207,6 +210,10 @@ pub fn sign_read_args(
 type CosignerGrant = (ActorKeyPair, Option<ShortLivedCert>);
 type BoundLandingAuth = (LandingAuthorization, Option<CosignerGrant>);
 
+fn is_default_git_export_policy(policy: &GitExportPolicy) -> bool {
+    *policy == GitExportPolicy::default()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistedKetConfig {
@@ -236,6 +243,8 @@ pub struct PersistedKetConfig {
     pub policy_model_version: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub external_plugins: Vec<ExternalLanguagePluginPin>,
+    #[serde(default, skip_serializing_if = "is_default_git_export_policy")]
+    pub git_export: GitExportPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trust_anchor_mac: Option<String>,
 }
@@ -703,13 +712,12 @@ fn run_custom_verifier_cached(
     if bypass_net || !sandbox_policy_is_cacheable(policy) {
         cache.record_bypass();
         let mut res = (hook.0)(graph, witnesses);
-        if !policy.secret_redaction_values.is_empty() {
-            ket_lang::scrub_verification_result(&mut res, &policy.secret_redaction_values);
+        if policy.has_redactions() {
+            let mut reg = policy.redaction_registry();
+            reg.register_graph_opaque_nodes(graph);
+            ket_lang::scrub_verification_result_with_registry(&mut res, &reg);
         }
-        if res.ok
-            && !policy.bypass_verification_cache
-            && policy.secret_redaction_values.is_empty()
-        {
+        if res.ok && !policy.bypass_verification_cache && !policy.has_redactions() {
             record_verified_clean_root(verified_clean_roots, graph.merkle_root_hex());
         }
         return res;
@@ -832,13 +840,12 @@ fn run_verifier(
         policy,
     ) {
         Ok(mut res) => {
-            if !policy.secret_redaction_values.is_empty() {
-                ket_lang::scrub_verification_result(&mut res, &policy.secret_redaction_values);
+            if policy.has_redactions() {
+                let mut reg = policy.redaction_registry();
+                reg.register_graph_opaque_nodes(graph);
+                ket_lang::scrub_verification_result_with_registry(&mut res, &reg);
             }
-            if res.ok
-                && !policy.bypass_verification_cache
-                && policy.secret_redaction_values.is_empty()
-            {
+            if res.ok && !policy.bypass_verification_cache && !policy.has_redactions() {
                 record_verified_clean_root(verified_clean_roots, graph.merkle_root_hex());
             }
             res
@@ -980,6 +987,7 @@ pub(crate) struct DetachedVerifier {
     unsafe_unsandboxed: bool,
     bypass_cache: bool,
     injected_secrets: BTreeMap<String, String>,
+    redaction: RedactionRegistry,
 }
 
 impl DetachedVerifier {
@@ -999,6 +1007,7 @@ impl DetachedVerifier {
             unsafe_unsandboxed: self.unsafe_unsandboxed,
             bypass_cache: self.bypass_cache,
             injected_secrets: Some(&self.injected_secrets),
+            redaction: Some(&self.redaction),
         }
     }
 }
@@ -1104,6 +1113,7 @@ struct Checks<'a> {
     unsafe_unsandboxed: bool,
     bypass_cache: bool,
     injected_secrets: Option<&'a BTreeMap<String, String>>,
+    redaction: Option<&'a RedactionRegistry>,
 }
 
 impl Checks<'_> {
@@ -1141,6 +1151,13 @@ impl Checks<'_> {
         if let Some(secrets) = self.injected_secrets {
             for (key, value) in secrets {
                 policy = policy.with_secret_env(key.clone(), value.clone());
+            }
+        }
+        if self.bypass_cache {
+            if let Some(reg) = self.redaction {
+                policy = policy
+                    .with_secret_redaction_values(reg.secret_values().iter().cloned())
+                    .with_opaque_redaction_identifiers(reg.opaque_identifiers().iter().cloned());
             }
         }
         policy
@@ -1243,9 +1260,14 @@ impl Checks<'_> {
                 result.witness_results.push(w);
             }
         }
-        if !policy.secret_redaction_values.is_empty() {
-            ket_lang::scrub_verification_result(&mut result, &policy.secret_redaction_values);
-        }
+        let mut effective_redaction = self
+            .redaction
+            .cloned()
+            .unwrap_or_else(RedactionRegistry::new);
+        effective_redaction.merge(&policy.redaction_registry());
+        effective_redaction.register_graph_opaque_nodes(&repo.graph);
+        effective_redaction.register_graph_opaque_nodes(graph);
+        ket_lang::scrub_verification_result_with_registry(&mut result, &effective_redaction);
         result
     }
 
@@ -1381,6 +1403,8 @@ pub struct KetWorkspaceServer {
     pub tests: TestPolicy,
     pub migrations: BilingualMigrationTracker,
     pub external_plugins: Vec<ExternalLanguagePluginPin>,
+    pub git_export_policy: GitExportPolicy,
+    redaction: Arc<Mutex<RedactionRegistry>>,
     wake_probes: Cell<bool>,
     pub excised_patch_ids: BTreeSet<String>,
     pub excision_records: Vec<ExcisionSyncRecord>,
@@ -1710,6 +1734,8 @@ impl KetWorkspaceServer {
             tests: TestPolicy::default(),
             migrations,
             external_plugins: Vec::new(),
+            git_export_policy: GitExportPolicy::default(),
+            redaction: Arc::new(Mutex::new(RedactionRegistry::new())),
             wake_probes: Cell::new(false),
             excised_patch_ids: BTreeSet::new(),
             excision_records: Vec::new(),
@@ -1814,6 +1840,13 @@ impl KetWorkspaceServer {
         }
         let replay_start = Instant::now();
         server.replay_log_from(server.checkpoint_replayed_from)?;
+        {
+            let mut reg = server
+                .redaction
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            reg.register_graph_opaque_nodes(&server.repo.graph);
+        }
         timings.suffix_replay_us = elapsed_us(replay_start);
         timings.total_us = elapsed_us(total_start);
         server.startup_timings = timings;
@@ -1824,6 +1857,7 @@ impl KetWorkspaceServer {
                 ket_dir,
                 server.deploy_webhook_secrets.clone(),
                 server.webhook_config.clone(),
+                server.redaction.clone(),
             );
         }
 
@@ -1905,6 +1939,88 @@ impl KetWorkspaceServer {
         self.max_metrics_bytes = if max_bytes < 128 { 128 } else { max_bytes };
     }
 
+    /// Update and persist the repository's Git-bridge export policy in `.ket/config.json`.
+    pub fn set_git_export_policy(&mut self, policy: GitExportPolicy) -> Result<(), String> {
+        self.mutate(false, |ws| {
+            ws.git_export_policy = policy;
+            Ok(())
+        })
+    }
+
+    /// Register a plaintext secret byte sequence in this workspace's central redaction registry.
+    pub fn register_redaction_secret(&self, value: &[u8]) {
+        self.redaction
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .register_secret_bytes(value);
+    }
+
+    /// Register an `OpaqueScope` or private-lens identifier in this workspace's redaction registry.
+    pub fn register_opaque_redaction_identifier(&self, ident: impl Into<String>) {
+        self.redaction
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .register_opaque_identifier(ident);
+    }
+
+    /// Register metadata for an `OpaqueScope` / private-lens node in the redaction registry.
+    pub fn register_opaque_node_redaction(
+        &self,
+        node_id: &str,
+        module: Option<&str>,
+        name: Option<&str>,
+        file_path: Option<&str>,
+    ) {
+        self.redaction
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .register_opaque_node(node_id, module, name, file_path);
+    }
+
+    /// Capture a snapshot of this workspace's central [`RedactionRegistry`] merged with all
+    /// `OpaqueScope` and private-lens node IDs in the current frontier graph.
+    pub fn redaction_snapshot(&self) -> RedactionRegistry {
+        let mut reg = self
+            .redaction
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        reg.register_graph_opaque_nodes(&self.repo.graph);
+        reg
+    }
+
+    /// Build an [`InfoFlowContext`] from registered opaque/private-lens identifiers for strict
+    /// no-write-down enforcement.
+    pub fn build_info_flow_context(&self) -> InfoFlowContext {
+        let mut ctx = InfoFlowContext::default();
+        let reg = self.redaction_snapshot();
+        for ident in reg.opaque_identifiers() {
+            if ident.contains('/') || ident.contains('.') {
+                ctx.restricted_file_paths.insert(ident.clone());
+            } else if ident.starts_with("private_lens_") {
+                ctx.private_lens_node_ids.insert(ident.clone());
+            } else if ident.starts_with("opaque_") {
+                ctx.opaque_node_ids.insert(ident.clone());
+            } else if ident.len() >= 3 {
+                ctx.restricted_module_names.insert(ident.clone());
+                ctx.restricted_symbol_names.insert(ident.clone());
+            }
+        }
+        ctx
+    }
+
+    /// Validate `patch` against the strict information-flow lattice ("no write-down") relative
+    /// to `graph` and this workspace's known restricted scope context.
+    pub fn validate_patch_info_flow_against(
+        &self,
+        graph: &SemanticGraph,
+        patch: &CausalPatch,
+    ) -> Result<(), String> {
+        let ctx = self.build_info_flow_context();
+        validate_patch_info_flow(graph, patch, Some(&ctx))
+            .map_err(|violations| format_info_flow_violations(&violations))
+    }
+
     /// Inspect the durable webhook outbox persisted in `.ket/webhook_outbox.json`.
     pub fn webhook_outbox(&self) -> Result<WebhookOutbox, String> {
         load_webhook_outbox(&self.store_root.join(".ket"))
@@ -1917,11 +2033,13 @@ impl KetWorkspaceServer {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        flush_webhook_outbox(
+        let redaction = self.redaction_snapshot();
+        flush_webhook_outbox_redacted(
             &self.store_root.join(".ket"),
             &secrets,
             &self.webhook_config,
             false,
+            &redaction,
         )
     }
 
@@ -1932,11 +2050,13 @@ impl KetWorkspaceServer {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        flush_webhook_outbox(
+        let redaction = self.redaction_snapshot();
+        flush_webhook_outbox_redacted(
             &self.store_root.join(".ket"),
             &secrets,
             &self.webhook_config,
             true,
+            &redaction,
         )
     }
 
@@ -1950,6 +2070,7 @@ impl KetWorkspaceServer {
                 ket_dir,
                 self.deploy_webhook_secrets.clone(),
                 self.webhook_config.clone(),
+                self.redaction.clone(),
             );
         }
     }
@@ -1983,6 +2104,7 @@ impl KetWorkspaceServer {
             unsafe_unsandboxed: self.unsafe_unsandboxed_witnesses,
             bypass_cache: false,
             injected_secrets: BTreeMap::new(),
+            redaction: self.redaction_snapshot(),
         }
     }
 
@@ -2051,6 +2173,7 @@ impl KetWorkspaceServer {
         let mut verifier = self.detached_verifier("actor_verify", Some(policy.allow_new_network_effect), None);
         verifier.bypass_cache = bypass_cache;
         verifier.injected_secrets = injected_secrets;
+        verifier.redaction = self.redaction_snapshot();
         Ok(verifier.as_checks().verify_for_env(
             &self.repo,
             &effective_graph,
@@ -2145,7 +2268,10 @@ impl KetWorkspaceServer {
         let mut dry_patch = CausalPatch {
             id: "__ket_check_dry_run__".to_string(),
             author: actor_id.clone(),
-            intent: "dry_run_check".to_string(),
+            intent: args["intent"]
+                .as_str()
+                .unwrap_or("dry_run_check")
+                .to_string(),
             goal_id: None,
             base_frontier: self.repo.frontier_id(),
             parents: self.repo.tip_patch_ids_at(&self.repo.frontier_id()),
@@ -2169,6 +2295,18 @@ impl KetWorkspaceServer {
             authorization: None,
         };
         self.validate_patch_paths(&dry_patch)?;
+        if let Err(detail) = self.validate_patch_info_flow_against(&self.repo.graph, &dry_patch) {
+            let red = self.redaction_snapshot();
+            self.metrics
+                .record_redacted("security_rejected", None, &actor_id, &red);
+            return Ok(PreparedCheck::Immediate(json!({
+                "ok": false,
+                "dryRun": true,
+                "status": "security_rejected",
+                "reason": "information_flow_violation",
+                "detail": red.redact_text(&detail),
+            })));
+        }
         let (_, policy) = match self.actor_credentials(&actor_id, args) {
             Ok(credentials) => credentials,
             Err(mut rejection) => {
@@ -2777,6 +2915,7 @@ impl KetWorkspaceServer {
     }
 
     pub fn verify_graph(&self, graph: &SemanticGraph, witnesses: &[Witness]) -> VerificationResult {
+        let redaction = self.redaction_snapshot();
         Checks {
             registry: &self.registry,
             warm: &self.warm_verifiers,
@@ -2792,6 +2931,7 @@ impl KetWorkspaceServer {
             unsafe_unsandboxed: self.unsafe_unsandboxed_witnesses,
             bypass_cache: false,
             injected_secrets: None,
+            redaction: Some(&redaction),
         }
         .verify(&self.repo, graph, witnesses, &[])
     }
@@ -2975,6 +3115,7 @@ impl KetWorkspaceServer {
         }
         self.check_pending_authority(patch)?;
         self.check_pending_authorization(patch)?;
+        self.validate_patch_info_flow_against(&self.repo.graph, patch)?;
         Ok(())
     }
 
@@ -3028,6 +3169,7 @@ impl KetWorkspaceServer {
             self.validate_patch_paths(patch)?;
             self.validate_causal_parents(patch)?;
         }
+        let redaction = self.redaction_snapshot();
         let checks = Checks {
             registry: &self.registry,
             warm: &self.warm_verifiers,
@@ -3043,6 +3185,7 @@ impl KetWorkspaceServer {
             unsafe_unsandboxed: self.unsafe_unsandboxed_witnesses,
             bypass_cache: false,
             injected_secrets: None,
+            redaction: Some(&redaction),
         };
         let preverified = self.preverified_solve.borrow().clone();
         let mut report = self
@@ -3653,6 +3796,15 @@ impl KetWorkspaceServer {
         let patch_id = patch.id.clone();
         self.validate_patch_paths(&patch)?;
         self.validate_causal_parents(&patch)?;
+        if let Err(detail) = self.validate_patch_info_flow_against(&self.repo.graph, &patch) {
+            let red = self.redaction_snapshot();
+            self.metrics
+                .record_redacted("security_rejected", None, &patch_id, &red);
+            return Err(format!(
+                "Information-flow violation rejected patch: {}",
+                red.redact_text(&detail)
+            ));
+        }
         self.verify_lens_effect_edges(&patch)?;
         self.check_pending_authorization(&patch)?;
         let decision = eff.authorize(self, &patch, "dev");
@@ -4432,6 +4584,7 @@ impl KetWorkspaceServer {
             key_id: self.key_id.clone(),
             policy_model_version: 1,
             external_plugins: self.external_plugins.clone(),
+            git_export: self.git_export_policy.clone(),
             trust_anchor_mac: None,
         };
         let mut env_state = self.envs.export_persisted_state();
@@ -4523,6 +4676,7 @@ impl KetWorkspaceServer {
         let existing_metrics_len = fs::metadata(&metrics_path).ok().map(|m| m.len());
         let max_metrics_events = self.max_metrics_events.max(1);
         let max_metrics_bytes = self.max_metrics_bytes.max(128);
+        let redaction = self.redaction_snapshot();
         let (metrics_update, next_metrics_state) = {
             let prev = self.metrics_append_state.borrow().clone();
             let can_append = prev.as_ref().is_some_and(|st| {
@@ -4538,7 +4692,8 @@ impl KetWorkspaceServer {
                 let st = prev.unwrap();
                 let mut suffix = String::new();
                 for ev in &self.metrics.events[st.entry_count..] {
-                    suffix.push_str(&schema::encode(ev)?);
+                    let sanitized = redaction.redact_metric_event(ev);
+                    suffix.push_str(&schema::encode(&sanitized)?);
                     suffix.push('\n');
                 }
                 let projected_len = st.byte_len.saturating_add(suffix.len() as u64);
@@ -4558,6 +4713,7 @@ impl KetWorkspaceServer {
                         &self.metrics.events,
                         max_metrics_events,
                         max_metrics_bytes,
+                        &redaction,
                     )?;
                     let next_st = AppendFileState::from_bytes(
                         kept_count,
@@ -4571,6 +4727,7 @@ impl KetWorkspaceServer {
                     &self.metrics.events,
                     max_metrics_events,
                     max_metrics_bytes,
+                    &redaction,
                 )?;
                 let next_st =
                     AppendFileState::from_bytes(kept_count, bounded_text.as_bytes(), None);
@@ -4596,6 +4753,7 @@ impl KetWorkspaceServer {
             &staged_events,
             &webhook_urls,
             &self.webhook_config,
+            &redaction,
         )?;
         let (outbox_lock, webhook_outbox_encoded, added_outbox_entries) = match staged_outbox {
             Some((lock, encoded, added)) => (Some(lock), Some(encoded), added),
@@ -4639,6 +4797,7 @@ impl KetWorkspaceServer {
                 ket_dir,
                 self.deploy_webhook_secrets.clone(),
                 self.webhook_config.clone(),
+                self.redaction.clone(),
             );
         }
         if self.wake_probes.replace(false) {
@@ -4651,6 +4810,7 @@ impl KetWorkspaceServer {
         events: &[ket_core::MetricEvent],
         max_events: usize,
         max_bytes: usize,
+        redaction: &RedactionRegistry,
     ) -> Result<(String, usize), String> {
         if events.is_empty() {
             return Ok((String::new(), 0));
@@ -4658,7 +4818,8 @@ impl KetWorkspaceServer {
         let mut lines = Vec::with_capacity(events.len());
         let mut total_bytes = 0usize;
         for ev in events {
-            let mut line = schema::encode(ev)?;
+            let sanitized = redaction.redact_metric_event(ev);
+            let mut line = schema::encode(&sanitized)?;
             line.push('\n');
             total_bytes = total_bytes.saturating_add(line.len());
             lines.push(line);
@@ -4789,6 +4950,7 @@ impl KetWorkspaceServer {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = cfg.deploy_webhook_urls;
         self.tests = cfg.tests;
         self.external_plugins = cfg.external_plugins;
+        self.git_export_policy = cfg.git_export;
     }
 
     fn apply_persisted_state(&mut self, st: WorkspaceState) -> Result<(), String> {
@@ -5914,6 +6076,21 @@ impl KetWorkspaceServer {
 
                 self.validate_patch_paths(&patch)?;
                 self.validate_causal_parents(&patch)?;
+                if let Err(detail) = self
+                    .validate_patch_info_flow_against(&bind_graph, &patch)
+                    .and_then(|()| self.validate_patch_info_flow_against(&self.repo.graph, &patch))
+                {
+                    let red = self.redaction_snapshot();
+                    self.metrics
+                        .record_redacted("security_rejected", None, &patch_id, &red);
+                    return Ok(json!({
+                        "ok": false,
+                        "status": "security_rejected",
+                        "patchId": patch_id,
+                        "reason": "information_flow_violation",
+                        "detail": red.redact_text(&detail),
+                    }));
+                }
 
                 let (auth, cosigner_grant) = match self.bind_landing_authorization(
                     &effective_policy,
@@ -8733,6 +8910,7 @@ pub fn init_ket_workspace_with_mode(
         key_id,
         policy_model_version: 1,
         external_plugins: vec![],
+        git_export: GitExportPolicy::default(),
         trust_anchor_mac: None,
     };
     let trust_key = identity::ensure_trust_anchor_key(store_root, cfg.key_id.as_deref(), key_home)?;
@@ -8750,4 +8928,13 @@ pub fn export_frontier_to_git(
     git_dir: &Path,
 ) -> Result<(String, usize, bool), String> {
     crate::git::export(server, git_dir)
+}
+
+/// Export the verified public-surface Frontier to a Git commit with explicit [`crate::git::GitExportOptions`].
+pub fn export_frontier_to_git_with_options(
+    server: &KetWorkspaceServer,
+    git_dir: &Path,
+    options: &crate::git::GitExportOptions,
+) -> Result<(String, usize, bool), String> {
+    crate::git::export_with_options(server, git_dir, options)
 }

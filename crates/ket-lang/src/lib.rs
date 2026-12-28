@@ -110,9 +110,9 @@ pub use secrets::{
     evaluate_secret_and_env_witnesses, extract_env_var_refs, is_client_bundle_node, is_env_asset,
     link_env_contracts, render_redacted_env_projection, scan_graph_for_plaintext_secrets,
     scan_text_for_plaintext_secrets, scrub_secrets_from_text, scrub_verification_result,
-    validate_env_contracts, EnvContractViolation, EnvContractViolationKind, EnvVarReference,
-    SecretLeakFinding, ENV_CONTRACT_WITNESS_ID, SCRUBBED_SECRET_PLACEHOLDER,
-    SECRET_SCANNER_WITNESS_ID,
+    scrub_verification_result_with_registry, validate_env_contracts, EnvContractViolation,
+    EnvContractViolationKind, EnvVarReference, SecretLeakFinding, ENV_CONTRACT_WITNESS_ID,
+    SCRUBBED_SECRET_PLACEHOLDER, SECRET_SCANNER_WITNESS_ID,
 };
 pub use stubs::{
     contract_stub_file_path, project_contract_stub_module, render_node_contract_stub,

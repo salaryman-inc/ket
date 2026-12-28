@@ -28,7 +28,9 @@ pub use oidc::{
     OidcIssueResponse, OidcProviderBootstrapConfig, OidcProviderConfig, OidcProviderKind,
     RevokeCertRequest, StaticJwksProvider, SubDelegateRequest, VerifiedOidcClaims,
 };
-pub use otlp::export_otlp_traces_http;
+pub use otlp::{
+    build_redacted_otlp_payload, export_otlp_traces_http, export_otlp_traces_http_with_redaction,
+};
 pub use storage::{
     build_s3_delete_objects_xml, content_md5_b64, escape_sql_like_literal, hash_bearer_token,
     matches_sql_like, md5_digest, sql_like_prefix_clause, sql_like_prefix_pattern,

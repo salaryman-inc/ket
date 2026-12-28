@@ -1,10 +1,19 @@
 use super::{check_path, io, Result};
+use ket_core::BlobRef;
+use ket_lang::{ChunkStore, StorageCodecRegistry};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{Seek, Write};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
+
+/// File payload staged into a Git commit: either in-memory bytes or a streaming `BlobRef`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum GitBlobContent {
+    Bytes(Vec<u8>),
+    StreamBlob(BlobRef),
+}
 
 /// Git's regular-file modes. Symlinks and gitlinks stay in the index, never in the ingestion tree.
 pub(super) struct Checkout {
@@ -43,6 +52,49 @@ impl Git<'_> {
             ));
         }
         Ok(out.stdout)
+    }
+
+    fn hash_streamed_blob(&self, blob_ref: &BlobRef, chunk_store: &ChunkStore) -> Result<String> {
+        let mut child = Command::new("git")
+            .current_dir(self.0)
+            .args([
+                "-c",
+                "user.name=ket-frontier",
+                "-c",
+                "user.email=ket@kethub.dev",
+                "hash-object",
+                "-w",
+                "--stdin",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(io)?;
+
+        let codecs = StorageCodecRegistry::default();
+        let stream_res = {
+            let mut stdin = child
+                .stdin
+                .take()
+                .ok_or_else(|| "Failed to open git hash-object stdin pipe".to_string())?;
+            let res = chunk_store.stream_blob_to_writer(blob_ref, &mut stdin, &codecs);
+            let flush_res = stdin.flush().map_err(io);
+            res.and(flush_res)
+        };
+
+        let out = child.wait_with_output().map_err(io)?;
+        stream_res?;
+        if !out.status.success() {
+            return Err(format!(
+                "git hash-object failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+        Ok(String::from_utf8(out.stdout)
+            .map_err(io)?
+            .trim()
+            .to_string())
     }
 
     pub(super) fn run(&self, args: &[&str]) -> Result<String> {
@@ -131,7 +183,8 @@ impl Git<'_> {
         &self,
         parent: Option<&str>,
         modes: &BTreeMap<String, String>,
-        changes: &BTreeMap<String, Option<Vec<u8>>>,
+        changes: &BTreeMap<String, Option<GitBlobContent>>,
+        chunk_store: Option<&ChunkStore>,
         message: &str,
     ) -> Result<String> {
         let scratch = tempfile::tempdir().map_err(io)?;
@@ -148,14 +201,26 @@ impl Git<'_> {
             if !matches!(mode, "100644" | "100755") {
                 return Err(format!("cannot replace Git link {path}"));
             }
-            if let Some(bytes) = contents {
-                let hash = String::from_utf8(self.invoke(
-                    &["hash-object", "-w", "--stdin"],
-                    None,
-                    bytes,
-                )?)
-                .map_err(io)?;
-                write!(entries, "{mode} {}\t{path}\0", hash.trim()).unwrap();
+            if let Some(content) = contents {
+                let hash = match content {
+                    GitBlobContent::Bytes(bytes) => String::from_utf8(self.invoke(
+                        &["hash-object", "-w", "--stdin"],
+                        None,
+                        bytes,
+                    )?)
+                    .map_err(io)?
+                    .trim()
+                    .to_string(),
+                    GitBlobContent::StreamBlob(blob_ref) => {
+                        let store = chunk_store.ok_or_else(|| {
+                            format!(
+                                "Cannot stream BlobRef asset '{path}' into Git without a ChunkStore"
+                            )
+                        })?;
+                        self.hash_streamed_blob(blob_ref, store)?
+                    }
+                };
+                write!(entries, "{mode} {hash}\t{path}\0").unwrap();
             } else {
                 write!(
                     entries,

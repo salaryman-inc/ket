@@ -478,6 +478,11 @@ impl KetWorkspaceServer {
             updated_at_unix: now,
         };
         let envelope = encrypt_secret_value(&dek, &params, &req.plaintext_value, &signer_kp)?;
+        let is_sensitive_value = meta.value_kind == SecretValueKind::Secret
+            || (!meta.client_exposed && meta.default_value.as_deref() != Some(plaintext_str));
+        if is_sensitive_value {
+            self.register_redaction_secret(&req.plaintext_value);
+        }
         let envelope_sha512 = envelope.envelope_sha512.clone();
         meta.encrypted_values
             .insert(req.env_name.clone(), envelope);
@@ -856,6 +861,13 @@ impl KetWorkspaceServer {
                         now,
                     )?;
                     encrypted_node_ids.push(opaque.id.clone());
+                    self.register_opaque_node_redaction(
+                        &opaque.id,
+                        Some(&node.module),
+                        Some(&node.name),
+                        node.file_path.as_deref(),
+                    );
+                    self.register_opaque_node_redaction(&node.id, None, None, None);
                     ops.push(GraphOp::RemoveNode {
                         node_id: node.id.clone(),
                     });
@@ -967,17 +979,27 @@ impl KetWorkspaceServer {
                 &signer_kp,
                 now,
             )?,
-            ConfidentialityMode::OpaqueScope => encrypt_opaque_node(
-                node,
-                None,
-                &dek,
-                &workspace_id,
-                &next_patch_id,
-                scope_id,
-                dek_epoch,
-                &signer_kp,
-                now,
-            )?,
+            ConfidentialityMode::OpaqueScope => {
+                let opaque = encrypt_opaque_node(
+                    node,
+                    None,
+                    &dek,
+                    &workspace_id,
+                    &next_patch_id,
+                    scope_id,
+                    dek_epoch,
+                    &signer_kp,
+                    now,
+                )?;
+                self.register_opaque_node_redaction(
+                    &opaque.id,
+                    Some(&node.module),
+                    Some(&node.name),
+                    node.file_path.as_deref(),
+                );
+                self.register_opaque_node_redaction(&node.id, None, None, None);
+                opaque
+            }
             ConfidentialityMode::Public => unreachable!(),
         };
         let enc_id = encrypted.id.clone();
@@ -1062,6 +1084,12 @@ impl KetWorkspaceServer {
                             let author_pk = self.keys.get(&conf.envelope.author);
                             let plain =
                                 decrypt_opaque_node(node, &dek, &workspace_id, author_pk)?;
+                            self.register_opaque_node_redaction(
+                                &node.id,
+                                Some(&plain.module),
+                                Some(&plain.name),
+                                plain.file_path.as_deref(),
+                            );
                             if policy.allows_read_module(&plain.module) {
                                 out_nodes.push(plain);
                                 decrypted_confidential = true;
@@ -1237,6 +1265,11 @@ impl KetWorkspaceServer {
                 let plain_str = String::from_utf8(plain_bytes).map_err(|_| {
                     format!("Decrypted secret '{}' is not valid UTF-8", meta.key_name)
                 })?;
+                if meta.value_kind == SecretValueKind::Secret
+                    || (!meta.client_exposed && meta.default_value.as_deref() != Some(plain_str.as_str()))
+                {
+                    self.register_redaction_secret(plain_str.as_bytes());
+                }
                 decrypted.insert(meta.key_name.clone(), plain_str);
             } else if meta.value_kind != SecretValueKind::Secret {
                 if let Some(ref def) = meta.default_value {
@@ -1538,6 +1571,11 @@ impl KetWorkspaceServer {
                 let plain_str = String::from_utf8(plain_bytes).map_err(|_| {
                     format!("Decrypted secret '{}' is not valid UTF-8", meta.key_name)
                 })?;
+                if meta.value_kind == SecretValueKind::Secret
+                    || (!meta.client_exposed && meta.default_value.as_deref() != Some(plain_str.as_str()))
+                {
+                    self.register_redaction_secret(plain_str.as_bytes());
+                }
                 decrypted.insert(meta.key_name.clone(), plain_str);
             } else if meta.value_kind != SecretValueKind::Secret {
                 if let Some(ref def) = meta.default_value {
