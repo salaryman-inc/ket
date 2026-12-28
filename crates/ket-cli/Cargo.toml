@@ -37,6 +37,9 @@ tempfile.workspace = true
 similar = "2.7"
 ureq = { version = "3", default-features = false, features = ["json", "rustls"] }
 
+[target."cfg(windows)".dependencies]
+win-custody = "0.1.7"
+
 [dev-dependencies]
 ket-server.workspace = true
 

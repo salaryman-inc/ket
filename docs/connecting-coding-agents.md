@@ -2,7 +2,7 @@
 
 Ket lets multiple coding agents work on the same repository concurrently without branch collisions, while enforcing **client-side post-quantum signing**, **module/node capability boundaries**, and **separation of duties (`approver != author`)**.
 
-Each agent gets its own local `ML-DSA-87` key pair and a short-lived scoped certificate. Standard MCP hosts connect through `ket agent-proxy`, which translates stdio MCP calls to the shared loopback `ket serve-http` daemon and signs every edit locally—the daemon never sees an agent's private key.
+Each agent gets its own local `ML-DSA-87` key pair and a short-lived scoped certificate. Standard MCP hosts connect through `ket agent-proxy`, which translates stdio MCP calls to the shared loopback `ket daemon` and signs every edit locally—the daemon never sees an agent's private key.
 
 ## 1. Provision an Agent Key & Scoped Certificate
 
@@ -28,15 +28,15 @@ ket cert inspect "$HOME/.ket/agents/coder-1.cert"
 ket cert verify "$HOME/.ket/agents/coder-1.cert"
 ```
 
-## 2. Start the Shared Multi-Agent Daemon
+## 2. Choose a daemon profile
 
-Run one `ket serve-http` daemon per workspace on loopback using the focused 5-verb `--profile agent` surface (`ket_explore`, `ket_read`, `ket_check`, `ket_land`, `ket_resolve`):
+From an initialized workspace, omit `--daemon` on `ket agent-proxy` to start or discover a daemon automatically. The examples below pin a port and use the focused 5-verb `--profile agent` surface (`ket_explore`, `ket_read`, `ket_check`, `ket_land`, `ket_resolve`):
 
 ```sh
-ket serve-http . --profile agent --port 4173
+ket daemon start . --profile agent --port 4173
 ```
 
-The daemon writes its loopback address and per-session bearer token to `.ket/daemon.json` (mode `0600` on Unix / current-user ACL on Windows). When `ket agent-proxy` starts from the workspace root, it reads `.ket/daemon.json` automatically; if launched from another working directory, pass `KET_DAEMON_TOKEN` in the proxy's environment.
+The daemon writes its loopback address and per-session bearer token to `.ket/daemon.json` (mode `0600` on Unix / current-user ACL on Windows). When `ket agent-proxy` starts from the workspace root, it reads `.ket/daemon.json` automatically; if launched from another working directory, pass the matching `--daemon` address and `KET_DAEMON_TOKEN` in the proxy's environment.
 
 *(For a single-client local setup without HTTP, direct stdio MCP is also available via `ket serve . --profile agent`.)*
 

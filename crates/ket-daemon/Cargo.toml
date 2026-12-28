@@ -17,6 +17,7 @@ axum = { version = "0.8", default-features = false, features = ["http1", "json",
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
 futures-util = { version = "0.3", default-features = false }
 hmac = "0.12"
+http-body = "1"
 rand_core.workspace = true
 regex-automata = { version = "0.4", default-features = false, features = ["std", "syntax", "meta", "nfa-pikevm", "hybrid", "perf-literal", "unicode"] }
 subtle = "2"

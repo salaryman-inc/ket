@@ -20,11 +20,54 @@ use std::convert::Infallible;
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 use tokio::sync::{broadcast, oneshot};
 
+struct Activity {
+    active: usize,
+    last: Instant,
+    shutdown: bool,
+}
+
+struct RequestGuard(Arc<Mutex<Activity>>);
+
+impl Drop for RequestGuard {
+    fn drop(&mut self) {
+        let mut activity = self.0.lock().unwrap();
+        activity.active -= 1;
+        activity.last = Instant::now();
+    }
+}
+
+/// Retain activity until the response is dropped, preserving HTTP framing and trailers.
+struct ActiveBody {
+    inner: axum::body::Body,
+    _guard: RequestGuard,
+}
+
+impl http_body::Body for ActiveBody {
+    type Data = axum::body::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
 struct Access {
+    activity: Arc<Mutex<Activity>>,
     host: String,
     port: u16,
     bearer: String,
@@ -89,7 +132,13 @@ async fn authorize(State(access): State<Arc<Access>>, req: Request, next: Next) 
                 .into_response();
         }
     }
-    let mut response = next.run(req).await;
+    access.activity.lock().unwrap().active += 1;
+    let guard = RequestGuard(access.activity.clone());
+    let response = next.run(req).await;
+    let mut response = response.map(|inner| axum::body::Body::new(ActiveBody {
+        inner,
+        _guard: guard,
+    }));
     let res_headers = response.headers_mut();
     res_headers
         .entry(header::X_CONTENT_TYPE_OPTIONS)
@@ -150,7 +199,7 @@ async fn sync(State(state): State<Shared>) -> Json<Result<Option<String>, String
 
 async fn snapshot(State(state): State<Shared>) -> Json<Value> {
     let view = state.snapshot();
-    Json(json!({"status":view.status,"tracks":view.tracks}))
+    Json(json!({"status":view.status,"tracks":view.tracks,"upstream":state.events.upstream()}))
 }
 
 async fn events(
@@ -204,7 +253,16 @@ async fn events(
 }
 
 fn router(state: Shared, access: Arc<Access>) -> Router {
+    let activity = access.activity.clone();
     Router::new()
+        .route("/api/daemon/ping", get(|| async { StatusCode::NO_CONTENT }))
+        .route(
+            "/api/daemon/stop",
+            post(move || async move {
+                activity.lock().unwrap().shutdown = true;
+                StatusCode::NO_CONTENT
+            }),
+        )
         .merge(super::mcp::routes())
         .merge(super::ui::routes())
         .route("/rpc", post(rpc))
@@ -231,6 +289,8 @@ async fn refresh_external_commits(state: Shared) {
 pub struct KetHttpDaemon {
     pub addr: String,
     token: String,
+    activity: Arc<Mutex<Activity>>,
+    events: Arc<super::state::EventHub>,
     stop: Option<oneshot::Sender<()>>,
     handle: Option<JoinHandle<()>>,
 }
@@ -288,9 +348,16 @@ impl KetHttpDaemon {
             .store_root
             .clone();
         let state = Arc::new(Dispatcher::new(workspace, event_replay_capacity)?);
+        let activity = Arc::new(Mutex::new(Activity {
+            active: 0,
+            last: Instant::now(),
+            shutdown: false,
+        }));
+        let events = state.events.clone();
         let app = router(
             state.clone(),
             Arc::new(Access {
+                activity: activity.clone(),
                 host,
                 port: local_addr.port(),
                 bearer: format!("Bearer {token}"),
@@ -328,9 +395,26 @@ impl KetHttpDaemon {
         Ok(Self {
             addr,
             token,
+            events,
+            activity,
             stop: Some(stop),
             handle: Some(handle),
         })
+    }
+
+    pub fn should_stop(&self, timeout: Duration) -> bool {
+        let activity = self.activity.lock().unwrap();
+        activity.shutdown
+            || (!timeout.is_zero() && activity.active == 0 && activity.last.elapsed() >= timeout)
+            || self.handle.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
+    pub fn subscribe_origin(
+        &self,
+        url: String,
+        auth: Option<crate::remote::RemoteAuth>,
+    ) -> Result<(), String> {
+        super::upstream::subscribe(Arc::downgrade(&self.events), url, auth)
     }
 
     pub fn token(&self) -> &str {

@@ -2,12 +2,14 @@ mod access;
 mod agent_proxy;
 mod bench;
 mod bridge;
+mod daemon;
 mod daily;
 mod lens;
 mod maintenance;
 mod migration;
 mod provenance;
 mod release;
+mod remotes;
 mod secret;
 mod server;
 mod witness;
@@ -26,13 +28,13 @@ use ket_lang::{
     create_default_language_registry, unsafe_unsandboxed_env_enabled, SandboxPolicy,
 };
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 
 mod watch;
 
 #[derive(Parser)]
 #[command(
     name = "ket",
+    help_template = grouped_help(),
     version = env!("CARGO_PKG_VERSION"),
     about = "ket — Semantic Version Control & Agentic Frontier Engine"
 )]
@@ -107,9 +109,12 @@ struct SyncArgs {
     work_dir: Option<PathBuf>,
     #[arg(long)]
     store: Option<PathBuf>,
-    /// Optional Ket remote directory or hosted HTTP(S) `ket-server` repo URL for pull -> reconcile -> push sync
+    /// Named remote, directory, or hosted repository URL (defaults to origin for bare sync)
     #[arg(long)]
     remote: Option<String>,
+    /// Only update the local lens, even when origin is configured
+    #[arg(long, conflicts_with = "remote")]
+    local: bool,
     #[command(flatten)]
     auth: bridge::RemoteAuthArgs,
     /// Optional trusted peer ML-DSA-87 public key JSON file(s) for zero-trust remote sync
@@ -264,25 +269,39 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Run shared multi-agent HTTP + SSE + JSON-RPC daemon
-    ServeHttp {
-        src_dir: PathBuf,
-        #[arg(long)]
-        store: Option<PathBuf>,
-        #[arg(long, default_value_t = 4173)]
-        port: u16,
-        #[arg(long, default_value = "full")]
-        profile: String,
-        #[arg(long)]
-        webhook_url: Option<String>,
-        #[arg(long)]
-        webhook_secret: Option<String>,
-        /// Allow witnesses to execute without full OS-level isolation if host primitives are unavailable
-        #[arg(long)]
-        unsafe_unsandboxed_witnesses: bool,
-    },
+    /// Manage the shared local workspace daemon
+    Daemon(Box<daemon::Options>),
+    /// Configure named repository URLs and filesystem remotes
+    Remote(Box<remotes::Options>),
     #[command(flatten)]
     Daily(Box<daily::Command>),
+}
+
+fn grouped_help() -> &'static str {
+    static TEMPLATE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TEMPLATE.get_or_init(|| {
+        use std::fmt::Write;
+        let mut groups = [String::new(), String::new(), String::new()];
+        let commands = Commands::augment_subcommands(clap::Command::new("ket"));
+        for cmd in commands.get_subcommands().filter(|c| !c.is_hide_set()) {
+            let name = cmd.get_name();
+            let group = match name {
+                "clone" | "init" | "status" | "diff" | "check" | "land" | "sync" | "resolve"
+                | "goal" | "proposal" | "promote" | "log" | "show" | "revert" | "checkout"
+                | "track" | "integrate" | "push" | "pull" => 0,
+                "daemon" | "lens" | "watch" | "agent-proxy" | "lsp" | "runner" | "serve" | "open" => 1,
+                _ => 2,
+            };
+            let about = cmd.get_about().map_or_else(String::new, ToString::to_string);
+            writeln!(groups[group], "  {name:14}  {about}").unwrap();
+        }
+        let [daily, agents, admin] = groups;
+        format!(
+            "{{about}}\n\n{{usage-heading}} {{usage}}\n\nDaily Workflow:\n{daily}\n\
+             Agents, Lenses & Daemon:\n{agents}\n\
+             Environments, Security & Admin:\n{admin}\nOptions:\n{{options}}"
+        )
+    })
 }
 
 fn parse_profile(s: &str) -> McpProfile {
@@ -338,7 +357,7 @@ fn main() {
 fn run(cli: Cli) -> Result<(), String> {
     if !matches!(
         cli.command,
-        Commands::Serve { .. } | Commands::ServeHttp { .. } | Commands::ProbeWorker { .. }
+        Commands::Serve { .. } | Commands::Daemon(_) | Commands::ProbeWorker { .. }
     ) {
         ket_daemon::workspace::use_probe_process()?;
     }
@@ -361,7 +380,18 @@ fn run(cli: Cli) -> Result<(), String> {
         Commands::Watch(options) => return options.run(),
         Commands::Lens(command) => return lens::run(*command),
         Commands::AgentProxy(options) => return options.run(),
-        Commands::Lsp { workspace } => return ket_lsp::run_stdio(workspace),
+        Commands::Lsp { workspace } => {
+            let ensure_workspace = |path: &Path| -> Result<(), String> {
+                if std::env::var_os("KET_DAEMON_ADDR").is_none() {
+                    if let Some(root) = find_ket_workspace_root(path) {
+                        daemon::ensure(&root, &root)?;
+                    }
+                }
+                Ok(())
+            };
+            ensure_workspace(workspace.as_deref().unwrap_or_else(|| Path::new(".")))?;
+            return ket_lsp::run_stdio_with_workspace(workspace, ensure_workspace);
+        }
         Commands::Sign {
             payload_b64,
             key_file,
@@ -525,6 +555,10 @@ fn run(cli: Cli) -> Result<(), String> {
                         let resolved_src = src.unwrap_or_else(|| resolved_work.clone());
                         (resolved_work, resolved_src, store, None)
                     };
+                let client = daemon::ensure(
+                    &effective_src,
+                    effective_store.as_deref().unwrap_or(&effective_src),
+                )?;
                 let mut ws =
                     KetWorkspaceServer::new(&effective_src, effective_store, McpProfile::Full)?
                         .with_unsafe_unsandboxed_witnesses(
@@ -549,7 +583,6 @@ fn run(cli: Cli) -> Result<(), String> {
                 };
                 let effective_goal = goal.or_else(|| manifest.as_ref().and_then(|m| m.goal_id.clone()));
                 daily::prepare_land(&mut ws, &effective_work_dir)?;
-                let client = DaemonClient::discover(&ws.store_root)?;
                 let options = LensLandOptions {
                     goal_id: effective_goal,
                     signer: Some(signer_key),
@@ -615,6 +648,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 work_dir,
                 store,
                 remote,
+                local,
                 auth,
                 trusted_keys,
                 trusted_cas,
@@ -634,7 +668,17 @@ fn run(cli: Cli) -> Result<(), String> {
             } else {
                 None
             };
-            let effective_remote = remote.or_else(|| positional_remote.clone());
+            if local && positional_remote.is_some() {
+                return Err("--local cannot be used with a remote".into());
+            }
+            let mut effective_remote = remote.or_else(|| positional_remote.clone());
+            if !local && effective_remote.is_none() && src_dir.is_none() && work_dir.is_none() {
+                let (src, store, _, _) = daily::resolve_workspace_context(None, store.clone())?;
+                let ws = KetWorkspaceServer::new(src, store, McpProfile::Full)?;
+                if let Some(configured) = ws.remotes.get("origin") {
+                    effective_remote = Some(configured.url.clone());
+                }
+            }
             let effective_src = if positional_remote.is_some() {
                 None
             } else {
@@ -661,8 +705,11 @@ fn run(cli: Cli) -> Result<(), String> {
                 } else {
                     (daily::work_dir(effective_src)?, store, work_dir)
                 };
+                daemon::ensure(&resolved_src, resolved_store.as_deref().unwrap_or(&resolved_src))?;
                 let mut ws = KetWorkspaceServer::new(&resolved_src, resolved_store, McpProfile::Full)?;
                 bridge::load_trusted_keys_and_cas(&mut ws, &trusted_keys, &trusted_cas)?;
+                let remote_target = ws.remotes.get(&remote_target)
+                    .map_or(remote_target, |configured| configured.url.clone());
                 let stats = ket_daemon::remote::sync_target(
                     &mut ws,
                     &remote_target,
@@ -727,7 +774,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     }
                 };
                 let client =
-                    DaemonClient::discover(resolved_store.as_deref().unwrap_or(&resolved_src))?;
+                    daemon::ensure(&resolved_src, resolved_store.as_deref().unwrap_or(&resolved_src))?;
                 let revision = client.as_ref().map(DaemonClient::sync).transpose()?;
                 let mut ws =
                     KetWorkspaceServer::new(&resolved_src, resolved_store, McpProfile::Full)?;
@@ -979,45 +1026,8 @@ fn run(cli: Cli) -> Result<(), String> {
                 );
             serve_stdio(&mut ws)?;
         }
-        Commands::ServeHttp {
-            src_dir,
-            store,
-            port,
-            profile,
-            webhook_url,
-            webhook_secret,
-            unsafe_unsandboxed_witnesses,
-        } => {
-            let mut ws = KetWorkspaceServer::new(&src_dir, store, parse_profile(&profile))?
-                .with_unsafe_unsandboxed_witnesses(
-                    unsafe_unsandboxed_witnesses || unsafe_unsandboxed_env_enabled(),
-                );
-            let secret = webhook_secret.or_else(|| std::env::var("KET_WEBHOOK_SECRET").ok());
-            if let Some(u) = webhook_url {
-                if let Some(ref s) = secret {
-                    ws.add_proposal_webhook_with_secret(u, s);
-                } else {
-                    ws.add_proposal_webhook(u);
-                }
-            }
-            let shared = Arc::new(Mutex::new(ws));
-            let (stop, stopped) = std::sync::mpsc::sync_channel(1);
-            ctrlc::set_handler(move || {
-                let _ = stop.try_send(());
-            })
-            .map_err(|e| format!("Cannot install daemon shutdown handler: {e}"))?;
-            let daemon = KetHttpDaemon::start_with_auth(
-                shared,
-                port,
-                std::env::var("KET_DAEMON_TOKEN").ok(),
-            )?;
-            println!(
-                "ket Rust daemon listening at {} (MCP /mcp, POST /rpc, GET /, GET /api/snapshot, GET /events)",
-                daemon.addr
-            );
-            stopped.recv().map_err(|e| e.to_string())?;
-            drop(daemon);
-        }
+        Commands::Daemon(options) => return options.run(),
+        Commands::Remote(options) => return options.run(),
     }
     Ok(())
 }

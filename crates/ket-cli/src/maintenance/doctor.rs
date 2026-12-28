@@ -41,7 +41,7 @@ pub(super) fn run(root: &Path) {
     match daemon(&dir.join("daemon.json")) {
         Ok(message) => println!("Daemon: {message}"),
         Err(e) => {
-            println!("WARN daemon: {e}. Check ket serve-http and refresh stale daemon metadata.");
+            println!("WARN daemon: {e}. Check ket daemon status and refresh stale daemon metadata.");
         }
     }
 }
@@ -259,7 +259,7 @@ fn daemon(path: &Path) -> Result<String, String> {
             Ok(()) if advertised => {
                 return Err("stale daemon registration, daemon.lock is free".into())
             }
-            Ok(()) => return Ok("no active registration. Start ket serve-http if needed.".into()),
+            Ok(()) => return Ok("no active registration. Run ket daemon start if needed.".into()),
             Err(TryLockError::WouldBlock) if !advertised => {
                 return Err("daemon.lock is busy but daemon.json is missing".into())
             }
@@ -285,7 +285,7 @@ fn daemon(path: &Path) -> Result<String, String> {
             SocketAddr::from(([127, 0, 0, 1], port))
         }
     } else {
-        SocketAddr::from(([127, 0, 0, 1], 4173))
+        return Ok("no active registration. Run ket daemon start if needed.".into());
     };
     if !addr.ip().is_loopback() {
         return Err("refusing non-loopback address".into());
@@ -294,10 +294,6 @@ fn daemon(path: &Path) -> Result<String, String> {
     let mut stream =
         match TcpStream::connect_timeout(&addr, limit) {
             Ok(stream) => stream,
-            Err(_) if !advertised => return Ok(
-                "no registration or listener on default port 4173. Start ket serve-http if needed."
-                    .into(),
-            ),
             Err(e) => {
                 return Err(format!(
                     "stale registration or unreachable listener at {addr}: {e}"

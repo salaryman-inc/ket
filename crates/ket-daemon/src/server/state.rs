@@ -26,6 +26,7 @@ const MIN_BROADCAST_CAPACITY: usize = 128;
 const MAX_OPTIMISTIC_VERIFICATION_RETRIES: usize = 3;
 
 struct EventHubInner {
+    upstream: Option<Value>,
     buffer: EventReplayBuffer<KetEvent>,
     tx: broadcast::Sender<KetEvent>,
 }
@@ -50,6 +51,7 @@ impl EventHub {
         Self {
             tenant: tenant.into(),
             inner: Mutex::new(EventHubInner {
+                upstream: None,
                 buffer: EventReplayBuffer::new(capacity),
                 tx,
             }),
@@ -73,8 +75,15 @@ impl EventHub {
                 .with_actor_id(actor_id)
                 .with_goal_id(goal_id)
         });
+        if event.event_type == "upstream.frontier" {
+            guard.upstream = Some(event.payload.clone());
+        }
         let _ = guard.tx.send(event.clone());
         event
+    }
+
+    pub(super) fn upstream(&self) -> Option<Value> {
+        self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).upstream.clone()
     }
 
     pub(super) fn subscribe_live(&self) -> broadcast::Receiver<KetEvent> {

@@ -212,6 +212,9 @@ pub(crate) fn compute_config_trust_anchor_mac(
         "releaseTrustRoots": &cfg.release_trust_roots,
         "externalPlugins": &cfg.external_plugins,
     });
+    if !cfg.remotes.is_empty() {
+        canonical["remotes"] = serde_json::json!(&cfg.remotes);
+    }
     if cfg.superposition != super::SuperpositionPolicy::default() {
         canonical["superposition"] = serde_json::json!(&cfg.superposition);
     }

@@ -171,30 +171,11 @@ fn two_certified_proxies_and_stdio_observe_land_conflict_and_resolution() {
             ],
         );
     }
-    let mut daemon = Process(
-        ket(&root)
-            .args(["serve-http", ".", "--profile", "agent", "--port", "0"])
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    let start = Instant::now();
-    let descriptor: Value = loop {
-        if let Ok(raw) = fs::read(root.join(".ket/daemon.json")) {
-            break serde_json::from_slice(&raw).unwrap();
-        }
-        assert!(
-            daemon.0.try_wait().unwrap().is_none() && start.elapsed() < Duration::from_secs(20)
-        );
-        thread::sleep(Duration::from_millis(25));
-    };
     let proxy = |actor: &str| {
         Peer::start(
             &root,
             &[
                 "agent-proxy",
-                "--daemon",
-                descriptor["addr"].as_str().unwrap(),
                 "--cert",
                 &format!("../{actor}.cert"),
                 "--key",
@@ -1406,7 +1387,7 @@ fn agent_proxy_and_stdio_expose_clean_schemas_descriptions_and_prompts() {
 
     let mut daemon = Process(
         ket(&root)
-            .args(["serve-http", ".", "--profile", "agent", "--port", "0"])
+            .args(["daemon", "start", "--foreground", ".", "--profile", "agent", "--port", "0"])
             .stdout(Stdio::null())
             .spawn()
             .unwrap(),
@@ -1682,7 +1663,7 @@ fn agent_proxy_filtered_explore_search_and_projected_file_read_deps() {
 
     let mut daemon = Process(
         ket(&root)
-            .args(["serve-http", ".", "--profile", "agent", "--port", "0"])
+            .args(["daemon", "start", "--foreground", ".", "--profile", "agent", "--port", "0"])
             .stdout(Stdio::null())
             .spawn()
             .unwrap(),
@@ -2030,7 +2011,7 @@ sys.exit(1 if failed else 0)
     let mut daemon = Process(
         ket(&root)
             .env("KET_TRUST_PROJECT_RUNNERS", "1")
-            .args(["serve-http", ".", "--profile", "agent", "--port", "0"])
+            .args(["daemon", "start", "--foreground", ".", "--profile", "agent", "--port", "0"])
             .stdout(Stdio::null())
             .spawn()
             .unwrap(),
@@ -2240,7 +2221,7 @@ with open(out_cert, "r") as f:
 
     let mut daemon = Process(
         ket(&root)
-            .args(["serve-http", ".", "--profile", "agent", "--port", "0"])
+            .args(["daemon", "start", "--foreground", ".", "--profile", "agent", "--port", "0"])
             .stdout(Stdio::null())
             .spawn()
             .unwrap(),
@@ -2418,7 +2399,7 @@ fn short_ttl_hosted_ca_oidc_renewal_rotates_and_revocation_fails_closed() {
 
     let mut daemon = Process(
         ket(&root)
-            .args(["serve-http", ".", "--profile", "agent", "--port", "0"])
+            .args(["daemon", "start", "--foreground", ".", "--profile", "agent", "--port", "0"])
             .stdout(Stdio::null())
             .spawn()
             .unwrap(),
@@ -2849,7 +2830,7 @@ sys.stdout.write(json.dumps(cert))
 
         let mut daemon = Process(
             ket(&root)
-                .args(["serve-http", ".", "--profile", "agent", "--port", "0"])
+                .args(["daemon", "start", "--foreground", ".", "--profile", "agent", "--port", "0"])
                 .stdout(Stdio::null())
                 .spawn()
                 .unwrap(),
@@ -3020,7 +3001,7 @@ sys.exit(1 if failed else 0)
         let mut daemon = Process(
             ket(&root)
                 .env("KET_TRUST_PROJECT_RUNNERS", trust)
-                .args(["serve-http", ".", "--profile", "agent", "--port", "0"])
+                .args(["daemon", "start", "--foreground", ".", "--profile", "agent", "--port", "0"])
                 .stdout(Stdio::null())
                 .spawn()
                 .unwrap(),

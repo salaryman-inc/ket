@@ -114,6 +114,6 @@ See [SYNC.md](../SYNC.md) for details on Git cursor tracking and native filesyst
 
 ## 6. Next Steps
 
-- **Connect Claude Code, Cursor, or Codex:** Follow [Connecting Coding Agents](connecting-coding-agents.md) to run `ket serve-http` and `ket agent-proxy` with scoped short-lived certificates.
+- **Connect Claude Code, Cursor, or Codex:** Follow [Connecting Coding Agents](connecting-coding-agents.md) to run `ket daemon start` and `ket agent-proxy` with scoped short-lived certificates.
 - **Enable project tests & team policies:** Follow [Security & Capability Policy Guide](security-capability-policy-guide.md) to configure `.ket/config.json`, OS-sandboxed test runners, red-to-green gates, and capability delegation.
 - **Verify store integrity at any time:** Run `ket fsck` to check every hash-chained audit entry, signature, and checkpoint root.

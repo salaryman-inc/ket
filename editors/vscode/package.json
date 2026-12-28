@@ -78,7 +78,7 @@
         "ket.webUiUrl": {
           "type": "string",
           "default": "",
-          "description": "Optional override URL for the local ket serve-http Web Review UI. Auto-discovered from .ket/daemon.json when blank."
+          "description": "Optional override URL for the local Ket daemon Web Review UI. Auto-discovered from .ket/daemon.json when blank."
         }
       }
     }

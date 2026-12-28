@@ -255,9 +255,17 @@ fn is_default_git_export_policy(policy: &GitExportPolicy) -> bool {
     *policy == GitExportPolicy::default()
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteConfig {
+    pub url: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistedKetConfig {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub remotes: BTreeMap<String, RemoteConfig>,
     pub superposition: SuperpositionPolicy,
     pub version: u32,
     pub domain: String,
@@ -300,6 +308,8 @@ pub struct PersistedKetConfig {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct PersistedKetConfigWire {
+    #[serde(default)]
+    remotes: BTreeMap<String, RemoteConfig>,
     #[serde(default)]
     superposition: SuperpositionPolicy,
     #[serde(
@@ -353,6 +363,7 @@ impl<'de> serde::Deserialize<'de> for PersistedKetConfig {
     {
         let wire = PersistedKetConfigWire::deserialize(deserializer)?;
         Ok(Self {
+            remotes: wire.remotes,
             superposition: wire.superposition,
             version: wire.version,
             domain: wire.domain,
@@ -1847,6 +1858,7 @@ pub struct KetWorkspaceServer {
     staged_webhook_events: Arc<Mutex<Vec<ProposalEvent>>>,
     webhook_config: WebhookConfig,
     webhook_auto_dispatch: bool,
+    pub remotes: BTreeMap<String, RemoteConfig>,
     pub tracks_config: Option<TracksConfig>,
     pub superposition_policy: SuperpositionPolicy,
     staged_escalations: RefCell<BTreeSet<String>>,
@@ -1962,7 +1974,10 @@ impl KetWorkspaceServer {
         };
         let mut load_keys = KeyRegistry::default();
         if let Some(ref cfg) = parsed_config {
-            identity::verify_trust_anchors(&store_root, key_home, cfg, parsed_state.as_ref())?;
+            let verified = identity::verify_trust_anchors(&store_root, key_home, cfg, parsed_state.as_ref())?;
+            if !verified && !cfg.remotes.is_empty() {
+                return Err("Cannot authenticate configured remotes without the workspace trust key".into());
+            }
             for (aid, pk) in &cfg.public_keys {
                 load_keys.register_public_key(aid, pk);
             }
@@ -2181,6 +2196,7 @@ impl KetWorkspaceServer {
             staged_webhook_events,
             webhook_config: WebhookConfig::default(),
             webhook_auto_dispatch: true,
+            remotes: BTreeMap::new(),
             tracks_config: None,
             superposition_policy: SuperpositionPolicy::default(),
             staged_escalations: RefCell::default(),
@@ -5446,6 +5462,7 @@ impl KetWorkspaceServer {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         let mut cfg = PersistedKetConfig {
+            remotes: self.remotes.clone(),
             superposition: self.superposition_policy.clone(),
             version: 1,
             domain: "ket.local".to_string(),
@@ -5504,6 +5521,8 @@ impl KetWorkspaceServer {
                 identity::compute_state_trust_anchor_mac(&trust_key, &cfg_mac, &state)?;
             cfg.trust_anchor_mac = Some(cfg_mac);
             state.trust_anchor_mac = Some(state_mac);
+        } else if !cfg.remotes.is_empty() {
+            return Err("Cannot persist remotes without the workspace trust key".into());
         }
 
         let log_tip = self.log.tip_hash();
@@ -5809,6 +5828,7 @@ impl KetWorkspaceServer {
     }
 
     fn apply_persisted_config(&mut self, cfg: PersistedKetConfig) -> Result<(), String> {
+        self.remotes = cfg.remotes;
         self.key_id = cfg.key_id;
         self.persisted_actors.replace(cfg.public_keys.keys().cloned().collect());
         self.access = cfg.access;
@@ -10265,6 +10285,7 @@ pub fn init_ket_workspace_with_options(
     human_actors.insert(enrolled_actor);
 
     let mut cfg = PersistedKetConfig {
+        remotes: BTreeMap::new(),
         superposition: SuperpositionPolicy::default(),
         version: 1,
         domain: "ket.local".to_string(),

@@ -457,7 +457,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       const url = buildReviewUiUrl(client);
       if (!url) {
         await vscode.window.showWarningMessage(
-          "No running ket serve-http daemon found. Start one with `ket serve-http .`."
+          "No running Ket daemon found. Start one with `ket daemon start .`."
         );
         return;
       }
@@ -479,7 +479,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         );
         if (!url) {
           await vscode.window.showWarningMessage(
-            "No running ket serve-http daemon found. Start one with `ket serve-http .`."
+            "No running Ket daemon found. Start one with `ket daemon start .`."
           );
           return;
         }

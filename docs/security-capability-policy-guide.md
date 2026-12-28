@@ -62,10 +62,10 @@ Project test runners are **disabled by default** so opening an untrusted reposit
 }
 ```
 
-To opt in to running configured project commands in a trusted session, set `KET_TRUST_PROJECT_RUNNERS=1` in the process running `ket check`, `ket land`, `ket serve`, or `ket serve-http`:
+To opt in to running configured project commands in a trusted session, set `KET_TRUST_PROJECT_RUNNERS=1` in the process running `ket check`, `ket land`, `ket serve`, or `ket daemon start`:
 
 ```sh
-KET_TRUST_PROJECT_RUNNERS=1 ket serve-http . --profile agent --port 4173
+KET_TRUST_PROJECT_RUNNERS=1 ket daemon start . --profile agent --port 4173
 ```
 
 Key guarantees:

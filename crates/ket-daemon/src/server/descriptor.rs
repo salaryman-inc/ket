@@ -97,13 +97,9 @@ impl DaemonClient {
     pub fn discover(root: &Path) -> Result<Option<Self>, String> {
         let dir = root.join(".ket");
         if !dir
-            .join("daemon.json")
+            .join("daemon.lock")
             .try_exists()
             .map_err(|e| e.to_string())?
-            || !dir
-                .join("daemon.lock")
-                .try_exists()
-                .map_err(|e| e.to_string())?
         {
             return Ok(None);
         }
@@ -124,11 +120,37 @@ impl DaemonClient {
                 .and_then(|p| p.parse::<u16>().ok())
                 .is_none_or(|port| port == 0)
             || descriptor.token.is_empty()
+            || !descriptor.token.bytes().all(|b| b.is_ascii_graphic())
         {
             return Err("Invalid local daemon address, token or schemaVersion".into());
         }
         Ok(Some(Self(descriptor)))
     }
+
+    pub fn ping(&self) -> Result<(), String> {
+        let response = Self::fast_http_agent()
+            .get(format!("{}/api/daemon/ping", self.addr()))
+            .header("Authorization", format!("Bearer {}", self.0.token))
+            .call()
+            .map_err(|e| format!("Daemon unavailable: {e}"))?;
+        if response.status() != 204 {
+            return Err("Unexpected daemon ping response".into());
+        }
+        Ok(())
+    }
+
+    pub fn shutdown(&self) -> Result<(), String> {
+        let response = Self::fast_http_agent()
+            .post(format!("{}/api/daemon/stop", self.addr()))
+            .header("Authorization", format!("Bearer {}", self.0.token))
+            .send_empty()
+            .map_err(|e| format!("Daemon stop failed: {e}"))?;
+        if response.status() != 204 {
+            return Err("Unexpected daemon shutdown response".into());
+        }
+        Ok(())
+    }
+
     fn http_agent() -> ureq::Agent {
         ureq::Agent::config_builder()
             .proxy(None)

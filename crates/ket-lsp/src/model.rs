@@ -414,7 +414,7 @@ impl LspWorkspaceState {
         }
     }
 
-    /// Strictly read-only, lock-free local fallback when no `ket serve-http` daemon is running.
+    /// Strictly read-only, lock-free local fallback when no `ket daemon` is running.
     #[cfg(test)]
     pub(crate) fn from_local_workspace(root: &Path) -> Result<Self, String> {
         let mut cache = LocalWorkspaceCache::default();

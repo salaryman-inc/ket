@@ -88,6 +88,12 @@ fn parse_sse_signal(event_name: &str, data: &str) -> (Option<u64>, Option<SseSig
                 let frontier = env.payload["frontier"].as_str().map(str::to_owned);
                 Some(SseSignal::Connected(frontier))
             }
+            "upstream.frontier" => {
+                if let Some(frontier) = env.payload["frontier"].as_str() {
+                    eprintln!("Origin frontier {frontier:?} available. Run ket sync to reconcile.");
+                }
+                None
+            }
             "frontier.advanced" => {
                 let frontier = env.payload["frontier"].as_str().map(str::to_owned);
                 Some(frontier.map_or(SseSignal::Refresh, SseSignal::Frontier))
@@ -345,6 +351,7 @@ impl Watch {
     pub(super) fn run(&self) -> Result<(), String> {
         let (src_dir, work_dir, store) = self.resolve_targets()?;
         let store_root = store.as_deref().unwrap_or(&src_dir).to_path_buf();
+        crate::daemon::ensure(&src_dir, &store_root)?;
         let log = store_root.join(".ket/log.jsonl");
         let mut state = WatchState::default();
 

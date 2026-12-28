@@ -69,7 +69,7 @@ pub(crate) fn normalize_loopback_origin(raw: &str) -> Option<String> {
     Some(format!("{scheme}://{host}"))
 }
 
-/// Discover a running `ket serve-http` daemon via env override or `.ket/daemon.json`.
+/// Discover a running `ket daemon` via env override or `.ket/daemon.json`.
 pub(crate) fn discover_endpoint(workspace_root: &Path) -> Option<DaemonEndpoint> {
     if let (Ok(addr), Ok(token)) = (
         std::env::var("KET_DAEMON_ADDR"),

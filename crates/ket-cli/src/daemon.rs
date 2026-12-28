@@ -1,0 +1,309 @@
+use crate::{
+    bridge, daily, parse_profile, unsafe_unsandboxed_env_enabled, DaemonClient, KetHttpDaemon,
+    KetWorkspaceServer,
+};
+use std::fmt::Write;
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+#[cfg(windows)]
+use win_custody::Launch as Command;
+
+#[derive(clap::Args)]
+pub(super) struct Options {
+    #[command(subcommand)]
+    action: Action,
+}
+
+#[derive(clap::Subcommand)]
+enum Action {
+    /// Start a detached loopback daemon, or serve in this terminal
+    Start(Box<Start>),
+    /// Stop the registered daemon
+    Stop,
+    /// Show the listening address without credentials
+    Status,
+    /// Print a private authenticated Web Review link
+    Ui,
+    /// Print the most recent background daemon log
+    Logs,
+}
+
+#[derive(clap::Args)]
+struct Start {
+    src_dir: Option<PathBuf>,
+    #[arg(long)]
+    store: Option<PathBuf>,
+    #[arg(long)]
+    foreground: bool,
+    #[arg(long, hide = true)]
+    managed: bool,
+    #[arg(long, default_value_t = 0)]
+    port: u16,
+    #[arg(long, value_parser = ["agent", "full"], default_value = "full")]
+    profile: String,
+    #[arg(long)]
+    offline: bool,
+    /// Idle lifetime in seconds (default 1200, 0 disables)
+    #[arg(long)]
+    idle_timeout_secs: Option<u64>,
+    #[arg(long)]
+    webhook_url: Option<String>,
+    #[arg(long)]
+    webhook_secret: Option<String>,
+    #[arg(long)]
+    unsafe_unsandboxed_witnesses: bool,
+}
+
+fn context() -> Result<(PathBuf, PathBuf), String> {
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    if cwd.join(".ket/daemon.lock").is_file() {
+        return Ok((cwd.clone(), cwd));
+    }
+    let (src, store, _, _) = daily::resolve_workspace_context(None, None)?;
+    let root = store.unwrap_or_else(|| src.clone());
+    Ok((src, root))
+}
+
+pub(super) fn ensure(src: &Path, root: &Path) -> Result<Option<DaemonClient>, String> {
+    if !root.join(".ket/config.json").is_file() {
+        return DaemonClient::discover(root);
+    }
+    background(src, root, None).map(Some)
+}
+
+pub(super) fn local() -> Result<DaemonClient, String> {
+    let (src, root) = context()?;
+    ensure(&src, &root)?.ok_or_else(|| "Run ket init first".into())
+}
+
+/// Windows must inherit only the log and null handles. Inheriting the caller's
+/// capture pipes keeps CLI clients waiting for EOF until the daemon exits.
+fn background(src: &Path, root: &Path, options: Option<&Start>) -> Result<DaemonClient, String> {
+    let dir = root.join(".ket");
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("daemon.start.lock"))
+        .map_err(|e| e.to_string())?;
+    lock.lock().map_err(|e| e.to_string())?;
+    if let Some(client) = DaemonClient::discover(root)? {
+        client.ping()?;
+        if options.is_some() {
+            return Err("Daemon already running. Stop it before changing options".into());
+        }
+        return Ok(client);
+    }
+    let log = dir.join("daemon.log");
+    ket_crypto::persistence::write_private(&log, &[], true)?;
+    let out = File::options()
+        .append(true)
+        .open(&log)
+        .map_err(|e| e.to_string())?;
+    let mut cmd = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
+    cmd.args(["daemon", "start", "--managed"])
+        .arg(src)
+        .arg("--store")
+        .arg(root);
+    #[cfg(not(windows))]
+    cmd.stdin(Stdio::null())
+        .stdout(out.try_clone().map_err(|e| e.to_string())?)
+        .stderr(out);
+    if let Some(opts) = options {
+        cmd.arg("--port")
+            .arg(opts.port.to_string())
+            .arg("--profile")
+            .arg(&opts.profile);
+        if let Some(timeout) = opts.idle_timeout_secs {
+            cmd.arg("--idle-timeout-secs").arg(timeout.to_string());
+        }
+        if opts.offline {
+            cmd.arg("--offline");
+        }
+        if opts.unsafe_unsandboxed_witnesses {
+            cmd.arg("--unsafe-unsandboxed-witnesses");
+        }
+        if let Some(url) = &opts.webhook_url {
+            cmd.arg("--webhook-url").arg(url);
+        }
+        if let Some(secret) = &opts.webhook_secret {
+            cmd.env("KET_WEBHOOK_SECRET", secret);
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    let input = win_custody::null_device().map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    cmd.stdin(&input)
+        .stdout(&out)
+        .stderr(&out)
+        .creation_flags(0x0000_0200);
+    let child = cmd.spawn().map_err(|e| format!("Spawn daemon: {e}"))?;
+    #[cfg(not(windows))]
+    let mut child = child;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        #[cfg(windows)]
+        let status = child.exit_code();
+        #[cfg(not(windows))]
+        let status = child.try_wait();
+        if status.map_err(|e| e.to_string())?.is_some() {
+            return Err("Daemon startup failed. See ket daemon logs".into());
+        }
+        if let Ok(Some(client)) = DaemonClient::discover(root) {
+            if client.ping().is_ok() {
+                #[cfg(not(windows))]
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                return Ok(client);
+            }
+        }
+        if Instant::now() >= deadline {
+            #[cfg(not(windows))]
+            {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            #[cfg(windows)]
+            {
+                let _ = child.terminate(1);
+                let _ = child.wait(Some(Duration::from_secs(2)));
+            }
+            return Err("Timed out waiting for daemon. See ket daemon logs".into());
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+}
+
+impl Options {
+    pub(super) fn run(self) -> Result<(), String> {
+        if let Action::Start(opts) = self.action {
+            return opts.run();
+        }
+        let (src, root) = context()?;
+        match self.action {
+            Action::Start(_) => unreachable!(),
+            Action::Logs => print!(
+                "{}",
+                fs::read_to_string(root.join(".ket/daemon.log"))
+                    .map_err(|e| format!("Read daemon log: {e}"))?
+            ),
+            Action::Ui => {
+                let client = background(&src, &root, None)?;
+                let token = client.token_for(client.addr()).unwrap();
+                let mut encoded = String::new();
+                for b in token.bytes() {
+                    if b.is_ascii_alphanumeric() {
+                        encoded.push(char::from(b));
+                    } else {
+                        write!(encoded, "%{b:02X}").unwrap();
+                    }
+                }
+                println!("{}/#token={encoded}", client.addr());
+            }
+            Action::Status => match DaemonClient::discover(&root)? {
+                Some(client) => {
+                    client.ping()?;
+                    println!("Running at {}", client.addr());
+                }
+                None => println!("Stopped"),
+            },
+            Action::Stop => {
+                if let Some(client) = DaemonClient::discover(&root)? {
+                    client.shutdown()?;
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    while root.join(".ket/daemon.json").exists() {
+                        if Instant::now() >= deadline {
+                            return Err("Daemon shutdown timed out".into());
+                        }
+                        std::thread::sleep(Duration::from_millis(40));
+                    }
+                }
+                println!("Stopped");
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Start {
+    fn run(self) -> Result<(), String> {
+        let (src, store, _, _) =
+            daily::resolve_workspace_context(self.src_dir.clone(), self.store.clone())?;
+        let root = store.as_deref().unwrap_or(&src);
+        if !self.foreground && !self.managed {
+            println!("Running at {}", background(&src, root, Some(&self))?.addr());
+            return Ok(());
+        }
+        let timeout = if self.foreground {
+            0
+        } else if let Some(seconds) = self.idle_timeout_secs {
+            seconds
+        } else {
+            std::env::var("KET_DAEMON_IDLE_TIMEOUT_SECS")
+                .ok()
+                .map(|v| v.parse::<u64>())
+                .transpose()
+                .map_err(|_| "Invalid daemon idle timeout")?
+                .unwrap_or(1200)
+        };
+        let mut ws = KetWorkspaceServer::new(&src, store.clone(), parse_profile(&self.profile))?
+            .with_unsafe_unsandboxed_witnesses(
+                self.unsafe_unsandboxed_witnesses || unsafe_unsandboxed_env_enabled(),
+            );
+        if let Some(url) = self.webhook_url {
+            if let Some(secret) = self
+                .webhook_secret
+                .or_else(|| std::env::var("KET_WEBHOOK_SECRET").ok())
+            {
+                ws.add_proposal_webhook_with_secret(url, secret);
+            } else {
+                ws.add_proposal_webhook(url);
+            }
+        }
+        let origin = ws
+            .remotes
+            .get("origin")
+            .filter(|r| !self.offline && ket_daemon::remote::is_http_remote(&r.url))
+            .cloned();
+        let subscription = origin
+            .map(|r| {
+                bridge::RemoteAuthArgs::default()
+                    .resolve()
+                    .map(|auth| (r.url, auth))
+            })
+            .transpose()?;
+        let (stop, stopped) = std::sync::mpsc::sync_channel(1);
+        ctrlc::set_handler(move || {
+            let _ = stop.try_send(());
+        })
+        .map_err(|e| e.to_string())?;
+        let daemon = KetHttpDaemon::start_with_auth(
+            Arc::new(Mutex::new(ws)),
+            self.port,
+            std::env::var("KET_DAEMON_TOKEN").ok(),
+        )?;
+        if let Some((url, auth)) = subscription {
+            daemon.subscribe_origin(url, auth)?;
+        }
+        println!("ket Rust daemon listening at {}", daemon.addr);
+        while !daemon.should_stop(Duration::from_secs(timeout))
+            && root.join(".ket/daemon.lock").exists()
+        {
+            if stopped.recv_timeout(Duration::from_millis(100)).is_ok() {
+                break;
+            }
+        }
+        Ok(())
+    }
+}

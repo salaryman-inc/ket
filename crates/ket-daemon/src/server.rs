@@ -6,6 +6,7 @@ mod prompts;
 mod resources;
 mod state;
 mod ui;
+mod upstream;
 
 pub use descriptor::DaemonClient;
 pub use http::KetHttpDaemon;
