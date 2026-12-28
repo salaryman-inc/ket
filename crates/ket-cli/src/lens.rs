@@ -305,14 +305,17 @@ fn is_process_alive(pid: u32) -> bool {
     }
     #[cfg(windows)]
     {
+        let pid_str = pid.to_string();
         Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .args(["/FI", &format!("PID eq {pid_str}"), "/NH"])
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output()
             .is_ok_and(|out| {
                 out.status.success()
-                    && String::from_utf8_lossy(&out.stdout).contains(&pid.to_string())
+                    && String::from_utf8_lossy(&out.stdout)
+                        .split_whitespace()
+                        .any(|tok| tok == pid_str)
             })
     }
 }
@@ -332,25 +335,26 @@ fn stop_watch_helper(lens_dir: &Path) -> bool {
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();
-            for _ in 0..20 {
-                if !is_process_alive(pid) {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(50));
-            }
-            if is_process_alive(pid) {
-                let _ = Command::new("kill")
-                    .args(["-KILL", &pid_str])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-            }
         }
         #[cfg(windows)]
         {
             let _ = Command::new("taskkill")
                 .args(["/PID", &pid_str, "/T", "/F"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        for _ in 0..20 {
+            if !is_process_alive(pid) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        #[cfg(unix)]
+        if is_process_alive(pid) {
+            let _ = Command::new("kill")
+                .args(["-KILL", &pid_str])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
