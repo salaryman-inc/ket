@@ -7,10 +7,12 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use clap::Subcommand;
 use ket_core::CausalPatch;
-use ket_crypto::{sign_patch, ActorKeyPair};
-use ket_daemon::{KetWorkspaceServer, McpProfile};
+use ket_crypto::{sign_patch, ActorKeyPair, ShortLivedCert};
+use ket_daemon::{
+    validate_external_key_path, KetWorkspaceServer, LocalLensManifest, McpProfile,
+};
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub(super) use tree::{after_land, ensure_lens, initialize, prepare_land};
 
@@ -67,20 +69,192 @@ pub(super) enum Command {
     },
 }
 
+/// Discovered lens root and its validated `.ket-lens/manifest.json`.
+#[derive(Debug, Clone)]
+pub(crate) struct DiscoveredLens {
+    pub(crate) lens_root: PathBuf,
+    pub(crate) manifest: LocalLensManifest,
+}
+
+pub(crate) fn is_ket_store_dir(path: &Path) -> bool {
+    let store = path.join(".ket");
+    ["config.json", "state.json", "transaction.json"]
+        .iter()
+        .any(|marker| store.join(marker).is_file())
+}
+
+pub(crate) fn find_ket_store_root(start: &Path) -> Option<PathBuf> {
+    let resolved = if start.is_absolute() {
+        start.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(start)
+    };
+    let anchor = if resolved.is_file() {
+        resolved.parent()?.to_path_buf()
+    } else {
+        resolved
+    };
+    anchor
+        .ancestors()
+        .find(|p| is_ket_store_dir(p))
+        .map(PathBuf::from)
+}
+
+/// Walk upward from `start` to find the nearest enclosing `.ket-lens/manifest.json`.
+pub(crate) fn discover_lens_from(start: &Path) -> Result<Option<DiscoveredLens>, String> {
+    let resolved = if start.is_absolute() {
+        start.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| e.to_string())?
+            .join(start)
+    };
+    let anchor = if resolved.is_file() {
+        resolved
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or(resolved)
+    } else {
+        resolved
+    };
+    for ancestor in anchor.ancestors() {
+        if ancestor.join(".ket-lens/manifest.json").is_file() {
+            let manifest = LocalLensManifest::load(ancestor)?;
+            return Ok(Some(DiscoveredLens {
+                lens_root: ancestor.to_path_buf(),
+                manifest,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+/// Walk upward from the current working directory to find an enclosing lens manifest.
+pub(crate) fn discover_lens_cwd() -> Result<Option<DiscoveredLens>, String> {
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    discover_lens_from(&cwd)
+}
+
+/// Resolve the backing workspace `(source_dir, store_opt)` and active lens directory from
+/// explicit overrides, an enclosing `.ket-lens/manifest.json`, or an enclosing `.ket/` store.
+pub(crate) fn resolve_workspace_context(
+    explicit_src: Option<PathBuf>,
+    explicit_store: Option<PathBuf>,
+) -> Result<(PathBuf, Option<PathBuf>, PathBuf, Option<LocalLensManifest>), String> {
+    if let Some(src) = explicit_src {
+        let lens = discover_lens_from(&src)?;
+        let (lens_dir, manifest) = match lens {
+            Some(d) => (d.lens_root, Some(d.manifest)),
+            None => (src.clone(), None),
+        };
+        return Ok((src, explicit_store, lens_dir, manifest));
+    }
+    if let Some(lens) = discover_lens_cwd()? {
+        let store = explicit_store.or_else(|| lens.manifest.store_root.clone());
+        let src = lens
+            .manifest
+            .source_dir
+            .clone()
+            .or_else(|| store.clone())
+            .or_else(|| find_ket_store_root(&lens.lens_root))
+            .ok_or_else(|| {
+                format!(
+                    "Lens at {} has no bound storeRoot/sourceDir and no enclosing .ket workspace. Pass --src <workspace>",
+                    lens.lens_root.display()
+                )
+            })?;
+        return Ok((src, store, lens.lens_root, Some(lens.manifest)));
+    }
+    if let Some(store) = explicit_store {
+        return Ok((store.clone(), Some(store.clone()), store, None));
+    }
+    let root = work_dir(None)?;
+    Ok((root.clone(), None, root, None))
+}
+
+pub(crate) fn load_key_pair_from_file(path: &Path) -> Result<ActorKeyPair, String> {
+    let raw = std::fs::read(path).map_err(|e| format!("Read {}: {e}", path.display()))?;
+    let key: ActorKeyPair = ket_crypto::schema::decode(&raw)?;
+    if key.private_key_b64.is_none() {
+        return Err(format!(
+            "Key file {} does not contain a private ML-DSA-87 signing key",
+            path.display()
+        ));
+    }
+    Ok(key)
+}
+
+pub(crate) fn load_cert_from_file(path: &Path) -> Result<ShortLivedCert, String> {
+    let raw = std::fs::read(path).map_err(|e| format!("Read {}: {e}", path.display()))?;
+    serde_json::from_slice(&raw).map_err(|e| format!("Invalid {}: {e}", path.display()))
+}
+
+/// Resolve client signing key and optional certificate with override priority:
+/// explicit CLI `--key-file`/`--cert-file` > `KET_SIGNING_KEY` env var > lens manifest
+/// external `keyFile`/`certFile` > workspace default `local_signer()`.
+pub(crate) fn resolve_lens_credentials(
+    ws: &KetWorkspaceServer,
+    lens_root: Option<&Path>,
+    manifest: Option<&LocalLensManifest>,
+    explicit_key_file: Option<&Path>,
+    explicit_cert_file: Option<&Path>,
+) -> Result<(ActorKeyPair, Option<ShortLivedCert>, bool), String> {
+    if let Some(kp_path) = explicit_key_file {
+        if let Some(lr) = lens_root {
+            validate_external_key_path(kp_path, lr, &[&ws.source_dir, &ws.store_root])?;
+        }
+        let key = load_key_pair_from_file(kp_path)?;
+        let cert = match explicit_cert_file {
+            Some(cp) => Some(load_cert_from_file(cp)?),
+            None => None,
+        };
+        return Ok((key, cert, true));
+    }
+    if let Some(env_key) = std::env::var_os("KET_SIGNING_KEY") {
+        let kp_path = PathBuf::from(env_key);
+        let key = load_key_pair_from_file(&kp_path)?;
+        let cert = match explicit_cert_file {
+            Some(cp) => Some(load_cert_from_file(cp)?),
+            None => None,
+        };
+        return Ok((key, cert, true));
+    }
+    if let (Some(lr), Some(m)) = (lens_root, manifest) {
+        if let Some(ref kp_path) = m.key_file {
+            m.validate_bindings(lr, &[&ws.source_dir, &ws.store_root])?;
+            let key = load_key_pair_from_file(kp_path)?;
+            if let Some(ref bound_actor) = m.actor_id {
+                if bound_actor != &key.actor_id {
+                    return Err(format!(
+                        "Lens manifest actorId '{bound_actor}' does not match keyFile actor '{}'",
+                        key.actor_id
+                    ));
+                }
+            }
+            let cert_path = explicit_cert_file.or(m.cert_file.as_deref());
+            let cert = cert_path.map(load_cert_from_file).transpose()?;
+            return Ok((key, cert, false));
+        }
+    }
+    let key = signer(ws)?;
+    let cert = explicit_cert_file.map(load_cert_from_file).transpose()?;
+    Ok((key, cert, false))
+}
+
 pub(super) fn work_dir(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
     if let Some(path) = explicit {
         return Ok(path);
     }
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-    cwd.ancestors()
-        .find(|p| {
-            let store = p.join(".ket");
-            ["config.json", "state.json", "transaction.json"]
-                .iter()
-                .any(|marker| store.join(marker).is_file())
-        })
-        .map(PathBuf::from)
-        .ok_or_else(|| "No .ket workspace here or above. Run 'ket init' at the project root".into())
+    if let Some(found) = find_ket_store_root(&cwd) {
+        return Ok(found);
+    }
+    if let Some(lens) = discover_lens_from(&cwd)? {
+        if let Some(root) = lens.manifest.source_dir.or(lens.manifest.store_root) {
+            return Ok(root);
+        }
+    }
+    Err("No .ket workspace here or above. Run 'ket init' at the project root".into())
 }
 
 pub(super) fn signer(ws: &KetWorkspaceServer) -> Result<ActorKeyPair, String> {
@@ -132,15 +306,45 @@ pub(crate) fn call_signed_tool(
 
 pub(super) fn run(command: Command) -> Result<(), String> {
     if let Command::Resolve(args) = command {
-        let root = work_dir(args.src.clone())?;
-        let mut ws = KetWorkspaceServer::new(root, args.store.clone(), McpProfile::Full)?;
-        return resolve::run(&mut ws, &args);
+        let lens_hint = args
+            .from_lens
+            .as_deref()
+            .filter(|p| *p != Path::new("."))
+            .map(discover_lens_from)
+            .transpose()?
+            .flatten()
+            .or(discover_lens_cwd()?);
+        let store = args
+            .store
+            .clone()
+            .or_else(|| lens_hint.as_ref().and_then(|l| l.manifest.store_root.clone()));
+        let src = args
+            .src
+            .clone()
+            .or_else(|| {
+                lens_hint
+                    .as_ref()
+                    .and_then(|l| l.manifest.source_dir.clone().or_else(|| l.manifest.store_root.clone()))
+            })
+            .or_else(|| {
+                lens_hint
+                    .as_ref()
+                    .and_then(|l| find_ket_store_root(&l.lens_root))
+            });
+        let root = match src {
+            Some(path) => path,
+            None => work_dir(None)?,
+        };
+        let mut ws = KetWorkspaceServer::new(root, store, McpProfile::Full)?;
+        return resolve::run(&mut ws, &args, lens_hint.as_ref());
     }
-    let root = work_dir(None)?;
-    let mut ws = KetWorkspaceServer::new(root, None, McpProfile::Full)?;
+    let (src, store, lens_dir, _manifest) = resolve_workspace_context(None, None)?;
+    let mut ws = KetWorkspaceServer::new(src, store, McpProfile::Full)?;
     match command {
-        Command::Status { json } => tree::inspect(&ws, false, None, json, None),
-        Command::Diff { target, format } => tree::inspect(&ws, true, target.as_deref(), false, format),
+        Command::Status { json } => tree::inspect(&ws, &lens_dir, false, None, json, None),
+        Command::Diff { target, format } => {
+            tree::inspect(&ws, &lens_dir, true, target.as_deref(), false, format)
+        }
         Command::Log => history::print(&ws, None),
         Command::Show { revision } => history::print(&ws, Some(&revision)),
         Command::Checkout { frontier, out } => history::checkout(&ws, &frontier, out.as_deref()),

@@ -723,3 +723,92 @@ fn legacy_manifest_without_preserved_base_fields_deserializes_and_syncs_cleanly(
     assert_eq!(ws.repo.active_superpositions.len(), 1);
     assert_eq!(ws.repo.active_superpositions[0].node_id, "fn_m_a");
 }
+
+#[test]
+fn manifest_bindings_preserve_across_sync_and_fail_closed_on_in_repo_key_file() {
+    use ket_daemon::{
+        load_lens_registry, register_lens, unregister_lens, LensBinding, LensRegistryEntry,
+    };
+
+    let (root, mut ws, lens_a) = setup(&[]);
+    let lens_b = open(&ws);
+    let external_key = root.path().join("ket-home/agents/agent-b/key.json");
+    let external_cert = root.path().join("ket-home/agents/agent-b/cert.json");
+    fs::create_dir_all(external_key.parent().unwrap()).unwrap();
+    fs::write(&external_key, b"{}").unwrap();
+    fs::write(&external_cert, b"{}").unwrap();
+
+    let mut m = LocalLensManifest::load(lens_b.path()).unwrap();
+    m.apply_binding(LensBinding {
+        store_root: Some(ws.store_root.canonicalize().unwrap()),
+        source_dir: Some(ws.source_dir.canonicalize().unwrap()),
+        actor_id: Some("agent-b".into()),
+        goal_id: Some("goal-bind".into()),
+        key_file: Some(external_key.clone()),
+        cert_file: Some(external_cert.clone()),
+    });
+    m.save(lens_b.path()).unwrap();
+
+    fs::write(
+        lens_a.path().join("m.ts"),
+        SOURCE.replace("return 1", "return 99"),
+    )
+    .unwrap();
+    assert_eq!(land(&mut ws, &lens_a), ["m.ts"]);
+    sync(&ws, &lens_b);
+
+    let after_sync = LocalLensManifest::load(lens_b.path()).unwrap();
+    assert_eq!(after_sync.base_frontier, "F1");
+    assert_eq!(after_sync.actor_id.as_deref(), Some("agent-b"));
+    assert_eq!(after_sync.goal_id.as_deref(), Some("goal-bind"));
+    assert_eq!(after_sync.key_file.as_deref(), Some(external_key.as_path()));
+    assert_eq!(
+        after_sync.cert_file.as_deref(),
+        Some(external_cert.as_path())
+    );
+
+    let mut bad_in_lens = after_sync.clone();
+    bad_in_lens.key_file = Some(lens_b.path().join("leaked-key.json"));
+    let err = bad_in_lens.save(lens_b.path()).unwrap_err();
+    assert!(err.contains("strictly outside"), "{err}");
+
+    let mut bad_in_repo = after_sync.clone();
+    bad_in_repo.key_file = Some(ws.source_dir.join("leaked-key.json"));
+    let err = bad_in_repo.save(lens_b.path()).unwrap_err();
+    assert!(err.contains("strictly outside"), "{err}");
+
+    let mut bad_relative = after_sync;
+    bad_relative.key_file = Some(std::path::PathBuf::from("../key.json"));
+    let err = bad_relative.save(lens_b.path()).unwrap_err();
+    assert!(err.contains("absolute path"), "{err}");
+
+    let manifest_path = lens_b.path().join(".ket-lens/manifest.json");
+    let mut raw: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    raw["keyFile"] = serde_json::json!(lens_b.path().join(".ket-lens/secret.json"));
+    fs::write(&manifest_path, serde_json::to_vec_pretty(&raw).unwrap()).unwrap();
+    let load_err = LocalLensManifest::load(lens_b.path()).unwrap_err();
+    assert!(load_err.contains("strictly outside"), "{load_err}");
+
+    register_lens(
+        &ws.store_root,
+        LensRegistryEntry {
+            path: lens_a.path().to_path_buf(),
+            actor_id: Some("dev".into()),
+            goal_id: Some("g1".into()),
+            cert_id: None,
+            cert_file: None,
+            key_file: None,
+            allowed_modules: vec!["m".into()],
+            allowed_envs: vec!["dev".into()],
+            created_at: 100,
+        },
+    )
+    .unwrap();
+    let reg = load_lens_registry(&ws.store_root).unwrap();
+    assert_eq!(reg.lenses.len(), 1);
+    assert_eq!(reg.lenses[0].actor_id.as_deref(), Some("dev"));
+    let removed = unregister_lens(&ws.store_root, lens_a.path()).unwrap();
+    assert!(removed.is_some());
+    assert!(load_lens_registry(&ws.store_root).unwrap().lenses.is_empty());
+}

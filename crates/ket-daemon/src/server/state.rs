@@ -604,23 +604,27 @@ impl Dispatcher {
     pub(super) async fn land_lens(
         self: &Arc<Self>,
         patch: CausalPatch,
+        cert: Option<ket_crypto::ShortLivedCert>,
     ) -> Result<LensPatchOutcome, String> {
         for _ in 0..MAX_OPTIMISTIC_VERIFICATION_RETRIES {
             let state = self.clone();
             let patch_for_prep = patch.clone();
+            let cert_for_prep = cert.clone();
             let maybe_job = tokio::task::spawn_blocking(move || -> Result<_, String> {
                 let (mut ws, recovered) = state.lock_workspace_recovered()?;
                 let _lock = ws.lock_current()?;
                 if recovered {
                     state.publish_snapshot_if_needed(&mut ws, true)?;
                 }
-                Ok(ws.prepare_speculative_lens_locked(&patch_for_prep))
+                Ok(ws.prepare_speculative_lens_locked(&patch_for_prep, cert_for_prep.as_ref()))
             })
             .await
             .map_err(|e| format!("Lens verification preparation failed: {e}"))??;
 
             let Some(job) = maybe_job else {
-                return self.write(move |ws| ws.land_signed_lens(patch)).await;
+                return self
+                    .write(move |ws| ws.land_signed_lens(patch, cert.as_ref()))
+                    .await;
             };
 
             let preverified = tokio::task::spawn_blocking(move || job.execute())
@@ -630,6 +634,7 @@ impl Dispatcher {
             let permit = self.writer.clone().lock_owned().await;
             let state = self.clone();
             let patch_for_commit = patch.clone();
+            let cert_for_commit = cert.clone();
             let committed =
                 tokio::task::spawn_blocking(move || -> Result<Option<LensPatchOutcome>, String> {
                     let _permit = permit;
@@ -643,7 +648,7 @@ impl Dispatcher {
                     }
                     drop(lock);
                     let res = ws.with_preverified_results(preverified.results, |ws| {
-                        ws.land_signed_lens(patch_for_commit)
+                        ws.land_signed_lens(patch_for_commit, cert_for_commit.as_ref())
                     });
                     let _lock = ws.lock_current()?;
                     state.publish_snapshot_if_needed(&mut ws, recovered)?;
@@ -656,7 +661,8 @@ impl Dispatcher {
                 return Ok(outcome);
             }
         }
-        self.write(move |ws| ws.land_signed_lens(patch)).await
+        self.write(move |ws| ws.land_signed_lens(patch, cert.as_ref()))
+            .await
     }
 
     async fn rpc_with_detached_verification(

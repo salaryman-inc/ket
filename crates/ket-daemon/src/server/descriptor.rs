@@ -1,6 +1,7 @@
 use crate::workspace::LensPatchOutcome;
 use ket_core::CausalPatch;
 use ket_crypto::persistence::write_private;
+use ket_crypto::ShortLivedCert;
 use rand_core::{OsRng, RngCore};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -142,8 +143,16 @@ impl DaemonClient {
             .map_err(|e| format!("Daemon request failed ({path}): {e}"))?
     }
 
-    pub(crate) fn land(&self, patch: &CausalPatch) -> Result<LensPatchOutcome, String> {
-        self.post("/api/lens/land", patch)
+    pub(crate) fn land_with_cert(
+        &self,
+        patch: &CausalPatch,
+        cert: Option<&ShortLivedCert>,
+    ) -> Result<LensPatchOutcome, String> {
+        if let Some(c) = cert {
+            self.post("/api/lens/land", json!({ "patch": patch, "cert": c }))
+        } else {
+            self.post("/api/lens/land", patch)
+        }
     }
 
     /// Refresh the daemon and return the committed revision for local projection.

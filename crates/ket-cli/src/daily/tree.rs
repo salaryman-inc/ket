@@ -174,6 +174,7 @@ fn summarize_entries(base: &SemanticGraph, ops: &[GraphOp]) -> Vec<(String, Valu
 
 pub(super) fn inspect(
     ws: &KetWorkspaceServer,
+    lens_dir: &Path,
     diff: bool,
     target: Option<&str>,
     json_status: bool,
@@ -181,7 +182,7 @@ pub(super) fn inspect(
 ) -> Result<(), String> {
     let effective_format = resolve::resolve_diff_format(diff_format);
     let emit_json = json_status || (diff && effective_format == resolve::DiffFormat::Json);
-    let root = &ws.source_dir;
+    let root = lens_dir;
     let m = if root.join(MANIFEST).exists() {
         LocalLensManifest::load(root)?
     } else {

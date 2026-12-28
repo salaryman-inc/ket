@@ -8,16 +8,21 @@ use sha2::{Digest, Sha512};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 mod land;
 mod merge;
+mod registry;
 
 pub use land::{
     dry_check_human_lens, land_human_lens, land_human_lens_detailed, land_human_lens_with_daemon,
-    CausalConflictDetail, LensCheckReport, LensLandReport, LensLandStatus, LensPatchOutcome,
-    StructuralConflictDetail, SuperpositionDetail, SuperpositionVariantSummary,
-    VerificationFailureDetail,
+    land_human_lens_with_options, CausalConflictDetail, LensCheckReport, LensLandOptions,
+    LensLandReport, LensLandStatus, LensPatchOutcome, StructuralConflictDetail,
+    SuperpositionDetail, SuperpositionVariantSummary, VerificationFailureDetail,
+};
+pub use registry::{
+    load_lens_registry, register_lens, unregister_lens, validate_external_key_path, LensRegistry,
+    LensRegistryEntry,
 };
 
 type Hashes = BTreeMap<String, String>;
@@ -105,6 +110,42 @@ pub struct LocalLensManifest {
     /// or deleted files that remained dirty across one or more `ket sync` operations.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub preserved_file_bases: BTreeMap<String, PreservedBase>,
+    /// Canonical path to the backing `.ket/` store workspace root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_root: Option<PathBuf>,
+    /// Canonical path to the backing source workspace directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_dir: Option<PathBuf>,
+    /// Default principal for landings and resolutions in this lens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_id: Option<String>,
+    /// Optional default narrative/story grouping tag attached to patches landed from this lens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_id: Option<String>,
+    /// External path to the actor's ML-DSA-87 private key file (must stay outside the lens and workspace).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_file: Option<PathBuf>,
+    /// External path to the actor's short-lived certificate file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_file: Option<PathBuf>,
+}
+
+/// Self-contained lens binding context stored inside `.ket-lens/manifest.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LensBinding {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_root: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_dir: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_file: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_file: Option<PathBuf>,
 }
 
 pub(crate) fn digest(bytes: impl AsRef<[u8]>) -> String {
@@ -195,14 +236,58 @@ fn remove_file(work_dir: &Path, rel: &str) -> Result<(), String> {
 }
 
 impl LocalLensManifest {
+    /// Validate any bound `keyFile` path against `lens_root`, manifest `storeRoot`/`sourceDir`,
+    /// and any caller-supplied extra workspace roots.
+    pub fn validate_bindings(
+        &self,
+        lens_root: &Path,
+        extra_forbidden_roots: &[&Path],
+    ) -> Result<(), String> {
+        if let Some(ref key_file) = self.key_file {
+            let mut roots: Vec<&Path> = extra_forbidden_roots.to_vec();
+            if let Some(ref sr) = self.store_root {
+                roots.push(sr.as_path());
+            }
+            if let Some(ref sd) = self.source_dir {
+                roots.push(sd.as_path());
+            }
+            validate_external_key_path(key_file, lens_root, &roots)?;
+        }
+        Ok(())
+    }
+
+    /// Apply self-contained binding metadata to this manifest.
+    pub fn apply_binding(&mut self, binding: LensBinding) {
+        self.store_root = binding.store_root;
+        self.source_dir = binding.source_dir;
+        self.actor_id = binding.actor_id;
+        self.goal_id = binding.goal_id;
+        self.key_file = binding.key_file;
+        self.cert_file = binding.cert_file;
+    }
+
+    /// Copy self-contained binding metadata from an existing manifest so sync/land/resolve
+    /// operations never drop bound context.
+    pub fn copy_bindings_from(&mut self, other: &Self) {
+        self.store_root.clone_from(&other.store_root);
+        self.source_dir.clone_from(&other.source_dir);
+        self.actor_id.clone_from(&other.actor_id);
+        self.goal_id.clone_from(&other.goal_id);
+        self.key_file.clone_from(&other.key_file);
+        self.cert_file.clone_from(&other.cert_file);
+    }
+
     pub fn load(root: &Path) -> Result<Self, String> {
         if root.join(".ket-lens").is_symlink() {
             return Err("Refusing to read through a .ket-lens symlink".into());
         }
-        ket_crypto::schema::read(&root.join(".ket-lens/manifest.json"))
+        let manifest: Self = ket_crypto::schema::read(&root.join(".ket-lens/manifest.json"))?;
+        manifest.validate_bindings(root, &[])?;
+        Ok(manifest)
     }
 
     pub fn save(&self, root: &Path) -> Result<(), String> {
+        self.validate_bindings(root, &[])?;
         let dir = root.join(".ket-lens");
         if dir.is_symlink() {
             return Err("Refusing to write through a .ket-lens symlink".into());
@@ -394,6 +479,12 @@ fn project(
         lazy_assets: BTreeMap::new(),
         preserved_node_bases: BTreeMap::new(),
         preserved_file_bases: BTreeMap::new(),
+        store_root: None,
+        source_dir: None,
+        actor_id: None,
+        goal_id: None,
+        key_file: None,
+        cert_file: None,
     };
     let mut files = Files::new();
     let mut blob_assets = BlobAssets::new();
@@ -1096,6 +1187,7 @@ fn reconcile(
         }
         preserve_whole_file(old, &mut next, graph, frontier, rel, landed_nodes);
     }
+    next.copy_bindings_from(old);
     next.save(work_dir)?;
     Ok((updated, preserved))
 }

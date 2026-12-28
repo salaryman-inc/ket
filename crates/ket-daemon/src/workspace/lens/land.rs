@@ -7,6 +7,7 @@ use ket_core::{
     NodeId, PatchId, Principal, SemanticNode, SolveReport, StructuralConflict,
     StructuralConflictKind, SuperpositionNode, VerificationResult, WitnessResult,
 };
+use ket_crypto::{ActorKeyPair, ShortLivedCert};
 use ket_lang::{
     try_asset_node, try_asset_node_from_file, try_asset_node_with_store, ChunkStore,
     LanguageBindRequest, LanguageRegistry, StorageCodecRegistry, BINARY_INLINE_THRESHOLD,
@@ -1317,6 +1318,31 @@ pub fn land_human_lens_detailed(
     land_human_lens_with_daemon(work_dir, server, actor_id, intent, None)
 }
 
+/// Optional signing, certificate, and narrative goal overrides for lens landing.
+#[derive(Debug, Clone, Default)]
+pub struct LensLandOptions {
+    pub goal_id: Option<String>,
+    pub signer: Option<ActorKeyPair>,
+    pub cert: Option<ShortLivedCert>,
+}
+
+fn load_key_pair_file(path: &Path) -> Result<ActorKeyPair, String> {
+    let raw = fs::read(path).map_err(|e| format!("Read key file {}: {e}", path.display()))?;
+    let key: ActorKeyPair = ket_crypto::schema::decode(&raw)?;
+    if key.private_key_b64.is_none() {
+        return Err(format!(
+            "Key file {} does not contain a private ML-DSA-87 signing key",
+            path.display()
+        ));
+    }
+    Ok(key)
+}
+
+fn load_cert_file(path: &Path) -> Result<ShortLivedCert, String> {
+    let raw = fs::read(path).map_err(|e| format!("Read cert file {}: {e}", path.display()))?;
+    serde_json::from_slice(&raw).map_err(|e| format!("Invalid cert file {}: {e}", path.display()))
+}
+
 pub fn land_human_lens_with_daemon(
     work_dir: &Path,
     server: &mut KetWorkspaceServer,
@@ -1324,8 +1350,34 @@ pub fn land_human_lens_with_daemon(
     intent: &str,
     daemon: Option<&crate::server::DaemonClient>,
 ) -> Result<LensLandReport, String> {
+    land_human_lens_with_options(
+        work_dir,
+        server,
+        actor_id,
+        intent,
+        daemon,
+        &LensLandOptions::default(),
+    )
+}
+
+/// Land local lens edits with optional `goalId`, client signing key, and short-lived certificate,
+/// working both directly against `.ket/` and through a live `ket serve-http` daemon.
+pub fn land_human_lens_with_options(
+    work_dir: &Path,
+    server: &mut KetWorkspaceServer,
+    actor_id: &str,
+    intent: &str,
+    daemon: Option<&crate::server::DaemonClient>,
+    options: &LensLandOptions,
+) -> Result<LensLandReport, String> {
     let mut lock = server.lock_current()?;
     let manifest = LocalLensManifest::load(work_dir)?;
+    manifest.validate_bindings(work_dir, &[&server.source_dir, &server.store_root])?;
+    let effective_goal_id = options
+        .goal_id
+        .as_ref()
+        .or(manifest.goal_id.as_ref())
+        .cloned();
     let mut frontier_graphs: BTreeMap<FrontierId, SemanticGraph> = BTreeMap::new();
     for fid in manifest.referenced_base_frontiers() {
         if let Some(graph) = server.ensure_frontier_snapshot(&fid)? {
@@ -1379,8 +1431,38 @@ pub fn land_human_lens_with_daemon(
         &server.repo.graph,
         !server.tests.runners.is_empty(),
     );
-    let signer = if server.keys.has_private_key(actor_id) {
-        None
+    let (signer, cert) = if let Some(ref explicit_signer) = options.signer {
+        if explicit_signer.actor_id != actor_id {
+            return Err(format!(
+                "Signing key belongs to '{}', not '{actor_id}'",
+                explicit_signer.actor_id
+            ));
+        }
+        if explicit_signer.private_key_b64.is_none() {
+            return Err(format!(
+                "Signing key for '{actor_id}' does not contain a private key"
+            ));
+        }
+        (Some(explicit_signer.clone()), options.cert.clone())
+    } else if server.keys.has_private_key(actor_id) {
+        (None, options.cert.clone())
+    } else if std::env::var_os("KET_SIGNING_KEY").is_none()
+        && manifest.key_file.is_some()
+    {
+        let key_path = manifest.key_file.as_ref().unwrap();
+        let loaded_key = load_key_pair_file(key_path)?;
+        if loaded_key.actor_id != actor_id {
+            return Err(format!(
+                "Lens keyFile belongs to '{}', not '{actor_id}'",
+                loaded_key.actor_id
+            ));
+        }
+        let loaded_cert = match (&options.cert, &manifest.cert_file) {
+            (Some(c), _) => Some(c.clone()),
+            (None, Some(cf)) => Some(load_cert_file(cf)?),
+            (None, None) => None,
+        };
+        (Some(loaded_key), loaded_cert)
     } else {
         let local = server.local_signer()?;
         if local.actor_id != actor_id {
@@ -1389,7 +1471,7 @@ pub fn land_human_lens_with_daemon(
                 local.actor_id
             ));
         }
-        Some(local)
+        (Some(local), options.cert.clone())
     };
     let mut landed = Vec::new();
     let mut landed_nodes = BTreeSet::new();
@@ -1413,22 +1495,30 @@ pub fn land_human_lens_with_daemon(
             let signer = signer
                 .as_ref()
                 .ok_or("A local signing key is required for daemon landing")?;
-            let mut patch =
-                server.lens_patch(actor_id, intent, parent, batch.assumes, batch.ops)?;
+            let mut patch = server.lens_patch(
+                actor_id,
+                intent,
+                effective_goal_id.clone(),
+                parent,
+                batch.assumes,
+                batch.ops,
+            )?;
             ket_crypto::sign_patch(&mut patch, signer)?;
             drop(lock);
-            let result = client.land(&patch);
+            let result = client.land_with_cert(&patch, cert.as_ref());
             lock = server.lock_current()?;
             result
         } else {
             server.disk_revision.set(None);
-            let result = server.land_ops_locked(
+            let result = server.land_ops_locked_with_options(
                 actor_id,
                 intent,
+                effective_goal_id.clone(),
                 parent,
                 batch.assumes,
                 batch.ops,
                 signer.as_ref(),
+                cert.as_ref(),
             );
             if matches!(
                 &result,

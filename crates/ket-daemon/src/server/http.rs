@@ -109,11 +109,26 @@ async fn rpc(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum LensLandPayload {
+    WithCert {
+        patch: Box<CausalPatch>,
+        #[serde(default)]
+        cert: Option<Box<ket_crypto::ShortLivedCert>>,
+    },
+    Patch(Box<CausalPatch>),
+}
+
 async fn land(
     State(state): State<Shared>,
-    Json(patch): Json<CausalPatch>,
+    Json(payload): Json<LensLandPayload>,
 ) -> Json<Result<LensPatchOutcome, String>> {
-    Json(state.land_lens(patch).await)
+    let (patch, cert) = match payload {
+        LensLandPayload::WithCert { patch, cert } => (*patch, cert.map(|c| *c)),
+        LensLandPayload::Patch(patch) => (*patch, None),
+    };
+    Json(state.land_lens(patch, cert).await)
 }
 
 async fn sync(State(state): State<Shared>) -> Json<Result<Option<String>, String>> {

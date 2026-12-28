@@ -2,9 +2,10 @@ mod access;
 mod agent_proxy;
 mod bench;
 mod bridge;
+mod daily;
+mod lens;
 mod maintenance;
 mod migration;
-mod daily;
 mod provenance;
 mod release;
 mod secret;
@@ -13,11 +14,13 @@ mod witness;
 
 use clap::{Parser, Subcommand};
 use ket_daemon::server::DaemonClient;
-use ket_daemon::workspace::{dry_check_human_lens, land_human_lens_with_daemon};
+use ket_daemon::workspace::{
+    dry_check_human_lens, land_human_lens_with_options, LensLandOptions,
+};
 use ket_daemon::{
     export_frontier_to_git_with_options, init_ket_workspace_with_mode, open_human_lens,
-    serve_stdio, sync_human_lens, GitExportOptions, InitKeyMode, KetHttpDaemon,
-    KetWorkspaceServer, McpProfile,
+    register_lens, serve_stdio, sync_human_lens, GitExportOptions, InitKeyMode, KetHttpDaemon,
+    KetWorkspaceServer, LensRegistryEntry, McpProfile,
 };
 use ket_lang::{
     create_default_language_registry, unsafe_unsandboxed_env_enabled, SandboxPolicy,
@@ -52,6 +55,8 @@ enum Commands {
     Witness(Box<witness::Commands>),
     /// Report saved lens edits and incoming Frontiers until interrupted
     Watch(Box<watch::Watch>),
+    /// Spawn, inspect, and close self-contained agent lens workspaces
+    Lens(Box<lens::LensCommand>),
     /// Initialize durable .ket/ workspace config & local ML-DSA-87 signing keypair
     Init {
         #[arg(default_value = ".")]
@@ -85,6 +90,15 @@ enum Commands {
         message: String,
         #[arg(long)]
         actor: Option<String>,
+        /// Optional narrative/story goal identifier (defaults to lens manifest goalId)
+        #[arg(long)]
+        goal: Option<String>,
+        /// Optional explicit ML-DSA-87 private key file (overrides lens manifest keyFile)
+        #[arg(long)]
+        key_file: Option<PathBuf>,
+        /// Optional explicit short-lived certificate file (overrides lens manifest certFile)
+        #[arg(long)]
+        cert_file: Option<PathBuf>,
         /// Emit structured JSON output matching the typed land report
         #[arg(long)]
         json: bool,
@@ -255,11 +269,10 @@ fn find_ket_workspace_root(start: &Path) -> Option<PathBuf> {
 }
 
 fn main() {
-    let cli = Cli::parse();
     let result = std::thread::Builder::new()
         .name("ket-main".to_string())
         .stack_size(8 * 1024 * 1024)
-        .spawn(move || run(cli))
+        .spawn(|| run(Cli::parse()))
         .map_err(|e| format!("Failed to spawn CLI execution thread: {e}"))
         .and_then(|handle| {
             handle
@@ -290,6 +303,7 @@ fn run(cli: Cli) -> Result<(), String> {
         Commands::Server(command) => return server::run(*command),
         Commands::Witness(command) => return witness::run(*command),
         Commands::Watch(options) => return options.run(),
+        Commands::Lens(command) => return lens::run(*command),
         Commands::AgentProxy(options) => return options.run(),
         Commands::Lsp { workspace } => return ket_lsp::run_stdio(workspace),
         Commands::Sign {
@@ -365,13 +379,42 @@ fn run(cli: Cli) -> Result<(), String> {
         } => {
             let mut ws = KetWorkspaceServer::new(&src_dir, store, McpProfile::Full)?;
             let manifest = ws.with_snapshot(|ws| {
-                open_human_lens(
+                let mut manifest = open_human_lens(
                     &ws.registry,
                     &ws.repo.graph,
                     &work_dir,
                     &ws.repo.frontier_id(),
-                )
+                )?;
+                manifest.store_root = Some(
+                    ws.store_root
+                        .canonicalize()
+                        .unwrap_or_else(|_| ws.store_root.clone()),
+                );
+                manifest.source_dir = Some(
+                    ws.source_dir
+                        .canonicalize()
+                        .unwrap_or_else(|_| ws.source_dir.clone()),
+                );
+                manifest.save(&work_dir)?;
+                Ok(manifest)
             })?;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let _ = register_lens(
+                &ws.store_root,
+                LensRegistryEntry {
+                    path: work_dir.clone(),
+                    actor_id: None,
+                    goal_id: None,
+                    cert_id: None,
+                    cert_file: None,
+                    key_file: None,
+                    allowed_modules: Vec::new(),
+                    allowed_envs: Vec::new(),
+                    created_at: now,
+                },
+            );
             println!(
                 "Opened local Lens at {} ({} files @ {})",
                 work_dir.display(),
@@ -385,31 +428,76 @@ fn run(cli: Cli) -> Result<(), String> {
             store,
             message,
             actor,
+            goal,
+            key_file,
+            cert_file,
             json,
             unsafe_unsandboxed_witnesses,
         } => {
             let land_result = (|| -> Result<ket_daemon::LensLandReport, String> {
-                let work_dir = daily::work_dir(work_dir.or_else(|| src.clone()))?;
-                let src_dir = src.unwrap_or_else(|| work_dir.clone());
-                let mut ws = KetWorkspaceServer::new(&src_dir, store, McpProfile::Full)?
-                    .with_unsafe_unsandboxed_witnesses(
-                        unsafe_unsandboxed_witnesses || unsafe_unsandboxed_env_enabled(),
-                    );
-                let actor = match actor {
-                    Some(id) => id,
-                    None => daily::signer(&ws)?.actor_id,
+                let discovered = match work_dir.as_deref() {
+                    Some(dir) => daily::discover_lens_from(dir)?,
+                    None => daily::discover_lens_cwd()?,
                 };
-                daily::prepare_land(&mut ws, &work_dir)?;
+                let (effective_work_dir, effective_src, effective_store, manifest) =
+                    if let Some(lens) = discovered {
+                        let resolved_store = store.or_else(|| lens.manifest.store_root.clone());
+                        let resolved_src = src
+                            .or_else(|| lens.manifest.source_dir.clone())
+                            .or_else(|| resolved_store.clone())
+                            .or_else(|| daily::find_ket_store_root(&lens.lens_root))
+                            .unwrap_or_else(|| lens.lens_root.clone());
+                        (
+                            lens.lens_root,
+                            resolved_src,
+                            resolved_store,
+                            Some(lens.manifest),
+                        )
+                    } else {
+                        let resolved_work = daily::work_dir(work_dir.or_else(|| src.clone()))?;
+                        let resolved_src = src.unwrap_or_else(|| resolved_work.clone());
+                        (resolved_work, resolved_src, store, None)
+                    };
+                let mut ws =
+                    KetWorkspaceServer::new(&effective_src, effective_store, McpProfile::Full)?
+                        .with_unsafe_unsandboxed_witnesses(
+                            unsafe_unsandboxed_witnesses || unsafe_unsandboxed_env_enabled(),
+                        );
+                let (signer_key, cert, key_overridden) = daily::resolve_lens_credentials(
+                    &ws,
+                    Some(&effective_work_dir),
+                    manifest.as_ref(),
+                    key_file.as_deref(),
+                    cert_file.as_deref(),
+                )?;
+                let effective_actor = if let Some(id) = actor {
+                    id
+                } else if key_overridden {
+                    signer_key.actor_id.clone()
+                } else {
+                    manifest
+                        .as_ref()
+                        .and_then(|m| m.actor_id.clone())
+                        .unwrap_or_else(|| signer_key.actor_id.clone())
+                };
+                let effective_goal = goal.or_else(|| manifest.as_ref().and_then(|m| m.goal_id.clone()));
+                daily::prepare_land(&mut ws, &effective_work_dir)?;
                 let client = DaemonClient::discover(&ws.store_root)?;
-                let report = land_human_lens_with_daemon(
-                    &work_dir,
+                let options = LensLandOptions {
+                    goal_id: effective_goal,
+                    signer: Some(signer_key),
+                    cert,
+                };
+                let report = land_human_lens_with_options(
+                    &effective_work_dir,
                     &mut ws,
-                    &actor,
+                    &effective_actor,
                     &message,
                     client.as_ref(),
+                    &options,
                 )?;
                 if report.ok || !report.landed_patches.is_empty() {
-                    daily::after_land(&work_dir, &report.files)?;
+                    daily::after_land(&effective_work_dir, &report.files)?;
                 }
                 Ok(report)
             })();
@@ -487,8 +575,25 @@ fn run(cli: Cli) -> Result<(), String> {
 
             if let Some(remote_target) = effective_remote {
                 let auth = auth.resolve()?;
-                let src_dir = daily::work_dir(effective_src)?;
-                let mut ws = KetWorkspaceServer::new(&src_dir, store, McpProfile::Full)?;
+                let (resolved_src, resolved_store, resolved_lens) = if effective_src.is_none() {
+                    if let Some(lens) = daily::discover_lens_cwd()? {
+                        let st = store.or(lens.manifest.store_root);
+                        let src = lens
+                            .manifest
+                            .source_dir
+                            .or_else(|| st.clone())
+                            .or_else(|| daily::find_ket_store_root(&lens.lens_root))
+                            .ok_or_else(|| {
+                                "No .ket workspace bound to this lens. Pass <src_dir>.".to_string()
+                            })?;
+                        (src, st, work_dir.or(Some(lens.lens_root)))
+                    } else {
+                        (daily::work_dir(None)?, store, work_dir)
+                    }
+                } else {
+                    (daily::work_dir(effective_src)?, store, work_dir)
+                };
+                let mut ws = KetWorkspaceServer::new(&resolved_src, resolved_store, McpProfile::Full)?;
                 bridge::load_trusted_keys_and_cas(&mut ws, &trusted_keys, &trusted_cas)?;
                 let stats = ket_daemon::remote::sync_target(
                     &mut ws,
@@ -496,7 +601,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     auth.as_ref(),
                     max_retries,
                 )?;
-                if let Some(ref lens_dir) = work_dir {
+                if let Some(ref lens_dir) = resolved_lens {
                     let _ = ws.with_snapshot(|ws| {
                         daily::ensure_lens(ws, lens_dir)?;
                         sync_human_lens(
@@ -512,28 +617,69 @@ fn run(cli: Cli) -> Result<(), String> {
                     serde_json::to_string(&stats).map_err(|e| e.to_string())?
                 );
             } else {
-                let src_dir = daily::work_dir(effective_src)?;
-                let work_dir = work_dir.unwrap_or_else(|| src_dir.clone());
-                let client = DaemonClient::discover(store.as_ref().unwrap_or(&src_dir))?;
+                let (resolved_src, resolved_work, resolved_store) = match (effective_src, work_dir) {
+                    (None, None) => {
+                        if let Some(lens) = daily::discover_lens_cwd()? {
+                            let st = store.or(lens.manifest.store_root);
+                            let src = lens
+                                .manifest
+                                .source_dir
+                                .or_else(|| st.clone())
+                                .or_else(|| daily::find_ket_store_root(&lens.lens_root))
+                                .ok_or_else(|| {
+                                    "No .ket workspace bound to this lens. Pass <src_dir> <work_dir>."
+                                        .to_string()
+                                })?;
+                            (src, lens.lens_root, st)
+                        } else {
+                            let root = daily::work_dir(None)?;
+                            (root.clone(), root, store)
+                        }
+                    }
+                    (Some(single), None) => {
+                        if daily::is_ket_store_dir(&single) {
+                            (single.clone(), single, store)
+                        } else if let Some(lens) = daily::discover_lens_from(&single)? {
+                            let st = store.or(lens.manifest.store_root);
+                            let src = lens
+                                .manifest
+                                .source_dir
+                                .or_else(|| st.clone())
+                                .or_else(|| daily::find_ket_store_root(&lens.lens_root))
+                                .unwrap_or_else(|| single.clone());
+                            (src, lens.lens_root, st)
+                        } else {
+                            (single.clone(), single, store)
+                        }
+                    }
+                    (Some(s), Some(w)) => (s, w, store),
+                    (None, Some(w)) => {
+                        let root = daily::work_dir(None)?;
+                        (root, w, store)
+                    }
+                };
+                let client =
+                    DaemonClient::discover(resolved_store.as_deref().unwrap_or(&resolved_src))?;
                 let revision = client.as_ref().map(DaemonClient::sync).transpose()?;
-                let mut ws = KetWorkspaceServer::new(&src_dir, store, McpProfile::Full)?;
+                let mut ws =
+                    KetWorkspaceServer::new(&resolved_src, resolved_store, McpProfile::Full)?;
                 let (updated, preserved) = ws.with_snapshot(|ws| {
                     if let Some(expected) = revision {
                         if expected != ws.revision_id()? {
                             return Err("Workspace advanced during sync. Retry ket sync.".into());
                         }
                     }
-                    daily::ensure_lens(ws, &work_dir)?;
+                    daily::ensure_lens(ws, &resolved_work)?;
                     sync_human_lens(
                         &ws.registry,
                         &ws.repo.graph,
-                        &work_dir,
+                        &resolved_work,
                         &ws.repo.frontier_id(),
                     )
                 })?;
                 println!(
                     "Synced {} -> {} (updated={}, preservedLocal={})",
-                    work_dir.display(),
+                    resolved_work.display(),
                     ws.repo.frontier_id(),
                     updated.len(),
                     preserved.len()
@@ -551,11 +697,24 @@ fn run(cli: Cli) -> Result<(), String> {
         } => {
             let allow_unsandboxed =
                 unsafe_unsandboxed_witnesses || unsafe_unsandboxed_env_enabled();
+            let discovered_lens = daily::discover_lens_from(&dir)?;
+            let effective_store = store.or_else(|| {
+                discovered_lens
+                    .as_ref()
+                    .and_then(|l| l.manifest.store_root.clone())
+            });
             let ws_root = src
-                .or_else(|| store.clone())
+                .or_else(|| {
+                    discovered_lens
+                        .as_ref()
+                        .and_then(|l| l.manifest.source_dir.clone())
+                })
+                .or_else(|| effective_store.clone())
                 .or_else(|| find_ket_workspace_root(&dir));
             if let Some(root) = ws_root {
-                let lens_dir: &Path = if dir.join(".ket-lens/manifest.json").is_file() {
+                let lens_dir: &Path = if let Some(ref lens) = discovered_lens {
+                    &lens.lens_root
+                } else if dir.join(".ket-lens/manifest.json").is_file() {
                     &dir
                 } else if root.join(".ket-lens/manifest.json").is_file() {
                     &root
@@ -570,9 +729,12 @@ fn run(cli: Cli) -> Result<(), String> {
                 } else {
                     has_lens
                 };
-                let mut ws = KetWorkspaceServer::new(&root, store, McpProfile::Full)?
+                let mut ws = KetWorkspaceServer::new(&root, effective_store, McpProfile::Full)?
                     .with_unsafe_unsandboxed_witnesses(allow_unsandboxed);
-                let actor = daily::signer(&ws).ok().map(|kp| kp.actor_id);
+                let actor = discovered_lens
+                    .as_ref()
+                    .and_then(|l| l.manifest.actor_id.clone())
+                    .or_else(|| daily::signer(&ws).ok().map(|kp| kp.actor_id));
                 let report = ws.with_snapshot(|ws| {
                     dry_check_human_lens(lens_dir, ws, actor.as_deref(), run_against_frontier)
                 })?;

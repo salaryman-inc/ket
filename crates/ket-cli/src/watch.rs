@@ -14,8 +14,10 @@ const SSE_RECONNECT_DELAY: Duration = Duration::from_millis(250);
 
 #[derive(Args)]
 pub(super) struct Watch {
-    src_dir: PathBuf,
-    work_dir: PathBuf,
+    /// Backing workspace source directory (auto-discovered when run inside a bound lens)
+    src_dir: Option<PathBuf>,
+    /// Lens working directory (auto-discovered when run inside a lens)
+    work_dir: Option<PathBuf>,
     #[arg(long)]
     store: Option<PathBuf>,
     /// Apply incoming changes with the same preservation rules as ket sync
@@ -172,32 +174,70 @@ fn signal_needs_reload(signal: &SseSignal, current_frontier: &str) -> bool {
 }
 
 impl Watch {
-    fn store_root(&self) -> &Path {
-        self.store.as_deref().unwrap_or(&self.src_dir)
+    fn resolve_targets(&self) -> Result<(PathBuf, PathBuf, Option<PathBuf>), String> {
+        match (&self.src_dir, &self.work_dir) {
+            (Some(src), Some(work)) => Ok((src.clone(), work.clone(), self.store.clone())),
+            (Some(single), None) => {
+                if let Some(lens) = super::daily::discover_lens_from(single)? {
+                    let store = self.store.clone().or(lens.manifest.store_root);
+                    let src = lens
+                        .manifest
+                        .source_dir
+                        .or_else(|| store.clone())
+                        .or_else(|| super::daily::find_ket_store_root(&lens.lens_root))
+                        .unwrap_or_else(|| single.clone());
+                    Ok((src, lens.lens_root, store))
+                } else {
+                    Ok((single.clone(), single.clone(), self.store.clone()))
+                }
+            }
+            (None, None) => {
+                let lens = super::daily::discover_lens_cwd()?.ok_or_else(|| {
+                    "No .ket-lens workspace here or above. Pass <src_dir> <work_dir> or run inside a lens."
+                        .to_string()
+                })?;
+                let store = self.store.clone().or(lens.manifest.store_root);
+                let src = lens
+                    .manifest
+                    .source_dir
+                    .or_else(|| store.clone())
+                    .or_else(|| super::daily::find_ket_store_root(&lens.lens_root))
+                    .ok_or_else(|| {
+                        format!(
+                            "Lens at {} has no bound storeRoot/sourceDir. Pass <src_dir> <work_dir>.",
+                            lens.lens_root.display()
+                        )
+                    })?;
+                Ok((src, lens.lens_root, store))
+            }
+            (None, Some(_)) => unreachable!(),
+        }
     }
 
     fn refresh_and_report(
         &self,
+        src_dir: &Path,
+        work_dir: &Path,
+        store: Option<&PathBuf>,
         log: &Path,
         state: &mut WatchState,
         force_reload: bool,
     ) -> Result<(), String> {
-        let mut status = human_lens_status(&self.work_dir)?;
+        let mut status = human_lens_status(work_dir)?;
         let stamp = fs::metadata(log).ok().map(|m| (m.len(), m.modified().ok()));
         if force_reload
             || state.frontier.is_empty()
             || stamp != state.last_log
             || (self.sync && status.0 != state.frontier)
         {
-            let server =
-                KetWorkspaceServer::new(&self.src_dir, self.store.clone(), McpProfile::Full)?;
+            let server = KetWorkspaceServer::new(src_dir, store.cloned(), McpProfile::Full)?;
             state.frontier = server.repo.frontier_id();
             state.last_log = stamp;
             if self.sync && status.0 != state.frontier {
                 let (updated, preserved) = sync_human_lens(
                     &server.registry,
                     &server.repo.graph,
-                    &self.work_dir,
+                    work_dir,
                     &state.frontier,
                 )?;
                 println!(
@@ -207,7 +247,7 @@ impl Watch {
                     preserved.len()
                 );
                 let _ = io::stdout().flush();
-                status = human_lens_status(&self.work_dir)?;
+                status = human_lens_status(work_dir)?;
             }
         }
         let current = (status, state.frontier.clone());
@@ -230,11 +270,12 @@ impl Watch {
     }
 
     pub(super) fn run(&self) -> Result<(), String> {
-        let store_root = self.store_root().to_path_buf();
+        let (src_dir, work_dir, store) = self.resolve_targets()?;
+        let store_root = store.as_deref().unwrap_or(&src_dir).to_path_buf();
         let log = store_root.join(".ket/log.jsonl");
         let mut state = WatchState::default();
 
-        self.refresh_and_report(&log, &mut state, false)?;
+        self.refresh_and_report(&src_dir, &work_dir, store.as_ref(), &log, &mut state, false)?;
         if self.once {
             return Ok(());
         }
@@ -252,14 +293,35 @@ impl Watch {
                     while let Ok(next) = rx.try_recv() {
                         force |= signal_needs_reload(&next, &state.frontier);
                     }
-                    self.refresh_and_report(&log, &mut state, force)?;
+                    self.refresh_and_report(
+                        &src_dir,
+                        &work_dir,
+                        store.as_ref(),
+                        &log,
+                        &mut state,
+                        force,
+                    )?;
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    self.refresh_and_report(&log, &mut state, false)?;
+                    self.refresh_and_report(
+                        &src_dir,
+                        &work_dir,
+                        store.as_ref(),
+                        &log,
+                        &mut state,
+                        false,
+                    )?;
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     thread::sleep(poll_interval);
-                    self.refresh_and_report(&log, &mut state, false)?;
+                    self.refresh_and_report(
+                        &src_dir,
+                        &work_dir,
+                        store.as_ref(),
+                        &log,
+                        &mut state,
+                        false,
+                    )?;
                 }
             }
         }
