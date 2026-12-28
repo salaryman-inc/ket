@@ -1,8 +1,14 @@
 //! Local agent signing for Ket MCP clients. The transport sees only public credentials.
 
 mod client;
+mod renewal;
 pub use client::{
     AgentClient, ConnectionState, ReconnectConfig, CONNECTION_NOTIFICATION_METHOD,
+};
+pub use renewal::{
+    fetch_ca_public_key, parse_renewed_credential_json, split_command_args,
+    verify_non_widened_scope, CertRenewalConfig, CertRenewalContext, CertRenewalError, CertRenewer,
+    CommandCertRenewer, DelegatedCaRenewer, HostedCaRenewer, OidcTokenSource, RenewedCredential,
 };
 
 use ket_core::{
@@ -17,9 +23,11 @@ use ket_lang::surgical::{
     ChangeTarget, EditPayload,
 };
 use ket_lang::{create_default_language_registry, LanguageBindRequest};
+use renewal::{signal_stop, CredentialManager};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_CACHED_FULL_NODES: usize = 256;
@@ -262,16 +270,34 @@ impl BindingContextCache {
 
 /// A local signing capability bound to exactly one certificate subject.
 pub struct AgentSigner {
-    key: ActorKeyPair,
-    cert: ShortLivedCert,
+    key: Arc<ActorKeyPair>,
+    credentials: Arc<CredentialManager>,
     cache: Mutex<BindingContextCache>,
+    renewal_stop: Arc<(Mutex<bool>, Condvar)>,
+    renewal_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl std::fmt::Debug for AgentSigner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AgentSigner")
-            .field("actor", &self.cert.actor_id)
+            .field("actor", &self.key.actor_id)
+            .field("cert_id", &self.credentials.current_cert().cert_id)
+            .field("renewal_count", &self.credentials.renewal_count())
             .finish_non_exhaustive()
+    }
+}
+
+impl Drop for AgentSigner {
+    fn drop(&mut self) {
+        signal_stop(&self.renewal_stop);
+        let handle = self
+            .renewal_thread
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -288,11 +314,74 @@ impl AgentSigner {
         {
             return Err("Expected a matching ML-DSA-87 key and certificate".into());
         }
+        let key = Arc::new(key);
+        let credentials = Arc::new(CredentialManager::new_static(Arc::clone(&key), cert));
         Ok(Self {
             key,
-            cert,
+            credentials,
             cache: Mutex::new(BindingContextCache::default()),
+            renewal_stop: Arc::new((Mutex::new(false), Condvar::new())),
+            renewal_thread: Mutex::new(None),
         })
+    }
+
+    /// Enable automatic background and on-demand short-lived certificate renewal
+    /// with fail-closed local cryptographic verification.
+    #[must_use]
+    pub fn with_cert_renewal(
+        mut self,
+        renewer: Arc<dyn CertRenewer>,
+        config: CertRenewalConfig,
+    ) -> Self {
+        signal_stop(&self.renewal_stop);
+        let handle = self
+            .renewal_thread
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+        let current_cert = self.credentials.current_cert();
+        let manager = Arc::new(CredentialManager::new_renewable(
+            Arc::clone(&self.key),
+            current_cert,
+            renewer,
+            config,
+        ));
+        let (stop, handle) = manager.spawn_background_loop();
+        self.credentials = manager;
+        self.renewal_stop = stop;
+        *self
+            .renewal_thread
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = handle;
+        self
+    }
+
+    /// Return the currently active short-lived certificate.
+    pub fn current_cert(&self) -> ShortLivedCert {
+        self.credentials.current_cert()
+    }
+
+    /// Return the currently active delegation chain (if any).
+    pub fn current_cert_chain(&self) -> Vec<ShortLivedCert> {
+        self.credentials.current_chain()
+    }
+
+    /// Return the number of successful certificate rotations completed by this signer.
+    pub fn renewal_count(&self) -> u64 {
+        self.credentials.renewal_count()
+    }
+
+    /// Return the terminal renewal error if this signer failed closed (e.g. revoked actor).
+    pub fn terminal_renewal_error(&self) -> Option<CertRenewalError> {
+        self.credentials.terminal_error()
+    }
+
+    /// Force an immediate serialized renewal and local verification check.
+    pub fn renew_now(&self) -> Result<ShortLivedCert, CertRenewalError> {
+        self.credentials.renew_now()
     }
 
     /// Forward one MCP request, preparing and signing writes. `send` must return
@@ -326,16 +415,17 @@ impl AgentSigner {
         if !edit && !resolve && !read && !discovery && name != "ket_check" {
             return send(&request);
         }
+        let active_cert = self.credentials.active_cert_for_request()?;
         let args = &mut request["params"]["arguments"];
         if discovery && args.is_null() {
             *args = json!({});
         }
         if !args.is_object()
-            || (!args["actorId"].is_null() && args["actorId"] != self.cert.actor_id)
+            || (!args["actorId"].is_null() && args["actorId"] != active_cert.actor_id)
         {
             return Err("Expected tool arguments for the certificate subject".into());
         }
-        args["actorId"] = json!(self.cert.actor_id);
+        args["actorId"] = json!(active_cert.actor_id);
         if !args["clientSignature"].is_null()
             || !args["readSignature"].is_null()
             || !args["cert"].is_null()
@@ -348,7 +438,7 @@ impl AgentSigner {
                 "The proxy manages cert, clientSignature, prepareOnly and binding context".into(),
             );
         }
-        args["cert"] = json!(self.cert);
+        args["cert"] = json!(active_cert);
         if read {
             let target = if let Some(id) = args["nodeId"]
                 .as_str()
@@ -380,7 +470,7 @@ impl AgentSigner {
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs());
-            let read_payload = canonical_read_payload(&self.cert.actor_id, &target, now)?;
+            let read_payload = canonical_read_payload(&active_cert.actor_id, &target, now)?;
             let sig = self.key.sign_bytes(&read_payload)?;
             args["timestamp"] = json!(now);
             args["readSignature"] = json!(sig);
@@ -390,9 +480,11 @@ impl AgentSigner {
             return send(&request);
         }
         for attempt in 0..3 {
+            let latest_cert = self.credentials.active_cert_for_request()?;
             let cache_hint = self.cache.lock().unwrap().hint();
             let args = &mut request["params"]["arguments"];
             let args_map = args.as_object_mut().unwrap();
+            args_map.insert("cert".into(), json!(latest_cert));
             args_map.remove("clientSignature");
             args_map.insert("prepareOnly".into(), json!(true));
             args_map.insert("includeBindingContext".into(), json!(true));
@@ -418,7 +510,9 @@ impl AgentSigner {
                 .map_err(|e| format!("Invalid unsigned patch: {e}"))?;
             let next_cache = self.validate(args, &patch, &mut prepared, resolve)?;
             *self.cache.lock().unwrap() = next_cache;
+            let commit_cert = self.credentials.active_cert_for_request()?;
             let args_map = args.as_object_mut().unwrap();
+            args_map.insert("cert".into(), json!(commit_cert));
             args_map.remove("includeBindingContext");
             args_map.remove("bindingContextVersion");
             args_map.remove("bindingContextCache");

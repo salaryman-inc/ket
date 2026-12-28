@@ -2115,3 +2115,802 @@ sys.exit(1 if failed else 0)
     assert!(code.contains("4000 else 600"), "{code}");
     assert!(code.contains("rate: int = 8"), "{code}");
 }
+
+fn test_python_bin() -> &'static str {
+    if Command::new("python3").arg("--version").output().is_ok() {
+        "python3"
+    } else {
+        "python"
+    }
+}
+
+fn wait_daemon_descriptor(root: &Path, daemon: &mut Process) -> Value {
+    let start = Instant::now();
+    loop {
+        if let Ok(raw) = fs::read(root.join(".ket/daemon.json")) {
+            return serde_json::from_slice(&raw).unwrap();
+        }
+        assert!(
+            daemon.0.try_wait().unwrap().is_none() && start.elapsed() < Duration::from_secs(20),
+            "timed out waiting for .ket/daemon.json"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[test]
+fn short_ttl_renew_cmd_rotates_seamlessly_across_reads_lands_and_sse() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("repo");
+    let home = fixture.path().join("home");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("m.py"), "def price():\n    return 0\n").unwrap();
+    run(&root, &["init"]);
+    run(
+        &root,
+        &[
+            "actor",
+            "keygen",
+            "alice",
+            "--key",
+            "../alice.key",
+            "--public-out",
+            "../alice.pub",
+        ],
+    );
+    run(
+        &root,
+        &[
+            "cert",
+            "issue",
+            "alice",
+            "--public-key",
+            "../alice.pub",
+            "--out",
+            "../alice.cert",
+            "--allowed-modules",
+            "m",
+            "--ttl",
+            "3",
+        ],
+    );
+
+    let counter_file = fixture.path().join("renew_count.txt");
+    let renew_script = fixture.path().join("renew_alice.py");
+    let ket_bin = env!("CARGO_BIN_EXE_ket");
+    fs::write(
+        &renew_script,
+        format!(
+            r#"import json, os, subprocess, sys
+payload = json.loads(sys.stdin.read())
+assert payload["actorId"] == "alice"
+assert "privateKeyB64" not in json.dumps(payload)
+assert "KET_SIGNING_KEY" not in os.environ
+count_path = {counter:?}
+count = 0
+if os.path.exists(count_path):
+    with open(count_path, "r") as f:
+        count = int(f.read().strip() or "0")
+count += 1
+with open(count_path, "w") as f:
+    f.write(str(count))
+out_cert = os.path.join({fixture_dir:?}, f"alice_renew_{{count}}.cert")
+env = os.environ.copy()
+env["KET_HOME"] = {home:?}
+res = subprocess.run(
+    [
+        {ket_bin:?},
+        "cert",
+        "issue",
+        "alice",
+        "--public-key",
+        os.path.join({fixture_dir:?}, "alice.pub"),
+        "--out",
+        out_cert,
+        "--allowed-modules",
+        "m",
+        "--ttl",
+        "3",
+    ],
+    cwd={root:?},
+    env=env,
+    capture_output=True,
+    text=True,
+)
+if res.returncode != 0:
+    sys.stderr.write(res.stderr or res.stdout)
+    sys.exit(res.returncode)
+with open(out_cert, "r") as f:
+    sys.stdout.write(f.read())
+"#,
+            counter = counter_file.to_str().unwrap(),
+            fixture_dir = fixture.path().to_str().unwrap(),
+            home = home.to_str().unwrap(),
+            ket_bin = ket_bin,
+            root = root.to_str().unwrap(),
+        ),
+    )
+    .unwrap();
+
+    let mut daemon = Process(
+        ket(&root)
+            .args(["serve-http", ".", "--profile", "agent", "--port", "0"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let descriptor = wait_daemon_descriptor(&root, &mut daemon);
+    let renew_cmd = format!("{} '{}'", test_python_bin(), renew_script.display());
+
+    let mut alice = Peer::start(
+        &root,
+        &[
+            "agent-proxy",
+            "--daemon",
+            descriptor["addr"].as_str().unwrap(),
+            "--cert",
+            "../alice.cert",
+            "--key",
+            "../alice.key",
+            "--renew-cmd",
+            &renew_cmd,
+            "--renew-margin-ratio",
+            "0.4",
+            "--renew-margin-secs",
+            "2",
+        ],
+    );
+    alice.rpc("resources/subscribe", json!({ "uri": "ket://frontier" }));
+
+    for step in 1..=5 {
+        let read = alice.tool("ket_read", &json!({ "symbol": "price" }));
+        assert_eq!(
+            read["baseFrontier"],
+            format!("F{}", step - 1),
+            "step {step} read failed: {read}"
+        );
+        let land = alice.tool(
+            "ket_land",
+            &json!({
+                "symbol": "price",
+                "code": format!("def price():\n    return {step}\n"),
+                "intent": format!("update price to {step}")
+            }),
+        );
+        assert_eq!(
+            land["status"], "collapsed",
+            "step {step} land failed after renewal: {land}"
+        );
+        assert_eq!(land["frontier"], format!("F{step}"));
+        alice.wait_update("ket://frontier");
+        if step < 5 {
+            thread::sleep(Duration::from_millis(1200));
+        }
+    }
+
+    let invocations: usize = fs::read_to_string(&counter_file)
+        .expect("renewal script must have been invoked")
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        invocations >= 1,
+        "expected at least one mid-session background renewal, got {invocations}"
+    );
+}
+
+#[test]
+fn short_ttl_hosted_ca_oidc_renewal_rotates_and_revocation_fails_closed() {
+    use ket_crypto::{CapabilityPolicy, OrgCapabilityPolicy, RepoCapabilityOverride};
+    use ket_server::{
+        Ed25519OidcSigner, KetServerConfig, KetServerHandle, OidcIssueRequest, OidcIssueResponse,
+        OidcProviderConfig, OidcProviderKind, RevokeCertRequest, StaticJwksProvider,
+    };
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let srv_dir = tempfile::tempdir().unwrap();
+    let cfg = KetServerConfig::local(srv_dir.path(), "127.0.0.1:0", "ca-admin-tok").unwrap();
+    let server = KetServerHandle::start(cfg).unwrap();
+
+    let mut org_policy = OrgCapabilityPolicy::new("acme", CapabilityPolicy::operator_full());
+    org_policy.max_cert_ttl_secs = 60;
+    server
+        .manager
+        .create_or_update_org("acme", "Acme", org_policy)
+        .unwrap();
+    server
+        .manager
+        .create_repo("acme", "app", RepoCapabilityOverride::default())
+        .unwrap();
+
+    let oidc_signer = Ed25519OidcSigner::generate("kid-1").unwrap();
+    server.manager.ca.register_provider(OidcProviderConfig {
+        provider_id: "test-oidc".into(),
+        kind: OidcProviderKind::GenericOidc,
+        issuer: "https://idp.example.test".into(),
+        audience: "ket-ca".into(),
+        default_org: "acme".into(),
+        default_policy_ceiling: CapabilityPolicy::operator_full(),
+        default_require_approval: false,
+        allowed_repos: vec!["acme/*".into()],
+        allowed_repository_owner_ids: vec![],
+        repo_id_bindings: BTreeMap::new(),
+        claim_rules: vec![],
+        clock_skew_secs: 60,
+        jwks_provider: Arc::new(StaticJwksProvider::new(oidc_signer.jwks())),
+    });
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let jwt = oidc_signer
+        .sign_jwt(&json!({
+            "iss": "https://idp.example.test",
+            "sub": "worker-oidc",
+            "aud": "ket-ca",
+            "exp": now + 300,
+        }))
+        .unwrap();
+
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("repo");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("m.py"), "def price():\n    return 0\n").unwrap();
+    run(&root, &["init"]);
+
+    let actor_id = "oidc:worker-oidc";
+    let agent_key = ActorKeyPair::generate(actor_id).unwrap();
+    let http = ureq::Agent::new_with_defaults();
+    let mut issue_resp = http
+        .post(&format!("{}/v1/ca/issue", server.addr))
+        .send_json(OidcIssueRequest {
+            id_token: jwt.clone(),
+            subject_public_key_b64: agent_key.public_key_b64.clone(),
+            org: "acme".into(),
+            repo: "app".into(),
+            ttl_secs: 3,
+            allowed_nodes: vec!["*".into()],
+            requested_scope: CertScope {
+                allowed_modules: vec!["m".into()],
+                allowed_envs: vec!["dev".into()],
+                allowed_repos: vec!["acme/app".into()],
+                ..CertScope::default()
+            },
+            actor_id_hint: Some(actor_id.into()),
+        })
+        .unwrap();
+    assert_eq!(issue_resp.status().as_u16(), 200);
+    let issued: OidcIssueResponse = issue_resp.body_mut().read_json().unwrap();
+
+    {
+        let mut ws = KetWorkspaceServer::new_with_key_home(
+            &root,
+            None,
+            McpProfile::Full,
+            Some(fixture.path().join("home")),
+        )
+        .unwrap();
+        ws.add_trusted_ca(&issued.ca_public_key);
+        ws.persist_all().unwrap();
+    }
+
+    let key_path = fixture.path().join("oidc_agent.key");
+    let cert_path = fixture.path().join("oidc_agent.cert");
+    let ca_pub_path = fixture.path().join("hosted_ca.pub");
+    let token_path = fixture.path().join("oidc.jwt");
+    fs::write(&key_path, serde_json::to_vec_pretty(&agent_key).unwrap()).unwrap();
+    fs::write(&cert_path, serde_json::to_vec_pretty(&issued.cert).unwrap()).unwrap();
+    fs::write(
+        &ca_pub_path,
+        serde_json::to_vec_pretty(&issued.ca_public_key).unwrap(),
+    )
+    .unwrap();
+    fs::write(&token_path, &jwt).unwrap();
+
+    let mut daemon = Process(
+        ket(&root)
+            .args(["serve-http", ".", "--profile", "agent", "--port", "0"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let descriptor = wait_daemon_descriptor(&root, &mut daemon);
+
+    let mut peer = Peer::start(
+        &root,
+        &[
+            "agent-proxy",
+            "--daemon",
+            descriptor["addr"].as_str().unwrap(),
+            "--cert",
+            cert_path.to_str().unwrap(),
+            "--key",
+            key_path.to_str().unwrap(),
+            "--ca-url",
+            &server.addr,
+            "--ca-org",
+            "acme",
+            "--ca-repo",
+            "app",
+            "--oidc-token-file",
+            token_path.to_str().unwrap(),
+            "--ca-pubkey-file",
+            ca_pub_path.to_str().unwrap(),
+            "--renew-ttl-secs",
+            "3",
+            "--renew-margin-ratio",
+            "0.4",
+            "--renew-margin-secs",
+            "2",
+        ],
+    );
+    peer.rpc("resources/subscribe", json!({ "uri": "ket://frontier" }));
+
+    for step in 1..=4 {
+        let read = peer.tool("ket_read", &json!({ "symbol": "price" }));
+        assert_eq!(read["baseFrontier"], format!("F{}", step - 1), "{read}");
+        let land = peer.tool(
+            "ket_land",
+            &json!({
+                "symbol": "price",
+                "code": format!("def price():\n    return {step}\n"),
+                "intent": format!("hosted step {step}")
+            }),
+        );
+        assert_eq!(land["status"], "collapsed", "{land}");
+        peer.wait_update("ket://frontier");
+        if step < 4 {
+            thread::sleep(Duration::from_millis(1200));
+        }
+    }
+
+    let revoke_resp = http
+        .post(&format!("{}/v1/ca/revoke", server.addr))
+        .header("Authorization", "Bearer ca-admin-tok")
+        .send_json(RevokeCertRequest {
+            cert_id: issued.cert.cert_id,
+            actor_id: Some(actor_id.into()),
+            reason: "compromised_key".into(),
+            org: Some("acme".into()),
+            expires_at: None,
+            excise_history: false,
+        })
+        .unwrap();
+    assert_eq!(revoke_resp.status().as_u16(), 200);
+
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut saw_revoked = false;
+    while Instant::now() < deadline {
+        let raw = peer.rpc_raw(
+            "tools/call",
+            json!({ "name": "ket_read", "arguments": { "symbol": "price" } }),
+        );
+        if !raw["error"].is_null() {
+            assert_eq!(raw["error"]["data"]["code"], "cert_revoked", "{raw}");
+            assert!(
+                raw["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .starts_with("cert_revoked:"),
+                "{raw}"
+            );
+            saw_revoked = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+    assert!(
+        saw_revoked,
+        "expected proxy to fail closed with cert_revoked after CA revocation"
+    );
+}
+
+#[test]
+fn delegated_ca_renewal_via_ca_delegate_rotates_and_rejects_revoked_parent() {
+    use ket_agent::{
+        CertRenewalConfig, CertRenewalContext, CertRenewalError, CertRenewer, DelegatedCaRenewer,
+        RenewedCredential,
+    };
+    use ket_crypto::{CapabilityPolicy, OrgCapabilityPolicy, RepoCapabilityOverride};
+    use ket_server::{
+        Ed25519OidcSigner, KetServerConfig, KetServerHandle, OidcIssueRequest, OidcIssueResponse,
+        OidcProviderConfig, OidcProviderKind, RevokeCertRequest, StaticJwksProvider,
+    };
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[derive(Debug)]
+    struct OrchestratorMinter {
+        parent_key: ActorKeyPair,
+        parent_cert: ShortLivedCert,
+        seq: AtomicUsize,
+    }
+
+    impl CertRenewer for OrchestratorMinter {
+        fn renew(&self, ctx: &CertRenewalContext) -> Result<RenewedCredential, CertRenewalError> {
+            let n = self.seq.fetch_add(1, Ordering::SeqCst) + 2;
+            let t = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            let child = sign_cert(
+                &self.parent_key,
+                ShortLivedCert {
+                    cert_id: format!("child-cert-{n}"),
+                    actor_id: ctx.actor_id.clone(),
+                    issuer_id: self.parent_key.actor_id.clone(),
+                    not_before: t.saturating_sub(1).max(self.parent_cert.not_before),
+                    not_after: (t + 20).min(self.parent_cert.not_after),
+                    subject_public_key_b64: ctx.subject_public_key_b64.clone(),
+                    allowed_nodes: ctx.current_cert.allowed_nodes.clone(),
+                    scope: ctx.current_cert.scope.clone(),
+                    issuer_cert_id: Some(self.parent_cert.cert_id.clone()),
+                    issuer_signature: None,
+                },
+            )
+            .map_err(CertRenewalError::Permanent)?;
+            Ok(RenewedCredential {
+                cert: child,
+                chain: vec![self.parent_cert.clone()],
+                crl: None,
+                ca_public_key: None,
+            })
+        }
+    }
+
+    let srv_dir = tempfile::tempdir().unwrap();
+    let cfg = KetServerConfig::local(srv_dir.path(), "127.0.0.1:0", "del-admin-tok").unwrap();
+    let server = KetServerHandle::start(cfg).unwrap();
+
+    let mut org_policy = OrgCapabilityPolicy::new("acme", CapabilityPolicy::operator_full());
+    org_policy.max_cert_ttl_secs = 300;
+    server
+        .manager
+        .create_or_update_org("acme", "Acme", org_policy)
+        .unwrap();
+    server
+        .manager
+        .create_repo("acme", "app", RepoCapabilityOverride::default())
+        .unwrap();
+
+    let oidc_signer = Ed25519OidcSigner::generate("kid-del").unwrap();
+    server.manager.ca.register_provider(OidcProviderConfig {
+        provider_id: "orch-oidc".into(),
+        kind: OidcProviderKind::GenericOidc,
+        issuer: "https://idp.example.test".into(),
+        audience: "ket-ca".into(),
+        default_org: "acme".into(),
+        default_policy_ceiling: CapabilityPolicy::operator_full(),
+        default_require_approval: false,
+        allowed_repos: vec!["acme/*".into()],
+        allowed_repository_owner_ids: vec![],
+        repo_id_bindings: BTreeMap::new(),
+        claim_rules: vec![],
+        clock_skew_secs: 60,
+        jwks_provider: Arc::new(StaticJwksProvider::new(oidc_signer.jwks())),
+    });
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let jwt = oidc_signer
+        .sign_jwt(&json!({
+            "iss": "https://idp.example.test",
+            "sub": "orchestrator",
+            "aud": "ket-ca",
+            "exp": now + 300,
+        }))
+        .unwrap();
+
+    let parent_key = ActorKeyPair::generate("oidc:orchestrator").unwrap();
+    let child_key = ActorKeyPair::generate("sub-agent-1").unwrap();
+    let http = ureq::Agent::new_with_defaults();
+    let mut parent_resp = http
+        .post(&format!("{}/v1/ca/issue", server.addr))
+        .send_json(OidcIssueRequest {
+            id_token: jwt,
+            subject_public_key_b64: parent_key.public_key_b64.clone(),
+            org: "acme".into(),
+            repo: "app".into(),
+            ttl_secs: 120,
+            allowed_nodes: vec!["*".into()],
+            requested_scope: CertScope {
+                allowed_modules: vec!["*".into()],
+                allowed_envs: vec!["dev".into()],
+                allowed_repos: vec!["acme/app".into()],
+                can_issue_certs: true,
+                ..CertScope::default()
+            },
+            actor_id_hint: Some("oidc:orchestrator".into()),
+        })
+        .unwrap();
+    assert_eq!(parent_resp.status().as_u16(), 200);
+    let parent_issued: OidcIssueResponse = parent_resp.body_mut().read_json().unwrap();
+
+    let initial_child = sign_cert(
+        &parent_key,
+        ShortLivedCert {
+            cert_id: "child-cert-1".into(),
+            actor_id: child_key.actor_id.clone(),
+            issuer_id: parent_key.actor_id.clone(),
+            not_before: parent_issued.cert.not_before,
+            not_after: now + 3,
+            subject_public_key_b64: child_key.public_key_b64.clone(),
+            allowed_nodes: vec!["fn_m_*".into()],
+            scope: Some(CertScope {
+                allowed_modules: vec!["m".into()],
+                allowed_envs: vec!["dev".into()],
+                allowed_repos: vec!["acme/app".into()],
+                ..CertScope::default()
+            }),
+            issuer_cert_id: Some(parent_issued.cert.cert_id.clone()),
+            issuer_signature: None,
+        },
+    )
+    .unwrap();
+
+    let inner = Arc::new(OrchestratorMinter {
+        parent_key,
+        parent_cert: parent_issued.cert.clone(),
+        seq: AtomicUsize::new(0),
+    });
+    let delegated_renewer = Arc::new(DelegatedCaRenewer::new(&server.addr, inner).unwrap());
+    let renewal_cfg = CertRenewalConfig::default()
+        .with_trusted_ca(&parent_issued.ca_public_key)
+        .with_initial_chain(vec![parent_issued.cert.clone()])
+        .with_margin(0.4, Duration::from_secs(2))
+        .with_max_jitter(Duration::ZERO);
+    let signer = AgentSigner::new(child_key, initial_child)
+        .unwrap()
+        .with_cert_renewal(delegated_renewer, renewal_cfg);
+
+    let rotated = signer.renew_now().expect("delegated renewal must succeed");
+    assert_eq!(rotated.cert_id, "child-cert-2");
+    assert_eq!(signer.renewal_count(), 1);
+    assert_eq!(signer.current_cert_chain().len(), 1);
+
+    let revoke_resp = http
+        .post(&format!("{}/v1/ca/revoke", server.addr))
+        .header("Authorization", "Bearer del-admin-tok")
+        .send_json(RevokeCertRequest {
+            cert_id: parent_issued.cert.cert_id,
+            actor_id: Some(parent_issued.cert.actor_id),
+            reason: "parent_compromised".into(),
+            org: Some("acme".into()),
+            expires_at: None,
+            excise_history: false,
+        })
+        .unwrap();
+    assert_eq!(revoke_resp.status().as_u16(), 200);
+
+    let err = signer
+        .renew_now()
+        .expect_err("revoked parent must fail closed on /v1/ca/delegate");
+    assert_eq!(err.code(), "cert_revoked", "{err}");
+    assert_eq!(
+        signer.terminal_renewal_error().unwrap().code(),
+        "cert_revoked"
+    );
+}
+
+#[test]
+fn renew_cmd_fails_closed_on_tampered_wrong_pubkey_widened_scope_and_revoked_actor() {
+    for mode in ["tampered", "wrong_pubkey", "widened_scope", "revoked"] {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("repo");
+        let home = fixture.path().join("home");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("m.py"), "def price():\n    return 0\n").unwrap();
+        run(&root, &["init"]);
+        run(
+            &root,
+            &[
+                "actor",
+                "keygen",
+                "alice",
+                "--key",
+                "../alice.key",
+                "--public-out",
+                "../alice.pub",
+            ],
+        );
+        run(
+            &root,
+            &[
+                "actor",
+                "keygen",
+                "other",
+                "--key",
+                "../other.key",
+                "--public-out",
+                "../other.pub",
+            ],
+        );
+        run(
+            &root,
+            &[
+                "cert",
+                "issue",
+                "alice",
+                "--public-key",
+                "../alice.pub",
+                "--out",
+                "../alice.cert",
+                "--allowed-modules",
+                "m",
+                "--ttl",
+                "2",
+            ],
+        );
+
+        let ws_cfg: Value =
+            serde_json::from_slice(&fs::read(root.join(".ket/config.json")).unwrap()).unwrap();
+        let issuer_id = {
+            let initial_cert: ShortLivedCert =
+                serde_json::from_slice(&fs::read(fixture.path().join("alice.cert")).unwrap())
+                    .unwrap();
+            initial_cert.issuer_id
+        };
+        let ca_pk_b64 = ws_cfg["trustedCaKeys"][&issuer_id]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let ca_pub_file = fixture.path().join("ca.pub");
+        fs::write(
+            &ca_pub_file,
+            serde_json::to_vec_pretty(&ActorKeyPair {
+                actor_id: issuer_id,
+                algorithm: "ML-DSA-87".into(),
+                public_key_b64: ca_pk_b64,
+                private_key_b64: None,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        if mode == "revoked" {
+            run(&root, &["actor", "revoke", "alice"]);
+        }
+
+        let counter_file = fixture.path().join("count.txt");
+        let script = fixture.path().join("bad_renew.py");
+        let ket_bin = env!("CARGO_BIN_EXE_ket");
+        fs::write(
+            &script,
+            format!(
+                r#"import json, os, subprocess, sys
+mode = {mode:?}
+count_path = {counter:?}
+count = 0
+if os.path.exists(count_path):
+    with open(count_path, "r") as f:
+        count = int(f.read().strip() or "0")
+count += 1
+with open(count_path, "w") as f:
+    f.write(str(count))
+out_cert = os.path.join({fixture_dir:?}, f"bad_{{count}}.cert")
+env = os.environ.copy()
+env["KET_HOME"] = {home:?}
+modules = "*" if mode == "widened_scope" else "m"
+res = subprocess.run(
+    [
+        {ket_bin:?},
+        "cert",
+        "issue",
+        "alice",
+        "--public-key",
+        os.path.join({fixture_dir:?}, "alice.pub"),
+        "--out",
+        out_cert,
+        "--allowed-modules",
+        modules,
+        "--ttl",
+        "30",
+    ],
+    cwd={root:?},
+    env=env,
+    capture_output=True,
+    text=True,
+)
+if res.returncode != 0:
+    sys.stderr.write(res.stderr or res.stdout)
+    sys.exit(res.returncode)
+with open(out_cert, "r") as f:
+    cert = json.load(f)
+if mode == "tampered":
+    cert["issuerSignature"] = "AAAA"
+elif mode == "wrong_pubkey":
+    with open(os.path.join({fixture_dir:?}, "other.pub"), "r") as f:
+        other = json.load(f)
+    cert["subjectPublicKeyB64"] = other["publicKeyB64"]
+sys.stdout.write(json.dumps(cert))
+"#,
+                mode = mode,
+                counter = counter_file.to_str().unwrap(),
+                fixture_dir = fixture.path().to_str().unwrap(),
+                home = home.to_str().unwrap(),
+                ket_bin = ket_bin,
+                root = root.to_str().unwrap(),
+            ),
+        )
+        .unwrap();
+
+        let mut daemon = Process(
+            ket(&root)
+                .args(["serve-http", ".", "--profile", "agent", "--port", "0"])
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let descriptor = wait_daemon_descriptor(&root, &mut daemon);
+        let renew_cmd = format!("{} '{}'", test_python_bin(), script.display());
+
+        let mut peer = Peer::start(
+            &root,
+            &[
+                "agent-proxy",
+                "--daemon",
+                descriptor["addr"].as_str().unwrap(),
+                "--cert",
+                "../alice.cert",
+                "--key",
+                "../alice.key",
+                "--ca-pubkey-file",
+                ca_pub_file.to_str().unwrap(),
+                "--renew-cmd",
+                &renew_cmd,
+                "--renew-margin-ratio",
+                "0.5",
+                "--renew-margin-secs",
+                "2",
+            ],
+        );
+
+        let expected_code = if mode == "revoked" {
+            "cert_revoked"
+        } else {
+            "cert_renewal_failed"
+        };
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let mut saw_error = false;
+        while Instant::now() < deadline {
+            let raw = peer.rpc_raw(
+                "tools/call",
+                json!({ "name": "ket_read", "arguments": { "symbol": "price" } }),
+            );
+            if !raw["error"].is_null() {
+                assert_eq!(
+                    raw["error"]["data"]["code"], expected_code,
+                    "mode={mode}: {raw}"
+                );
+                assert!(
+                    raw["error"]["message"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .starts_with(&format!("{expected_code}:")),
+                    "mode={mode}: {raw}"
+                );
+                saw_error = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+        assert!(saw_error, "mode={mode}: expected fail-closed error");
+        thread::sleep(Duration::from_millis(300));
+        let invocations: usize = fs::read_to_string(&counter_file)
+            .expect("renewal script should have run once")
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            invocations, 1,
+            "mode={mode}: permanent/revoked failure must not spin in infinite retries"
+        );
+    }
+}

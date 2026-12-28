@@ -1076,12 +1076,25 @@ impl Dispatcher {
                 "ket_read" | "ket_status" | "ket_explore" | "ket_search" | "ket_envs"
             )
         {
-            let view = self.snapshot();
             let profile = self.profile;
-            return Ok(handle_json_rpc(&req, &self.tools, |tool, args| {
+            let mut security_rejected = false;
+            let view = self.snapshot();
+            let first = handle_json_rpc(&req, &self.tools, |tool, args| {
                 check_tool_profile(profile, tool)?;
-                view.read(tool, args)
-            }));
+                let value = view.read(tool, args)?;
+                if value.get("status").and_then(Value::as_str) == Some("security_rejected") {
+                    security_rejected = true;
+                }
+                Ok(value)
+            });
+            if security_rejected && self.poll_external_refresh().await.is_ok() {
+                let refreshed = self.snapshot();
+                return Ok(handle_json_rpc(&req, &self.tools, |tool, args| {
+                    check_tool_profile(profile, tool)?;
+                    refreshed.read(tool, args)
+                }));
+            }
+            return Ok(first);
         }
         if name == "ket_diff" {
             if let Err(err) = check_tool_profile(self.profile, name) {

@@ -1269,6 +1269,16 @@ impl CaService {
             .filter(|h| *h == mapped.verified.actor_id)
             .map_or_else(|| mapped.verified.actor_id.clone(), String::from);
 
+        let current_crl = self.current_crl();
+        if let Some(entry) = current_crl.entries.iter().find(|entry| {
+            entry.actor_id.as_deref() == Some(actor_id.as_str()) && now_unix >= entry.revoked_at
+        }) {
+            return Err(CaError::Forbidden(format!(
+                "Actor '{actor_id}' is revoked on CA CRL ({})",
+                entry.reason
+            )));
+        }
+
         let subject_check = ActorKeyPair {
             actor_id: actor_id.clone(),
             algorithm: "ML-DSA-87".to_string(),
