@@ -1,4 +1,5 @@
 mod descriptor;
+mod freshness;
 mod http;
 mod mcp;
 mod prompts;
@@ -10,6 +11,10 @@ pub use descriptor::DaemonClient;
 pub use http::KetHttpDaemon;
 
 use crate::workspace::KetWorkspaceServer;
+use freshness::{
+    attach_frontier_notice, format_frontier_notice, is_prepare_only_tool_call,
+    response_allows_notice, SessionWatermark,
+};
 use serde_json::{json, Value};
 use state::Snapshot;
 use std::io::{self, BufRead, Write};
@@ -108,6 +113,8 @@ pub fn serve_stdio(server: &mut KetWorkspaceServer) -> Result<(), String> {
     let events = state::EventHub::new("local", ket_core::DEFAULT_EVENT_REPLAY_CAPACITY);
     let mut changes = events.subscribe_live();
     let mut previous = None;
+    let mut last_watermark = SessionWatermark::from_workspace(server);
+    let mut saw_tool_call = false;
     let mut stdout = io::stdout().lock();
     let mut emit = |value: &Value| {
         writeln!(stdout, "{value}")
@@ -130,10 +137,8 @@ pub fn serve_stdio(server: &mut KetWorkspaceServer) -> Result<(), String> {
                 if req.get("id").is_none() {
                     continue;
                 }
-                let result = if req["method"]
-                    .as_str()
-                    .is_some_and(|m| m.starts_with("resources/"))
-                {
+                let method = req["method"].as_str().unwrap_or_default();
+                let result = if method.starts_with("resources/") {
                     let _lock = server.lock_current()?;
                     let view = Snapshot::capture(server)?;
                     let result = resources::rpc(&view, &req, &mut subscriptions);
@@ -141,6 +146,60 @@ pub fn serve_stdio(server: &mut KetWorkspaceServer) -> Result<(), String> {
                         previous = Some(view);
                     }
                     result
+                } else if method == "initialize" {
+                    if !saw_tool_call {
+                        let _lock = server.lock_current()?;
+                        last_watermark = SessionWatermark::from_workspace(server);
+                    }
+                    handle_json_rpc(&req, &server.get_tool_definitions(), |name, args| {
+                        server.call_tool(name, args)
+                    })
+                } else if method == "tools/call" {
+                    let prepare_only = is_prepare_only_tool_call(&req);
+                    let pre_notice = if prepare_only {
+                        None
+                    } else {
+                        saw_tool_call = true;
+                        let _lock = server.lock_current()?;
+                        let pre_watermark = SessionWatermark::from_workspace(server);
+                        if pre_watermark == last_watermark {
+                            None
+                        } else {
+                            let req_args = &req["params"]["arguments"];
+                            let policy_opt = if let Some(actor_id) = req_args["actorId"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                server
+                                    .resolve_actor_authority(actor_id, &req_args["cert"])
+                                    .ok()
+                                    .map(|(_, eff)| Some(eff.policy))
+                            } else {
+                                Some(None)
+                            };
+                            policy_opt.and_then(|pol| {
+                                format_frontier_notice(
+                                    &last_watermark,
+                                    &pre_watermark,
+                                    &server.repo.graph,
+                                    &server.repo.active_superpositions,
+                                    pol.as_ref(),
+                                )
+                            })
+                        }
+                    };
+                    let mut resp =
+                        handle_json_rpc(&req, &server.get_tool_definitions(), |name, args| {
+                            server.call_tool(name, args)
+                        });
+                    if !prepare_only && response_allows_notice(&resp) {
+                        last_watermark = SessionWatermark::from_workspace(server);
+                        if let Some(notice) = pre_notice {
+                            attach_frontier_notice(&mut resp, &notice);
+                        }
+                    }
+                    resp
                 } else {
                     handle_json_rpc(&req, &server.get_tool_definitions(), |name, args| {
                         server.call_tool(name, args)

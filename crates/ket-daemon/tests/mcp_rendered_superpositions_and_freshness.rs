@@ -1,0 +1,757 @@
+//! Integration tests for issue #190:
+//! 1. Compact, LLM-friendly rendered superpositions across `ket_land`, `ket_check`, `ket_explore`,
+//!    and `ket_read` (with `raw: true` opt-in and read ACL / confidentiality enforcement).
+//! 2. Ergonomic `ket_resolve` accepting `take: <variant>` and `baseVariant` + surgical `edits`.
+//! 3. Per-session `frontierNotice` freshness footers on Streamable HTTP `/mcp` sessions
+//!    (covering Frontier advances, superpositions, resolutions, excisions, and read ACLs).
+
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
+use ket_core::{CausalPatch, ConfidentialityMode};
+use ket_crypto::{
+    canonical_read_payload, sign_patch, ActorEncryptionKeyPair, ActorKeyPair, CapabilityPolicy,
+};
+use ket_daemon::workspace::ActorRole;
+use ket_daemon::{init_ket_workspace_in, KetHttpDaemon, KetWorkspaceServer, McpProfile};
+use serde_json::{json, Value};
+use std::fs;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn sign_read(key: &ActorKeyPair, mut args: Value) -> Value {
+    let target = args["nodeId"]
+        .as_str()
+        .or_else(|| args["symbol"].as_str())
+        .map(String::from)
+        .or_else(|| args["file"].as_str().map(|f| format!("file:{f}")))
+        .or_else(|| args["module"].as_str().map(|m| format!("module:{m}")))
+        .unwrap_or_default();
+    let ts = now_unix();
+    let payload = canonical_read_payload(&key.actor_id, &target, ts).unwrap();
+    let sig = key.sign_bytes(&payload).unwrap();
+    args["actorId"] = json!(key.actor_id);
+    args["timestamp"] = json!(ts);
+    args["readSignature"] = json!(sig);
+    args
+}
+
+fn signed_land(ws: &mut KetWorkspaceServer, mut args: Value, key: &ActorKeyPair) -> Value {
+    args["actorId"] = json!(key.actor_id);
+    args["prepareOnly"] = json!(true);
+    let prep = ws.call_tool("ket_land", &args).unwrap();
+    assert_eq!(prep["ok"], true, "prepare failed: {prep}");
+    let mut patch: CausalPatch = serde_json::from_value(prep["unsignedPatch"].clone()).unwrap();
+    args["prepareOnly"] = json!(false);
+    args["clientSignature"] = json!(sign_patch(&mut patch, key).unwrap());
+    ws.call_tool("ket_land", &args).unwrap()
+}
+
+fn signed_resolve(
+    ws: &mut KetWorkspaceServer,
+    mut args: Value,
+    key: &ActorKeyPair,
+) -> Result<Value, String> {
+    args["actorId"] = json!(key.actor_id);
+    args["prepareOnly"] = json!(true);
+    let prep = ws.call_tool("ket_resolve", &args)?;
+    if prep["ok"] != true {
+        return Ok(prep);
+    }
+    let mut patch: CausalPatch =
+        serde_json::from_value(prep["unsignedPatch"].clone()).map_err(|e| e.to_string())?;
+    args["prepareOnly"] = json!(false);
+    args["clientSignature"] = json!(sign_patch(&mut patch, key)?);
+    ws.call_tool("ket_resolve", &args)
+}
+
+fn assert_rendered_superposition(sup: &Value, expected_symbol: &str, expected_file: &str) {
+    assert_eq!(sup["symbol"], expected_symbol, "{sup}");
+    assert_eq!(sup["file"], expected_file, "{sup}");
+    assert!(sup["nodeId"].is_string(), "{sup}");
+    let base = sup["base"]
+        .as_str()
+        .expect("rendered superposition must include rendered base code string");
+    assert!(base.contains("calcTax"), "base missing symbol code: {base}");
+    assert!(
+        sup.get("hint")
+            .and_then(Value::as_str)
+            .is_some_and(|h| h.contains("ket_resolve")
+                && h.contains("take")
+                && h.contains("baseVariant")),
+        "missing actionable resolve hint: {sup}"
+    );
+    let wire = sup.to_string();
+    assert!(
+        !wire.contains("symbolSpans") && !wire.contains("symbol_spans"),
+        "rendered superposition must omit symbol_spans noise: {wire}"
+    );
+    assert!(
+        !wire.contains("\"edges\""),
+        "rendered superposition must omit internal edge structs: {wire}"
+    );
+    let variants = sup["variants"]
+        .as_array()
+        .expect("variants must be an array");
+    assert_eq!(variants.len(), 2, "{sup}");
+    for (idx, v) in variants.iter().enumerate() {
+        assert_eq!(v["variant"], idx + 1, "{v}");
+        assert!(v["patchId"].is_string(), "{v}");
+        assert!(v["author"].is_string(), "{v}");
+        assert!(v["intent"].is_string(), "{v}");
+        assert!(
+            v["code"].as_str().is_some_and(|c| c.contains("calcTax")),
+            "{v}"
+        );
+        assert!(v["witnessesPassed"].is_u64(), "{v}");
+        assert!(v["witnessesFailed"].is_u64(), "{v}");
+        assert!(v["witnessStatus"].is_string(), "{v}");
+    }
+}
+
+#[test]
+fn rendered_superpositions_across_mcp_tools_respect_raw_opt_in_and_read_acls() {
+    let src = tempfile::tempdir().unwrap();
+    let store = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    fs::write(
+        src.path().join("pricing.ts"),
+        "export function calcTax(amount: number): number {\n  return amount * 0.08;\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        src.path().join("vault.ts"),
+        "export function vaultSecret(): string {\n  return \"VAULT_SECRET_CODE\";\n}\n",
+    )
+    .unwrap();
+
+    let (_, _, owner) = init_ket_workspace_in(store.path(), "owner", Some(home.path())).unwrap();
+    let owner_enc = ActorEncryptionKeyPair::generate_bound(&owner).unwrap();
+    let mut ws = KetWorkspaceServer::new(
+        src.path(),
+        Some(store.path().to_path_buf()),
+        McpProfile::Agent,
+    )
+    .unwrap()
+    .with_key_home(home.path());
+    ws.set_custom_verifier(Some(Arc::new(|graph, witnesses| {
+        ket_lang::verify_ts_syntax_and_witnesses(graph, witnesses).unwrap()
+    })));
+
+    let alice = ActorKeyPair::generate("alice").unwrap();
+    let bob = ActorKeyPair::generate("bob").unwrap();
+    let restricted = ActorKeyPair::generate("restricted").unwrap();
+    ws.enroll_actor(&alice, ActorRole::Agent).unwrap();
+    ws.enroll_actor(&bob, ActorRole::Agent).unwrap();
+    ws.enroll_actor(&restricted, ActorRole::Agent).unwrap();
+    ws.policies.insert(
+        "restricted".to_string(),
+        CapabilityPolicy {
+            allowed_nodes: vec!["*".into()],
+            allowed_read_modules: vec!["vault".into()],
+            ..CapabilityPolicy::default()
+        },
+    );
+
+    ws.set_module_confidentiality(
+        "secrets/vault",
+        "vault",
+        ConfidentialityMode::OpaqueScope,
+        Some(&owner),
+        Some(&owner_enc),
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(
+        ws.call_tool(
+            "ket_read",
+            &sign_read(&alice, json!({ "symbol": "pricing::calcTax" }))
+        )
+        .unwrap()["ok"],
+        true
+    );
+    assert_eq!(
+        ws.call_tool(
+            "ket_read",
+            &sign_read(&bob, json!({ "symbol": "pricing::calcTax" }))
+        )
+        .unwrap()["ok"],
+        true
+    );
+
+    let land_a = signed_land(
+        &mut ws,
+        json!({
+            "symbol": "pricing::calcTax",
+            "intent": "Raise tax rate to 9%",
+            "edits": [{ "old": "0.08", "new": "0.09" }],
+            "witnesses": [{
+                "id": "w_tax_9",
+                "description": "9% tax check",
+                "code": "if (calcTax(100) !== 9) throw new Error('expected 9');",
+                "targetNodes": ["fn_pricing_calcTax"]
+            }]
+        }),
+        &alice,
+    );
+    assert_eq!(land_a["ok"], true, "{land_a}");
+    assert_eq!(land_a["status"], "collapsed");
+
+    let land_b = signed_land(
+        &mut ws,
+        json!({
+            "symbol": "pricing::calcTax",
+            "intent": "Raise tax rate to 10%",
+            "edits": [{ "old": "0.08", "new": "0.10" }],
+            "witnesses": [{
+                "id": "w_tax_10",
+                "description": "10% tax check",
+                "code": "if (calcTax(100) !== 10) throw new Error('expected 10');",
+                "targetNodes": ["fn_pricing_calcTax"]
+            }]
+        }),
+        &bob,
+    );
+    assert_eq!(land_b["ok"], false, "{land_b}");
+    assert_eq!(land_b["status"], "superposition");
+    let land_sups = land_b["activeSuperpositions"].as_array().unwrap();
+    assert_eq!(land_sups.len(), 1);
+    assert_rendered_superposition(&land_sups[0], "pricing::calcTax", "pricing.ts");
+    assert!(land_sups[0]["variants"][0]["code"]
+        .as_str()
+        .unwrap()
+        .contains("0.09"));
+    assert!(land_sups[0]["variants"][1]["code"]
+        .as_str()
+        .unwrap()
+        .contains("0.10"));
+    assert_eq!(
+        land_sups[0]["variants"][1]["witnessStatus"],
+        "1 attached (unverified)"
+    );
+
+    let explore = ws
+        .call_tool("ket_explore", &json!({ "actorId": "alice" }))
+        .unwrap();
+    let explore_sups = explore["activeSuperpositions"].as_array().unwrap();
+    assert_eq!(explore_sups.len(), 1);
+    assert_rendered_superposition(&explore_sups[0], "pricing::calcTax", "pricing.ts");
+
+    let explore_raw = ws
+        .call_tool("ket_explore", &json!({ "actorId": "alice", "raw": true }))
+        .unwrap();
+    let raw_sup = &explore_raw["activeSuperpositions"][0];
+    assert!(
+        raw_sup["base"].is_object(),
+        "raw: true should return raw SemanticNode base: {raw_sup}"
+    );
+
+    let check_on_demand = ws
+        .call_tool("ket_check", &json!({ "actorId": "alice" }))
+        .unwrap();
+    let check_sups = check_on_demand["activeSuperpositions"].as_array().unwrap();
+    assert_eq!(check_sups.len(), 1);
+    assert_rendered_superposition(&check_sups[0], "pricing::calcTax", "pricing.ts");
+
+    let read_sym = ws
+        .call_tool(
+            "ket_read",
+            &sign_read(&alice, json!({ "symbol": "pricing::calcTax" })),
+        )
+        .unwrap();
+    assert_eq!(read_sym["hasActiveSuperposition"], true);
+    assert_rendered_superposition(
+        &read_sym["context"]["superposition"],
+        "pricing::calcTax",
+        "pricing.ts",
+    );
+
+    let read_file = ws
+        .call_tool(
+            "ket_read",
+            &sign_read(&alice, json!({ "file": "pricing.ts" })),
+        )
+        .unwrap();
+    assert_eq!(read_file["hasActiveSuperposition"], true);
+    assert_rendered_superposition(
+        &read_file["activeSuperpositions"][0],
+        "pricing::calcTax",
+        "pricing.ts",
+    );
+
+    let restricted_explore = ws
+        .call_tool("ket_explore", &json!({ "actorId": "restricted" }))
+        .unwrap();
+    assert!(
+        restricted_explore["activeSuperpositions"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "restricted actor must not see superpositions from unauthorized modules: {restricted_explore}"
+    );
+    let restricted_wire = restricted_explore.to_string();
+    assert!(!restricted_wire.contains("calcTax"));
+    assert!(!restricted_wire.contains("VAULT_SECRET_CODE"));
+    assert!(!restricted_wire.contains("vaultSecret"));
+}
+
+#[test]
+fn direct_ket_resolve_supports_take_and_base_variant_surgical_edits_fail_closed() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(
+        root.path().join("pricing.ts"),
+        "export function calcTax(amount: number): number {\n  return amount * 0.08;\n}\n",
+    )
+    .unwrap();
+    let mut ws = KetWorkspaceServer::new(root.path(), None, McpProfile::Agent).unwrap();
+    ws.set_custom_verifier(Some(Arc::new(|graph, witnesses| {
+        ket_lang::verify_ts_syntax_and_witnesses(graph, witnesses).unwrap()
+    })));
+    let alice = ActorKeyPair::generate("alice").unwrap();
+    let bob = ActorKeyPair::generate("bob").unwrap();
+    ws.enroll_actor(&alice, ActorRole::Agent).unwrap();
+    ws.enroll_actor(&bob, ActorRole::Agent).unwrap();
+
+    let open_conflict = |ws: &mut KetWorkspaceServer, a_val: &str, b_val: &str| {
+        ws.call_tool(
+            "ket_read",
+            &sign_read(&alice, json!({ "symbol": "pricing::calcTax" })),
+        )
+        .unwrap();
+        ws.call_tool(
+            "ket_read",
+            &sign_read(&bob, json!({ "symbol": "pricing::calcTax" })),
+        )
+        .unwrap();
+        let l1 = signed_land(
+            ws,
+            json!({
+                "symbol": "pricing::calcTax",
+                "intent": format!("Set rate to {a_val}"),
+                "code": format!("export function calcTax(amount: number): number {{\n  const rate = {a_val};\n  return amount * rate;\n}}")
+            }),
+            &alice,
+        );
+        assert_eq!(l1["ok"], true, "{l1}");
+        let l2 = signed_land(
+            ws,
+            json!({
+                "symbol": "pricing::calcTax",
+                "intent": format!("Set rate to {b_val} with rounding"),
+                "code": format!("export function calcTax(amount: number): number {{\n  return Math.round(amount * {b_val});\n}}")
+            }),
+            &bob,
+        );
+        assert_eq!(l2["status"], "superposition", "{l2}");
+    };
+
+    open_conflict(&mut ws, "0.09", "0.10");
+
+    let err_zero = signed_resolve(
+        &mut ws,
+        json!({ "symbol": "pricing::calcTax", "take": 0 }),
+        &alice,
+    )
+    .unwrap_err();
+    assert!(err_zero.contains("positive 1-indexed"), "{err_zero}");
+
+    let err_oob = signed_resolve(
+        &mut ws,
+        json!({ "symbol": "pricing::calcTax", "take": 3 }),
+        &alice,
+    )
+    .unwrap_err();
+    assert!(err_oob.contains("out of range"), "{err_oob}");
+
+    let err_conflict = signed_resolve(
+        &mut ws,
+        json!({
+            "symbol": "pricing::calcTax",
+            "take": 1,
+            "code": "export function calcTax(amount: number): number { return 0; }"
+        }),
+        &alice,
+    )
+    .unwrap_err();
+    assert!(err_conflict.contains("only one of"), "{err_conflict}");
+
+    let err_edits_only = signed_resolve(
+        &mut ws,
+        json!({
+            "symbol": "pricing::calcTax",
+            "edits": [{ "old": "0.09", "new": "0.11" }]
+        }),
+        &alice,
+    )
+    .unwrap_err();
+    assert!(
+        err_edits_only.contains("requires `baseVariant`"),
+        "{err_edits_only}"
+    );
+
+    let err_missing_old = signed_resolve(
+        &mut ws,
+        json!({
+            "symbol": "pricing::calcTax",
+            "baseVariant": 1,
+            "edits": [{ "old": "DOES_NOT_EXIST", "new": "0.11" }]
+        }),
+        &alice,
+    )
+    .unwrap_err();
+    assert!(err_missing_old.contains("not found"), "{err_missing_old}");
+
+    let resolved_take = signed_resolve(
+        &mut ws,
+        json!({
+            "symbol": "pricing::calcTax",
+            "take": 2,
+            "rationale": "Accept variant 2 with Math.round"
+        }),
+        &alice,
+    )
+    .unwrap();
+    assert_eq!(resolved_take["ok"], true, "{resolved_take}");
+    assert_eq!(resolved_take["remainingSuperpositions"], 0);
+    let after_take = ws
+        .call_tool("ket_read", &json!({ "symbol": "pricing::calcTax" }))
+        .unwrap();
+    assert!(
+        after_take["code"]
+            .as_str()
+            .unwrap()
+            .contains("Math.round(amount * 0.10)"),
+        "{after_take}"
+    );
+
+    open_conflict(&mut ws, "0.12", "0.15");
+    let resolved_surgical = signed_resolve(
+        &mut ws,
+        json!({
+            "symbol": "pricing::calcTax",
+            "baseVariant": 1,
+            "edits": [
+                { "old": "const rate = 0.12;", "new": "const rate = 0.15;" },
+                { "old": "return amount * rate;", "new": "return Math.round(amount * rate);" }
+            ],
+            "rationale": "Combine variant 1 rate binding with variant 2 rounding and 15% rate"
+        }),
+        &bob,
+    )
+    .unwrap();
+    assert_eq!(resolved_surgical["ok"], true, "{resolved_surgical}");
+    assert_eq!(resolved_surgical["remainingSuperpositions"], 0);
+    let after_surgical = ws
+        .call_tool("ket_read", &json!({ "symbol": "pricing::calcTax" }))
+        .unwrap();
+    let code = after_surgical["code"].as_str().unwrap();
+    assert!(
+        code.contains("const rate = 0.15;") && code.contains("Math.round(amount * rate)"),
+        "{code}"
+    );
+}
+
+#[test]
+fn http_mcp_sessions_piggyback_frontier_notice_for_drift_conflicts_excisions_and_acls() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(
+        root.path().join("pricing.ts"),
+        "export function calcTax(amount: number): number {\n  return amount * 0.08;\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.path().join("public_mod.ts"),
+        "export function ping(): number {\n  return 1;\n}\n",
+    )
+    .unwrap();
+
+    let mut ws = KetWorkspaceServer::new(root.path(), None, McpProfile::Full).unwrap();
+    ws.set_custom_verifier(Some(Arc::new(|graph, witnesses| {
+        ket_lang::verify_ts_syntax_and_witnesses(graph, witnesses).unwrap()
+    })));
+    let alice = ActorKeyPair::generate("alice").unwrap();
+    let bob = ActorKeyPair::generate("bob").unwrap();
+    let admin = ActorKeyPair::generate("admin").unwrap();
+    let restricted = ActorKeyPair::generate("restricted").unwrap();
+    ws.enroll_actor(&alice, ActorRole::Agent).unwrap();
+    ws.enroll_actor(&bob, ActorRole::Agent).unwrap();
+    ws.enroll_actor(&admin, ActorRole::Human).unwrap();
+    ws.enroll_actor(&restricted, ActorRole::Agent).unwrap();
+    ws.policies.insert(
+        "restricted".to_string(),
+        CapabilityPolicy {
+            allowed_nodes: vec!["*".into()],
+            allowed_read_modules: vec!["public_mod".into()],
+            ..CapabilityPolicy::default()
+        },
+    );
+
+    let shared = Arc::new(Mutex::new(ws));
+    let daemon = KetHttpDaemon::start(shared, 0).unwrap();
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(10)))
+        .build()
+        .into();
+    let url = format!("{}/mcp", daemon.addr);
+    let auth = format!("Bearer {}", daemon.token());
+
+    let start_session = || -> String {
+        let mut resp = client
+            .post(&url)
+            .header("Authorization", &auth)
+            .send_json(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "2025-06-18" }
+            }))
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let sid = resp.headers()["mcp-session-id"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let _body: Value = resp.body_mut().read_json().unwrap();
+        sid
+    };
+
+    let call_session = |sid: &str, name: &str, arguments: Value| -> Value {
+        let resp: Value = client
+            .post(&url)
+            .header("Authorization", &auth)
+            .header("Mcp-Session-Id", sid)
+            .send_json(json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": arguments }
+            }))
+            .unwrap()
+            .body_mut()
+            .read_json()
+            .unwrap();
+        serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+
+    let land_in_session = |sid: &str, key: &ActorKeyPair, mut args: Value| -> Value {
+        args["actorId"] = json!(key.actor_id);
+        args["prepareOnly"] = json!(true);
+        let prep = call_session(sid, "ket_land", args.clone());
+        assert_eq!(prep["ok"], true, "{prep}");
+        assert!(
+            prep.get("frontierNotice").is_none(),
+            "prepareOnly must not emit or consume frontierNotice: {prep}"
+        );
+        let mut patch: CausalPatch = serde_json::from_value(prep["unsignedPatch"].clone()).unwrap();
+        args["prepareOnly"] = json!(false);
+        args["clientSignature"] = json!(sign_patch(&mut patch, key).unwrap());
+        call_session(sid, "ket_land", args)
+    };
+
+    let sess_a = start_session();
+    let sess_b = start_session();
+    let sess_restricted = start_session();
+
+    let alice_read_initial = call_session(
+        &sess_a,
+        "ket_read",
+        sign_read(&alice, json!({ "symbol": "pricing::calcTax" })),
+    );
+    assert_eq!(alice_read_initial["ok"], true);
+    assert!(
+        alice_read_initial.get("frontierNotice").is_none(),
+        "unchanged Frontier must omit frontierNotice: {alice_read_initial}"
+    );
+
+    let bob_read_initial = call_session(
+        &sess_b,
+        "ket_read",
+        sign_read(&bob, json!({ "symbol": "pricing::calcTax" })),
+    );
+    assert!(bob_read_initial.get("frontierNotice").is_none());
+
+    let restricted_read_initial = call_session(
+        &sess_restricted,
+        "ket_read",
+        sign_read(&restricted, json!({ "symbol": "public_mod::ping" })),
+    );
+    assert!(restricted_read_initial.get("frontierNotice").is_none());
+
+    let land_b1 = land_in_session(
+        &sess_b,
+        &bob,
+        json!({
+            "symbol": "pricing::calcTax",
+            "intent": "Tax 9%",
+            "edits": [{ "old": "0.08", "new": "0.09" }]
+        }),
+    );
+    assert_eq!(land_b1["status"], "collapsed", "{land_b1}");
+    assert!(
+        land_b1.get("frontierNotice").is_none(),
+        "self-mutation without external drift must not emit noisy self-notice: {land_b1}"
+    );
+
+    let land_b2 = land_in_session(
+        &sess_b,
+        &bob,
+        json!({
+            "symbol": "public_mod::ping",
+            "intent": "Bump ping to 2",
+            "edits": [{ "old": "return 1;", "new": "return 2;" }]
+        }),
+    );
+    assert_eq!(land_b2["status"], "collapsed", "{land_b2}");
+    assert!(land_b2.get("frontierNotice").is_none());
+
+    let read_a2 = call_session(
+        &sess_a,
+        "ket_read",
+        sign_read(&alice, json!({ "symbol": "public_mod::ping" })),
+    );
+    let notice_a2 = read_a2["frontierNotice"]
+        .as_str()
+        .expect("Session A must receive frontierNotice after Session B advanced F0 -> F2");
+    assert!(
+        notice_a2.contains("F0 -> F2") && notice_a2.contains("+2 patches"),
+        "unexpected notice: {notice_a2}"
+    );
+
+    let read_a3 = call_session(
+        &sess_a,
+        "ket_read",
+        sign_read(&alice, json!({ "symbol": "public_mod::ping" })),
+    );
+    assert!(
+        read_a3.get("frontierNotice").is_none(),
+        "subsequent call with unchanged Frontier must omit frontierNotice: {read_a3}"
+    );
+
+    let restricted_read_after_advance = call_session(
+        &sess_restricted,
+        "ket_read",
+        sign_read(&restricted, json!({ "symbol": "public_mod::ping" })),
+    );
+    assert!(restricted_read_after_advance["frontierNotice"]
+        .as_str()
+        .unwrap()
+        .contains("F0 -> F2"));
+
+    let land_a_conflict = land_in_session(
+        &sess_a,
+        &alice,
+        json!({
+            "symbol": "pricing::calcTax",
+            "baseFrontier": "F0",
+            "intent": "Tax 10%",
+            "edits": [{ "old": "0.08", "new": "0.10" }]
+        }),
+    );
+    assert_eq!(
+        land_a_conflict["status"], "superposition",
+        "{land_a_conflict}"
+    );
+    assert!(land_a_conflict.get("frontierNotice").is_none());
+
+    let read_b_conflict = call_session(
+        &sess_b,
+        "ket_explore",
+        json!({ "actorId": "bob", "summaryOnly": true }),
+    );
+    let notice_b_sup = read_b_conflict["frontierNotice"]
+        .as_str()
+        .expect("Session B must receive frontierNotice when Session A opens a superposition");
+    assert!(
+        notice_b_sup.contains("1 active superposition on pricing::calcTax"),
+        "unexpected superposition notice: {notice_b_sup}"
+    );
+
+    let restricted_read_after_conflict = call_session(
+        &sess_restricted,
+        "ket_read",
+        sign_read(&restricted, json!({ "symbol": "public_mod::ping" })),
+    );
+    assert!(
+        restricted_read_after_conflict
+            .get("frontierNotice")
+            .is_none(),
+        "restricted actor must not receive frontierNotice for superposition in unauthorized module: {restricted_read_after_conflict}"
+    );
+
+    let mut resolve_args = json!({
+        "actorId": "alice",
+        "symbol": "pricing::calcTax",
+        "take": 1,
+        "rationale": "Take Bob's 9% variant",
+        "prepareOnly": true
+    });
+    let r_prep = call_session(&sess_a, "ket_resolve", resolve_args.clone());
+    assert_eq!(r_prep["ok"], true, "{r_prep}");
+    let mut r_patch: CausalPatch = serde_json::from_value(r_prep["unsignedPatch"].clone()).unwrap();
+    resolve_args["prepareOnly"] = json!(false);
+    resolve_args["clientSignature"] = json!(sign_patch(&mut r_patch, &alice).unwrap());
+    let resolved = call_session(&sess_a, "ket_resolve", resolve_args);
+    assert_eq!(resolved["ok"], true, "{resolved}");
+
+    let read_b_resolved = call_session(
+        &sess_b,
+        "ket_explore",
+        json!({ "actorId": "bob", "summaryOnly": true }),
+    );
+    let notice_b_res = read_b_resolved["frontierNotice"]
+        .as_str()
+        .expect("Session B must notice resolution");
+    assert!(
+        notice_b_res.contains("F2 -> F3") && notice_b_res.contains("resolved"),
+        "unexpected resolution notice: {notice_b_res}"
+    );
+
+    let exc_prep = call_session(
+        &sess_a,
+        "ket_excise_actor",
+        json!({
+            "actorId": "bob",
+            "requesterId": "admin",
+            "prepareOnly": true
+        }),
+    );
+    assert_eq!(exc_prep["ok"], true, "{exc_prep}");
+    let payload_bytes = B64
+        .decode(exc_prep["canonicalPayloadB64"].as_str().unwrap())
+        .unwrap();
+    let exc_sig = admin.sign_bytes(&payload_bytes).unwrap();
+    let exc_done = call_session(
+        &sess_a,
+        "ket_excise_actor",
+        json!({
+            "actorId": "bob",
+            "requesterId": "admin",
+            "nonce": exc_prep["nonce"],
+            "timestamp": exc_prep["timestamp"],
+            "requesterSignature": exc_sig
+        }),
+    );
+    assert_eq!(exc_done["ok"], true, "{exc_done}");
+
+    let read_b_excised = call_session(
+        &sess_b,
+        "ket_explore",
+        json!({ "actorId": "bob", "summaryOnly": true }),
+    );
+    let notice_b_exc = read_b_excised["frontierNotice"]
+        .as_str()
+        .expect("Session B must receive frontierNotice after actor excision");
+    assert!(
+        notice_b_exc.contains("excised"),
+        "unexpected excision notice: {notice_b_exc}"
+    );
+}

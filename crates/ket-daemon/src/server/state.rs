@@ -1,10 +1,12 @@
+use super::freshness::SessionWatermark;
 use super::handle_json_rpc;
 use crate::workspace::{
     build_explore_response, check_lens_edit_offline, check_tool_profile, compute_node_provenance,
-    evaluate_lens_check_edit, execute_search, filter_status_payload_for_policy, reject_read,
-    render_safe_node_code, replay_frontier_graph_readonly, unix_now_secs, KetWorkspaceServer,
-    LensCheckEditReport, LensCheckEditRequest, LensPatchOutcome, McpProfile, NodeChangeProvenance,
-    PreparedCheck, ReadAuthoritySnapshot, ReadContextData, ReadTracking, WorkspaceDirFingerprint,
+    evaluate_lens_check_edit, execute_search, filter_status_payload_for_policy,
+    format_superpositions_for_mcp, reject_read, render_safe_node_code,
+    replay_frontier_graph_readonly, unix_now_secs, KetWorkspaceServer, LensCheckEditReport,
+    LensCheckEditRequest, LensPatchOutcome, McpProfile, NodeChangeProvenance, PreparedCheck,
+    ReadAuthoritySnapshot, ReadContextData, ReadTracking, WorkspaceDirFingerprint,
 };
 use ket_core::{
     event_types, CausalPatch, EdgeKind, EventReplayBuffer, FrontierId, GraphOp, KetEvent, NodeId,
@@ -176,9 +178,10 @@ pub(super) struct Snapshot {
     store_root: PathBuf,
     fingerprint: WorkspaceDirFingerprint,
     frontier_index: usize,
+    log_entry_count: usize,
     frontier_snapshots: BTreeMap<FrontierId, SemanticGraph>,
     frontier_tips: BTreeMap<FrontierId, Vec<PatchId>>,
-    active_superpositions: Vec<SuperpositionNode>,
+    pub(super) active_superpositions: Vec<SuperpositionNode>,
     node_provenance: BTreeMap<NodeId, NodeChangeProvenance>,
     pub(super) revision: String,
 }
@@ -474,6 +477,7 @@ impl Snapshot {
             );
         }
         let latest_patch_id = entries.last().map(|e| e.patch.id.clone());
+        let log_entry_count = entries.len();
         let node_provenance =
             compute_node_provenance(entries, &ws.excised_patch_ids, &ws.repo.frontier_tips);
         let mut frontier_snapshots = ws.repo.frontier_snapshots.clone();
@@ -500,6 +504,7 @@ impl Snapshot {
             store_root,
             fingerprint,
             frontier_index: ws.repo.frontier_index,
+            log_entry_count,
             frontier_snapshots,
             frontier_tips: ws.repo.frontier_tips.clone(),
             active_superpositions: ws.repo.active_superpositions.clone(),
@@ -638,22 +643,65 @@ impl Snapshot {
         self.authority.resolve_actor_policy(actor_id, cert_val)
     }
 
+    pub(super) fn watermark(&self) -> SessionWatermark {
+        SessionWatermark {
+            frontier: self.frontier.clone(),
+            frontier_index: self.frontier_index,
+            log_entry_count: self.log_entry_count,
+            superposition_ids: self
+                .active_superpositions
+                .iter()
+                .map(|s| s.node_id.clone())
+                .collect(),
+            excised_patch_ids: self.excised.clone(),
+        }
+    }
+
+    pub(super) fn disk_changed(&self) -> bool {
+        WorkspaceDirFingerprint::capture(&self.store_root) != self.fingerprint
+    }
+
     fn read(&self, name: &str, args: &Value) -> Result<Value, String> {
         match name {
             "ket_status" => {
+                let raw_superpositions = args["raw"].as_bool().unwrap_or(false);
                 if let Some(actor_id) = args["actorId"]
                     .as_str()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
                     match self.authority.resolve_actor_policy(actor_id, &args["cert"]) {
-                        Ok((_, policy)) => Ok(filter_status_payload_for_policy(
-                            &self.status,
-                            &self.graph,
-                            &policy,
-                        )),
+                        Ok((_, policy)) => {
+                            let mut out = filter_status_payload_for_policy(
+                                &self.status,
+                                &self.graph,
+                                &policy,
+                            );
+                            out["activeSuperpositions"] = Value::Array(
+                                format_superpositions_for_mcp(
+                                    &self.active_superpositions,
+                                    &self.graph,
+                                    Some(&policy),
+                                    None,
+                                    Some(&self.finality),
+                                    raw_superpositions,
+                                ),
+                            );
+                            Ok(out)
+                        }
                         Err((reason, cert_decision)) => Ok(reject_read(&reason, cert_decision)),
                     }
+                } else if raw_superpositions {
+                    let mut out = self.status.clone();
+                    out["activeSuperpositions"] = Value::Array(format_superpositions_for_mcp(
+                        &self.active_superpositions,
+                        &self.graph,
+                        None,
+                        None,
+                        Some(&self.finality),
+                        true,
+                    ));
+                    Ok(out)
                 } else {
                     Ok(self.status.clone())
                 }
@@ -673,7 +721,14 @@ impl Snapshot {
                 } else {
                     None
                 };
-                build_explore_response(&self.status, &self.graph, policy.as_ref(), args)
+                build_explore_response(
+                    &self.status,
+                    &self.graph,
+                    &self.active_superpositions,
+                    &self.finality,
+                    policy.as_ref(),
+                    args,
+                )
             }
             "ket_search" => {
                 let policy = if let Some(actor_id) = args["actorId"]

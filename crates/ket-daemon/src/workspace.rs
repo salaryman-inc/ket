@@ -8,6 +8,7 @@ mod probes;
 mod read;
 mod readonly;
 mod secrets;
+mod superposition;
 mod webhook;
 pub(crate) use access::ReadAuthoritySnapshot;
 pub(crate) use discovery::{build_explore_response, execute_search};
@@ -16,6 +17,7 @@ pub(crate) use read::{
     reject_read, render_safe_node_code, NodeReadAccess, ReadContextData, ReadTracking,
     WitnessSummary,
 };
+pub(crate) use superposition::format_superpositions_for_mcp;
 pub(crate) use readonly::replay_frontier_graph_readonly;
 pub use readonly::{FileMetadataStamp, ReadOnlyWorkspaceSnapshot, WorkspaceDirFingerprint};
 pub use secrets::{
@@ -1202,6 +1204,9 @@ pub(crate) struct DetachedEditCheckJob {
     superpositions: Vec<ket_core::SuperpositionNode>,
     causal_conflicts: Vec<ket_core::CausalConflict>,
     resource_relink: IncrementalRelinkReport,
+    actor_policy: Option<CapabilityPolicy>,
+    finality: FinalityController,
+    raw_superpositions: bool,
 }
 
 pub(crate) struct DetachedOnDemandCheckJob {
@@ -1214,6 +1219,8 @@ pub(crate) struct DetachedOnDemandCheckJob {
     scope: check::OnDemandScope,
     selection: check::OnDemandWitnessSelection,
     actor_policy: Option<CapabilityPolicy>,
+    finality: FinalityController,
+    raw_superpositions: bool,
 }
 
 impl DetachedCheckJob {
@@ -1244,6 +1251,14 @@ impl DetachedEditCheckJob {
             diagnostics::SummaryOptions::default(),
         );
         let summary = self.verifier.redaction.redact_text(&raw_summary);
+        let rendered_superpositions = superposition::format_superpositions_for_mcp(
+            &self.superpositions,
+            &self.repo.graph,
+            self.actor_policy.as_ref(),
+            Some(&verification),
+            Some(&self.finality),
+            self.raw_superpositions,
+        );
         json!({
             "ok": ok,
             "dryRun": true,
@@ -1251,7 +1266,7 @@ impl DetachedEditCheckJob {
             "boundSymbols": self.bound_symbols,
             "authDecision": self.auth_decision,
             "structuralConflicts": self.structural_conflicts,
-            "superpositions": self.superpositions,
+            "superpositions": rendered_superpositions,
             "causalConflicts": self.causal_conflicts,
             "resourceRelink": self.resource_relink,
             "verification": verification,
@@ -1292,7 +1307,22 @@ impl DetachedOnDemandCheckJob {
             },
         );
         let summary = effective_redaction.redact_text(&raw_summary);
-        json!({
+        let matching_sups: Vec<ket_core::SuperpositionNode> = self
+            .repo
+            .active_superpositions
+            .iter()
+            .filter(|sup| !self.scope.has_scope || self.scope.target_node_ids.contains(&sup.node_id))
+            .cloned()
+            .collect();
+        let rendered_sups = superposition::format_superpositions_for_mcp(
+            &matching_sups,
+            &self.repo.graph,
+            self.actor_policy.as_ref(),
+            Some(&verification),
+            Some(&self.finality),
+            self.raw_superpositions,
+        );
+        let mut out = json!({
             "ok": ok,
             "dryRun": true,
             "mode": "on_demand",
@@ -1302,7 +1332,11 @@ impl DetachedOnDemandCheckJob {
             "selectedWitnesses": self.selection.selected_witness_ids,
             "verification": verification,
             "summary": summary,
-        })
+        });
+        if !rendered_sups.is_empty() {
+            out["activeSuperpositions"] = Value::Array(rendered_sups);
+        }
+        out
     }
 }
 
@@ -2674,6 +2708,7 @@ impl KetWorkspaceServer {
             }
         };
 
+        let raw_superpositions = args["raw"].as_bool().unwrap_or(false);
         let verifier = self.detached_verifier("repo", Some(false), None);
         Ok(PreparedCheck::NeedsVerification(Box::new(
             DetachedCheckJob::OnDemand(Box::new(DetachedOnDemandCheckJob {
@@ -2686,6 +2721,8 @@ impl KetWorkspaceServer {
                 scope,
                 selection,
                 actor_policy,
+                finality: self.finality.clone(),
+                raw_superpositions,
             })),
         )))
     }
@@ -2859,6 +2896,7 @@ impl KetWorkspaceServer {
         let has_conflicts = !dry_res.structural_conflicts.is_empty()
             || !dry_res.superpositions.is_empty()
             || !dry_res.causal_conflicts.is_empty();
+        let raw_superpositions = args["raw"].as_bool().unwrap_or(false);
         if has_conflicts {
             let summary = diagnostics::format_verification_summary(
                 false,
@@ -2868,6 +2906,14 @@ impl KetWorkspaceServer {
                 &dry_res.causal_conflicts,
                 diagnostics::SummaryOptions::default(),
             );
+            let rendered_superpositions = superposition::format_superpositions_for_mcp(
+                &dry_res.superpositions,
+                &self.repo.graph,
+                Some(&policy.policy),
+                None,
+                Some(&self.finality),
+                raw_superpositions,
+            );
             return Ok(PreparedCheck::Immediate(json!({
                 "ok": false,
                 "dryRun": true,
@@ -2875,7 +2921,7 @@ impl KetWorkspaceServer {
                 "boundSymbols": compiled.bound_symbols,
                 "authDecision": auth_decision,
                 "structuralConflicts": dry_res.structural_conflicts,
-                "superpositions": dry_res.superpositions,
+                "superpositions": rendered_superpositions,
                 "causalConflicts": dry_res.causal_conflicts,
                 "resourceRelink": resource_relink,
                 "verification": Value::Null,
@@ -2905,6 +2951,9 @@ impl KetWorkspaceServer {
                 superpositions: dry_res.superpositions,
                 causal_conflicts: dry_res.causal_conflicts,
                 resource_relink,
+                actor_policy: Some(policy.policy),
+                finality: self.finality.clone(),
+                raw_superpositions,
             })),
         )))
     }
@@ -3139,13 +3188,30 @@ impl KetWorkspaceServer {
                     .as_str()
                     .or_else(|| args["symbol"].as_str())
                     .and_then(|s| self.resolve_symbol_alias(s))?;
-                let code = args["code"].as_str().map(String::from)?;
+                let resolve_payload =
+                    ket_lang::surgical::parse_resolve_payload(args, name).ok()?;
                 let sup = self
                     .repo
                     .active_superpositions
                     .iter()
                     .find(|s| s.node_id == node_id)
                     .cloned()?;
+                let live_node = self.repo.graph.get_node(&node_id).unwrap_or(&sup.base);
+                let access = classify_node_read_access(live_node, Some(&policy.policy));
+                if access == NodeReadAccess::Denied
+                    || (!matches!(
+                        resolve_payload,
+                        ket_lang::surgical::ResolvePayload::Code(_)
+                    ) && access != NodeReadAccess::Full)
+                {
+                    return None;
+                }
+                let code = ket_lang::surgical::synthesize_resolve_code(
+                    &resolve_payload,
+                    &sup,
+                    &self.repo.graph,
+                )
+                .ok()?;
                 let adapter = self.registry.get_adapter(&sup.base.language).ok()?;
                 let bound = adapter
                     .bind_edit(
@@ -6273,6 +6339,7 @@ impl KetWorkspaceServer {
             active_superpositions: self.repo.active_superpositions.clone(),
             active_causal_conflicts: self.repo.active_causal_conflicts.clone(),
             witnesses,
+            finality: self.finality.clone(),
         })
     }
 
@@ -6329,6 +6396,15 @@ impl KetWorkspaceServer {
                     })
                     .collect();
                 let secret_audit = self.audit_secrets().ok();
+                let raw_superpositions = args["raw"].as_bool().unwrap_or(false);
+                let formatted_superpositions = superposition::format_superpositions_for_mcp(
+                    &self.repo.active_superpositions,
+                    &self.repo.graph,
+                    actor_policy.as_ref(),
+                    None,
+                    Some(&self.finality),
+                    raw_superpositions,
+                );
                 let raw = json!({
                     "ok": true,
                     "frontier": self.repo.frontier_id(),
@@ -6336,7 +6412,7 @@ impl KetWorkspaceServer {
                     "nodes": nodes,
                     "pendingPatches": self.repo.pending_patches.iter().map(|p| &p.id).collect::<Vec<_>>(),
                     "quarantinedPatches": self.quarantined_patches,
-                    "activeSuperpositions": self.repo.active_superpositions,
+                    "activeSuperpositions": formatted_superpositions,
                     "activeCausalConflicts": self.repo.active_causal_conflicts,
                     "logIntegrity": integrity,
                     "finality": self.finality.records,
@@ -6355,6 +6431,8 @@ impl KetWorkspaceServer {
                     return discovery::build_explore_response(
                         &raw,
                         &self.repo.graph,
+                        &self.repo.active_superpositions,
+                        &self.finality,
                         actor_policy.as_ref(),
                         args,
                     );
@@ -6799,6 +6877,7 @@ impl KetWorkspaceServer {
                         self.pending_cosigner_certs.insert(patch_id.clone(), cert);
                     }
                 }
+                let actor_policy = effective_policy.policy.clone();
                 effective_policy.record_cert(self, &patch_id, target_track);
                 self.tracks.record_patch(patch.clone());
 
@@ -6840,6 +6919,16 @@ impl KetWorkspaceServer {
                 );
                 let summary = self.redaction_snapshot().redact_text(&raw_summary);
 
+                let raw_superpositions = args["raw"].as_bool().unwrap_or(false);
+                let rendered_superpositions = superposition::format_superpositions_for_mcp(
+                    &report.active_superpositions,
+                    &self.repo.graph,
+                    Some(&actor_policy),
+                    verification.as_ref(),
+                    Some(&self.finality),
+                    raw_superpositions,
+                );
+
                 Ok(json!({
                     "ok": landed,
                     "status": if landed { "collapsed" } else if !report.active_superpositions.is_empty() { "superposition" } else { "held" },
@@ -6849,7 +6938,7 @@ impl KetWorkspaceServer {
                     "boundSymbols": compiled.bound_symbols,
                     "verification": verification,
                     "summary": summary,
-                    "activeSuperpositions": report.active_superpositions,
+                    "activeSuperpositions": rendered_superpositions,
                     "activeCausalConflicts": report.active_causal_conflicts,
                     "quarantinedPatches": quarantined,
                 }))
@@ -6907,10 +6996,7 @@ impl KetWorkspaceServer {
                     .or_else(|| args["symbol"].as_str())
                     .and_then(|s| self.resolve_symbol_alias(s))
                     .ok_or_else(|| "ket_resolve requires nodeId or symbol".to_string())?;
-                let code = args["code"]
-                    .as_str()
-                    .ok_or_else(|| "ket_resolve requires code".to_string())?
-                    .to_string();
+                let resolve_payload = ket_lang::surgical::parse_resolve_payload(args, name)?;
                 let sup = self
                     .repo
                     .active_superpositions
@@ -6918,6 +7004,29 @@ impl KetWorkspaceServer {
                     .find(|s| s.node_id == node_id)
                     .cloned()
                     .ok_or_else(|| format!("No active superposition on {node_id}"))?;
+                let live_node = self.repo.graph.get_node(&node_id).unwrap_or(&sup.base);
+                let access = classify_node_read_access(live_node, Some(&policy.policy));
+                if access == NodeReadAccess::Denied {
+                    return Ok(self.reject(
+                        synth_actor,
+                        "Actor lacks read access to resolve superposed node",
+                    ));
+                }
+                if !matches!(
+                    resolve_payload,
+                    ket_lang::surgical::ResolvePayload::Code(_)
+                ) && access != NodeReadAccess::Full
+                {
+                    return Ok(self.reject(
+                        synth_actor,
+                        "Cannot resolve redacted or confidential node using take or baseVariant",
+                    ));
+                }
+                let code = ket_lang::surgical::synthesize_resolve_code(
+                    &resolve_payload,
+                    &sup,
+                    &self.repo.graph,
+                )?;
 
                 let prepare_only = args["prepareOnly"].as_bool() == Some(true);
                 let lang = sup.base.language.clone();
@@ -7063,7 +7172,16 @@ impl KetWorkspaceServer {
                         let frontier = self.repo.frontier_id();
                         let mut target_set = BTreeSet::new();
                         target_set.insert(node_id);
-                        let binding_context = binding::build_binding_context(
+                        let extra_stubs = resolve_payload.variant_index().and_then(|idx| {
+                            sup.variants.get(idx).map(|v| {
+                                binding::collect_variant_stub_ids(
+                                    &self.repo.graph,
+                                    v,
+                                    sup.base.is_span_indexed(),
+                                )
+                            })
+                        });
+                        let binding_context = binding::build_binding_context_with_extra_stubs(
                             &self.repo.graph,
                             &workspace_id,
                             &frontier,
@@ -7073,6 +7191,7 @@ impl KetWorkspaceServer {
                             &bound.bound_symbols,
                             std::slice::from_ref(&code),
                             args,
+                            extra_stubs.as_ref(),
                         )?;
                         return Ok(json!({
                             "ok": true,
