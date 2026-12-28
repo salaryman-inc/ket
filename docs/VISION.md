@@ -31,9 +31,19 @@ Use existing operations before adding a command, policy or lifecycle. For exampl
 | Occasionally connected work | Work in a local store, then reconcile signed histories through native replication. |
 | Follow-the-sun development | Hand off a shared Goal and its narrative history. Each contributor keeps their own identity and Lens. |
 
+### External contributions through Proposals
+
+An outside developer or agent with read access should be able to work in an independently governed copy and submit a signed Proposal without upstream write access. This is a capability of Proposals across trust boundaries. A fork is a relationship between repositories, so it needs no additional core object.
+
+For example, a contributor offers a parser fix and an unrelated cleanup. The maintainer can review both, request a revision, reject the submission or integrate just the fix if it includes all required dependencies and preserves atomic Goals. Ket retains the original authorship and records who authorized integration upstream.
+
+- **Admission.** Stage external changes separately. Check signatures, shared ancestry, dependencies and resource limits before review. Receiving a submission cannot advance a Track, grant authority or execute contributed code.
+- **Review.** Apply upstream policy to the exact candidate and destination. Changes to the selection, revision or target state invalidate stale approvals. Run required checks in isolation without upstream secrets.
+- **Transport.** Portable bundles support offline exchange in M2 ([#226](https://github.com/salaryman-inc/ket/issues/226)). In M3, `ket-server` adds permission to submit independently of permission to write ([#227](https://github.com/salaryman-inc/ket/issues/227)). Both paths use the same checks and work without KetHub.
+
 ### Four workflows outside the design target
 
-Teams may use Tracks for **permanent product editions** or **long-term maintenance**. Leave variant matrices, maintenance schedules and automated backport selection to external tools. Likewise, external tools can manage **maintainer-driven patch intake** such as email queues and **long-running initiatives** such as a phased migration. Model each independently shippable migration step as an atomic Goal and correlate the steps through metadata.
+Teams may use Tracks for **permanent product editions** or **long-term maintenance**. Leave variant matrices, maintenance schedules and automated backport selection to external tools. Hosts can organize **community contribution workflows** such as mailing lists and maintainer queues around Ket's Proposal interface. Manage **long-running initiatives** such as phased migrations by correlating independently shippable Goals through metadata.
 
 Keep Git interoperability available for teams whose established workflows fit Git better. These use cases alone do not justify dedicated Ket subsystems.
 
@@ -50,7 +60,7 @@ Keep the domain model small. Introducing another core concept requires an archit
 | **Track** | Maintain a named, advancing Frontier with configurable integration, verification and approval policies. |
 | **Lens** | Present a working view of the graph to a developer or disk-first agent. |
 | **Goal** | Group related patches into an optional atomic unit of integration. |
-| **Proposal** | Evaluate a candidate integration against a base Track. Proposals can rebase and compose. |
+| **Proposal** | Evaluate an internal or external candidate for integration against a base Track. Proposals can rebase and compose. |
 | **Superposition** | Preserve competing changes to the same symbol until resolution. |
 | **Witness** | Supply evidence for evaluating a change or resolution. |
 | **Release** | Bind a version label to an exact Frontier through an immutable signed attestation, optionally including artifact checksums. |
@@ -98,6 +108,7 @@ Ket runs locally or self-hosted without KetHub. The core enforces patch algebra,
 
 | Boundary | Owned by **Ket** (Standalone / Self-Hostable) | Owned by **KetHub / External Tooling** |
 | --- | --- | --- |
+| **External contributions** | Signed Proposal exchange, submission permissions, provenance, isolated review and upstream integration policy. | Hosted fork creation and discovery, discussions, notifications, reputation and moderation. |
 | **Compute & Runners** | Open `ket.verifier/v1` protocol, 3-tier `VerificationAttestation` (`unattested` / `self_attested` / `runner_attested`), standalone outbound `ket runner` (#199), lockfile-fingerprinted local dep sync (#195). | Managed warm Firecracker/gVisor microVM pools, auto-scaling, pre-baked OverlayFS/SquashFS lockfile env snapshots, billing & quotas. |
 | **Deployments & UI** | `track.*`, `proposal.*` and `release.*` lifecycle events on the unified `KetEvent` envelope (#201, #210), semantic Frontier range diffs (#203), signed opaque correlation `metadata` (#202), offline local Web Review UI. | Vercel/Cloudflare/Fly deployment triggers, preview URLs & deployment status tracking, multi-repo web UI, GitHub App sync, ticket integrations. |
 | **Security Detection & Response** | Deterministic `SecurityEvent` signals (`capability_denial`, `sandbox_violation`, `canary_leak`, `effect_path_introduced`, etc.) + signed enforcement actuators (`quarantine`, `step-up`, `revoke`+CRL, `excise --dry-run` / `M/T/C` excision) (#200). | Behavioral anomaly scoring, SIEM/SOAR playbooks, autonomous Security Sentinel agents, org-wide delegation-tree & incident dashboards. |
@@ -109,6 +120,7 @@ Ket runs locally or self-hosted without KetHub. The core enforces patch algebra,
 
 | Pillar | Working Today on `main` | North Star Target (Open Issues by Milestone) |
 | --- | --- | --- |
+| **External contributions** | Signed patches and native replication between repositories. | **M2** — Portable Proposal export, isolated import and review (#226). **M3** — Remote submission and revision through `ket-server` (#227). |
 | **Local UX, Daemon & Onboarding** | Local `.ket/` store, `ket serve-http` loopback daemon, interactive offline Web Review UI, auto-rebasing `Proposal` workflow (`ket proposal`, `proposal:<slug>`, `canApproveProposals`, #210), `ket-lsp` + VS Code/Cursor extension (#56), `ket sync` algebraic remote sync (#172), cross-platform installers (#57). | **M1:** Auto-managed `ket daemon` + `remotes.origin` + grouped `ket --help` (#194), `ket clone` + OIDC `ket login` (#212), declarative Tracks, `integrateFrom` and `ket integrate` (#211, #221), post-projection repo formatters (#196), local edge lockfile-gated dep sync (#195). |
 | **Disk-First & Pure-MCP Agents** | Local IDE lens (`open`/`land`/`sync`/`watch`), 5-verb `--profile agent` MCP, `ket agent-proxy`, Rust/TS SDKs, Streamable HTTP + SSE resources. Structured `ket check` and `ket resolve --from-lens` (#182), semantic `ket_search` and rich `ket_read` (#187). | **M1:** Per-symbol preserved lens bases + SSE `watch --sync` (#181), zero-flag `ket lens spawn` (#183), `ket lens check-edit` + hooks (#184), disk `record-read` (#185); strict MCP schemas + proxy cleanup + `prompts/list` (#186), surgical `old`/`new` + batch `ket_land` (#188), on-demand `ket_check` (#189), rendered superpositions + `frontierNotice` (#190), auto cert refresh (#192), superposition ownership & escalation (#193). **M2:** Pure-agent swarm demo (#204) & Suite C live-LLM benchmark (#205). |
 | **Goals, Events & Extensibility** | `goal_id` narrative ledger (`ket_story`), ad-hoc SSE broadcast, `ket diff` on local lens. | **M1:** Unified versioned `KetEvent` envelope + `Last-Event-ID` cursor replay (#201). **M2:** First-class stored/synced `Goal` lifecycle, per-Track inclusion, stacked-goal checks & `ket goal abort` whole-goal excision (#209), signed opaque correlation `metadata` (#202), structured semantic Frontier range diffs (#203), replicated Release registry and checkout (#222). |
