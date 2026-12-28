@@ -15,7 +15,6 @@ fips203.workspace = true
 fips204.workspace = true
 ring.workspace = true
 rand_core.workspace = true
-thiserror.workspace = true
 tempfile.workspace = true
 
 [dev-dependencies]

@@ -1266,7 +1266,6 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "stateright",
- "thiserror",
  "tracing",
  "tracing-subscriber",
 ]
@@ -1289,7 +1288,6 @@ dependencies = [
  "sha3",
  "stateright",
  "tempfile",
- "thiserror",
 ]
 
 [[package]]
@@ -1310,7 +1308,6 @@ dependencies = [
  "sha2 0.10.9",
  "subtle",
  "tempfile",
- "thiserror",
  "tokio",
  "tracing",
  "ureq",
@@ -1339,7 +1336,6 @@ dependencies = [
  "sha2 0.10.9",
  "syn 2.0.119",
  "tempfile",
- "thiserror",
  "tracing",
  "win-custody",
  "zstd",
