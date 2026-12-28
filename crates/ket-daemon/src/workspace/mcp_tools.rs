@@ -168,37 +168,45 @@ fn check_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "code": { "type": "string", "description": "Complete declaration, resource, or file source code to check (provide exactly one of code, edits, patch, or changes)" },
+            "code": { "type": "string", "description": "Optional edit payload: complete declaration, resource, or file source code to dry-run check (omit all edit fields to run on-demand verification on the current Frontier)" },
             "edits": {
                 "type": "array",
                 "items": text_replacement_schema(),
-                "description": "Ordered exact unique { old, new } surgical replacements applied to the target symbol or projected file (provide exactly one of code, edits, patch, or changes)"
+                "description": "Optional edit payload: ordered exact unique { old, new } surgical replacements applied to the target symbol or projected file"
             },
-            "patch": { "type": "string", "description": "Strict unified diff (@@ -a,b +c,d @@) applied to the target symbol or projected file (provide exactly one of code, edits, patch, or changes)" },
+            "patch": { "type": "string", "description": "Optional edit payload: strict unified diff (@@ -a,b +c,d @@) applied to the target symbol or projected file" },
             "changes": {
                 "type": "array",
                 "items": change_item_schema(),
-                "description": "Ordered multi-symbol or multi-file edits compiled into a single atomic CausalPatch (mutually exclusive with top-level code/edits/patch/symbol/nodeId/file/module)"
+                "description": "Optional edit payload: ordered multi-symbol or multi-file edits compiled into a single atomic CausalPatch (mutually exclusive with top-level code/edits/patch/symbol/nodeId/file/module)"
             },
-            "nodeId": { "type": "string", "description": "Existing target semantic node ID (provide nodeId, symbol, file, or module)" },
-            "symbol": { "type": "string", "description": "Existing target symbol (name or module::name) (provide nodeId, symbol, file, or module)" },
-            "file": { "type": "string", "description": "Workspace-relative projected file path (e.g. 'src/pricing.ts', including creating new code/test/resource files with code)" },
-            "module": { "type": "string", "description": "Target module name (required when adding a new node without nodeId, symbol, or file)" },
-            "language": { "type": "string", "description": "Language identifier for new nodes (defaults to ts)" },
+            "nodeId": { "type": "string", "description": "Target semantic node ID (for edit dry-runs or narrowing on-demand verification to that node and covering tests)" },
+            "symbol": { "type": "string", "description": "Target symbol alias (name or module::name) (for edit dry-runs or narrowing on-demand verification to that symbol and covering tests)" },
+            "file": { "type": "string", "description": "Workspace-relative projected file path (e.g. 'src/pricing.ts') for edit dry-runs or narrowing on-demand verification to that file and covering tests" },
+            "module": { "type": "string", "description": "Target module name (for adding a new node in edit mode or narrowing on-demand verification to that module)" },
+            "witnessId": { "type": "string", "description": "On-demand mode: run only this specific registered witness or discovered project test suite ID (fails closed if unknown)" },
+            "witnessIds": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "On-demand mode: run only these specific registered witness or discovered project test suite IDs (fails closed if any ID is unknown)"
+            },
+            "testsOnly": { "type": "boolean", "description": "On-demand mode: when true, skip full typechecking and run only selected or relevant witnesses and project test suites" },
+            "typecheckOnly": { "type": "boolean", "description": "On-demand mode: when true, run typechecking without executing witnesses or project test suites" },
+            "language": { "type": "string", "description": "Language identifier for new nodes in edit mode (defaults to ts)" },
             "intent": { "type": "string", "description": "Optional description of the proposed edit" },
             "targetEnv": { "type": "string", "description": "Target environment to check against (defaults to dev)" },
             "witnesses": {
                 "type": "array",
                 "items": witness_schema(),
-                "description": "Optional inline behavioral witnesses to verify alongside the edit"
+                "description": "Edit mode: optional inline behavioral witnesses to verify alongside the proposed edit"
             },
             "removedWitnesses": {
                 "type": "array",
                 "items": { "type": "string" },
-                "description": "Optional witness IDs proposed for removal"
+                "description": "Edit mode: optional witness IDs proposed for removal"
             },
             "injectSecrets": { "type": "boolean", "description": "Whether to check secret injection against allowed secret scopes" },
-            "actorId": { "type": "string", "description": "Actor ID for capability verification (defaults to agent)" },
+            "actorId": { "type": "string", "description": "Optional actor ID for capability-filtered checks (defaults to agent in edit mode)" },
             "cert": cert_prop("Optional short-lived ML-DSA-87 actor certificate"),
             "cosignerId": { "type": "string", "description": "Optional independent co-signer actor ID" },
             "cosignature": { "type": "string", "description": "Optional ML-DSA-87 co-signature over landing authorization" },
@@ -317,7 +325,7 @@ pub(super) fn tool_definitions(profile: McpProfile) -> Vec<Value> {
             }),
             json!({
                 "name": "ket_check",
-                "description": "Dry-run check a code/surgical edits/unified patch edit or atomic changes batch against typechecker & capabilities",
+                "description": "Run on-demand typechecking and tests on the live Frontier (call with {} or filter by symbol/nodeId/file/module/witnessId/testsOnly/typecheckOnly) or dry-run check a proposed edit/changes batch",
                 "inputSchema": check_schema()
             }),
             json!({
@@ -375,7 +383,7 @@ pub(super) fn tool_definitions(profile: McpProfile) -> Vec<Value> {
         }),
         json!({
             "name": "ket_check",
-            "description": "Dry-run check a code/surgical edits/unified patch edit or atomic changes batch against typechecker & capabilities",
+            "description": "Run on-demand typechecking and tests on the live Frontier (call with {} or filter by symbol/nodeId/file/module/witnessId/testsOnly/typecheckOnly) or dry-run check a proposed edit/changes batch",
             "inputSchema": check_schema()
         }),
         json!({

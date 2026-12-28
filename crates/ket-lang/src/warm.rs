@@ -2612,6 +2612,32 @@ impl WarmVerifier {
         cache: &VerificationCache,
         policy: &SandboxPolicy,
     ) -> Result<VerificationResult, String> {
+        self.verify_cached_with_sandbox_options(
+            registry,
+            base,
+            base_known_clean,
+            graph,
+            witnesses,
+            cache,
+            policy,
+            false,
+        )
+    }
+
+    /// Verify `graph` and `witnesses` under `policy`, optionally skipping static typechecking
+    /// when `skip_typecheck` is `true` (used by on-demand `testsOnly` runs).
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_cached_with_sandbox_options(
+        &mut self,
+        registry: &LanguageRegistry,
+        base: Option<&SemanticGraph>,
+        base_known_clean: bool,
+        graph: &SemanticGraph,
+        witnesses: &[Witness],
+        cache: &VerificationCache,
+        policy: &SandboxPolicy,
+        skip_typecheck: bool,
+    ) -> Result<VerificationResult, String> {
         let t_all = Instant::now();
         let present_langs = self.update_present_languages(graph);
         let changed_ids = base.map_or_default(|b| b.diff_node_ids(graph));
@@ -2649,46 +2675,52 @@ impl WarmVerifier {
         if has_ts || has_svelte {
             let langs: &[&str] = &["ts", "svelte"];
             let cfg_digest = config_and_asset_digest(graph, TsWarmState::MARKERS, None);
-            let tc_outcome = cached_typecheck_for_lang(
-                cache,
-                "ts+svelte",
-                langs,
-                base,
-                base_known_clean,
-                &changed_ids,
-                graph,
-                &cfg_digest,
-                salt.as_deref(),
-                force_bypass_typecheck,
-                || {
-                    self.ensure_ts_state(graph)?;
-                    let res = self
-                        .ts
-                        .as_mut()
-                        .unwrap()
-                        .verify(graph, &[], has_ts, has_svelte, policy)?;
-                    let mut errs = res.type_errors;
-                    if !res.ok && errs.is_empty() {
-                        errs.push(
-                            "Verifier for language \"ts+svelte\" returned ok: false without diagnostics"
-                                .to_owned(),
-                        );
-                    }
-                    Ok((
-                        errs,
-                        res.timings.projection_ms,
-                        res.timings.typecheck_ms,
-                        res.sandbox,
-                    ))
-                },
-            )?;
-            proj_ms += tc_outcome.proj_ms;
-            type_ms += tc_outcome.type_ms;
-            cache_hits += tc_outcome.hits;
-            cache_misses += tc_outcome.misses;
-            compiler_telemetry = merge_sandbox_telemetry(compiler_telemetry, tc_outcome.sandbox);
-            let ts_ok = tc_outcome.type_errors.is_empty();
-            type_errors.extend(tc_outcome.type_errors);
+            let ts_ok = if skip_typecheck {
+                true
+            } else {
+                let tc_outcome = cached_typecheck_for_lang(
+                    cache,
+                    "ts+svelte",
+                    langs,
+                    base,
+                    base_known_clean,
+                    &changed_ids,
+                    graph,
+                    &cfg_digest,
+                    salt.as_deref(),
+                    force_bypass_typecheck,
+                    || {
+                        self.ensure_ts_state(graph)?;
+                        let res = self
+                            .ts
+                            .as_mut()
+                            .unwrap()
+                            .verify(graph, &[], has_ts, has_svelte, policy)?;
+                        let mut errs = res.type_errors;
+                        if !res.ok && errs.is_empty() {
+                            errs.push(
+                                "Verifier for language \"ts+svelte\" returned ok: false without diagnostics"
+                                    .to_owned(),
+                            );
+                        }
+                        Ok((
+                            errs,
+                            res.timings.projection_ms,
+                            res.timings.typecheck_ms,
+                            res.sandbox,
+                        ))
+                    },
+                )?;
+                proj_ms += tc_outcome.proj_ms;
+                type_ms += tc_outcome.type_ms;
+                cache_hits += tc_outcome.hits;
+                cache_misses += tc_outcome.misses;
+                compiler_telemetry =
+                    merge_sandbox_telemetry(compiler_telemetry, tc_outcome.sandbox);
+                let ok = tc_outcome.type_errors.is_empty();
+                type_errors.extend(tc_outcome.type_errors);
+                ok
+            };
 
             if ts_ok && !witnesses.is_empty() {
                 if has_ts {
@@ -2754,43 +2786,48 @@ impl WarmVerifier {
             if registry.has_adapter("rs") {
                 let langs: &[&str] = &["rs"];
                 let cfg_digest = config_and_asset_digest(graph, RustWarmState::MARKERS, None);
-                let tc_outcome = cached_typecheck_for_lang(
-                    cache,
-                    "rs",
-                    langs,
-                    base,
-                    base_known_clean,
-                    &changed_ids,
-                    graph,
-                    &cfg_digest,
-                    salt.as_deref(),
-                    force_bypass_typecheck,
-                    || {
-                        self.ensure_rust_state(graph)?;
-                        let res = self.rust.as_mut().unwrap().verify(graph, &[], policy)?;
-                        let mut errs = res.type_errors;
-                        if !res.ok && errs.is_empty() {
-                            errs.push(
-                                "Verifier for language \"rs\" returned ok: false without diagnostics"
-                                    .to_owned(),
-                            );
-                        }
-                        Ok((
-                            errs,
-                            res.timings.projection_ms,
-                            res.timings.typecheck_ms,
-                            res.sandbox,
-                        ))
-                    },
-                )?;
-                proj_ms += tc_outcome.proj_ms;
-                type_ms += tc_outcome.type_ms;
-                cache_hits += tc_outcome.hits;
-                cache_misses += tc_outcome.misses;
-                compiler_telemetry =
-                    merge_sandbox_telemetry(compiler_telemetry, tc_outcome.sandbox);
-                let rs_ok = tc_outcome.type_errors.is_empty();
-                type_errors.extend(tc_outcome.type_errors);
+                let rs_ok = if skip_typecheck {
+                    true
+                } else {
+                    let tc_outcome = cached_typecheck_for_lang(
+                        cache,
+                        "rs",
+                        langs,
+                        base,
+                        base_known_clean,
+                        &changed_ids,
+                        graph,
+                        &cfg_digest,
+                        salt.as_deref(),
+                        force_bypass_typecheck,
+                        || {
+                            self.ensure_rust_state(graph)?;
+                            let res = self.rust.as_mut().unwrap().verify(graph, &[], policy)?;
+                            let mut errs = res.type_errors;
+                            if !res.ok && errs.is_empty() {
+                                errs.push(
+                                    "Verifier for language \"rs\" returned ok: false without diagnostics"
+                                        .to_owned(),
+                                );
+                            }
+                            Ok((
+                                errs,
+                                res.timings.projection_ms,
+                                res.timings.typecheck_ms,
+                                res.sandbox,
+                            ))
+                        },
+                    )?;
+                    proj_ms += tc_outcome.proj_ms;
+                    type_ms += tc_outcome.type_ms;
+                    cache_hits += tc_outcome.hits;
+                    cache_misses += tc_outcome.misses;
+                    compiler_telemetry =
+                        merge_sandbox_telemetry(compiler_telemetry, tc_outcome.sandbox);
+                    let ok = tc_outcome.type_errors.is_empty();
+                    type_errors.extend(tc_outcome.type_errors);
+                    ok
+                };
 
                 if rs_ok && !witnesses.is_empty() {
                     let wit = cached_witnesses_for_lang(
@@ -2833,43 +2870,48 @@ impl WarmVerifier {
             if registry.has_adapter("py") {
                 let langs: &[&str] = &["py"];
                 let cfg_digest = config_and_asset_digest(graph, PyWarmState::MARKERS, None);
-                let tc_outcome = cached_typecheck_for_lang(
-                    cache,
-                    "py",
-                    langs,
-                    base,
-                    base_known_clean,
-                    &changed_ids,
-                    graph,
-                    &cfg_digest,
-                    salt.as_deref(),
-                    force_bypass_typecheck,
-                    || {
-                        self.ensure_py_state(graph)?;
-                        let res = self.python.as_mut().unwrap().verify(graph, &[], policy)?;
-                        let mut errs = res.type_errors;
-                        if !res.ok && errs.is_empty() {
-                            errs.push(
-                                "Verifier for language \"py\" returned ok: false without diagnostics"
-                                    .to_owned(),
-                            );
-                        }
-                        Ok((
-                            errs,
-                            res.timings.projection_ms,
-                            res.timings.typecheck_ms,
-                            res.sandbox,
-                        ))
-                    },
-                )?;
-                proj_ms += tc_outcome.proj_ms;
-                type_ms += tc_outcome.type_ms;
-                cache_hits += tc_outcome.hits;
-                cache_misses += tc_outcome.misses;
-                compiler_telemetry =
-                    merge_sandbox_telemetry(compiler_telemetry, tc_outcome.sandbox);
-                let py_ok = tc_outcome.type_errors.is_empty();
-                type_errors.extend(tc_outcome.type_errors);
+                let py_ok = if skip_typecheck {
+                    true
+                } else {
+                    let tc_outcome = cached_typecheck_for_lang(
+                        cache,
+                        "py",
+                        langs,
+                        base,
+                        base_known_clean,
+                        &changed_ids,
+                        graph,
+                        &cfg_digest,
+                        salt.as_deref(),
+                        force_bypass_typecheck,
+                        || {
+                            self.ensure_py_state(graph)?;
+                            let res = self.python.as_mut().unwrap().verify(graph, &[], policy)?;
+                            let mut errs = res.type_errors;
+                            if !res.ok && errs.is_empty() {
+                                errs.push(
+                                    "Verifier for language \"py\" returned ok: false without diagnostics"
+                                        .to_owned(),
+                                );
+                            }
+                            Ok((
+                                errs,
+                                res.timings.projection_ms,
+                                res.timings.typecheck_ms,
+                                res.sandbox,
+                            ))
+                        },
+                    )?;
+                    proj_ms += tc_outcome.proj_ms;
+                    type_ms += tc_outcome.type_ms;
+                    cache_hits += tc_outcome.hits;
+                    cache_misses += tc_outcome.misses;
+                    compiler_telemetry =
+                        merge_sandbox_telemetry(compiler_telemetry, tc_outcome.sandbox);
+                    let ok = tc_outcome.type_errors.is_empty();
+                    type_errors.extend(tc_outcome.type_errors);
+                    ok
+                };
 
                 if py_ok && !witnesses.is_empty() {
                     let wit = cached_witnesses_for_lang(
@@ -2911,6 +2953,16 @@ impl WarmVerifier {
 
         for lang in present_langs {
             if matches!(lang.as_str(), "ts" | "svelte" | "rs" | "py") {
+                continue;
+            }
+            if skip_typecheck
+                && !witnesses.iter().any(|w| {
+                    w.target_nodes.is_empty()
+                        || w.target_nodes
+                            .iter()
+                            .any(|id| graph.get_node(id).is_some_and(|n| n.language == lang))
+                })
+            {
                 continue;
             }
             match registry.get_adapter(&lang) {
@@ -3532,11 +3584,39 @@ impl WarmVerificationPool {
         cache: &VerificationCache,
         policy: &SandboxPolicy,
     ) -> Result<VerificationResult, String> {
+        self.verify_cached_with_sandbox_options(
+            registry,
+            scope,
+            base,
+            base_known_clean,
+            graph,
+            witnesses,
+            cache,
+            policy,
+            false,
+        )
+    }
+
+    /// Verify `graph` and `witnesses` under `policy` using both `cache` and the warm session
+    /// for `scope`, optionally skipping static typechecking when `skip_typecheck` is `true`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_cached_with_sandbox_options(
+        &self,
+        registry: &LanguageRegistry,
+        scope: &str,
+        base: Option<&SemanticGraph>,
+        base_known_clean: bool,
+        graph: &SemanticGraph,
+        witnesses: &[Witness],
+        cache: &VerificationCache,
+        policy: &SandboxPolicy,
+        skip_typecheck: bool,
+    ) -> Result<VerificationResult, String> {
         let session = self.session(scope);
         let mut guard = session
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.verify_cached_with_sandbox(
+        guard.verify_cached_with_sandbox_options(
             registry,
             base,
             base_known_clean,
@@ -3544,6 +3624,7 @@ impl WarmVerificationPool {
             witnesses,
             cache,
             policy,
+            skip_typecheck,
         )
     }
 

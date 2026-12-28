@@ -73,7 +73,7 @@ fn rewrite_proxy_tool(tool: &mut Value) {
             tool["description"] = json!("Read a semantic node with neighborhood context (by nodeId or symbol) or a line-numbered projected file/module view (by file or module); read tracking and authentication are handled automatically.");
         }
         Some("ket_check") => {
-            tool["description"] = json!("Dry-run check a single edit (code, surgical edits, or unified patch targeting symbol/nodeId/file/module) or atomic multi-target changes batch against typechecking, witnesses, and capability policy without mutating the workspace.");
+            tool["description"] = json!("Run on-demand typechecking and tests on the live Frontier (with {} or optional symbol/nodeId/file/module/witnessId/witnessIds/testsOnly/typecheckOnly filters) or dry-run check a proposed edit/changes batch with compiler-style diagnostics without mutating the workspace.");
         }
         Some("ket_land" | "ket_edit") => {
             tool["description"] = json!("Land a verified semantic edit using code, surgical edits, or unified patch (targeting symbol, nodeId, file, or module) or an atomic multi-symbol/multi-file changes batch (with optional intent and goalId); signing is handled automatically.");
@@ -412,12 +412,13 @@ impl AgentSigner {
         let edit = matches!(name, "ket_land" | "ket_edit");
         let read = name == "ket_read";
         let discovery = matches!(name, "ket_explore" | "ket_search");
-        if !edit && !resolve && !read && !discovery && name != "ket_check" {
+        let check = name == "ket_check";
+        if !edit && !resolve && !read && !discovery && !check {
             return send(&request);
         }
         let active_cert = self.credentials.active_cert_for_request()?;
         let args = &mut request["params"]["arguments"];
-        if discovery && args.is_null() {
+        if (discovery || check) && args.is_null() {
             *args = json!({});
         }
         if !args.is_object()
