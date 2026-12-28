@@ -1,3 +1,4 @@
+mod custody;
 use clap::Subcommand;
 use ket_core::{infer_track_from_scope, SecretValueKind};
 use ket_crypto::persistence::write_private;
@@ -11,6 +12,16 @@ use std::process::Command;
 
 #[derive(Subcommand)]
 pub(super) enum SecretAction {
+    /// Split the current scope key among registered custodians
+    ConfigureRecovery(Box<custody::Configure>),
+    /// Seal and sign a custodian share for a recovery operator
+    ApproveRecovery(Box<custody::Approve>),
+    /// Recover with distinct signed approvals and immediately rotate
+    Recover(Box<custody::Recover>),
+    /// Add a KMS or hardware recipient using a trusted local adapter
+    GrantExternal(Box<custody::GrantExternal>),
+    /// Remove a KMS or hardware recipient and rotate the epoch
+    RevokeExternal(Box<custody::RevokeExternal>),
     /// Generate a principal ML-KEM-1024 encryption keypair bound by an ML-DSA-87 signing key
     Keygen {
         actor: String,
@@ -80,6 +91,8 @@ pub(super) enum SecretAction {
     },
     /// Revoke an actor from a scope, rotate its DEK, and flag exposed secrets as `NeedsRotation`
     Revoke {
+        #[arg(long)]
+        provider: Option<PathBuf>,
         scope: String,
         actor: String,
         #[arg(long)]
@@ -98,6 +111,12 @@ pub(super) enum SecretAction {
     },
     /// Decrypt authorized track secrets strictly in memory and inject into a child command
     Run {
+        #[arg(long, requires = "external_key", conflicts_with = "encryption_key")]
+        provider: Option<PathBuf>,
+        #[arg(long, requires = "provider")]
+        external_key: Option<String>,
+        #[arg(long, requires = "provider")]
+        key_file: Option<PathBuf>,
         #[arg(long)]
         track: String,
         #[arg(long)]
@@ -151,6 +170,11 @@ fn read_secret_from_stdin(key: &str, scope: &str, env: &str) -> Result<Vec<u8>, 
 
 pub(super) fn run(action: SecretAction) -> Result<(), String> {
     match action {
+        SecretAction::ConfigureRecovery(a) => custody::configure(&a),
+        SecretAction::ApproveRecovery(a) => custody::approve(&a),
+        SecretAction::Recover(a) => custody::recover(*a),
+        SecretAction::GrantExternal(a) => custody::grant(*a),
+        SecretAction::RevokeExternal(a) => custody::revoke(*a),
         SecretAction::Keygen {
             actor,
             signing_key,
@@ -294,6 +318,7 @@ pub(super) fn run(action: SecretAction) -> Result<(), String> {
             Ok(())
         }
         SecretAction::Revoke {
+            provider,
             scope,
             actor,
             key_file,
@@ -302,7 +327,13 @@ pub(super) fn run(action: SecretAction) -> Result<(), String> {
         } => {
             let mut ws = open_workspace(store)?;
             let signer = key_file.as_deref().map(read_signing_key).transpose()?;
-            let report = ws.revoke_secret_scope(&scope, &actor, signer.as_ref())?;
+            let report = ws.revoke_secret_scope_with_provider(
+                &scope,
+                &actor,
+                signer.as_ref(),
+                None,
+                provider.map(custody::Adapter).as_ref().map(custody::Adapter::as_provider),
+            )?;
             if as_json {
                 println!(
                     "{}",
@@ -352,6 +383,12 @@ pub(super) fn run(action: SecretAction) -> Result<(), String> {
                     report.secrets.len(),
                     report.needs_rotation.len()
                 );
+                for event in &report.lifecycle {
+                    println!(
+                        "  {:?} {} DEK_v{} signer={} subjects={:?}",
+                        event.action, event.scope_id, event.epoch, event.signer, event.subjects
+                    );
+                }
                 for scope in &report.scopes {
                     println!(
                         "  scope {} DEK_v{} authorized=[{}] revoked=[{}]",
@@ -392,6 +429,9 @@ pub(super) fn run(action: SecretAction) -> Result<(), String> {
             Ok(())
         }
         SecretAction::Run {
+            provider,
+            external_key,
+            key_file,
             track,
             encryption_key,
             store,
@@ -400,12 +440,18 @@ pub(super) fn run(action: SecretAction) -> Result<(), String> {
             let (program, args) = command
                 .split_first()
                 .ok_or_else(|| "ket secret run requires a command after `--`".to_string())?;
-            let ws = open_workspace(store)?;
-            let enc_kp = match encryption_key.as_deref() {
-                Some(path) => ws.encryption_key_at(path)?,
-                None => ws.local_encryption_key()?,
+            let mut ws = open_workspace(store)?;
+            let decrypted = if let (Some(path), Some(id)) = (provider, external_key) {
+                let signer = key_file
+                    .as_deref()
+                    .map_or_else(|| ws.local_signer(), read_signing_key)?;
+                ws.decrypt_track_with_provider(&track, &id, &custody::Adapter(path), &signer)?
+            } else {
+                let enc_kp = encryption_key
+                    .as_deref()
+                    .map_or_else(|| ws.local_encryption_key(), |p| ws.encryption_key_at(p))?;
+                ws.decrypt_track_secrets_in_memory(&track, &enc_kp)?
             };
-            let decrypted = ws.decrypt_track_secrets_in_memory(&track, &enc_kp)?;
             let status = Command::new(program)
                 .args(args)
                 .envs(&decrypted)

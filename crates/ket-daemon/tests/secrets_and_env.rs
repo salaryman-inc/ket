@@ -739,3 +739,308 @@ fn polyglot_rust_python_svelte_env_contract_linking_and_agent_lens_redaction() {
     let secret_node = ws.repo.graph.get_node("secret_DATABASE_URL").unwrap();
     assert_eq!(secret_node.kind, NodeKind::Secret);
 }
+
+mod enterprise {
+    use super::*;
+    use ket_crypto::envelope::custody::{
+        DekProvider, DekRecipientKind, ExternalRecipient, KeyAction,
+    };
+    use ket_crypto::{schema, verify_slsa_provenance_bundle, ScopeDek};
+    use ket_daemon::workspace::maintenance::fsck;
+    use std::cell::RefCell;
+
+    #[derive(Default)]
+    struct FixtureProvider(RefCell<Vec<(Vec<u8>, ScopeDek)>>);
+    impl DekProvider for FixtureProvider {
+        fn wrap(
+            &self,
+            _: &ExternalRecipient,
+            aad: &[u8],
+            key: &ScopeDek,
+        ) -> Result<Vec<u8>, String> {
+            let mut entries = self.0.borrow_mut();
+            entries.push((aad.to_vec(), key.clone()));
+            Ok(vec![entries.len() as u8])
+        }
+        fn unwrap(
+            &self,
+            _: &ExternalRecipient,
+            aad: &[u8],
+            input: &[u8],
+        ) -> Result<ScopeDek, String> {
+            let entries = self.0.borrow();
+            let (expected, key) = &entries[usize::from(input[0]) - 1];
+            if expected != aad {
+                return Err("Context mismatch".into());
+            }
+            Ok(key.clone())
+        }
+    }
+
+    #[test]
+    fn threshold_rotation_external_access_and_offline_provenance() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/server.ts"), "export const test = 1;\n").unwrap();
+        let (mut ws, alice) = setup_workspace(&root, &tmp.path().join("keys"));
+        let scope = "secrets/prod";
+        ws.set_secret(
+            SetSecretRequest {
+                scope_id: scope.into(),
+                key_name: "TEST_VALUE".into(),
+                env_name: "prod".into(),
+                value_kind: SecretValueKind::Secret,
+                required_envs: vec![],
+                rotation_ttl_secs: None,
+                default_value: None,
+                client_exposed: false,
+                description: None,
+                plaintext_value: b"synthetic-test-value".to_vec(),
+            },
+            Some(&alice),
+            None,
+        )
+        .unwrap();
+        ws.set_secret(
+            SetSecretRequest {
+                scope_id: "secrets/dev".into(),
+                key_name: "DEV_VALUE".into(),
+                env_name: "dev".into(),
+                value_kind: SecretValueKind::Secret,
+                required_envs: vec![],
+                rotation_ttl_secs: None,
+                default_value: None,
+                client_exposed: false,
+                description: None,
+                plaintext_value: b"other-fixture".to_vec(),
+            },
+            Some(&alice),
+            None,
+        )
+        .unwrap();
+        let original = ws.local_encryption_key().unwrap();
+        let replacement = ActorEncryptionKeyPair::generate_bound(&alice).unwrap();
+        let members = vec!["bob".into(), "carol".into(), "dave".into()];
+        let mut officers = Vec::new();
+        for id in &members {
+            let signer = ActorKeyPair::generate(id).unwrap();
+            let key = ActorEncryptionKeyPair::generate_bound(&signer).unwrap();
+            ws.enroll_actor(&signer.public_only(), ActorRole::Agent)
+                .unwrap();
+            ws.register_actor_encryption_key(&key.public_only(), Some(&alice))
+                .unwrap();
+            officers.push((signer, key));
+        }
+        let provider = FixtureProvider::default();
+        let id = "fixture-key";
+        let recipient = ExternalRecipient {
+            kind: DekRecipientKind::Pkcs11,
+            key_id: id.into(),
+        };
+        ws.grant_external_recipient(scope, recipient, &provider, &alice, &original)
+            .unwrap();
+        let before = ws
+            .unwrap_external_recipient(scope, id, &provider, &alice)
+            .unwrap();
+        assert!(ws
+            .unwrap_external_recipient(scope, id, &provider, &officers[0].0)
+            .is_err());
+        assert_eq!(
+            ws.decrypt_track_with_provider("prod", id, &provider, &alice)
+                .unwrap()["TEST_VALUE"],
+            "synthetic-test-value"
+        );
+        assert!(ws
+            .recover_secret_scope(scope, &alice, &replacement, &[], None)
+            .is_err());
+        assert!(ws
+            .configure_scope_recovery(scope, 1, &members, &alice, &original)
+            .is_err());
+        assert!(ws
+            .configure_scope_recovery(
+                scope,
+                2,
+                &[members[0].clone(), members[0].clone()],
+                &alice,
+                &original
+            )
+            .is_err());
+        ws.configure_scope_recovery(scope, 2, &members, &alice, &original)
+            .unwrap();
+        let approvals: Vec<_> = officers
+            .iter()
+            .map(|(s, k)| {
+                ws.approve_scope_recovery(scope, s, k, &replacement.public_only())
+                    .unwrap()
+            })
+            .collect();
+        let saved = fs::read(ws.keyring_path()).unwrap();
+        ws.update_policy("alice", |p, _| p.can_rotate_deks = false)
+            .unwrap();
+        assert!(ws
+            .recover_secret_scope(scope, &alice, &replacement, &approvals, Some(&provider))
+            .is_err());
+        ws.update_policy("alice", |p, _| p.can_rotate_deks = true)
+            .unwrap();
+        let mut forged = approvals.clone();
+        forged[0].signature.push('x');
+        for invalid in [
+            &approvals[..1],
+            &[approvals[0].clone(), approvals[0].clone()],
+            &forged[..],
+        ] {
+            assert!(ws
+                .recover_secret_scope(scope, &alice, &replacement, invalid, Some(&provider))
+                .is_err());
+        }
+        assert!(ws
+            .recover_secret_scope(scope, &alice, &original, &approvals, Some(&provider))
+            .is_err());
+        assert!(ws
+            .recover_secret_scope(scope, &alice, &replacement, &approvals, None)
+            .is_err());
+        assert_eq!(fs::read(ws.keyring_path()).unwrap(), saved);
+        fsck(&root, false, None).unwrap();
+        let mut bad = ws.load_verified_keyring().unwrap().unwrap();
+        let copied = bad.active_epoch(scope).unwrap().external.clone();
+        bad.scopes
+            .get_mut("secrets/dev")
+            .unwrap()
+            .epochs
+            .get_mut(&1)
+            .unwrap()
+            .external = copied;
+        assert!(bad.unwrap_external("secrets/dev", id, &provider).is_err());
+        bad.sign(&alice).unwrap();
+        assert!(bad.verify(&ws.keys).is_err());
+        bad.workspace_id.push('x');
+        assert!(bad.unwrap_external(scope, id, &provider).is_err());
+        let mut bad = ws.load_verified_keyring().unwrap().unwrap();
+        bad.scopes
+            .get_mut(scope)
+            .unwrap()
+            .epochs
+            .get_mut(&1)
+            .unwrap()
+            .recovery
+            .as_mut()
+            .unwrap()
+            .threshold = 4;
+        bad.sign(&alice).unwrap();
+        fs::write(ws.keyring_path(), schema::encode(&bad).unwrap()).unwrap();
+        assert!(fsck(&root, false, None).is_err());
+        fs::write(ws.keyring_path(), saved).unwrap();
+        ws.revoke_actor("bob").unwrap();
+        assert!(ws
+            .recover_secret_scope(
+                scope,
+                &alice,
+                &replacement,
+                &approvals[..2],
+                Some(&provider)
+            )
+            .is_err());
+        assert_eq!(
+            ws.recover_secret_scope(
+                scope,
+                &alice,
+                &replacement,
+                &approvals[1..],
+                Some(&provider)
+            )
+            .unwrap(),
+            2
+        );
+        assert!(ws
+            .recover_secret_scope(scope, &alice, &replacement, &approvals, Some(&provider))
+            .is_err());
+        let recovered = ws.load_verified_keyring().unwrap().unwrap();
+        let current = recovered.active_epoch(scope).unwrap();
+        assert!(!current
+            .recovery
+            .as_ref()
+            .unwrap()
+            .shares
+            .contains_key("bob"));
+        let mut stale = recovered.clone();
+        stale
+            .scopes
+            .get_mut(scope)
+            .unwrap()
+            .epochs
+            .get_mut(&2)
+            .unwrap()
+            .epoch = 1;
+        assert!(stale.unwrap_external(scope, id, &provider).is_err());
+        assert!(recovered.unwrap_dek("secrets/dev", 1, &original).is_ok());
+        assert!(recovered
+            .unwrap_dek("secrets/dev", 1, &replacement)
+            .is_err());
+        assert_eq!(
+            recovered.unwrap_dek(scope, 1, &replacement).unwrap(),
+            before
+        );
+        let fresh = recovered.unwrap_dek(scope, 2, &replacement).unwrap();
+        assert_ne!(fresh, before);
+        assert_eq!(
+            recovered.unwrap_external(scope, id, &provider).unwrap(),
+            fresh
+        );
+        assert!(recovered.unwrap_dek(scope, 2, &original).is_err());
+        assert_eq!(
+            ws.decrypt_track_secrets_in_memory("prod", &replacement)
+                .unwrap()["TEST_VALUE"],
+            "synthetic-test-value"
+        );
+        assert_eq!(
+            ws.revoke_external_recipient(scope, id, None, &alice)
+                .unwrap(),
+            3
+        );
+        assert!(ws
+            .unwrap_external_recipient(scope, id, &provider, &alice)
+            .is_err());
+        let eve = ActorKeyPair::generate("eve").unwrap();
+        let eve_key = ActorEncryptionKeyPair::generate_bound(&eve).unwrap();
+        ws.enroll_actor(&eve.public_only(), ActorRole::Agent)
+            .unwrap();
+        ws.grant_secret_scope(
+            scope,
+            "eve",
+            Some(eve_key.public_only()),
+            Some(&alice),
+            Some(&replacement),
+        )
+        .unwrap();
+        ws.revoke_secret_scope(scope, "eve", Some(&alice)).unwrap();
+        let audit = ws.audit_secrets().unwrap();
+        assert!(audit.ok);
+        for action in [
+            KeyAction::Create,
+            KeyAction::ExternalGrant,
+            KeyAction::ExternalUnwrap,
+            KeyAction::ConfigureRecovery,
+            KeyAction::Recover,
+            KeyAction::Rotate,
+            KeyAction::ExternalRevoke,
+            KeyAction::Grant,
+            KeyAction::Revoke,
+        ] {
+            assert!(audit.lifecycle.iter().any(|e| e.action == action));
+        }
+        let mut bundle = ws
+            .export_provenance_bundle(
+                "https://example.invalid/build",
+                "https://example.invalid/repo",
+                vec![],
+            )
+            .unwrap();
+        assert_eq!(bundle.ket_audit.key_lifecycle, audit.lifecycle);
+        let report = verify_slsa_provenance_bundle(&bundle, Some(&ws.keys), &[]);
+        assert!(report.ok, "{report:?}");
+        bundle.ket_audit.key_lifecycle[0].subjects.clear();
+        assert!(!verify_slsa_provenance_bundle(&bundle, Some(&ws.keys), &[]).ok);
+        fsck(&root, false, None).unwrap();
+    }
+}

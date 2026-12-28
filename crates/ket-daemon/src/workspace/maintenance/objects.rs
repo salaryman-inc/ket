@@ -20,7 +20,7 @@ pub(super) fn inspect(
     state: Option<&WorkspaceState>,
     keys: &KeyRegistry,
     registry: &ket_lang::LanguageRegistry,
-) -> Result<(usize, usize)> {
+) -> Result<(usize, usize, String)> {
     let dir = root.join(".ket");
     let blobs = dir.join("objects");
     let checkpoints = dir.join("checkpoints");
@@ -203,17 +203,12 @@ pub(super) fn inspect(
     let genesis = graphs
         .remove("genesis")
         .ok_or("Missing genesis checkpoint")?;
+    let workspace_id = format!("ket-ws-v1:{}", genesis.merkle_root_hex());
     history::check(log, state, keys, registry, genesis, &manifests)?;
     if let Some((_, latest)) = manifests.iter().find(|(label, _)| label == "latest") {
-        check_prefix_cache(
-            plan,
-            &checkpoints.join("latest.prefix"),
-            log,
-            state,
-            latest,
-        )?;
+        check_prefix_cache(plan, &checkpoints.join("latest.prefix"), log, state, latest)?;
     }
-    Ok((count, manifests.len()))
+    Ok((count, manifests.len(), workspace_id))
 }
 
 fn check_prefix_cache(

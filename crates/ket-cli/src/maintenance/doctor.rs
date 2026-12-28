@@ -26,6 +26,12 @@ pub(super) fn run(root: &Path) {
         return;
     }
     println!("Workspace lock: {}", lock_status(&dir.join("lock")));
+    if dir.join("keyring.json").is_file() {
+        match super::maintenance::fsck(root, false, None) {
+            Ok(_) => println!("OK offline store and keyring verification"),
+            Err(err) => println!("WARN offline store or keyring verification failed: {err}"),
+        }
+    }
     for name in ["signer-key.json", "lms-release-key.json"] {
         let path = key_path(root, name);
         match fs::symlink_metadata(&path) {

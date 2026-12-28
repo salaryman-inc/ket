@@ -90,3 +90,58 @@ ket release verify v1.json --pubkey release.pub
 The default state is `lms-release-key.json` under the checkout's private key directory. Use `--key-file <path>` to share one state file across local workspaces. With legacy `.ket/lms-release-key.json` state, stop all signers, move the state and any sibling `.lock` journal together to a protected location, then specify the new path explicitly.
 
 Ket locks the stable sibling `<key-file>.lock`, rereads the current state and durably journals the next unused leaf before atomically publishing the advanced key state. Only then can a signature be emitted. Failed output can consume a leaf. Keep the journal in place, including after crashes. Never copy, roll back, hard-link or concurrently move state, or use separate paths for the same seed. If state is uncertain, rotate to a fresh key file and distribute its trusted public key. This custom height-4 LMS demo profile has 16 leaves per key.
+
+## Enterprise scope custody
+
+Scope managers can add external recipients or configure recovery while they can still open the current epoch. These features are optional for both secrets and confidential code scopes. Keep a trusted backup of the signed keyring and public registry. An actor-only manifest retains its original signed representation until a lifecycle change. Older clients cannot verify manifests with new signed fields.
+
+### External recipients and workload execution
+
+An administrator supplies a trusted local adapter. Use an absolute path outside the checkout. Ket never resolves executable paths from the keyring. A public recipient descriptor such as `{"kind":"awsKms","keyId":"production-root"}` selects a locally pinned key. Other kinds are `gcpKms`, `azureKeyVault`, `vaultTransit`, `pkcs11` and `fido2`. Key IDs must be unique within a scope and appear in audit exports. Keep tokens, PINs and credential-bearing URLs out of descriptors.
+
+```sh
+ket secret grant-external secrets/prod --recipient /etc/ket/prod.json --provider /opt/ket/wrap
+ket secret run --track prod --external-key production-root --provider /opt/ket/wrap \
+  --key-file /run/ket/workload-signing.json -- ./deploy
+ket secret revoke-external secrets/prod production-root --provider /opt/ket/wrap
+```
+
+Ket supplies a Rust `DekProvider` trait and a subprocess protocol. Deploy your own adapter for your vendor SDK or token. The adapter is trusted with plaintext DEKs. Restrict its permissions, pin the recipient kind and key ID, set request timeouts, and avoid logging inputs or outputs. Use an ephemeral OIDC or SPIFFE identity inside the adapter for the organization’s KMS policy. Ket independently requires an active enrolled signing identity with effective scope permission for the audit signature. A workload can use a short-lived enrolled identity without a local ML-KEM private key. The store must be writable to record successful unwraps. The server holds no provider credentials.
+
+Each invocation reads one JSON object from stdin until EOF. The fields are `version` (1), `operation` (`wrap` or `unwrap`), `recipient` (the descriptor), `aad` and `input` (standard base64). Authenticate the exact AAD bytes using the provider’s authenticated encryption or encryption context on both operations. They bind workspace, scope, epoch, kind and key reference. If the device cannot authenticate this context, fail closed or use a hardware-protected authenticated envelope. On wrap, return an opaque ciphertext for the 32-byte input. On unwrap, authenticate before returning the 32-byte DEK. Write only the base64 result to stdout and exit zero on success. Errors must exit nonzero. Ket checks the context before dispatch and verifies a context-bound key commitment after unwrap.
+
+Supply `--provider` to `secret revoke`, `secret revoke-external` and `secret recover` when any external recipients remain. Rotation rewraps a fresh key for those recipients. A missing or failing provider leaves the prior keyring intact. Provider-based execution accepts only current-epoch values.
+
+### Prepare and perform recovery
+
+Enroll each officer’s signing identity and register their bound public encryption key with `ket secret register-key`. The scope manager must have current key access and `canManageScopes`. Choose between 2 and 255 distinct custodians and a threshold of at least 2. Custodians need no ordinary read grant.
+
+```sh
+ket secret configure-recovery secrets/prod --threshold 2 --custodian bob,carol,dave
+```
+
+Ket uses Shamir sharing over GF(256) through `vsss-rs`. It independently seals each indexed share to its custodian’s ML-KEM-1024 key. Custodians should verify the workspace, scope and intended operator before approving. When an operator loses their encryption key, they need their enrolled signing identity, current scope membership, read permission and `canRotateDeks`. Generate a replacement key outside the workspace and send only the public file to the custodians.
+
+```sh
+ket secret keygen alice --signing-key /secure/alice.sign \
+  --key /secure/replacement.key --public-out /secure/replacement.pub
+```
+
+Each officer runs the following command independently using their own local signing and encryption keys. Change the output filename for each officer. Share only the signed approval file with the operator.
+
+```sh
+ket secret approve-recovery secrets/prod --target-public-key /secure/replacement.pub \
+  --out /secure/bob.approval
+ket secret recover secrets/prod --encryption-key /secure/replacement.key \
+  --approval /secure/bob.approval --approval /secure/carol.approval
+```
+
+Approvals contain a share sealed to the target and an ML-DSA-87 signature over that envelope and the active scope context. They expire when the epoch or recipient configuration changes. Protect and delete them after use. Recovery verifies distinct active custodians and the reconstructed key commitment, restores the operator’s wrap for the recovered epoch, and commits a new epoch with fresh shares in the same atomic keyring write. Keep using the replacement key via `--encryption-key` or `KET_ENCRYPTION_KEY`. Other scopes retain their prior wraps. Recover them separately if needed. This operation cannot restore a lost signing identity or recover a scope that had no recovery group.
+
+Rotate underlying credentials and set their new values promptly. Existing ciphertext stays on its original epoch and appears as `NeedsRotation`. A DEK rotation cannot undo earlier disclosure. Replace departing custodians before revocation if removing them would leave fewer than the threshold.
+
+### Offline verification and audit
+
+`ket fsck` and `ket doctor` check the signed manifest, genesis workspace, public key bindings, recipient consistency, recovery parameters and lifecycle signatures without invoking an adapter. Offline checks cannot establish that a hardware key is available or that an encrypted share decrypts. Test recovery in an isolated synthetic workspace.
+
+`ket secret audit --json` includes `lifecycle`. Workspace SLSA exports include the same signed events under `ketAudit.keyLifecycle`. Events record scope creation, grants, revocations, rotations, recovery configuration, recovery, external unwrap references and shredding. They contain public identifiers and signatures, with no shares, provider credentials or DEKs. Older changes are not backfilled. Archive signed exports independently to detect rollback of an entire local store.

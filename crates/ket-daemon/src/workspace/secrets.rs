@@ -8,6 +8,9 @@ use ket_core::{
     ConfidentialityMode, GraphOp, NodeId, NodeKind, PatchId, SecretEnvelopeAad, SecretMetadata,
     SecretValueKind, SemanticGraph, SemanticNode,
 };
+use ket_crypto::envelope::custody::{
+    DekProvider, ExternalRecipient, KeyAction, KeyEvent, RecoveryApproval,
+};
 use ket_crypto::persistence::write_private;
 use ket_crypto::{
     authorize_dek_rotation, authorize_scope_management, decrypt_body_only_node,
@@ -147,6 +150,8 @@ pub struct DecryptedGraphView {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SecretAuditReport {
+    #[serde(default)]
+    pub lifecycle: Vec<KeyEvent>,
     pub ok: bool,
     pub keyring_present: bool,
     pub keyring_verified: bool,
@@ -363,6 +368,14 @@ impl KetWorkspaceServer {
                 &signer_kp.actor_id,
                 now,
                 &self.keys,
+            )?;
+            manifest.record_event(
+                &req.scope_id,
+                epoch,
+                KeyAction::Create,
+                vec![signer_kp.actor_id.clone()],
+                &signer_kp,
+                now,
             )?;
             manifest_dirty = true;
             (epoch, dek)
@@ -614,6 +627,14 @@ impl KetWorkspaceServer {
         let current_dek = manifest.unwrap_dek(scope_id, current_epoch, &caller_enc_kp)?;
         let epoch =
             manifest.grant_actor_to_scope(scope_id, target_actor, &current_dek, &self.keys, now)?;
+        manifest.record_event(
+            scope_id,
+            epoch,
+            KeyAction::Grant,
+            vec![target_actor.into()],
+            &signer_kp,
+            now,
+        )?;
         self.save_signed_keyring(&mut manifest, &signer_kp)?;
         if let Some(pol) = self.policies.get_mut(target_actor) {
             if !pol.allows_secret_scope(scope_id) {
@@ -649,6 +670,17 @@ impl KetWorkspaceServer {
         signer: Option<&ActorKeyPair>,
         cosigner: Option<&ActorKeyPair>,
     ) -> Result<RevokeScopeReport, String> {
+        self.revoke_secret_scope_with_provider(scope_id, target_actor, signer, cosigner, None)
+    }
+
+    pub fn revoke_secret_scope_with_provider(
+        &mut self,
+        scope_id: &str,
+        target_actor: &str,
+        signer: Option<&ActorKeyPair>,
+        cosigner: Option<&ActorKeyPair>,
+        provider: Option<&dyn DekProvider>,
+    ) -> Result<RevokeScopeReport, String> {
         validate_scope_id(scope_id)?;
         let signer_kp = self.resolve_secret_signer(signer)?;
         let authorized_via_policy = self
@@ -677,12 +709,19 @@ impl KetWorkspaceServer {
         let previous_epoch = manifest
             .current_epoch(scope_id)
             .ok_or_else(|| format!("Unknown confidentiality scope '{scope_id}'"))?;
-        let (new_epoch, _new_dek) = manifest.revoke_actor_from_scope(
+        let active = manifest.active_epoch(scope_id)?;
+        if (!active.external.is_empty() || active.recovery.is_some()) && !authorized_via_policy {
+            return Err("Enterprise custody rotation requires canRotateDeks".into());
+        }
+        let new_epoch = manifest.rotate_custody(
             scope_id,
-            target_actor,
-            &signer_kp.actor_id,
-            now,
+            Some(target_actor),
+            None,
             &self.keys,
+            &self.inactive_recipients(active),
+            now,
+            provider,
+            &signer_kp,
         )?;
         self.save_signed_keyring(&mut manifest, &signer_kp)?;
         if let Some(pol) = self.policies.get_mut(target_actor) {
@@ -800,6 +839,14 @@ impl KetWorkspaceServer {
                 &signer_kp.actor_id,
                 now,
                 &self.keys,
+            )?;
+            manifest.record_event(
+                scope_id,
+                epoch,
+                KeyAction::Create,
+                vec![signer_kp.actor_id.clone()],
+                &signer_kp,
+                now,
             )?;
             manifest_dirty = true;
             (epoch, dek)
@@ -963,6 +1010,14 @@ impl KetWorkspaceServer {
                 &signer_kp.actor_id,
                 now,
                 &self.keys,
+            )?;
+            manifest.record_event(
+                scope_id,
+                epoch,
+                KeyAction::Create,
+                vec![signer_kp.actor_id.clone()],
+                &signer_kp,
+                now,
             )?;
             manifest_dirty = true;
             (epoch, dek)
@@ -1315,6 +1370,14 @@ impl KetWorkspaceServer {
             .load_verified_keyring()?
             .ok_or_else(|| "No keyring manifest found".to_string())?;
         let shredded = manifest.shred_scope(scope_id, &signer_kp.actor_id, reason, now)?;
+        manifest.record_event(
+            scope_id,
+            shredded.last_epoch,
+            KeyAction::Shred,
+            vec![],
+            &signer_kp,
+            now,
+        )?;
         self.save_signed_keyring(&mut manifest, &signer_kp)?;
 
         let affected_secret_nodes: Vec<NodeId> = self
@@ -1478,6 +1541,7 @@ impl KetWorkspaceServer {
         }
 
         SecretAuditReport {
+            lifecycle: manifest.map_or_else(Vec::new, |m| m.lifecycle.clone()),
             ok: errors.is_empty(),
             keyring_present: manifest.is_some(),
             keyring_verified: manifest.is_some() && errors.is_empty(),
@@ -1535,13 +1599,21 @@ impl KetWorkspaceServer {
             let (_, enc_kp) = self.ensure_local_encryption_key(&signer_kp)?;
             manifest.register_encryption_key(&enc_kp.public_only(), &signer_kp.public_only())?;
         }
-        let _ = manifest.create_or_rotate_scope(
+        let (epoch, _) = manifest.create_or_rotate_scope(
             scope_id,
             std::slice::from_ref(&signer_kp.actor_id),
             vec![],
             &signer_kp.actor_id,
             now,
             &self.keys,
+        )?;
+        manifest.record_event(
+            scope_id,
+            epoch,
+            KeyAction::Create,
+            vec![actor_id.into()],
+            &signer_kp,
+            now,
         )?;
         self.save_signed_keyring(&mut manifest, &signer_kp)?;
         if let Some(pol) = self.policies.get_mut(actor_id) {
@@ -1573,13 +1645,51 @@ impl KetWorkspaceServer {
         }
         enc_kp.verify_binding(caller_signer)?;
 
+        let manifest = self.load_verified_keyring()?;
+        self.decrypt_track_values(track_name, &enc_kp.actor_id, |scope, epoch| {
+            let m = manifest.as_ref().ok_or("Missing signed .ket/keyring.json")?;
+            if !m.is_actor_authorized(scope, &enc_kp.actor_id) {
+                return Err(format!("Actor '{}' is not currently authorized for scope '{scope}'", enc_kp.actor_id));
+            }
+            m.unwrap_dek(scope, epoch, enc_kp)
+        })
+    }
+
+    pub fn decrypt_track_with_provider(
+        &mut self,
+        track: &str,
+        id: &str,
+        provider: &dyn DekProvider,
+        signer: &ActorKeyPair,
+    ) -> Result<BTreeMap<String, String>, String> {
+        let _lock = self.lock_current()?;
+        self.resolve_secret_signer(Some(signer))?;
+        if self.effective_actor_policy(&signer.actor_id).is_none() {
+            return Err("Inactive workload".into());
+        }
+        let mut m = self.load_verified_keyring()?.ok_or("Missing keyring")?;
+        self.decrypt_track_values(track, &signer.actor_id, |scope, epoch| {
+            if m.current_epoch(scope) != Some(epoch) {
+                return Err("External workload requires current epoch values".into());
+            }
+            let dek = m.unwrap_external(scope, id, provider)?;
+            m.record_event(scope, epoch, KeyAction::ExternalUnwrap, vec![id.into()], signer, unix_now_secs())?;
+            self.save_signed_keyring(&mut m, signer)?;
+            Ok(dek)
+        })
+    }
+
+    fn decrypt_track_values(
+        &self,
+        track_name: &str,
+        actor: &str,
+        mut unwrap: impl FnMut(&str, u64) -> Result<ket_crypto::ScopeDek, String>,
+    ) -> Result<BTreeMap<String, String>, String> {
         let track_state = self.tracks.tracks.get(track_name);
-        let track_secret_scope_disabled =
-            track_state.is_some_and(|t| t.secret_scope.is_disabled());
+        let track_secret_scope_disabled = track_state.is_some_and(|t| t.secret_scope.is_disabled());
         let track_configured_scope =
             track_state.and_then(ket_core::TrackState::resolved_secret_scope);
 
-        let manifest = self.load_verified_keyring()?;
         let workspace_id = self.workspace_id();
         let mut decrypted = BTreeMap::new();
         let mut dek_cache: BTreeMap<(String, u64), ket_crypto::ScopeDek> = BTreeMap::new();
@@ -1610,32 +1720,19 @@ impl KetWorkspaceServer {
                 })
             };
             if let Some(envelope) = matched_envelope {
-                if let Some(actor_pol) = self.effective_actor_policy(&enc_kp.actor_id) {
+                if let Some(actor_pol) = self.effective_actor_policy(actor) {
                     if !actor_pol.allows_secret_scope(&envelope.scope_id) {
                         return Err(format!(
                             "Actor '{}' lacks allowedSecretScopes policy capability for scope '{}' (cannot decrypt '{}')",
-                            enc_kp.actor_id, envelope.scope_id, meta.key_name
+                            actor, envelope.scope_id, meta.key_name
                         ));
                     }
-                }
-                let m = manifest.as_ref().ok_or_else(|| {
-                    format!(
-                        "Missing signed .ket/keyring.json required to decrypt '{}' ({track_name})",
-                        meta.key_name
-                    )
-                })?;
-                if !m.is_actor_authorized(&envelope.scope_id, &enc_kp.actor_id) {
-                    return Err(format!(
-                        "Actor '{}' is not currently authorized for scope '{}' (cannot decrypt '{}')",
-                        enc_kp.actor_id, envelope.scope_id, meta.key_name
-                    ));
                 }
                 let cache_key = (envelope.scope_id.clone(), envelope.dek_epoch);
                 let dek = if let Some(cached) = dek_cache.get(&cache_key) {
                     cached.clone()
                 } else {
-                    let unwrapped =
-                        m.unwrap_dek(&envelope.scope_id, envelope.dek_epoch, enc_kp)?;
+                    let unwrapped = unwrap(&envelope.scope_id, envelope.dek_epoch)?;
                     dek_cache.insert(cache_key, unwrapped.clone());
                     unwrapped
                 };
@@ -1689,5 +1786,199 @@ impl KetWorkspaceServer {
         }
 
         Ok(decrypted)
+    }
+}
+
+impl KetWorkspaceServer {
+    fn custody_manifest(
+        &self,
+        scope: &str,
+        signer: &ActorKeyPair,
+    ) -> Result<KeyringManifest, String> {
+        let actor = &signer.actor_id;
+        self.resolve_secret_signer(Some(signer))?;
+        if self.access.revoked_actors.contains_key(actor)
+            || !self
+                .effective_actor_policy(actor)
+                .is_some_and(|p| p.allows_secret_scope(scope))
+        {
+            return Err("Scope access denied".into());
+        }
+        let manifest = self.load_verified_keyring()?.ok_or("Missing keyring")?;
+        manifest.active_epoch(scope)?;
+        Ok(manifest)
+    }
+
+    fn inactive_recipients(&self, epoch: &ket_crypto::ScopeKeyringEpoch) -> BTreeSet<String> {
+        epoch.wrapped_deks.keys()
+            .chain(epoch.recovery.iter().flat_map(|group| group.shares.keys()))
+            .filter(|id| self.effective_actor_policy(id).is_none())
+            .cloned()
+            .collect()
+    }
+
+    fn check_custodians(&self, ids: &[String]) -> Result<(), String> {
+        if ids.iter().any(|id| {
+            self.access.revoked_actors.contains_key(id) || self.effective_actor_policy(id).is_none()
+        }) {
+            return Err("Inactive custodian".into());
+        }
+        Ok(())
+    }
+
+    pub fn configure_scope_recovery(
+        &mut self,
+        scope: &str,
+        threshold: u8,
+        members: &[String],
+        signer: &ActorKeyPair,
+        key: &ActorEncryptionKeyPair,
+    ) -> Result<(), String> {
+        let _lock = self.lock_current()?;
+        let mut m = self.custody_manifest(scope, signer)?;
+        self.authorize_scope_op(&signer.actor_id, None, false)?;
+        self.check_custodians(members)?;
+        key.verify_binding(signer)?;
+        let epoch = m.active_epoch(scope)?.epoch;
+        let dek = m.unwrap_dek(scope, epoch, key)?;
+        m.configure_recovery(scope, threshold, members, &dek)?;
+        m.record_event(
+            scope,
+            epoch,
+            KeyAction::ConfigureRecovery,
+            members.to_vec(),
+            signer,
+            unix_now_secs(),
+        )?;
+        self.save_signed_keyring(&mut m, signer)
+    }
+
+    pub fn approve_scope_recovery(
+        &self,
+        scope: &str,
+        signer: &ActorKeyPair,
+        key: &ActorEncryptionKeyPair,
+        target: &ActorEncryptionKeyPair,
+    ) -> Result<RecoveryApproval, String> {
+        self.resolve_secret_signer(Some(signer))?;
+        self.check_custodians(std::slice::from_ref(&signer.actor_id))?;
+        self.authorize_scope_op(&target.actor_id, None, true)?;
+        if self.access.revoked_actors.contains_key(&target.actor_id)
+            || !self
+                .effective_actor_policy(&target.actor_id)
+                .is_some_and(|p| p.allows_secret_scope(scope))
+        {
+            return Err("Recovery target denied".into());
+        }
+        self.load_verified_keyring()?
+            .ok_or("Missing keyring")?
+            .approve_recovery(scope, signer, key, target, &self.keys)
+    }
+
+    pub fn recover_secret_scope(
+        &mut self,
+        scope: &str,
+        signer: &ActorKeyPair,
+        key: &ActorEncryptionKeyPair,
+        approvals: &[RecoveryApproval],
+        provider: Option<&dyn DekProvider>,
+    ) -> Result<u64, String> {
+        let _lock = self.lock_current()?;
+        let mut m = self.custody_manifest(scope, signer)?;
+        self.authorize_scope_op(&signer.actor_id, None, true)?;
+        self.check_custodians(
+            &approvals
+                .iter()
+                .map(|a| a.custodian.clone())
+                .collect::<Vec<_>>(),
+        )?;
+        let epoch = m.recover_and_rotate(
+            scope,
+            key,
+            approvals,
+            &self.keys,
+            &self.inactive_recipients(m.active_epoch(scope)?),
+            unix_now_secs(),
+            provider,
+            signer,
+        )?;
+        self.save_signed_keyring(&mut m, signer)?;
+        Ok(epoch)
+    }
+
+    pub fn grant_external_recipient(
+        &mut self,
+        scope: &str,
+        recipient: ExternalRecipient,
+        provider: &dyn DekProvider,
+        signer: &ActorKeyPair,
+        key: &ActorEncryptionKeyPair,
+    ) -> Result<(), String> {
+        let _lock = self.lock_current()?;
+        let mut m = self.custody_manifest(scope, signer)?;
+        self.authorize_scope_op(&signer.actor_id, None, false)?;
+        key.verify_binding(signer)?;
+        let epoch = m.active_epoch(scope)?.epoch;
+        let dek = m.unwrap_dek(scope, epoch, key)?;
+        let id = recipient.key_id.clone();
+        m.add_external(scope, recipient, &dek, provider)?;
+        m.record_event(
+            scope,
+            epoch,
+            KeyAction::ExternalGrant,
+            vec![id],
+            signer,
+            unix_now_secs(),
+        )?;
+        self.save_signed_keyring(&mut m, signer)
+    }
+
+    pub fn revoke_external_recipient(
+        &mut self,
+        scope: &str,
+        id: &str,
+        provider: Option<&dyn DekProvider>,
+        signer: &ActorKeyPair,
+    ) -> Result<u64, String> {
+        let _lock = self.lock_current()?;
+        let mut m = self.custody_manifest(scope, signer)?;
+        self.authorize_scope_op(&signer.actor_id, None, false)?;
+        self.authorize_scope_op(&signer.actor_id, None, true)?;
+        let epoch = m.rotate_custody(
+            scope,
+            None,
+            Some(id),
+            &self.keys,
+            &self.inactive_recipients(m.active_epoch(scope)?),
+            unix_now_secs(),
+            provider,
+            signer,
+        )?;
+        self.save_signed_keyring(&mut m, signer)?;
+        Ok(epoch)
+    }
+
+    /// Release a DEK to a policy-authorized workload only after durable audit.
+    pub fn unwrap_external_recipient(
+        &mut self,
+        scope: &str,
+        id: &str,
+        provider: &dyn DekProvider,
+        signer: &ActorKeyPair,
+    ) -> Result<ket_crypto::ScopeDek, String> {
+        let _lock = self.lock_current()?;
+        let mut m = self.custody_manifest(scope, signer)?;
+        let epoch = m.active_epoch(scope)?.epoch;
+        let dek = m.unwrap_external(scope, id, provider)?;
+        m.record_event(
+            scope,
+            epoch,
+            KeyAction::ExternalUnwrap,
+            vec![id.into()],
+            signer,
+            unix_now_secs(),
+        )?;
+        self.save_signed_keyring(&mut m, signer)?;
+        Ok(dek)
     }
 }
