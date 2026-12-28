@@ -1,22 +1,24 @@
 //! Runner adapter and local sandbox signal integration.
-use ket_daemon::security::{signal, Context, Forwarder, Kind, SecuritySink};
-use std::sync::{Arc, Mutex};
-
-#[derive(Default)]
-struct Capture(Mutex<Vec<String>>);
-impl SecuritySink for Capture {
-    fn emit(&self, kind: Kind, _actor: Option<String>, context: &Context, code: &'static str) {
-        let (name, payload) = signal(kind, context, code);
-        assert_eq!(payload["certId"], "child");
-        assert_eq!(payload["issuerCertId"], "parent");
-        self.0.lock().unwrap().push(name);
-    }
-}
+use ket_daemon::security::{signal, Context, Kind};
 
 #[test]
 #[cfg(unix)]
 fn runner_forwards_only_security_signals_without_output() {
+    use ket_daemon::security::{Forwarder, SecuritySink};
     use ket_lang::sandbox::{run_sandboxed_witness_with_policy, SandboxPolicy};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct Capture(Mutex<Vec<String>>);
+    impl SecuritySink for Capture {
+        fn emit(&self, kind: Kind, _actor: Option<String>, context: &Context, code: &'static str) {
+            let (name, payload) = signal(kind, context, code);
+            assert_eq!(payload["certId"], "child");
+            assert_eq!(payload["issuerCertId"], "parent");
+            self.0.lock().unwrap().push(name);
+        }
+    }
+
     let sink = Arc::new(Capture::default());
     let runner = Forwarder(Some(sink.clone()));
     let context = Context {
