@@ -1,4 +1,4 @@
-use super::signer;
+use super::{resolve_lens_credentials, DiscoveredLens};
 use ket_core::{
     render_node_body, render_span_indexed, render_variant_body, CausalPatch, FinalityState,
     GraphOp, NodeKind, SuperpositionNode, SuperpositionVariant,
@@ -46,7 +46,7 @@ pub(crate) struct Args {
         default_missing_value = ".",
         conflicts_with_all = ["editor", "take", "file", "from_file"]
     )]
-    from_lens: Option<PathBuf>,
+    pub(super) from_lens: Option<PathBuf>,
     /// Extract the unified definition for this symbol from a multi-symbol source file
     #[arg(long, conflicts_with_all = ["editor", "take", "file", "from_lens"])]
     from_file: Option<PathBuf>,
@@ -547,7 +547,11 @@ fn format_resolution_rejection(result: &Value) -> String {
     }
 }
 
-pub(super) fn run(ws: &mut KetWorkspaceServer, args: &Args) -> Result<(), String> {
+pub(super) fn run(
+    ws: &mut KetWorkspaceServer,
+    args: &Args,
+    lens_hint: Option<&DiscoveredLens>,
+) -> Result<(), String> {
     let mut candidates = ws
         .repo
         .active_superpositions
@@ -571,7 +575,13 @@ pub(super) fn run(ws: &mut KetWorkspaceServer, args: &Args) -> Result<(), String
     {
         return Err("The conflict changed. Review the new variants before resolving".into());
     }
-    let key = signer(&latest)?;
+    let (key, cert, _) = resolve_lens_credentials(
+        &latest,
+        lens_hint.map(|l| l.lens_root.as_path()),
+        lens_hint.map(|l| &l.manifest),
+        None,
+        None,
+    )?;
     let expected: Vec<_> = sup_cloned.variants.iter().map(|v| v.patch_id.clone()).collect();
     let node_id = sup_cloned.node_id;
     *ws = latest;
@@ -583,6 +593,9 @@ pub(super) fn run(ws: &mut KetWorkspaceServer, args: &Args) -> Result<(), String
         "rationale": args.message,
         "prepareOnly": true,
     });
+    if let Some(ref c) = cert {
+        request["cert"] = serde_json::to_value(c).map_err(|e| e.to_string())?;
+    }
     let prepared = if let Some(ref client) = daemon {
         client.call_tool("ket_resolve", &request)?
     } else {

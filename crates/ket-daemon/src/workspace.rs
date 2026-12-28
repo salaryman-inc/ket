@@ -2762,13 +2762,18 @@ impl KetWorkspaceServer {
     pub(crate) fn prepare_speculative_lens_locked(
         &self,
         patch: &CausalPatch,
+        cert: Option<&ShortLivedCert>,
     ) -> Option<SpeculativeSolveJob> {
         let base_revision = self.disk_revision.get()?;
         if patch.mutates.is_empty() {
             return None;
         }
+        let cert_val = match cert {
+            Some(c) => serde_json::to_value(c).ok()?,
+            None => Value::Null,
+        };
         let (key, eff) = self
-            .resolve_actor_authority(&patch.author, &Value::Null)
+            .resolve_actor_authority(&patch.author, &cert_val)
             .ok()?;
         if !eff.policy.can_land_lens {
             return None;
@@ -2777,6 +2782,7 @@ impl KetWorkspaceServer {
             .lens_patch(
                 &patch.author,
                 &patch.intent,
+                patch.goal_id.clone(),
                 patch.base_frontier.clone(),
                 patch.assumes.clone(),
                 patch.mutates.clone(),
@@ -2798,13 +2804,16 @@ impl KetWorkspaceServer {
         {
             return None;
         }
+        let extra_cert = eff
+            .cert
+            .map(|c| (patch.id.clone(), c, "dev".to_string()));
         let mut speculative_repo = self.clone_speculative_repo_without_stale_pending();
         speculative_repo.submit_patch(patch.clone());
         Some(SpeculativeSolveJob {
             base_revision,
             base_frontier: self.repo.frontier_id(),
             base_patch_counter: self.patch_counter,
-            verifier: self.detached_verifier("repo", None, None),
+            verifier: self.detached_verifier("repo", None, extra_cert),
             repo: speculative_repo,
         })
     }
@@ -3517,13 +3526,39 @@ impl KetWorkspaceServer {
         mutates: Vec<GraphOp>,
         local_signer: Option<&ActorKeyPair>,
     ) -> Result<LensPatchOutcome, String> {
+        self.land_ops_locked_with_options(
+            actor_id,
+            intent,
+            None,
+            base_frontier,
+            assumes,
+            mutates,
+            local_signer,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn land_ops_locked_with_options(
+        &mut self,
+        actor_id: &str,
+        intent: &str,
+        goal_id: Option<String>,
+        base_frontier: FrontierId,
+        assumes: Vec<Assumption>,
+        mutates: Vec<GraphOp>,
+        local_signer: Option<&ActorKeyPair>,
+        cert: Option<&ShortLivedCert>,
+    ) -> Result<LensPatchOutcome, String> {
         if mutates.is_empty() {
             return Ok(LensPatchOutcome::NoOp {
                 frontier: self.repo.frontier_id(),
             });
         }
-        let mut patch = self.lens_patch(actor_id, intent, base_frontier, assumes, mutates)?;
-        let signer = local_signer.or_else(|| self.keys.get(actor_id))
+        let mut patch =
+            self.lens_patch(actor_id, intent, goal_id, base_frontier, assumes, mutates)?;
+        let signer = local_signer
+            .or_else(|| self.keys.get(actor_id))
             .ok_or_else(|| format!("Unknown actor {actor_id}: actor is not registered"))?;
         if signer.private_key_b64.is_none() {
             return Err(format!(
@@ -3531,13 +3566,14 @@ impl KetWorkspaceServer {
             ));
         }
         sign_patch(&mut patch, signer)?;
-        self.submit_lens_patch(patch)
+        self.submit_lens_patch(patch, cert)
     }
 
     fn lens_patch(
         &self,
         actor_id: &str,
         intent: &str,
+        goal_id: Option<String>,
         base_frontier: FrontierId,
         assumes: Vec<Assumption>,
         mutates: Vec<GraphOp>,
@@ -3549,7 +3585,7 @@ impl KetWorkspaceServer {
             id: patch_id,
             author: actor_id.to_string(),
             intent: intent.to_string(),
-            goal_id: None,
+            goal_id,
             base_frontier,
             parents,
             assumes,
@@ -3784,20 +3820,36 @@ impl KetWorkspaceServer {
     pub(crate) fn land_signed_lens(
         &mut self,
         patch: CausalPatch,
+        cert: Option<&ShortLivedCert>,
     ) -> Result<LensPatchOutcome, String> {
         self.mutate(true, |ws| {
             if patch.mutates.is_empty() {
                 return Err("Expected a signed lens edit from an authorized principal".into());
             }
+            let cert_val = match cert {
+                Some(c) => serde_json::to_value(c).map_err(|e| e.to_string())?,
+                None => Value::Null,
+            };
             let (key, eff) = ws
-                .resolve_actor_authority(&patch.author, &Value::Null)
-                .map_err(|_| "Expected a signed lens edit from an authorized principal".to_string())?;
+                .resolve_actor_authority(&patch.author, &cert_val)
+                .map_err(|(reason, decision)| match (reason.as_str(), decision) {
+                    (_, Some(d)) => format!("Certificate rejected: {}", d.as_oracle_str()),
+                    ("actor_revoked", _) => format!("Actor {} is revoked", patch.author),
+                    ("cert_actor_mismatch", _) => {
+                        format!("Certificate does not match actor {}", patch.author)
+                    }
+                    _ => "Expected a signed lens edit from an authorized principal".to_string(),
+                })?;
             if !eff.policy.can_land_lens {
                 return Err("Expected a signed lens edit from an authorized principal".into());
             }
             let mut expected = ws.lens_patch(
-                &patch.author, &patch.intent, patch.base_frontier.clone(),
-                patch.assumes.clone(), patch.mutates.clone(),
+                &patch.author,
+                &patch.intent,
+                patch.goal_id.clone(),
+                patch.base_frontier.clone(),
+                patch.assumes.clone(),
+                patch.mutates.clone(),
             )?;
             if patch.id != expected.id || patch.parents != expected.parents {
                 return Err("Stale or invalid lens patch. Sync and retry.".into());
@@ -3809,17 +3861,28 @@ impl KetWorkspaceServer {
             if expected != patch {
                 return Err("Stale or invalid lens patch. Sync and retry.".into());
             }
-            ws.submit_lens_patch(patch)
+            ws.submit_lens_patch(patch, cert)
         })
     }
 
-    fn submit_lens_patch(&mut self, patch: CausalPatch) -> Result<LensPatchOutcome, String> {
+    fn submit_lens_patch(
+        &mut self,
+        patch: CausalPatch,
+        cert: Option<&ShortLivedCert>,
+    ) -> Result<LensPatchOutcome, String> {
         let actor_id = &patch.author;
+        let cert_val = match cert {
+            Some(c) => serde_json::to_value(c).map_err(|e| e.to_string())?,
+            None => Value::Null,
+        };
         let (key, eff) = self
-            .resolve_actor_authority(actor_id, &Value::Null)
-            .map_err(|(reason, _)| match reason.as_str() {
-                "actor_revoked" | "certificate_required" => {
-                    "Actor revoked or requires a certificate".to_string()
+            .resolve_actor_authority(actor_id, &cert_val)
+            .map_err(|(reason, decision)| match (reason.as_str(), decision) {
+                (_, Some(d)) => format!("Certificate rejected: {}", d.as_oracle_str()),
+                ("actor_revoked", _) => format!("Actor {actor_id} is revoked"),
+                ("certificate_required", _) => "Actor revoked or requires a certificate".to_string(),
+                ("cert_actor_mismatch", _) => {
+                    format!("Certificate does not match actor {actor_id}")
                 }
                 _ => format!("Unknown actor {actor_id}: actor is not registered"),
             })?;
@@ -3855,12 +3918,14 @@ impl KetWorkspaceServer {
         let repo_before = self.repo.clone();
         let counter_before = self.patch_counter;
         let had_env_patch = self.envs.patch_catalog.contains_key(&patch_id);
+        eff.record_cert(self, &patch_id, "dev");
         self.patch_counter += 1;
         self.envs.record_patch(patch.clone());
         self.repo.submit_patch(patch);
         let (report, _) = self.solve_and_commit_repo("dev", Some(patch_id.as_str()), Some("dev"))?;
         let outcome = LensPatchOutcome::from_solve_report(&patch_id, &report, &self.repo.graph);
         if matches!(outcome, LensPatchOutcome::VerificationFailed { .. }) {
+            self.pending_certs.remove(&patch_id);
             if !had_env_patch {
                 self.envs.patch_catalog.remove(&patch_id);
             }
@@ -5092,7 +5157,7 @@ impl KetWorkspaceServer {
     }
 
     /// Read-only variant of [`Self::ensure_frontier_snapshot`] for non-mutating dry checks.
-    pub(crate) fn load_frontier_snapshot_readonly(
+    pub fn load_frontier_snapshot_readonly(
         &self,
         frontier: &str,
     ) -> Result<Option<SemanticGraph>, String> {
@@ -8768,12 +8833,14 @@ pub use identity::InitKeyMode;
 mod lens;
 pub use lens::{
     dry_check_human_lens, human_lens_status, hydrate_lens_asset, hydrate_lens_cone,
-    land_human_lens, land_human_lens_detailed, land_human_lens_with_daemon, open_agent_lens,
-    open_human_lens, open_human_lens_with_mode, open_lens_for_actor, refresh_lens_after_resolve,
-    sync_human_lens, sync_human_lens_with_mode, CausalConflictDetail, LensCheckReport,
-    LensLandReport, LensLandStatus, LensMaterializationMode, LensPatchOutcome, LocalLensManifest,
-    PreservedBase, StructuralConflictDetail, SuperpositionDetail, SuperpositionVariantSummary,
-    VerificationFailureDetail,
+    land_human_lens, land_human_lens_detailed, land_human_lens_with_daemon,
+    land_human_lens_with_options, load_lens_registry, open_agent_lens, open_human_lens,
+    open_human_lens_with_mode, open_lens_for_actor, refresh_lens_after_resolve, register_lens,
+    sync_human_lens, sync_human_lens_with_mode, unregister_lens, validate_external_key_path,
+    CausalConflictDetail, LensBinding, LensCheckReport, LensLandOptions, LensLandReport,
+    LensLandStatus, LensMaterializationMode, LensPatchOutcome, LensRegistry, LensRegistryEntry,
+    LocalLensManifest, PreservedBase, StructuralConflictDetail, SuperpositionDetail,
+    SuperpositionVariantSummary, VerificationFailureDetail,
 };
 
 pub fn init_ket_workspace(
