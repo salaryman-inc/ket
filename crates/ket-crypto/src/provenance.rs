@@ -716,6 +716,7 @@ mod tests {
                 new_body: body.to_string(),
                 new_edges: vec![],
                 new_symbol_spans: None,
+                new_blob_ref: None,
             }],
             witnesses: vec![],
             principal: Some(Principal {

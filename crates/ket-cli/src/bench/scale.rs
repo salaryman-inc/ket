@@ -87,6 +87,7 @@ fn nodes(report: &mut Report<'_>, size: usize) -> Result<()> {
                     new_body: body(index + 1),
                     new_edges: vec![],
                     new_symbol_spans: None,
+                    new_blob_ref: None,
                 },
             )
         })
@@ -302,6 +303,7 @@ fn checkpoint_storage(report: &mut Report<'_>, size: usize, graph: &SemanticGrap
                 new_body: body(size + 99),
                 new_edges: vec![],
                 new_symbol_spans: None,
+                new_blob_ref: None,
             },
         )],
     )
@@ -335,6 +337,7 @@ fn checkpoint_storage(report: &mut Report<'_>, size: usize, graph: &SemanticGrap
                 new_body: body(i + 1),
                 new_edges: vec![],
                 new_symbol_spans: None,
+                new_blob_ref: None,
             },
         );
         let next_graph = apply_patch_set(&cur_graph, &[edit]).graph;
@@ -428,6 +431,7 @@ fn py_bench_graph(size: usize) -> SemanticGraph {
             symbol_spans: vec![],
             span_indexed: false,
             assumptions: vec![],
+            blob_ref: None,
         secret_metadata: None,
         }
     }))
@@ -473,6 +477,7 @@ fn ts_bench_graph(size: usize) -> SemanticGraph {
             symbol_spans: vec![],
             span_indexed: false,
             assumptions: vec![],
+            blob_ref: None,
         secret_metadata: None,
         }
     }))
@@ -512,6 +517,7 @@ fn measure_verification_lang(
                 new_body: make_body(i + 1),
                 new_edges: vec![],
                 new_symbol_spans: None,
+                new_blob_ref: None,
             },
         );
         cur = apply_patch_set(&cur, &[edit]).graph;
@@ -843,6 +849,7 @@ fn history(report: &mut Report<'_>, count: usize) -> Result<()> {
                 new_body: body(i),
                 new_edges: vec![],
                 new_symbol_spans: None,
+                new_blob_ref: None,
             }
         };
         let mut p = patch(i, op);

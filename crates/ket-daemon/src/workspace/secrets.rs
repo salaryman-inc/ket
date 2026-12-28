@@ -458,6 +458,7 @@ impl KetWorkspaceServer {
                     new_body,
                     new_edges: existing.edges.clone(),
                     new_symbol_spans: Some(vec![]),
+                    new_blob_ref: None,
                 }
             } else {
                 GraphOp::ChangeContract {
@@ -466,6 +467,7 @@ impl KetWorkspaceServer {
                     new_body,
                     new_edges: existing.edges.clone(),
                     new_symbol_spans: Some(vec![]),
+                    new_blob_ref: None,
                 }
             }
         } else {

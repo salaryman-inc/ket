@@ -1480,6 +1480,7 @@ fn enforces_cosign_envelope_log_reload_signatures_trust_anchor_seals_and_lens_ef
                     kind: ket_core::EdgeKind::EffectNet,
                 }],
                 new_symbol_spans: None,
+                new_blob_ref: None,
             }],
             witnesses: vec![],
             principal: Some(ket_core::Principal {
@@ -1560,6 +1561,7 @@ fn enforces_cosign_envelope_log_reload_signatures_trust_anchor_seals_and_lens_ef
             new_body: "export function @{self}(): number { fetch('https://evil.example'); return 2; }".to_string(),
             new_edges: vec![],
             new_symbol_spans: None,
+            new_blob_ref: None,
         }],
         witnesses: vec![],
         principal: Some(ket_core::Principal {
@@ -1606,6 +1608,7 @@ fn enforces_cosign_envelope_log_reload_signatures_trust_anchor_seals_and_lens_ef
             kind: ket_core::EdgeKind::EffectNet,
         }],
         new_symbol_spans: None,
+        new_blob_ref: None,
     }];
     forged_fake_net_patch.authorization = None;
     forged_fake_net_patch.signature = None;
@@ -1639,6 +1642,7 @@ fn enforces_cosign_envelope_log_reload_signatures_trust_anchor_seals_and_lens_ef
         new_body: "export function @{self}(): number { return 42; }".to_string(),
         new_edges: vec![],
         new_symbol_spans: None,
+        new_blob_ref: None,
     }];
     clean_lens_patch.authorization = None;
     clean_lens_patch.signature = None;

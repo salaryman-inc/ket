@@ -87,6 +87,7 @@ mod tests {
             symbol_spans: vec![],
             span_indexed: false,
             assumptions: vec![],
+            blob_ref: None,
             secret_metadata: None,
         }
     }
@@ -135,6 +136,7 @@ mod tests {
                 new_body: "export function @{self}(x: number) { return x * 0.10; }".to_string(),
                 new_edges: vec![],
                 new_symbol_spans: None,
+                new_blob_ref: None,
             }],
         );
         let ab = apply_patch_set(&base, &[p_rename.clone(), p_body.clone()]);
@@ -164,6 +166,7 @@ mod tests {
                 new_body: "export function @{self}(x: number) { return x * 0.09; }".to_string(),
                 new_edges: vec![],
                 new_symbol_spans: None,
+                new_blob_ref: None,
             }],
         ));
         repo.submit_patch(make_patch(
@@ -174,6 +177,7 @@ mod tests {
                 new_body: "export function @{self}(x: number) { return x * 0.12; }".to_string(),
                 new_edges: vec![],
                 new_symbol_spans: None,
+                new_blob_ref: None,
             }],
         ));
 
@@ -195,6 +199,7 @@ mod tests {
                 unified_edges: vec![],
                 supersedes: vec!["p1".to_string(), "p2".to_string()],
                 unified_symbol_spans: None,
+                unified_blob_ref: None,
             }],
         ));
         let resolved_report = repo.solve(None);
@@ -381,6 +386,7 @@ mod tests {
                             new_body: b.to_string(),
                             new_edges: vec![],
                 new_symbol_spans: None,
+                new_blob_ref: None,
                         },
                     ),
                     3 => (
@@ -395,6 +401,7 @@ mod tests {
                             new_body: b.to_string(),
                             new_edges: vec![],
                 new_symbol_spans: None,
+                new_blob_ref: None,
                         },
                     ),
                     4 => (
@@ -443,6 +450,7 @@ mod tests {
                             unified_edges: vec![],
                             supersedes: vec![],
                 unified_symbol_spans: None,
+                unified_blob_ref: None,
                         },
                     ),
                 }
@@ -652,6 +660,7 @@ mod tests {
                     new_body: new_body.to_string(),
                     new_edges: vec![],
                 new_symbol_spans: None,
+                new_blob_ref: None,
                 },
                 "ChangeContract" => GraphOp::ChangeContract {
                     node_id: "n1".to_string(),
@@ -663,6 +672,7 @@ mod tests {
                     new_body: new_body.to_string(),
                     new_edges: vec![],
                 new_symbol_spans: None,
+                new_blob_ref: None,
                 },
                 _ => GraphOp::ResolveSuperposition {
                     node_id: "n1".to_string(),
@@ -675,6 +685,7 @@ mod tests {
                     unified_edges: vec![],
                     supersedes: vec![],
                 unified_symbol_spans: None,
+                unified_blob_ref: None,
                 },
             };
             let mv_fp = if (next_u64() & 1) == 0 {
@@ -741,6 +752,7 @@ mod tests {
                         new_body: new_body.to_string(),
                         new_edges: vec![],
                         new_symbol_spans: None,
+                        new_blob_ref: None,
                     }],
                 ),
                 make_patch(
@@ -906,6 +918,7 @@ mod tests {
                         new_body: "export function @{self}(x: number) { return x + 2; }".to_string(),
                         new_edges: vec![],
                 new_symbol_spans: None,
+                new_blob_ref: None,
                     }],
                 ),
             ],
@@ -977,18 +990,21 @@ mod tests {
             new_body: "1".to_string(),
             new_edges: vec![],
                 new_symbol_spans: None,
+                new_blob_ref: None,
         };
         let mutate_y_nine = GraphOp::MutateBody {
             node_id: "y".to_string(),
             new_body: "9".to_string(),
             new_edges: vec![],
                 new_symbol_spans: None,
+                new_blob_ref: None,
         };
         let mutate_x_two = GraphOp::MutateBody {
             node_id: "x".to_string(),
             new_body: "2".to_string(),
             new_edges: vec![],
                 new_symbol_spans: None,
+                new_blob_ref: None,
         };
         let resolve_x = GraphOp::ResolveSuperposition {
             node_id: "x".to_string(),
@@ -997,12 +1013,14 @@ mod tests {
             unified_edges: vec![],
             supersedes: vec!["A".to_string(), "B".to_string()],
                 unified_symbol_spans: None,
+                unified_blob_ref: None,
         };
         let concurrent_x = GraphOp::MutateBody {
             node_id: "x".to_string(),
             new_body: "4".to_string(),
             new_edges: vec![],
                 new_symbol_spans: None,
+                new_blob_ref: None,
         };
 
         assert_eq!(
@@ -1139,6 +1157,7 @@ mod tests {
                 new_body: "'1'".to_string(),
                 new_edges: vec![],
                 new_symbol_spans: None,
+                new_blob_ref: None,
             }],
         );
         let mut patch_b = make_patch(
@@ -1149,6 +1168,7 @@ mod tests {
                 new_body: "3".to_string(),
                 new_edges: vec![],
                 new_symbol_spans: None,
+                new_blob_ref: None,
             }],
         );
         patch_b.assumes.push(base.assume_contract("x").unwrap());
@@ -1201,6 +1221,7 @@ mod tests {
                 new_body: "export function @{self}() { return @{fn_x}(); }".to_string(),
                 new_edges: vec![],
                 new_symbol_spans: None,
+                new_blob_ref: None,
             }],
         );
         let mut dep_repo = KetRepo::new(dep_base, vec![]);
@@ -1223,6 +1244,7 @@ mod tests {
                 new_body: "empty".to_string(),
                 new_edges: vec![],
                 new_symbol_spans: None,
+                new_blob_ref: None,
             }],
         );
         reader
@@ -1276,6 +1298,7 @@ mod tests {
                     kind: EdgeKind::Calls,
                 }],
                 new_symbol_spans: None,
+                new_blob_ref: None,
             }],
         ));
         let report = repo.solve(None);
@@ -1303,6 +1326,7 @@ mod tests {
                 new_body: "2".to_string(),
                 new_edges: vec![],
                 new_symbol_spans: None,
+                new_blob_ref: None,
             }],
         );
         p1.assumes.push(util_assumption.clone());
@@ -1314,6 +1338,7 @@ mod tests {
                 new_body: "3".to_string(),
                 new_edges: vec![],
                 new_symbol_spans: None,
+                new_blob_ref: None,
             }],
         );
         let mut p3 = make_patch(
@@ -1324,6 +1349,7 @@ mod tests {
                 new_body: "4".to_string(),
                 new_edges: vec![],
                 new_symbol_spans: None,
+                new_blob_ref: None,
             }],
         );
         p3.assumes.push(util_assumption);
@@ -1379,6 +1405,7 @@ mod tests {
                 new_body: "2".to_string(),
                 new_edges: vec![],
                 new_symbol_spans: None,
+                new_blob_ref: None,
             }],
         ));
         assert_eq!(repo.solve(None).new_frontier, "F1");
@@ -1391,6 +1418,7 @@ mod tests {
                 new_body: "3".to_string(),
                 new_edges: vec![],
                 new_symbol_spans: None,
+                new_blob_ref: None,
             }],
         );
         repo.submit_patch(stale);
@@ -1408,6 +1436,7 @@ mod tests {
                 new_body: "3".to_string(),
                 new_edges: vec![],
                 new_symbol_spans: None,
+                new_blob_ref: None,
             }],
         );
         deliberate.base_frontier = "F1".to_string();
@@ -1429,6 +1458,7 @@ mod tests {
                 new_body: "4".to_string(),
                 new_edges: vec![],
                 new_symbol_spans: None,
+                new_blob_ref: None,
             }],
         );
         contract_break.base_frontier = "F2".to_string();
@@ -1443,6 +1473,7 @@ mod tests {
                 new_body: "calls a()".to_string(),
                 new_edges: vec![],
                 new_symbol_spans: None,
+                new_blob_ref: None,
             }],
         );
         stale_reader.base_frontier = "F2".to_string();
@@ -1467,6 +1498,7 @@ mod tests {
                     new_body: "2".to_string(),
                     new_edges: vec![],
                 new_symbol_spans: None,
+                new_blob_ref: None,
                 }],
             ),
         )
@@ -1481,6 +1513,7 @@ mod tests {
                     new_body: "3".to_string(),
                     new_edges: vec![],
                 new_symbol_spans: None,
+                new_blob_ref: None,
                 }],
             ),
         )
@@ -1524,6 +1557,7 @@ mod tests {
                     new_body: "2".to_string(),
                     new_edges: vec![],
                 new_symbol_spans: None,
+                new_blob_ref: None,
                 }],
             ),
         )
@@ -1817,6 +1851,7 @@ mod tests {
                 new_body: "return 1;".to_string(),
                 new_edges: vec![],
                 new_symbol_spans: None,
+                new_blob_ref: None,
             }],
         );
         p1.removed_witnesses = vec!["w_global".to_string()];
@@ -1844,6 +1879,7 @@ mod tests {
                 new_body: "return 20;".to_string(),
                 new_edges: vec![],
                 new_symbol_spans: None,
+                new_blob_ref: None,
             }],
         );
         p2.base_frontier = repo.frontier_id();
@@ -1879,6 +1915,7 @@ mod tests {
                 new_body: "2".to_string(),
                 new_edges: vec![],
                 new_symbol_spans: None,
+                new_blob_ref: None,
             }],
         );
         assert!(mgr.land_in_env("prod", p.clone()).is_err());
@@ -1934,6 +1971,7 @@ mod tests {
                 new_body: "v1".to_string(),
                 new_edges: vec![],
                 new_symbol_spans: None,
+                new_blob_ref: None,
             }],
         );
         let mut p2 = make_patch(
@@ -1944,6 +1982,7 @@ mod tests {
                 new_body: "v2".to_string(),
                 new_edges: vec![],
                 new_symbol_spans: None,
+                new_blob_ref: None,
             }],
         );
         p2.parents = vec!["p1".to_string()];
@@ -1955,6 +1994,7 @@ mod tests {
                 new_body: "v3".to_string(),
                 new_edges: vec![],
                 new_symbol_spans: None,
+                new_blob_ref: None,
             }],
         );
         p3_branch.parents = vec!["p1".to_string()];
@@ -1975,6 +2015,7 @@ mod tests {
                 new_body: "v4".to_string(),
                 new_edges: vec![],
                 new_symbol_spans: None,
+                new_blob_ref: None,
             }],
         );
         stale_on_p3.base_frontier = "F3".to_string();
@@ -2044,6 +2085,7 @@ mod tests {
                 kind: EdgeKind::Calls,
             }],
                 new_symbol_spans: None,
+                new_blob_ref: None,
         })
         .unwrap();
         g.apply_op(&GraphOp::RenameSymbol {
@@ -2143,6 +2185,7 @@ mod tests {
                     new_body: "return 1000;".to_string(),
                     new_edges: vec![],
                 new_symbol_spans: None,
+                new_blob_ref: None,
                 }],
             ),
             make_patch(
@@ -2158,6 +2201,7 @@ mod tests {
                     new_body: "return 4000;".to_string(),
                     new_edges: vec![],
                 new_symbol_spans: None,
+                new_blob_ref: None,
                 }],
             ),
             make_patch(
@@ -2184,6 +2228,7 @@ mod tests {
                         kind: EdgeKind::Calls,
                     }],
                 new_symbol_spans: None,
+                new_blob_ref: None,
                 }],
             ),
             make_patch(
@@ -2194,6 +2239,7 @@ mod tests {
                     new_body: "return 1600;".to_string(),
                     new_edges: vec![],
                 new_symbol_spans: None,
+                new_blob_ref: None,
                 }],
             ),
         ];
@@ -2285,6 +2331,7 @@ mod tests {
                 new_body: "return 20;".to_string(),
                 new_edges: vec![],
                 new_symbol_spans: None,
+                new_blob_ref: None,
             }],
         ));
         assert_eq!(repo.solve(None).new_frontier, "F1");
@@ -2297,6 +2344,7 @@ mod tests {
                 new_body: "return 10;".to_string(),
                 new_edges: vec![],
                 new_symbol_spans: None,
+                new_blob_ref: None,
             }],
         );
         p_ok.base_frontier = "F1".to_string();
@@ -2309,6 +2357,7 @@ mod tests {
                 new_body: "return 0;".to_string(),
                 new_edges: vec![],
                 new_symbol_spans: None,
+                new_blob_ref: None,
             }],
         );
         p_missing.base_frontier = "F1".to_string();
@@ -2321,6 +2370,7 @@ mod tests {
                 new_body: "return @{ghost}();".to_string(),
                 new_edges: vec![],
                 new_symbol_spans: None,
+                new_blob_ref: None,
             }],
         );
         p_dangling.base_frontier = "F1".to_string();
@@ -2333,6 +2383,7 @@ mod tests {
                 new_body: "return 21;".to_string(),
                 new_edges: vec![],
                 new_symbol_spans: None,
+                new_blob_ref: None,
             }],
         );
 
@@ -2344,6 +2395,7 @@ mod tests {
                 new_body: "return 30;".to_string(),
                 new_edges: vec![],
                 new_symbol_spans: None,
+                new_blob_ref: None,
             }],
         );
         p_bad_assume.base_frontier = "F1".to_string();
@@ -2392,6 +2444,7 @@ mod tests {
                     new_body: format!("{}", i + 100),
                     new_edges: vec![],
                 new_symbol_spans: None,
+                new_blob_ref: None,
                 }],
             ));
         }
@@ -2403,6 +2456,7 @@ mod tests {
                 new_body: "v1".to_string(),
                 new_edges: vec![],
                 new_symbol_spans: None,
+                new_blob_ref: None,
             }],
         ));
         patches.push(make_patch(
@@ -2413,6 +2467,7 @@ mod tests {
                 new_body: "v2".to_string(),
                 new_edges: vec![],
                 new_symbol_spans: None,
+                new_blob_ref: None,
             }],
         ));
         patches.push(make_patch(
@@ -2437,6 +2492,7 @@ mod tests {
                 new_body: "summary".to_string(),
                 new_edges: vec![],
                 new_symbol_spans: None,
+                new_blob_ref: None,
             }],
         );
         p_query
@@ -2454,6 +2510,7 @@ mod tests {
                     kind: EdgeKind::Calls,
                 }],
                 new_symbol_spans: None,
+                new_blob_ref: None,
             }],
         ));
 
@@ -2568,6 +2625,7 @@ mod tests {
                     kind: SymbolSpanKind::Declaration,
                     binding_mode: SpanBindingMode::Direct,
                 }]),
+                new_blob_ref: None,
             }],
         );
 
@@ -2811,6 +2869,7 @@ mod tests {
                 new_body: "export function a() { return 10; }".to_string(),
                 new_edges: vec![],
                 new_symbol_spans: None,
+                new_blob_ref: None,
             }],
         );
         let p_other = make_patch(
@@ -2821,6 +2880,7 @@ mod tests {
                 new_body: "export function b() { return 20; }".to_string(),
                 new_edges: vec![],
                 new_symbol_spans: None,
+                new_blob_ref: None,
             }],
         );
         mgr.record_patch(p_feat);

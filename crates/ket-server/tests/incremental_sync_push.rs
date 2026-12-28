@@ -204,6 +204,7 @@ fn make_signed_entry(
             new_body: format!("export function @{{self}}(): number {{ return {val}; }}"),
             new_edges: vec![],
             new_symbol_spans: None,
+            new_blob_ref: None,
         }],
         witnesses: vec![],
         principal: Some(Principal {

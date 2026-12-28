@@ -1,7 +1,7 @@
 use ket_daemon::{
     land_human_lens, open_human_lens, sync_human_lens, KetWorkspaceServer, McpProfile,
 };
-use ket_lang::{asset_bytes, binary_asset_digest};
+use ket_lang::binary_asset_digest;
 use serde_json::json;
 use std::fs;
 
@@ -17,13 +17,11 @@ fn binary_checkpoint_deduplicates_and_validates_raw_blobs() {
     let graph = &ws.repo.graph;
     let nodes: Vec<_> = graph.nodes.values().collect();
     assert_eq!(nodes.len(), 2);
+    assert!(nodes[0].body.is_empty() && nodes[1].body.is_empty());
     let digest = binary_asset_digest(nodes[0]).unwrap();
     assert_eq!(Some(digest), binary_asset_digest(nodes[1]));
-    let blob = root
-        .join(".ket/objects")
-        .join(&digest[..2])
-        .join(format!("{digest}.bin"));
-    assert_eq!(fs::read(&blob).unwrap(), payload);
+    let chunk_path = ws.object_store.chunk_store().chunk_path(digest).unwrap();
+    assert_eq!(fs::read(&chunk_path).unwrap(), payload);
     assert!(
         fs::metadata(root.join(".ket/checkpoints/genesis.pack"))
             .unwrap()
@@ -40,14 +38,20 @@ fn binary_checkpoint_deduplicates_and_validates_raw_blobs() {
         .hydrate_subset(&cp, &[nodes[0].id.clone()])
         .unwrap();
     assert_eq!(
-        asset_bytes(subset.get_node(&nodes[0].id).unwrap()).unwrap(),
+        ws.object_store
+            .read_asset_bytes(subset.get_node(&nodes[0].id).unwrap())
+            .unwrap(),
         payload
     );
     fs::remove_file(root.join("a.png")).unwrap();
     let reopened = KetWorkspaceServer::new(root, None, McpProfile::Full).unwrap();
     assert_eq!(graph, &reopened.repo.graph);
-    fs::write(blob, b"corrupted").unwrap();
-    assert!(ws.object_store.hydrate_graph(&cp).is_err());
+    fs::write(chunk_path, b"corrupted").unwrap();
+    assert!(ws
+        .object_store
+        .read_asset_bytes(subset.get_node(&nodes[0].id).unwrap())
+        .is_err());
+    assert!(ket_daemon::workspace::maintenance::fsck(root, false, None).is_err());
 }
 
 #[test]

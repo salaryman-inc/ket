@@ -538,6 +538,7 @@ pub fn link_openapi_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkResu
                 symbol_spans: vec![],
                 span_indexed: true,
                 assumptions: vec![],
+                blob_ref: None,
                 secret_metadata: None,
             };
             added_nodes.push(route_node.clone());
@@ -901,6 +902,7 @@ pub fn link_sql_prisma_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkR
                 symbol_spans: vec![],
                 span_indexed: true,
                 assumptions: vec![],
+                blob_ref: None,
                 secret_metadata: None,
             };
             added_nodes.push(table_node.clone());
@@ -950,6 +952,7 @@ pub fn link_sql_prisma_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkR
                     symbol_spans: vec![],
                     span_indexed: true,
                     assumptions: vec![],
+                    blob_ref: None,
                     secret_metadata: None,
                 };
                 added_nodes.push(col_node.clone());
@@ -1178,6 +1181,7 @@ pub fn link_graphql_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkResu
                 symbol_spans: vec![],
                 span_indexed: true,
                 assumptions: vec![],
+                blob_ref: None,
                 secret_metadata: None,
             };
             added_nodes.push(res_node.clone());

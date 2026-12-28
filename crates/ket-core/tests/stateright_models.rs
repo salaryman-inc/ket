@@ -36,6 +36,7 @@ fn make_fn(id: &str, module: &str, name: &str, body: &str) -> SemanticNode {
         symbol_spans: vec![],
         span_indexed: false,
         assumptions: vec![],
+        blob_ref: None,
         secret_metadata: None,
     }
 }
@@ -317,6 +318,7 @@ impl EnvironmentWorkflowModel {
                     new_body: "export function @{self}() { return 10; }".to_string(),
                     new_edges: vec![],
                     new_symbol_spans: None,
+                    new_blob_ref: None,
                 }],
             ),
         );
@@ -332,6 +334,7 @@ impl EnvironmentWorkflowModel {
                     new_body: "export function @{self}() { return 20; }".to_string(),
                     new_edges: vec![],
                     new_symbol_spans: None,
+                    new_blob_ref: None,
                 }],
             ),
         );
@@ -347,6 +350,7 @@ impl EnvironmentWorkflowModel {
                     new_body: "export function @{self}() { return 99; }".to_string(),
                     new_edges: vec![],
                     new_symbol_spans: None,
+                    new_blob_ref: None,
                 }],
             ),
         );
@@ -665,6 +669,7 @@ impl FrontierSolverModel {
                     new_body: "export function @{self}() { return 10; }".to_string(),
                     new_edges: vec![],
                     new_symbol_spans: None,
+                    new_blob_ref: None,
                 }],
             ),
         );
@@ -680,6 +685,7 @@ impl FrontierSolverModel {
                     new_body: "export function @{self}() { return 20; }".to_string(),
                     new_edges: vec![],
                     new_symbol_spans: None,
+                    new_blob_ref: None,
                 }],
             ),
         );
@@ -714,6 +720,7 @@ impl FrontierSolverModel {
                     unified_body: "export function @{self}() { return 30; }".to_string(),
                     unified_edges: vec![],
                     unified_symbol_spans: None,
+                    unified_blob_ref: None,
                 }],
             ),
         );

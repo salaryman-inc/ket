@@ -367,6 +367,7 @@ impl SecretMetadata {
             symbol_spans: vec![],
             span_indexed: true,
             assumptions: vec![],
+            blob_ref: None,
             secret_metadata: Some(self.clone()),
         })
     }

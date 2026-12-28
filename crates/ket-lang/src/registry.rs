@@ -330,6 +330,21 @@ impl LanguageRegistry {
     }
 
     pub fn ingest_polyglot_repo(&self, root_dir: &Path) -> Result<PolyglotIngestSummary, String> {
+        self.ingest_polyglot_repo_with_store(
+            root_dir,
+            None,
+            &crate::storage_codec::StorageCodecRegistry::default(),
+        )
+    }
+
+    /// Ingest a polyglot repository while streaming binary/large assets directly into
+    /// `chunk_store` via `codec_registry` so zero raw/base64 binary bytes enter `SemanticGraph`.
+    pub fn ingest_polyglot_repo_with_store(
+        &self,
+        root_dir: &Path,
+        chunk_store: Option<&crate::chunk_store::ChunkStore>,
+        codec_registry: &crate::storage_codec::StorageCodecRegistry,
+    ) -> Result<PolyglotIngestSummary, String> {
         fn apply_link(
             graph: &mut SemanticGraph,
             res: PolyglotResourceLinkResult,
@@ -370,7 +385,13 @@ impl LanguageRegistry {
                 collected_nodes.push(node.clone());
             }
         }
-        let assets = unrepresented_files(root_dir, files, collected_nodes.iter())?;
+        let assets = unrepresented_files(
+            root_dir,
+            files,
+            collected_nodes.iter(),
+            chunk_store,
+            codec_registry,
+        )?;
         assets_ingested += assets.len();
         collected_nodes.extend(assets);
         let mut graph = SemanticGraph::new(collected_nodes).with_project_root(root_dir);
@@ -577,7 +598,11 @@ impl LanguageRegistry {
                 .values()
                 .filter(|node| node.kind == NodeKind::Asset)
             {
-                written.insert(crate::assets::write_asset(out_dir, asset)?);
+                if let Some(path) =
+                    crate::assets::write_asset_for_graph(out_dir, graph, asset, false)?
+                {
+                    written.insert(path);
+                }
             }
         }
         for lang in present_langs {
@@ -620,7 +645,11 @@ impl LanguageRegistry {
         let mut written = Vec::new();
         for id in prev.diff_node_ids(next) {
             if let Some(asset) = next.get_node(&id).filter(|n| n.kind == NodeKind::Asset) {
-                written.push(crate::assets::write_asset(out_dir, asset)?);
+                if let Some(path) =
+                    crate::assets::write_asset_for_graph(out_dir, next, asset, false)?
+                {
+                    written.push(path);
+                }
             }
         }
         for lang in touched_langs {
@@ -870,6 +899,8 @@ fn unrepresented_files<'a>(
     root: &Path,
     files: Vec<PathBuf>,
     nodes: impl Iterator<Item = &'a SemanticNode>,
+    chunk_store: Option<&crate::chunk_store::ChunkStore>,
+    codec_registry: &crate::storage_codec::StorageCodecRegistry,
 ) -> Result<Vec<SemanticNode>, String> {
     let represented: BTreeSet<_> = nodes.filter_map(|n| n.file_path.as_deref()).collect();
     let mut assets = Vec::new();
@@ -880,8 +911,13 @@ fn unrepresented_files<'a>(
             .to_string_lossy()
             .replace('\\', "/");
         if !represented.contains(rel.as_str()) {
-            let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            assets.push(crate::try_asset_node(&rel, &bytes)?);
+            assets.push(crate::try_asset_node_from_file(
+                &path,
+                &rel,
+                chunk_store,
+                None,
+                codec_registry,
+            )?);
         }
     }
     Ok(assets)
@@ -905,7 +941,14 @@ pub(crate) fn ingest_adapter(
         }
     }
     let mut result = adapter.ingest_files(source_dir, &sources)?;
-    let assets = unrepresented_files(source_dir, files, result.graph.nodes.values())?;
+    let default_codecs = crate::storage_codec::StorageCodecRegistry::default();
+    let assets = unrepresented_files(
+        source_dir,
+        files,
+        result.graph.nodes.values(),
+        None,
+        &default_codecs,
+    )?;
     result.assets_ingested = assets.len();
     for asset in assets {
         result.graph.upsert_node(asset);

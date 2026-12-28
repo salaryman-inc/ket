@@ -6,8 +6,9 @@ use crate::{
     object_store::{validate_checkpoint_label, CheckpointDeltaPack, CheckpointPack},
     CheckpointPrefixCache, FrontierCheckpoint,
 };
-use ket_core::{hash_contract, CausalDag, SemanticGraph, WitnessIndex};
+use ket_core::{hash_contract, BlobRef, CausalDag, SemanticGraph, WitnessIndex};
 use ket_crypto::schema;
+use ket_lang::{sha512_hex, ChunkManifest, ChunkStore, StorageCodecRegistry};
 use sha2::{Digest, Sha384, Sha512};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -35,9 +36,15 @@ pub(super) fn inspect(
         );
     }
     let store = ContentObjectStore::open(root)?;
+    let chunks_dir = blobs.join("chunks");
     let mut count = 0;
+    let mut verified_manifests: BTreeMap<String, ChunkManifest> = BTreeMap::new();
     for shard in children(&blobs)? {
         if shard == marker {
+            continue;
+        }
+        if shard == chunks_dir {
+            count += inspect_chunk_store(store.chunk_store(), &mut verified_manifests)?;
             continue;
         }
         if !exists(&shard)? || !shard.is_dir() {
@@ -141,8 +148,29 @@ pub(super) fn inspect(
         };
         let graph = graph_from_objects(&store, &materialized)
             .map_err(|e| format!("{}: {e}", path.display()))?;
+        for node in graph.nodes.values() {
+            if let Some(ref blob_ref) = node.blob_ref {
+                verify_blob_ref_reachability(
+                    blob_ref,
+                    &verified_manifests,
+                    &format!("checkpoint {} node {}", label, node.id),
+                )?;
+            }
+        }
         graphs.insert(label.clone(), graph);
         manifests.push((label.clone(), materialized));
+    }
+
+    for entry in &log.entries {
+        for op in &entry.patch.mutates {
+            if let Some(blob_ref) = op.blob_ref() {
+                verify_blob_ref_reachability(
+                    blob_ref,
+                    &verified_manifests,
+                    &format!("log patch {} target {}", entry.patch.id, op.target_node_id()),
+                )?;
+            }
+        }
     }
 
     for (label, (path, cp)) in &raw_manifests {
@@ -407,4 +435,88 @@ fn check_delta_pack(
     }
     plan.replace(path, original, schema::encode(expected)?.into_bytes());
     Ok(())
+}
+
+fn inspect_chunk_store(
+    chunk_store: &ChunkStore,
+    verified_manifests: &mut BTreeMap<String, ChunkManifest>,
+) -> Result<usize> {
+    let chunks_dir = chunk_store.chunks_dir();
+    let manifests_dir = chunk_store.manifests_dir();
+    let codecs = StorageCodecRegistry::default();
+    let mut count = 0usize;
+
+    for entry in children(chunks_dir)? {
+        if entry == manifests_dir {
+            continue;
+        }
+        if !exists(&entry)? || !entry.is_dir() {
+            return Err(format!("Invalid chunk shard {}", entry.display()));
+        }
+        for path in children(&entry)? {
+            let data = read(&path)?;
+            let hash = sha512_hex(&data);
+            let expected = chunk_store.chunk_path(&hash)?;
+            if path != expected {
+                return Err(format!("SHA-512 chunk mismatch at {}", path.display()));
+            }
+            count += 1;
+        }
+    }
+
+    if exists(manifests_dir)? {
+        if !manifests_dir.is_dir() {
+            return Err(format!(
+                "Invalid chunk manifests directory {}",
+                manifests_dir.display()
+            ));
+        }
+        let mut manifest_hashes = Vec::new();
+        for shard in children(manifests_dir)? {
+            if !exists(&shard)? || !shard.is_dir() {
+                return Err(format!("Invalid chunk manifest shard {}", shard.display()));
+            }
+            for path in children(&shard)? {
+                let data = read(&path)?;
+                let hash = sha512_hex(&data);
+                let expected = chunk_store.manifest_path(&hash)?;
+                if path != expected {
+                    return Err(format!(
+                        "SHA-512 chunk manifest mismatch at {}",
+                        path.display()
+                    ));
+                }
+                manifest_hashes.push(hash);
+                count += 1;
+            }
+        }
+        for hash in manifest_hashes {
+            let manifest = chunk_store
+                .verify_manifest_and_chain(&hash, &codecs)
+                .map_err(|e| format!("Chunk manifest {hash} failed verification: {e}"))?;
+            verified_manifests.insert(hash, manifest);
+        }
+    }
+
+    Ok(count)
+}
+
+fn verify_blob_ref_reachability(
+    blob_ref: &BlobRef,
+    verified_manifests: &BTreeMap<String, ChunkManifest>,
+    context: &str,
+) -> Result<()> {
+    blob_ref
+        .validate()
+        .map_err(|e| format!("Invalid BlobRef in {context}: {e}"))?;
+    let manifest_hash = blob_ref
+        .chunk_manifest
+        .as_deref()
+        .ok_or_else(|| format!("BlobRef in {context} missing chunk_manifest address"))?;
+    let manifest = verified_manifests.get(manifest_hash).ok_or_else(|| {
+        format!("Unreachable BlobRef chunk manifest {manifest_hash} referenced by {context}")
+    })?;
+    manifest
+        .verify_matches_blob_ref(manifest_hash, blob_ref)
+        .map_err(|e| format!("BlobRef mismatch in {context}: {e}"))
 }

@@ -132,11 +132,9 @@ fn object_shard(key: &str) -> String {
     key[..2.min(key.len())].replace('.', "_")
 }
 
-/// Validate a single tenant/key identifier segment against path traversal,
-/// cross-platform case/trailing-dot collisions, and Windows reserved device names.
-pub fn validate_identifier(value: &str, label: &str) -> Result<(), StorageError> {
+fn validate_segment_with_max(value: &str, label: &str, max_len: usize) -> Result<(), StorageError> {
     if value.is_empty()
-        || value.len() > 128
+        || value.len() > max_len
         || matches!(value, "." | "..")
         || value.contains("..")
         || value.starts_with('.')
@@ -152,6 +150,17 @@ pub fn validate_identifier(value: &str, label: &str) -> Result<(), StorageError>
         )));
     }
     Ok(())
+}
+
+/// Validate a single tenant/key identifier segment against path traversal,
+/// cross-platform case/trailing-dot collisions, and Windows reserved device names.
+pub fn validate_identifier(value: &str, label: &str) -> Result<(), StorageError> {
+    validate_segment_with_max(value, label, 128)
+}
+
+/// Validate an object-store key (supports 128-char `SHA-512` chunk/manifest keys with prefixes/extensions).
+pub fn validate_object_key(value: &str, label: &str) -> Result<(), StorageError> {
+    validate_segment_with_max(value, label, 160)
 }
 
 /// Validate a `<org>/<repo>` namespace string.
@@ -220,7 +229,7 @@ impl LocalFsObjectStore {
 
     fn object_path(&self, namespace: &str, key: &str) -> Result<PathBuf, StorageError> {
         let ns_dir = self.namespace_dir(namespace)?;
-        validate_identifier(key, "object key")?;
+        validate_object_key(key, "object key")?;
         let shard = object_shard(key);
         Ok(ns_dir.join("objects").join(shard).join(key))
     }
@@ -315,7 +324,7 @@ pub struct InMemoryObjectStore {
 impl ObjectStore for InMemoryObjectStore {
     fn put_object(&self, namespace: &str, key: &str, bytes: &[u8]) -> Result<bool, StorageError> {
         let (org, repo) = validate_namespace(namespace)?;
-        validate_identifier(key, "object key")?;
+        validate_object_key(key, "object key")?;
         let ns = format!("{org}/{repo}");
         let mut guard = self
             .objects
@@ -331,7 +340,7 @@ impl ObjectStore for InMemoryObjectStore {
 
     fn get_object(&self, namespace: &str, key: &str) -> Result<Option<Vec<u8>>, StorageError> {
         let (org, repo) = validate_namespace(namespace)?;
-        validate_identifier(key, "object key")?;
+        validate_object_key(key, "object key")?;
         let ns = format!("{org}/{repo}");
         let guard = self
             .objects
@@ -342,7 +351,7 @@ impl ObjectStore for InMemoryObjectStore {
 
     fn has_object(&self, namespace: &str, key: &str) -> Result<bool, StorageError> {
         let (org, repo) = validate_namespace(namespace)?;
-        validate_identifier(key, "object key")?;
+        validate_object_key(key, "object key")?;
         let ns = format!("{org}/{repo}");
         let guard = self
             .objects
@@ -369,7 +378,7 @@ impl ObjectStore for InMemoryObjectStore {
 
     fn delete_object(&self, namespace: &str, key: &str) -> Result<(), StorageError> {
         let (org, repo) = validate_namespace(namespace)?;
-        validate_identifier(key, "object key")?;
+        validate_object_key(key, "object key")?;
         let ns = format!("{org}/{repo}");
         let mut guard = self
             .objects
@@ -435,7 +444,7 @@ impl S3ObjectStore {
 
     fn full_key(&self, namespace: &str, key: &str) -> Result<String, StorageError> {
         let (org, repo) = validate_namespace(namespace)?;
-        validate_identifier(key, "object key")?;
+        validate_object_key(key, "object key")?;
         let trimmed = self.config.prefix.trim_matches('/');
         if trimmed.is_empty() {
             Ok(format!("{org}/{repo}/{key}"))

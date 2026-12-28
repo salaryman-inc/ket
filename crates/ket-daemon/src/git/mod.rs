@@ -50,12 +50,13 @@ impl Cursor {
                 graph: ws.genesis_graph.clone(),
             });
         }
-        let cursor: Self = ket_crypto::schema::read(&path)?;
+        let mut cursor: Self = ket_crypto::schema::read(&path)?;
         if !matches!(cursor.sha.len(), 40 | 64)
             || !cursor.sha.bytes().all(|b| b.is_ascii_hexdigit())
         {
             return Err("invalid Git cursor".into());
         }
+        cursor.graph = cursor.graph.with_store_root(&ws.store_root);
         Ok(cursor)
     }
 
@@ -97,6 +98,7 @@ fn verify(ws: &KetWorkspaceServer) -> Result<()> {
 }
 
 fn project(ws: &KetWorkspaceServer, graph: &SemanticGraph) -> Result<BTreeMap<String, Vec<u8>>> {
+    let graph = graph.clone().with_store_root(&ws.store_root);
     let dir = tempfile::tempdir().map_err(io)?;
     let mut files = BTreeMap::new();
     for node in graph.nodes.values() {
@@ -106,7 +108,7 @@ fn project(ws: &KetWorkspaceServer, graph: &SemanticGraph) -> Result<BTreeMap<St
             check_path(&node.module)?;
         }
     }
-    for file in ws.registry.export_polyglot_graph(graph, dir.path())? {
+    for file in ws.registry.export_polyglot_graph(&graph, dir.path())? {
         let path = Path::new(&file);
         let rel = path
             .strip_prefix(dir.path())
@@ -197,7 +199,15 @@ fn reconcile_commit(ws: &mut KetWorkspaceServer, git: &Git<'_>, sha: String) -> 
             })?;
     }
     let checkout = git.checkout(&sha)?;
-    let raw = ws.registry.ingest_polyglot_repo(checkout.dir.path())?.graph;
+    let codecs = ket_lang::StorageCodecRegistry::default();
+    let raw = ws
+        .registry
+        .ingest_polyglot_repo_with_store(
+            checkout.dir.path(),
+            Some(ws.object_store.chunk_store()),
+            &codecs,
+        )?
+        .graph;
     let reserved = ws
         .log
         .entries

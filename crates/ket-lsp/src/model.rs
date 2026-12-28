@@ -1215,6 +1215,7 @@ mod tests {
             new_body: "export function f(): number { return 999; }".to_string(),
             new_edges: Vec::new(),
             new_symbol_spans: None,
+            new_blob_ref: None,
         }];
         rogue_patch.signature = None;
         sign_patch(&mut rogue_patch, &rogue).unwrap();
