@@ -84,7 +84,6 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: "0"
-      CARGO_PROFILE_DEV_DEBUG: line-tables-only
       RUSTFLAGS: "-D warnings"
       KET_REQUIRE_LEAN_ORACLE: "1"
     steps:
@@ -202,7 +201,6 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: "0"
-      CARGO_PROFILE_DEV_DEBUG: line-tables-only
       RUSTFLAGS: "-D warnings"
     steps:
       - name: Skip heavy checks on docs-only PR
@@ -277,7 +275,6 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: "0"
-      CARGO_PROFILE_DEV_DEBUG: line-tables-only
       RUSTFLAGS: "-D warnings"
     steps:
       - name: Skip heavy checks on docs-only PR
@@ -334,7 +331,7 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Grant AppContainer access to Windows NUL device for witness sandbox tests
+      - name: Grant AppContainer access to NUL device and read-only toolchains
         if: needs.workflow-security.outputs.code_changed == 'true'
         shell: pwsh
         run: |
@@ -439,6 +436,39 @@ jobs:
           '@
           Add-Type -TypeDefinition $code
           Write-Host "Windows NUL device AppContainer ACL: $([KetNulDeviceAcl]::EnsureAllAppPackagesReadWrite())"
+
+          $roDirs = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+          $candidates = [System.Collections.Generic.List[string]]::new()
+          foreach ($d in @(
+            $env:RUSTUP_HOME,
+            (Join-Path $env:USERPROFILE ".rustup"),
+            (Split-Path (Get-Command python).Source),
+            (Split-Path (Get-Command node).Source),
+            (Split-Path (Get-Command tsc.cmd).Source)
+          )) {
+            if ($d) { $candidates.Add($d) }
+          }
+          foreach ($cargoHome in @($env:CARGO_HOME, (Join-Path $env:USERPROFILE ".cargo"))) {
+            if ($cargoHome -and (Test-Path $cargoHome)) {
+              $regDir = Join-Path $cargoHome "registry"
+              if (-not (Test-Path $regDir)) { New-Item -ItemType Directory -Path $regDir -Force | Out-Null }
+              foreach ($sub in @("bin", "registry", "git")) {
+                $candidates.Add((Join-Path $cargoHome $sub))
+              }
+            }
+          }
+          foreach ($candidate in $candidates) {
+            if ($candidate -and (Test-Path $candidate)) {
+              $null = $roDirs.Add((Resolve-Path $candidate).Path)
+            }
+          }
+          $procs = foreach ($dir in $roDirs) {
+            Write-Host "Pre-granting S-1-15-2-1 RX on read-only toolchain: $dir"
+            Start-Process -FilePath "$env:SystemRoot\System32\icacls.exe" `
+              -ArgumentList @("`"$dir`"", "/grant", "*S-1-15-2-1:(OI)(CI)(RX)", "/Q", "/C") `
+              -NoNewWindow -PassThru
+          }
+          foreach ($p in $procs) { $p.WaitForExit() }
 
       - name: Run Clippy across workspace
         if: needs.workflow-security.outputs.code_changed == 'true'
