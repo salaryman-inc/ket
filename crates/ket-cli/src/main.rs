@@ -7,6 +7,7 @@ mod daily;
 mod lens;
 mod maintenance;
 mod migration;
+mod onboarding;
 mod provenance;
 mod release;
 mod remotes;
@@ -170,6 +171,14 @@ enum Commands {
     Watch(Box<watch::Watch>),
     /// Spawn, inspect, and close self-contained agent lens workspaces
     Lens(Box<lens::LensCommand>),
+    /// Sign in with an OIDC device code or workload token
+    Login(Box<onboarding::Login>),
+    /// Display the current login and certificate scope
+    Whoami { server: Option<String> },
+    /// Remove cached session credentials
+    Logout { server: String },
+    /// Verify and project an existing Ket repository
+    Clone(Box<onboarding::CloneArgs>),
     /// Initialize durable .ket/ workspace config & local ML-DSA-87 signing keypair
     Init {
         #[arg(default_value = ".")]
@@ -427,6 +436,10 @@ fn run(cli: Cli) -> Result<(), String> {
             }
             return Ok(());
         }
+        Commands::Login(args) => return args.run(),
+        Commands::Clone(args) => return args.run(),
+        Commands::Whoami { server } => return onboarding::whoami(server),
+        Commands::Logout { server } => return onboarding::logout(&server),
         Commands::Init {
             src_dir,
             store,
@@ -686,7 +699,6 @@ fn run(cli: Cli) -> Result<(), String> {
             };
 
             if let Some(remote_target) = effective_remote {
-                let auth = auth.resolve()?;
                 let (resolved_src, resolved_store, resolved_lens) = if effective_src.is_none() {
                     if let Some(lens) = daily::discover_lens_cwd()? {
                         let st = store.or(lens.manifest.store_root);
@@ -710,6 +722,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 bridge::load_trusted_keys_and_cas(&mut ws, &trusted_keys, &trusted_cas)?;
                 let remote_target = ws.remotes.get(&remote_target)
                     .map_or(remote_target, |configured| configured.url.clone());
+                let auth = auth.resolve_for(&remote_target)?;
                 let stats = ket_daemon::remote::sync_target(
                     &mut ws,
                     &remote_target,

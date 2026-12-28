@@ -84,6 +84,37 @@ cargo build --release --locked -p ket-cli
 
 The example pins port 4173. By default, `ket daemon start` detaches and chooses an available loopback port. Use `--foreground` to stay in the terminal and stop with Ctrl+C. Use `--store <root>` for a separate store.
 
+### Join an existing Ket repository
+
+Ask the repository administrator for its URL, OIDC issuer and public device client ID. The provider must support device authorization through OpenID Connect discovery. Its audience must match the provider configured on `ket-server`. The CA must allow lens landing and remote sync for the repository.
+
+```sh
+ket login https://ket.example.com --repo acme/app \
+  --issuer https://id.example.com --client-id ket-cli
+ket whoami
+ket clone https://ket.example.com/v1/repos/acme/app
+cd app
+ket status
+# Edit a file
+ket diff
+ket land
+ket sync
+```
+
+Visit the verification URI printed by Ket and enter the user code. The CA requires a repository scope. You can also pass the full repository URL to `login` or set `KET_REPO=acme/app`. Use `KET_OIDC_ISSUER` and `KET_OIDC_CLIENT_ID` for repeat device logins. For CI, pass `--token-file /run/secrets/oidc.jwt` or set `KET_OIDC_TOKEN` to a fresh ID token. File and environment sources take precedence over device login. The default certificate lifetime is 900 seconds. Set `--ttl-secs` to fit your organization’s policy.
+
+Ket pins the server CA and verifies the certificate, key binding, repository scope and signed revocation list. One repository session per server origin lives under `~/.ket/identities/` (or absolute `KET_HOME`). The per-host directory includes an origin digest to separate schemes and ports. Only the public signing key goes to the CA. The ML-DSA-87 key, bound ML-KEM-1024 key and session files use mode 0600 or a current-user ACL. The workspace signer also lives in the external managed key store. Ket keeps a provider refresh token when available, or a reference to the workload token source. It never saves the ID token. Keep token files outside the workspace.
+
+`ket whoami [SERVER]` prints the actor, server, scope and Unix expiry time. Sync, push, pull, daemon reconnects and the local `ket agent-proxy` use matching login credentials. The proxy signs as your login actor. Use explicit delegated `--key` and `--cert` for a less privileged agent. Renewals need a provider refresh token or a fresh workload token. Run login again if your provider does not return refresh tokens. `ket logout https://ket.example.com` removes the cached session and retains the identity and CA pin. Stop running proxies and the daemon to end existing connections. Logout does not revoke issued certificates.
+
+For a shared filesystem remote, supply independently verified public keys for unfamiliar signers. Repeat `--trusted-key` or `--trusted-ca` as needed, including for hosted histories with authors outside the login CA. A filesystem clone can recognize matching local signing keys automatically.
+
+```sh
+ket clone /srv/ket/app my-app --actor alex --trusted-key /secure/alice-public.json
+```
+
+Clone verifies the signed inventory and history, records `origin`, and projects the default landing track into a new or empty directory. If it reports a required plugin, install the reviewed plugin locally and retry with `--plugin-pin FILE` for each pin. Each JSON file contains `id`, `extensions`, a local `entryPath` and `expectedSha512`. Only IDs and digests travel in the signed inventory. The remote cannot choose an executable path.
+
 ### Manage the workspace daemon and origin
 
 In an initialized workspace, `ket land`, `ket sync`, `ket watch`, `ket lens spawn`, `ket lsp` and `ket agent-proxy` discover or start one daemon per store. From the workspace or a bound lens, use these commands.
@@ -109,7 +140,7 @@ ket remote set-url origin https://ket.example.com/v1/repos/acme/renamed
 ket remote remove backup
 ```
 
-Remote URLs live in the authenticated `.ket/config.json` under `remotes.origin.url` or the chosen name. Filesystem paths become absolute. Use HTTPS or loopback HTTP and keep credentials out of URLs. Supply `KET_REMOTE_TOKEN` or `KET_REMOTE_CERT` and `KET_REMOTE_KEY` (optionally `KET_REMOTE_CERT_CHAIN`) through the environment. Restart the daemon after changing origin or its credentials.
+Remote URLs live in the authenticated `.ket/config.json` under `remotes.origin.url` or the chosen name. Filesystem paths become absolute. Use HTTPS or loopback HTTP and keep credentials out of URLs. To override the login, supply `KET_REMOTE_TOKEN` or `KET_REMOTE_CERT` and `KET_REMOTE_KEY` (optionally `KET_REMOTE_CERT_CHAIN`) through the environment. Restart the daemon after changing origin or its credentials.
 
 With a hosted origin, the daemon subscribes to the repository’s `/events` stream at startup. Use `ket daemon start --offline` to skip the subscription. The daemon publishes `upstream.frontier` notifications on local `/events` and exposes the latest notice in `/api/snapshot`. Notifications leave files and lens bases untouched. Run `ket sync` to pull, reconcile and push to origin, preserving local edits. With no origin, bare `ket sync` updates only the local lens. `ket sync --local` and explicit source/lens paths retain that local behavior. An explicit remote URL or `--remote` overrides origin.
 

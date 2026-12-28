@@ -34,6 +34,13 @@ pub(super) struct RemoteAuthArgs {
 }
 
 impl RemoteAuthArgs {
+    pub(super) fn resolve_for(self, url: &str) -> Result<Option<remote::RemoteAuth>, String> {
+        match self.resolve()? {
+            Some(auth) => Ok(Some(auth)),
+            None => crate::onboarding::auth(url),
+        }
+    }
+
     pub(super) fn resolve(self) -> Result<Option<remote::RemoteAuth>, String> {
         let bearer_token = self
             .token
@@ -224,7 +231,7 @@ pub(super) fn run(command: Commands) -> Result<(), String> {
             remote,
             auth,
         } => {
-            let auth = auth.resolve()?;
+            let auth = auth.resolve_for(&remote)?;
             let stats = remote::push_target(&workspace.open()?, &remote, auth.as_ref())?;
             println!(
                 "{}",
@@ -238,7 +245,7 @@ pub(super) fn run(command: Commands) -> Result<(), String> {
             trusted_keys,
             trusted_cas,
         } => {
-            let auth = auth.resolve()?;
+            let auth = auth.resolve_for(&remote)?;
             let mut ws = workspace.open()?;
             load_trusted_keys_and_cas(&mut ws, &trusted_keys, &trusted_cas)?;
             let stats = remote::pull_target(&mut ws, &remote, auth.as_ref())?;

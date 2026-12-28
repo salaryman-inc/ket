@@ -8,7 +8,7 @@ use std::time::Duration;
 pub(super) fn subscribe(
     hub: Weak<EventHub>,
     url: String,
-    auth: Option<RemoteAuth>,
+    auth: impl Fn(&str) -> Result<Option<RemoteAuth>, String> + Send + 'static,
 ) -> Result<(), String> {
     validate_remote_http_url(&url, false)?;
     std::thread::Builder::new()
@@ -27,7 +27,9 @@ pub(super) fn subscribe(
             let mut delay = 1;
             while hub.strong_count() > 0 {
                 let before = cursor;
-                if listen(&hub, &agent, &endpoint, auth.as_ref(), &mut cursor).is_err() {
+                if auth(&url).map_err(|_| ()).and_then(|credentials| {
+                    listen(&hub, &agent, &endpoint, credentials.as_ref(), &mut cursor)
+                }).is_err() {
                     eprintln!("Origin event stream unavailable, retrying");
                 }
                 std::thread::sleep(Duration::from_secs(delay));

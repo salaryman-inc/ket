@@ -144,6 +144,7 @@ fn build_push_request(
         excision_records: vec![],
         tracks: None,
         track_heads: BTreeMap::new(),
+        required_plugins: BTreeMap::new(),
     };
     let inv_bytes = serde_json::to_vec(&inventory).unwrap();
     let manifest = sha384_hex(&inv_bytes);

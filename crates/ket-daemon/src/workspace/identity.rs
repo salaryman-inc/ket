@@ -18,6 +18,7 @@ pub enum InitKeyMode {
     #[default]
     Default,
     NewIdentity,
+    Login(Box<ActorKeyPair>),
     RecoverKey(PathBuf),
 }
 
@@ -378,6 +379,26 @@ pub(super) fn init_signer(
             )?;
             let _ = ensure_trust_anchor_key_in_bucket(&bucket)?;
             Ok((path, Some(bucket_id), key))
+        }
+        InitKeyMode::Login(key) => {
+            verify_private_key(key)?;
+            let bucket_id = public_key_bucket_id(key);
+            let bucket = bucket_dir(&dir, &canonical_root, &bucket_id, true)?;
+            let path = bucket.join(SIGNER_KEY_FILE);
+            if path.try_exists().map_err(|e| e.to_string())? {
+                if path.is_symlink() {
+                    return Err("Unsafe managed signing key link".into());
+                }
+                let existing: ActorKeyPair = ket_crypto::schema::read(&path)?;
+                verify_private_key(&existing)?;
+                if existing.actor_id != key.actor_id || existing.public_key_b64 != key.public_key_b64 {
+                    return Err("Managed signing key mismatch".into());
+                }
+            } else {
+                write_private(&path, ket_crypto::schema::encode(key.as_ref())?.as_bytes(), false)?;
+            }
+            let _ = ensure_trust_anchor_key_in_bucket(&bucket)?;
+            Ok((path, Some(bucket_id), *key.clone()))
         }
         InitKeyMode::NewIdentity => {
             let actor = actor_id.unwrap_or("operator-local");
