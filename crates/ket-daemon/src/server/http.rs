@@ -11,7 +11,7 @@ use axum::response::{
 };
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use futures_util::{stream, StreamExt};
+use futures_util::stream;
 use ket_core::{
     extract_since_query_param, parse_sse_cursor, CausalPatch, DEFAULT_EVENT_REPLAY_CAPACITY,
 };
@@ -37,6 +37,32 @@ impl Drop for RequestGuard {
         let mut activity = self.0.lock().unwrap();
         activity.active -= 1;
         activity.last = Instant::now();
+    }
+}
+
+/// Retain activity until the response is dropped, preserving HTTP framing and trailers.
+struct ActiveBody {
+    inner: axum::body::Body,
+    _guard: RequestGuard,
+}
+
+impl http_body::Body for ActiveBody {
+    type Data = axum::body::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
     }
 }
 
@@ -109,12 +135,10 @@ async fn authorize(State(access): State<Arc<Access>>, req: Request, next: Next) 
     access.activity.lock().unwrap().active += 1;
     let guard = RequestGuard(access.activity.clone());
     let response = next.run(req).await;
-    let mut response = response.map(|body| {
-        axum::body::Body::from_stream(body.into_data_stream().map(move |chunk| {
-            let _keep_alive = &guard;
-            chunk
-        }))
-    });
+    let mut response = response.map(|inner| axum::body::Body::new(ActiveBody {
+        inner,
+        _guard: guard,
+    }));
     let res_headers = response.headers_mut();
     res_headers
         .entry(header::X_CONTENT_TYPE_OPTIONS)

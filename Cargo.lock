@@ -1299,6 +1299,7 @@ dependencies = [
  "futures-util",
  "hex",
  "hmac 0.12.1",
+ "http-body",
  "ket-core",
  "ket-crypto",
  "ket-lang",
