@@ -401,13 +401,14 @@ impl KetWorkspaceServer {
             return Err("Cannot project private changes cleanly".into());
         }
         let graph = applied.graph.with_store_root(&self.store_root);
-        let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
-        {
+        let created = {
             use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder.create(dir).map_err(|e| e.to_string())?;
+            std::fs::DirBuilder::new().mode(0o700).create(dir)
+        };
+        #[cfg(not(unix))]
+        let created = std::fs::create_dir(dir);
+        created.map_err(|e| e.to_string())?;
         let destination = dir.canonicalize().map_err(|e| e.to_string())?;
         for root in [&self.source_dir, &self.store_root] {
             if destination.starts_with(root.canonicalize().map_err(|e| e.to_string())?) {
