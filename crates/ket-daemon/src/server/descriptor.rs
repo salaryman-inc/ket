@@ -1,4 +1,4 @@
-use crate::workspace::LensPatchOutcome;
+use crate::workspace::{LensCheckEditReport, LensCheckEditRequest, LensPatchOutcome};
 use ket_core::CausalPatch;
 use ket_crypto::persistence::write_private;
 use ket_crypto::ShortLivedCert;
@@ -97,9 +97,13 @@ impl DaemonClient {
     pub fn discover(root: &Path) -> Result<Option<Self>, String> {
         let dir = root.join(".ket");
         if !dir
-            .join("daemon.lock")
+            .join("daemon.json")
             .try_exists()
             .map_err(|e| e.to_string())?
+            || !dir
+                .join("daemon.lock")
+                .try_exists()
+                .map_err(|e| e.to_string())?
         {
             return Ok(None);
         }
@@ -153,6 +157,25 @@ impl DaemonClient {
         } else {
             self.post("/api/lens/land", patch)
         }
+    }
+
+    fn fast_http_agent() -> ureq::Agent {
+        ureq::Agent::config_builder()
+            .proxy(None)
+            .max_redirects(0)
+            .timeout_global(Some(Duration::from_secs(5)))
+            .build()
+            .into()
+    }
+
+    /// Run a fast, lock-free single-file check-edit query against the daemon's in-memory snapshot.
+    pub fn check_edit(&self, req: &LensCheckEditRequest) -> Result<LensCheckEditReport, String> {
+        Self::fast_http_agent()
+            .post(format!("{}/api/lens/check-edit", self.0.addr))
+            .header("Authorization", format!("Bearer {}", self.0.token))
+            .send_json(req)
+            .and_then(|mut r| r.body_mut().read_json::<Result<LensCheckEditReport, String>>())
+            .map_err(|e| format!("Daemon request failed (/api/lens/check-edit): {e}"))?
     }
 
     /// Refresh the daemon and return the committed revision for local projection.

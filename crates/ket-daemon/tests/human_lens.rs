@@ -1,7 +1,9 @@
 use ket_core::{GraphOp, NodeKind};
 use ket_daemon::{
-    dry_check_human_lens, human_lens_status, init_ket_workspace_in, land_human_lens,
-    land_human_lens_detailed, open_human_lens, sync_human_lens, KetWorkspaceServer, LensLandStatus,
+    check_lens_edit_offline, dry_check_human_lens, human_lens_status, init_ket_workspace_in,
+    land_human_lens, land_human_lens_detailed, load_lens_conflicts_sidecar, open_human_lens,
+    refresh_lens_conflicts_sidecar, sync_human_lens, update_lens_conflicts_sidecar,
+    ConcurrentChangeKind, KetWorkspaceServer, LensCheckEditRequest, LensLandStatus,
     LocalLensManifest, McpProfile,
 };
 use ket_lang::verify_ts_syntax_and_witnesses;
@@ -811,4 +813,87 @@ fn manifest_bindings_preserve_across_sync_and_fail_closed_on_in_repo_key_file() 
     let removed = unregister_lens(&ws.store_root, lens_a.path()).unwrap();
     assert!(removed.is_some());
     assert!(load_lens_registry(&ws.store_root).unwrap().lenses.is_empty());
+}
+
+#[test]
+fn check_edit_detects_ts_rename_move_delete_and_contract_drift_with_sidecar() {
+    let (_root, mut ws, lens_a) = setup(&[(
+        "entry.ts",
+        "import { a } from './m';\nexport function callA(): number { return a(); }\n",
+    )]);
+    let lens_b = open(&ws);
+
+    fs::write(
+        lens_a.path().join("m.ts"),
+        "export function a(scale: number): number { return 1 * scale; }\n\nexport function b() { return 2; }\n",
+    )
+    .unwrap();
+    assert_eq!(land(&mut ws, &lens_a), ["m.ts"]);
+
+    fs::write(
+        lens_b.path().join("entry.ts"),
+        "import { a } from './m';\nexport function callA(): number { return a() + 5; }\n",
+    )
+    .unwrap();
+    let req_entry = LensCheckEditRequest::from_lens_file(
+        lens_b.path(),
+        &manifest(&lens_b),
+        "entry.ts",
+    )
+    .unwrap();
+    let drift_report = check_lens_edit_offline(&ws.store_root, &req_entry).unwrap();
+    assert!(!drift_report.clean);
+    assert_eq!(drift_report.contract_drifts.len(), 1);
+    assert_eq!(drift_report.contract_drifts[0].callee_node_id, "fn_m_a");
+    assert!(drift_report.contract_drifts[0]
+        .referenced_by
+        .iter()
+        .any(|c| c == "entry::callA"));
+    update_lens_conflicts_sidecar(lens_b.path(), &drift_report).unwrap();
+    let sidecar = load_lens_conflicts_sidecar(lens_b.path())
+        .unwrap()
+        .unwrap();
+    assert!(sidecar.files.contains_key("entry.ts"));
+
+    fs::write(
+        lens_a.path().join("m.ts"),
+        "export function a(scale: number): number { return 1 * scale; }\n",
+    )
+    .unwrap();
+    fs::write(
+        lens_a.path().join("moved.ts"),
+        "export function b() { return 2; }\n",
+    )
+    .unwrap();
+    assert_eq!(land(&mut ws, &lens_a), ["m.ts", "moved.ts"]);
+
+    fs::write(
+        lens_b.path().join("m.ts"),
+        "export function a() { return 99; }\n\nexport function b() { return 200; }\n",
+    )
+    .unwrap();
+    let req_m =
+        LensCheckEditRequest::from_lens_file(lens_b.path(), &manifest(&lens_b), "m.ts").unwrap();
+    let overlap_report = check_lens_edit_offline(&ws.store_root, &req_m).unwrap();
+    assert!(!overlap_report.clean);
+    assert!(overlap_report
+        .concurrent_modifications
+        .iter()
+        .any(|w| w.node_id == "fn_m_a" && w.change_kind == ConcurrentChangeKind::ContractChanged));
+    assert!(overlap_report
+        .concurrent_modifications
+        .iter()
+        .any(|w| w.node_id == "fn_m_b" && w.change_kind == ConcurrentChangeKind::Moved));
+
+    let refreshed = refresh_lens_conflicts_sidecar(&ws, lens_b.path()).unwrap();
+    assert!(refreshed.files.contains_key("m.ts"));
+    assert!(refreshed.files.contains_key("entry.ts"));
+
+    fs::remove_file(lens_a.path().join("moved.ts")).unwrap();
+    assert_eq!(land(&mut ws, &lens_a), ["moved.ts"]);
+    let deleted_report = check_lens_edit_offline(&ws.store_root, &req_m).unwrap();
+    assert!(deleted_report
+        .concurrent_modifications
+        .iter()
+        .any(|w| w.node_id == "fn_m_b" && w.change_kind == ConcurrentChangeKind::Deleted));
 }
