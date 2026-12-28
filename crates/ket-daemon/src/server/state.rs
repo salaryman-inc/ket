@@ -171,6 +171,7 @@ impl EventHub {
 /// A structurally shared graph and its matching metadata, published as one unit.
 /// Reads never acquire the solver's workspace mutex or the cross-process file lock.
 pub(super) struct Snapshot {
+    proposal_feedback_count: usize,
     pub(super) status: Value,
     pub(super) tracks: Value,
     pub(super) frontier: String,
@@ -500,6 +501,7 @@ impl Snapshot {
         let store_root = ws.store_root.clone();
         let fingerprint = WorkspaceDirFingerprint::capture(&store_root);
         Ok(Self {
+            proposal_feedback_count: ws.proposal_feedback_count(),
             status,
             tracks,
             frontier,
@@ -634,6 +636,7 @@ impl Snapshot {
                 for ev in &curr_events[prev_len..] {
                     let name = match ev["kind"].as_str() {
                         Some("created") => event_types::PROPOSAL_CREATED,
+                        Some("revised") => "proposal.revised",
                         Some("refreshed") => event_types::PROPOSAL_REFRESHED,
                         Some("approved") => event_types::PROPOSAL_APPROVED,
                         Some("integrated") => event_types::PROPOSAL_INTEGRATED,
@@ -647,7 +650,8 @@ impl Snapshot {
         }
         if !emitted_proposal_event
             && self.frontier == previous.frontier
-            && self.tracks != previous.tracks
+            && (self.tracks != previous.tracks
+                || self.proposal_feedback_count != previous.proposal_feedback_count)
         {
             events.publish(
                 event_types::PROPOSAL_UPDATED,
@@ -1195,6 +1199,15 @@ impl Dispatcher {
                 }));
             }
             return Ok(first);
+        }
+        if name == "ket_proposal_verify" && req["params"]["arguments"]["prepareOnly"] != true {
+            let args = req["params"]["arguments"].clone();
+            let job = self.query(move |ws| Ok(ws.proposal_worker(args))).await?;
+            let result = tokio::task::spawn_blocking(job)
+                .await
+                .map_err(|e| format!("Proposal verification worker failed: {e}"))?;
+            self.poll_external_refresh().await?;
+            return Ok(handle_json_rpc(&req, &self.tools, |_, _| result.clone()));
         }
         if name == "ket_diff" {
             if let Err(err) = check_tool_profile(self.profile, name) {

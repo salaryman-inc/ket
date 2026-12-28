@@ -573,6 +573,7 @@ mod tests {
             quarantined_patches: vec![],
             superpositions: vec![],
             conflicts: vec![],
+            proposal_journal: BTreeMap::new(),
             consumed_action_nonces: vec![],
             excision_records: vec![],
             remote_sync_anchors: BTreeMap::new(),

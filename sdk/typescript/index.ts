@@ -26,6 +26,26 @@ export interface AgentOptions {
   onConnectionStateChange?: (event: ConnectionStateEvent) => void;
 }
 
+export interface ProposalEvent {
+  eventId: string;
+  seq: number;
+  type: string;
+  timestampUnixSecs: number;
+  payload: { revision: number; slug: string; targetFrontier: string; [key: string]: unknown };
+}
+
+export type ProposalResult = { ok: false; reason: string } | {
+  ok: true;
+  currentRevision: number;
+  outcome: "open" | "integrated" | "withdrawn" | "rejected";
+  state: string;
+  outstandingGates: string[];
+  revisions: Array<{ revision: number; patchIds: string[]; authors: string[]; baseTrack: string; baseFrontier: string; goalId?: string | null }>;
+  events: ProposalEvent[];
+  cursor: number;
+  hasMore: boolean;
+};
+
 type Pending = { resolve: (value: any) => void; reject: (error: Error) => void };
 
 /** Keep one stdio proxy per agent so independent swarms never share a key or session. */
@@ -113,17 +133,24 @@ export async function connectAgent(options: AgentOptions) {
     close();
     throw error;
   }
+  async function call(name: string, args: object = {}): Promise<Record<string, unknown>> {
+    const result = await request("tools/call", { name, arguments: args });
+    return JSON.parse(result.content[0].text);
+  }
   return {
     request,
+    inspectProposal(slug: string, after = 0, diffRevision?: number) {
+      return call("ket_proposal_inspect", { slug, after, diffRevision }) as Promise<ProposalResult>;
+    },
+    reviseProposal(slug: string, expectedRevision: number, selection: { patchIds?: string[]; goalId?: string; baseTrack?: string }) {
+      return call("ket_proposal_revise", { ...selection, slug, expectedRevision }) as Promise<ProposalResult>;
+    },
     /** Current MCP event stream connection state. */
     get connectionState(): ConnectionState {
       return connectionState;
     },
     /** Tool rejections are returned as Ket results with ok=false. */
-    async call(name: string, args: object = {}): Promise<Record<string, unknown>> {
-      const result = await request("tools/call", { name, arguments: args });
-      return JSON.parse(result.content[0].text);
-    },
+    call,
     close: () => close(),
   };
 }

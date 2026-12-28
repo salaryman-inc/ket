@@ -265,6 +265,28 @@ impl AgentClient {
         self.signer.terminal_renewal_error()
     }
 
+    /// Replay signed proposal feedback after the last processed sequence.
+    pub fn inspect_proposal(&mut self, slug: &str, after: u64) -> Result<Value, String> {
+        let response = self.request(
+            serde_json::json!({"jsonrpc":"2.0","id":"proposal.inspect","method":"tools/call",
+            "params":{"name":"ket_proposal_inspect","arguments":{"slug":slug,"after":after}}}),
+        )?;
+        super::tool_result(&response)
+    }
+
+    pub fn revise_proposal(
+        &mut self,
+        slug: &str,
+        expected_revision: u64,
+        patch_ids: &[String],
+        goal_id: Option<&str>,
+        base_track: Option<&str>,
+    ) -> Result<Value, String> {
+        let response = self.request(serde_json::json!({"jsonrpc":"2.0","id":"proposal.revise","method":"tools/call",
+            "params":{"name":"ket_proposal_revise","arguments":{"slug":slug,"expectedRevision":expected_revision,"patchIds":patch_ids,"goalId":goal_id,"baseTrack":base_track}}}))?;
+        super::tool_result(&response)
+    }
+
     /// Send JSON-RPC requests starting with initialize. Notifications return JSON null.
     pub fn request(&mut self, request: Value) -> Result<Value, String> {
         let method = request["method"].as_str().unwrap_or_default().to_owned();

@@ -247,6 +247,9 @@ pub(crate) fn compute_state_trust_anchor_mac(
         "quarantinedPatches": &state.quarantined_patches,
         "consumedActionNonces": &state.consumed_action_nonces,
     });
+    if !state.proposal_journal.is_empty() {
+        canonical["proposalJournal"] = serde_json::json!(&state.proposal_journal);
+    }
     if state.superpositions.iter().any(|s| s.resolution.is_some()) {
         canonical["superpositions"] = serde_json::json!(&state.superpositions);
     }

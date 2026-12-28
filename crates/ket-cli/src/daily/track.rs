@@ -129,14 +129,64 @@ pub(crate) struct Integrate {
     cert_file: Option<PathBuf>,
 }
 
+#[derive(Args)]
+pub(crate) struct RevisionArgs {
+    slug: String,
+    #[arg(long)]
+    expected_revision: u64,
+    #[arg(long)]
+    key_file: Option<PathBuf>,
+    #[arg(long)]
+    cert_file: Option<PathBuf>,
+}
+
+#[derive(Args)]
+pub(crate) struct ReviseArgs {
+    #[command(flatten)]
+    target: RevisionArgs,
+    #[arg(long)]
+    base: Option<String>,
+    #[arg(long)]
+    goal: Option<String>,
+    patches: Vec<String>,
+}
+
+#[derive(Args)]
+pub(crate) struct ReviewArgs {
+    #[command(flatten)]
+    target: RevisionArgs,
+    #[arg(long)]
+    instructions: String,
+}
+
+#[derive(Args)]
+pub(crate) struct InspectArgs {
+    slug: String,
+    #[arg(long, default_value_t = 0)]
+    after: u64,
+    #[arg(long)]
+    diff_revision: Option<u64>,
+}
+
 #[derive(Subcommand)]
 pub(crate) enum Proposal {
+    /// Inspect history and replay feedback after an exclusive cursor
+    Inspect(Box<InspectArgs>),
+    /// Submit a replacement selection of landed patches
+    Revise(Box<ReviseArgs>),
+    /// Run verification on the specified revision
+    Verify(Box<RevisionArgs>),
+    RequestChanges(Box<ReviewArgs>),
+    Reject(Box<ReviewArgs>),
+    Withdraw(Box<RevisionArgs>),
     /// Create a proposal from landed patch IDs
     Create {
         slug: String,
         /// Base track (defaults to tracks.defaultProposalBase in .ket/config.json)
         #[arg(long)]
         base: Option<String>,
+        #[arg(long)]
+        goal: Option<String>,
         patches: Vec<String>,
     },
     /// Algebraically combine two or more proposals onto a shared base track
@@ -150,6 +200,8 @@ pub(crate) enum Proposal {
     /// Sign approval with an authorized principal's signing key
     Approve {
         slug: String,
+        #[arg(long)]
+        expected_revision: Option<u64>,
         /// Target track being approved (defaults to proposal baseTrack)
         #[arg(long)]
         target_track: Option<String>,
@@ -323,8 +375,53 @@ fn show(ws: &mut KetWorkspaceServer, name: &str, as_json: bool) -> Result<(), St
     Ok(())
 }
 
+fn revision_action(
+    ws: &mut KetWorkspaceServer,
+    name: &str,
+    target: RevisionArgs,
+    mut args: Value,
+) -> Result<Option<Value>, String> {
+    let (key, cert) = load_key_and_cert(ws, target.key_file, target.cert_file)?;
+    args["slug"] = json!(target.slug);
+    args["expectedRevision"] = json!(target.expected_revision);
+    args["actorId"] = json!(key.actor_id);
+    call_signed_tool(ws, name, args, &key, cert.as_ref()).map(Some)
+}
+
 fn proposal(ws: &mut KetWorkspaceServer, action: Proposal) -> Result<Option<Value>, String> {
     match action {
+        Proposal::Inspect(args) => {
+            let key = signer(ws)?;
+            call_signed_tool(ws, "ket_proposal_inspect", json!({"slug":args.slug,"actorId":key.actor_id,"after":args.after,"diffRevision":args.diff_revision}), &key, None).map(Some)
+        }
+        Proposal::Revise(args) => {
+            let ReviseArgs {
+                target,
+                base,
+                goal,
+                patches,
+            } = *args;
+            revision_action(
+                ws,
+                "ket_proposal_revise",
+                target,
+                json!({"goalId":goal,"baseTrack":base,"patchIds":patches}),
+            )
+        }
+        Proposal::Verify(args) => revision_action(ws, "ket_proposal_verify", *args, json!({})),
+        Proposal::Withdraw(args) => revision_action(ws, "ket_proposal_withdraw", *args, json!({})),
+        Proposal::Reject(args) => revision_action(
+            ws,
+            "ket_proposal_review",
+            args.target,
+            json!({"decision":"reject","instructions":args.instructions}),
+        ),
+        Proposal::RequestChanges(args) => revision_action(
+            ws,
+            "ket_proposal_review",
+            args.target,
+            json!({"decision":"request_changes","instructions":args.instructions}),
+        ),
         Proposal::List => {
             if ws.tracks.proposals.is_empty() {
                 println!("No active proposals.");
@@ -336,6 +433,7 @@ fn proposal(ws: &mut KetWorkspaceServer, action: Proposal) -> Result<Option<Valu
         Proposal::Create {
             slug,
             base,
+            goal,
             patches,
         } => {
             if ws.tracks.proposals.contains_key(&slug) {
@@ -354,7 +452,7 @@ fn proposal(ws: &mut KetWorkspaceServer, action: Proposal) -> Result<Option<Valu
                 ws,
                 "ket_proposal_create",
                 json!({
-                    "slug": slug, "actorId": key.actor_id, "baseTrack": base_track, "patchIds": patches,
+                    "slug": slug, "actorId": key.actor_id, "baseTrack": base_track, "patchIds": patches, "goalId":goal,
                 }),
                 &key,
                 None,
@@ -384,6 +482,7 @@ fn proposal(ws: &mut KetWorkspaceServer, action: Proposal) -> Result<Option<Valu
         Proposal::Approve {
             slug,
             target_track,
+            expected_revision,
             key_file,
             cert_file,
         } => {
@@ -391,6 +490,7 @@ fn proposal(ws: &mut KetWorkspaceServer, action: Proposal) -> Result<Option<Valu
             let mut args = json!({
                 "slug": slug,
                 "approverId": key.actor_id,
+                "expectedRevision":expected_revision,
             });
             if let Some(track) = target_track {
                 args["targetTrack"] = json!(track);
@@ -577,7 +677,11 @@ pub(super) fn run(ws: &mut KetWorkspaceServer, action: Action) -> Result<(), Str
             .unwrap_or("Track update rejected")
             .into());
     }
-    list(ws);
+    if result.get("currentRevision").is_some() {
+        println!("{result}");
+    } else {
+        list(ws);
+    }
     Ok(())
 }
 

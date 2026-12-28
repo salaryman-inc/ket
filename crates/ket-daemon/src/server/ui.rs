@@ -364,6 +364,7 @@ fn prepare_proposal_approve(
     let mut tool_args = json!({
         "slug": slug,
         "approverId": approver,
+        "expectedRevision": body["expectedRevision"],
         "prepareOnly": true,
     });
     if let Some(target_track) = non_empty_str(body, "targetTrack") {
@@ -627,6 +628,7 @@ fn submit_proposal_approve(
     let mut tool_args = json!({
         "slug": slug,
         "approverId": approver,
+        "expectedRevision": body["expectedRevision"],
         "approverSignature": sig,
         "nonce": body["nonce"],
         "timestamp": body["timestamp"],

@@ -1524,3 +1524,147 @@ fn diff_withholds_opaque_and_over_budget_content() {
         assert!(!output.contains("sensitive"));
     }
 }
+
+#[test]
+fn proposal_revision_lifecycle_runs_destination_probes_and_replays_after_restart() {
+    let tmp = workspace();
+    let root = tmp.path();
+    for (file, body) in [
+        ("nested/a.py", "def price():\n    return 10\n"),
+        ("b.py", "def tax():\n    return 20\n"),
+        ("discount.py", "def discount():\n    return 15\n"),
+    ] {
+        fs::write(root.join(file), body).unwrap();
+        ket(root, &["land"]);
+    }
+    let mut ws = server(root);
+    let reviewer = ket_crypto::ActorKeyPair::generate("reviewer").unwrap();
+    ws.register_public_key_agent(
+        "reviewer",
+        &reviewer.public_key_b64,
+        ket_crypto::CapabilityPolicy::operator_full(),
+    );
+    let key = key_home(root).join("reviewer.json");
+    fs::write(&key, serde_json::to_vec(&reviewer).unwrap()).unwrap();
+    let key = key.to_str().unwrap();
+    ws.tests
+        .behavioral_probes
+        .push(ket_lang::BehavioralProbeConfig {
+            id: "tax-policy".into(),
+            command: vec![
+                if cfg!(windows) { "python" } else { "python3" }.into(),
+                "-c".into(),
+                "from b import tax; assert tax() == 20".into(),
+            ],
+            require_on_integrate_tracks: vec!["prod".into()],
+            run_as_background_probe: false,
+            ..ket_lang::BehavioralProbeConfig::default()
+        });
+    ws.persist_all().unwrap();
+    drop(ws);
+    let run = |args: &[&str], trusted: bool| {
+        let out = Command::new(env!("CARGO_BIN_EXE_ket"))
+            .current_dir(root)
+            .env("KET_HOME", key_home(root))
+            .env_remove("KET_SIGNING_KEY")
+            .env("KET_TRUST_PROJECT_RUNNERS", if trusted { "1" } else { "0" })
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let parse = |s: String| serde_json::from_str::<serde_json::Value>(&s).unwrap();
+    run(
+        &["proposal", "create", "rates", "--base", "prod", "p_1_alice"],
+        true,
+    );
+    let verify = ["proposal", "verify", "rates", "--expected-revision", "1"];
+    let outage = parse(run(&verify, false));
+    assert_eq!(outage["state"], "infrastructure_unavailable", "{outage}");
+    assert_eq!(outage["events"][1]["payload"]["retryable"], true);
+    let failed = parse(run(&verify, true));
+    assert_eq!(failed["state"], "checks_failed", "{failed}");
+    let feedback = &failed["events"][2]["payload"];
+    assert_eq!(feedback["check"], "probe:tax-policy");
+    assert!(feedback["durationMs"].is_u64());
+    assert!(feedback["durationUs"].is_u64());
+    assert_eq!(
+        failed["outstandingGates"],
+        json!(["review", "verification"])
+    );
+    let replay = parse(run(&["proposal", "inspect", "rates", "--after", "2"], true));
+    assert_eq!(replay["events"][0], failed["events"][2]);
+    let second = parse(run(
+        &[
+            "proposal",
+            "revise",
+            "rates",
+            "--expected-revision",
+            "1",
+            "p_1_alice",
+            "p_2_alice",
+        ],
+        true,
+    ));
+    assert_eq!(second["currentRevision"], 2);
+    let edits = parse(run(
+        &[
+            "proposal",
+            "request-changes",
+            "rates",
+            "--expected-revision",
+            "2",
+            "--instructions",
+            "Include a discount of 15",
+            "--key-file",
+            key,
+        ],
+        true,
+    ));
+    assert_eq!(edits["state"], "changes_requested");
+    assert_eq!(edits["outcome"], "open");
+    run(
+        &[
+            "proposal",
+            "revise",
+            "rates",
+            "--expected-revision",
+            "2",
+            "p_1_alice",
+            "p_2_alice",
+            "p_3_alice",
+        ],
+        true,
+    );
+    run(
+        &[
+            "proposal",
+            "approve",
+            "rates",
+            "--expected-revision",
+            "3",
+            "--key-file",
+            key,
+        ],
+        true,
+    );
+    run(&["integrate", "proposal:rates", "prod"], true);
+    let history = parse(run(
+        &["proposal", "inspect", "rates", "--diff-revision", "1"],
+        true,
+    ));
+    assert_eq!(history["outcome"], "integrated");
+    assert_eq!(history["revisions"].as_array().unwrap().len(), 3);
+    assert_eq!(history["diff"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        history["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["type"] == "proposal.integrated")
+            .count(),
+        1
+    );
+    assert_eq!(server(root).tracks.tracks["prod"].frontier_index, 1);
+}

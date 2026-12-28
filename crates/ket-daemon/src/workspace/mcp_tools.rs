@@ -332,6 +332,40 @@ fn resolve_schema() -> Value {
     })
 }
 
+fn proposal_tool(action: &str, description: &str) -> Value {
+    let mut properties = json!({
+        "slug":{"type":"string","description":"Proposal slug"},
+        "actorId":{"type":"string","description":"Signing actor ID"},
+        "cert":cert_prop("Optional actor certificate"),
+        "prepareOnly":{"type":"boolean","description":"Prepare a signed RPC action"},
+        "signature":{"type":"string","description":"ML-DSA-87 signature"},
+        "nonce":{"type":"string","description":"Single-use nonce"},
+        "timestamp":{"type":"integer","description":"Signed Unix timestamp"},
+        "after":{"type":"integer","minimum":0,"description":"Exclusive per-proposal replay cursor"}
+    });
+    let mut required = vec!["slug", "actorId"];
+    if action == "inspect" {
+        properties["diffRevision"] =
+            json!({"type":"integer","description":"Include semantic changes for this revision"});
+    } else {
+        properties["expectedRevision"] = json!({"type":"integer","minimum":1,"description":"Current revision observed by the caller"});
+        required.push("expectedRevision");
+    }
+    if action == "revise" {
+        properties["patchIds"] = json!({"type":"array","items":{"type":"string"},"description":"Ordered accepted patch IDs"});
+        properties["goalId"] =
+            json!({"type":"string","description":"Select landed patches by Goal"});
+        properties["baseTrack"] = json!({"type":"string","description":"Destination Track"});
+    }
+    if action == "review" {
+        properties["decision"] = json!({"type":"string","enum":["request_changes","reject"],"description":"Review decision"});
+        properties["instructions"] =
+            json!({"type":"string","description":"Actionable instructions for the proposer"});
+        required.push("decision");
+    }
+    json!({"name":format!("ket_proposal_{action}"),"description":description,"inputSchema":{"type":"object","properties":properties,"required":required}})
+}
+
 /// Return MCP tool definitions with strict JSON Schema `inputSchema` for `profile`.
 pub(super) fn tool_definitions(profile: McpProfile) -> Vec<Value> {
     if profile == McpProfile::Agent {
@@ -570,12 +604,21 @@ pub(super) fn tool_definitions(profile: McpProfile) -> Vec<Value> {
                 "required": ["name", "actorId"]
             }
         }),
+        proposal_tool(
+            "inspect",
+            "Inspect revision history, gates and replay feedback",
+        ),
+        proposal_tool("revise", "Submit a replacement revision"),
+        proposal_tool("review", "Request changes or reject an open proposal"),
+        proposal_tool("withdraw", "Withdraw an open proposal"),
+        proposal_tool("verify", "Run required checks for the current revision"),
         json!({
             "name": "ket_proposal_create",
             "description": "Create an auto-rebasing Proposal",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "goalId": {"type":"string","description":"Select landed patches by Goal"},
                     "slug": { "type": "string", "description": "Unique URL-safe slug for the new Proposal" },
                     "actorId": { "type": "string", "description": "Creator actor ID (also accepts author)" },
                     "baseTrack": { "type": "string", "description": "Base track name (defaults to configured tracks.defaultProposalBase)" },
@@ -622,6 +665,7 @@ pub(super) fn tool_definitions(profile: McpProfile) -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "expectedRevision":{"type":"integer","description":"Required after resubmission"},
                     "slug": { "type": "string", "description": "Proposal slug to approve" },
                     "approverId": { "type": "string", "description": "Independent approver actor ID" },
                     "targetTrack": { "type": "string", "description": "Target track name (defaults to the proposal baseTrack)" },
