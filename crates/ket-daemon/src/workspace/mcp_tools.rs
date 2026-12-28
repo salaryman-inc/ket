@@ -523,6 +523,11 @@ pub(super) fn tool_definitions(profile: McpProfile) -> Vec<Value> {
             }
         }),
         json!({
+            "name":"ket_releases",
+            "description":"List signed release summaries or inspect one label without private notes or metadata",
+            "inputSchema":{"type":"object","properties":{"label":{"type":"string","description":"Exact release label to inspect"}}}
+        }),
+        json!({
             "name": "ket_tracks",
             "description": "List configured tracks, integration graph, gates, and active proposals",
             "inputSchema": {

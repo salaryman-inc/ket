@@ -610,3 +610,184 @@ fn diverged_remote_collision_escalates_on_reconciliation() {
     assert_eq!(ownership.escalation_reason.as_deref(), Some("remote_sync"));
     assert!(!ownership.can_self_resolve);
 }
+
+#[test]
+fn release_sync_retains_deleted_track_history_and_rejects_conflicts() {
+    let (dir, mut ws, key) = fixture();
+    let remote = tempdir().unwrap();
+    let copy = tempdir().unwrap();
+    edit(&mut ws, &key, "price", 14);
+    let expected = ws.repo.graph.merkle_root_hex();
+    ws.tracks
+        .create_track("stable", Some("dev"), ket_core::TrackDefinition::default())
+        .unwrap();
+    ws.tracks_config = Some(ws.tracks.to_config());
+    ws.persist_all().unwrap();
+    let path = dir.path().join("signer.json");
+    let mut lms = ket_crypto::LmsReleaseKeyPair::create_persisted(
+        &path,
+        "root",
+        ket_crypto::HssParams::compact_l2(),
+        false,
+    )
+    .unwrap();
+    let public = lms.public.clone();
+    assert!(ws
+        .create_release(
+            "bad",
+            "F0",
+            ket_daemon::releases::Details::default(),
+            None,
+            &public,
+            |_| panic!()
+        )
+        .is_err());
+    ws.pin_release_trust_root(&public, 1).unwrap();
+    edit(&mut ws, &key, "price", 19);
+    assert_ne!(expected, ws.repo.graph.merkle_root_hex());
+    let first = ws
+        .create_release(
+            "canary",
+            "track:stable",
+            ket_daemon::releases::Details::default(),
+            None,
+            &public,
+            |m| lms.sign_release_persisted(&path, m),
+        )
+        .unwrap();
+    edit(&mut ws, &key, "tax", 22);
+    ws.tracks.delete_track("stable").unwrap();
+    ws.tracks_config = Some(ws.tracks.to_config());
+    ws.persist_all().unwrap();
+    ws.create_release(
+        "past",
+        "F1",
+        ket_daemon::releases::Details::default(),
+        None,
+        &public,
+        |m| lms.sign_release_persisted(&path, m),
+    )
+    .unwrap();
+    remote::push(&ws, remote.path()).unwrap();
+    let mut target = open(copy.path());
+    target.keys.register_public_key("dev", &key.public_key_b64);
+    target
+        .policies
+        .insert("dev".into(), ket_crypto::CapabilityPolicy::operator_full());
+    target.pin_release_trust_root(&public, 1).unwrap();
+    remote::pull(&mut target, remote.path()).unwrap();
+    assert_eq!(target.releases()["canary"], first);
+    let mut tampered = first;
+    tampered.snapshot.details.notes = Some("forged".into());
+    assert!(tampered.validate("canary", &target.keys).is_err());
+    let mut conflicting = target.releases().clone();
+    conflicting.insert("canary".into(), tampered);
+    assert!(ket_daemon::releases::merge(ws.releases(), &conflicting).is_err());
+    let withdrawn = ws
+        .withdraw_release("canary", "recalled", &public, |m| {
+            lms.sign_release_persisted(&path, m)
+        })
+        .unwrap();
+    remote::sync(&mut ws, remote.path()).unwrap();
+    assert!(remote::push(&target, remote.path()).is_err());
+    remote::sync(&mut target, remote.path()).unwrap();
+    remote::pull(&mut target, remote.path()).unwrap();
+    assert_eq!(target.releases()["canary"], withdrawn);
+    let mut forged = withdrawn;
+    forged.withdrawal.as_mut().unwrap().reason = "changed".into();
+    assert!(forged.validate("canary", &target.keys).is_err());
+    drop(target);
+    drop(remote);
+    ket_daemon::run_local_gc(
+        &copy.path().join("project"),
+        &ket_daemon::GcOptions {
+            dry_run: false,
+            grace_secs: 0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut target = open(copy.path());
+    for label in ["canary", "past"] {
+        assert_eq!(
+            target
+                .release_graph(label)
+                .unwrap()
+                .unwrap()
+                .merkle_root_hex(),
+            expected
+        );
+    }
+    let summary = target
+        .call_tool("ket_releases", &serde_json::json!({"label":"canary"}))
+        .unwrap();
+    assert_eq!(summary["withdrawn"], true);
+    assert!(!summary.to_string().contains("recalled"));
+}
+
+#[test]
+fn concurrent_signed_labels_are_never_overwritten() {
+    let (dir, mut alice, key) = fixture();
+    let peer = tempdir().unwrap();
+    let root = peer.path().join("project");
+    fs::create_dir(&root).unwrap();
+    for name in ["lib.ts", "app.ts"] {
+        fs::copy(dir.path().join("project").join(name), root.join(name)).unwrap();
+    }
+    let (_, _, other) =
+        init_ket_workspace_in(&root, "bob", Some(&peer.path().join("ket-home"))).unwrap();
+    let mut bob = open(peer.path());
+    alice.keys.register_public_key("bob", &other.public_key_b64);
+    bob.keys.register_public_key("dev", &key.public_key_b64);
+    let path = dir.path().join("release.json");
+    let mut lms = ket_crypto::LmsReleaseKeyPair::create_persisted(
+        &path,
+        "root",
+        ket_crypto::HssParams::compact_l2(),
+        false,
+    )
+    .unwrap();
+    let public = lms.public.clone();
+    for ws in [&mut alice, &mut bob] {
+        ws.pin_release_trust_root(&public, 1).unwrap();
+        ws.create_release(
+            "candidate",
+            "F0",
+            ket_daemon::releases::Details::default(),
+            None,
+            &public,
+            |m| lms.sign_release_persisted(&path, m),
+        )
+        .unwrap();
+    }
+    let remote = tempdir().unwrap();
+    remote::push(&alice, remote.path()).unwrap();
+    let before = fs::read(remote.path().join("HEAD")).unwrap();
+    assert!(remote::push(&bob, remote.path())
+        .unwrap_err()
+        .contains("Conflicting immutable release"));
+    assert!(remote::pull(&mut bob, remote.path())
+        .unwrap_err()
+        .contains("Conflicting immutable release"));
+    assert_eq!(fs::read(remote.path().join("HEAD")).unwrap(), before);
+    assert_eq!(
+        open(peer.path()).releases()["candidate"].proof.issuer,
+        "bob"
+    );
+    alice
+        .update_policy("dev", |p, _| p.can_manage_policy = false)
+        .unwrap();
+    assert!(alice
+        .withdraw_release("candidate", "unauthorized", &public, |_| panic!())
+        .is_err());
+    assert!(alice
+        .create_release(
+            "forbidden",
+            "F0",
+            ket_daemon::releases::Details::default(),
+            None,
+            &public,
+            |_| panic!()
+        )
+        .is_err());
+}

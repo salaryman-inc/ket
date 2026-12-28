@@ -173,6 +173,8 @@ impl EventHub {
 pub(super) struct Snapshot {
     proposal_feedback_count: usize,
     pub(super) status: Value,
+    pub(super) releases: crate::releases::Releases,
+    pub(super) release_roots: Vec<ket_crypto::ReleaseTrustRoot>,
     pub(super) tracks: Value,
     pub(super) frontier: String,
     pub(super) graph: SemanticGraph,
@@ -515,6 +517,8 @@ impl Snapshot {
         Ok(Self {
             proposal_feedback_count: ws.proposal_feedback_count(),
             status,
+            releases: ws.releases.clone(),
+            release_roots: ws.release_trust_roots.clone(),
             tracks,
             frontier,
             graph: ws.repo.graph.clone(),
@@ -646,6 +650,14 @@ impl Snapshot {
                 pending.map(|(actor, _)| actor.clone()),
                 pending.map(|(_, tags)| tags.clone()),
                 json!({ "frontier": self.frontier, "count": count }),
+            );
+        }
+        for (kind, label, proof) in crate::releases::additions(&previous.releases, &self.releases) {
+            events.publish(
+                kind,
+                Some(proof.issuer.clone()),
+                None,
+                json!({"label":label}),
             );
         }
         let mut emitted_proposal_event = false;
@@ -814,6 +826,7 @@ impl Snapshot {
                 };
                 execute_search(&self.graph, &self.frontier, policy.as_ref(), args)
             }
+            "ket_releases" => crate::releases::discovery(&self.releases, &self.release_roots, args),
             "ket_tracks" => Ok(self.tracks.clone()),
             "ket_read" => self.tracking.read_authenticated(
                 &self.graph,
@@ -1204,7 +1217,12 @@ impl Dispatcher {
         if req["method"] != "tools/call"
             || matches!(
                 name,
-                "ket_read" | "ket_status" | "ket_explore" | "ket_search" | "ket_tracks"
+                "ket_read"
+                    | "ket_status"
+                    | "ket_explore"
+                    | "ket_search"
+                    | "ket_tracks"
+                    | "ket_releases"
             )
         {
             let profile = self.profile;

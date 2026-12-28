@@ -803,3 +803,57 @@ fn security_effect_check_and_land_share_authenticated_cursor_replay() {
     assert!(seen);
     daemon.stop();
 }
+
+#[test]
+fn external_release_updates_replay_over_authenticated_sse() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("project");
+    fs::create_dir(&root).unwrap();
+    let home = tmp.path().join("home");
+    ket_daemon::init_ket_workspace_in(&root, "operator", Some(&home)).unwrap();
+    let open = || {
+        KetWorkspaceServer::new_with_key_home(&root, None, McpProfile::Full, Some(home.clone()))
+            .unwrap()
+    };
+    let mut ws = open();
+    let path = tmp.path().join("release.json");
+    let mut key = ket_crypto::LmsReleaseKeyPair::create_persisted(
+        &path,
+        "release",
+        ket_crypto::HssParams::compact_l2(),
+        false,
+    )
+    .unwrap();
+    let public = key.public.clone();
+    ws.pin_release_trust_root(&public, 1).unwrap();
+    let daemon = KetHttpDaemon::start(Arc::new(Mutex::new(open())), 0).unwrap();
+    let mut live = events(&daemon);
+    let (_, _, connected) = parse_sse_frame(&next_event(&mut live));
+    ws.create_release(
+        "nightly",
+        "F0",
+        ket_daemon::releases::Details::default(),
+        None,
+        &public,
+        |m| key.sign_release_persisted(&path, m),
+    )
+    .unwrap();
+    let (_, kind, _) = parse_sse_frame(&next_event(&mut live));
+    assert_eq!(kind, "release.created");
+    ws.withdraw_release("nightly", "private reason", &public, |m| {
+        key.sign_release_persisted(&path, m)
+    })
+    .unwrap();
+    let (_, kind, _) = parse_sse_frame(&next_event(&mut live));
+    assert_eq!(kind, "release.withdrawn");
+    let mut replay = events_with_cursor(&daemon, Some(&connected.seq.to_string()), None);
+    for expected in ["release.created", "release.withdrawn"] {
+        let (_, kind, event) = parse_sse_frame(&next_event(&mut replay));
+        assert_eq!(kind, expected);
+        assert_eq!(event.payload, json!({"label":"nightly"}));
+    }
+    assert_eq!(
+        call(&daemon, "ket_releases", &json!({"label":"nightly"}))["withdrawn"],
+        true
+    );
+}

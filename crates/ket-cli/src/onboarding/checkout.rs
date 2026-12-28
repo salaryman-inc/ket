@@ -19,6 +19,9 @@ pub(crate) struct CloneArgs {
     /// Out-of-band trusted public actor key (repeatable)
     #[arg(long = "trusted-key")]
     trusted_keys: Vec<PathBuf>,
+    /// Out-of-band release public key JSON (repeatable)
+    #[arg(long = "release-root")]
+    release_roots: Vec<PathBuf>,
     #[arg(long = "trusted-ca")]
     trusted_cas: Vec<PathBuf>,
     /// Locally approved external language plugin pin JSON
@@ -77,6 +80,11 @@ impl CloneArgs {
             trust_local_signers(&mut ws, Path::new(&origin.url))?;
         }
         bridge::load_trusted_keys_and_cas(&mut ws, &self.trusted_keys, &self.trusted_cas)?;
+        for path in self.release_roots {
+            let key = serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+            ws.pin_release_trust_root(&key, 0)?;
+        }
         for file in self.plugins {
             let mut pin: ket_lang::ExternalLanguagePluginPin =
                 serde_json::from_slice(&fs::read(file).map_err(|e| e.to_string())?)

@@ -1,5 +1,8 @@
 //! Resolve both endpoints against one immutable audit and Track snapshot.
-use crate::KetWorkspaceServer;
+use crate::{
+    releases::{self, Details, Release, Releases, Snapshot},
+    KetWorkspaceServer,
+};
 use ket_core::diff::{diff_filtered, public_node, DiffQuery, TextReader};
 use ket_core::{CausalPatch, SemanticFrontierDiff, SemanticGraph, SemanticNode, TrackManager};
 use ket_crypto::LogEntry;
@@ -29,9 +32,10 @@ pub struct History<'a> {
     pub excised: &'a BTreeSet<String>,
 }
 
-struct Endpoint<'a> {
+pub(crate) struct Endpoint<'a> {
+    batches: Vec<Vec<String>>,
     label: String,
-    graph: SemanticGraph,
+    pub(crate) graph: SemanticGraph,
     patches: BTreeMap<&'a str, &'a CausalPatch>,
 }
 
@@ -44,6 +48,27 @@ impl<'a> History<'a> {
         allowed: impl Fn(&SemanticNode) -> bool,
         read: &TextReader<'_>,
     ) -> Result<RangeDiff, String> {
+        self.compare_inner(query, release, &Releases::new(), allowed, read)
+    }
+
+    pub fn compare_releases(
+        &self,
+        query: &DiffQuery,
+        records: &Releases,
+        allowed: impl Fn(&SemanticNode) -> bool,
+        read: &TextReader<'_>,
+    ) -> Result<RangeDiff, String> {
+        self.compare_inner(query, |_| None, records, allowed, read)
+    }
+
+    fn compare_inner(
+        &self,
+        query: &DiffQuery,
+        release: impl Fn(&str) -> Option<String>,
+        records: &Releases,
+        allowed: impl Fn(&SemanticNode) -> bool,
+        read: &TextReader<'_>,
+    ) -> Result<RangeDiff, String> {
         let mut hidden = BTreeSet::new();
         let mut inspect = |n: &SemanticNode| {
             if !public_node(n) || !allowed(n) {
@@ -53,8 +78,16 @@ impl<'a> History<'a> {
         for n in self.genesis.nodes.values() {
             inspect(n);
         }
-        let from = self.resolve(&query.from, &release, &mut inspect)?;
-        let to = self.resolve(&query.to, &release, &mut inspect)?;
+        let mut resolve = |name: &str| {
+            if !records.is_empty() {
+                if let Some(record) = releases::lookup(records, self.tracks, name)? {
+                    return self.recover(record, &mut inspect);
+                }
+            }
+            self.resolve(name, &release, &mut inspect)
+        };
+        let from = resolve(&query.from)?;
+        let to = resolve(&query.to)?;
         for node in from.graph.nodes.values().chain(to.graph.nodes.values()) {
             inspect(node);
         }
@@ -73,6 +106,112 @@ impl<'a> History<'a> {
         })
     }
 
+    pub(crate) fn freeze(
+        &self,
+        source: &str,
+        details: Details,
+    ) -> Result<(Snapshot, SemanticGraph, String), String> {
+        let track = source.strip_prefix("track:").map(str::to_owned);
+        if !source.starts_with('F') && track.is_none() {
+            return Err("Expected F<number> or track:<name>".into());
+        }
+        if track
+            .as_ref()
+            .is_some_and(|t| !self.tracks.tracks.contains_key(t))
+            || (track.is_none() && !source[1..].bytes().all(|b| b.is_ascii_digit()))
+        {
+            return Err("Unknown release source".into());
+        }
+        let endpoint = self.resolve(source, &|_| None, &mut |_| {})?;
+        let snapshot = Snapshot {
+            repository: self.genesis.merkle_root_hex(),
+            track,
+            batches: endpoint.batches,
+            history_sha512: Self::history_digest(&endpoint.patches)?,
+            details,
+        };
+        let replay = self.replay(&snapshot, &mut |_| {})?;
+        if replay.graph != endpoint.graph {
+            return Err("Track differs from audited history".into());
+        }
+        Ok((snapshot, endpoint.graph, endpoint.label))
+    }
+
+    fn history_digest(patches: &BTreeMap<&str, &CausalPatch>) -> Result<String, String> {
+        Ok(ket_lang::sha512_hex(
+            &serde_json::to_vec(patches).map_err(|e| e.to_string())?,
+        ))
+    }
+
+    fn replay(
+        &self,
+        snapshot: &Snapshot,
+        inspect: &mut impl FnMut(&SemanticNode),
+    ) -> Result<Endpoint<'a>, String> {
+        if snapshot.repository != self.genesis.merkle_root_hex() {
+            return Err("Release belongs to another repository".into());
+        }
+        let catalog: BTreeMap<_, _> = self
+            .entries
+            .iter()
+            .filter(|e| !self.excised.contains(&e.patch.id))
+            .map(|e| (&e.patch.id, &e.patch))
+            .collect();
+        let mut endpoint = Endpoint {
+            batches: vec![],
+            label: String::new(),
+            graph: self.genesis.clone(),
+            patches: BTreeMap::new(),
+        };
+        for ids in &snapshot.batches {
+            if ids.is_empty() {
+                return Err("Invalid empty release batch".into());
+            }
+            let batch = ids
+                .iter()
+                .map(|id| {
+                    catalog
+                        .get(id)
+                        .copied()
+                        .ok_or("Missing or excised release patch")
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            self.advance(&mut endpoint, batch, inspect)?;
+        }
+        if Self::history_digest(&endpoint.patches)? != snapshot.history_sha512 {
+            return Err("Release history mismatch".into());
+        }
+        Ok(endpoint)
+    }
+
+    pub(crate) fn recover(
+        &self,
+        r: &Release,
+        inspect: &mut impl FnMut(&SemanticNode),
+    ) -> Result<Endpoint<'a>, String> {
+        let mut endpoint = self.replay(&r.snapshot, inspect)?;
+        let manifest = &r.proof.attestation.manifest;
+        if releases::graph_digest(&endpoint.graph) != manifest.graph_sha512 {
+            return Err("Release graph mismatch".into());
+        }
+        endpoint.label = format!("release:{}", manifest.release_tag);
+        Ok(endpoint)
+    }
+
+    pub fn verify_release(&self, r: &Release) -> Result<(), String> {
+        if r.snapshot.track.is_none() {
+            let endpoint = self.resolve(
+                &r.proof.attestation.manifest.frontier_id,
+                &|_| None,
+                &mut |_| {},
+            )?;
+            if endpoint.batches != r.snapshot.batches {
+                return Err("Release does not match numbered frontier".into());
+            }
+        }
+        self.recover(r, &mut |_| {}).map(|_| ())
+    }
+
     fn resolve(
         &self,
         name: &str,
@@ -80,6 +219,7 @@ impl<'a> History<'a> {
         inspect: &mut impl FnMut(&SemanticNode),
     ) -> Result<Endpoint<'a>, String> {
         let mut endpoint = Endpoint {
+            batches: Vec::new(),
             label: name.to_owned(),
             graph: self.genesis.clone(),
             patches: BTreeMap::new(),
@@ -184,6 +324,11 @@ impl<'a> History<'a> {
         batch: Vec<&'a CausalPatch>,
         inspect: &mut impl FnMut(&SemanticNode),
     ) -> Result<(), String> {
+        if !batch.is_empty() {
+            endpoint
+                .batches
+                .push(batch.iter().map(|p| p.id.clone()).collect());
+        }
         let mut owned = Vec::with_capacity(batch.len());
         for p in batch {
             if endpoint.patches.insert(&p.id, p).is_some() {
@@ -205,17 +350,9 @@ impl<'a> History<'a> {
 
 impl KetWorkspaceServer {
     pub fn range_diff(&self, query: &DiffQuery) -> Result<RangeDiff, String> {
-        let history = History {
-            registry: &self.registry,
-            tracks: &self.tracks,
-            genesis: &self.genesis_graph,
-            entries: self.log.entries_from(0)?,
-            tips: &self.repo.frontier_tips,
-            latest: self.repo.frontier_index,
-            excised: &self.excised_patch_ids,
-        };
+        let history = self.history()?;
         let redaction = self.redaction_snapshot();
-        history.compare(query, |_| None, |_| true, &|n| {
+        history.compare_releases(query, &self.releases, |_| true, &|n| {
             self.check_text_path(n.file_path.as_deref().ok_or("opaque")?)
                 .map_err(|_| "opaque")?;
             let text = read_text(&self.registry, self.object_store.chunk_store(), n)?;

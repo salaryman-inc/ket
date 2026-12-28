@@ -137,6 +137,7 @@ impl McpProfile {
                     | "ket_resolve_superposition"
                     | "ket_withdraw"
                     | "ket_story"
+                    | "ket_releases"
                     | "ket_tracks"
                     | "ket_track_show"
                     | "ket_track_create"
@@ -426,6 +427,7 @@ pub(crate) struct WorkspaceState {
     pub(crate) proposal_journal: ProposalJournal,
     pub(crate) consumed_action_nonces: Vec<ConsumedActionNonce>,
     pub(crate) excision_records: Vec<ExcisionSyncRecord>,
+    pub(crate) releases: crate::releases::Releases,
     pub(crate) remote_sync_anchors: BTreeMap<String, RemoteSyncAnchor>,
     pub(crate) trust_anchor_mac: Option<String>,
 }
@@ -478,6 +480,8 @@ struct WorkspaceStateWire {
     consumed_action_nonces: Vec<ConsumedActionNonce>,
     #[serde(default)]
     excision_records: Vec<ExcisionSyncRecord>,
+    #[serde(default)]
+    releases: crate::releases::Releases,
     #[serde(default)]
     remote_sync_anchors: BTreeMap<String, RemoteSyncAnchor>,
     #[serde(default)]
@@ -552,6 +556,8 @@ struct WorkspaceStateRef<'a> {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     excision_records: &'a Vec<ExcisionSyncRecord>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    releases: &'a crate::releases::Releases,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     remote_sync_anchors: &'a BTreeMap<String, RemoteSyncAnchor>,
     #[serde(skip_serializing_if = "Option::is_none")]
     trust_anchor_mac: &'a Option<String>,
@@ -581,6 +587,7 @@ impl Serialize for WorkspaceState {
             proposal_journal: &self.proposal_journal,
             consumed_action_nonces: &self.consumed_action_nonces,
             excision_records: &self.excision_records,
+            releases: &self.releases,
             remote_sync_anchors: &self.remote_sync_anchors,
             trust_anchor_mac: &self.trust_anchor_mac,
         }
@@ -615,6 +622,7 @@ impl<'de> Deserialize<'de> for WorkspaceState {
             proposal_journal: wire.proposal_journal,
             consumed_action_nonces: wire.consumed_action_nonces,
             excision_records: wire.excision_records,
+            releases: wire.releases,
             remote_sync_anchors: wire.remote_sync_anchors,
             trust_anchor_mac: wire.trust_anchor_mac,
         })
@@ -1911,6 +1919,7 @@ pub struct KetWorkspaceServer {
     wake_probes: Cell<bool>,
     pub excised_patch_ids: BTreeSet<String>,
     pub excision_records: Vec<ExcisionSyncRecord>,
+    pub(crate) releases: crate::releases::Releases,
     pub(crate) remote_sync_anchors: BTreeMap<String, RemoteSyncAnchor>,
     pub narrative: NarrativeLedger,
     pub metrics: MetricsTracker,
@@ -2046,6 +2055,11 @@ impl KetWorkspaceServer {
             }
             for (aid, pk) in &cfg.public_keys {
                 load_keys.register_public_key(aid, pk);
+            }
+        }
+        if let Some(st) = &parsed_state {
+            for (label, r) in &st.releases {
+                r.validate(label, &load_keys)?;
             }
         }
         timings.state_load_us = elapsed_us(state_start);
@@ -2252,6 +2266,7 @@ impl KetWorkspaceServer {
             wake_probes: Cell::new(false),
             excised_patch_ids: BTreeSet::new(),
             excision_records: Vec::new(),
+            releases: BTreeMap::new(),
             remote_sync_anchors: BTreeMap::new(),
             narrative: NarrativeLedger::default(),
             metrics,
@@ -3813,6 +3828,42 @@ impl KetWorkspaceServer {
         let candidate_graph = self
             .tracks
             .materialize_graph_with(merged_ids, relink_step)?;
+        self.verify_selected_graph(&base_graph, &candidate_graph, merged_ids, target_track)
+    }
+
+    pub(crate) fn check_release_gates(
+        &self,
+        snapshot: &crate::releases::Snapshot,
+        graph: &SemanticGraph,
+    ) -> Result<(), String> {
+        let ids = snapshot
+            .batches
+            .iter()
+            .flatten()
+            .cloned()
+            .collect::<Vec<_>>();
+        let (result, unavailable) = self.verify_selected_graph(
+            &self.genesis_graph,
+            graph,
+            &ids,
+            snapshot.track.as_deref(),
+        )?;
+        if !result.ok || unavailable {
+            return Err(format!(
+                "Release verification failed: {:?}",
+                result.type_errors
+            ));
+        }
+        Ok(())
+    }
+
+    fn verify_selected_graph(
+        &self,
+        base_graph: &SemanticGraph,
+        candidate_graph: &SemanticGraph,
+        merged_ids: &[String],
+        target_track: Option<&str>,
+    ) -> Result<(VerificationResult, bool), String> {
         if candidate_graph
             .collect_stale_assumption_conflicts(merged_ids)
             .iter()
@@ -3829,7 +3880,7 @@ impl KetWorkspaceServer {
         {
             return Err("Resulting Track has stale assumptions".into());
         }
-        let changed = base_graph.diff_node_ids(&candidate_graph);
+        let changed = base_graph.diff_node_ids(candidate_graph);
         let mut removed = BTreeSet::new();
         let mut track_by_id: BTreeMap<String, Witness> = BTreeMap::new();
         for pid in merged_ids {
@@ -3855,7 +3906,7 @@ impl KetWorkspaceServer {
         } else {
             let selected_registered = self
                 .repo
-                .select_affected_witnesses(&candidate_graph, &changed);
+                .select_affected_witnesses(candidate_graph, &changed);
             for w in selected_registered.witnesses {
                 if !removed.contains(&w.id) && !track_by_id.contains_key(&w.id) {
                     by_id.insert(w.id.clone(), w.clone());
@@ -3870,13 +3921,13 @@ impl KetWorkspaceServer {
             }
             by_id.into_values().collect()
         };
-        let base_known_clean = self.is_graph_known_clean(&base_graph);
+        let base_known_clean = self.is_graph_known_clean(base_graph);
         let track_patches: Vec<CausalPatch> = merged_ids
             .iter()
             .filter_map(|pid| self.tracks.patch_catalog.get(pid).cloned())
             .collect();
         let policy = compute_sandbox_policy(
-            &candidate_graph,
+            candidate_graph,
             &track_patches,
             &self.policies,
             &self.pending_certs,
@@ -3891,9 +3942,9 @@ impl KetWorkspaceServer {
             "track",
             self.custom_verifier.as_ref(),
             &self.custom_verifier_fingerprint,
-            Some(&base_graph),
+            Some(base_graph),
             base_known_clean,
-            &candidate_graph,
+            candidate_graph,
             &affected,
             &policy,
         );
@@ -3922,9 +3973,9 @@ impl KetWorkspaceServer {
         if result.ok && !self.tests.runners.is_empty() {
             if let Err(err) = self.tests.verify_suites_cached_with_sandbox(
                 &self.registry,
-                &base_graph,
-                &base_graph,
-                &candidate_graph,
+                base_graph,
+                base_graph,
+                candidate_graph,
                 Some(&self.verification_cache),
                 &policy,
                 &mut result,
@@ -3938,7 +3989,7 @@ impl KetWorkspaceServer {
             if result.ok && self.tests.has_integration_probes(track_name) {
                 if let Err(err) = self.tests.verify_integration_probes_cached_with_sandbox(
                     &self.registry,
-                    &candidate_graph,
+                    candidate_graph,
                     track_name,
                     Some(&self.verification_cache),
                     &policy,
@@ -3989,7 +4040,7 @@ impl KetWorkspaceServer {
             };
             ket_lang::evaluate_secret_and_env_witnesses_with_context(&secret_check_graph, &ctx)
         } else {
-            ket_lang::evaluate_secret_and_env_witnesses(&candidate_graph, None)
+            ket_lang::evaluate_secret_and_env_witnesses(candidate_graph, None)
         };
         for w in secret_witnesses {
             if !w.passed {
@@ -3997,7 +4048,7 @@ impl KetWorkspaceServer {
             }
             result.witness_results.push(w);
         }
-        let resource_witnesses = ket_lang::evaluate_resource_witnesses(&candidate_graph);
+        let resource_witnesses = ket_lang::evaluate_resource_witnesses(candidate_graph);
         for w in resource_witnesses {
             if !result
                 .witness_results
@@ -4017,7 +4068,7 @@ impl KetWorkspaceServer {
             );
         }
         let mut redaction = self.redaction_snapshot();
-        redaction.register_graph_opaque_nodes(&candidate_graph);
+        redaction.register_graph_opaque_nodes(candidate_graph);
         redaction.redact_verification_result(&mut result);
         Ok((result, unavailable))
     }
@@ -5731,6 +5782,7 @@ impl KetWorkspaceServer {
             proposal_journal: self.proposal_journal.clone(),
             consumed_action_nonces: self.consumed_action_nonces.clone(),
             excision_records: self.excision_records.clone(),
+            releases: self.releases.clone(),
             remote_sync_anchors: self.remote_sync_anchors.clone(),
             trust_anchor_mac: None,
         };
@@ -6111,6 +6163,7 @@ impl KetWorkspaceServer {
         }
         self.excised_patch_ids.clone_from(&st.track.excised_patch_ids);
         self.excision_records = st.excision_records;
+        self.releases = st.releases;
         self.remote_sync_anchors = st.remote_sync_anchors;
         self.tracks.restore_persisted_state(st.track);
         self.finality = st.finality;
@@ -6735,6 +6788,7 @@ impl KetWorkspaceServer {
             | "ket_read"
             | "ket_diff"
             | "ket_story"
+            | "ket_releases"
             | "ket_tracks"
             | "ket_track_show"
             | "ket_metrics"
@@ -8037,6 +8091,9 @@ impl KetWorkspaceServer {
                     "filtered": filtered,
                 }))
             }
+            "ket_releases" => {
+                crate::releases::discovery(&self.releases, &self.release_trust_roots, args)
+            }
             "ket_tracks" => {
                 let default_landing = self.default_landing_track();
                 let default_proposal_base = self.default_proposal_base();
@@ -8162,9 +8219,43 @@ impl KetWorkspaceServer {
                     return Ok(prep);
                 }
                 self.remember_signer(&kp);
-                let created = self
-                    .tracks
-                    .create_track(name, from_track.as_deref(), def)?;
+                let seed = from_track
+                    .as_deref()
+                    .map(|src| crate::releases::lookup(&self.releases, &self.tracks, src))
+                    .transpose()?
+                    .flatten();
+                let created = if let Some(r) = seed {
+                    let graph = self
+                        .release_graph(from_track.as_deref().unwrap())?
+                        .ok_or("Unknown release")?;
+                    let ids = r
+                        .snapshot
+                        .batches
+                        .iter()
+                        .flatten()
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    let materialized = self.tracks.materialize_graph_with(&ids, |g, p| {
+                        let touched = ket_lang::collect_touched_node_ids(std::slice::from_ref(p));
+                        self.registry.relink_incremental(g, &touched).map(|_| ())
+                    })?;
+                    if materialized != graph {
+                        return Err("Release cannot be reproduced by a Track".into());
+                    }
+                    let mut created = self.tracks.create_track(name, None, def)?;
+                    created.frontier_index = ids.len();
+                    created.patch_ids = ids;
+                    self.tracks.tracks.insert(name.to_owned(), created.clone());
+                    created
+                } else {
+                    self.tracks.create_track(
+                        name,
+                        from_track
+                            .as_deref()
+                            .map(|s| s.strip_prefix("track:").unwrap_or(s)),
+                        def,
+                    )?
+                };
                 self.tracks_config = Some(self.tracks.to_config());
                 let scope_initialized = if let Some(ref scope_id) = created.resolved_secret_scope()
                 {

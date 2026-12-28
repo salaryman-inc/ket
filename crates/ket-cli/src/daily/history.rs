@@ -208,7 +208,10 @@ pub(super) fn checkout(
     out: Option<&Path>,
 ) -> Result<(), String> {
     verified(ws)?;
-    let graph = graph_at(ws, frontier)?;
+    let graph = match ws.release_graph(frontier)? {
+        Some(graph) => graph,
+        None => graph_at(ws, frontier)?,
+    };
     println!(
         "{frontier}  {} nodes  root {}",
         graph.nodes.len(),

@@ -188,13 +188,15 @@ fn two_certified_proxies_and_stdio_observe_land_conflict_and_resolution() {
     let mut observer = Peer::start(&root, &["serve", "."]);
     let frontier = "ket://frontier";
     let conflicts = "ket://superpositions";
-    assert_eq!(
-        a.rpc("resources/list", json!({}))["resources"]
+    let resources = a.rpc("resources/list", json!({}));
+    for uri in [frontier, conflicts, "ket://tracks", "ket://status", "ket://releases"] {
+        assert!(resources["resources"]
             .as_array()
             .unwrap()
-            .len(),
-        4
-    );
+            .iter()
+            .any(|entry| entry["uri"] == uri));
+    }
+    assert!(a.read("ket://releases")["releases"].is_array());
     assert_eq!(
         b.rpc("resources/templates/list", json!({}))["resourceTemplates"][0]["uriTemplate"],
         "ket://node/{id}"

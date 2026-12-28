@@ -33,6 +33,8 @@ pub mod event_types {
     pub const FINALITY_EXCISED: &str = "finality.excised";
     pub const FINALITY_ROLLED_BACK: &str = "finality.rolled_back";
 
+    pub const RELEASE_CREATED: &str = "release.created";
+    pub const RELEASE_WITHDRAWN: &str = "release.withdrawn";
     pub const PROPOSAL_CREATED: &str = "proposal.created";
     pub const PROPOSAL_REFRESHED: &str = "proposal.refreshed";
     pub const PROPOSAL_APPROVED: &str = "proposal.approved";
@@ -57,6 +59,7 @@ pub enum KetEventFamily {
     Frontier,
     Superposition,
     Finality,
+    Release,
     Proposal,
     Attestation,
     Security,
@@ -71,6 +74,7 @@ impl KetEventFamily {
             Self::Frontier => "frontier",
             Self::Superposition => "superposition",
             Self::Finality => "finality",
+            Self::Release => "release",
             Self::Proposal => "proposal",
             Self::Attestation => "attestation",
             Self::Security => "security",
@@ -86,6 +90,7 @@ impl KetEventFamily {
             "frontier" => Some(Self::Frontier),
             "superposition" | event_types::SUPERPOSITION_ESCALATED => Some(Self::Superposition),
             "finality" => Some(Self::Finality),
+            "release" => Some(Self::Release),
             "proposal" => Some(Self::Proposal),
             "attestation" => Some(Self::Attestation),
             "security" => Some(Self::Security),

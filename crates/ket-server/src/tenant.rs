@@ -205,6 +205,11 @@ impl RepoSseEvent {
     /// Return whether `policy` is permitted to receive this SSE event without leaking
     /// restricted `OpaqueScope`, secret-scope, or disallowed-module activity.
     pub fn is_permitted_for(&self, policy: &CapabilityPolicy) -> bool {
+        if self.event.event_type.starts_with("release.")
+            && !policy_is_unrestricted_for_reads(policy)
+        {
+            return false;
+        }
         if self.event.event_type.starts_with("security.")
             && (!policy.can_manage_policy || !policy_is_unrestricted_for_reads(policy))
         {
@@ -1407,6 +1412,13 @@ impl TenantManager {
             )));
         }
         if ext == "json" && !policy_is_unrestricted_for_reads(&policy) {
+            if serde_json::from_slice::<ket_daemon::remote::SyncInventory>(&bytes)
+                .is_ok_and(|inv| !inv.releases.is_empty())
+            {
+                return Err(TenantError::Forbidden(
+                    "Restricted release inventory".into(),
+                ));
+            }
             if let Ok(node) = serde_json::from_slice::<SemanticNode>(&bytes) {
                 if classify_tenant_node_access(&node, &policy) != TenantNodeReadAccess::Full {
                     self.record_security_denial(
@@ -1733,7 +1745,12 @@ impl TenantManager {
             .values()
             .any(|n| classify_tenant_node_access(n, &policy) != TenantNodeReadAccess::Full);
 
-        if !needs_filtering {
+        let restricted_releases = !policy_is_unrestricted_for_reads(&policy)
+            && repo
+                .inventory
+                .as_ref()
+                .is_some_and(|inv| !inv.releases.is_empty());
+        if !needs_filtering && !restricted_releases {
             return Ok(SyncRefsResponse {
                 head: repo.head,
                 inventory: repo.inventory,
@@ -1775,6 +1792,7 @@ impl TenantManager {
         }
 
         let filtered_inventory = repo.inventory.map(|mut inv| {
+            inv.releases.clear();
             inv.audit.retain(|hash| {
                 self.load_verified_json_object::<LogEntry>(&ns, hash)
                     .is_ok_and(|entry| {
@@ -2101,6 +2119,40 @@ impl TenantManager {
             return Err(TenantError::Unauthorized(msg));
         }
 
+        let empty_releases = ket_daemon::releases::Releases::new();
+        let old_releases = repo
+            .inventory
+            .as_ref()
+            .map_or(&empty_releases, |inv| &inv.releases);
+        ket_daemon::releases::ensure_extension(old_releases, &req.inventory.releases)
+            .map_err(TenantError::BadRequest)?;
+        let mut release_events = Vec::new();
+        for (kind, label, proof) in
+            ket_daemon::releases::additions(old_releases, &req.inventory.releases)
+        {
+            let actor = &proof.issuer;
+            if trusted_keys.get(actor).is_none()
+                || crl
+                    .entries
+                    .iter()
+                    .any(|e| e.actor_id.as_ref() == Some(actor))
+                || !effective_sync_actor_policy(
+                    &repo_policy,
+                    repo.enrolled_policies.get(actor),
+                    verified_certs.get(actor),
+                )
+                .can_manage_policy
+            {
+                return Err(TenantError::Forbidden("Unauthorized release issuer".into()));
+            }
+            proof
+                .require_active(&repo.release_trust_roots)
+                .map_err(TenantError::Forbidden)?;
+            req.inventory.releases[label]
+                .validate(label, &historical_keys)
+                .map_err(TenantError::BadRequest)?;
+            release_events.push((kind, actor.clone(), label.to_owned()));
+        }
         let prev_audit_len = if let Some(ref prev_inv) = repo.inventory {
             let authorized_excision_advance = req.inventory.excision_epoch
                 > prev_inv.excision_epoch
@@ -2162,7 +2214,8 @@ impl TenantManager {
             ));
         }
 
-        let can_incremental = mode == SyncVerificationMode::Auto
+        let can_incremental = release_events.is_empty()
+            && mode == SyncVerificationMode::Auto
             && repo.inventory.as_ref().is_some_and(|prev_inv| {
                 req.inventory.excision_epoch == prev_inv.excision_epoch
                     && req.inventory.excision_records == prev_inv.excision_records
@@ -2616,6 +2669,23 @@ impl TenantManager {
                 TenantError::Forbidden(msg)
             })?;
 
+            if !release_events.is_empty() {
+                let tracks = TrackManager::new(genesis_graph.clone());
+                let history = ket_daemon::range::History {
+                    registry: &self.registry,
+                    tracks: &tracks,
+                    genesis: &genesis_graph,
+                    entries: &all_entries,
+                    tips: &req.inventory.frontier_tips,
+                    latest: latest_cp.frontier_index,
+                    excised: &verified_excised,
+                };
+                for (_, _, label) in &release_events {
+                    history
+                        .verify_release(&req.inventory.releases[label])
+                        .map_err(TenantError::BadRequest)?;
+                }
+            }
             let mut replay_repo = KetRepo::new(genesis_graph.clone(), vec![]);
             let mut iter = all_entries
                 .iter()
@@ -2861,6 +2931,9 @@ impl TenantManager {
             })
             .map_err(map_storage_error)?;
 
+        for (kind, actor, label) in release_events {
+            self.broadcast_repo_event(&ns, kind, Some(actor), None, json!({"label":label}));
+        }
         for node in new_tip_graph.nodes.values() {
             if ket_core::node_confidentiality_level(node).is_restricted_target() {
                 self.telemetry.register_opaque_identifier(&node.id);
@@ -3248,7 +3321,11 @@ impl TenantManager {
         let mut tracks = TrackManager::new(genesis.clone());
         tracks.restore_persisted_state(repo.track_state);
         let mut excised = BTreeSet::new();
+        let mut records = ket_daemon::releases::Releases::new();
         let (latest, tips, opaque) = if let Some(inv) = repo.inventory {
+            if policy_is_unrestricted_for_reads(&policy) {
+                records = inv.releases;
+            }
             let cp: FrontierCheckpoint = self.load_verified_json_object(&ns, &inv.latest)?;
             for record in &inv.excision_records {
                 excised.extend(record.excised_patch_ids.iter().cloned());
@@ -3271,9 +3348,9 @@ impl TenantManager {
             ns: &ns,
         };
         history
-            .compare(
+            .compare_releases(
                 query,
-                |_| None,
+                &records,
                 |node| {
                     classify_tenant_node_access(node, &policy) == TenantNodeReadAccess::Full
                         && policy.allows_read_module(&node.module)
@@ -3287,6 +3364,33 @@ impl TenantManager {
                 },
             )
             .map_err(TenantError::BadRequest)
+    }
+
+    pub fn list_releases(
+        &self,
+        caller: &TenantCaller,
+        label: Option<&str>,
+    ) -> Result<Vec<serde_json::Value>, TenantError> {
+        if !policy_is_unrestricted_for_reads(&self.effective_read_policy(caller)?) {
+            return Err(TenantError::Forbidden(
+                "Restricted release inventory".into(),
+            ));
+        }
+        let repo = self
+            .metadata
+            .get_repo(&caller.org, &caller.repo)?
+            .ok_or_else(|| TenantError::NotFound("Repository not found".into()))?;
+        let records = repo.inventory.map_or_else(BTreeMap::new, |i| i.releases);
+        if let Some(label) = label {
+            return Ok(vec![records
+                .get(label)
+                .ok_or_else(|| TenantError::NotFound("Unknown release".into()))?
+                .inspect(&repo.release_trust_roots)]);
+        }
+        Ok(records
+            .values()
+            .map(|r| r.summary(&repo.release_trust_roots))
+            .collect())
     }
 
     /// List shared proposals for `<org>/<repo>`.
@@ -4164,10 +4268,19 @@ impl TenantManager {
                         "tenant": ns,
                     },
                     "capabilities": {
-                        "tools": {}
+                        "resources":{}, "tools": {}
                     }
                 }
             })),
+            "resources/list" => Ok(
+                json!({"jsonrpc":"2.0","id":id,"result":{"resources":[{"uri":"ket://releases","name":"Signed releases","mimeType":"application/json"}]}}),
+            ),
+            "resources/read" if req["params"]["uri"] == "ket://releases" => {
+                let records = self.list_releases(caller, None)?;
+                Ok(
+                    json!({"jsonrpc":"2.0","id":id,"result":{"contents":[{"uri":"ket://releases","mimeType":"application/json","text":json!({"releases":records}).to_string()}]}}),
+                )
+            }
             "tools/list" => Ok(json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -4193,6 +4306,11 @@ impl TenantManager {
                                     "symbol": { "type": "string" }
                                 }
                             }
+                        },
+                        {
+                            "name":"ket_releases",
+                            "description":"List signed releases or inspect a label",
+                            "inputSchema":{"type":"object","properties":{"label":{"type":"string","description":"Exact release label"}}}
                         },
                         {
                             "name": "ket_tracks",
@@ -4395,6 +4513,9 @@ impl TenantManager {
                             },
                             None => json!({ "error": "node_not_found", "tenant": ns }),
                         }
+                    }
+                    "ket_releases" => {
+                        json!({"releases":self.list_releases(caller,args["label"].as_str())?})
                     }
                     "ket_tracks" => {
                         let repo = self
