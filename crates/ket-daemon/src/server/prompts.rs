@@ -1,0 +1,204 @@
+//! Built-in MCP prompts (`prompts/list` and `prompts/get`) for Ket workflows.
+
+use serde_json::{json, Map, Value};
+use std::fmt::Write as _;
+
+const AGENT_WORKFLOW_NAME: &str = "ket-agent-workflow";
+const AGENT_WORKFLOW_DESC: &str =
+    "Recommended Ket semantic editing workflow (explore -> read -> check -> land -> resolve).";
+
+const RESOLVE_SUPERPOSITION_NAME: &str = "ket-resolve-superposition";
+const RESOLVE_SUPERPOSITION_DESC: &str =
+    "Inspect competing variants and cleanly resolve an active Ket A ⊕ B superposition.";
+
+/// Return the MCP `prompts/list` result payload.
+pub(super) fn list() -> Value {
+    json!({
+        "prompts": [
+            {
+                "name": AGENT_WORKFLOW_NAME,
+                "description": AGENT_WORKFLOW_DESC,
+                "arguments": [
+                    {
+                        "name": "goalId",
+                        "description": "Optional goal identifier to attach to landed patches for narrative grouping.",
+                        "required": false
+                    },
+                    {
+                        "name": "module",
+                        "description": "Optional module name to focus exploration and edits on.",
+                        "required": false
+                    }
+                ]
+            },
+            {
+                "name": RESOLVE_SUPERPOSITION_NAME,
+                "description": RESOLVE_SUPERPOSITION_DESC,
+                "arguments": [
+                    {
+                        "name": "symbol",
+                        "description": "Optional symbol (module::name) or nodeId of the superposed node to resolve.",
+                        "required": false
+                    }
+                ]
+            }
+        ]
+    })
+}
+
+fn optional_string_arg<'a>(
+    args: &'a Map<String, Value>,
+    key: &str,
+) -> Result<Option<&'a str>, (i32, String)> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed))
+            }
+        }
+        Some(_) => Err((
+            -32602,
+            format!("Invalid prompt argument '{key}': expected a string"),
+        )),
+    }
+}
+
+/// Resolve an MCP `prompts/get` request and return its result or a JSON-RPC error tuple.
+pub(super) fn get(params: &Value) -> Result<Value, (i32, String)> {
+    let name = params
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| (-32602, "Invalid params: missing prompt name".to_string()))?;
+
+    let empty_args = Map::new();
+    let args = match params.get("arguments") {
+        None | Some(Value::Null) => &empty_args,
+        Some(Value::Object(map)) => map,
+        Some(_) => {
+            return Err((
+                -32602,
+                "Invalid params: prompt arguments must be an object".to_string(),
+            ));
+        }
+    };
+
+    match name {
+        AGENT_WORKFLOW_NAME => {
+            let goal_id = optional_string_arg(args, "goalId")?;
+            let module = optional_string_arg(args, "module")?;
+            let mut text = String::from(
+                "Use Ket's verified semantic workflow: explore -> read -> check -> land -> resolve.\n\
+                 1. Explore: Call `ket_explore` (or read `ket://frontier` and `ket://status`) to inspect nodes, active Frontier, and superpositions.\n\
+                 2. Read: Always call `ket_read` with `symbol` (`module::name`) or `nodeId` before editing a node so Ket tracks your causal read dependency.\n\
+                 3. Check: Call `ket_check` with the complete updated declaration in `code` and target `symbol`/`nodeId` (or `module` and `language` for a new node) to dry-run typechecking, witnesses, and capability policy.\n\
+                 4. Land: Call `ket_land` with `code`, target `symbol`/`nodeId` (or `module`), a concise `intent`, and optional `goalId`. Keep patches small and symbol-scoped. Through `ket agent-proxy`, signing is handled automatically.\n\
+                 5. Resolve & Monitor: If `ket_land` returns `status: \"superposition\"`, resolve it with `ket_resolve` (see prompt `ket-resolve-superposition`). Subscribe to `ket://status` or `ket://frontier` to monitor tentative behavioral verification (`settled` vs `excised`).",
+            );
+            if let Some(module) = module {
+                let _ = write!(text, "\nFocus module: `{module}`.");
+            }
+            if let Some(goal_id) = goal_id {
+                let _ = write!(
+                    text,
+                    "\nAttach `goalId: \"{goal_id}\"` to every `ket_land` call for this task."
+                );
+            }
+            Ok(json!({
+                "description": AGENT_WORKFLOW_DESC,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": {
+                            "type": "text",
+                            "text": text
+                        }
+                    }
+                ]
+            }))
+        }
+        RESOLVE_SUPERPOSITION_NAME => {
+            let symbol = optional_string_arg(args, "symbol")?;
+            let mut text = String::from(
+                "Resolve an active Ket A ⊕ B superposition cleanly without losing either side's invariants or witnesses:\n\
+                 1. Inspect: Call `ket_explore` or read `ket://superpositions` to compare the base node and every competing variant (`patchId`, `author`, `intent`, contract signature, behavior tags, effects, code, and witnesses).\n\
+                 2. Synthesize: Write a unified declaration combining both variants' intended behavior while preserving both sides' contracts, invariants, and witnesses without adding unauthorized effects.\n\
+                 3. Verify: Dry-run the unified declaration with `ket_check` using the target `nodeId` or `symbol` and full `code`.\n\
+                 4. Resolve: Call `ket_resolve` with `nodeId` or `symbol`, the unified `code`, and a clear `rationale` explaining how the variants were reconciled. Confirm `ok: true` and that `remainingSuperpositions` decreased.",
+            );
+            if let Some(symbol) = symbol {
+                let _ = write!(text, "\nTarget superposition: `{symbol}`.");
+            }
+            Ok(json!({
+                "description": RESOLVE_SUPERPOSITION_DESC,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": {
+                            "type": "text",
+                            "text": text
+                        }
+                    }
+                ]
+            }))
+        }
+        _ => Err((-32602, format!("Unknown prompt: {name}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lists_builtin_prompts_with_optional_arguments() {
+        let listed = list();
+        let prompts = listed["prompts"].as_array().unwrap();
+        assert_eq!(prompts.len(), 2);
+        assert_eq!(prompts[0]["name"], AGENT_WORKFLOW_NAME);
+        assert_eq!(prompts[1]["name"], RESOLVE_SUPERPOSITION_NAME);
+    }
+
+    #[test]
+    fn gets_workflow_and_resolve_prompts_with_arguments_and_rejects_invalid_params() {
+        let workflow = get(&json!({
+            "name": AGENT_WORKFLOW_NAME,
+            "arguments": { "goalId": "goal-42", "module": "pricing" }
+        }))
+        .unwrap();
+        let text = workflow["messages"][0]["content"]["text"].as_str().unwrap();
+        assert!(text.contains("goal-42"));
+        assert!(text.contains("pricing"));
+
+        let resolve = get(&json!({
+            "name": RESOLVE_SUPERPOSITION_NAME,
+            "arguments": { "symbol": "pricing::price" }
+        }))
+        .unwrap();
+        let rtext = resolve["messages"][0]["content"]["text"].as_str().unwrap();
+        assert!(rtext.contains("pricing::price"));
+
+        assert_eq!(
+            get(&json!({ "name": "does-not-exist" })).unwrap_err().0,
+            -32602
+        );
+        assert_eq!(get(&json!({})).unwrap_err().0, -32602);
+        assert_eq!(
+            get(&json!({ "name": AGENT_WORKFLOW_NAME, "arguments": "bad" }))
+                .unwrap_err()
+                .0,
+            -32602
+        );
+        assert_eq!(
+            get(&json!({ "name": AGENT_WORKFLOW_NAME, "arguments": { "goalId": 123 } }))
+                .unwrap_err()
+                .0,
+            -32602
+        );
+    }
+}

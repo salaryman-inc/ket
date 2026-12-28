@@ -20,6 +20,55 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_CACHED_FULL_NODES: usize = 256;
 const MAX_CACHED_STUBS: usize = 512;
+const PROXY_MANAGED_FIELDS: &[&str] = &[
+    "actorId",
+    "cert",
+    "prepareOnly",
+    "clientSignature",
+    "readSignature",
+    "timestamp",
+    "includeBindingContext",
+    "bindingContextVersion",
+    "bindingContextCache",
+];
+
+fn rewrite_proxy_tool(tool: &mut Value) {
+    if let Some(schema) = tool.get_mut("inputSchema").and_then(Value::as_object_mut) {
+        if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+            for field in PROXY_MANAGED_FIELDS {
+                properties.remove(*field);
+            }
+        }
+        if let Some(required) = schema.get_mut("required").and_then(Value::as_array_mut) {
+            required.retain(|item| {
+                item.as_str()
+                    .is_none_or(|field| !PROXY_MANAGED_FIELDS.contains(&field))
+            });
+            if required.is_empty() {
+                schema.remove("required");
+            }
+        }
+    }
+    match tool["name"].as_str() {
+        Some("ket_explore") => {
+            tool["description"] =
+                json!("Explore semantic graph nodes, active Frontier status, and superpositions.");
+        }
+        Some("ket_read") => {
+            tool["description"] = json!("Read a semantic node by nodeId or module::name symbol alias; read tracking and authentication are handled automatically.");
+        }
+        Some("ket_check") => {
+            tool["description"] = json!("Dry-run check a plain-code edit against typechecking, witnesses, and capability policy without mutating the workspace.");
+        }
+        Some("ket_land" | "ket_edit") => {
+            tool["description"] = json!("Land a verified semantic edit by supplying code and a nodeId, symbol, or module (with optional intent and goalId); signing is handled automatically.");
+        }
+        Some("ket_resolve" | "ket_resolve_superposition") => {
+            tool["description"] = json!("Resolve an active A ⊕ B superposition with unified code and a nodeId or symbol (with optional rationale); signing is handled automatically.");
+        }
+        _ => {}
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 struct BindingContextCache {
@@ -254,15 +303,7 @@ impl AgentSigner {
                 .and_then(Value::as_array_mut)
             {
                 for tool in tools {
-                    if let Some(properties) = tool
-                        .pointer_mut("/inputSchema/properties")
-                        .and_then(Value::as_object_mut)
-                    {
-                        properties.remove("actorId");
-                    }
-                    if matches!(tool["name"].as_str(), Some("ket_land" | "ket_edit")) {
-                        tool["description"] = json!("Submit a semantic edit. Supply code and a nodeId, symbol, or module. The local proxy signs the edit.");
-                    }
+                    rewrite_proxy_tool(tool);
                 }
             }
             return Ok(response);

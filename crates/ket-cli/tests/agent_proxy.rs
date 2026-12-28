@@ -67,6 +67,7 @@ impl Peer {
         };
         let init = peer.rpc("initialize",json!({"protocolVersion":"2025-06-18","clientInfo":{"name":"fixture","version":"1"},"capabilities":{}}));
         assert_eq!(init["capabilities"]["resources"]["subscribe"], true);
+        assert_eq!(init["capabilities"]["prompts"]["listChanged"], false);
         assert_eq!(init["protocolVersion"], "2025-06-18");
         peer.send(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
         peer
@@ -105,6 +106,24 @@ impl Peer {
             if let Some(result) = self.receive() {
                 return result;
             }
+        }
+    }
+    fn rpc_raw(&mut self, method: &str, params: Value) -> Value {
+        let mut request = json!({"jsonrpc":"2.0","method":method,"id":"request"});
+        request["params"] = params;
+        self.send(&request);
+        loop {
+            let msg = self
+                .messages
+                .recv_timeout(Duration::from_secs(30))
+                .expect("missing MCP response");
+            if msg["method"] == "notifications/resources/updated" {
+                self.updates
+                    .push(msg["params"]["uri"].as_str().unwrap().to_string());
+                continue;
+            }
+            assert_eq!(msg["id"], "request", "{msg}");
+            return msg;
         }
     }
     fn tool(&mut self, name: &str, args: &Value) -> Value {
@@ -1349,4 +1368,237 @@ fn excision_invalidates_frontier_cache_via_merkle_root_and_tauri_handler_binds_m
     assert_eq!(res["result"]["isError"], false, "{res}");
     assert!(!tauri_wire.contains("TAURI_SECRET_TOKEN"));
     assert!(!tauri_wire.contains("TAX_IMPL_BODY"));
+}
+
+#[test]
+fn agent_proxy_and_stdio_expose_clean_schemas_descriptions_and_prompts() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("repo");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("m.py"), "def price():\n    return 0\n").unwrap();
+    run(&root, &["init"]);
+    run(
+        &root,
+        &[
+            "actor",
+            "keygen",
+            "alice",
+            "--key",
+            "../alice.key",
+            "--public-out",
+            "../alice.pub",
+        ],
+    );
+    run(
+        &root,
+        &[
+            "cert",
+            "issue",
+            "alice",
+            "--public-key",
+            "../alice.pub",
+            "--out",
+            "../alice.cert",
+            "--allowed-modules",
+            "m",
+        ],
+    );
+
+    let mut daemon = Process(
+        ket(&root)
+            .args(["serve-http", ".", "--profile", "agent", "--port", "0"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let start = Instant::now();
+    let descriptor: Value = loop {
+        if let Ok(raw) = fs::read(root.join(".ket/daemon.json")) {
+            break serde_json::from_slice(&raw).unwrap();
+        }
+        assert!(
+            daemon.0.try_wait().unwrap().is_none() && start.elapsed() < Duration::from_secs(20)
+        );
+        thread::sleep(Duration::from_millis(25));
+    };
+
+    let mut proxy = Peer::start(
+        &root,
+        &[
+            "agent-proxy",
+            "--daemon",
+            descriptor["addr"].as_str().unwrap(),
+            "--cert",
+            "../alice.cert",
+            "--key",
+            "../alice.key",
+        ],
+    );
+    let mut stdio_agent = Peer::start(&root, &["serve", ".", "--profile", "agent"]);
+
+    let forbidden_proxy_fields = [
+        "actorId",
+        "cert",
+        "prepareOnly",
+        "clientSignature",
+        "readSignature",
+        "timestamp",
+        "includeBindingContext",
+        "bindingContextVersion",
+        "bindingContextCache",
+    ];
+
+    let proxy_tools = proxy.rpc("tools/list", json!({}))["tools"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(proxy_tools.len(), 5);
+    for tool in &proxy_tools {
+        let name = tool["name"].as_str().unwrap();
+        let desc = tool["description"].as_str().unwrap();
+        assert!(
+            !desc.contains("prepareOnly") && !desc.contains("clientSignature"),
+            "proxy tool {name} leaked signing instructions in description: {desc}"
+        );
+        let schema = tool["inputSchema"].as_object().unwrap();
+        assert_eq!(schema["type"], "object");
+        let props = schema["properties"].as_object().unwrap();
+        for forbidden in forbidden_proxy_fields {
+            assert!(
+                !props.contains_key(forbidden),
+                "proxy tool {name} leaked internal field {forbidden} in properties"
+            );
+        }
+        if let Some(required) = schema.get("required").and_then(Value::as_array) {
+            for forbidden in forbidden_proxy_fields {
+                assert!(
+                    !required.iter().any(|r| r == forbidden),
+                    "proxy tool {name} leaked internal field {forbidden} in required"
+                );
+            }
+        }
+    }
+
+    let proxy_land = proxy_tools.iter().find(|t| t["name"] == "ket_land").unwrap();
+    assert_eq!(proxy_land["inputSchema"]["required"], json!(["code"]));
+    let proxy_land_props = proxy_land["inputSchema"]["properties"].as_object().unwrap();
+    for expected in ["code", "symbol", "nodeId", "module", "intent", "goalId"] {
+        assert!(proxy_land_props.contains_key(expected));
+    }
+    assert!(proxy_land["description"]
+        .as_str()
+        .unwrap()
+        .contains("automatically"));
+
+    let proxy_resolve = proxy_tools
+        .iter()
+        .find(|t| t["name"] == "ket_resolve")
+        .unwrap();
+    assert_eq!(proxy_resolve["inputSchema"]["required"], json!(["code"]));
+    assert!(proxy_resolve["description"]
+        .as_str()
+        .unwrap()
+        .contains("automatically"));
+
+    let direct_tools = stdio_agent.rpc("tools/list", json!({}))["tools"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let direct_land = direct_tools
+        .iter()
+        .find(|t| t["name"] == "ket_land")
+        .unwrap();
+    assert_eq!(
+        direct_land["inputSchema"]["required"],
+        json!(["actorId", "code"])
+    );
+    assert!(direct_land["inputSchema"]["properties"]
+        .as_object()
+        .unwrap()
+        .contains_key("prepareOnly"));
+    assert!(direct_land["inputSchema"]["properties"]
+        .as_object()
+        .unwrap()
+        .contains_key("clientSignature"));
+
+    for peer in [&mut proxy, &mut stdio_agent] {
+        let prompts = peer.rpc("prompts/list", json!({}))["prompts"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let names: Vec<&str> = prompts
+            .iter()
+            .map(|p| p["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["ket-agent-workflow", "ket-resolve-superposition"]
+        );
+
+        let wf = peer.rpc(
+            "prompts/get",
+            json!({
+                "name": "ket-agent-workflow",
+                "arguments": { "goalId": "goal-186" }
+            }),
+        );
+        let wf_text = wf["messages"][0]["content"]["text"].as_str().unwrap();
+        assert!(wf_text.contains("ket_explore"));
+        assert!(wf_text.contains("goal-186"));
+
+        let res = peer.rpc(
+            "prompts/get",
+            json!({
+                "name": "ket-resolve-superposition",
+                "arguments": { "symbol": "m::price" }
+            }),
+        );
+        let res_text = res["messages"][0]["content"]["text"].as_str().unwrap();
+        assert!(res_text.contains("m::price"));
+
+        let unknown = peer.rpc_raw("prompts/get", json!({ "name": "missing-prompt" }));
+        assert_eq!(unknown["error"]["code"], -32602);
+    }
+
+    let (_tmp, ws_full, signer, _secret, _req) = signer_fixture();
+    let full_resp = signer
+        .forward(
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}),
+            |_req| {
+                Ok(json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": { "tools": ws_full.get_tool_definitions() }
+                }))
+            },
+        )
+        .unwrap();
+    let full_tools = full_resp["result"]["tools"].as_array().unwrap();
+    assert!(full_tools.len() >= 22);
+    for tool in full_tools {
+        let name = tool["name"].as_str().unwrap();
+        let desc = tool["description"].as_str().unwrap();
+        assert!(
+            !desc.contains("prepareOnly") && !desc.contains("clientSignature"),
+            "full proxy tool {name} leaked signing instructions: {desc}"
+        );
+        let props = tool["inputSchema"]["properties"].as_object().unwrap();
+        for forbidden in forbidden_proxy_fields {
+            assert!(
+                !props.contains_key(forbidden),
+                "full proxy tool {name} leaked {forbidden} in properties"
+            );
+        }
+        if let Some(required) = tool["inputSchema"]
+            .get("required")
+            .and_then(Value::as_array)
+        {
+            for forbidden in forbidden_proxy_fields {
+                assert!(
+                    !required.iter().any(|r| r == forbidden),
+                    "full proxy tool {name} leaked {forbidden} in required"
+                );
+            }
+        }
+    }
 }
