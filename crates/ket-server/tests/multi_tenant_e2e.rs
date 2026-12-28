@@ -183,6 +183,7 @@ fn make_fn_node(id: &str, module: &str, name: &str, body: &str) -> SemanticNode 
         span_indexed: false,
         assumptions: vec![],
         secret_metadata: None,
+        confidentiality: None,
     }
 }
 
@@ -1104,6 +1105,7 @@ fn org_capability_policy_inheritance_rejects_escalation_and_allows_attenuation()
         can_sync_remote: true,
         can_excise_actors: false,
         can_manage_policy: false,
+        ..CapabilityPolicy::default()
     };
     let mut org_policy = OrgCapabilityPolicy::new("acme", baseline);
     org_policy.require_approval = true;
@@ -1327,6 +1329,7 @@ fn opentelemetry_structured_telemetry_and_otlp_export_capture_solve_verify_confl
             span_indexed: true,
             assumptions: vec![],
         secret_metadata: None,
+        confidentiality: None,
         }]);
         let witness = Witness {
             id: "w_add".to_string(),
@@ -1943,6 +1946,8 @@ fn oidc_hardening_rejects_malformed_repo_unpinned_ids_can_issue_certs_escalation
                 allowed_repos: vec!["acme/payments".to_string()],
                 allowed_envs: vec!["dev".to_string()],
                 allowed_modules: vec!["pricing".to_string()],
+                allowed_read_modules: vec![],
+                allowed_secret_scopes: vec![],
             },
             OidcClaimPolicyRule {
                 claim_key: "groups".to_string(),
@@ -1952,6 +1957,8 @@ fn oidc_hardening_rejects_malformed_repo_unpinned_ids_can_issue_certs_escalation
                 allowed_repos: vec!["acme/*".to_string()],
                 allowed_envs: vec!["*".to_string()],
                 allowed_modules: vec!["*".to_string()],
+                allowed_read_modules: vec![],
+                allowed_secret_scopes: vec![],
             },
         ],
         clock_skew_secs: 30,
@@ -2349,12 +2356,12 @@ fn historical_crl_revocation_preserves_sync_while_blocking_revoked_actor_and_sco
         .unwrap();
     assert_eq!(revoke_resp.status().as_u16(), 200);
 
-    let (ev_name, ev_body) = acme_rx
+    let ev = acme_rx
         .try_recv()
         .expect("acme subscriber must receive org-scoped excision event");
-    assert_eq!(ev_name, "excision");
-    assert!(ev_body.contains("\"org\":\"acme\""));
-    assert!(ev_body.contains("alice"));
+    assert_eq!(ev.event_name, "excision");
+    assert!(ev.data.contains("\"org\":\"acme\""));
+    assert!(ev.data.contains("alice"));
     assert!(
         beta_rx.try_recv().is_err(),
         "unrelated org beta must NOT receive acme excision SSE event"

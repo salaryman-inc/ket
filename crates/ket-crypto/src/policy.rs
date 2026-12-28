@@ -4,7 +4,7 @@
 //! attenuate (narrow) permissions or opt into explicitly org-allowlisted effect exemptions,
 //! and fail closed on any unauthorized escalation.
 
-use crate::{allows_pattern, patterns_attenuate, CapabilityPolicy};
+use crate::{allows_pattern, intersect_patterns, patterns_attenuate, CapabilityPolicy};
 use ket_core::NodeId;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -41,11 +41,27 @@ pub struct OrgCapabilityPolicy {
     /// Allowed module patterns that repositories and certificates in this org may target.
     #[serde(default = "default_star_patterns")]
     pub allowed_modules: Vec<String>,
+    /// Allowed readable module patterns inherited and attenuated by repositories and certificates.
+    #[serde(default = "default_star_patterns")]
+    pub allowed_read_modules: Vec<String>,
+    /// Allowed confidentiality/secret scope patterns inherited and attenuated by repositories and certificates.
+    #[serde(default)]
+    pub allowed_secret_scopes: Vec<String>,
+    /// Ceiling permitting repositories/principals in this org to manage confidentiality scopes.
+    #[serde(default)]
+    pub can_manage_scopes: bool,
+    /// Ceiling permitting repositories/principals in this org to rotate scope DEKs.
+    #[serde(default)]
+    pub can_rotate_deks: bool,
 }
 
 impl OrgCapabilityPolicy {
     /// Construct a default least-privilege org policy for `org_id`.
     pub fn new(org_id: impl Into<String>, baseline: CapabilityPolicy) -> Self {
+        let allowed_read_modules = baseline.allowed_read_modules.clone();
+        let allowed_secret_scopes = baseline.allowed_secret_scopes.clone();
+        let can_manage_scopes = baseline.can_manage_scopes;
+        let can_rotate_deks = baseline.can_rotate_deks;
         Self {
             org_id: org_id.into(),
             baseline,
@@ -55,6 +71,10 @@ impl OrgCapabilityPolicy {
             max_cert_ttl_secs: default_max_cert_ttl(),
             allowed_envs: default_star_patterns(),
             allowed_modules: default_star_patterns(),
+            allowed_read_modules,
+            allowed_secret_scopes,
+            can_manage_scopes,
+            can_rotate_deks,
         }
     }
 
@@ -89,6 +109,46 @@ impl OrgCapabilityPolicy {
         Ok((envs, modules))
     }
 
+    /// Resolve effective `(allowed_read_modules, allowed_secret_scopes)` for `repo_name`,
+    /// failing closed on any escalation beyond the intersection of org and baseline ceilings.
+    pub fn effective_read_bounds(
+        &self,
+        repo_name: &str,
+        override_cfg: &RepoCapabilityOverride,
+    ) -> Result<(Vec<String>, Vec<String>), String> {
+        let read_ceiling =
+            intersect_patterns(&self.baseline.allowed_read_modules, &self.allowed_read_modules);
+        let read_modules = if let Some(ref req_read) = override_cfg.allowed_read_modules {
+            if !patterns_attenuate(&read_ceiling, req_read) {
+                return Err(format!(
+                    "Repo '{repo_name}' override allowedReadModules escalates beyond org '{}' policy",
+                    self.org_id
+                ));
+            }
+            req_read.clone()
+        } else {
+            read_ceiling
+        };
+
+        let secret_ceiling = intersect_patterns(
+            &self.baseline.allowed_secret_scopes,
+            &self.allowed_secret_scopes,
+        );
+        let secret_scopes = if let Some(ref req_scopes) = override_cfg.allowed_secret_scopes {
+            if !patterns_attenuate(&secret_ceiling, req_scopes) {
+                return Err(format!(
+                    "Repo '{repo_name}' override allowedSecretScopes escalates beyond org '{}' policy",
+                    self.org_id
+                ));
+            }
+            req_scopes.clone()
+        } else {
+            secret_ceiling
+        };
+
+        Ok((read_modules, secret_scopes))
+    }
+
     /// Merge a repository-level override onto this org policy, failing closed on any disallowed escalation.
     ///
     /// Returns `(effective_policy, effective_require_approval)`.
@@ -98,6 +158,10 @@ impl OrgCapabilityPolicy {
         override_cfg: &RepoCapabilityOverride,
     ) -> Result<(CapabilityPolicy, bool), String> {
         let mut effective = self.baseline.clone();
+        let (eff_read_modules, eff_secret_scopes) =
+            self.effective_read_bounds(repo_name, override_cfg)?;
+        effective.allowed_read_modules = eff_read_modules;
+        effective.allowed_secret_scopes = eff_secret_scopes;
 
         if let Some(ref nodes) = override_cfg.allowed_nodes {
             if !patterns_attenuate(&self.baseline.allowed_nodes, nodes) {
@@ -225,6 +289,26 @@ impl OrgCapabilityPolicy {
             override_cfg.can_manage_policy,
             &mut effective.can_manage_policy,
         )?;
+        let manage_scopes_ceiling = self.baseline.can_manage_scopes && self.can_manage_scopes;
+        effective.can_manage_scopes = manage_scopes_ceiling;
+        check_bool_override(
+            repo_name,
+            &self.org_id,
+            "canManageScopes",
+            manage_scopes_ceiling,
+            override_cfg.can_manage_scopes,
+            &mut effective.can_manage_scopes,
+        )?;
+        let rotate_deks_ceiling = self.baseline.can_rotate_deks && self.can_rotate_deks;
+        effective.can_rotate_deks = rotate_deks_ceiling;
+        check_bool_override(
+            repo_name,
+            &self.org_id,
+            "canRotateDeks",
+            rotate_deks_ceiling,
+            override_cfg.can_rotate_deks,
+            &mut effective.can_rotate_deks,
+        )?;
 
         let effective_require_approval = match override_cfg.require_approval {
             Some(false) if self.require_approval => {
@@ -259,6 +343,8 @@ impl OrgCapabilityPolicy {
         }
         let override_cfg = RepoCapabilityOverride {
             allowed_nodes: Some(repo_policy.allowed_nodes.clone()),
+            allowed_read_modules: Some(repo_policy.allowed_read_modules.clone()),
+            allowed_secret_scopes: Some(repo_policy.allowed_secret_scopes.clone()),
             allow_new_network_effect: Some(repo_policy.allow_new_network_effect),
             allow_new_db_effect: Some(repo_policy.allow_new_db_effect),
             extra_protected_witnesses: repo_policy.protected_witnesses.clone(),
@@ -272,6 +358,8 @@ impl OrgCapabilityPolicy {
             can_sync_remote: Some(repo_policy.can_sync_remote),
             can_excise_actors: Some(repo_policy.can_excise_actors),
             can_manage_policy: Some(repo_policy.can_manage_policy),
+            can_manage_scopes: Some(repo_policy.can_manage_scopes),
+            can_rotate_deks: Some(repo_policy.can_rotate_deks),
             require_approval: Some(repo_require_approval),
             allowed_envs: None,
             allowed_modules: None,
@@ -306,6 +394,10 @@ pub struct RepoCapabilityOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_nodes: Option<Vec<NodeId>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_read_modules: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_secret_scopes: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_new_network_effect: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_new_db_effect: Option<bool>,
@@ -331,6 +423,10 @@ pub struct RepoCapabilityOverride {
     pub can_excise_actors: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub can_manage_policy: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub can_manage_scopes: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub can_rotate_deks: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub require_approval: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

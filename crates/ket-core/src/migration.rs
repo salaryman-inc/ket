@@ -647,6 +647,7 @@ mod tests {
             span_indexed: false,
             assumptions: vec![],
             secret_metadata: None,
+            confidentiality: None,
         }
     }
 

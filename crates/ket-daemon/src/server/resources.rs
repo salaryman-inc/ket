@@ -62,9 +62,16 @@ fn dispatch(
         }),
         _ => {
             let node = node.ok_or_else(|| (-32002, "Node no longer exists".to_owned()))?;
-            let code = ket_core::render_node_body(node, &view.graph)
+            if node.is_opaque_scope() {
+                return Err((-32003, "Opaque scope node is not publicly readable".to_owned()));
+            }
+            let code = crate::workspace::render_safe_node_code(node, &view.graph)
                 .map_err(|e| (-32000, e))?;
-            json!({"frontier":view.frontier,"node":node,"code":code})
+            let mut safe_node = node.clone();
+            if node.is_body_only() || node.kind.is_secret() {
+                safe_node.body.clone_from(&code);
+            }
+            json!({"frontier":view.frontier,"node":safe_node,"code":code})
         }
     };
     Ok(json!({"contents":[{"uri":uri,"mimeType":"application/json","text":body.to_string()}]}))

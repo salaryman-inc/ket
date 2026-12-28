@@ -83,8 +83,35 @@ impl MerkleValue for SemanticNode {
             h.update(b"ket-node-secret-meta-v1:");
             feed_secret_metadata(&mut h, sm);
         }
+        if let Some(ref conf) = self.confidentiality {
+            h.update(b"ket-node-confidentiality-v1:");
+            feed_confidentiality_envelope(&mut h, conf);
+        }
         h.finalize().into()
     }
+}
+
+fn feed_encrypted_env_value(h: &mut Sha512, ev: &crate::secrets::EncryptedEnvValue) {
+    h.update(ev.version.to_be_bytes());
+    feed_str(h, &ev.algorithm);
+    feed_str(h, &ev.workspace_id);
+    feed_str(h, &ev.node_id);
+    feed_str(h, &ev.patch_id);
+    feed_str(h, &ev.scope_id);
+    h.update(ev.dek_epoch.to_be_bytes());
+    feed_str(h, &ev.contract_hash);
+    feed_str(h, &ev.author);
+    feed_str(h, &ev.nonce_b64);
+    feed_str(h, &ev.ciphertext_b64);
+    feed_str(h, &ev.envelope_sha512);
+    feed_opt_str(h, ev.signature.as_deref());
+    h.update(ev.updated_at_unix.to_be_bytes());
+}
+
+fn feed_confidentiality_envelope(h: &mut Sha512, conf: &crate::secrets::ConfidentialityEnvelope) {
+    feed_str(h, conf.mode.as_str());
+    feed_str(h, &conf.scope_id);
+    feed_encrypted_env_value(h, &conf.envelope);
 }
 
 fn feed_secret_metadata(h: &mut Sha512, sm: &crate::secrets::SecretMetadata) {
@@ -108,20 +135,7 @@ fn feed_secret_metadata(h: &mut Sha512, sm: &crate::secrets::SecretMetadata) {
     h.update((sm.encrypted_values.len() as u64).to_be_bytes());
     for (env, ev) in &sm.encrypted_values {
         feed_str(h, env);
-        h.update(ev.version.to_be_bytes());
-        feed_str(h, &ev.algorithm);
-        feed_str(h, &ev.workspace_id);
-        feed_str(h, &ev.node_id);
-        feed_str(h, &ev.patch_id);
-        feed_str(h, &ev.scope_id);
-        h.update(ev.dek_epoch.to_be_bytes());
-        feed_str(h, &ev.contract_hash);
-        feed_str(h, &ev.author);
-        feed_str(h, &ev.nonce_b64);
-        feed_str(h, &ev.ciphertext_b64);
-        feed_str(h, &ev.envelope_sha512);
-        feed_opt_str(h, ev.signature.as_deref());
-        h.update(ev.updated_at_unix.to_be_bytes());
+        feed_encrypted_env_value(h, ev);
     }
 }
 
@@ -714,6 +728,7 @@ pub fn render_contract_signature_normalized(
             span_indexed: false,
             assumptions: Vec::new(),
             secret_metadata: None,
+            confidentiality: None,
         };
         dummy.name = self_placeholder.to_string();
         resolve_template(&contract.signature, graph, Some(&dummy))
@@ -1759,6 +1774,7 @@ impl SemanticGraph {
                     span_indexed: old.span_indexed,
                     assumptions: old.assumptions.clone(),
                     secret_metadata: old.secret_metadata.clone(),
+                    confidentiality: old.confidentiality.clone(),
                 };
                 self.insert_node_with_mode(node_id, kh, node, defer_merkle_hash);
             }
@@ -1779,6 +1795,8 @@ impl SemanticGraph {
                 } else {
                     old.secret_metadata.clone()
                 };
+                let confidentiality = crate::secrets::ConfidentialityEnvelope::try_parse_from_body(new_body)
+                    .or_else(|| old.confidentiality.clone());
                 let node = SemanticNode {
                     id: old.id.clone(),
                     module: old.module.clone(),
@@ -1800,6 +1818,7 @@ impl SemanticGraph {
                     span_indexed,
                     assumptions: old.assumptions.clone(),
                     secret_metadata,
+                    confidentiality,
                 };
                 self.update_reverse_edges_diff(node_id, old, &node);
                 self.insert_node_with_mode(node_id, kh, node, defer_merkle_hash);
@@ -1822,6 +1841,8 @@ impl SemanticGraph {
                 } else {
                     old.secret_metadata.clone()
                 };
+                let confidentiality = crate::secrets::ConfidentialityEnvelope::try_parse_from_body(new_body)
+                    .or_else(|| old.confidentiality.clone());
                 let node = SemanticNode {
                     id: old.id.clone(),
                     module: old.module.clone(),
@@ -1843,6 +1864,7 @@ impl SemanticGraph {
                     span_indexed,
                     assumptions: old.assumptions.clone(),
                     secret_metadata,
+                    confidentiality,
                 };
                 self.update_reverse_edges_diff(node_id, old, &node);
                 self.insert_node_with_mode(node_id, kh, node, defer_merkle_hash);
@@ -1968,6 +1990,8 @@ impl SemanticGraph {
                 } else {
                     old.secret_metadata.clone()
                 };
+                let confidentiality = crate::secrets::ConfidentialityEnvelope::try_parse_from_body(unified_body)
+                    .or_else(|| old.confidentiality.clone());
                 let node = SemanticNode {
                     id: old.id.clone(),
                     module: old.module.clone(),
@@ -1989,6 +2013,7 @@ impl SemanticGraph {
                     span_indexed,
                     assumptions: old.assumptions.clone(),
                     secret_metadata,
+                    confidentiality,
                 };
                 self.update_reverse_edges_diff(node_id, &old, &node);
                 self.insert_node_with_mode(node_id, kh, node, defer_merkle_hash);
@@ -2147,6 +2172,7 @@ mod verification_cone_tests {
             span_indexed: true,
             assumptions: vec![],
             secret_metadata: None,
+            confidentiality: None,
         }
     }
 
@@ -2176,6 +2202,7 @@ mod verification_cone_tests {
             span_indexed: false,
             assumptions: vec![],
             secret_metadata: None,
+            confidentiality: None,
         }
     }
 

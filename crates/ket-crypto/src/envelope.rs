@@ -10,8 +10,10 @@ use base64::Engine;
 use fips203::ml_kem_1024;
 use fips203::traits::{Decaps, Encaps, KeyGen, SerDes};
 use ket_core::{
-    hash_contract, validate_scope_id, ActorId, EncryptedEnvValue, NodeId, PatchId,
-    SecretEnvelopeAad, SemanticNode, SECRET_ENVELOPE_ALGORITHM,
+    hash_contract, opaque_scope_aad_contract_hash, validate_scope_id, ActorId, BodyOnlyPlaintext,
+    ConfidentialityEnvelope, ConfidentialityMode, Contract, EncryptedEnvValue, NodeId, NodeKind,
+    OpaqueNodePlaintext, PatchId, SecretEnvelopeAad, SemanticNode, OPAQUE_SCOPE_LANGUAGE,
+    OPAQUE_SCOPE_MODULE, SECRET_ENVELOPE_ALGORITHM,
 };
 use rand_core::{OsRng, RngCore};
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
@@ -1057,6 +1059,281 @@ pub fn decrypt_secret_value(
             )
         })?;
     Ok(plaintext.to_vec())
+}
+
+/// Encrypt a [`SemanticNode`]'s implementation body in `BodyOnly` mode under `dek`.
+///
+/// Keeps its public contract, name, module, and file path visible for contract-stub lens
+/// projection and caller type-checking.
+#[allow(clippy::too_many_arguments)]
+pub fn encrypt_body_only_node(
+    node: &SemanticNode,
+    dek: &ScopeDek,
+    workspace_id: &str,
+    patch_id: &str,
+    scope_id: &str,
+    dek_epoch: u64,
+    author_kp: &ActorKeyPair,
+    updated_at_unix: u64,
+) -> Result<SemanticNode, String> {
+    validate_scope_id(scope_id)?;
+    let plaintext = BodyOnlyPlaintext {
+        body: node.body.clone(),
+        symbol_spans: node.symbol_spans.clone(),
+        span_indexed: node.span_indexed,
+        leading_trivia: node.leading_trivia.clone(),
+        edges: node.edges.clone(),
+    };
+    let plain_bytes = serde_json::to_vec(&plaintext)
+        .map_err(|e| format!("Serialize BodyOnlyPlaintext: {e}"))?;
+    let params = SecretEncryptParams {
+        workspace_id: workspace_id.to_string(),
+        node_id: node.id.clone(),
+        patch_id: patch_id.to_string(),
+        scope_id: scope_id.to_string(),
+        dek_epoch,
+        contract_hash: hash_contract(&node.contract),
+        author: author_kp.actor_id.clone(),
+        updated_at_unix,
+    };
+    let envelope = encrypt_secret_value(dek, &params, &plain_bytes, author_kp)?;
+    let conf = ConfidentialityEnvelope {
+        mode: ConfidentialityMode::BodyOnly,
+        scope_id: scope_id.to_string(),
+        envelope,
+    };
+    let canonical_body = conf.canonical_body_json()?;
+    let contract_edges: Vec<ket_core::Edge> = node
+        .edges
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.kind,
+                ket_core::EdgeKind::UsesType | ket_core::EdgeKind::Implements
+            )
+        })
+        .cloned()
+        .collect();
+    Ok(SemanticNode {
+        id: node.id.clone(),
+        module: node.module.clone(),
+        kind: node.kind.clone(),
+        name: node.name.clone(),
+        language: node.language.clone(),
+        file_path: node.file_path.clone(),
+        directive: node.directive.clone(),
+        order_rank: node.order_rank,
+        leading_trivia: None,
+        previous_names: node.previous_names.clone(),
+        exported: node.exported,
+        is_default_export: node.is_default_export,
+        contract: node.contract.clone(),
+        body: canonical_body,
+        edges: contract_edges,
+        external_imports: node.external_imports.clone(),
+        symbol_spans: vec![],
+        span_indexed: true,
+        assumptions: node.assumptions.clone(),
+        secret_metadata: None,
+        confidentiality: Some(conf),
+    })
+}
+
+/// Decrypt a `ConfidentialityMode::BodyOnly` [`SemanticNode`] in memory using `dek`,
+/// restoring its full source body, symbol spans, trivia, and edges.
+pub fn decrypt_body_only_node(
+    node: &SemanticNode,
+    dek: &ScopeDek,
+    expected_workspace_id: &str,
+    author_pk: Option<&ActorKeyPair>,
+) -> Result<SemanticNode, String> {
+    let conf = node
+        .confidentiality
+        .as_ref()
+        .filter(|c| c.mode == ConfidentialityMode::BodyOnly)
+        .ok_or_else(|| format!("Node '{}' is not encrypted in BodyOnly mode", node.id))?;
+    let expected_aad = SecretEnvelopeAad {
+        workspace_id: expected_workspace_id.to_string(),
+        node_id: node.id.clone(),
+        scope_id: conf.scope_id.clone(),
+        dek_epoch: conf.envelope.dek_epoch,
+        contract_hash: hash_contract(&node.contract),
+        author: conf.envelope.author.clone(),
+    };
+    let plain_bytes = decrypt_secret_value(dek, &conf.envelope, &expected_aad, author_pk)?;
+    let payload: BodyOnlyPlaintext = serde_json::from_slice(&plain_bytes)
+        .map_err(|e| format!("Invalid decrypted BodyOnlyPlaintext for '{}': {e}", node.id))?;
+    let mut restored = node.clone();
+    restored.body = payload.body;
+    restored.symbol_spans = payload.symbol_spans;
+    restored.span_indexed = payload.span_indexed;
+    restored.leading_trivia = payload.leading_trivia;
+    restored.edges = payload.edges;
+    restored.confidentiality = None;
+    Ok(restored)
+}
+
+/// Encrypt a [`SemanticNode`] completely in `OpaqueScope` mode under `dek`.
+///
+/// Encrypts name, module, file path, contract, edges, and body so unauthorized peers observe
+/// only ciphertext digests while offline integrity verification still passes with zero keys.
+#[allow(clippy::too_many_arguments)]
+pub fn encrypt_opaque_node(
+    node: &SemanticNode,
+    opaque_node_id: Option<NodeId>,
+    dek: &ScopeDek,
+    workspace_id: &str,
+    patch_id: &str,
+    scope_id: &str,
+    dek_epoch: u64,
+    author_kp: &ActorKeyPair,
+    updated_at_unix: u64,
+) -> Result<SemanticNode, String> {
+    validate_scope_id(scope_id)?;
+    let plaintext = OpaqueNodePlaintext::from_node(node);
+    let plain_bytes = serde_json::to_vec(&plaintext)
+        .map_err(|e| format!("Serialize OpaqueNodePlaintext: {e}"))?;
+    let assigned_id = opaque_node_id.unwrap_or_else(|| {
+        let mut h = Sha512::new();
+        h.update(b"ket-opaque-node-id-v1:");
+        h.update(scope_id.as_bytes());
+        h.update(b":");
+        h.update(node.id.as_bytes());
+        let digest = hex::encode(h.finalize());
+        format!("opaque_{}", &digest[..24])
+    });
+    let params = SecretEncryptParams {
+        workspace_id: workspace_id.to_string(),
+        node_id: assigned_id.clone(),
+        patch_id: patch_id.to_string(),
+        scope_id: scope_id.to_string(),
+        dek_epoch,
+        contract_hash: opaque_scope_aad_contract_hash(scope_id),
+        author: author_kp.actor_id.clone(),
+        updated_at_unix,
+    };
+    let envelope = encrypt_secret_value(dek, &params, &plain_bytes, author_kp)?;
+    let digest_prefix: String = envelope.envelope_sha512.chars().take(16).collect();
+    let envelope_sha512 = envelope.envelope_sha512.clone();
+    let conf = ConfidentialityEnvelope {
+        mode: ConfidentialityMode::OpaqueScope,
+        scope_id: scope_id.to_string(),
+        envelope,
+    };
+    let canonical_body = conf.canonical_body_json()?;
+    Ok(SemanticNode {
+        id: assigned_id,
+        module: OPAQUE_SCOPE_MODULE.to_string(),
+        kind: NodeKind::Statement,
+        name: format!("opaque_{digest_prefix}"),
+        language: OPAQUE_SCOPE_LANGUAGE.to_string(),
+        file_path: None,
+        directive: None,
+        order_rank: None,
+        leading_trivia: None,
+        previous_names: vec![],
+        exported: false,
+        is_default_export: false,
+        contract: Contract {
+            signature: format!("opaque::sha512:{envelope_sha512}"),
+            behavior_tags: vec!["opaque_scope".to_string()],
+            signature_spans: vec![],
+        },
+        body: canonical_body,
+        edges: vec![],
+        external_imports: vec![],
+        symbol_spans: vec![],
+        span_indexed: true,
+        assumptions: vec![],
+        secret_metadata: None,
+        confidentiality: Some(conf),
+    })
+}
+
+/// Decrypt a `ConfidentialityMode::OpaqueScope` [`SemanticNode`] in memory using `dek`,
+/// restoring its real symbol name, module, file path, contract, edges, and body.
+pub fn decrypt_opaque_node(
+    node: &SemanticNode,
+    dek: &ScopeDek,
+    expected_workspace_id: &str,
+    author_pk: Option<&ActorKeyPair>,
+) -> Result<SemanticNode, String> {
+    let conf = node
+        .confidentiality
+        .as_ref()
+        .filter(|c| c.mode == ConfidentialityMode::OpaqueScope)
+        .ok_or_else(|| format!("Node '{}' is not encrypted in OpaqueScope mode", node.id))?;
+    let expected_aad = SecretEnvelopeAad {
+        workspace_id: expected_workspace_id.to_string(),
+        node_id: node.id.clone(),
+        scope_id: conf.scope_id.clone(),
+        dek_epoch: conf.envelope.dek_epoch,
+        contract_hash: opaque_scope_aad_contract_hash(&conf.scope_id),
+        author: conf.envelope.author.clone(),
+    };
+    let plain_bytes = decrypt_secret_value(dek, &conf.envelope, &expected_aad, author_pk)?;
+    let payload: OpaqueNodePlaintext = serde_json::from_slice(&plain_bytes)
+        .map_err(|e| format!("Invalid decrypted OpaqueNodePlaintext for '{}': {e}", node.id))?;
+    Ok(payload.into_semantic_node())
+}
+
+/// Zero-key cryptographic verification of a `BodyOnly` or `OpaqueScope` confidentiality envelope
+/// for offline `ket fsck` and zero-key `ket-server` sync validation.
+pub fn verify_confidential_node_envelope(
+    node: &SemanticNode,
+    expected_workspace_id: Option<&str>,
+    registry: &KeyRegistry,
+) -> Result<(), String> {
+    let Some(ref conf) = node.confidentiality else {
+        return Ok(());
+    };
+    if conf.mode == ConfidentialityMode::Public {
+        return Ok(());
+    }
+    validate_scope_id(&conf.scope_id)?;
+    if conf.envelope.scope_id != conf.scope_id {
+        return Err(format!(
+            "Confidential node '{}' scope mismatch: '{}' vs '{}'",
+            node.id, conf.scope_id, conf.envelope.scope_id
+        ));
+    }
+    if let Some(ws_id) = expected_workspace_id {
+        if conf.envelope.workspace_id != ws_id {
+            return Err(format!(
+                "Confidential node '{}' workspaceId mismatch (expected '{ws_id}', got '{}')",
+                node.id, conf.envelope.workspace_id
+            ));
+        }
+    }
+    let author_pk = registry.get(&conf.envelope.author).ok_or_else(|| {
+        format!(
+            "Confidential node '{}' envelope signed by unknown actor '{}'",
+            node.id, conf.envelope.author
+        )
+    })?;
+    let expected_contract_hash = match conf.mode {
+        ConfidentialityMode::BodyOnly => hash_contract(&node.contract),
+        ConfidentialityMode::OpaqueScope => {
+            if node.module != OPAQUE_SCOPE_MODULE || node.file_path.is_some() {
+                return Err(format!(
+                    "OpaqueScope node '{}' must not expose cleartext module or file_path",
+                    node.id
+                ));
+            }
+            opaque_scope_aad_contract_hash(&conf.scope_id)
+        }
+        ConfidentialityMode::Public => unreachable!(),
+    };
+    let expected_aad = SecretEnvelopeAad {
+        workspace_id: expected_workspace_id
+            .map_or_else(|| conf.envelope.workspace_id.clone(), String::from),
+        node_id: node.id.clone(),
+        scope_id: conf.scope_id.clone(),
+        dek_epoch: conf.envelope.dek_epoch,
+        contract_hash: expected_contract_hash,
+        author: conf.envelope.author.clone(),
+    };
+    verify_secret_envelope(&conf.envelope, &expected_aad, author_pk)
 }
 
 #[cfg(test)]

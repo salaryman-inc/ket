@@ -435,7 +435,7 @@ impl LanguageRegistry {
                 .collect()
         };
         for node in graph.nodes.values() {
-            if node.kind == NodeKind::Asset || node.kind.is_secret() {
+            if node.kind == NodeKind::Asset || node.kind.is_secret() || node.is_opaque_scope() {
                 continue;
             }
             if self.factories.contains_key(&node.language)
@@ -566,6 +566,7 @@ impl LanguageRegistry {
             if node.kind != NodeKind::Asset
                 && !node.kind.is_polyglot_resource()
                 && !node.kind.is_secret()
+                && !node.is_opaque_scope()
             {
                 present_langs.insert(node.language.clone());
             }
@@ -610,6 +611,7 @@ impl LanguageRegistry {
                 if node.kind != NodeKind::Asset
                     && !node.kind.is_polyglot_resource()
                     && !node.kind.is_secret()
+                    && !node.is_opaque_scope()
                 {
                     touched_langs.insert(node.language.clone());
                 }
@@ -668,6 +670,7 @@ impl LanguageRegistry {
             if node.kind != NodeKind::Asset
                 && !node.kind.is_polyglot_resource()
                 && !node.kind.is_secret()
+                && !node.is_opaque_scope()
             {
                 present_langs.insert(node.language.clone());
             }
@@ -714,7 +717,7 @@ impl LanguageRegistry {
         );
         let ok = all_ok && type_errors.is_empty() && witness_results.iter().all(|w| w.passed);
         emit_verification_telemetry(total_ms, type_ms, wit_ms, proj_ms, 0, 1, ok, sandbox.as_ref());
-        Ok(VerificationResult {
+        let mut result = VerificationResult {
             ok,
             type_errors,
             witness_results,
@@ -726,7 +729,11 @@ impl LanguageRegistry {
                 ..ket_core::VerificationTimings::default()
             },
             sandbox,
-        })
+        };
+        if !policy.secret_redaction_values.is_empty() {
+            crate::secrets::scrub_verification_result(&mut result, &policy.secret_redaction_values);
+        }
+        Ok(result)
     }
 
     /// Incrementally verify `graph` and `witnesses` using a pooled [`crate::WarmVerifier`],

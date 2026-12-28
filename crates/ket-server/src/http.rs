@@ -1401,7 +1401,7 @@ async fn repo_events(
     Path((org, repo)): Path<(String, String)>,
 ) -> Response {
     let state_clone = state.clone();
-    let (caller, frontier) = match run_blocking(&state, move || {
+    let (caller, caller_policy, frontier) = match run_blocking(&state, move || {
         let caller = authenticate_repo(
             &state_clone,
             &org,
@@ -1412,6 +1412,7 @@ async fn repo_events(
             &[],
             false,
         )?;
+        let caller_policy = state_clone.manager.effective_read_policy(&caller)?;
         let frontier = state_clone
             .manager
             .metadata
@@ -1420,11 +1421,11 @@ async fn repo_events(
             .flatten()
             .and_then(|r| r.latest_frontier)
             .unwrap_or_else(|| "F0".to_string());
-        Ok((caller, frontier))
+        Ok((caller, caller_policy, frontier))
     })
     .await
     {
-        Ok(Ok(pair)) => pair,
+        Ok(Ok(triple)) => triple,
         Ok(Err(err)) | Err(err) => return error_response(&err),
     };
     let rx = state.manager.subscribe_repo_events(&caller.org, &caller.repo);
@@ -1433,24 +1434,35 @@ async fn repo_events(
         "frontier": frontier,
     })
     .to_string();
-    let updates = stream::unfold((rx, Some(initial)), |(mut rx, first)| async move {
-        let (name, data) = if let Some(init) = first {
-            ("connected".to_string(), init)
-        } else {
-            match rx.recv().await {
-                Ok(pair) => pair,
-                Err(broadcast::error::RecvError::Lagged(skipped)) => (
-                    "reset".to_string(),
-                    json!({ "skipped": skipped }).to_string(),
-                ),
-                Err(broadcast::error::RecvError::Closed) => return None,
-            }
-        };
-        Some((
-            Ok::<_, Infallible>(Event::default().event(name).data(data)),
-            (rx, None),
-        ))
-    });
+    let updates = stream::unfold(
+        (rx, Some(initial), caller_policy),
+        |(mut rx, first, policy)| async move {
+            let (name, data) = if let Some(init) = first {
+                ("connected".to_string(), init)
+            } else {
+                loop {
+                    match rx.recv().await {
+                        Ok(ev) => {
+                            if ev.is_permitted_for(&policy) {
+                                break (ev.event_name, ev.data);
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            break (
+                                "reset".to_string(),
+                                json!({ "skipped": skipped }).to_string(),
+                            );
+                        }
+                        Err(broadcast::error::RecvError::Closed) => return None,
+                    }
+                }
+            };
+            Some((
+                Ok::<_, Infallible>(Event::default().event(name).data(data)),
+                (rx, None, policy),
+            ))
+        },
+    );
     Sse::new(updates)
         .keep_alive(KeepAlive::default())
         .into_response()

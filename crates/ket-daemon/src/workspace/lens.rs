@@ -34,7 +34,12 @@ fn digest(bytes: impl AsRef<[u8]>) -> String {
 }
 
 fn language(rel: &str) -> Option<&'static str> {
-    if rel.ends_with(".d.ts") || ket_lang::suites::standalone_test(rel) {
+    if rel.ends_with(".d.ts")
+        || Path::new(rel)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("pyi"))
+        || ket_lang::suites::standalone_test(rel)
+    {
         return None;
     }
     match Path::new(rel)
@@ -165,7 +170,10 @@ fn project(
                 .or_default()
                 .insert(node.id.clone(), digest(&node.body));
             files.insert(rel.clone(), asset_bytes(node)?);
-        } else if !node.kind.is_polyglot_resource() && !node.kind.is_secret() {
+        } else if !node.kind.is_polyglot_resource()
+            && !node.kind.is_secret()
+            && !node.is_opaque_scope()
+        {
             languages.insert(node.language.as_str());
         }
     }
@@ -184,6 +192,7 @@ fn project(
                     node.language == lang
                         && !node.kind.is_polyglot_resource()
                         && !node.kind.is_secret()
+                        && !node.is_opaque_scope()
                 })
                 .map(|node| (node.id.clone(), digest(&node.body)))
                 .collect();
@@ -260,6 +269,28 @@ pub fn open_human_lens(
     }
     manifest.save(work_dir)?;
     Ok(manifest)
+}
+
+/// Open a capability- and confidentiality-scoped lens for a principal.
+///
+/// - Authorized principals holding a scope's DEK (and allowed by `policy.allowed_secret_scopes`
+///   and `policy.allowed_read_modules`) transparently receive decrypted source bodies.
+/// - Unauthorized principals/agents receive compilable contract stubs (`.d.ts`, `.pyi`, Rust
+///   `unimplemented!()` stubs) for `BodyOnly` and read-restricted modules, zero files for
+///   `OpaqueScope` modules, and schema-only `<REDACTED:scope>` `.env.example` / `.env` files.
+pub fn open_lens_for_actor(
+    ws: &KetWorkspaceServer,
+    work_dir: &Path,
+    policy: &ket_crypto::CapabilityPolicy,
+    enc_kp: Option<&ket_crypto::ActorEncryptionKeyPair>,
+) -> Result<LocalLensManifest, String> {
+    let view = ws.decrypt_graph_for_actor(policy, enc_kp)?;
+    let frontier = ws.repo.frontier_id();
+    if enc_kp.is_some() {
+        open_human_lens(&ws.registry, &view.graph, work_dir, &frontier)
+    } else {
+        open_agent_lens(&ws.registry, &view.graph, work_dir, &frontier)
+    }
 }
 
 pub fn sync_human_lens(

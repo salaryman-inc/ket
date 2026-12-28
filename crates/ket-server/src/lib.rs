@@ -34,8 +34,8 @@ pub use storage::{
 };
 pub use tenant::{
     hosted_workspace_id, ApprovePreviewRequest, AttachReleaseRequest, CertPopAuth,
-    CreatePreviewRequest, IssuedTenantToken, SyncVerificationMode, TenantCaller, TenantError,
-    TenantManager, UpdatePreviewDeploymentRequest, DEFAULT_TENANT_TOKEN_TTL_SECS,
+    CreatePreviewRequest, IssuedTenantToken, RepoSseEvent, SyncVerificationMode, TenantCaller,
+    TenantError, TenantManager, UpdatePreviewDeploymentRequest, DEFAULT_TENANT_TOKEN_TTL_SECS,
     MAX_TENANT_TOKEN_TTL_SECS,
 };
 

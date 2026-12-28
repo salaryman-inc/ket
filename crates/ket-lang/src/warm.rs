@@ -412,7 +412,10 @@ fn compute_graph_delta(prev: &SemanticGraph, next: &SemanticGraph) -> GraphDelta
             continue;
         }
         for node in old.into_iter().chain(new) {
-            if !node.kind.is_polyglot_resource() && !node.kind.is_secret() {
+            if !node.kind.is_polyglot_resource()
+                && !node.kind.is_secret()
+                && !node.is_opaque_scope()
+            {
                 dirty_lang_modules
                     .entry(node.language.clone())
                     .or_default()
@@ -436,6 +439,7 @@ fn compute_graph_delta(prev: &SemanticGraph, next: &SemanticGraph) -> GraphDelta
                     if ref_node.kind != NodeKind::Asset
                         && !ref_node.kind.is_polyglot_resource()
                         && !ref_node.kind.is_secret()
+                        && !ref_node.is_opaque_scope()
                     {
                         dirty_lang_modules
                             .entry(ref_node.language.clone())
@@ -1915,6 +1919,12 @@ impl PyWarmState {
                     }
                 }
                 fs::write(&dest, &m.code).map_err(|e| e.to_string())?;
+                if dest.extension().and_then(|e| e.to_str()) == Some("pyi") {
+                    let companion_py = dest.with_extension("py");
+                    if !companion_py.exists() {
+                        fs::write(&companion_py, &m.code).map_err(|e| e.to_string())?;
+                    }
+                }
                 self.written_py.insert(m.module_name.clone(), dest);
             }
             for dirty_mod in &dirty_mods {
@@ -2304,6 +2314,7 @@ impl WarmVerifier {
                     if old.kind != NodeKind::Asset
                         && !old.kind.is_polyglot_resource()
                         && !old.kind.is_secret()
+                        && !old.is_opaque_scope()
                     {
                         if let Some(count) = self.lang_counts.get_mut(&old.language) {
                             *count = count.saturating_sub(1);
@@ -2317,6 +2328,7 @@ impl WarmVerifier {
                     if new.kind != NodeKind::Asset
                         && !new.kind.is_polyglot_resource()
                         && !new.kind.is_secret()
+                        && !new.is_opaque_scope()
                     {
                         *self.lang_counts.entry(new.language.clone()).or_insert(0) += 1;
                     }
@@ -2328,6 +2340,7 @@ impl WarmVerifier {
                 if node.kind != NodeKind::Asset
                     && !node.kind.is_polyglot_resource()
                     && !node.kind.is_secret()
+                    && !node.is_opaque_scope()
                 {
                     *self.lang_counts.entry(node.language.clone()).or_insert(0) += 1;
                 }
@@ -2623,6 +2636,9 @@ impl WarmVerifier {
                     .to_owned(),
             );
         }
+        let force_bypass_typecheck = policy.force_unavailable_for_test
+            || policy.bypass_verification_cache
+            || !policy.secret_redaction_values.is_empty();
         if has_ts || has_svelte {
             let langs: &[&str] = &["ts", "svelte"];
             let cfg_digest = config_and_asset_digest(graph, TsWarmState::MARKERS, None);
@@ -2636,7 +2652,7 @@ impl WarmVerifier {
                 graph,
                 &cfg_digest,
                 salt.as_deref(),
-                policy.force_unavailable_for_test,
+                force_bypass_typecheck,
                 || {
                     self.ensure_ts_state(graph)?;
                     let res = self
@@ -2741,7 +2757,7 @@ impl WarmVerifier {
                     graph,
                     &cfg_digest,
                     salt.as_deref(),
-                    policy.force_unavailable_for_test,
+                    force_bypass_typecheck,
                     || {
                         self.ensure_rust_state(graph)?;
                         let res = self.rust.as_mut().unwrap().verify(graph, &[], policy)?;
@@ -2820,7 +2836,7 @@ impl WarmVerifier {
                     graph,
                     &cfg_digest,
                     salt.as_deref(),
-                    policy.force_unavailable_for_test,
+                    force_bypass_typecheck,
                     || {
                         self.ensure_py_state(graph)?;
                         let res = self.python.as_mut().unwrap().verify(graph, &[], policy)?;
@@ -2994,7 +3010,7 @@ impl WarmVerifier {
         let sandbox =
             merge_sandbox_telemetry(compiler_telemetry, aggregate_sandbox_telemetry(&witness_results));
         let ok = all_ok && type_errors.is_empty() && witness_results.iter().all(|w| w.passed);
-        Ok(VerificationResult {
+        let mut result = VerificationResult {
             ok,
             type_errors,
             witness_results,
@@ -3007,7 +3023,11 @@ impl WarmVerifier {
                 cache_misses,
             },
             sandbox,
-        })
+        };
+        if !policy.secret_redaction_values.is_empty() {
+            crate::secrets::scrub_verification_result(&mut result, &policy.secret_redaction_values);
+        }
+        Ok(result)
     }
 
     fn ensure_ts_state(&mut self, graph: &SemanticGraph) -> Result<(), String> {

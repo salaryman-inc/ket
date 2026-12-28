@@ -29,10 +29,11 @@ pub use crl::{
 };
 pub use envelope::{
     canonical_envelope_signing_payload, canonical_kem_binding_payload, canonical_secret_aad_bytes,
-    compute_envelope_sha512, decrypt_secret_value, derive_object_key, encrypt_secret_value,
-    verify_secret_envelope, verify_secret_node_envelopes, ActorEncryptionKeyPair, KeyringManifest,
-    ScopeDek, ScopeKeyring, ScopeKeyringEpoch, SecretEncryptParams, WrappedDekEntry, DEK_LEN,
-    ML_KEM_1024_ALGORITHM,
+    compute_envelope_sha512, decrypt_body_only_node, decrypt_opaque_node, decrypt_secret_value,
+    derive_object_key, encrypt_body_only_node, encrypt_opaque_node, encrypt_secret_value,
+    verify_confidential_node_envelope, verify_secret_envelope, verify_secret_node_envelopes,
+    ActorEncryptionKeyPair, KeyringManifest, ScopeDek, ScopeKeyring, ScopeKeyringEpoch,
+    SecretEncryptParams, WrappedDekEntry, DEK_LEN, ML_KEM_1024_ALGORITHM,
 };
 pub use lms::{
     canonical_release_manifest_bytes, canonical_release_root_recovery_bytes,
@@ -394,10 +395,24 @@ impl KeyRegistry {
     }
 }
 
+fn default_star_patterns() -> Vec<String> {
+    vec!["*".to_string()]
+}
+
+fn is_default_star_patterns(patterns: &[String]) -> bool {
+    patterns.len() == 1 && patterns[0] == "*"
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CapabilityPolicy {
     pub allowed_nodes: Vec<NodeId>,
+    /// Module patterns readable by this principal (default `["*"]` for backward compatibility).
+    #[serde(default = "default_star_patterns")]
+    pub allowed_read_modules: Vec<String>,
+    /// Confidentiality / secret scope patterns readable by this principal (default `[]`).
+    #[serde(default)]
+    pub allowed_secret_scopes: Vec<String>,
     pub allow_new_network_effect: bool,
     pub allow_new_db_effect: bool,
     #[serde(default)]
@@ -432,12 +447,20 @@ pub struct CapabilityPolicy {
     /// Permission to manage actors and capability policies.
     #[serde(default)]
     pub can_manage_policy: bool,
+    /// Permission to create/configure confidentiality scopes and grant/revoke scope principals.
+    #[serde(default)]
+    pub can_manage_scopes: bool,
+    /// Permission to rotate scope Data Encryption Keys (`DEK_vN -> DEK_v{N+1}`).
+    #[serde(default)]
+    pub can_rotate_deks: bool,
 }
 
 impl Default for CapabilityPolicy {
     fn default() -> Self {
         Self {
             allowed_nodes: vec!["*".to_string()],
+            allowed_read_modules: default_star_patterns(),
+            allowed_secret_scopes: vec![],
             allow_new_network_effect: false,
             allow_new_db_effect: false,
             protected_witnesses: vec![],
@@ -451,6 +474,8 @@ impl Default for CapabilityPolicy {
             can_sync_remote: false,
             can_excise_actors: false,
             can_manage_policy: false,
+            can_manage_scopes: false,
+            can_rotate_deks: false,
         }
     }
 }
@@ -460,6 +485,8 @@ impl CapabilityPolicy {
     pub fn operator_full() -> Self {
         Self {
             allowed_nodes: vec!["*".to_string()],
+            allowed_read_modules: default_star_patterns(),
+            allowed_secret_scopes: default_star_patterns(),
             allow_new_network_effect: true,
             allow_new_db_effect: true,
             protected_witnesses: vec![],
@@ -473,6 +500,8 @@ impl CapabilityPolicy {
             can_sync_remote: true,
             can_excise_actors: true,
             can_manage_policy: true,
+            can_manage_scopes: true,
+            can_rotate_deks: true,
         }
     }
 
@@ -480,6 +509,8 @@ impl CapabilityPolicy {
     pub fn operator_enrolled() -> Self {
         Self {
             allowed_nodes: vec!["*".to_string()],
+            allowed_read_modules: default_star_patterns(),
+            allowed_secret_scopes: default_star_patterns(),
             allow_new_network_effect: false,
             allow_new_db_effect: false,
             protected_witnesses: vec![],
@@ -493,6 +524,8 @@ impl CapabilityPolicy {
             can_sync_remote: true,
             can_excise_actors: true,
             can_manage_policy: true,
+            can_manage_scopes: true,
+            can_rotate_deks: true,
         }
     }
 
@@ -504,11 +537,16 @@ impl CapabilityPolicy {
         if self.can_approve_envs.is_empty() {
             self.can_approve_envs = vec!["*".to_string()];
         }
+        if self.allowed_secret_scopes.is_empty() {
+            self.allowed_secret_scopes = default_star_patterns();
+        }
         self.can_issue_certs = true;
         self.can_land_lens = true;
         self.can_sync_remote = true;
         self.can_excise_actors = true;
         self.can_manage_policy = true;
+        self.can_manage_scopes = true;
+        self.can_rotate_deks = true;
     }
 
     pub fn has_any_approval_capability(&self, target_env: &str) -> bool {
@@ -517,15 +555,70 @@ impl CapabilityPolicy {
             || self.can_approve_previews
             || allows_pattern(&self.can_approve_envs, target_env)
     }
+
+    /// Returns `true` if this policy grants read access to `module` (handling both `/` and `__` separators).
+    pub fn allows_read_module(&self, module: &str) -> bool {
+        if allows_pattern(&self.allowed_read_modules, module) {
+            return true;
+        }
+        if module.contains("__") {
+            let slash = module.replace("__", "/");
+            if allows_pattern(&self.allowed_read_modules, &slash) {
+                return true;
+            }
+        }
+        if module.contains('/') {
+            let dunder = module.replace('/', "__");
+            if allows_pattern(&self.allowed_read_modules, &dunder) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns `true` if this policy grants read/decryption access to confidentiality or secret `scope_id`.
+    pub fn allows_secret_scope(&self, scope_id: &str) -> bool {
+        allows_pattern(&self.allowed_secret_scopes, scope_id)
+    }
+
+    /// Returns `true` iff every capability in `self` is monotonically attenuated from `parent`.
+    pub fn attenuates_from(&self, parent: &Self) -> bool {
+        patterns_attenuate(&parent.allowed_nodes, &self.allowed_nodes)
+            && patterns_attenuate(&parent.allowed_read_modules, &self.allowed_read_modules)
+            && patterns_attenuate(&parent.allowed_secret_scopes, &self.allowed_secret_scopes)
+            && (!self.allow_new_network_effect || parent.allow_new_network_effect)
+            && (!self.allow_new_db_effect || parent.allow_new_db_effect)
+            && parent
+                .protected_witnesses
+                .iter()
+                .all(|w| self.protected_witnesses.contains(w))
+            && (!self.allow_protected_witness_edits || parent.allow_protected_witness_edits)
+            && (!self.can_approve_effects || parent.can_approve_effects)
+            && (!self.can_approve_protected_witnesses || parent.can_approve_protected_witnesses)
+            && (!self.can_approve_previews || parent.can_approve_previews)
+            && patterns_attenuate(&parent.can_approve_envs, &self.can_approve_envs)
+            && (!self.can_issue_certs || parent.can_issue_certs)
+            && (!self.can_land_lens || parent.can_land_lens)
+            && (!self.can_sync_remote || parent.can_sync_remote)
+            && (!self.can_excise_actors || parent.can_excise_actors)
+            && (!self.can_manage_policy || parent.can_manage_policy)
+            && (!self.can_manage_scopes || parent.can_manage_scopes)
+            && (!self.can_rotate_deks || parent.can_rotate_deks)
+    }
 }
 
 fn pattern_covers(pattern: &str, value: &str) -> bool {
     if pattern == "*" || pattern == value {
         return true;
     }
+    if let Some(prefix) = pattern.strip_suffix("/**") {
+        if let Some(rest) = value.strip_prefix(prefix).and_then(|s| s.strip_prefix('/')) {
+            return !rest.is_empty();
+        }
+    }
     if let Some(prefix) = pattern.strip_suffix("/*") {
         if let Some(rest) = value.strip_prefix(prefix).and_then(|s| s.strip_prefix('/')) {
-            return !rest.is_empty() && !rest.contains('/');
+            return !rest.is_empty() && rest != "**" && !rest.contains('/');
         }
     }
     false
@@ -542,6 +635,117 @@ pub fn patterns_attenuate(issuer_patterns: &[String], child_patterns: &[String])
     child_patterns
         .iter()
         .all(|child| child != "*" && issuer_patterns.iter().any(|issuer| pattern_covers(issuer, child)))
+}
+
+/// Strictly monotonic pattern-list intersection preserving wildcard specificity.
+///
+/// Always satisfies `patterns_attenuate(a, &out) && patterns_attenuate(b, &out)`.
+pub fn intersect_patterns(a: &[String], b: &[String]) -> Vec<String> {
+    if a.iter().any(|p| p == "*") {
+        return b.to_vec();
+    }
+    if b.iter().any(|p| p == "*") {
+        return a.to_vec();
+    }
+    let mut out = Vec::new();
+    for p in a {
+        if b.iter().any(|q| pattern_covers(q, p)) && !out.contains(p) {
+            out.push(p.clone());
+        }
+    }
+    for q in b {
+        if a.iter().any(|p| pattern_covers(p, q)) && !out.contains(q) {
+            out.push(q.clone());
+        }
+    }
+    out
+}
+
+/// Strictly monotonic intersection of two [`CapabilityPolicy`] values.
+///
+/// The returned policy always attenuates from both `a` and `b` (`out.attenuates_from(a)` and
+/// `out.attenuates_from(b)`).
+pub fn intersect_capability_policies(a: &CapabilityPolicy, b: &CapabilityPolicy) -> CapabilityPolicy {
+    let mut protected: std::collections::BTreeSet<String> =
+        a.protected_witnesses.iter().cloned().collect();
+    protected.extend(b.protected_witnesses.iter().cloned());
+    CapabilityPolicy {
+        allowed_nodes: intersect_patterns(&a.allowed_nodes, &b.allowed_nodes),
+        allowed_read_modules: intersect_patterns(&a.allowed_read_modules, &b.allowed_read_modules),
+        allowed_secret_scopes: intersect_patterns(
+            &a.allowed_secret_scopes,
+            &b.allowed_secret_scopes,
+        ),
+        allow_new_network_effect: a.allow_new_network_effect && b.allow_new_network_effect,
+        allow_new_db_effect: a.allow_new_db_effect && b.allow_new_db_effect,
+        protected_witnesses: protected.into_iter().collect(),
+        allow_protected_witness_edits: a.allow_protected_witness_edits
+            && b.allow_protected_witness_edits,
+        can_approve_effects: a.can_approve_effects && b.can_approve_effects,
+        can_approve_protected_witnesses: a.can_approve_protected_witnesses
+            && b.can_approve_protected_witnesses,
+        can_approve_previews: a.can_approve_previews && b.can_approve_previews,
+        can_approve_envs: intersect_patterns(&a.can_approve_envs, &b.can_approve_envs),
+        can_issue_certs: a.can_issue_certs && b.can_issue_certs,
+        can_land_lens: a.can_land_lens && b.can_land_lens,
+        can_sync_remote: a.can_sync_remote && b.can_sync_remote,
+        can_excise_actors: a.can_excise_actors && b.can_excise_actors,
+        can_manage_policy: a.can_manage_policy && b.can_manage_policy,
+        can_manage_scopes: a.can_manage_scopes && b.can_manage_scopes,
+        can_rotate_deks: a.can_rotate_deks && b.can_rotate_deks,
+    }
+}
+
+/// Authorize a scope-management operation (create/grant/revoke scope) with optional
+/// separation-of-duties co-signer (`cosigner_id != actor_id`).
+pub fn authorize_scope_management(
+    actor_id: &str,
+    actor_policy: &CapabilityPolicy,
+    cosigner: Option<(&str, &CapabilityPolicy)>,
+) -> Result<(), String> {
+    if actor_policy.can_manage_scopes {
+        return Ok(());
+    }
+    if let Some((cosigner_id, cosigner_policy)) = cosigner {
+        if cosigner_id == actor_id {
+            return Err("Actor cannot self-cosign scope management".to_string());
+        }
+        if cosigner_policy.can_manage_scopes {
+            return Ok(());
+        }
+        return Err(format!(
+            "Co-signer '{cosigner_id}' lacks scope management capability (canManageScopes)"
+        ));
+    }
+    Err(format!(
+        "Actor '{actor_id}' lacks scope management capability (canManageScopes) or independent co-signer"
+    ))
+}
+
+/// Authorize a scope DEK rotation operation with optional separation-of-duties co-signer
+/// (`cosigner_id != actor_id`).
+pub fn authorize_dek_rotation(
+    actor_id: &str,
+    actor_policy: &CapabilityPolicy,
+    cosigner: Option<(&str, &CapabilityPolicy)>,
+) -> Result<(), String> {
+    if actor_policy.can_rotate_deks {
+        return Ok(());
+    }
+    if let Some((cosigner_id, cosigner_policy)) = cosigner {
+        if cosigner_id == actor_id {
+            return Err("Actor cannot self-cosign DEK rotation".to_string());
+        }
+        if cosigner_policy.can_rotate_deks {
+            return Ok(());
+        }
+        return Err(format!(
+            "Co-signer '{cosigner_id}' lacks DEK rotation capability (canRotateDeks)"
+        ));
+    }
+    Err(format!(
+        "Actor '{actor_id}' lacks DEK rotation capability (canRotateDeks) or independent co-signer"
+    ))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1237,6 +1441,12 @@ const fn is_false(v: &bool) -> bool {
 #[serde(rename_all = "camelCase")]
 pub struct CertScope {
     pub allowed_modules: Vec<String>,
+    /// Module patterns readable by the certificate subject (default `["*"]` for backward compatibility).
+    #[serde(default = "default_star_patterns", skip_serializing_if = "is_default_star_patterns")]
+    pub allowed_read_modules: Vec<String>,
+    /// Confidentiality / secret scope patterns readable by the certificate subject (default `[]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_secret_scopes: Vec<String>,
     pub allowed_envs: Vec<String>,
     pub allow_network_effects: bool,
     pub allow_db_effects: bool,
@@ -1261,6 +1471,10 @@ pub struct CertScope {
     pub can_sync_remote: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub can_excise_actors: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub can_manage_scopes: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub can_rotate_deks: bool,
     /// Optional `<org>/<repo>` tenant scope list for multi-tenant `ket-server` certificates.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_repos: Vec<String>,
@@ -1270,6 +1484,8 @@ impl Default for CertScope {
     fn default() -> Self {
         Self {
             allowed_modules: vec!["*".to_string()],
+            allowed_read_modules: default_star_patterns(),
+            allowed_secret_scopes: vec![],
             allowed_envs: vec!["dev".to_string()],
             allow_network_effects: false,
             allow_db_effects: false,
@@ -1283,6 +1499,8 @@ impl Default for CertScope {
             can_land_lens: false,
             can_sync_remote: false,
             can_excise_actors: false,
+            can_manage_scopes: false,
+            can_rotate_deks: false,
             allowed_repos: vec![],
         }
     }
@@ -1326,6 +1544,22 @@ pub fn verify_cert_attenuation(
         return Err("Child certificate allowedNodes exceeds issuer authority".to_string());
     }
     if let Some(child_scope) = &child_cert.scope {
+        if !patterns_attenuate(
+            &issuer_policy.allowed_read_modules,
+            &child_scope.allowed_read_modules,
+        ) {
+            return Err(
+                "Child certificate allowedReadModules exceeds issuer policy".to_string(),
+            );
+        }
+        if !patterns_attenuate(
+            &issuer_policy.allowed_secret_scopes,
+            &child_scope.allowed_secret_scopes,
+        ) {
+            return Err(
+                "Child certificate allowedSecretScopes exceeds issuer policy".to_string(),
+            );
+        }
         if child_scope.allow_network_effects && !issuer_policy.allow_new_network_effect {
             return Err("Child certificate cannot grant allowNetworkEffects beyond issuer policy".to_string());
         }
@@ -1359,6 +1593,12 @@ pub fn verify_cert_attenuation(
         if child_scope.can_excise_actors && !issuer_policy.can_excise_actors {
             return Err("Child certificate cannot grant canExciseActors beyond issuer policy".to_string());
         }
+        if child_scope.can_manage_scopes && !issuer_policy.can_manage_scopes {
+            return Err("Child certificate cannot grant canManageScopes beyond issuer policy".to_string());
+        }
+        if child_scope.can_rotate_deks && !issuer_policy.can_rotate_deks {
+            return Err("Child certificate cannot grant canRotateDeks beyond issuer policy".to_string());
+        }
     }
     if issuer_requires_approval
         && !child_cert
@@ -1387,6 +1627,22 @@ pub fn verify_cert_attenuation(
         };
         if !patterns_attenuate(&parent_scope.allowed_modules, &child_scope.allowed_modules) {
             return Err("Child certificate allowedModules exceeds issuer certificate scope".to_string());
+        }
+        if !patterns_attenuate(
+            &parent_scope.allowed_read_modules,
+            &child_scope.allowed_read_modules,
+        ) {
+            return Err(
+                "Child certificate allowedReadModules exceeds issuer certificate scope".to_string(),
+            );
+        }
+        if !patterns_attenuate(
+            &parent_scope.allowed_secret_scopes,
+            &child_scope.allowed_secret_scopes,
+        ) {
+            return Err(
+                "Child certificate allowedSecretScopes exceeds issuer certificate scope".to_string(),
+            );
         }
         if !patterns_attenuate(&parent_scope.allowed_envs, &child_scope.allowed_envs) {
             return Err("Child certificate allowedEnvs exceeds issuer certificate scope".to_string());
@@ -1423,6 +1679,12 @@ pub fn verify_cert_attenuation(
         }
         if child_scope.can_excise_actors && !parent_scope.can_excise_actors {
             return Err("Child certificate cannot grant canExciseActors beyond issuer cert".to_string());
+        }
+        if child_scope.can_manage_scopes && !parent_scope.can_manage_scopes {
+            return Err("Child certificate cannot grant canManageScopes beyond issuer cert".to_string());
+        }
+        if child_scope.can_rotate_deks && !parent_scope.can_rotate_deks {
+            return Err("Child certificate cannot grant canRotateDeks beyond issuer cert".to_string());
         }
         if parent_scope.require_approval && !child_scope.require_approval {
             return Err("Approval-gated issuer cert cannot mint an ungated child cert".to_string());
@@ -2930,6 +3192,7 @@ mod tests {
             span_indexed: false,
             assumptions: vec![],
             secret_metadata: None,
+            confidentiality: None,
         }
     }
 

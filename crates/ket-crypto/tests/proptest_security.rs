@@ -8,10 +8,11 @@ use ket_core::{
     SymbolSpanRef,
 };
 use ket_crypto::{
-    allows_pattern, authorize_cosigner, authorize_patch, partition_for_excision,
-    patterns_attenuate, prune_expired_crl_entries, verify_cert_attenuation, AuthDecision,
-    CapabilityPolicy, CertScope, CrlEntry, OrgCapabilityPolicy, RepoCapabilityOverride,
-    ShortLivedCert,
+    allows_pattern, authorize_cosigner, authorize_dek_rotation, authorize_patch,
+    authorize_scope_management, intersect_capability_policies, intersect_patterns,
+    partition_for_excision, patterns_attenuate, prune_expired_crl_entries, verify_cert_attenuation,
+    AuthDecision, CapabilityPolicy, CertScope, CrlEntry, OrgCapabilityPolicy,
+    RepoCapabilityOverride, ShortLivedCert,
 };
 use proptest::prelude::*;
 use std::collections::BTreeSet;
@@ -56,7 +57,7 @@ fn arb_candidate_value() -> impl Strategy<Value = String> {
 
 fn arb_capability_policy() -> impl Strategy<Value = CapabilityPolicy> {
     (
-        arb_pattern_list(),
+        (arb_pattern_list(), arb_pattern_list(), arb_pattern_list()),
         any::<bool>(),
         any::<bool>(),
         prop::collection::vec(
@@ -68,11 +69,19 @@ fn arb_capability_policy() -> impl Strategy<Value = CapabilityPolicy> {
         any::<bool>(),
         any::<bool>(),
         arb_pattern_list(),
-        (any::<bool>(), any::<bool>(), any::<bool>(), any::<bool>(), any::<bool>()),
+        (
+            any::<bool>(),
+            any::<bool>(),
+            any::<bool>(),
+            any::<bool>(),
+            any::<bool>(),
+            any::<bool>(),
+            any::<bool>(),
+        ),
     )
         .prop_map(
             |(
-                allowed_nodes,
+                (allowed_nodes, allowed_read_modules, allowed_secret_scopes),
                 allow_new_network_effect,
                 allow_new_db_effect,
                 protected_witnesses,
@@ -87,9 +96,13 @@ fn arb_capability_policy() -> impl Strategy<Value = CapabilityPolicy> {
                     can_sync_remote,
                     can_excise_actors,
                     can_manage_policy,
+                    can_manage_scopes,
+                    can_rotate_deks,
                 ),
             )| CapabilityPolicy {
                 allowed_nodes,
+                allowed_read_modules,
+                allowed_secret_scopes,
                 allow_new_network_effect,
                 allow_new_db_effect,
                 protected_witnesses,
@@ -103,13 +116,19 @@ fn arb_capability_policy() -> impl Strategy<Value = CapabilityPolicy> {
                 can_sync_remote,
                 can_excise_actors,
                 can_manage_policy,
+                can_manage_scopes,
+                can_rotate_deks,
             },
         )
 }
 
 fn arb_repo_override() -> impl Strategy<Value = RepoCapabilityOverride> {
     (
-        prop::option::of(arb_pattern_list()),
+        (
+            prop::option::of(arb_pattern_list()),
+            prop::option::of(arb_pattern_list()),
+            prop::option::of(arb_pattern_list()),
+        ),
         prop::option::of(any::<bool>()),
         prop::option::of(any::<bool>()),
         prop::collection::vec(Just("w_extra".to_string()), 0..=1),
@@ -126,6 +145,8 @@ fn arb_repo_override() -> impl Strategy<Value = RepoCapabilityOverride> {
             prop::option::of(any::<bool>()),
             prop::option::of(any::<bool>()),
             prop::option::of(any::<bool>()),
+            prop::option::of(any::<bool>()),
+            prop::option::of(any::<bool>()),
         ),
         (
             prop::option::of(any::<bool>()),
@@ -135,7 +156,7 @@ fn arb_repo_override() -> impl Strategy<Value = RepoCapabilityOverride> {
     )
         .prop_map(
             |(
-                allowed_nodes,
+                (allowed_nodes, allowed_read_modules, allowed_secret_scopes),
                 allow_new_network_effect,
                 allow_new_db_effect,
                 extra_protected_witnesses,
@@ -152,10 +173,14 @@ fn arb_repo_override() -> impl Strategy<Value = RepoCapabilityOverride> {
                     can_sync_remote,
                     can_excise_actors,
                     can_manage_policy,
+                    can_manage_scopes,
+                    can_rotate_deks,
                 ),
                 (require_approval, allowed_envs, allowed_modules),
             )| RepoCapabilityOverride {
                 allowed_nodes,
+                allowed_read_modules,
+                allowed_secret_scopes,
                 allow_new_network_effect,
                 allow_new_db_effect,
                 extra_protected_witnesses,
@@ -169,6 +194,8 @@ fn arb_repo_override() -> impl Strategy<Value = RepoCapabilityOverride> {
                 can_sync_remote,
                 can_excise_actors,
                 can_manage_policy,
+                can_manage_scopes,
+                can_rotate_deks,
                 require_approval,
                 allowed_envs,
                 allowed_modules,
@@ -471,6 +498,7 @@ fn build_rich_patch_log(specs: &[RichPatchSpec]) -> Vec<CausalPatch> {
                     symbol_spans: spans.unwrap_or_default(),
                     assumptions: vec![],
                     secret_metadata: None,
+                    confidentiality: None,
                 },
             },
             1 => GraphOp::MoveNode {
@@ -1023,6 +1051,108 @@ proptest! {
                     child
                 );
             }
+        }
+    }
+
+    #[test]
+    fn granular_read_and_scope_capabilities_are_strictly_monotonic(
+        a in arb_capability_policy(),
+        b in arb_capability_policy(),
+        override_cfg in arb_repo_override(),
+        parent_read in arb_pattern_list(),
+        child_read in arb_pattern_list(),
+        parent_secret in arb_pattern_list(),
+        child_secret in arb_pattern_list(),
+        parent_manage_scopes in any::<bool>(),
+        child_manage_scopes in any::<bool>(),
+        parent_rotate_deks in any::<bool>(),
+        child_rotate_deks in any::<bool>(),
+        cand in arb_candidate_value(),
+    ) {
+        let inter = intersect_capability_policies(&a, &b);
+        prop_assert!(inter.attenuates_from(&a));
+        prop_assert!(inter.attenuates_from(&b));
+        if inter.allows_read_module(&cand) {
+            prop_assert!(a.allows_read_module(&cand) && b.allows_read_module(&cand));
+        }
+        if inter.allows_secret_scope(&cand) {
+            prop_assert!(a.allows_secret_scope(&cand) && b.allows_secret_scope(&cand));
+        }
+
+        let pat_inter = intersect_patterns(&parent_read, &child_read);
+        prop_assert!(patterns_attenuate(&parent_read, &pat_inter));
+        prop_assert!(patterns_attenuate(&child_read, &pat_inter));
+
+        let org = OrgCapabilityPolicy::new("acme", a.clone());
+        if let Ok((merged, _)) = org.merge_repo_override("app", &override_cfg) {
+            prop_assert!(patterns_attenuate(
+                &a.allowed_read_modules,
+                &merged.allowed_read_modules
+            ));
+            prop_assert!(patterns_attenuate(
+                &a.allowed_secret_scopes,
+                &merged.allowed_secret_scopes
+            ));
+            prop_assert!(!merged.can_manage_scopes || a.can_manage_scopes);
+            prop_assert!(!merged.can_rotate_deks || a.can_rotate_deks);
+        }
+
+        let mut issuer_pol = CapabilityPolicy::operator_full();
+        issuer_pol.allowed_read_modules = parent_read.clone();
+        issuer_pol.allowed_secret_scopes = parent_secret.clone();
+        issuer_pol.can_manage_scopes = parent_manage_scopes;
+        issuer_pol.can_rotate_deks = parent_rotate_deks;
+
+        let parent_cert = ShortLivedCert {
+            cert_id: "parent-1".to_string(),
+            actor_id: "parent".to_string(),
+            issuer_id: "ca".to_string(),
+            not_before: 100,
+            not_after: 500,
+            subject_public_key_b64: "pub".to_string(),
+            allowed_nodes: vec!["*".to_string()],
+            scope: Some(CertScope {
+                can_issue_certs: true,
+                allowed_read_modules: parent_read.clone(),
+                allowed_secret_scopes: parent_secret.clone(),
+                can_manage_scopes: parent_manage_scopes,
+                can_rotate_deks: parent_rotate_deks,
+                ..CertScope::default()
+            }),
+            issuer_cert_id: None,
+            issuer_signature: None,
+        };
+        let child_cert = ShortLivedCert {
+            cert_id: "child-1".to_string(),
+            actor_id: "child".to_string(),
+            issuer_id: "parent".to_string(),
+            not_before: 100,
+            not_after: 400,
+            subject_public_key_b64: "pub2".to_string(),
+            allowed_nodes: vec!["*".to_string()],
+            scope: Some(CertScope {
+                allowed_read_modules: child_read.clone(),
+                allowed_secret_scopes: child_secret.clone(),
+                can_manage_scopes: child_manage_scopes,
+                can_rotate_deks: child_rotate_deks,
+                ..CertScope::default()
+            }),
+            issuer_cert_id: Some("parent-1".to_string()),
+            issuer_signature: None,
+        };
+        let att_res = verify_cert_attenuation(&issuer_pol, false, Some(&parent_cert), &child_cert);
+        if att_res.is_ok() {
+            prop_assert!(patterns_attenuate(&parent_read, &child_read));
+            prop_assert!(patterns_attenuate(&parent_secret, &child_secret));
+            prop_assert!(!child_manage_scopes || parent_manage_scopes);
+            prop_assert!(!child_rotate_deks || parent_rotate_deks);
+        }
+
+        if !a.can_manage_scopes {
+            prop_assert!(authorize_scope_management("alice", &a, Some(("alice", &b))).is_err());
+        }
+        if !a.can_rotate_deks {
+            prop_assert!(authorize_dek_rotation("alice", &a, Some(("alice", &b))).is_err());
         }
     }
 }

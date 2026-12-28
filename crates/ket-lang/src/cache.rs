@@ -212,13 +212,17 @@ impl CachedVerificationPayload {
     }
 }
 
-/// Returns `true` when `policy` enforces deterministic network-isolated sandboxing
-/// suitable for verification cache reads and writes.
+/// Returns `true` when `policy` is safe for verification cache reads and writes.
+///
+/// Requires deterministic network-isolated sandboxing and no decrypted secrets or confidential
+/// modules that mandate cache bypass.
 pub const fn sandbox_policy_is_cacheable(policy: &SandboxPolicy) -> bool {
     !policy.unsafe_allow_unsandboxed
         && !policy.allow_network
         && policy.require_network_isolation
         && !policy.force_unavailable_for_test
+        && !policy.bypass_verification_cache
+        && policy.secret_redaction_values.is_empty()
 }
 
 fn is_cacheable_telemetry(telemetry: &ket_core::SandboxTelemetry) -> bool {
@@ -2736,6 +2740,7 @@ mod tests {
             span_indexed: true,
             assumptions: vec![],
             secret_metadata: None,
+            confidentiality: None,
         };
         let caller = SemanticNode {
             id: "caller".into(),
@@ -2782,6 +2787,7 @@ mod tests {
             span_indexed: true,
             assumptions: vec![],
             secret_metadata: None,
+            confidentiality: None,
         };
         let g1 = SemanticGraph::new([leaf.clone(), caller.clone()]);
         let w = Witness {
@@ -2963,6 +2969,7 @@ mod tests {
                 span_indexed: true,
                 assumptions: vec![],
             secret_metadata: None,
+            confidentiality: None,
             }
         };
 

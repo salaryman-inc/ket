@@ -723,6 +723,7 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
                     span_indexed: true,
                     assumptions: vec![],
                     secret_metadata: None,
+                    confidentiality: None,
                 });
             }
         }
@@ -936,6 +937,7 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
                         span_indexed: true,
                         assumptions: vec![],
                     secret_metadata: None,
+                    confidentiality: None,
                     },
                 });
             }
@@ -963,9 +965,15 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
             let raw_nodes: Vec<&SemanticNode> = graph
                 .get_nodes_by_module(module)
                 .into_iter()
-                .filter(|n| n.language == "ts" && n.kind != NodeKind::Asset)
+                .filter(|n| n.language == "ts" && n.kind != NodeKind::Asset && !n.is_opaque_scope())
                 .collect();
             if raw_nodes.is_empty() {
+                continue;
+            }
+            if raw_nodes.iter().all(|n| n.is_body_only()) {
+                if let Some(stub_mod) = crate::stubs::project_contract_stub_module(graph, module, "ts")? {
+                    out.push(stub_mod);
+                }
                 continue;
             }
             let ordered = graph.order_module_nodes(&raw_nodes);
@@ -981,12 +989,29 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
             for n in &ordered {
                 for e in &n.edges {
                     if let Some(target) = graph.get_node(&e.to) {
-                        if target.language == "ts" && target.module != *module {
+                        if target.language == "ts"
+                            && target.module != *module
+                            && !target.is_opaque_scope()
+                        {
                             let target_fp = target
                                 .file_path
                                 .clone()
                                 .unwrap_or_else(|| format!("{}.ts", target.module));
-                            let spec = relative_import_specifier(&exact_path, &target_fp);
+                            let target_mod_all_body_only = graph
+                                .get_nodes_by_module(&target.module)
+                                .into_iter()
+                                .filter(|m| {
+                                    m.language == "ts"
+                                        && m.kind != NodeKind::Asset
+                                        && !m.is_opaque_scope()
+                                })
+                                .all(SemanticNode::is_body_only);
+                            let raw_spec = relative_import_specifier(&exact_path, &target_fp);
+                            let spec = if target_mod_all_body_only {
+                                crate::stubs::stub_ts_import_specifier(&raw_spec)
+                            } else {
+                                raw_spec
+                            };
                             let entry = imports_by_target.entry(spec).or_default();
                             if target.kind == NodeKind::Type {
                                 entry.1.insert(target.name.clone());
@@ -1035,7 +1060,14 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
                 sections.push(generated_imports.join("\n"));
             }
             for n in &ordered {
-                let rendered = render_ts_node_capture_safe(n, graph)?;
+                let rendered = if n.is_body_only() {
+                    crate::stubs::render_node_contract_stub(n, graph)?
+                } else {
+                    render_ts_node_capture_safe(n, graph)?
+                };
+                if rendered.trim().is_empty() {
+                    continue;
+                }
                 if let Some(trivia) = n.leading_trivia.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     sections.push(format!("{trivia}\n{}", rendered.trim()));
                 } else {

@@ -427,7 +427,11 @@ fn extract_call_env_refs(
 
 /// Extract all live environment variable accesses from TS/Svelte, Rust, or Python code.
 pub fn extract_env_var_refs(node: &SemanticNode) -> Vec<EnvVarReference> {
-    if node.kind == NodeKind::Asset || node.kind.is_polyglot_resource() || node.kind.is_secret() {
+    if node.kind == NodeKind::Asset
+        || node.kind.is_polyglot_resource()
+        || node.kind.is_secret()
+        || node.is_confidential()
+    {
         return Vec::new();
     }
     let code = &node.body;
@@ -540,6 +544,7 @@ fn collect_declared_env_contracts(
                 span_indexed: true,
                 assumptions: vec![],
                 secret_metadata: None,
+            confidentiality: None,
             };
             declared.insert(
                 meta.key_name.clone(),
@@ -932,7 +937,7 @@ pub fn scan_text_for_plaintext_secrets(node_id: &str, text: &str) -> Vec<SecretL
 pub fn scan_graph_for_plaintext_secrets(graph: &SemanticGraph) -> Vec<SecretLeakFinding> {
     let mut findings = Vec::new();
     for node in graph.nodes.values() {
-        if node.kind.is_polyglot_resource() {
+        if node.kind.is_polyglot_resource() || node.is_confidential() {
             continue;
         }
         if node.kind.is_secret() {
@@ -1018,6 +1023,97 @@ pub fn render_redacted_env_projection(graph: &SemanticGraph) -> Option<String> {
     Some(lines.join("\n"))
 }
 
+/// Replacement marker inserted whenever a known decrypted secret byte sequence is scrubbed
+/// from compiler/witness diagnostics or UI logs.
+pub const SCRUBBED_SECRET_PLACEHOLDER: &str = "[REDACTED_SECRET]";
+
+/// Scrub every known decrypted secret byte sequence (including UTF-8 and base64-encoded forms)
+/// from `text` before returning diagnostics to agents or UI logs.
+pub fn scrub_secrets_from_text(text: &str, secret_values: &[Vec<u8>]) -> String {
+    use base64::engine::general_purpose::STANDARD as B64;
+    use base64::Engine;
+
+    if text.is_empty() || secret_values.is_empty() {
+        return text.to_string();
+    }
+
+    let mut needles: Vec<String> = Vec::new();
+    for raw in secret_values {
+        if raw.is_empty() {
+            continue;
+        }
+        if let Ok(s) = std::str::from_utf8(raw) {
+            if !s.is_empty() {
+                needles.push(s.to_string());
+                let trimmed = s.trim();
+                if !trimmed.is_empty() && trimmed != s {
+                    needles.push(trimmed.to_string());
+                }
+            }
+        }
+        if raw.len() >= 8 {
+            needles.push(B64.encode(raw));
+        }
+    }
+    needles.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    needles.dedup();
+
+    let mut out = text.to_string();
+    for needle in &needles {
+        if !needle.is_empty() && out.contains(needle.as_str()) {
+            out = out.replace(needle.as_str(), SCRUBBED_SECRET_PLACEHOLDER);
+        }
+    }
+    out
+}
+
+/// Scrub every known decrypted secret byte sequence from all compiler errors, witness errors,
+/// counterexamples, and sandbox telemetry details inside a [`ket_core::VerificationResult`].
+pub fn scrub_verification_result(
+    result: &mut ket_core::VerificationResult,
+    secret_values: &[Vec<u8>],
+) {
+    if secret_values.is_empty() {
+        return;
+    }
+    for err in &mut result.type_errors {
+        *err = scrub_secrets_from_text(err, secret_values);
+    }
+    for w in &mut result.witness_results {
+        w.description = scrub_secrets_from_text(&w.description, secret_values);
+        if let Some(ref mut err) = w.error {
+            *err = scrub_secrets_from_text(err, secret_values);
+        }
+        if let Some(ref mut tel) = w.sandbox {
+            if let Some(ref mut detail) = tel.detail {
+                *detail = scrub_secrets_from_text(detail, secret_values);
+            }
+        }
+        if let Some(ref mut ce) = w.counterexample {
+            if let Some(ref mut inp) = ce.minimal_input {
+                *inp = scrub_secrets_from_text(inp, secret_values);
+            }
+            if let Some(ref mut raw) = ce.raw_excerpt {
+                *raw = scrub_secrets_from_text(raw, secret_values);
+            }
+            if let Some(ref mut code) = ce.replay_code {
+                *code = scrub_secrets_from_text(code, secret_values);
+            }
+            for step in &mut ce.steps {
+                step.state = scrub_secrets_from_text(&step.state, secret_values);
+                if let Some(ref mut act) = step.action {
+                    *act = scrub_secrets_from_text(act, secret_values);
+                }
+            }
+        }
+    }
+    if let Some(ref mut tel) = result.sandbox {
+        if let Some(ref mut detail) = tel.detail {
+            *detail = scrub_secrets_from_text(detail, secret_values);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1049,6 +1145,7 @@ mod tests {
             span_indexed: true,
             assumptions: vec![],
             secret_metadata: None,
+            confidentiality: None,
         }
     }
 

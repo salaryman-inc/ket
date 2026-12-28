@@ -91,13 +91,21 @@ impl Workspace {
 
     pub(crate) fn write(&self, modules: &[ProjectedModule]) -> Result<Vec<PathBuf>, String> {
         let mut files = vec![];
+        let mut written_paths = BTreeSet::new();
         for module in modules {
-            let path = write_output_file(
-                &self.sources,
-                module.file_path.as_deref().unwrap_or(&module.file_name),
-                &module.code,
-            )?;
+            let rel = module.file_path.as_deref().unwrap_or(&module.file_name);
+            let path = write_output_file(&self.sources, rel, &module.code)?;
+            written_paths.insert(rel.to_string());
             files.push(path);
+        }
+        for module in modules {
+            let rel = module.file_path.as_deref().unwrap_or(&module.file_name);
+            if let Some(stem) = rel.strip_suffix(".pyi") {
+                let runtime_rel = format!("{stem}.py");
+                if !written_paths.contains(&runtime_rel) {
+                    let _ = write_output_file(&self.sources, &runtime_rel, &module.code)?;
+                }
+            }
         }
         Ok(files)
     }
