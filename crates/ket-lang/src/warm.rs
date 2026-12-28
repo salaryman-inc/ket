@@ -412,7 +412,10 @@ fn compute_graph_delta(prev: &SemanticGraph, next: &SemanticGraph) -> GraphDelta
             continue;
         }
         for node in old.into_iter().chain(new) {
-            if !node.kind.is_polyglot_resource() && !node.kind.is_secret() {
+            if !node.kind.is_polyglot_resource()
+                && !node.kind.is_secret()
+                && !node.kind.is_resource_semantic()
+            {
                 dirty_lang_modules
                     .entry(node.language.clone())
                     .or_default()
@@ -436,6 +439,7 @@ fn compute_graph_delta(prev: &SemanticGraph, next: &SemanticGraph) -> GraphDelta
                     if ref_node.kind != NodeKind::Asset
                         && !ref_node.kind.is_polyglot_resource()
                         && !ref_node.kind.is_secret()
+                        && !ref_node.kind.is_resource_semantic()
                     {
                         dirty_lang_modules
                             .entry(ref_node.language.clone())
@@ -2306,6 +2310,7 @@ impl WarmVerifier {
                     if old.kind != NodeKind::Asset
                         && !old.kind.is_polyglot_resource()
                         && !old.kind.is_secret()
+                        && !old.kind.is_resource_semantic()
                     {
                         if let Some(count) = self.lang_counts.get_mut(&old.language) {
                             *count = count.saturating_sub(1);
@@ -2319,6 +2324,7 @@ impl WarmVerifier {
                     if new.kind != NodeKind::Asset
                         && !new.kind.is_polyglot_resource()
                         && !new.kind.is_secret()
+                        && !new.kind.is_resource_semantic()
                     {
                         *self.lang_counts.entry(new.language.clone()).or_insert(0) += 1;
                     }
@@ -2330,6 +2336,7 @@ impl WarmVerifier {
                 if node.kind != NodeKind::Asset
                     && !node.kind.is_polyglot_resource()
                     && !node.kind.is_secret()
+                    && !node.kind.is_resource_semantic()
                 {
                     *self.lang_counts.entry(node.language.clone()).or_insert(0) += 1;
                 }
@@ -3346,6 +3353,7 @@ pub fn is_graph_typecheck_cached_clean(graph: &SemanticGraph, cache: &Verificati
         if node.kind == NodeKind::Asset
             || node.kind.is_polyglot_resource()
             || node.kind.is_secret()
+            || node.kind.is_resource_semantic()
         {
             continue;
         }

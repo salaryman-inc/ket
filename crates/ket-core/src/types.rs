@@ -26,6 +26,12 @@ pub enum NodeKind {
     EnvVar,
     PackageDep,
     Secret,
+    ResourceDocument,
+    ResourceEntry,
+    ResourceSchema,
+    Heading,
+    Section,
+    CodeBlock,
 }
 
 impl NodeKind {
@@ -47,12 +53,30 @@ impl NodeKind {
             Self::PackageDep => 10,
             Self::Asset => 11,
             Self::Secret => 12,
+            Self::ResourceDocument => 13,
+            Self::ResourceEntry => 14,
+            Self::ResourceSchema => 15,
+            Self::Heading => 16,
+            Self::Section => 17,
+            Self::CodeBlock => 18,
         }
     }
 
     /// Returns `true` for first-class encrypted `.env` / secret nodes.
     pub const fn is_secret(&self) -> bool {
         matches!(self, Self::Secret)
+    }
+
+    /// Returns `true` for semantic nodes decomposed by a pluggable `ResourceAdapter`.
+    pub const fn is_resource_semantic(&self) -> bool {
+        matches!(
+            self,
+            Self::ResourceDocument
+                | Self::ResourceEntry
+                | Self::Heading
+                | Self::Section
+                | Self::CodeBlock
+        )
     }
 
     /// Returns `true` for cross-language resource/contract nodes synthesized by polyglot linkers.
@@ -68,11 +92,12 @@ impl NodeKind {
                 | Self::GraphQlOperation
                 | Self::EnvVar
                 | Self::PackageDep
+                | Self::ResourceSchema
         )
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EdgeKind {
     Calls,
@@ -85,6 +110,7 @@ pub enum EdgeKind {
     EffectDb,
     EffectFs,
     EffectEnv,
+    References,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]

@@ -234,6 +234,7 @@ const fn edge_kind_code(kind: &EdgeKind) -> u8 {
         EdgeKind::EffectDb => 7,
         EdgeKind::EffectFs => 8,
         EdgeKind::EffectEnv => 9,
+        EdgeKind::References => 10,
     }
 }
 
@@ -1162,7 +1163,7 @@ impl SemanticGraph {
             .edges
             .iter()
             .filter(|e| {
-                if e.kind == EdgeKind::UsesResource {
+                if e.kind == EdgeKind::UsesResource || e.kind == EdgeKind::References {
                     return false;
                 }
                 if e.kind == EdgeKind::Implements {

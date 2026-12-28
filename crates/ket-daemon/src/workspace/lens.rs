@@ -274,8 +274,37 @@ fn project(
                     .insert(node.id.clone(), digest(&node.body));
                 files.insert(rel.clone(), asset_bytes(node)?);
             }
-        } else if !node.kind.is_polyglot_resource() && !node.kind.is_secret() {
+        } else if !node.kind.is_polyglot_resource()
+            && !node.kind.is_secret()
+            && !node.kind.is_resource_semantic()
+        {
             languages.insert(node.language.as_str());
+        }
+    }
+    let has_semantic_resources = graph.nodes.values().any(|n| n.kind.is_resource_semantic());
+    if has_semantic_resources {
+        let store = graph.store_root().map(ChunkStore::open_readonly);
+        let codecs = StorageCodecRegistry::default();
+        let res_reg = ket_lang::create_default_resource_registry();
+        for proj in res_reg.project_semantic_resources(graph, store.as_ref(), &codecs)? {
+            ket_core::validate_relative_path(&proj.file_path)
+                .map_err(|e| format!("Unsafe lens path {}: {e}", proj.file_path))?;
+            if ignores.ignored(Path::new(&proj.file_path), false)? {
+                continue;
+            }
+            let nodes = graph
+                .nodes
+                .values()
+                .filter(|n| {
+                    n.kind.is_resource_semantic()
+                        && n.file_path.as_deref() == Some(proj.file_path.as_str())
+                })
+                .map(|n| (n.id.clone(), digest(&n.body)))
+                .collect();
+            manifest
+                .base_file_nodes
+                .insert(proj.file_path.clone(), nodes);
+            files.insert(proj.file_path, proj.bytes);
         }
     }
     for lang in languages {
@@ -293,6 +322,7 @@ fn project(
                     node.language == lang
                         && !node.kind.is_polyglot_resource()
                         && !node.kind.is_secret()
+                        && !node.kind.is_resource_semantic()
                 })
                 .map(|node| (node.id.clone(), digest(&node.body)))
                 .collect();
