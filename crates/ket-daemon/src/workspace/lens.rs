@@ -674,8 +674,8 @@ pub fn open_agent_lens(
     Ok(manifest)
 }
 
-// Compare raw projections before formatting. A formatted disk hash alone would
-// otherwise cause every subsequent sync to invoke the formatter again.
+/// Compare raw projections before formatting. A formatted disk hash alone would
+/// otherwise cause every subsequent sync to invoke the formatter again.
 fn prepare_projection(
     registry: &LanguageRegistry,
     work_dir: &Path,
@@ -1267,7 +1267,6 @@ fn reconcile(
             if local_hash.as_ref() == next.file_hashes.get(rel) {
                 continue;
             }
-            // No incoming change. Keep local edits and their original symbol bases.
             preserved.push(rel.clone());
             if let Some(decls) = local
                 .as_deref()

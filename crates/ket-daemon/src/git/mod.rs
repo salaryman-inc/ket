@@ -565,8 +565,8 @@ fn provenance(ws: &KetWorkspaceServer) -> String {
     )
 }
 
-// Compare canonical projections before invoking tools. The Git tree may already
-// contain formatted bytes, which must never be used as the semantic baseline.
+/// Compare canonical projections before invoking tools. The Git tree may already
+/// contain formatted bytes, which must never be used as the semantic baseline.
 fn format_changes(
     ws: &KetWorkspaceServer,
     before: &BTreeMap<String, GitBlobContent>,
@@ -676,7 +676,6 @@ pub fn export_with_options(
         .as_ref()
         .filter(|_| cursor.sha.is_empty() && ws.registry.formatters.is_some())
     {
-        // On the first export there is no cursor. Compare existing tracked files directly.
         for (path, data) in &files {
             if let GitBlobContent::Bytes(bytes) = data {
                 if tree.modes.contains_key(path)
@@ -693,7 +692,6 @@ pub fn export_with_options(
     let mut modes = BTreeMap::new();
     if let Some(checkout) = checkout {
         modes = checkout.modes;
-        // Check the actual bytes retained in the tree against today's leak policy.
         for (path, (raw, styled)) in &formatted {
             if let Some(GitBlobContent::Bytes(bytes)) = files.get_mut(path) {
                 if modes.contains_key(path) && ket_lang::sha512_hex(bytes) == *raw {
@@ -747,8 +745,6 @@ fn reconcile_commit(ws: &mut KetWorkspaceServer, git: &Git<'_>, sha: String) -> 
             })?;
     }
     let checkout = git.checkout(&sha)?;
-    // A later commit may edit an unrelated file. Undo our own presentation
-    // transform only when both sides match, never over an incoming edit.
     let mut formatted = BTreeMap::new();
     if !cursor.formatted.is_empty() {
         let projected = project_public_surface(ws, &cursor.graph, &ws.git_export_policy, false)?;
