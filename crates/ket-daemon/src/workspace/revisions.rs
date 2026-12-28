@@ -425,6 +425,15 @@ impl KetWorkspaceServer {
         {
             return Err("Stale proposal verification".into());
         }
+        if result.ok && !infrastructure {
+            let mut ids = self.tracks.tracks[&checked.base_track].patch_ids.clone();
+            for id in &checked.patch_ids {
+                if !ids.contains(id) {
+                    ids.push(id.clone());
+                }
+            }
+            let _ = self.attestation_gate(&checked.base_track, &ids, Some(slug), Some(result));
+        }
         self.checked(checked, result.ok && !infrastructure)?;
         let p = &self.tracks.proposals[slug];
         let h = self.proposal_journal.get_mut(slug).unwrap();

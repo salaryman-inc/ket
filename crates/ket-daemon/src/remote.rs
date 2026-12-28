@@ -1300,6 +1300,7 @@ fn policy_from_sync_cert(cert: &ShortLivedCert, local_enrolled: Option<&Capabili
             can_sync_remote: scope.can_sync_remote,
             can_excise_actors: scope.can_excise_actors,
             can_manage_policy: false,
+            can_attest_verification: false,
             can_manage_scopes: scope.can_manage_scopes,
             can_declassify: false,
             can_rotate_deks: scope.can_rotate_deks,

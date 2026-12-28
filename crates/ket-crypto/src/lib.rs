@@ -22,6 +22,7 @@ pub mod persistence;
 pub mod policy;
 pub mod provenance;
 pub mod schema;
+pub mod verification;
 pub use crl::{
     canonical_crl_payload, prune_expired_crl_entries, sign_crl, verify_cert_chain_with_crl,
     verify_crl_offline, verify_crl_offline_at, verify_crl_signature, verify_signed_cert_with_crl,
@@ -575,6 +576,8 @@ pub struct CapabilityPolicy {
     /// Permission to manage actors and capability policies.
     #[serde(default)]
     pub can_manage_policy: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub can_attest_verification: bool,
     /// Permission to create/configure confidentiality scopes and grant/revoke scope principals.
     #[serde(default)]
     pub can_manage_scopes: bool,
@@ -605,6 +608,7 @@ impl Default for CapabilityPolicy {
             can_sync_remote: false,
             can_excise_actors: false,
             can_manage_policy: false,
+            can_attest_verification: false,
             can_manage_scopes: false,
             can_rotate_deks: false,
             can_declassify: false,
@@ -632,6 +636,7 @@ impl CapabilityPolicy {
             can_sync_remote: true,
             can_excise_actors: true,
             can_manage_policy: true,
+            can_attest_verification: false,
             can_manage_scopes: true,
             can_rotate_deks: true,
             can_declassify: true,
@@ -657,6 +662,7 @@ impl CapabilityPolicy {
             can_sync_remote: true,
             can_excise_actors: true,
             can_manage_policy: true,
+            can_attest_verification: false,
             can_manage_scopes: true,
             can_rotate_deks: true,
             can_declassify: false,
@@ -735,6 +741,7 @@ impl CapabilityPolicy {
             && (!self.can_land_lens || parent.can_land_lens)
             && (!self.can_sync_remote || parent.can_sync_remote)
             && (!self.can_excise_actors || parent.can_excise_actors)
+            && (!self.can_attest_verification || parent.can_attest_verification)
             && (!self.can_manage_policy || parent.can_manage_policy)
             && (!self.can_manage_scopes || parent.can_manage_scopes)
             && (!self.can_declassify || parent.can_declassify)
@@ -849,6 +856,7 @@ pub fn intersect_capability_policies(a: &CapabilityPolicy, b: &CapabilityPolicy)
         can_land_lens: a.can_land_lens && b.can_land_lens,
         can_sync_remote: a.can_sync_remote && b.can_sync_remote,
         can_excise_actors: a.can_excise_actors && b.can_excise_actors,
+        can_attest_verification: a.can_attest_verification && b.can_attest_verification,
         can_manage_policy: a.can_manage_policy && b.can_manage_policy,
         can_manage_scopes: a.can_manage_scopes && b.can_manage_scopes,
         can_declassify: a.can_declassify && b.can_declassify,

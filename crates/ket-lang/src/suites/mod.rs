@@ -1059,6 +1059,17 @@ impl TestPolicy {
         graph: &SemanticGraph,
         policy: &SandboxPolicy,
     ) -> Result<Option<ProbeFailure>, String> {
+        self.probe_observed(registry, graph, policy, |_| {})
+    }
+
+    /// Forward kernel and canary observations without exposing probe output.
+    pub fn probe_observed(
+        &self,
+        registry: &LanguageRegistry,
+        graph: &SemanticGraph,
+        policy: &SandboxPolicy,
+        mut observe: impl FnMut(&ket_core::SandboxTelemetry),
+    ) -> Result<Option<ProbeFailure>, String> {
         self.require_trust()?;
         if !self.has_background_probes() {
             return Ok(None);
@@ -1070,6 +1081,7 @@ impl TestPolicy {
             .with_timeout(fallback_timeout);
         for (index, command) in self.probes.iter().enumerate() {
             let output = execute(&workspace.root, command, None, &probe_policy)?;
+            observe(&output.telemetry);
             if !output.success {
                 return Ok(Some(ProbeFailure {
                     probe_id: format!("probe-{}", index + 1),
@@ -1094,6 +1106,9 @@ impl TestPolicy {
                 None,
                 true,
             )?;
+            if let Some(t) = &res.sandbox {
+                observe(t);
+            }
             if !res.passed {
                 return Ok(Some(ProbeFailure {
                     probe_id: probe.id.clone(),

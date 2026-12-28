@@ -1848,6 +1848,8 @@ pub struct RepoRecord {
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub(crate) retired_lenses: std::collections::BTreeSet<String>,
     #[serde(default)]
+    pub verifier: crate::tenant::verifier::Queue,
+    #[serde(default)]
     pub restrictions: ket_daemon::security::Restrictions,
     pub org: String,
     pub repo: String,
@@ -3243,6 +3245,7 @@ mod tests {
             github_repository_id: None,
             enrolled_keys: BTreeMap::new(),
             enrolled_policies: BTreeMap::new(),
+            verifier: crate::tenant::verifier::Queue::default(),
             created_at: 1,
         }
     }

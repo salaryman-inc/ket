@@ -536,14 +536,12 @@ impl KetWorkspaceServer {
                 {
                     return Err("Revert dependent work first".into());
                 }
-                if !dest.min_verification_tier.is_none() {
-                    return Err("Revert requires a verification attestation".into());
-                }
                 let (verification, unavailable) =
                     self.verify_track_transition_for_track(&dest.patch_ids, &keep, Some(track))?;
                 if unavailable || !verification.ok {
                     return Err("Goal revert failed verification".into());
                 }
+                self.attestation_gate(track, &keep, None, Some(&verification))?;
                 let dest = self.tracks.tracks.get_mut(track).unwrap();
                 dest.patch_ids = keep;
                 dest.frontier_index += 1;

@@ -394,6 +394,14 @@ impl OrgCapabilityPolicy {
             override_cfg.can_manage_policy,
             &mut effective.can_manage_policy,
         )?;
+        check_bool_override(
+            repo_name,
+            &self.org_id,
+            "canAttestVerification",
+            self.baseline.can_attest_verification,
+            override_cfg.can_attest_verification,
+            &mut effective.can_attest_verification,
+        )?;
         let manage_scopes_ceiling = self.baseline.can_manage_scopes && self.can_manage_scopes;
         effective.can_manage_scopes = manage_scopes_ceiling;
         check_bool_override(
@@ -471,6 +479,7 @@ impl OrgCapabilityPolicy {
             can_sync_remote: Some(repo_policy.can_sync_remote),
             can_excise_actors: Some(repo_policy.can_excise_actors),
             can_manage_policy: Some(repo_policy.can_manage_policy),
+            can_attest_verification: Some(repo_policy.can_attest_verification),
             can_manage_scopes: Some(repo_policy.can_manage_scopes),
             can_declassify: Some(repo_policy.can_declassify),
             can_rotate_deks: Some(repo_policy.can_rotate_deks),
@@ -537,6 +546,8 @@ pub struct RepoCapabilityOverride {
     pub can_excise_actors: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub can_manage_policy: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub can_attest_verification: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub can_manage_scopes: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

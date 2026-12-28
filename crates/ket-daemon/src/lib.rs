@@ -7,6 +7,7 @@ pub mod remote;
 pub mod security;
 pub mod server;
 mod transaction;
+pub mod verifier;
 pub mod workspace;
 
 pub use gc::{

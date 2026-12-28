@@ -55,7 +55,7 @@ pub(super) fn ecosystem(path: &str) -> Option<&'static str> {
 
 /// Use the graph's asset index, including proposed edits, never a walk of the live checkout.
 /// Blob pointers already authenticate large lockfiles by content, independent of storage codec.
-fn fingerprints(graph: &SemanticGraph) -> Fingerprints {
+pub fn fingerprints(graph: &SemanticGraph) -> Fingerprints {
     let mut files = BTreeMap::new();
     for node in graph.get_nodes_by_module("__assets__") {
         let path = node.file_path.as_deref().unwrap_or(&node.name);

@@ -185,8 +185,15 @@ impl KetWorkspaceServer {
         {
             return Err("integration_authority");
         }
-        if !track.min_verification_tier.is_none() {
-            return Err("attestation");
+        if !track.min_verification_tier.is_none() || !track.allowed_builder_ids.is_empty() {
+            let mut ids = track.patch_ids.clone();
+            for id in &p.patch_ids {
+                if !ids.contains(id) {
+                    ids.push(id.clone());
+                }
+            }
+            self.attestation_gate(&p.base_track, &ids, Some(&p.slug), None)
+                .map_err(|_| "attestation")?;
         }
         Ok(())
     }
