@@ -206,6 +206,9 @@ pub(super) fn checkout(
     ws: &KetWorkspaceServer,
     frontier: &str,
     out: Option<&Path>,
+    paths: &[String],
+    plugin_root: Option<&Path>,
+    offline: bool,
 ) -> Result<(), String> {
     verified(ws)?;
     let graph = match ws.release_graph(frontier)? {
@@ -222,8 +225,39 @@ pub(super) fn checkout(
             ket_core::validate_node_paths(node)
                 .map_err(|e| format!("Unsafe output path: {e}"))?;
         }
+        let registry = if let Some(root) = plugin_root {
+            let mut registry = ket_lang::create_default_language_registry();
+            let lock = ket_daemon::plugins::Lock::read(root)?;
+            ket_daemon::plugins::register_lock(
+                &mut registry,
+                &lock,
+                offline || ket_daemon::plugins::offline(),
+            )?;
+            std::sync::Arc::new(registry)
+        } else if offline {
+            std::sync::Arc::new(ws.offline_language_registry()?)
+        } else {
+            std::sync::Arc::clone(&ws.registry)
+        };
+        let selected =
+            |name: &str| paths.is_empty() || paths.iter().any(|p| Path::new(name).starts_with(p));
+        for node in graph.nodes.values() {
+            if node.file_path.as_deref().is_none_or(selected)
+                && node.kind != ket_core::NodeKind::Asset
+                && !node.kind.is_resource_semantic()
+                && !node.kind.is_polyglot_resource()
+                && !node.kind.is_secret()
+                && !node.is_opaque_scope()
+            {
+                registry.get_adapter(&node.language)?;
+            }
+        }
         fs::create_dir(dir).map_err(|e| format!("Choose a new output directory: {e}"))?;
-        let files = ws.registry.export_polyglot_graph(&graph, dir)?;
+        let files = if paths.is_empty() {
+            registry.export_polyglot_graph(&graph, dir)?
+        } else {
+            registry.export_selected(&graph, dir, &selected)?
+        };
         println!("Exported {} files to {}", files.len(), dir.display());
     } else {
         for node in graph.nodes.values() {

@@ -1,6 +1,6 @@
 use super::{language, merge, LocalLensManifest};
 use ket_core::{FrontierId, NodeId, SemanticGraph};
-use ket_lang::{create_default_language_registry, ProjectIgnores};
+use ket_lang::ProjectIgnores;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -125,12 +125,16 @@ fn symbol_matches_filter(node_id: &str, symbol_name: Option<&str>, filter: &str)
 }
 
 fn match_symbol_via_local_parse(
+    root: &Path,
     lens_root: &Path,
     rel_path: &str,
     tracked_nodes: &BTreeMap<NodeId, String>,
     filter: &str,
 ) -> Vec<(NodeId, Option<String>)> {
-    let Some(lang) = language(rel_path) else {
+    let Ok(registry) = super::offline_registry(root) else {
+        return vec![];
+    };
+    let Some(lang) = language(&registry, rel_path) else {
         return Vec::new();
     };
     let Ok(full_path) = ket_lang::resolve_output_file(lens_root, rel_path) else {
@@ -139,7 +143,6 @@ fn match_symbol_via_local_parse(
     let Ok(source) = fs::read_to_string(&full_path) else {
         return Vec::new();
     };
-    let registry = create_default_language_registry();
     let Some(decls) = merge::hashes(&registry, lang, &source) else {
         return Vec::new();
     };
@@ -218,7 +221,13 @@ pub fn record_lens_file_read(
             .filter(|(nid, name)| symbol_matches_filter(nid, name.as_deref(), filter))
             .collect();
         if matched.is_empty() && !tracked_nodes.is_empty() {
-            matched = match_symbol_via_local_parse(lens_root, rel_path, &tracked_nodes, filter);
+            matched = match_symbol_via_local_parse(
+                manifest.store_root.as_deref().unwrap_or(lens_root),
+                lens_root,
+                rel_path,
+                &tracked_nodes,
+                filter,
+            );
         }
         candidates = matched;
     }

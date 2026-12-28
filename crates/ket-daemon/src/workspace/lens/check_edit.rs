@@ -11,10 +11,7 @@ use ket_core::{
     GraphOp, NodeId, PatchId, SemanticGraph, SemanticNode, SuperpositionNode,
 };
 use ket_crypto::LogEntry;
-use ket_lang::{
-    create_default_language_registry, LanguageRegistry, StorageCodecRegistry,
-    BINARY_INLINE_THRESHOLD,
-};
+use ket_lang::{LanguageRegistry, StorageCodecRegistry, BINARY_INLINE_THRESHOLD};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -1249,7 +1246,7 @@ pub fn check_lens_edit_offline(
     req: &LensCheckEditRequest,
 ) -> Result<LensCheckEditReport, String> {
     let snapshot = ReadOnlyWorkspaceSnapshot::load(store_root)?;
-    let registry = create_default_language_registry();
+    let registry = super::offline_registry(store_root)?;
     let provenance = compute_node_provenance(
         &snapshot.log_entries,
         &snapshot.excised_patch_ids,

@@ -26,6 +26,9 @@ pub(crate) struct Runner {
     /// Trusted worker-side JSON plugin pins
     #[arg(long)]
     plugins: Option<PathBuf>,
+    /// Locally approved workspace with a signed package lock
+    #[arg(long)]
+    plugin_root: Option<PathBuf>,
     /// Trusted worker-side JSON formatter commands
     #[arg(long)]
     formatters: Option<PathBuf>,
@@ -88,7 +91,9 @@ impl Worker {
             &policy,
             &mut r,
         )?;
-        let transition = (j.tests.red_to_green && !j.tests.runners.is_empty()).then_some(r.ok);
+        let transition = (j.tests.red_to_green
+            && (!j.tests.runners.is_empty() || self.registry.has_external_plugins()))
+        .then_some(r.ok);
         if r.ok {
             j.tests.verify_integration_probes_cached_with_sandbox(
                 &self.registry,
@@ -159,6 +164,15 @@ impl Runner {
                     SandboxPolicy::default().with_unsafe_allow_unsandboxed(false),
                 )?;
             }
+        }
+        if let Some(root) = &self.plugin_root {
+            let lock = ket_daemon::plugins::Lock::read(root)?;
+            tools.push_str(&digest(&lock)?);
+            ket_daemon::plugins::register_lock(
+                &mut registry,
+                &lock,
+                ket_daemon::plugins::offline(),
+            )?;
         }
         let formatters = if let Some(path) = &self.formatters {
             let bytes = std::fs::read(path).map_err(|e| e.to_string())?;

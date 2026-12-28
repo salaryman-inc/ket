@@ -900,7 +900,13 @@ pub(super) fn plan_file_with_store(
             assumes: vec![],
         });
     };
-    let Some(lang) = language(rel).filter(|_| {
+    let handler = match first {
+        Some(n) if n.kind == NodeKind::Asset || n.kind.is_resource_semantic() => None,
+        Some(n) if registry.has_adapter(&n.language) => Some(n.language.as_str()),
+        Some(n) => return Err(format!("Missing pinned handler {} for {rel}", n.language)),
+        None => registry.language_for_content(rel, bytes)?,
+    };
+    let Some(lang) = handler.filter(|_| {
         first.map_or_else(
             || {
                 bytes.len() < BINARY_INLINE_THRESHOLD
@@ -1080,7 +1086,9 @@ fn plan_lens_path_streaming(
             .flatten()
     });
     let treat_as_asset = meta.len() >= BINARY_INLINE_THRESHOLD as u64
-        || language(rel).is_none()
+        || (first.is_none()
+            && language(registry, rel).is_none()
+            && !registry.has_format_matchers())
         || first.is_some_and(|n| n.kind == NodeKind::Asset);
     if treat_as_asset {
         let node = try_asset_node_from_file(

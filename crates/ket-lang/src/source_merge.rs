@@ -33,6 +33,17 @@ fn partition<'a>(source: &'a str, units: &Units) -> Result<Option<Vec<&'a str>>,
     Ok(Some(parts))
 }
 
+#[derive(Debug, serde::Deserialize)]
+#[serde(tag = "status", rename_all = "camelCase", deny_unknown_fields)]
+pub enum Proposal {
+    Candidate {
+        code: String,
+        units: Vec<Vec<Range<usize>>>,
+    },
+    Abstain,
+    Incompatible,
+}
+
 pub fn merge(
     adapter: &dyn LanguageAdapter,
     base: &str,
@@ -43,12 +54,27 @@ pub fn merge(
     }
     let mut writers = variants.to_vec();
     writers.sort_unstable();
+    for input in std::iter::once(base).chain(writers.iter().copied()) {
+        text_merge::validate(input.as_bytes())?;
+    }
+    let proposal = adapter.propose_merge(base, &writers)?;
+    let (expected, ranges) = match proposal {
+        Some(Proposal::Candidate { code, units }) if units.len() == writers.len() + 2 => {
+            (Some(code), units)
+        }
+        Some(Proposal::Candidate { .. }) => return Err("Malformed merge proposal".into()),
+        Some(Proposal::Abstain) => return Err("Adapter abstained".into()),
+        Some(Proposal::Incompatible) => return Err("Incompatible source variants".into()),
+        None => (None, vec![]),
+    };
+    let units = |i: usize, source: &str| match ranges.get(i) {
+        Some(spans) => Ok(Units::Structural(spans.clone())),
+        None => adapter.merge_units(source),
+    };
     let parts = std::iter::once(base)
         .chain(writers.iter().copied())
-        .map(|source| {
-            text_merge::validate(source.as_bytes())?;
-            partition(source, &adapter.merge_units(source)?)
-        })
+        .enumerate()
+        .map(|(i, source)| partition(source, &units(i, source)?))
         .collect::<Result<Vec<_>, String>>()?;
     if let Some(original) = &parts[0] {
         let mut selected = original.clone();
@@ -72,12 +98,18 @@ pub fn merge(
         if complete {
             let candidate = selected.concat();
             text_merge::validate(candidate.as_bytes())?;
-            let rebound = partition(&candidate, &adapter.merge_units(&candidate)?)?;
+            if expected.as_ref().is_some_and(|code| code != &candidate) {
+                return Err("Proposal differs from host reconstruction".into());
+            }
+            let rebound = partition(&candidate, &units(parts.len(), &candidate)?)?;
             if rebound.as_deref() != Some(selected.as_slice()) {
                 return Err("Source merge changed structural boundaries".into());
             }
             return Ok(candidate);
         }
+    }
+    if expected.is_some() {
+        return Err("Inconsistent proposal boundaries".into());
     }
     let candidate = {
         let mut out = writers[0].to_owned();

@@ -2,6 +2,8 @@
 //! code in a signed patch. This keeps selection correct across replay and deletion.
 
 mod cases;
+mod plugins;
+pub use plugins::all_witnesses;
 mod reports;
 #[cfg(test)]
 mod tests;
@@ -666,6 +668,16 @@ impl TestPolicy {
         result: &mut VerificationResult,
     ) -> Result<(), String> {
         self.require_trust()?;
+        if result.ok {
+            plugins::verify(
+                registry,
+                candidate,
+                self.red_to_green.then_some(red_base),
+                None,
+                &policy.clone().with_timeout(self.timeout()),
+                result,
+            )?;
+        }
         if self.runners.is_empty() || !result.ok {
             return Ok(());
         }
@@ -784,6 +796,16 @@ impl TestPolicy {
         result: &mut VerificationResult,
     ) -> Result<(), String> {
         self.require_trust()?;
+        if result.ok {
+            plugins::verify(
+                registry,
+                graph,
+                None,
+                suite_ids,
+                &policy.clone().with_timeout(self.timeout()),
+                result,
+            )?;
+        }
         if self.runners.is_empty() || !result.ok {
             return Ok(());
         }

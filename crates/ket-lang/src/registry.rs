@@ -67,6 +67,23 @@ pub trait LanguageAdapter: Send + Sync {
         Err("Adapter does not support lossless source merging".into())
     }
 
+    /// Optional lossless proposal, with byte ranges for base, sorted writers and result.
+    fn propose_merge(
+        &self,
+        _base: &str,
+        _writers: &[&str],
+    ) -> Result<Option<crate::source_merge::Proposal>, String> {
+        Ok(None)
+    }
+
+    /// External test cases are transplanted onto the base by the host.
+    fn discover_tests(
+        &self,
+        _graph: &SemanticGraph,
+    ) -> Result<Vec<crate::plugin::TestCase>, String> {
+        Ok(Vec::new())
+    }
+
     fn id(&self) -> &str;
     fn extensions(&self) -> Vec<&str>;
 
@@ -165,7 +182,8 @@ pub fn verify_external_plugin_digest(pin: &ExternalLanguagePluginPin) -> Result<
     Ok(actual)
 }
 
-type AdapterFactory = Box<dyn Fn() -> Arc<dyn LanguageAdapter> + Send + Sync>;
+type AdapterFactory = Box<dyn Fn() -> Result<Arc<dyn LanguageAdapter>, String> + Send + Sync>;
+type FormatMatcher = Box<dyn Fn(&str, &[u8]) -> bool + Send + Sync>;
 type ResourceLinker = Box<dyn Fn(&SemanticGraph) -> PolyglotResourceLinkResult + Send + Sync>;
 
 #[derive(Debug, Clone)]
@@ -186,6 +204,10 @@ pub struct PolyglotIngestSummary {
 pub struct LanguageRegistry {
     /// Used only by disk and Git projection clients.
     pub formatters: Option<crate::ProjectionFormatters>,
+    external: BTreeSet<String>,
+    packages: BTreeSet<String>,
+    matchers: BTreeMap<String, FormatMatcher>,
+    opaque: BTreeSet<String>,
     factories: BTreeMap<String, AdapterFactory>,
     ext_to_lang: BTreeMap<String, String>,
     loaded: RwLock<BTreeMap<String, Arc<dyn LanguageAdapter>>>,
@@ -215,6 +237,10 @@ impl LanguageRegistry {
     pub fn new() -> Self {
         Self {
             formatters: None,
+            external: BTreeSet::new(),
+            packages: BTreeSet::new(),
+            matchers: BTreeMap::new(),
+            opaque: BTreeSet::new(),
             factories: BTreeMap::new(),
             ext_to_lang: BTreeMap::new(),
             loaded: RwLock::new(BTreeMap::new()),
@@ -242,10 +268,34 @@ impl LanguageRegistry {
     where
         F: Fn() -> Arc<dyn LanguageAdapter> + Send + Sync + 'static,
     {
-        self.factories.insert(id.to_string(), Box::new(factory));
+        self.factories
+            .insert(id.to_string(), Box::new(move || Ok(factory())));
         for ext in extensions {
             self.ext_to_lang.insert(ext.to_ascii_lowercase(), id.to_string());
         }
+    }
+
+    /// Defer acquisition until this language actually occurs in the selected graph.
+    pub fn register_package<F>(
+        &mut self,
+        id: &str,
+        extensions: &[String],
+        load: F,
+    ) -> Result<(), String>
+    where
+        F: Fn() -> Result<crate::ExternalPluginAdapter, String> + Send + Sync + 'static,
+    {
+        if self.has_adapter(id) || extensions.iter().any(|e| self.ext_to_lang.contains_key(e)) {
+            return Err(format!("Ambiguous plugin handler {id}"));
+        }
+        self.packages.insert(id.into());
+        self.external.insert(id.into());
+        for ext in extensions {
+            self.ext_to_lang.insert(ext.clone(), id.into());
+        }
+        self.factories
+            .insert(id.into(), Box::new(move || Ok(Arc::new(load()?))));
+        Ok(())
     }
 
     /// Register a `SHA-512`-pinned Tier-2 external language plugin after verifying its digest.
@@ -255,10 +305,11 @@ impl LanguageRegistry {
         policy: crate::SandboxPolicy,
     ) -> Result<(), String> {
         let adapter = Arc::new(crate::ExternalPluginAdapter::new(pin.clone(), policy)?);
+        self.external.insert(pin.id.clone());
         let id = pin.id;
         let exts = pin.extensions;
         self.factories
-            .insert(id.clone(), Box::new(move || adapter.clone()));
+            .insert(id.clone(), Box::new(move || Ok(adapter.clone())));
         for ext in exts {
             let normalized = if ext.starts_with('.') {
                 ext.to_ascii_lowercase()
@@ -281,10 +332,11 @@ impl LanguageRegistry {
         let adapter = Arc::new(
             crate::ExternalPluginAdapter::new(pin.clone(), policy)?.with_runtime(runtime, args),
         );
+        self.external.insert(pin.id.clone());
         let id = pin.id;
         let exts = pin.extensions;
         self.factories
-            .insert(id.clone(), Box::new(move || adapter.clone()));
+            .insert(id.clone(), Box::new(move || Ok(adapter.clone())));
         for ext in exts {
             let normalized = if ext.starts_with('.') {
                 ext.to_ascii_lowercase()
@@ -320,12 +372,76 @@ impl LanguageRegistry {
             .factories
             .get(id)
             .ok_or_else(|| format!("No LanguageAdapter registered for \"{id}\""))?;
-        let instance = factory();
-        self.loaded
-            .write()
-            .unwrap()
-            .insert(id.to_string(), instance.clone());
+        let mut loaded = self.loaded.write().unwrap();
+        if let Some(instance) = loaded.get(id) {
+            return Ok(instance.clone());
+        }
+        let instance = factory()?;
+        loaded.insert(id.to_string(), instance.clone());
         Ok(instance)
+    }
+
+    /// Consider signed format hints only for new files without an assigned handler.
+    pub fn register_matcher(
+        &mut self,
+        id: &str,
+        matches: impl Fn(&str, &[u8]) -> bool + Send + Sync + 'static,
+    ) {
+        self.matchers.insert(id.into(), Box::new(matches));
+    }
+
+    pub fn language_for_content(&self, path: &str, bytes: &[u8]) -> Result<Option<&str>, String> {
+        let assigned = self.language_for_path(path);
+        if assigned.is_some() || self.opaque.contains(path) || self.matchers.is_empty() {
+            return Ok(assigned);
+        }
+        let prefix = &bytes[..bytes.len().min(4096)];
+        if self.claims_path(path, prefix) {
+            return Ok(None);
+        }
+        let mut matches = self.matchers.iter().filter(|(_, f)| f(path, prefix));
+        let result = matches.next().map(|(id, _)| id.as_str());
+        if matches.next().is_some() {
+            return Err(format!("Ambiguous language handlers for {path}"));
+        }
+        Ok(result)
+    }
+
+    /// Resolve eligible source files without instantiating or running any adapter.
+    pub fn language_for_path(&self, path: &str) -> Option<&str> {
+        if self.opaque.contains(path) {
+            return None;
+        }
+        let ext = crate::files::source_extension(Path::new(path))?;
+        self.ext_to_lang.get(&format!(".{ext}")).map(String::as_str)
+    }
+
+    pub const fn has_format_matchers(&self) -> bool {
+        !self.matchers.is_empty()
+    }
+
+    pub const fn has_external_plugins(&self) -> bool {
+        !self.external.is_empty()
+    }
+
+    /// Explicit path policy has priority over extension inference.
+    pub fn set_opaque_paths(&mut self, paths: &BTreeSet<String>) {
+        self.opaque.clone_from(paths);
+    }
+
+    /// Adding a package cannot retroactively claim an existing plain-text asset.
+    pub fn claims_tracked_asset(&self, path: &str, bytes: &[u8]) -> bool {
+        if self
+            .language_for_path(path)
+            .is_some_and(|id| self.packages.contains(id))
+        {
+            return self.resource_registry().is_some_and(|registry| {
+                registry
+                    .resolve_adapter_id(path, &crate::infer_media_type(path, bytes), bytes)
+                    .is_some_and(|id| id != crate::resource::RESOURCE_ADAPTER_OPAQUE)
+            });
+        }
+        self.claims_path(path, bytes)
     }
 
     pub fn claims_path(&self, path: &str, bytes: &[u8]) -> bool {
@@ -345,23 +461,38 @@ impl LanguageRegistry {
 
     pub fn detect_languages_in_dir(&self, root_dir: &Path) -> Vec<String> {
         crate::project_files(root_dir)
-            .and_then(|files| self.sources_by_language(&files))
+            .and_then(|files| self.sources_by_language(root_dir, &files))
             .map_or_else(|_| Vec::new(), |sources| sources.into_keys().collect())
     }
 
     fn sources_by_language(
         &self,
+        root: &Path,
         files: &[PathBuf],
     ) -> Result<BTreeMap<String, Vec<PathBuf>>, String> {
         let mut by_language: BTreeMap<String, Vec<_>> = BTreeMap::new();
         for path in files {
-            let Some(ext) = crate::files::source_extension(path) else {
-                continue;
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let lang = if self.matchers.is_empty() || self.language_for_path(&rel).is_some() {
+                self.language_for_path(&rel)
+            } else {
+                use std::io::Read;
+                let mut prefix = Vec::new();
+                fs::File::open(path)
+                    .map_err(|e| e.to_string())?
+                    .take(4096)
+                    .read_to_end(&mut prefix)
+                    .map_err(|e| e.to_string())?;
+                self.language_for_content(&rel, &prefix)?
             };
-            if let Some(lang) = self.ext_to_lang.get(&format!(".{ext}")) {
+            if let Some(lang) = lang {
                 if crate::files::is_text(path)? {
                     by_language
-                        .entry(lang.clone())
+                        .entry(lang.to_owned())
                         .or_default()
                         .push(path.clone());
                 }
@@ -407,7 +538,7 @@ impl LanguageRegistry {
         }
 
         let files = crate::project_files(root_dir)?;
-        let by_language = self.sources_by_language(&files)?;
+        let by_language = self.sources_by_language(root_dir, &files)?;
         let languages_detected = by_language.keys().cloned().collect();
         let mut collected_nodes = Vec::new();
         let mut files_ingested = 0;
@@ -624,6 +755,70 @@ impl LanguageRegistry {
         }
 
         Ok(report)
+    }
+
+    /// Keep the full graph for reference rendering, but request only selected source modules.
+    pub fn export_selected(
+        &self,
+        graph: &SemanticGraph,
+        out_dir: &Path,
+        selected: &dyn Fn(&str) -> bool,
+    ) -> Result<Vec<String>, String> {
+        let mut modules: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+        let mut resources = false;
+        let mut written = Vec::new();
+        for node in graph.nodes.values() {
+            if node.file_path.as_deref().is_some_and(|p| !selected(p)) {
+                continue;
+            }
+            if node.kind == NodeKind::Asset {
+                if let Some(path) =
+                    crate::assets::write_asset_for_graph(out_dir, graph, node, false)?
+                {
+                    written.push(path);
+                }
+            } else if node.kind.is_resource_semantic() {
+                resources = true;
+            } else if !node.kind.is_polyglot_resource()
+                && !node.kind.is_secret()
+                && !node.is_opaque_scope()
+            {
+                modules
+                    .entry(&node.language)
+                    .or_default()
+                    .insert(node.module.clone());
+            }
+        }
+        if resources {
+            let store = graph
+                .store_root()
+                .map(crate::chunk_store::ChunkStore::open_readonly);
+            let codecs = crate::storage_codec::StorageCodecRegistry::default();
+            for r in crate::resource::create_default_resource_registry()
+                .project_semantic_resources(graph, store.as_ref(), &codecs)?
+            {
+                if selected(&r.file_path) {
+                    written.push(
+                        crate::files::write_output_file(out_dir, &r.file_path, &r.bytes)?
+                            .display()
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        for (id, names) in modules {
+            for file in self.get_adapter(id)?.project_modules(graph, &names)? {
+                let path = file.file_path.as_deref().unwrap_or(&file.file_name);
+                if selected(path) {
+                    written.push(
+                        crate::files::write_output_file(out_dir, path, &file.code)?
+                            .display()
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        Ok(written)
     }
 
     pub fn export_polyglot_graph(

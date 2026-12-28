@@ -582,7 +582,7 @@ fn format_changes(
         let GitBlobContent::Bytes(bytes) = data else {
             continue;
         };
-        let Some(lang) = crate::workspace::lens::language(path) else {
+        let Some(lang) = crate::workspace::lens::language(&ws.registry, path) else {
             continue;
         };
         if before.get(path) == Some(data) || !fmt.commands.contains_key(lang) {
@@ -679,7 +679,7 @@ pub fn export_with_options(
         for (path, data) in &files {
             if let GitBlobContent::Bytes(bytes) = data {
                 if tree.modes.contains_key(path)
-                    && crate::workspace::lens::language(path).is_some()
+                    && crate::workspace::lens::language(&ws.registry, path).is_some()
                     && fs::read(tree.dir.path().join(path)).map_err(io)? == *bytes
                 {
                     before.insert(path.clone(), data.clone());

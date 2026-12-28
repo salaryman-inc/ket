@@ -12,6 +12,8 @@ use std::{
 #[derive(clap::Args)]
 pub(crate) struct CloneArgs {
     remote: String,
+    #[arg(long)]
+    auto_install_plugins: bool,
     dir: Option<PathBuf>,
     /// Independent local signing actor (hosted clones require `KET_REMOTE_TOKEN` and trust pins)
     #[arg(long)]
@@ -122,6 +124,7 @@ impl CloneArgs {
         let auth = login.map(Credentials::auth).or(read_auth);
         let url = origin.url.clone();
         ws.remotes.insert("origin".into(), origin);
+        ws.auto_install_plugins = self.auto_install_plugins;
         remote::pull_target(&mut ws, &url, auth.as_ref())?;
         let track = ws.default_landing_track();
         let ids = &ws

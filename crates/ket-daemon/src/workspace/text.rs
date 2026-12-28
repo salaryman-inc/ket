@@ -52,7 +52,7 @@ impl KetWorkspaceServer {
         let bytes = self
             .read_asset_bytes(node)
             .map_err(|_| "Text asset bytes unavailable")?;
-        if self.registry.claims_path(path, &bytes) {
+        if self.registry.claims_tracked_asset(path, &bytes) {
             return Err("Path belongs to another handler".into());
         }
         Ok(text_merge::validate(&bytes)?.to_owned())

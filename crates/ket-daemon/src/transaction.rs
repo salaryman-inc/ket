@@ -47,6 +47,8 @@ pub(crate) struct Transaction {
     pub(crate) migrations: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) webhook_outbox: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) plugin_lock: Option<String>,
 }
 
 fn sha512_prefix_of_file(file: &mut File, len: u64) -> Result<String, String> {
@@ -264,6 +266,9 @@ impl Transaction {
         let tx_state: crate::workspace::WorkspaceState =
             serde_json::from_slice(tx.state.as_bytes())
                 .map_err(|e| format!("Corrupt workspace transaction state: {e}"))?;
+        if let Some(ref lock) = tx.plugin_lock {
+            ket_crypto::schema::current(lock.as_bytes()).map_err(|e| e.to_string())?;
+        }
         if let Some(ref mig) = tx.migrations {
             ket_crypto::schema::current(mig.as_bytes()).map_err(|e| e.to_string())?;
         }
@@ -325,6 +330,9 @@ impl Transaction {
     }
 
     fn publish(&self, dir: &Path) -> Result<(), String> {
+        if let Some(ref lock) = self.plugin_lock {
+            write_atomic(&dir.join("plugins.lock.json"), lock.as_bytes())?;
+        }
         write_atomic(&dir.join("config.json"), self.config.as_bytes())?;
         apply_jsonl_update(dir, "log.jsonl", &self.log)?;
         write_atomic(&dir.join("state.json"), self.state.as_bytes())?;
@@ -611,6 +619,7 @@ mod tests {
             metrics: JournalFileUpdate::Replace(initial_metric.clone()),
             migrations: None,
             webhook_outbox: None,
+            plugin_lock: None,
         };
         init_tx.commit(&dir).unwrap();
 
@@ -680,6 +689,7 @@ mod tests {
             },
             migrations: None,
             webhook_outbox: None,
+            plugin_lock: None,
         };
         let encoded_journal = schema::encode(&suffix_tx).unwrap();
         assert!(
@@ -732,6 +742,7 @@ mod tests {
             metrics: JournalFileUpdate::Replace(expected_final_metrics),
             migrations: None,
             webhook_outbox: None,
+            plugin_lock: None,
         };
         fs::write(dir.join(JOURNAL), schema::encode(&bad_prefix_tx).unwrap()).unwrap();
         let err = Transaction::recover_with_key_home(root, None).unwrap_err();
