@@ -422,3 +422,274 @@ fn lens_projection_and_graph_op_ingress_block_ntfs_path_bypasses() {
         );
     }
 }
+
+#[test]
+fn overlapping_lens_sync_preserves_symbol_base_and_raises_superposition_on_land() {
+    let (_root, mut ws, lens_a) = setup(&[]);
+    let lens_b = open(&ws);
+
+    let a_edit = SOURCE
+        .replace("return 1", "return 10")
+        .replace("return 2", "return 22");
+    fs::write(lens_a.path().join("m.ts"), &a_edit).unwrap();
+    assert_eq!(land(&mut ws, &lens_a), ["m.ts"]);
+    assert_eq!(ws.repo.frontier_id(), "F1");
+
+    let b_edit = SOURCE.replace("return 1", "return 20");
+    fs::write(lens_b.path().join("m.ts"), &b_edit).unwrap();
+    let (updated, preserved) = sync(&ws, &lens_b);
+    assert_eq!(updated, ["m.ts"]);
+    assert_eq!(preserved, ["m.ts"]);
+
+    let on_disk = fs::read_to_string(lens_b.path().join("m.ts")).unwrap();
+    assert!(on_disk.contains("return 20"), "{on_disk}");
+    assert!(on_disk.contains("return 22"), "{on_disk}");
+
+    let m = manifest(&lens_b);
+    assert_eq!(m.base_frontier, "F1");
+    assert_eq!(
+        m.preserved_node_bases
+            .get("fn_m_a")
+            .map(|p| p.base_frontier.as_str()),
+        Some("F0")
+    );
+    assert!(!m.preserved_node_bases.contains_key("fn_m_b"));
+    assert!(m.preserved_file_bases.is_empty());
+
+    let err = land_human_lens(lens_b.path(), &mut ws, "dev", "concurrent edit on a").unwrap_err();
+    assert!(err.contains("did not advance"), "{err}");
+    assert_eq!(ws.repo.frontier_id(), "F1");
+    assert_eq!(ws.repo.active_superpositions.len(), 1);
+    let sup = &ws.repo.active_superpositions[0];
+    assert_eq!(sup.node_id, "fn_m_a");
+    assert!(sup.base.body.contains("return 1"), "{}", sup.base.body);
+    assert_eq!(sup.variants.len(), 2);
+    assert!(sup.variants.iter().any(|v| v.body.contains("return 10")));
+    assert!(sup.variants.iter().any(|v| v.body.contains("return 20")));
+    assert!(ws.repo.graph.get_node("fn_m_a").unwrap().body.contains("return 10"));
+}
+
+#[test]
+fn repeated_syncs_retain_original_f0_base_across_restart_and_mixed_land() {
+    let (root, mut ws, lens_a) = setup(&[]);
+    let lens_b = open(&ws);
+
+    fs::write(
+        lens_b.path().join("m.ts"),
+        SOURCE.replace("return 1", "return 99"),
+    )
+    .unwrap();
+
+    fs::write(
+        lens_a.path().join("m.ts"),
+        SOURCE
+            .replace("return 1", "return 11")
+            .replace("return 2", "return 21"),
+    )
+    .unwrap();
+    assert_eq!(land(&mut ws, &lens_a), ["m.ts"]);
+    sync(&ws, &lens_b);
+    assert_eq!(manifest(&lens_b).base_frontier, "F1");
+    assert_eq!(
+        manifest(&lens_b).preserved_node_bases["fn_m_a"].base_frontier,
+        "F0"
+    );
+
+    fs::write(
+        lens_a.path().join("m.ts"),
+        SOURCE
+            .replace("return 1", "return 12")
+            .replace("return 2", "return 22"),
+    )
+    .unwrap();
+    assert_eq!(land(&mut ws, &lens_a), ["m.ts"]);
+    sync(&ws, &lens_b);
+    assert_eq!(manifest(&lens_b).base_frontier, "F2");
+    assert_eq!(
+        manifest(&lens_b).preserved_node_bases["fn_m_a"].base_frontier,
+        "F0"
+    );
+    assert!(!manifest(&lens_b).preserved_node_bases.contains_key("fn_m_b"));
+
+    let mixed = fs::read_to_string(lens_b.path().join("m.ts"))
+        .unwrap()
+        .replace("return 22", "return 200");
+    fs::write(lens_b.path().join("m.ts"), mixed).unwrap();
+
+    ws.persist_all().unwrap();
+    drop(ws);
+    let mut ws = server(root.path());
+
+    let err = land_human_lens(lens_b.path(), &mut ws, "dev", "mixed land").unwrap_err();
+    assert!(err.contains("did not advance"), "{err}");
+    assert_eq!(ws.repo.frontier_id(), "F3");
+    assert!(ws
+        .repo
+        .graph
+        .get_node("fn_m_b")
+        .unwrap()
+        .body
+        .contains("return 200"));
+    assert!(ws
+        .repo
+        .graph
+        .get_node("fn_m_a")
+        .unwrap()
+        .body
+        .contains("return 12"));
+    assert_eq!(ws.repo.active_superpositions.len(), 1);
+    assert_eq!(ws.repo.active_superpositions[0].node_id, "fn_m_a");
+
+    let m = manifest(&lens_b);
+    assert_eq!(m.base_frontier, "F3");
+    assert_eq!(
+        m.preserved_node_bases
+            .get("fn_m_a")
+            .map(|p| p.base_frontier.as_str()),
+        Some("F0")
+    );
+    assert!(!m.preserved_node_bases.contains_key("fn_m_b"));
+}
+
+#[test]
+fn preserved_bases_clear_on_disjoint_land_and_when_matching_live_frontier() {
+    let (_root, mut ws, lens_a) = setup(&[]);
+    let lens_b = open(&ws);
+
+    fs::write(
+        lens_a.path().join("m.ts"),
+        SOURCE.replace("return 2", "return 22"),
+    )
+    .unwrap();
+    assert_eq!(land(&mut ws, &lens_a), ["m.ts"]);
+
+    fs::write(
+        lens_b.path().join("m.ts"),
+        SOURCE.replace("return 1", "return 10"),
+    )
+    .unwrap();
+    sync(&ws, &lens_b);
+    assert_eq!(
+        manifest(&lens_b)
+            .preserved_node_bases
+            .get("fn_m_a")
+            .map(|p| p.base_frontier.as_str()),
+        Some("F0")
+    );
+    assert_eq!(land(&mut ws, &lens_b), ["m.ts"]);
+    assert!(ws.repo.active_superpositions.is_empty());
+    let after_land = manifest(&lens_b);
+    assert_eq!(after_land.base_frontier, "F2");
+    assert!(after_land.preserved_node_bases.is_empty());
+    assert!(after_land.preserved_file_bases.is_empty());
+
+    sync(&ws, &lens_a);
+    fs::write(
+        lens_a.path().join("m.ts"),
+        fs::read_to_string(lens_a.path().join("m.ts"))
+            .unwrap()
+            .replace("return 10", "return 30"),
+    )
+    .unwrap();
+    assert_eq!(land(&mut ws, &lens_a), ["m.ts"]);
+
+    fs::write(
+        lens_b.path().join("m.ts"),
+        fs::read_to_string(lens_b.path().join("m.ts"))
+            .unwrap()
+            .replace("return 10", "return 40"),
+    )
+    .unwrap();
+    sync(&ws, &lens_b);
+    assert_eq!(
+        manifest(&lens_b)
+            .preserved_node_bases
+            .get("fn_m_a")
+            .map(|p| p.base_frontier.as_str()),
+        Some("F2")
+    );
+
+    fs::write(
+        lens_b.path().join("m.ts"),
+        fs::read_to_string(lens_b.path().join("m.ts"))
+            .unwrap()
+            .replace("return 40", "return 30"),
+    )
+    .unwrap();
+    sync(&ws, &lens_b);
+    let cleared = manifest(&lens_b);
+    assert!(cleared.preserved_node_bases.is_empty());
+    assert!(cleared.preserved_file_bases.is_empty());
+}
+
+#[test]
+fn overlapping_asset_sync_preserves_file_base_and_raises_superposition() {
+    let (_root, mut ws, lens_a) = setup(&[("notes.md", "initial\n")]);
+    let lens_b = open(&ws);
+
+    fs::write(lens_a.path().join("notes.md"), "agent A version\n").unwrap();
+    assert_eq!(land(&mut ws, &lens_a), ["notes.md"]);
+
+    fs::write(lens_b.path().join("notes.md"), "agent B version\n").unwrap();
+    let (_updated, preserved) = sync(&ws, &lens_b);
+    assert_eq!(preserved, ["notes.md"]);
+    let m = manifest(&lens_b);
+    assert_eq!(m.base_frontier, "F1");
+    assert_eq!(
+        m.preserved_file_bases
+            .get("notes.md")
+            .map(|p| p.base_frontier.as_str()),
+        Some("F0")
+    );
+
+    let err = land_human_lens(lens_b.path(), &mut ws, "dev", "concurrent asset edit").unwrap_err();
+    assert!(err.contains("did not advance"), "{err}");
+    assert_eq!(ws.repo.active_superpositions.len(), 1);
+    assert_eq!(ws.repo.active_superpositions[0].variants.len(), 2);
+}
+
+#[test]
+fn legacy_manifest_without_preserved_base_fields_deserializes_and_syncs_cleanly() {
+    let (_root, mut ws, lens_a) = setup(&[]);
+    let lens_b = open(&ws);
+
+    let manifest_path = lens_b.path().join(".ket-lens/manifest.json");
+    let mut raw: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    let obj = raw.as_object_mut().unwrap();
+    obj.remove("baseNodeNames");
+    obj.remove("preservedNodeBases");
+    obj.remove("preservedFileBases");
+    obj.remove("lazyAssets");
+    fs::write(&manifest_path, serde_json::to_vec_pretty(&raw).unwrap()).unwrap();
+
+    let loaded = LocalLensManifest::load(lens_b.path()).unwrap();
+    assert_eq!(loaded.base_frontier, "F0");
+    assert!(loaded.preserved_node_bases.is_empty());
+    assert!(loaded.preserved_file_bases.is_empty());
+    assert!(loaded.base_node_names.is_empty());
+
+    fs::write(
+        lens_a.path().join("m.ts"),
+        SOURCE.replace("return 1", "return 10"),
+    )
+    .unwrap();
+    assert_eq!(land(&mut ws, &lens_a), ["m.ts"]);
+
+    fs::write(
+        lens_b.path().join("m.ts"),
+        SOURCE.replace("return 1", "return 20"),
+    )
+    .unwrap();
+    sync(&ws, &lens_b);
+    assert_eq!(
+        manifest(&lens_b)
+            .preserved_node_bases
+            .get("fn_m_a")
+            .map(|p| p.base_frontier.as_str()),
+        Some("F0")
+    );
+    assert!(land_human_lens(lens_b.path(), &mut ws, "dev", "legacy concurrent edit").is_err());
+    assert_eq!(ws.repo.active_superpositions.len(), 1);
+    assert_eq!(ws.repo.active_superpositions[0].node_id, "fn_m_a");
+}

@@ -1,8 +1,8 @@
 use super::{
-    digest, language, merge, reconcile, sync_human_lens, FrontierId, Hashes, KetWorkspaceServer,
+    digest, language, merge, reconcile, FrontierId, Hashes, KetWorkspaceServer,
     LensMaterializationMode, LocalLensManifest, NodeKind, SemanticGraph,
 };
-use ket_core::{Assumption, GraphOp, SemanticNode};
+use ket_core::{Assumption, GraphOp, NodeId, SemanticNode};
 use ket_lang::{
     try_asset_node, try_asset_node_from_file, try_asset_node_with_store, ChunkStore,
     LanguageBindRequest, LanguageRegistry, StorageCodecRegistry, BINARY_INLINE_THRESHOLD,
@@ -13,6 +13,13 @@ use std::path::Path;
 
 #[derive(Default)]
 struct Edit {
+    rel: Option<String>,
+    ops: Vec<GraphOp>,
+    assumes: Vec<Assumption>,
+}
+
+struct PlannedBatch {
+    base_frontier: Option<FrontierId>,
     ops: Vec<GraphOp>,
     assumes: Vec<Assumption>,
 }
@@ -42,13 +49,24 @@ fn module_name(rel: &str, lang: &str) -> String {
 
 fn asset_edit_from_node(
     graph: &SemanticGraph,
+    live_graph: Option<&SemanticGraph>,
+    manifest: &LocalLensManifest,
     rel: &str,
     mut node: SemanticNode,
     existing: Option<&SemanticNode>,
 ) -> Edit {
     let op = if let Some(old) = existing {
-        if node.body == old.body && node.blob_ref == old.blob_ref {
-            return Edit::default();
+        let matches_live = manifest.has_preserved_for(rel)
+            && live_graph
+                .and_then(|live| live.get_node(&old.id))
+                .is_some_and(|live_node| {
+                    node.body == live_node.body && node.blob_ref == live_node.blob_ref
+                });
+        if (node.body == old.body && node.blob_ref == old.blob_ref) || matches_live {
+            return Edit {
+                rel: Some(rel.to_owned()),
+                ..Edit::default()
+            };
         }
         GraphOp::MutateBody {
             node_id: old.id.clone(),
@@ -64,13 +82,17 @@ fn asset_edit_from_node(
         GraphOp::AddNode { node }
     };
     Edit {
+        rel: Some(rel.to_owned()),
         ops: vec![op],
         assumes: vec![],
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn asset_edit(
     graph: &SemanticGraph,
+    live_graph: Option<&SemanticGraph>,
+    manifest: &LocalLensManifest,
     rel: &str,
     bytes: &[u8],
     existing: Option<&SemanticNode>,
@@ -88,12 +110,49 @@ fn asset_edit(
     } else {
         try_asset_node(rel, bytes)?
     };
-    Ok(asset_edit_from_node(graph, rel, node, existing))
+    Ok(asset_edit_from_node(
+        graph, live_graph, manifest, rel, node, existing,
+    ))
 }
 
+fn node_matches_op(
+    node: &SemanticNode,
+    graph: &SemanticGraph,
+    new_body: &str,
+    new_symbol_spans: Option<&[ket_core::SymbolSpanRef]>,
+    new_contract: Option<&ket_core::Contract>,
+    new_blob_ref: Option<&ket_core::BlobRef>,
+) -> bool {
+    if let Some(contract) = new_contract {
+        if node.contract != *contract {
+            return false;
+        }
+    }
+    if node.blob_ref.as_ref() != new_blob_ref {
+        return false;
+    }
+    if node.body == new_body {
+        return true;
+    }
+    ket_core::render_node_body(node, graph)
+        .ok()
+        .zip(
+            new_symbol_spans
+                .map(|spans| {
+                    ket_core::render_span_indexed(new_body, spans, graph, Some(&node.name))
+                })
+                .transpose()
+                .ok()
+                .flatten(),
+        )
+        .is_some_and(|(old_r, new_r)| old_r == new_r)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn plan_file_with_store(
     registry: &LanguageRegistry,
     graph: &SemanticGraph,
+    live_graph: Option<&SemanticGraph>,
     manifest: &LocalLensManifest,
     rel: &str,
     bytes: Option<&[u8]>,
@@ -102,12 +161,9 @@ fn plan_file_with_store(
 ) -> Result<Edit, String> {
     ket_core::validate_relative_path(rel)
         .map_err(|e| format!("Unsafe lens path {rel}: {e}"))?;
-    let empty = Hashes::new();
-    let nodes = manifest.base_file_nodes.get(rel).unwrap_or(&empty);
+    let nodes = manifest.effective_file_nodes(rel);
     let first = nodes.keys().find_map(|id| graph.get_node(id)).or_else(|| {
-        manifest
-            .file_hashes
-            .contains_key(rel)
+        (manifest.file_hashes.contains_key(rel) || manifest.preserved_file_bases.contains_key(rel))
             .then(|| graph.find_asset_by_path(rel))
             .flatten()
     });
@@ -117,6 +173,7 @@ fn plan_file_with_store(
             ids.insert(node.id.clone());
         }
         return Ok(Edit {
+            rel: Some(rel.to_owned()),
             ops: ids
                 .into_iter()
                 .filter(|id| graph.get_node(id).is_some())
@@ -135,7 +192,16 @@ fn plan_file_with_store(
             |n| n.kind != NodeKind::Asset,
         )
     }) else {
-        return asset_edit(graph, rel, bytes, first, chunk_store, codecs);
+        return asset_edit(
+            graph,
+            live_graph,
+            manifest,
+            rel,
+            bytes,
+            first,
+            chunk_store,
+            codecs,
+        );
     };
     let source = std::str::from_utf8(bytes).map_err(|e| format!("{rel}: {e}"))?;
     let script = merge::script(lang, source).ok_or_else(|| format!("Missing script in {rel}"))?;
@@ -149,7 +215,7 @@ fn plan_file_with_store(
             behavior_tags: vec![],
         },
     )?;
-    let previous = manifest.base_declarations.get(rel);
+    let previous = manifest.effective_base_declarations(rel);
     let local = merge::hashes(registry, lang, source);
     let mut seen = BTreeSet::new();
     let mut ops = vec![];
@@ -160,40 +226,78 @@ fn plan_file_with_store(
                 node_id,
                 new_body,
                 new_symbol_spans,
-                ..
-            }
-            | GraphOp::ChangeContract {
-                node_id,
-                new_body,
-                new_symbol_spans,
+                new_blob_ref,
                 ..
             } => {
                 let unchanged = graph.get_node(node_id).is_some_and(|n| {
-                    let same_rendered = ket_core::render_node_body(n, graph)
-                        .ok()
-                        .zip(
-                            new_symbol_spans
-                                .as_deref()
-                                .map(|spans| {
-                                    ket_core::render_span_indexed(
-                                        new_body,
-                                        spans,
-                                        graph,
-                                        Some(&n.name),
-                                    )
-                                })
-                                .transpose()
-                                .ok()
-                                .flatten(),
-                        )
-                        .is_some_and(|(old_r, new_r)| old_r == new_r);
-                    n.body == *new_body
-                        || same_rendered
-                        || previous.and_then(|p| p.get(&n.name)).is_some_and(|hash| {
+                    node_matches_op(
+                        n,
+                        graph,
+                        new_body,
+                        new_symbol_spans.as_deref(),
+                        None,
+                        new_blob_ref.as_ref(),
+                    ) || previous
+                        .as_ref()
+                        .and_then(|p| p.get(&n.name))
+                        .is_some_and(|hash| {
                             local.as_ref().and_then(|map| map.get(&n.name)) == Some(hash)
                         })
                 });
-                if unchanged || nodes.get(node_id) == Some(&digest(new_body)) {
+                let matches_live = manifest.preserved_node_bases.contains_key(node_id)
+                    && live_graph
+                        .and_then(|live| live.get_node(node_id).map(|n| (live, n)))
+                        .is_some_and(|(live, n)| {
+                            node_matches_op(
+                                n,
+                                live,
+                                new_body,
+                                new_symbol_spans.as_deref(),
+                                None,
+                                new_blob_ref.as_ref(),
+                            )
+                        });
+                if unchanged || matches_live || nodes.get(node_id) == Some(&digest(new_body)) {
+                    continue;
+                }
+            }
+            GraphOp::ChangeContract {
+                node_id,
+                new_contract,
+                new_body,
+                new_symbol_spans,
+                new_blob_ref,
+                ..
+            } => {
+                let unchanged = graph.get_node(node_id).is_some_and(|n| {
+                    node_matches_op(
+                        n,
+                        graph,
+                        new_body,
+                        new_symbol_spans.as_deref(),
+                        Some(new_contract),
+                        new_blob_ref.as_ref(),
+                    ) || previous
+                        .as_ref()
+                        .and_then(|p| p.get(&n.name))
+                        .is_some_and(|hash| {
+                            local.as_ref().and_then(|map| map.get(&n.name)) == Some(hash)
+                        })
+                });
+                let matches_live = manifest.preserved_node_bases.contains_key(node_id)
+                    && live_graph
+                        .and_then(|live| live.get_node(node_id).map(|n| (live, n)))
+                        .is_some_and(|(live, n)| {
+                            node_matches_op(
+                                n,
+                                live,
+                                new_body,
+                                new_symbol_spans.as_deref(),
+                                Some(new_contract),
+                                new_blob_ref.as_ref(),
+                            )
+                        });
+                if unchanged || matches_live || nodes.get(node_id) == Some(&digest(new_body)) {
                     continue;
                 }
             }
@@ -217,6 +321,7 @@ fn plan_file_with_store(
         }
     }
     Ok(Edit {
+        rel: Some(rel.to_owned()),
         ops,
         assumes: bound.assumes,
     })
@@ -226,6 +331,7 @@ fn plan_file_with_store(
 fn plan_lens_path_streaming(
     registry: &LanguageRegistry,
     graph: &SemanticGraph,
+    live_graph: &SemanticGraph,
     manifest: &LocalLensManifest,
     work_dir: &Path,
     rel: &str,
@@ -237,6 +343,7 @@ fn plan_lens_path_streaming(
         return plan_file_with_store(
             registry,
             graph,
+            Some(live_graph),
             manifest,
             rel,
             None,
@@ -248,12 +355,9 @@ fn plan_lens_path_streaming(
         .map_err(|e| format!("Unsafe lens path {rel}: {e}"))?;
     let path = ket_lang::resolve_output_file(work_dir, rel)?;
     let meta = fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let empty = Hashes::new();
-    let nodes = manifest.base_file_nodes.get(rel).unwrap_or(&empty);
+    let nodes = manifest.effective_file_nodes(rel);
     let first = nodes.keys().find_map(|id| graph.get_node(id)).or_else(|| {
-        manifest
-            .file_hashes
-            .contains_key(rel)
+        (manifest.file_hashes.contains_key(rel) || manifest.preserved_file_bases.contains_key(rel))
             .then(|| graph.find_asset_by_path(rel))
             .flatten()
     });
@@ -268,12 +372,20 @@ fn plan_lens_path_streaming(
             first.and_then(|n| n.blob_ref.as_ref()),
             codecs,
         )?;
-        return Ok(asset_edit_from_node(graph, rel, node, first));
+        return Ok(asset_edit_from_node(
+            graph,
+            Some(live_graph),
+            manifest,
+            rel,
+            node,
+            first,
+        ));
     }
     let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     plan_file_with_store(
         registry,
         graph,
+        Some(live_graph),
         manifest,
         rel,
         Some(&bytes),
@@ -293,10 +405,17 @@ impl LocalLensManifest {
     ) -> Result<Vec<GraphOp>, String> {
         let store = base.store_root().map(ChunkStore::open_readonly);
         let codecs = StorageCodecRegistry::default();
-        Ok(
-            plan_file_with_store(registry, base, self, rel, bytes, store.as_ref(), &codecs)?
-                .ops,
-        )
+        Ok(plan_file_with_store(
+            registry,
+            base,
+            None,
+            self,
+            rel,
+            bytes,
+            store.as_ref(),
+            &codecs,
+        )?
+        .ops)
     }
 }
 
@@ -426,6 +545,168 @@ fn detect_moves(edits: &mut Vec<Edit>, graph: &SemanticGraph) {
     edits.push(batch);
 }
 
+fn effective_op_base_frontier(
+    manifest: &LocalLensManifest,
+    rel_hint: Option<&str>,
+    op: &GraphOp,
+) -> FrontierId {
+    if let GraphOp::AddNode { node } = op {
+        return node
+            .file_path
+            .as_deref()
+            .or(rel_hint)
+            .map_or_else(
+                || manifest.base_frontier.clone(),
+                |rel| manifest.effective_file_base_frontier(rel).to_owned(),
+            );
+    }
+    let id = op.target_node_id();
+    if let Some(preserved) = manifest.preserved_node_bases.get(id) {
+        return preserved.base_frontier.clone();
+    }
+    if let Some(rel) = rel_hint {
+        if let Some(preserved) = manifest.preserved_file_bases.get(rel) {
+            return preserved.base_frontier.clone();
+        }
+    }
+    manifest.base_frontier.clone()
+}
+
+fn filter_assumes_for_ops(assumes: &[Assumption], ops: &[GraphOp]) -> Vec<Assumption> {
+    let mut referenced = BTreeSet::new();
+    for op in ops {
+        match op {
+            GraphOp::AddNode { node } => {
+                for edge in &node.edges {
+                    referenced.insert(edge.to.as_str());
+                }
+            }
+            GraphOp::MutateBody { new_edges, .. }
+            | GraphOp::ChangeContract { new_edges, .. }
+            | GraphOp::ResolveSuperposition {
+                unified_edges: new_edges,
+                ..
+            } => {
+                for edge in new_edges {
+                    referenced.insert(edge.to.as_str());
+                }
+            }
+            _ => {}
+        }
+    }
+    assumes
+        .iter()
+        .filter(|assumption| match assumption {
+            Assumption::Contract { node_id, .. } | Assumption::BehaviorTag { node_id, .. } => {
+                referenced.contains(node_id.as_str())
+            }
+            Assumption::Query { .. } => true,
+        })
+        .cloned()
+        .collect()
+}
+
+fn build_planned_batches(
+    edits: Vec<Edit>,
+    manifest: &LocalLensManifest,
+    frontier_graphs: &BTreeMap<FrontierId, SemanticGraph>,
+    live_graph: &SemanticGraph,
+    combine_clean: bool,
+) -> Vec<PlannedBatch> {
+    let mut clean_batches = Vec::new();
+    let mut diverged_batches = Vec::new();
+
+    for edit in edits {
+        let mut grouped: BTreeMap<Option<FrontierId>, Vec<GraphOp>> = BTreeMap::new();
+        for op in edit.ops {
+            let op_base = effective_op_base_frontier(manifest, edit.rel.as_deref(), &op);
+            let id = op.target_node_id();
+            let target_unchanged = frontier_graphs
+                .get(&op_base)
+                .is_some_and(|bg| bg.get_node(id) == live_graph.get_node(id));
+            let key = if target_unchanged {
+                None
+            } else {
+                Some(op_base)
+            };
+            grouped.entry(key).or_default().push(op);
+        }
+        let split = grouped.len() > 1;
+        for (base_frontier, ops) in grouped {
+            let assumes = if split {
+                filter_assumes_for_ops(&edit.assumes, &ops)
+            } else {
+                edit.assumes.clone()
+            };
+            let batch = PlannedBatch {
+                base_frontier,
+                ops,
+                assumes,
+            };
+            if batch.base_frontier.is_none() {
+                clean_batches.push(batch);
+            } else {
+                diverged_batches.push(batch);
+            }
+        }
+    }
+
+    if combine_clean && clean_batches.len() > 1 {
+        let mut combined = PlannedBatch {
+            base_frontier: None,
+            ops: Vec::new(),
+            assumes: Vec::new(),
+        };
+        for batch in clean_batches {
+            combined.assumes.extend(batch.assumes);
+            combined.ops.extend(batch.ops);
+        }
+        clean_batches = vec![combined];
+    }
+
+    clean_batches.extend(diverged_batches);
+    clean_batches
+}
+
+fn reconcile_after_land(
+    server: &KetWorkspaceServer,
+    work_dir: &Path,
+    manifest: &LocalLensManifest,
+    processed: &[String],
+    accepted: &Hashes,
+    landed_nodes: &BTreeSet<NodeId>,
+) -> Result<(), String> {
+    let frontier = server.repo.frontier_id();
+    let mode = if manifest.lazy_assets.is_empty() {
+        LensMaterializationMode::Eager
+    } else {
+        let mut hydrate_paths = BTreeSet::new();
+        for rel in manifest.file_hashes.keys() {
+            if !manifest.lazy_assets.contains_key(rel) {
+                hydrate_paths.insert(rel.clone());
+            }
+        }
+        for rel in processed {
+            hydrate_paths.insert(rel.clone());
+        }
+        LensMaterializationMode::Selective {
+            hydrate_node_ids: BTreeSet::new(),
+            hydrate_paths,
+        }
+    };
+    reconcile(
+        &server.registry,
+        &server.repo.graph,
+        work_dir,
+        &frontier,
+        manifest,
+        accepted,
+        landed_nodes,
+        &mode,
+    )?;
+    Ok(())
+}
+
 pub fn land_human_lens(
     work_dir: &Path,
     server: &mut KetWorkspaceServer,
@@ -444,11 +725,24 @@ pub fn land_human_lens_with_daemon(
 ) -> Result<(Vec<String>, Vec<String>, FrontierId), String> {
     let mut lock = server.lock_current()?;
     let manifest = LocalLensManifest::load(work_dir)?;
-    let base = server
-        .repo
-        .graph_at_frontier(&manifest.base_frontier)
-        .cloned();
-    let graph = base.as_ref().unwrap_or(&server.repo.graph);
+    let mut frontier_graphs: BTreeMap<FrontierId, SemanticGraph> = BTreeMap::new();
+    for fid in manifest.referenced_base_frontiers() {
+        if let Some(graph) = server.ensure_frontier_snapshot(&fid)? {
+            frontier_graphs.insert(fid, graph);
+        }
+    }
+    let mut planning_graph = frontier_graphs
+        .get(&manifest.base_frontier)
+        .cloned()
+        .unwrap_or_else(|| server.repo.graph.clone());
+    for (node_id, pb) in &manifest.preserved_node_bases {
+        if let Some(pb_node) = frontier_graphs
+            .get(&pb.base_frontier)
+            .and_then(|g| g.get_node(node_id))
+        {
+            planning_graph.upsert_node(pb_node.clone());
+        }
+    }
     let codecs = StorageCodecRegistry::default();
     let mut edits = Vec::new();
     let mut processed = Vec::new();
@@ -457,7 +751,8 @@ pub fn land_human_lens_with_daemon(
     for (rel, file_hash) in manifest.changed_paths(work_dir)? {
         let edit = plan_lens_path_streaming(
             &server.registry,
-            graph,
+            &planning_graph,
+            &server.repo.graph,
             &manifest,
             work_dir,
             &rel,
@@ -466,7 +761,7 @@ pub fn land_human_lens_with_daemon(
             &codecs,
         )?;
         if !edit.ops.is_empty() {
-            if current {
+            if current && !manifest.has_preserved_for(&rel) {
                 if let Some(hash) = file_hash {
                     accepted.insert(rel.clone(), hash);
                 }
@@ -475,15 +770,14 @@ pub fn land_human_lens_with_daemon(
             edits.push(edit);
         }
     }
-    detect_moves(&mut edits, graph);
-    if !server.tests.runners.is_empty() && edits.len() > 1 {
-        let mut candidate = Edit::default();
-        for edit in edits {
-            candidate.assumes.extend(edit.assumes);
-            candidate.ops.extend(edit.ops);
-        }
-        edits = vec![candidate];
-    }
+    detect_moves(&mut edits, &planning_graph);
+    let batches = build_planned_batches(
+        edits,
+        &manifest,
+        &frontier_graphs,
+        &server.repo.graph,
+        !server.tests.runners.is_empty(),
+    );
     let signer = if server.keys.has_private_key(actor_id) {
         None
     } else {
@@ -497,23 +791,23 @@ pub fn land_human_lens_with_daemon(
         Some(local)
     };
     let mut landed = Vec::new();
-    for edit in edits {
-        let targets_unchanged = base.as_ref().is_some_and(|base| {
-            edit.ops.iter().all(|op| {
-                let id = op.target_node_id();
-                base.get_node(id) == server.repo.graph.get_node(id)
-            })
-        });
-        let parent = if targets_unchanged {
-            server.repo.frontier_id()
-        } else {
-            manifest.base_frontier.clone()
-        };
+    let mut landed_nodes = BTreeSet::new();
+    let mut had_unadvanced = false;
+    for batch in batches {
+        let parent = batch
+            .base_frontier
+            .unwrap_or_else(|| server.repo.frontier_id());
+        let batch_node_ids: Vec<NodeId> = batch
+            .ops
+            .iter()
+            .map(|op| op.target_node_id().to_owned())
+            .collect();
         let result = if let Some(client) = daemon {
             let signer = signer
                 .as_ref()
                 .ok_or("A local signing key is required for daemon landing")?;
-            let mut patch = server.lens_patch(actor_id, intent, parent, edit.assumes, edit.ops)?;
+            let mut patch =
+                server.lens_patch(actor_id, intent, parent, batch.assumes, batch.ops)?;
             ket_crypto::sign_patch(&mut patch, signer)?;
             drop(lock);
             let result = client.land(&patch);
@@ -525,8 +819,8 @@ pub fn land_human_lens_with_daemon(
                 actor_id,
                 intent,
                 parent,
-                edit.assumes,
-                edit.ops,
+                batch.assumes,
+                batch.ops,
                 signer.as_ref(),
             );
             if result.is_ok() {
@@ -536,49 +830,50 @@ pub fn land_human_lens_with_daemon(
             result
         };
         match result {
-            Ok(Some(id)) => landed.push(id),
-            failure => {
+            Ok(Some(id)) => {
+                landed.push(id);
+                landed_nodes.extend(batch_node_ids);
+            }
+            Ok(None) => {
+                had_unadvanced = true;
+            }
+            Err(err) => {
                 if !landed.is_empty() {
-                    sync_human_lens(
-                        &server.registry,
-                        &server.repo.graph,
+                    reconcile_after_land(
+                        server,
                         work_dir,
-                        &server.repo.frontier_id(),
+                        &manifest,
+                        &processed,
+                        &accepted,
+                        &landed_nodes,
                     )?;
                 }
-                return Err(failure
-                    .err()
-                    .unwrap_or_else(|| "Lens patch did not advance the Frontier".into()));
+                return Err(err);
             }
         }
     }
+    if had_unadvanced {
+        if !landed.is_empty() {
+            reconcile_after_land(
+                server,
+                work_dir,
+                &manifest,
+                &processed,
+                &accepted,
+                &landed_nodes,
+            )?;
+        }
+        return Err("Lens patch did not advance the Frontier".into());
+    }
     let frontier = server.repo.frontier_id();
-    if !landed.is_empty() || !current {
-        let mode = if manifest.lazy_assets.is_empty() {
-            LensMaterializationMode::Eager
-        } else {
-            let mut hydrate_paths = BTreeSet::new();
-            for rel in manifest.file_hashes.keys() {
-                if !manifest.lazy_assets.contains_key(rel) {
-                    hydrate_paths.insert(rel.clone());
-                }
-            }
-            for rel in &processed {
-                hydrate_paths.insert(rel.clone());
-            }
-            LensMaterializationMode::Selective {
-                hydrate_node_ids: BTreeSet::new(),
-                hydrate_paths,
-            }
-        };
-        reconcile(
-            &server.registry,
-            &server.repo.graph,
+    if !landed.is_empty() || !current || manifest.has_preserved_bases() {
+        reconcile_after_land(
+            server,
             work_dir,
-            &frontier,
             &manifest,
+            &processed,
             &accepted,
-            &mode,
+            &landed_nodes,
         )?;
     }
     Ok((landed, processed, frontier))

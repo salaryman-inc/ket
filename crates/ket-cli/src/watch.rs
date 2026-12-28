@@ -1,9 +1,16 @@
 use clap::Args;
+use ket_daemon::server::DaemonClient;
 use ket_daemon::{human_lens_status, sync_human_lens, KetWorkspaceServer, McpProfile};
+use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
+
+const SSE_RECONNECT_DELAY: Duration = Duration::from_millis(250);
 
 #[derive(Args)]
 pub(super) struct Watch {
@@ -22,60 +29,239 @@ pub(super) struct Watch {
     interval_ms: u64,
 }
 
-impl Watch {
-    pub(super) fn run(&self) -> Result<(), String> {
-        let log = self
-            .store
-            .as_ref()
-            .unwrap_or(&self.src_dir)
-            .join(".ket/log.jsonl");
-        let mut previous = None;
-        let mut last_log = None;
-        let mut frontier = String::new();
-        loop {
-            let mut status = human_lens_status(&self.work_dir)?;
-            let stamp = fs::metadata(&log)
+type LensStatus = (String, BTreeMap<String, Option<String>>);
+
+#[derive(Default)]
+struct WatchState {
+    previous: Option<(LensStatus, String)>,
+    last_log: Option<(u64, Option<SystemTime>)>,
+    frontier: String,
+}
+
+enum SseSignal {
+    Connected(Option<String>),
+    Frontier(String),
+    Refresh,
+}
+
+struct SseStopGuard(Arc<AtomicBool>);
+
+impl Drop for SseStopGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+fn sse_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .proxy(None)
+        .max_redirects(0)
+        .timeout_connect(Some(Duration::from_secs(5)))
+        .build()
+        .into()
+}
+
+fn sleep_interruptible(stop: &AtomicBool, total: Duration) {
+    let chunk = Duration::from_millis(50);
+    let mut elapsed = Duration::ZERO;
+    while elapsed < total && !stop.load(Ordering::Relaxed) {
+        let nap = chunk.min(total.saturating_sub(elapsed));
+        thread::sleep(nap);
+        elapsed += nap;
+    }
+}
+
+fn parse_sse_signal(event_name: &str, data: &str) -> Option<SseSignal> {
+    match event_name {
+        "connected" => {
+            let frontier = serde_json::from_str::<serde_json::Value>(data)
                 .ok()
-                .map(|m| (m.len(), m.modified().ok()));
-            if frontier.is_empty() || stamp != last_log || (self.sync && status.0 != frontier) {
-                let server =
-                    KetWorkspaceServer::new(&self.src_dir, self.store.clone(), McpProfile::Full)?;
-                frontier = server.repo.frontier_id();
-                last_log = stamp;
-                if self.sync && status.0 != frontier {
-                    let (updated, preserved) = sync_human_lens(
-                        &server.registry,
-                        &server.repo.graph,
-                        &self.work_dir,
-                        &frontier,
-                    )?;
-                    println!(
-                        "Synced {frontier} (updated={}, preservedLocal={})",
-                        updated.len(),
-                        preserved.len()
-                    );
-                    status = human_lens_status(&self.work_dir)?;
+                .and_then(|v| v["frontier"].as_str().map(str::to_owned));
+            Some(SseSignal::Connected(frontier))
+        }
+        "frontier" => {
+            let trimmed = data.trim();
+            if trimmed.is_empty() {
+                Some(SseSignal::Refresh)
+            } else {
+                Some(SseSignal::Frontier(trimmed.to_owned()))
+            }
+        }
+        "reset" | "excision" => Some(SseSignal::Refresh),
+        other if other.starts_with("finality.") => Some(SseSignal::Refresh),
+        _ => None,
+    }
+}
+
+fn consume_sse_stream(
+    client: &DaemonClient,
+    tx: &mpsc::Sender<SseSignal>,
+    stop: &AtomicBool,
+) -> Result<(), String> {
+    let addr = client.addr();
+    let token = client
+        .token_for(addr)
+        .ok_or_else(|| "Missing daemon bearer token".to_string())?;
+    let response = sse_agent()
+        .get(format!("{addr}/events"))
+        .header("Authorization", format!("Bearer {token}"))
+        .header("Accept", "text/event-stream")
+        .call()
+        .map_err(|e| format!("SSE connect failed: {e}"))?;
+
+    let mut reader = BufReader::new(response.into_body().into_reader());
+    let mut line = String::new();
+    let mut event_name = String::new();
+    let mut data_buf = String::new();
+    let mut saw_data = false;
+
+    while !stop.load(Ordering::Relaxed) {
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("SSE read error: {e}"))?;
+        if n == 0 {
+            return Err("SSE stream ended".to_string());
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            if saw_data {
+                if let Some(signal) = parse_sse_signal(&event_name, &data_buf) {
+                    if tx.send(signal).is_err() {
+                        return Ok(());
+                    }
                 }
             }
-            let current = (status, frontier.clone());
-            if previous.as_ref() != Some(&current) {
-                let ((base, dirty), head) = &current;
+            event_name.clear();
+            data_buf.clear();
+            saw_data = false;
+        } else if let Some(ev) = trimmed.strip_prefix("event:") {
+            ev.trim().clone_into(&mut event_name);
+        } else if let Some(data) = trimmed.strip_prefix("data:") {
+            if saw_data {
+                data_buf.push('\n');
+            }
+            data_buf.push_str(data.strip_prefix(' ').unwrap_or(data));
+            saw_data = true;
+        }
+    }
+    Ok(())
+}
+
+fn spawn_sse_listener(store_root: PathBuf, tx: mpsc::Sender<SseSignal>, stop: Arc<AtomicBool>) {
+    let _ = thread::Builder::new()
+        .name("ket-watch-sse".to_owned())
+        .spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                if let Ok(Some(client)) = DaemonClient::discover(&store_root) {
+                    if consume_sse_stream(&client, &tx, &stop).is_ok() {
+                        break;
+                    }
+                }
+                sleep_interruptible(&stop, SSE_RECONNECT_DELAY);
+            }
+        });
+}
+
+fn signal_needs_reload(signal: &SseSignal, current_frontier: &str) -> bool {
+    match signal {
+        SseSignal::Refresh => true,
+        SseSignal::Frontier(next) | SseSignal::Connected(Some(next)) => next != current_frontier,
+        SseSignal::Connected(None) => false,
+    }
+}
+
+impl Watch {
+    fn store_root(&self) -> &Path {
+        self.store.as_deref().unwrap_or(&self.src_dir)
+    }
+
+    fn refresh_and_report(
+        &self,
+        log: &Path,
+        state: &mut WatchState,
+        force_reload: bool,
+    ) -> Result<(), String> {
+        let mut status = human_lens_status(&self.work_dir)?;
+        let stamp = fs::metadata(log).ok().map(|m| (m.len(), m.modified().ok()));
+        if force_reload
+            || state.frontier.is_empty()
+            || stamp != state.last_log
+            || (self.sync && status.0 != state.frontier)
+        {
+            let server =
+                KetWorkspaceServer::new(&self.src_dir, self.store.clone(), McpProfile::Full)?;
+            state.frontier = server.repo.frontier_id();
+            state.last_log = stamp;
+            if self.sync && status.0 != state.frontier {
+                let (updated, preserved) = sync_human_lens(
+                    &server.registry,
+                    &server.repo.graph,
+                    &self.work_dir,
+                    &state.frontier,
+                )?;
                 println!(
-                    "Lens {base}, Frontier {head}, local changes={}",
-                    dirty.len()
+                    "Synced {} (updated={}, preservedLocal={})",
+                    state.frontier,
+                    updated.len(),
+                    preserved.len()
                 );
-                for path in dirty.keys() {
-                    println!("  {path}");
-                }
-                if base != head {
-                    println!("Incoming changes available. Run ket sync or watch with --sync.");
-                }
-                previous = Some(current);
+                let _ = io::stdout().flush();
+                status = human_lens_status(&self.work_dir)?;
             }
-            if self.once {
-                return Ok(());
+        }
+        let current = (status, state.frontier.clone());
+        if state.previous.as_ref() != Some(&current) {
+            let ((base, dirty), head) = &current;
+            println!(
+                "Lens {base}, Frontier {head}, local changes={}",
+                dirty.len()
+            );
+            for path in dirty.keys() {
+                println!("  {path}");
             }
-            thread::sleep(Duration::from_millis(self.interval_ms));
+            if base != head {
+                println!("Incoming changes available. Run ket sync or watch with --sync.");
+            }
+            let _ = io::stdout().flush();
+            state.previous = Some(current);
+        }
+        Ok(())
+    }
+
+    pub(super) fn run(&self) -> Result<(), String> {
+        let store_root = self.store_root().to_path_buf();
+        let log = store_root.join(".ket/log.jsonl");
+        let mut state = WatchState::default();
+
+        self.refresh_and_report(&log, &mut state, false)?;
+        if self.once {
+            return Ok(());
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let _guard = SseStopGuard(stop.clone());
+        let (tx, rx) = mpsc::channel();
+        spawn_sse_listener(store_root, tx, stop);
+
+        let poll_interval = Duration::from_millis(self.interval_ms);
+        loop {
+            match rx.recv_timeout(poll_interval) {
+                Ok(first) => {
+                    let mut force = signal_needs_reload(&first, &state.frontier);
+                    while let Ok(next) = rx.try_recv() {
+                        force |= signal_needs_reload(&next, &state.frontier);
+                    }
+                    self.refresh_and_report(&log, &mut state, force)?;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    self.refresh_and_report(&log, &mut state, false)?;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    thread::sleep(poll_interval);
+                    self.refresh_and_report(&log, &mut state, false)?;
+                }
+            }
         }
     }
 }

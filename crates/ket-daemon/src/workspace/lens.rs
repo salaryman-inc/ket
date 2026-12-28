@@ -52,6 +52,30 @@ impl LensMaterializationMode {
     }
 }
 
+/// Preserved base metadata for a locally dirty symbol or file that could not advance
+/// to the latest synced Frontier without masking a potential concurrent edit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreservedBase {
+    /// The original Frontier at which this symbol or file was last clean.
+    pub base_frontier: FrontierId,
+    /// Relative lens path of the file containing this node/file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
+    /// Declaration name within the source file (for code symbols), used for three-way merges.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declaration_name: Option<String>,
+    /// Base `SHA-512` hash of the node's body (or `BlobRef` digest for binary assets) at `base_frontier`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_hash: Option<String>,
+    /// Base `SHA-512` hash of the rendered declaration text at `base_frontier` (for code symbols).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declaration_hash: Option<String>,
+    /// Base `SHA-512` hash of the full file at `base_frontier` (for file-level preserved entries).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_hash: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalLensManifest {
@@ -59,12 +83,23 @@ pub struct LocalLensManifest {
     pub file_hashes: Hashes,
     #[serde(default)]
     pub base_file_nodes: BTreeMap<String, BTreeMap<NodeId, String>>,
+    /// Per-file mapping from `NodeId` to its declaration name at `base_frontier`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub base_node_names: BTreeMap<String, BTreeMap<NodeId, String>>,
     /// Hashes of rendered declarations, including their original whitespace and names.
     #[serde(default)]
     pub base_declarations: BTreeMap<String, Hashes>,
     /// Binary [`BlobRef`] assets intentionally left unmaterialized in lazy/selective mode.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub lazy_assets: BTreeMap<String, BlobRef>,
+    /// Per-node preserved base frontiers/hashes for locally modified symbols that remained
+    /// dirty across one or more `ket sync` operations.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub preserved_node_bases: BTreeMap<NodeId, PreservedBase>,
+    /// Per-file preserved base frontiers/hashes for locally modified non-code, unparseable,
+    /// or deleted files that remained dirty across one or more `ket sync` operations.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub preserved_file_bases: BTreeMap<String, PreservedBase>,
 }
 
 pub(crate) fn digest(bytes: impl AsRef<[u8]>) -> String {
@@ -207,6 +242,114 @@ impl LocalLensManifest {
         Ok(changes)
     }
 
+    /// All distinct base Frontiers referenced by this manifest, including any
+    /// per-node or per-file preserved bases.
+    pub fn referenced_base_frontiers(&self) -> BTreeSet<FrontierId> {
+        let mut frontiers = BTreeSet::new();
+        frontiers.insert(self.base_frontier.clone());
+        for pb in self.preserved_node_bases.values() {
+            frontiers.insert(pb.base_frontier.clone());
+        }
+        for pb in self.preserved_file_bases.values() {
+            frontiers.insert(pb.base_frontier.clone());
+        }
+        frontiers
+    }
+
+    pub const fn has_preserved_bases(&self) -> bool {
+        !self.preserved_node_bases.is_empty() || !self.preserved_file_bases.is_empty()
+    }
+
+    pub fn has_preserved_for(&self, rel: &str) -> bool {
+        self.preserved_file_bases.contains_key(rel)
+            || self
+                .preserved_node_bases
+                .values()
+                .any(|pb| pb.file_path.as_deref() == Some(rel))
+    }
+
+    pub fn effective_file_base_frontier(&self, rel: &str) -> &str {
+        self.preserved_file_bases
+            .get(rel)
+            .map_or(self.base_frontier.as_str(), |pb| pb.base_frontier.as_str())
+    }
+
+    pub fn effective_node_base_frontier(&self, node_id: &str, rel: &str) -> &str {
+        self.preserved_node_bases
+            .get(node_id)
+            .or_else(|| self.preserved_file_bases.get(rel))
+            .map_or(self.base_frontier.as_str(), |pb| pb.base_frontier.as_str())
+    }
+
+    pub(crate) fn effective_file_hash(&self, rel: &str) -> Option<&str> {
+        self.preserved_file_bases
+            .get(rel)
+            .and_then(|pb| pb.file_hash.as_deref())
+            .or_else(|| self.file_hashes.get(rel).map(String::as_str))
+    }
+
+    pub(crate) fn effective_node_hash(&self, node_id: &str, rel: &str) -> Option<&str> {
+        self.preserved_node_bases
+            .get(node_id)
+            .and_then(|pb| pb.node_hash.as_deref())
+            .or_else(|| {
+                self.base_file_nodes
+                    .get(rel)
+                    .and_then(|nodes| nodes.get(node_id))
+                    .map(String::as_str)
+            })
+    }
+
+    pub(crate) fn effective_file_nodes(&self, rel: &str) -> BTreeMap<NodeId, String> {
+        let mut nodes = self.base_file_nodes.get(rel).cloned().unwrap_or_default();
+        for (node_id, pb) in &self.preserved_node_bases {
+            if pb.file_path.as_deref() == Some(rel) {
+                if let Some(ref hash) = pb.node_hash {
+                    nodes.insert(node_id.clone(), hash.clone());
+                } else {
+                    nodes.remove(node_id);
+                }
+            }
+        }
+        nodes
+    }
+
+    pub(crate) fn effective_base_declarations(&self, rel: &str) -> Option<Hashes> {
+        let mut decls = self.base_declarations.get(rel).cloned().unwrap_or_default();
+        let mut any_preserved = false;
+        for pb in self.preserved_node_bases.values() {
+            if pb.file_path.as_deref() == Some(rel) {
+                if let (Some(name), Some(hash)) = (&pb.declaration_name, &pb.declaration_hash) {
+                    decls.insert(name.clone(), hash.clone());
+                    any_preserved = true;
+                }
+            }
+        }
+        if decls.is_empty() && !any_preserved {
+            self.base_declarations.get(rel).cloned()
+        } else {
+            Some(decls)
+        }
+    }
+
+    pub(crate) fn node_name_for(
+        &self,
+        rel: &str,
+        node_id: &str,
+        graph: &SemanticGraph,
+    ) -> Option<String> {
+        self.preserved_node_bases
+            .get(node_id)
+            .and_then(|pb| pb.declaration_name.clone())
+            .or_else(|| {
+                self.base_node_names
+                    .get(rel)
+                    .and_then(|names| names.get(node_id))
+                    .cloned()
+            })
+            .or_else(|| graph.get_node(node_id).map(|n| n.name.clone()))
+    }
+
     pub fn changes(&self, root: &Path) -> Result<BTreeMap<String, Option<Vec<u8>>>, String> {
         let mut changes = BTreeMap::new();
         for (rel, hash) in self.changed_paths(root)? {
@@ -241,8 +384,11 @@ fn project(
         base_frontier: frontier.to_string(),
         file_hashes: Hashes::new(),
         base_file_nodes: BTreeMap::new(),
+        base_node_names: BTreeMap::new(),
         base_declarations: BTreeMap::new(),
         lazy_assets: BTreeMap::new(),
+        preserved_node_bases: BTreeMap::new(),
+        preserved_file_bases: BTreeMap::new(),
     };
     let mut files = Files::new();
     let mut blob_assets = BlobAssets::new();
@@ -321,7 +467,7 @@ fn project(
             if ignores.ignored(Path::new(&rel), false)? {
                 continue;
             }
-            let nodes = graph
+            let module_nodes: Vec<_> = graph
                 .get_nodes_by_module(&module.module_name)
                 .into_iter()
                 .filter(|node| {
@@ -331,9 +477,17 @@ fn project(
                         && !node.is_opaque_scope()
                         && !node.kind.is_resource_semantic()
                 })
+                .collect();
+            let nodes = module_nodes
+                .iter()
                 .map(|node| (node.id.clone(), digest(&node.body)))
                 .collect();
+            let names = module_nodes
+                .iter()
+                .map(|node| (node.id.clone(), node.name.clone()))
+                .collect();
             manifest.base_file_nodes.insert(rel.clone(), nodes);
+            manifest.base_node_names.insert(rel.clone(), names);
             if let Some(hashes) = merge::hashes(registry, lang, &module.code) {
                 manifest.base_declarations.insert(rel.clone(), hashes);
             }
@@ -552,7 +706,16 @@ pub fn sync_human_lens(
             hydrate_paths,
         }
     };
-    reconcile(registry, graph, work_dir, frontier, &old, &Hashes::new(), &mode)
+    reconcile(
+        registry,
+        graph,
+        work_dir,
+        frontier,
+        &old,
+        &Hashes::new(),
+        &BTreeSet::new(),
+        &mode,
+    )
 }
 
 /// Sync a human lens working directory with an explicit [`LensMaterializationMode`].
@@ -564,9 +727,158 @@ pub fn sync_human_lens_with_mode(
     mode: &LensMaterializationMode,
 ) -> Result<(Vec<String>, Vec<String>), String> {
     let old = LocalLensManifest::load(work_dir)?;
-    reconcile(registry, graph, work_dir, frontier, &old, &Hashes::new(), mode)
+    reconcile(
+        registry,
+        graph,
+        work_dir,
+        frontier,
+        &old,
+        &Hashes::new(),
+        &BTreeSet::new(),
+        mode,
+    )
 }
 
+fn collect_file_node_ids(
+    old: &LocalLensManifest,
+    next: &LocalLensManifest,
+    rel: &str,
+) -> BTreeSet<NodeId> {
+    let mut ids = BTreeSet::new();
+    if let Some(old_nodes) = old.base_file_nodes.get(rel) {
+        ids.extend(old_nodes.keys().cloned());
+    }
+    if let Some(next_nodes) = next.base_file_nodes.get(rel) {
+        ids.extend(next_nodes.keys().cloned());
+    }
+    for (node_id, pb) in &old.preserved_node_bases {
+        if pb.file_path.as_deref() == Some(rel) {
+            ids.insert(node_id.clone());
+        }
+    }
+    ids
+}
+
+fn preserve_whole_file(
+    old: &LocalLensManifest,
+    next: &mut LocalLensManifest,
+    graph: &SemanticGraph,
+    frontier: &str,
+    rel: &str,
+    landed_nodes: &BTreeSet<NodeId>,
+) {
+    let node_ids = collect_file_node_ids(old, next, rel);
+    let eff_decls = old.effective_base_declarations(rel);
+    let mut any_unlanded_node = false;
+    for node_id in &node_ids {
+        if landed_nodes.contains(node_id) {
+            continue;
+        }
+        any_unlanded_node = true;
+        let eff_frontier = old.effective_node_base_frontier(node_id, rel);
+        if eff_frontier == frontier {
+            continue;
+        }
+        let decl_name = old.node_name_for(rel, node_id, graph);
+        let decl_hash = decl_name
+            .as_deref()
+            .and_then(|name| eff_decls.as_ref().and_then(|d| d.get(name)))
+            .cloned();
+        next.preserved_node_bases.insert(
+            node_id.clone(),
+            PreservedBase {
+                base_frontier: eff_frontier.to_owned(),
+                file_path: Some(rel.to_owned()),
+                declaration_name: decl_name,
+                node_hash: old.effective_node_hash(node_id, rel).map(str::to_owned),
+                declaration_hash: decl_hash,
+                file_hash: None,
+            },
+        );
+    }
+    let eff_file_frontier = old.effective_file_base_frontier(rel);
+    if eff_file_frontier != frontier && (node_ids.is_empty() || any_unlanded_node) {
+        next.preserved_file_bases.insert(
+            rel.to_owned(),
+            PreservedBase {
+                base_frontier: eff_file_frontier.to_owned(),
+                file_path: Some(rel.to_owned()),
+                declaration_name: None,
+                node_hash: None,
+                declaration_hash: None,
+                file_hash: old.effective_file_hash(rel).map(str::to_owned),
+            },
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn preserve_dirty_code_nodes(
+    old: &LocalLensManifest,
+    next: &mut LocalLensManifest,
+    graph: &SemanticGraph,
+    frontier: &str,
+    rel: &str,
+    local_decls: &Hashes,
+    landed_nodes: &BTreeSet<NodeId>,
+) {
+    let eff_base_decls = old.effective_base_declarations(rel);
+    let remote_decls = next.base_declarations.get(rel);
+    let node_ids = collect_file_node_ids(old, next, rel);
+    for node_id in node_ids {
+        if landed_nodes.contains(&node_id) {
+            continue;
+        }
+        let old_name = old.node_name_for(rel, &node_id, graph);
+        let new_name = next
+            .base_node_names
+            .get(rel)
+            .and_then(|names| names.get(&node_id))
+            .cloned()
+            .or_else(|| graph.get_node(&node_id).map(|n| n.name.clone()))
+            .or_else(|| old_name.clone());
+        let exists_in_next = next
+            .base_file_nodes
+            .get(rel)
+            .is_some_and(|nodes| nodes.contains_key(&node_id));
+        let is_clean = if exists_in_next {
+            new_name.as_deref().is_some_and(|name| {
+                let local_h = local_decls.get(name);
+                let remote_h = remote_decls.and_then(|d| d.get(name));
+                local_h.is_some() && local_h == remote_h
+            })
+        } else {
+            old_name
+                .as_deref()
+                .is_some_and(|name| !local_decls.contains_key(name))
+        };
+        if is_clean {
+            continue;
+        }
+        let eff_frontier = old.effective_node_base_frontier(&node_id, rel);
+        if eff_frontier == frontier {
+            continue;
+        }
+        let decl_name = old_name.or(new_name);
+        let decl_hash = decl_name
+            .as_deref()
+            .and_then(|name| eff_base_decls.as_ref().and_then(|d| d.get(name)))
+            .cloned();
+        next.preserved_node_bases.insert(
+            node_id.clone(),
+            PreservedBase {
+                base_frontier: eff_frontier.to_owned(),
+                file_path: Some(rel.to_owned()),
+                declaration_name: decl_name,
+                node_hash: old.effective_node_hash(&node_id, rel).map(str::to_owned),
+                declaration_hash: decl_hash,
+                file_hash: None,
+            },
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn reconcile(
     registry: &LanguageRegistry,
     graph: &SemanticGraph,
@@ -574,21 +886,29 @@ fn reconcile(
     frontier: &str,
     old: &LocalLensManifest,
     accepted: &Hashes,
+    landed_nodes: &BTreeSet<NodeId>,
     mode: &LensMaterializationMode,
 ) -> Result<(Vec<String>, Vec<String>), String> {
     let (mut next, files, blob_assets) = project(registry, graph, work_dir, frontier, mode)?;
     let chunk_store = graph.store_root().map(ChunkStore::open_readonly);
     let mut updated = Vec::new();
     let mut preserved = Vec::new();
-    let paths: BTreeSet<_> = old
+    let paths: BTreeSet<String> = old
         .file_hashes
         .keys()
+        .chain(old.preserved_file_bases.keys())
+        .chain(
+            old.preserved_node_bases
+                .values()
+                .filter_map(|pb| pb.file_path.as_ref()),
+        )
         .chain(files.keys())
         .chain(blob_assets.keys())
         .chain(next.lazy_assets.keys())
+        .cloned()
         .collect();
     let mut ignores = ProjectIgnores::new(work_dir);
-    for rel in paths {
+    for rel in &paths {
         ket_core::validate_relative_path(rel)
             .map_err(|e| format!("Unsafe lens path {rel}: {e}"))?;
         if ignores.ignored(Path::new(rel), false)? {
@@ -599,9 +919,9 @@ fn reconcile(
             if local_hash.as_deref() == Some(blob_ref.sha512.as_str()) {
                 continue;
             }
-            let base = old.file_hashes.get(rel);
+            let base = old.effective_file_hash(rel);
             let was_lazy = old.lazy_assets.contains_key(rel) && local_hash.is_none();
-            if was_lazy || local_hash.as_ref() == base {
+            if was_lazy || local_hash.as_deref() == base {
                 let cs = chunk_store.as_ref().ok_or_else(|| {
                     format!(
                         "Cannot materialize BlobRef asset '{rel}' without a graph store_root"
@@ -611,6 +931,7 @@ fn reconcile(
                 updated.push(rel.clone());
             } else {
                 preserved.push(rel.clone());
+                preserve_whole_file(old, &mut next, graph, frontier, rel, landed_nodes);
             }
             continue;
         }
@@ -618,12 +939,13 @@ fn reconcile(
             if local_hash.is_none() {
                 continue;
             }
-            let base = old.file_hashes.get(rel);
-            if local_hash.as_ref() == base {
+            let base = old.effective_file_hash(rel);
+            if local_hash.as_deref() == base {
                 remove_file(work_dir, rel)?;
                 updated.push(rel.clone());
             } else {
                 preserved.push(rel.clone());
+                preserve_whole_file(old, &mut next, graph, frontier, rel, landed_nodes);
             }
             continue;
         }
@@ -636,7 +958,7 @@ fn reconcile(
         if local.as_ref() == remote {
             continue;
         }
-        let base = old.file_hashes.get(rel);
+        let base = old.effective_file_hash(rel);
         if let (Some(hash), Some(local), Some(remote)) = (accepted.get(rel), &local, remote) {
             if local_hash.as_ref() == Some(hash)
                 && local
@@ -650,7 +972,7 @@ fn reconcile(
                 continue;
             }
         }
-        if local_hash.as_ref() == base || (local_hash.is_none() && old.lazy_assets.contains_key(rel))
+        if local_hash.as_deref() == base || (local_hash.is_none() && old.lazy_assets.contains_key(rel))
         {
             if let Some(bytes) = remote {
                 write_file(work_dir, rel, bytes)?;
@@ -661,20 +983,50 @@ fn reconcile(
             continue;
         }
         preserved.push(rel.clone());
-        if base == next.file_hashes.get(rel) {
-            continue;
-        }
-        let (Some(local), Some(remote), Some(decls), Some(lang)) =
-            (local, remote, old.base_declarations.get(rel), language(rel))
-        else {
-            continue;
-        };
-        if let Some(merged) = merge::three_way(registry, lang, decls, &local, remote) {
-            if merged != local {
-                write_file(work_dir, rel, &merged)?;
-                updated.push(rel.clone());
+        let remote_changed = old.file_hashes.get(rel) != next.file_hashes.get(rel);
+        let had_preserved = old.has_preserved_for(rel);
+        if let (Some(local_bytes), Some(remote_bytes), Some(lang)) = (local, remote, language(rel))
+        {
+            let eff_decls = old.effective_base_declarations(rel);
+            let final_local = if let Some(decls) =
+                eff_decls.as_ref().filter(|_| remote_changed || had_preserved)
+            {
+                if let Some(merged) =
+                    merge::three_way(registry, lang, decls, &local_bytes, remote_bytes)
+                {
+                    if merged != local_bytes {
+                        write_file(work_dir, rel, &merged)?;
+                        updated.push(rel.clone());
+                    }
+                    merged
+                } else {
+                    preserve_whole_file(old, &mut next, graph, frontier, rel, landed_nodes);
+                    continue;
+                }
+            } else {
+                local_bytes
+            };
+            if final_local == *remote_bytes {
+                preserved.pop();
+                continue;
+            }
+            if let Some(local_decls) = std::str::from_utf8(&final_local)
+                .ok()
+                .and_then(|s| merge::hashes(registry, lang, s))
+            {
+                preserve_dirty_code_nodes(
+                    old,
+                    &mut next,
+                    graph,
+                    frontier,
+                    rel,
+                    &local_decls,
+                    landed_nodes,
+                );
+                continue;
             }
         }
+        preserve_whole_file(old, &mut next, graph, frontier, rel, landed_nodes);
     }
     next.save(work_dir)?;
     Ok((updated, preserved))
