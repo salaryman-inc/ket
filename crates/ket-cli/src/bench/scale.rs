@@ -674,7 +674,7 @@ fn signer_preparation(report: &mut Report<'_>, size: usize, graph: &SemanticGrap
             allowed_nodes: vec!["*".into()],
             scope: Some(CertScope {
                 allowed_modules: vec!["m0".into()],
-                allowed_envs: vec!["dev".into()],
+                allowed_tracks: vec![ws.default_landing_track()],
                 ..CertScope::default()
             }),
             issuer_cert_id: None,

@@ -698,7 +698,7 @@ fn outbound_webhook_and_sse_emit_matching_ket_event_proposal_schema() {
     let mut prop_args = json!({
         "slug": "parity-check",
         "author": "alice",
-        "baseEnv": "prod",
+        "baseTrack": "prod",
         "patchIds": [pid],
         "prepareOnly": true
     });

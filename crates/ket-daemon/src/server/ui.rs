@@ -355,7 +355,7 @@ fn prepare_proposal_approve(
             json!({"ok": false, "status": "security_rejected", "reason": "approverId is required"}),
         ));
     };
-    if !ws.envs.proposals.contains_key(slug) {
+    if !ws.tracks.proposals.contains_key(slug) {
         return Ok((
             StatusCode::NOT_FOUND,
             json!({"ok": false, "reason": format!("Unknown proposal: {slug}")}),
@@ -366,8 +366,8 @@ fn prepare_proposal_approve(
         "approverId": approver,
         "prepareOnly": true,
     });
-    if let Some(target_env) = non_empty_str(body, "targetEnv") {
-        tool_args["targetEnv"] = json!(target_env);
+    if let Some(target_track) = non_empty_str(body, "targetTrack") {
+        tool_args["targetTrack"] = json!(target_track);
     }
     if !body["approverCert"].is_null() {
         tool_args["approverCert"] = body["approverCert"].clone();
@@ -383,14 +383,14 @@ fn prepare_proposal_approve(
     prepared["kind"] = json!("proposal_approve");
     prepared["slug"] = json!(slug);
     prepared["approverId"] = json!(approver);
-    prepared["targetEnv"] = prepared["target"]["targetEnv"].clone();
+    prepared["targetTrack"] = prepared["target"]["targetTrack"].clone();
     prepared["baseFrontier"] = prepared["target"]["baseFrontier"].clone();
     prepared["patchIdsDigest"] = prepared["target"]["patchIdsDigest"].clone();
     prepared["signingCommand"] = json!(signing_command(&payload_b64));
     Ok((StatusCode::OK, prepared))
 }
 
-fn prepare_promote_proposal(
+fn prepare_integrate_proposal(
     ws: &mut KetWorkspaceServer,
     body: &Value,
 ) -> Result<(StatusCode, Value), String> {
@@ -406,24 +406,24 @@ fn prepare_promote_proposal(
             json!({"ok": false, "status": "security_rejected", "reason": "actorId is required"}),
         ));
     };
-    let Some(prop) = ws.envs.proposals.get(slug) else {
+    let Some(prop) = ws.tracks.proposals.get(slug) else {
         return Ok((
             StatusCode::NOT_FOUND,
             json!({"ok": false, "reason": format!("Unknown proposal: {slug}")}),
         ));
     };
-    let to_env =
-        non_empty_str(body, "toEnv").map_or_else(|| prop.base_env.clone(), String::from);
+    let to_track =
+        non_empty_str(body, "toTrack").map_or_else(|| prop.base_track.clone(), String::from);
     let mut tool_args = json!({
         "proposalSlug": slug,
-        "toEnv": to_env,
-        "promotedBy": actor_id,
+        "toTrack": to_track,
+        "integratedBy": actor_id,
         "prepareOnly": true,
     });
     if !body["cert"].is_null() {
         tool_args["cert"] = body["cert"].clone();
     }
-    let mut prepared = ws.call_tool_locked("ket_promote", &tool_args)?;
+    let mut prepared = ws.call_tool_locked("ket_integrate", &tool_args)?;
     if prepared["ok"] != true {
         return Ok((StatusCode::FORBIDDEN, prepared));
     }
@@ -431,9 +431,9 @@ fn prepare_promote_proposal(
         .as_str()
         .unwrap_or_default()
         .to_string();
-    prepared["kind"] = json!("promote_proposal");
+    prepared["kind"] = json!("integrate_proposal");
     prepared["slug"] = json!(slug);
-    prepared["toEnv"] = json!(to_env);
+    prepared["toTrack"] = json!(to_track);
     prepared["actorId"] = json!(actor_id);
     prepared["signingCommand"] = json!(signing_command(&payload_b64));
     Ok((StatusCode::OK, prepared))
@@ -492,8 +492,8 @@ async fn ui_prepare_approve(State(state): State<Shared>, Json(mut body): Json<Va
             Ok((status, val)) => (status, Json(val)).into_response(),
             Err(err) => bad_request(err),
         },
-        "promote_proposal" => match state
-            .query(move |ws| prepare_promote_proposal(ws, &body))
+        "integrate_proposal" => match state
+            .query(move |ws| prepare_integrate_proposal(ws, &body))
             .await
         {
             Ok((status, val)) => (status, Json(val)).into_response(),
@@ -618,7 +618,7 @@ fn submit_proposal_approve(
             }),
         ));
     };
-    if !ws.envs.proposals.contains_key(slug) {
+    if !ws.tracks.proposals.contains_key(slug) {
         return Ok((
             StatusCode::NOT_FOUND,
             json!({"ok": false, "reason": format!("Unknown proposal: {slug}")}),
@@ -631,8 +631,8 @@ fn submit_proposal_approve(
         "nonce": body["nonce"],
         "timestamp": body["timestamp"],
     });
-    if let Some(target_env) = non_empty_str(body, "targetEnv") {
-        tool_args["targetEnv"] = json!(target_env);
+    if let Some(target_track) = non_empty_str(body, "targetTrack") {
+        tool_args["targetTrack"] = json!(target_track);
     }
     if !body["approverCert"].is_null() {
         tool_args["approverCert"] = body["approverCert"].clone();
@@ -645,7 +645,7 @@ fn submit_proposal_approve(
     }
 }
 
-fn submit_promote_proposal(ws: &mut KetWorkspaceServer, body: &Value) -> (StatusCode, Value) {
+fn submit_integrate_proposal(ws: &mut KetWorkspaceServer, body: &Value) -> (StatusCode, Value) {
     let Some(slug) = non_empty_str(body, "slug") else {
         return (
             StatusCode::BAD_REQUEST,
@@ -664,22 +664,22 @@ fn submit_promote_proposal(ws: &mut KetWorkspaceServer, body: &Value) -> (Status
             json!({
                 "ok": false,
                 "status": "security_rejected",
-                "reason": "Missing ML-DSA-87 promotion signature",
+                "reason": "Missing ML-DSA-87 integration signature",
             }),
         );
     };
-    let Some(prop) = ws.envs.proposals.get(slug) else {
+    let Some(prop) = ws.tracks.proposals.get(slug) else {
         return (
             StatusCode::NOT_FOUND,
             json!({"ok": false, "reason": format!("Unknown proposal: {slug}")}),
         );
     };
-    let to_env =
-        non_empty_str(body, "toEnv").map_or_else(|| prop.base_env.clone(), String::from);
+    let to_track =
+        non_empty_str(body, "toTrack").map_or_else(|| prop.base_track.clone(), String::from);
     let mut tool_args = json!({
         "proposalSlug": slug,
-        "toEnv": to_env,
-        "promotedBy": actor_id,
+        "toTrack": to_track,
+        "integratedBy": actor_id,
         "signature": sig,
         "nonce": body["nonce"],
         "timestamp": body["timestamp"],
@@ -687,7 +687,7 @@ fn submit_promote_proposal(ws: &mut KetWorkspaceServer, body: &Value) -> (Status
     if !body["cert"].is_null() {
         tool_args["cert"] = body["cert"].clone();
     }
-    match ws.call_tool("ket_promote", &tool_args) {
+    match ws.call_tool("ket_integrate", &tool_args) {
         Ok(result) if result["ok"] == true => (StatusCode::OK, result),
         Ok(result) if result["status"] == "security_rejected" => (StatusCode::FORBIDDEN, result),
         Ok(result) => (StatusCode::CONFLICT, result),
@@ -817,7 +817,7 @@ async fn ui_submit_signed(State(state): State<Shared>, Json(body): Json<Value>) 
         .write(move |ws| match kind.as_str() {
             "resolve_superposition" => submit_resolve_superposition(ws, body),
             "proposal_approve" => submit_proposal_approve(ws, &body),
-            "promote_proposal" => Ok(submit_promote_proposal(ws, &body)),
+            "integrate_proposal" => Ok(submit_integrate_proposal(ws, &body)),
             "land_cosigned" => submit_land_cosigned(ws, body),
             "excise_actor" => submit_excise_actor(ws, &body),
             other => Ok((

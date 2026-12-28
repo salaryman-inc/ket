@@ -83,9 +83,9 @@ pub(super) struct SpawnArgs {
     /// Comma-separated allowed modules for this agent certificate (default: *)
     #[arg(long, value_delimiter = ',')]
     modules: Vec<String>,
-    /// Comma-separated allowed target environments (default: dev)
+    /// Comma-separated allowed target tracks (default: workspace defaultLanding track)
     #[arg(long, value_delimiter = ',')]
-    envs: Vec<String>,
+    tracks: Vec<String>,
     /// Optional default narrative/story goalId attached to patches landed from this lens
     #[arg(long)]
     goal: Option<String>,
@@ -528,10 +528,10 @@ fn spawn(args: SpawnArgs) -> Result<(), String> {
     } else {
         args.modules
     };
-    let allowed_envs = if args.envs.is_empty() {
-        vec!["dev".to_string()]
+    let allowed_tracks = if args.tracks.is_empty() {
+        vec![ws.default_landing_track()]
     } else {
-        args.envs
+        args.tracks
     };
 
     let (explicit_issuer_key, explicit_issuer_cert) = match (&args.issuer_key, &args.issuer_cert) {
@@ -573,7 +573,7 @@ fn spawn(args: SpawnArgs) -> Result<(), String> {
     let scope = CertScope {
         allowed_modules: allowed_modules.clone(),
         allowed_read_modules,
-        allowed_envs: allowed_envs.clone(),
+        allowed_tracks: allowed_tracks.clone(),
         can_land_lens: true,
         ..CertScope::default()
     };
@@ -628,7 +628,7 @@ fn spawn(args: SpawnArgs) -> Result<(), String> {
             cert_file: Some(cert_path.clone()),
             key_file: Some(key_path.clone()),
             allowed_modules: allowed_modules.clone(),
-            allowed_envs: allowed_envs.clone(),
+            allowed_tracks: allowed_tracks.clone(),
             created_at: now_secs(),
         },
     )?;
@@ -666,7 +666,7 @@ fn spawn(args: SpawnArgs) -> Result<(), String> {
                 "certId": cert.cert_id,
                 "certExpiresAt": cert.not_after,
                 "allowedModules": allowed_modules,
-                "allowedEnvs": allowed_envs,
+                "allowedTracks": allowed_tracks,
                 "keyFile": key_path,
                 "certFile": cert_path,
                 "watchPid": watch_pid,
@@ -684,9 +684,9 @@ fn spawn(args: SpawnArgs) -> Result<(), String> {
         );
         println!("  cert:    {} (expires {})", cert.cert_id, cert.not_after);
         println!(
-            "  scope:   modules=[{}] envs=[{}]",
+            "  scope:   modules=[{}] tracks=[{}]",
             allowed_modules.join(","),
-            allowed_envs.join(",")
+            allowed_tracks.join(",")
         );
         if let Some(ref g) = args.goal {
             println!("  goalId:  {g}");
@@ -795,7 +795,7 @@ fn list(args: &ListArgs) -> Result<(), String> {
                 "certExpiresAt": cert_expires_at,
                 "certExpiresInSecs": cert_expires_in_secs,
                 "allowedModules": entry.allowed_modules,
-                "allowedEnvs": entry.allowed_envs,
+                "allowedTracks": entry.allowed_tracks,
                 "watching": false,
                 "watchPid": null,
             }));
@@ -825,7 +825,7 @@ fn list(args: &ListArgs) -> Result<(), String> {
             "certExpiresAt": cert_expires_at,
             "certExpiresInSecs": cert_expires_in_secs,
             "allowedModules": entry.allowed_modules,
-            "allowedEnvs": entry.allowed_envs,
+            "allowedTracks": entry.allowed_tracks,
             "watching": watch_pid.is_some(),
             "watchPid": watch_pid,
         }));

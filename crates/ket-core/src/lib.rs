@@ -1,6 +1,5 @@
 pub mod algebra;
 pub mod binding;
-pub mod environments;
 pub mod events;
 pub mod finality;
 pub mod graph;
@@ -12,6 +11,7 @@ pub mod redaction;
 pub mod secrets;
 pub mod solver;
 pub mod telemetry;
+pub mod tracks;
 pub mod types;
 pub mod witness;
 
@@ -19,10 +19,11 @@ pub use algebra::{apply_patch_set, classify_op_pair, ApplyPatchSetResult};
 pub use binding::{
     BindingContext, BindingContextCacheHint, BindingSymbolStub, BINDING_CONTEXT_VERSION,
 };
-pub use environments::{
-    proposal_patch_ids_digest, ComposedProposalResult, EnvironmentManager, EnvironmentState,
-    PersistedEnvState, Proposal, ProposalApprovalRecord, ProposalEvent, ProposalEventKind,
-    ProposalHook,
+pub use tracks::{
+    proposal_patch_ids_digest, validate_track_name, ComposedProposalResult, PersistedTrackState,
+    Proposal, ProposalApprovalRecord, ProposalEvent, ProposalEventKind, ProposalHook,
+    SecretScopeConfig, TrackDefinition, TrackManager, TrackState, TrackUpdate, TracksConfig,
+    VerificationTier,
 };
 pub use events::{
     event_types, extract_since_query_param, finality_event_type, generate_event_id,
@@ -64,7 +65,7 @@ pub use redaction::{
     REDACTED_OPAQUE_SCOPE_MARKER, REDACTED_SECRET_MARKER,
 };
 pub use secrets::{
-    infer_env_from_scope, opaque_scope_aad_contract_hash, secret_node_id, validate_env_key_name,
+    infer_track_from_scope, opaque_scope_aad_contract_hash, secret_node_id, validate_env_key_name,
     validate_scope_id, BodyOnlyPlaintext, ConfidentialityEnvelope, ConfidentialityMode,
     EncryptedEnvValue, OpaqueNodePlaintext, SecretEnvelopeAad, SecretMetadata, SecretValueKind,
     OPAQUE_SCOPE_LANGUAGE, OPAQUE_SCOPE_MODULE, SECRETS_LANGUAGE, SECRETS_MODULE,
@@ -248,7 +249,7 @@ mod tests {
             "a",
             "export function @{self}() { return 1; }",
         )]);
-        let mut mgr = EnvironmentManager::new(base);
+        let mut mgr = TrackManager::new(base);
         let log = Arc::new(Mutex::new(Vec::new()));
         mgr.register_proposal_hook(Box::new(RecordingHook(log.clone())));
 
@@ -276,15 +277,15 @@ mod tests {
 
         let mut p_hotfix = p_hotfix;
         p_hotfix.co_signed = true;
-        mgr.land_in_env("prod", p_hotfix).unwrap();
+        mgr.land_in_track("prod", p_hotfix).unwrap();
         let proposal_after = mgr.proposals.get("feat-x").unwrap();
         assert_eq!(proposal_after.base_frontier, "prod@F1");
         assert_eq!(proposal_after.rebase_count, 1);
         assert!(proposal_after.clean);
 
-        assert!(mgr.promote_proposal("feat-x", "prod", "agent").is_err());
+        assert!(mgr.integrate_proposal("feat-x", "prod", "agent").is_err());
         mgr.approve_proposal("feat-x", "alice").unwrap();
-        let prod = mgr.promote_proposal("feat-x", "prod", "alice").unwrap();
+        let prod = mgr.integrate_proposal("feat-x", "prod", "alice").unwrap();
         assert_eq!(prod.frontier_label(), "prod@F2");
         assert_eq!(prod.patch_ids.len(), 2);
 
@@ -293,7 +294,7 @@ mod tests {
         assert_eq!(events[0].kind, ProposalEventKind::Created);
         assert_eq!(events[1].kind, ProposalEventKind::Refreshed);
         assert_eq!(events[2].kind, ProposalEventKind::Approved);
-        assert_eq!(events[3].kind, ProposalEventKind::Promoted);
+        assert_eq!(events[3].kind, ProposalEventKind::Integrated);
     }
 
     fn lean_oracle_path() -> Option<PathBuf> {
@@ -1467,10 +1468,10 @@ mod tests {
     }
 
     #[test]
-    fn sequential_environment_history_materializes_promotes_and_creates_clean_proposals() {
+    fn sequential_track_history_materializes_integrates_and_creates_clean_proposals() {
         let base = SemanticGraph::new([make_fn("fn_a", "m", "a", "1")]);
-        let mut mgr = EnvironmentManager::new(base.clone());
-        mgr.land_in_env(
+        let mut mgr = TrackManager::new(base.clone());
+        mgr.land_in_track(
             "dev",
             make_patch(
                 "p1",
@@ -1485,7 +1486,7 @@ mod tests {
             ),
         )
         .unwrap();
-        mgr.land_in_env(
+        mgr.land_in_track(
             "dev",
             make_patch(
                 "p2",
@@ -1500,7 +1501,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let staging = mgr.promote_env("dev", "staging").unwrap();
+        let staging = mgr.integrate_track("dev", "staging").unwrap();
         let mat = mgr.materialize_graph(&staging.patch_ids).unwrap();
         assert_eq!(mat.get_node("fn_a").unwrap().body, "3");
 
@@ -1517,8 +1518,8 @@ mod tests {
         assert!(pv.clean);
         assert_eq!(pv.conflict_count, 0);
 
-        let mut mgr2 = EnvironmentManager::new(base);
-        mgr2.land_in_env(
+        let mut mgr2 = TrackManager::new(base);
+        mgr2.land_in_track(
             "dev",
             make_patch(
                 "p_add",
@@ -1529,7 +1530,7 @@ mod tests {
             ),
         )
         .unwrap();
-        mgr2.land_in_env(
+        mgr2.land_in_track(
             "dev",
             make_patch(
                 "p_edit",
@@ -1544,8 +1545,8 @@ mod tests {
             ),
         )
         .unwrap();
-        let promoted = mgr2.promote_env("dev", "staging").unwrap();
-        let mat2 = mgr2.materialize_graph(&promoted.patch_ids).unwrap();
+        let integrated = mgr2.integrate_track("dev", "staging").unwrap();
+        let mat2 = mgr2.materialize_graph(&integrated.patch_ids).unwrap();
         assert_eq!(mat2.get_node("fn_new").unwrap().body, "2");
     }
 
@@ -1886,9 +1887,9 @@ mod tests {
     }
 
     #[test]
-    fn environments_block_unapproved_prod_land_and_proposal_self_approval() {
+    fn tracks_block_unapproved_prod_land_and_proposal_self_approval() {
         let base = SemanticGraph::new([make_fn("fn_a", "m", "a", "1")]);
-        let mut mgr = EnvironmentManager::new(base);
+        let mut mgr = TrackManager::new(base);
         let p = make_patch(
             "p_direct",
             "agent-1",
@@ -1900,18 +1901,18 @@ mod tests {
                 new_blob_ref: None,
             }],
         );
-        assert!(mgr.land_in_env("prod", p.clone()).is_err());
-        assert!(mgr.environments["prod"].patch_ids.is_empty());
+        assert!(mgr.land_in_track("prod", p.clone()).is_err());
+        assert!(mgr.tracks["prod"].patch_ids.is_empty());
 
         mgr.record_patch(p);
         let _ = mgr
             .create_proposal("prop1", "agent-1", "prod", vec!["p_direct".to_string()])
             .unwrap();
         assert!(mgr.approve_proposal("prop1", "agent-1").is_err());
-        assert!(mgr.promote_proposal("prop1", "prod", "agent-1").is_err());
+        assert!(mgr.integrate_proposal("prop1", "prod", "agent-1").is_err());
 
         mgr.approve_proposal("prop1", "human-reviewer").unwrap();
-        let prod = mgr.promote_proposal("prop1", "prod", "human-reviewer").unwrap();
+        let prod = mgr.integrate_proposal("prop1", "prod", "human-reviewer").unwrap();
         assert_eq!(prod.patch_ids, vec!["p_direct"]);
     }
 
@@ -2842,7 +2843,7 @@ mod tests {
             make_fn("fn_a", "m", "a", "1"),
             make_fn("fn_b", "m", "b", "2"),
         ]);
-        let mut mgr = EnvironmentManager::new(base);
+        let mut mgr = TrackManager::new(base);
         let p_feat = make_patch(
             "p_feat",
             "agent-a",
@@ -2883,7 +2884,7 @@ mod tests {
         let rec = ProposalApprovalRecord {
             workspace_id: "ws-1".to_string(),
             slug: "feat-1".to_string(),
-            target_env: "staging".to_string(),
+            target_track: "staging".to_string(),
             base_frontier: prop.base_frontier.clone(),
             patch_ids_digest: prop.patch_ids_digest(),
             approver_id: "reviewer".to_string(),
@@ -2895,12 +2896,12 @@ mod tests {
         let approved = mgr.record_proposal_approval("feat-1", rec).unwrap();
         assert!(approved.has_approval_for("staging"));
         assert!(!approved.has_approval_for("prod"));
-        assert!(mgr.promote_proposal("feat-1", "prod", "reviewer").is_err());
+        assert!(mgr.integrate_proposal("feat-1", "prod", "reviewer").is_err());
 
         let prod_rec = ProposalApprovalRecord {
             workspace_id: "ws-1".to_string(),
             slug: "feat-1".to_string(),
-            target_env: "prod".to_string(),
+            target_track: "prod".to_string(),
             base_frontier: prop.base_frontier.clone(),
             patch_ids_digest: prop.patch_ids_digest(),
             approver_id: "reviewer".to_string(),
@@ -2914,17 +2915,17 @@ mod tests {
 
         let mut p_prod = p_other;
         p_prod.co_signed = true;
-        mgr.land_in_env("prod", p_prod).unwrap();
+        mgr.land_in_track("prod", p_prod).unwrap();
         let after_rebase = mgr.proposals["feat-1"].clone();
         assert_eq!(after_rebase.rebase_count, 1);
         assert!(after_rebase.approved_by.is_empty());
         assert!(after_rebase.approvals.is_empty());
-        assert!(mgr.promote_proposal("feat-1", "prod", "reviewer").is_err());
+        assert!(mgr.integrate_proposal("feat-1", "prod", "reviewer").is_err());
 
         let prod_rec_after = ProposalApprovalRecord {
             workspace_id: "ws-1".to_string(),
             slug: "feat-1".to_string(),
-            target_env: "prod".to_string(),
+            target_track: "prod".to_string(),
             base_frontier: after_rebase.base_frontier.clone(),
             patch_ids_digest: after_rebase.patch_ids_digest(),
             approver_id: "reviewer".to_string(),
@@ -2943,5 +2944,178 @@ mod tests {
         assert!(after_excise.patch_ids.is_empty());
         assert!(after_excise.approved_by.is_empty());
         assert!(after_excise.approvals.is_empty());
+    }
+
+    #[test]
+    fn declarative_tracks_enforce_integrate_from_prevent_proposal_bypass_and_preserve_destination_work() {
+        let base = SemanticGraph::new([
+            make_fn("fn_a", "m", "a", "1"),
+            make_fn("fn_b", "m", "b", "2"),
+            make_fn("fn_c", "m", "c", "3"),
+            make_fn("fn_d", "m", "d", "4"),
+        ]);
+        let cfg: TracksConfig = serde_json::from_value(serde_json::json!({
+            "defaultLanding": "dev",
+            "defaultProposalBase": "eu-prod",
+            "definitions": {
+                "dev": { "requireApproval": false },
+                "qa": { "integrateFrom": ["dev"], "requireApproval": false, "secretScope": "secrets/qa" },
+                "canary": { "integrateFrom": ["qa"], "requireApproval": false, "secretScope": null },
+                "eu-prod": {
+                    "integrateFrom": ["canary"],
+                    "requireApproval": true,
+                    "minVerificationTier": "runner_attested",
+                    "secretScope": "secrets/eu-prod",
+                    "protected": true
+                },
+                "release-1": {
+                    "integrateFrom": ["eu-prod"],
+                    "requireApproval": true,
+                    "protected": true
+                }
+            }
+        }))
+        .unwrap();
+        let mut mgr = TrackManager::from_config(base, &cfg).unwrap();
+        assert_eq!(mgr.default_landing(None), "dev");
+        assert_eq!(mgr.default_proposal_base(None), "eu-prod");
+        assert_eq!(
+            mgr.tracks["qa"].resolved_secret_scope().as_deref(),
+            Some("secrets/qa")
+        );
+        assert_eq!(mgr.tracks["canary"].resolved_secret_scope(), None);
+
+        let p_dev_only = make_patch(
+            "p_dev_only",
+            "alice",
+            vec![GraphOp::MutateBody {
+                node_id: "fn_a".to_string(),
+                new_body: "10".to_string(),
+                new_edges: vec![],
+                new_symbol_spans: None,
+                new_blob_ref: None,
+            }],
+        );
+        let p_dst_only = make_patch(
+            "p_dst_only",
+            "ops",
+            vec![GraphOp::MutateBody {
+                node_id: "fn_b".to_string(),
+                new_body: "20".to_string(),
+                new_edges: vec![],
+                new_symbol_spans: None,
+                new_blob_ref: None,
+            }],
+        );
+        let p_sec_fix = make_patch(
+            "p_sec_fix",
+            "alice",
+            vec![GraphOp::MutateBody {
+                node_id: "fn_c".to_string(),
+                new_body: "30".to_string(),
+                new_edges: vec![],
+                new_symbol_spans: None,
+                new_blob_ref: None,
+            }],
+        );
+        let mut p_rel1_only = make_patch(
+            "p_rel1_only",
+            "ops",
+            vec![GraphOp::MutateBody {
+                node_id: "fn_d".to_string(),
+                new_body: "40".to_string(),
+                new_edges: vec![],
+                new_symbol_spans: None,
+                new_blob_ref: None,
+            }],
+        );
+        p_rel1_only.co_signed = true;
+
+        mgr.land_in_track("dev", p_dev_only).unwrap();
+        mgr.land_in_track("qa", p_dst_only).unwrap();
+        mgr.land_in_track("release-1", p_rel1_only).unwrap();
+
+        assert!(mgr.integrate_track("dev", "canary").is_err());
+        assert!(mgr.integrate_track("qa", "dev").is_ok());
+
+        mgr.create_proposal("bypass-1", "alice", "eu-prod", vec!["p_dev_only".to_string()])
+            .unwrap();
+        mgr.approve_proposal("bypass-1", "reviewer").unwrap();
+        let err = mgr.integrate_proposal("bypass-1", "eu-prod", "reviewer").unwrap_err();
+        assert!(err.contains("integrateFrom"), "{err}");
+
+        mgr.create_proposal("bypass-2", "alice", "canary", vec!["p_dev_only".to_string()])
+            .unwrap();
+        mgr.approve_proposal("bypass-2", "reviewer").unwrap();
+        let err = mgr.integrate_proposal("bypass-2", "eu-prod", "reviewer").unwrap_err();
+        assert!(err.contains("integrateFrom"), "{err}");
+
+        let qa_after = mgr.integrate_track("dev", "qa").unwrap();
+        assert!(qa_after.patch_ids.contains(&"p_dst_only".to_string()));
+        assert!(qa_after.patch_ids.contains(&"p_dev_only".to_string()));
+
+        assert!(mgr.integrate_track("canary", "qa").is_err());
+
+        mgr.land_in_track("dev", p_sec_fix).unwrap();
+        mgr.integrate_track("dev", "qa").unwrap();
+        mgr.integrate_track("qa", "canary").unwrap();
+
+        let prop_prod = mgr
+            .create_proposal(
+                "ship-prod",
+                "alice",
+                "eu-prod",
+                vec!["p_dev_only".to_string(), "p_sec_fix".to_string()],
+            )
+            .unwrap();
+        mgr.record_proposal_approval(
+            "ship-prod",
+            ProposalApprovalRecord {
+                workspace_id: "ws-1".to_string(),
+                slug: "ship-prod".to_string(),
+                target_track: "eu-prod".to_string(),
+                base_frontier: prop_prod.base_frontier.clone(),
+                patch_ids_digest: prop_prod.patch_ids_digest(),
+                approver_id: "reviewer".to_string(),
+                cert_id: None,
+                nonce: "n-prod".to_string(),
+                timestamp: 200,
+                signature: "sig".to_string(),
+            },
+        )
+        .unwrap();
+        let prod_after = mgr.integrate_proposal("ship-prod", "eu-prod", "reviewer").unwrap();
+        assert!(prod_after.patch_ids.contains(&"p_dev_only".to_string()));
+        assert!(prod_after.patch_ids.contains(&"p_sec_fix".to_string()));
+
+        let backport = mgr
+            .create_proposal("backport-sec", "alice", "release-1", vec!["p_sec_fix".to_string()])
+            .unwrap();
+        mgr.record_proposal_approval(
+            "backport-sec",
+            ProposalApprovalRecord {
+                workspace_id: "ws-1".to_string(),
+                slug: "backport-sec".to_string(),
+                target_track: "release-1".to_string(),
+                base_frontier: backport.base_frontier.clone(),
+                patch_ids_digest: backport.patch_ids_digest(),
+                approver_id: "reviewer".to_string(),
+                cert_id: None,
+                nonce: "n-bp".to_string(),
+                timestamp: 201,
+                signature: "sig".to_string(),
+            },
+        )
+        .unwrap();
+        let rel1_after = mgr
+            .integrate_proposal("backport-sec", "release-1", "reviewer")
+            .unwrap();
+        assert_eq!(rel1_after.patch_ids, vec!["p_rel1_only", "p_sec_fix"]);
+        assert!(!rel1_after.patch_ids.contains(&"p_dev_only".to_string()));
+        assert!(mgr.integrate_track("release-1", "eu-prod").is_err());
+
+        assert!(mgr.delete_track("eu-prod").is_err());
+        assert!(mgr.delete_track("dev").is_err());
+        assert!(mgr.delete_track("qa").is_err());
     }
 }

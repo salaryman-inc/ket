@@ -255,13 +255,13 @@
     <section id="panel-approvals" class="panel" role="tabpanel">
       <div class="banner">
         <strong>Zero-Trust Capability-Based Approval (#46 / #48 / #102):</strong>
-        Any independent authorized principal (human operator, reviewer agent, security agent, or release agent with matching capability flags and <code>approver != author</code>) can cryptographically approve proposals, promote to gated environments, or co-sign escalated <code>EffectNet</code>/<code>EffectDb</code> capabilities using client-side ML-DSA-87 signatures.
+        Any independent authorized principal (human operator, reviewer agent, security agent, or release agent with matching capability flags and <code>approver != author</code>) can cryptographically approve proposals, integrate into gated tracks, or co-sign escalated <code>EffectNet</code>/<code>EffectDb</code> capabilities using client-side ML-DSA-87 signatures.
       </div>
 
       <div class="split-2">
         <div class="card">
           <div class="card-head">
-            <h2>Proposal Approval &amp; Promotion</h2>
+            <h2>Proposal Approval &amp; Integration</h2>
           </div>
           <div class="form-grid">
             <label>
@@ -272,7 +272,7 @@
               <span>Action</span>
               <select id="apr-kind">
                 <option value="proposal_approve">Approve Proposal (canApproveProposals)</option>
-                <option value="promote_proposal">Promote Proposal to Environment</option>
+                <option value="integrate_proposal">Integrate Proposal into Track</option>
               </select>
             </label>
             <label>
@@ -280,12 +280,8 @@
               <input id="apr-actor" type="text" placeholder="independent principal != author">
             </label>
             <label>
-              <span>Target Environment</span>
-              <select id="apr-env">
-                <option value="prod">prod</option>
-                <option value="staging">staging</option>
-                <option value="dev">dev</option>
-              </select>
+              <span>Target Track</span>
+              <select id="apr-env"></select>
             </label>
           </div>
           <label>
@@ -298,7 +294,7 @@
           <div id="apr-sign-box" class="sign-box hidden">
             <pre id="apr-sign-cmd" class="code-block compact"></pre>
             <textarea id="apr-sig" rows="2" class="mono-input" placeholder="Paste ML-DSA-87 signature (Base64)"></textarea>
-            <button id="btn-submit-apr" class="btn btn-success" type="button">Submit Signed Approval / Promotion</button>
+            <button id="btn-submit-apr" class="btn btn-success" type="button">Submit Signed Approval / Integration</button>
             <div id="apr-result" class="result-box hidden"></div>
           </div>
         </div>
@@ -321,12 +317,8 @@
               <input id="cos-symbol" type="text" placeholder="e.g. pricing::fetchRates">
             </label>
             <label>
-              <span>Target Environment</span>
-              <select id="cos-env">
-                <option value="dev">dev</option>
-                <option value="staging">staging</option>
-                <option value="prod">prod</option>
-              </select>
+              <span>Target Track</span>
+              <select id="cos-env"></select>
             </label>
           </div>
           <label>

@@ -215,8 +215,8 @@ pub(crate) fn compute_config_trust_anchor_mac(
     if cfg.git_export != ket_core::GitExportPolicy::default() {
         canonical["gitExport"] = serde_json::json!(&cfg.git_export);
     }
-    if cfg.environments.is_some() {
-        canonical["environments"] = serde_json::json!(&cfg.environments);
+    if cfg.tracks.is_some() {
+        canonical["tracks"] = serde_json::json!(&cfg.tracks);
     }
     let payload = serde_json::to_vec(&canonical).map_err(|e| e.to_string())?;
     hmac_sha512_hex(key, b"ket-trust-anchor-config-v1:", &payload)
@@ -231,9 +231,9 @@ pub(crate) fn compute_state_trust_anchor_mac(
         "configMac": config_mac,
         "logEntryCount": state.log_entry_count,
         "logTip": &state.log_tip,
-        "excisedPatchIds": &state.env.excised_patch_ids,
-        "environments": &state.env.environments,
-        "proposals": &state.env.proposals,
+        "excisedPatchIds": &state.track.excised_patch_ids,
+        "tracks": &state.track.tracks,
+        "proposals": &state.track.proposals,
         "pending": &state.pending,
         "pendingCerts": &state.pending_certs,
         "pendingCosignerCerts": &state.pending_cosigner_certs,

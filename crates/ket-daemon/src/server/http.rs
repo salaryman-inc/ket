@@ -150,7 +150,7 @@ async fn sync(State(state): State<Shared>) -> Json<Result<Option<String>, String
 
 async fn snapshot(State(state): State<Shared>) -> Json<Value> {
     let view = state.snapshot();
-    Json(json!({"status":view.status,"envs":view.envs}))
+    Json(json!({"status":view.status,"tracks":view.tracks}))
 }
 
 async fn events(

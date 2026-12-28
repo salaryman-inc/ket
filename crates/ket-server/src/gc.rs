@@ -653,13 +653,13 @@ impl TenantManager {
             .ok_or_else(|| TenantError::NotFound(format!("repo '{ns}' not found")))?;
         let expected_version = repo.version;
         let proposal = repo
-            .env_state
+            .track_state
             .proposals
             .remove(slug)
             .ok_or_else(|| TenantError::NotFound(format!("proposal '{slug}' not found")))?;
         let mut keys = BTreeSet::new();
         for pid in &proposal.patch_ids {
-            if let Some(patch) = repo.env_state.patch_catalog.get(pid) {
+            if let Some(patch) = repo.track_state.patch_catalog.get(pid) {
                 collect_patch_keys(self.objects.as_ref(), &ns, patch, &mut keys);
             }
         }
@@ -888,7 +888,7 @@ impl TenantManager {
                 live_keys.insert(entry_key.clone());
                 if let Ok(Some(raw)) = self.objects.get_object(&ns, &entry_key) {
                     if let Ok(entry) = serde_json::from_slice::<LogEntry>(&raw) {
-                        if repo.env_state.excised_patch_ids.contains(&entry.patch.id) {
+                        if repo.track_state.excised_patch_ids.contains(&entry.patch.id) {
                             collect_patch_keys(
                                 self.objects.as_ref(),
                                 &ns,
@@ -919,17 +919,17 @@ impl TenantManager {
             }
         }
 
-        for proposal in repo.env_state.proposals.values() {
+        for proposal in repo.track_state.proposals.values() {
             for pid in &proposal.patch_ids {
-                if let Some(patch) = repo.env_state.patch_catalog.get(pid) {
+                if let Some(patch) = repo.track_state.patch_catalog.get(pid) {
                     collect_patch_keys(self.objects.as_ref(), &ns, patch, &mut live_keys);
                 }
             }
         }
-        for env_state in repo.env_state.environments.values() {
-            for pid in &env_state.patch_ids {
-                if !repo.env_state.excised_patch_ids.contains(pid) {
-                    if let Some(patch) = repo.env_state.patch_catalog.get(pid) {
+        for track_state in repo.track_state.tracks.values() {
+            for pid in &track_state.patch_ids {
+                if !repo.track_state.excised_patch_ids.contains(pid) {
+                    if let Some(patch) = repo.track_state.patch_catalog.get(pid) {
                         collect_patch_keys(self.objects.as_ref(), &ns, patch, &mut live_keys);
                     }
                 }
@@ -946,7 +946,7 @@ impl TenantManager {
                 &mut live_keys
             };
             for pid in &rp.patch_ids {
-                if let Some(patch) = repo.env_state.patch_catalog.get(pid) {
+                if let Some(patch) = repo.track_state.patch_catalog.get(pid) {
                     collect_patch_keys(self.objects.as_ref(), &ns, patch, target);
                 }
             }

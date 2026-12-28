@@ -509,21 +509,21 @@ fn ket_check_and_promotion_enforce_env_contracts_client_bundle_and_secret_scanne
         .iter()
         .any(|w| w["witnessId"] == SECRET_SCANNER_WITNESS_ID && w["passed"] == false));
 
-    let blocked_promote = sign_prepared_tool(
+    let blocked_integrate = sign_prepared_tool(
         &mut ws,
-        "ket_promote",
+        "ket_integrate",
         json!({
-            "fromEnv": "dev",
-            "toEnv": "staging",
-            "promotedBy": "alice",
+            "fromTrack": "dev",
+            "toTrack": "staging",
+            "integratedBy": "alice",
         }),
         &alice_kp,
     );
     assert_eq!(
-        blocked_promote["ok"], false,
-        "expected promotion to staging without staging ciphertext to fail: {blocked_promote}"
+        blocked_integrate["ok"], false,
+        "expected integration to staging without staging ciphertext to fail: {blocked_integrate}"
     );
-    assert!(blocked_promote["reason"]
+    assert!(blocked_integrate["reason"]
         .as_str()
         .unwrap_or("")
         .contains("staging"));
@@ -546,19 +546,19 @@ fn ket_check_and_promotion_enforce_env_contracts_client_bundle_and_secret_scanne
     )
     .unwrap();
 
-    let allowed_promote = sign_prepared_tool(
+    let allowed_integrate = sign_prepared_tool(
         &mut ws,
-        "ket_promote",
+        "ket_integrate",
         json!({
-            "fromEnv": "dev",
-            "toEnv": "staging",
-            "promotedBy": "alice",
+            "fromTrack": "dev",
+            "toTrack": "staging",
+            "integratedBy": "alice",
         }),
         &alice_kp,
     );
     assert_eq!(
-        allowed_promote["ok"], true,
-        "expected promotion to staging to succeed once staging secret is encrypted: {allowed_promote}"
+        allowed_integrate["ok"], true,
+        "expected integration to staging to succeed once staging secret is encrypted: {allowed_integrate}"
     );
 }
 
@@ -694,7 +694,7 @@ fn polyglot_rust_python_svelte_env_contract_linking_and_agent_lens_redaction() {
         .contains("DATABASE_URL=<REDACTED:secrets/prod>"));
     assert!(!read_res.to_string().contains(plaintext_secret));
 
-    let unauth_decrypt = ws.decrypt_env_secrets_in_memory("prod", &bob_enc);
+    let unauth_decrypt = ws.decrypt_track_secrets_in_memory("prod", &bob_enc);
     assert!(
         unauth_decrypt.is_err(),
         "unauthorized agent must not decrypt restricted scope"
@@ -708,7 +708,7 @@ fn polyglot_rust_python_svelte_env_contract_linking_and_agent_lens_redaction() {
         None,
     )
     .unwrap();
-    let bob_decrypted = ws.decrypt_env_secrets_in_memory("prod", &bob_enc).unwrap();
+    let bob_decrypted = ws.decrypt_track_secrets_in_memory("prod", &bob_enc).unwrap();
     assert_eq!(
         bob_decrypted.get("DATABASE_URL").map(String::as_str),
         Some(plaintext_secret)
@@ -723,7 +723,7 @@ fn polyglot_rust_python_svelte_env_contract_linking_and_agent_lens_redaction() {
     assert_eq!(revoke_report.needs_rotation[0].status, "NeedsRotation");
     assert_eq!(revoke_report.needs_rotation[0].key_name, "DATABASE_URL");
 
-    assert!(ws.decrypt_env_secrets_in_memory("prod", &bob_enc).is_err());
+    assert!(ws.decrypt_track_secrets_in_memory("prod", &bob_enc).is_err());
 
     let status = ws.call_tool("ket_status", &json!({})).unwrap();
     assert_eq!(

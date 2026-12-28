@@ -108,10 +108,12 @@ pub struct BehavioralProbeConfig {
     pub run_as_background_probe: bool,
     #[serde(
         default,
+        alias = "require_on_integrate_tracks",
+        alias = "requireOnPromoteEnvs",
         alias = "require_on_promote_envs",
         skip_serializing_if = "Vec::is_empty"
     )]
-    pub require_on_promote_envs: Vec<String>,
+    pub require_on_integrate_tracks: Vec<String>,
     #[serde(default, alias = "allow_cache")]
     pub allow_cache: bool,
 }
@@ -129,18 +131,18 @@ impl Default for BehavioralProbeConfig {
             target_paths: Vec::new(),
             spec_files: Vec::new(),
             run_as_background_probe: true,
-            require_on_promote_envs: Vec::new(),
+            require_on_integrate_tracks: Vec::new(),
             allow_cache: false,
         }
     }
 }
 
 impl BehavioralProbeConfig {
-    /// Returns `true` if this probe must pass synchronously before promoting into `env`.
-    pub fn requires_on_promote(&self, env: &str) -> bool {
-        self.require_on_promote_envs
+    /// Returns `true` if this probe must pass synchronously before integrating into `track`.
+    pub fn requires_on_integrate(&self, track: &str) -> bool {
+        self.require_on_integrate_tracks
             .iter()
-            .any(|configured| configured == "*" || configured == env)
+            .any(|configured| configured == "*" || configured == track)
     }
 
     /// Resolve effective wall-clock timeout, bounded to 100ms..=3600s.

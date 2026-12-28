@@ -549,7 +549,7 @@ fn end_to_end_signed_superposition_collapse_fails_closed_and_lands_with_ml_dsa_8
 #[test]
 fn end_to_end_signed_prod_proposal_approval_effect_cosign_and_excision_by_authorized_agents() {
     let (_dir, mut ws) = oxc_workspace();
-    ws.set_env_require_approval("prod", true).unwrap();
+    ws.set_track_require_approval("prod", true).unwrap();
 
     let coder_key = ActorKeyPair::generate("coding-agent").unwrap();
     ws.register_public_key_agent(
@@ -561,7 +561,7 @@ fn end_to_end_signed_prod_proposal_approval_effect_cosign_and_excision_by_author
     let release_agent_key = ActorKeyPair::generate("release-agent").unwrap();
     let release_policy = CapabilityPolicy {
         can_approve_proposals: true,
-        can_approve_envs: vec!["prod".to_string()],
+        can_approve_tracks: vec!["prod".to_string()],
         ..CapabilityPolicy::default()
     };
     ws.register_public_key_agent(
@@ -615,7 +615,7 @@ fn end_to_end_signed_prod_proposal_approval_effect_cosign_and_excision_by_author
         json!({
             "slug": "checkout-v2",
             "author": "coding-agent",
-            "baseEnv": "prod",
+            "baseTrack": "prod",
             "patchIds": [patch_id],
         }),
         &coder_key,
@@ -651,7 +651,7 @@ fn end_to_end_signed_prod_proposal_approval_effect_cosign_and_excision_by_author
             "kind": "proposal_approve",
             "slug": "checkout-v2",
             "approverId": "release-agent",
-            "targetEnv": "prod",
+            "targetTrack": "prod",
         }),
     );
     assert_eq!(prep_apr_code, 200, "{prep_apr}");
@@ -702,35 +702,35 @@ fn end_to_end_signed_prod_proposal_approval_effect_cosign_and_excision_by_author
     );
     assert_eq!(forged_apr, 403);
 
-    let (prep_prom_code, prep_prom) = ui_post(
+    let (prep_int_code, prep_int) = ui_post(
         &daemon,
         "/api/ui/prepare-approve",
         &json!({
-            "kind": "promote_proposal",
+            "kind": "integrate_proposal",
             "slug": "checkout-v2",
-            "toEnv": "prod",
+            "toTrack": "prod",
             "actorId": "release-agent",
         }),
     );
-    assert_eq!(prep_prom_code, 200, "{prep_prom}");
-    let prom_payload = B64
-        .decode(prep_prom["canonicalPayloadB64"].as_str().unwrap())
+    assert_eq!(prep_int_code, 200, "{prep_int}");
+    let int_payload = B64
+        .decode(prep_int["canonicalPayloadB64"].as_str().unwrap())
         .unwrap();
-    let prom_sig = release_agent_key.sign_bytes(&prom_payload).unwrap();
-    let (pre_apr_prom, _) = ui_post(
+    let int_sig = release_agent_key.sign_bytes(&int_payload).unwrap();
+    let (pre_apr_int, _) = ui_post(
         &daemon,
         "/api/ui/submit-signed",
         &json!({
-            "kind": "promote_proposal",
+            "kind": "integrate_proposal",
             "slug": "checkout-v2",
-            "toEnv": "prod",
+            "toTrack": "prod",
             "actorId": "release-agent",
-            "signature": prom_sig,
-            "nonce": prep_prom["nonce"],
-            "timestamp": prep_prom["timestamp"],
+            "signature": int_sig,
+            "nonce": prep_int["nonce"],
+            "timestamp": prep_int["timestamp"],
         }),
     );
-    assert_eq!(pre_apr_prom, 403);
+    assert_eq!(pre_apr_int, 403);
 
     let valid_apr_sig = release_agent_key.sign_bytes(&apr_payload).unwrap();
     let (apr_ok, apr_body) = ui_post(
@@ -741,7 +741,7 @@ fn end_to_end_signed_prod_proposal_approval_effect_cosign_and_excision_by_author
             "slug": "checkout-v2",
             "approverId": "release-agent",
             "approverSignature": valid_apr_sig,
-            "targetEnv": "prod",
+            "targetTrack": "prod",
             "nonce": prep_apr["nonce"],
             "timestamp": prep_apr["timestamp"],
         }),
@@ -749,36 +749,36 @@ fn end_to_end_signed_prod_proposal_approval_effect_cosign_and_excision_by_author
     assert_eq!(apr_ok, 200, "{apr_body}");
     assert_eq!(apr_body["ok"], true);
 
-    let (prep_second_prom_code, prep_second_prom) = ui_post(
+    let (prep_second_int_code, prep_second_int) = ui_post(
         &daemon,
         "/api/ui/prepare-approve",
         &json!({
-            "kind": "promote_proposal",
+            "kind": "integrate_proposal",
             "slug": "checkout-v2",
-            "toEnv": "prod",
+            "toTrack": "prod",
             "actorId": "release-agent",
         }),
     );
-    assert_eq!(prep_second_prom_code, 200, "{prep_second_prom}");
-    let second_prom_sig = release_agent_key
-        .sign_bytes(&B64.decode(prep_second_prom["canonicalPayloadB64"].as_str().unwrap()).unwrap())
+    assert_eq!(prep_second_int_code, 200, "{prep_second_int}");
+    let second_int_sig = release_agent_key
+        .sign_bytes(&B64.decode(prep_second_int["canonicalPayloadB64"].as_str().unwrap()).unwrap())
         .unwrap();
-    let (prom_ok, prom_body) = ui_post(
+    let (int_ok, int_body) = ui_post(
         &daemon,
         "/api/ui/submit-signed",
         &json!({
-            "kind": "promote_proposal",
+            "kind": "integrate_proposal",
             "slug": "checkout-v2",
-            "toEnv": "prod",
+            "toTrack": "prod",
             "actorId": "release-agent",
-            "signature": second_prom_sig,
-            "nonce": prep_second_prom["nonce"],
-            "timestamp": prep_second_prom["timestamp"],
+            "signature": second_int_sig,
+            "nonce": prep_second_int["nonce"],
+            "timestamp": prep_second_int["timestamp"],
         }),
     );
-    assert_eq!(prom_ok, 200, "{prom_body}");
-    assert_eq!(prom_body["ok"], true);
-    assert_eq!(prom_body["target"]["frontierLabel"], "prod@F1");
+    assert_eq!(int_ok, 200, "{int_body}");
+    assert_eq!(int_body["ok"], true);
+    assert_eq!(int_body["target"]["frontierLabel"], "prod@F1");
 
     let net_code = "export function g(): number { void fetch('https://example.invalid'); return 11; }";
     let (prep_cos_code, prep_cos) = ui_post(
@@ -790,7 +790,7 @@ fn end_to_end_signed_prod_proposal_approval_effect_cosign_and_excision_by_author
             "cosignerId": "security-agent",
             "symbol": "g",
             "module": "m",
-            "targetEnv": "dev",
+            "targetTrack": "dev",
             "code": net_code,
         }),
     );
@@ -811,7 +811,7 @@ fn end_to_end_signed_prod_proposal_approval_effect_cosign_and_excision_by_author
             "cosignerId": "security-agent",
             "symbol": "g",
             "module": "m",
-            "targetEnv": "dev",
+            "targetTrack": "dev",
             "code": net_code,
             "clientSignature": author_sig,
         }),
@@ -827,7 +827,7 @@ fn end_to_end_signed_prod_proposal_approval_effect_cosign_and_excision_by_author
             "cosignerId": "security-agent",
             "symbol": "g",
             "module": "m",
-            "targetEnv": "dev",
+            "targetTrack": "dev",
             "code": net_code,
             "clientSignature": author_sig,
             "cosignature": cosigner_sig,
@@ -899,9 +899,9 @@ fn end_to_end_signed_prod_proposal_approval_effect_cosign_and_excision_by_author
 }
 
 #[test]
-fn web_ui_proposal_approval_binds_target_env_and_prevents_staging_to_prod_promotion() {
+fn web_ui_proposal_approval_binds_target_track_and_prevents_staging_to_prod_integration() {
     let (_dir, mut ws) = oxc_workspace();
-    ws.set_env_require_approval("prod", true).unwrap();
+    ws.set_track_require_approval("prod", true).unwrap();
 
     let coder = ActorKeyPair::generate("coder-ui").unwrap();
     ws.register_public_key_agent("coder-ui", &coder.public_key_b64, CapabilityPolicy::default());
@@ -912,18 +912,18 @@ fn web_ui_proposal_approval_binds_target_env_and_prevents_staging_to_prod_promot
         &staging_approver.public_key_b64,
         CapabilityPolicy {
             can_approve_proposals: true,
-            can_approve_envs: vec!["staging".to_string()],
+            can_approve_tracks: vec!["staging".to_string()],
             ..CapabilityPolicy::default()
         },
     );
 
-    let prod_promoter = ActorKeyPair::generate("prod-promoter").unwrap();
+    let prod_integrator = ActorKeyPair::generate("prod-integrator").unwrap();
     ws.register_public_key_agent(
-        "prod-promoter",
-        &prod_promoter.public_key_b64,
+        "prod-integrator",
+        &prod_integrator.public_key_b64,
         CapabilityPolicy {
             can_approve_proposals: true,
-            can_approve_envs: vec!["prod".to_string(), "staging".to_string()],
+            can_approve_tracks: vec!["prod".to_string(), "staging".to_string()],
             ..CapabilityPolicy::default()
         },
     );
@@ -963,9 +963,9 @@ fn web_ui_proposal_approval_binds_target_env_and_prevents_staging_to_prod_promot
         &daemon,
         "ket_proposal_create",
         json!({
-            "slug": "env-bound-ui",
+            "slug": "track-bound-ui",
             "actorId": "coder-ui",
-            "baseEnv": "prod",
+            "baseTrack": "prod",
             "patchIds": [pid],
         }),
         &coder,
@@ -977,63 +977,63 @@ fn web_ui_proposal_approval_binds_target_env_and_prevents_staging_to_prod_promot
         "/api/ui/prepare-approve",
         &json!({
             "kind": "proposal_approve",
-            "slug": "env-bound-ui",
+            "slug": "track-bound-ui",
             "approverId": "staging-approver",
-            "targetEnv": "staging",
+            "targetTrack": "staging",
         }),
     );
     assert_eq!(prep_staging_code, 200, "{prep_staging}");
-    assert_eq!(prep_staging["targetEnv"], "staging");
+    assert_eq!(prep_staging["targetTrack"], "staging");
 
     let staging_payload = B64
         .decode(prep_staging["canonicalPayloadB64"].as_str().unwrap())
         .unwrap();
     let staging_sig = staging_approver.sign_bytes(&staging_payload).unwrap();
 
-    let (wrong_env_submit, _) = ui_post(
+    let (wrong_track_submit, _) = ui_post(
         &daemon,
         "/api/ui/submit-signed",
         &json!({
             "kind": "proposal_approve",
-            "slug": "env-bound-ui",
+            "slug": "track-bound-ui",
             "approverId": "staging-approver",
             "approverSignature": staging_sig,
-            "targetEnv": "prod",
+            "targetTrack": "prod",
             "nonce": prep_staging["nonce"],
             "timestamp": prep_staging["timestamp"],
         }),
     );
-    assert_eq!(wrong_env_submit, 403);
+    assert_eq!(wrong_track_submit, 403);
 
     let (ok_staging_submit, ok_staging_body) = ui_post(
         &daemon,
         "/api/ui/submit-signed",
         &json!({
             "kind": "proposal_approve",
-            "slug": "env-bound-ui",
+            "slug": "track-bound-ui",
             "approverId": "staging-approver",
             "approverSignature": staging_sig,
-            "targetEnv": "staging",
+            "targetTrack": "staging",
             "nonce": prep_staging["nonce"],
             "timestamp": prep_staging["timestamp"],
         }),
     );
     assert_eq!(ok_staging_submit, 200, "{ok_staging_body}");
 
-    let (prep_prom_code, prep_prom) = ui_post(
+    let (prep_int_code, prep_int) = ui_post(
         &daemon,
         "/api/ui/prepare-approve",
         &json!({
-            "kind": "promote_proposal",
-            "slug": "env-bound-ui",
-            "toEnv": "prod",
-            "actorId": "prod-promoter",
+            "kind": "integrate_proposal",
+            "slug": "track-bound-ui",
+            "toTrack": "prod",
+            "actorId": "prod-integrator",
         }),
     );
-    assert_eq!(prep_prom_code, 200, "{prep_prom}");
-    let prom_sig = prod_promoter
+    assert_eq!(prep_int_code, 200, "{prep_int}");
+    let int_sig = prod_integrator
         .sign_bytes(
-            &B64.decode(prep_prom["canonicalPayloadB64"].as_str().unwrap())
+            &B64.decode(prep_int["canonicalPayloadB64"].as_str().unwrap())
                 .unwrap(),
         )
         .unwrap();
@@ -1041,17 +1041,17 @@ fn web_ui_proposal_approval_binds_target_env_and_prevents_staging_to_prod_promot
         &daemon,
         "/api/ui/submit-signed",
         &json!({
-            "kind": "promote_proposal",
-            "slug": "env-bound-ui",
-            "toEnv": "prod",
-            "actorId": "prod-promoter",
-            "signature": prom_sig,
-            "nonce": prep_prom["nonce"],
-            "timestamp": prep_prom["timestamp"],
+            "kind": "integrate_proposal",
+            "slug": "track-bound-ui",
+            "toTrack": "prod",
+            "actorId": "prod-integrator",
+            "signature": int_sig,
+            "nonce": prep_int["nonce"],
+            "timestamp": prep_int["timestamp"],
         }),
     );
     assert_eq!(
         blocked_prod, 403,
-        "staging approval must not allow prod promotion: {blocked_body}"
+        "staging approval must not allow prod integration: {blocked_body}"
     );
 }

@@ -105,7 +105,7 @@ fn two_spawned_agent_lenses_work_concurrently_on_live_http_daemon_with_scoped_mo
             billing_dir.to_str().unwrap(),
             "--modules",
             "billing",
-            "--envs",
+            "--tracks",
             "dev",
             "--goal",
             "goal-billing",
@@ -144,7 +144,7 @@ fn two_spawned_agent_lenses_work_concurrently_on_live_http_daemon_with_scoped_mo
             shipping_dir.to_str().unwrap(),
             "--modules",
             "shipping",
-            "--envs",
+            "--tracks",
             "dev",
             "--goal",
             "goal-shipping",
@@ -353,7 +353,7 @@ fn spawned_lens_enforces_env_scope_resolves_superposition_and_delegates_from_orc
             staging_dir.to_str().unwrap(),
             "--modules",
             "billing",
-            "--envs",
+            "--tracks",
             "staging",
         ],
     );
@@ -364,8 +364,8 @@ fn spawned_lens_enforces_env_scope_resolves_superposition_and_delegates_from_orc
     .unwrap();
     let env_denied = h.fails(&staging_dir, &["land", "-m", "Should fail env scope"]);
     assert!(
-        env_denied.contains("environment_out_of_scope"),
-        "expected environment_out_of_scope: {env_denied}"
+        env_denied.contains("track_out_of_scope"),
+        "expected track_out_of_scope: {env_denied}"
     );
     h.ket(
         &h.root,
@@ -474,7 +474,7 @@ fn spawned_lens_enforces_env_scope_resolves_superposition_and_delegates_from_orc
             orch_cert.to_str().unwrap(),
             "--allowed-modules",
             "billing",
-            "--allowed-envs",
+            "--allowed-tracks",
             "dev",
             "--can-issue-certs",
             "--can-land-lens",
@@ -493,7 +493,7 @@ fn spawned_lens_enforces_env_scope_resolves_superposition_and_delegates_from_orc
             sub_lens.to_str().unwrap(),
             "--modules",
             "billing",
-            "--envs",
+            "--tracks",
             "dev",
             "--ttl",
             "900",
@@ -521,7 +521,7 @@ fn spawned_lens_enforces_env_scope_resolves_superposition_and_delegates_from_orc
             escalated_lens.to_str().unwrap(),
             "--modules",
             "shipping",
-            "--envs",
+            "--tracks",
             "dev",
             "--ttl",
             "900",

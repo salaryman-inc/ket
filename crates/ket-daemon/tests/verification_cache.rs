@@ -238,7 +238,7 @@ fn repeated_check_land_proposal_rebase_and_promote_hit_cache_for_pass_and_fail()
         json!({
             "slug": "pv-tax",
             "author": "agent-a",
-            "baseEnv": "staging",
+            "baseTrack": "staging",
             "patchIds": [tax_patch_id],
         }),
         &key_a,
@@ -264,25 +264,25 @@ fn repeated_check_land_proposal_rebase_and_promote_hit_cache_for_pass_and_fail()
         json!({
             "slug": "pv-ship",
             "author": "agent-b",
-            "baseEnv": "staging",
+            "baseTrack": "staging",
             "patchIds": [ship_patch_id],
         }),
         &key_b,
     );
     assert_eq!(pv_ship["ok"], true, "{pv_ship}");
-    let ship_promote = signed_call(
+    let ship_integrate = signed_call(
         &mut ws,
-        "ket_promote",
+        "ket_integrate",
         json!({
             "proposalSlug": "pv-ship",
-            "toEnv": "staging",
-            "promotedBy": "operator",
+            "toTrack": "staging",
+            "integratedBy": "operator",
         }),
         &key_op,
     );
-    assert_eq!(ship_promote["ok"], true, "{ship_promote}");
+    assert_eq!(ship_integrate["ok"], true, "{ship_integrate}");
     assert_eq!(
-        ws.envs.proposals["pv-tax"].rebase_count, 1,
+        ws.tracks.proposals["pv-tax"].rebase_count, 1,
         "pv-tax must have auto-rebased onto staging@F1"
     );
 
@@ -296,23 +296,23 @@ fn repeated_check_land_proposal_rebase_and_promote_hit_cache_for_pass_and_fail()
     );
     assert_eq!(rebased_ver.timings.cache_hits, 1);
 
-    let promote_tax = signed_call(
+    let integrate_tax = signed_call(
         &mut ws,
-        "ket_promote",
+        "ket_integrate",
         json!({
             "proposalSlug": "pv-tax",
-            "toEnv": "staging",
-            "promotedBy": "operator",
+            "toTrack": "staging",
+            "integratedBy": "operator",
         }),
         &key_op,
     );
-    assert_eq!(promote_tax["ok"], true, "{promote_tax}");
+    assert_eq!(integrate_tax["ok"], true, "{integrate_tax}");
     assert_eq!(
         calls.load(Ordering::SeqCst),
         calls_before_rebase_verify,
-        "ket_promote of rebased proposal must hit positive cache"
+        "ket_integrate of rebased proposal must hit positive cache"
     );
-    assert_eq!(promote_tax["verification"]["timings"]["cacheHits"], 1);
+    assert_eq!(integrate_tax["verification"]["timings"]["cacheHits"], 1);
 
     let bad_code = "def compute_tax(subtotal: int) -> int:\n    return BROKEN_MARKER\n";
     let calls_before_fail = calls.load(Ordering::SeqCst);
@@ -376,7 +376,7 @@ fn repeated_check_land_proposal_rebase_and_promote_hit_cache_for_pass_and_fail()
         json!({
             "slug": "pv-bad",
             "author": "agent-a",
-            "baseEnv": "staging",
+            "baseTrack": "staging",
             "patchIds": [bad_patch_id],
         }),
         &key_a,
@@ -401,24 +401,24 @@ fn repeated_check_land_proposal_rebase_and_promote_hit_cache_for_pass_and_fail()
         json!({
             "slug": "pv-ship2",
             "author": "agent-b",
-            "baseEnv": "staging",
+            "baseTrack": "staging",
             "patchIds": [extra_ship_id],
         }),
         &key_b,
     );
     assert_eq!(pv_ship2["ok"], true, "{pv_ship2}");
-    let extra_ship_promote = signed_call(
+    let extra_ship_integrate = signed_call(
         &mut ws,
-        "ket_promote",
+        "ket_integrate",
         json!({
             "proposalSlug": "pv-ship2",
-            "toEnv": "staging",
-            "promotedBy": "operator",
+            "toTrack": "staging",
+            "integratedBy": "operator",
         }),
         &key_op,
     );
-    assert_eq!(extra_ship_promote["ok"], true, "{extra_ship_promote}");
-    assert_eq!(ws.envs.proposals["pv-bad"].rebase_count, 1);
+    assert_eq!(extra_ship_integrate["ok"], true, "{extra_ship_integrate}");
+    assert_eq!(ws.tracks.proposals["pv-bad"].rebase_count, 1);
 
     let calls_before_bad_rebase = calls.load(Ordering::SeqCst);
     let bad_proposal_ver = ws.verify_proposal("pv-bad").unwrap();
@@ -430,24 +430,24 @@ fn repeated_check_land_proposal_rebase_and_promote_hit_cache_for_pass_and_fail()
     );
     assert_eq!(bad_proposal_ver.timings.cache_hits, 1);
 
-    let bad_promote = signed_call(
+    let bad_integrate = signed_call(
         &mut ws,
-        "ket_promote",
+        "ket_integrate",
         json!({
             "proposalSlug": "pv-bad",
-            "toEnv": "staging",
-            "promotedBy": "operator",
+            "toTrack": "staging",
+            "integratedBy": "operator",
         }),
         &key_op,
     );
-    assert_eq!(bad_promote["ok"], false, "{bad_promote}");
-    assert_eq!(bad_promote["status"], "verification_failed");
+    assert_eq!(bad_integrate["ok"], false, "{bad_integrate}");
+    assert_eq!(bad_integrate["status"], "verification_failed");
     assert_eq!(
         calls.load(Ordering::SeqCst),
         calls_before_bad_rebase,
-        "blocked promotion of failing proposal must hit negative cache"
+        "blocked integration of failing proposal must hit negative cache"
     );
-    assert_eq!(bad_promote["verification"]["timings"]["cacheHits"], 1);
+    assert_eq!(bad_integrate["verification"]["timings"]["cacheHits"], 1);
 
     let metrics = ws.call_tool("ket_metrics", &json!({})).unwrap();
     assert!(

@@ -11,9 +11,10 @@ use crate::storage::{
 };
 use ket_core::{
     event_types, BlobRef, CausalPatch, ConfidentialityEnvelope, ConfidentialityMode,
-    EnvironmentManager, EventReplayBuffer, GraphOp, KetEvent, KetRepo, NodeKind, Proposal,
+    EventReplayBuffer, GraphOp, KetEvent, KetRepo, NodeKind, PersistedTrackState, Proposal,
     ProposalApprovalRecord, ReplayPlan, SemanticGraph, SemanticNode, SseCursor,
-    StreamConnectedPayload, TelemetryCollector, DEFAULT_EVENT_REPLAY_CAPACITY,
+    StreamConnectedPayload, TelemetryCollector, TrackManager, TracksConfig,
+    DEFAULT_EVENT_REPLAY_CAPACITY,
 };
 use ket_crypto::{
     allows_pattern, authorize_cosigner_with_context, authorize_patch_with_context,
@@ -129,7 +130,7 @@ pub struct CreateProposalRequest {
     #[serde(default)]
     pub author: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub base_env: Option<String>,
+    pub base_track: Option<String>,
     #[serde(default)]
     pub patch_ids: Vec<String>,
 }
@@ -141,7 +142,7 @@ pub struct ApproveProposalRequest {
     pub approver_id: String,
     pub approver_signature: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target_env: Option<String>,
+    pub target_track: Option<String>,
     pub nonce: String,
     pub timestamp: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -603,6 +604,23 @@ impl TenantManager {
                 );
                 return Err(TenantError::Forbidden(err));
             }
+            if repo.head.is_some() || repo.inventory.is_some() {
+                let (allowed_tracks, _) = policy
+                    .effective_scope_bounds(&repo.repo, &repo.repo_override)
+                    .map_err(TenantError::Forbidden)?;
+                let repo_track_cfg = repo.track_state.to_config();
+                if let Err(err) =
+                    policy.validate_tracks_config(&repo.repo, &repo_track_cfg, &allowed_tracks)
+                {
+                    self.record_security_denial(
+                        "capability_escalation",
+                        "admin",
+                        &err,
+                        Some(repo.namespace()),
+                    );
+                    return Err(TenantError::Forbidden(err));
+                }
+            }
         }
         let now = unix_now();
         let existing_org = self.metadata.get_org(org_id)?;
@@ -629,6 +647,18 @@ impl TenantManager {
         repo_name: &str,
         repo_override: RepoCapabilityOverride,
     ) -> Result<RepoRecord, TenantError> {
+        self.create_repo_with_tracks(org_id, repo_name, repo_override, None)
+    }
+
+    /// Create a repository namespace under `org` with an optional declarative [`TracksConfig`],
+    /// validating both [`RepoCapabilityOverride`] and track topology against org ceilings.
+    pub fn create_repo_with_tracks(
+        &self,
+        org_id: &str,
+        repo_name: &str,
+        repo_override: RepoCapabilityOverride,
+        tracks: Option<&TracksConfig>,
+    ) -> Result<RepoRecord, TenantError> {
         validate_identifier(org_id, "org")?;
         validate_identifier(repo_name, "repo")?;
         let org_lock = self.org_lock(org_id);
@@ -648,6 +678,28 @@ impl TenantManager {
             );
             return Err(TenantError::Forbidden(err));
         }
+        let track_mgr = if let Some(track_cfg) = tracks {
+            let (allowed_tracks, _) = org
+                .policy
+                .effective_scope_bounds(repo_name, &repo_override)
+                .map_err(TenantError::Forbidden)?;
+            if let Err(err) =
+                org.policy
+                    .validate_tracks_config(repo_name, track_cfg, &allowed_tracks)
+            {
+                self.record_security_denial(
+                    "capability_escalation",
+                    "admin",
+                    &err,
+                    Some(format!("{org_id}/{repo_name}")),
+                );
+                return Err(TenantError::Forbidden(err));
+            }
+            TrackManager::from_config(SemanticGraph::default(), track_cfg)
+                .map_err(TenantError::BadRequest)?
+        } else {
+            TrackManager::new(SemanticGraph::default())
+        };
         let record = RepoRecord {
             org: org_id.to_string(),
             repo: repo_name.to_string(),
@@ -664,7 +716,7 @@ impl TenantManager {
             tip_state: None,
             release_trust_roots: Vec::new(),
             release_attestations: Vec::new(),
-            env_state: EnvironmentManager::new(SemanticGraph::default()).export_persisted_state(),
+            track_state: track_mgr.export_persisted_state(),
             github_repository_id: None,
             enrolled_keys: BTreeMap::new(),
             enrolled_policies: BTreeMap::new(),
@@ -680,6 +732,75 @@ impl TenantManager {
             )));
         }
         Ok(record)
+    }
+
+    /// Return the active declarative [`TracksConfig`] and [`PersistedTrackState`] for `<org>/<repo>`.
+    pub fn get_repo_tracks(
+        &self,
+        org_id: &str,
+        repo_name: &str,
+    ) -> Result<(TracksConfig, PersistedTrackState), TenantError> {
+        validate_identifier(org_id, "org")?;
+        validate_identifier(repo_name, "repo")?;
+        let ns = format!("{org_id}/{repo_name}");
+        let repo = self
+            .metadata
+            .get_repo(org_id, repo_name)?
+            .ok_or_else(|| TenantError::NotFound(format!("repo '{ns}' not found")))?;
+        Ok((repo.track_state.to_config(), repo.track_state))
+    }
+
+    /// Update a repository's declarative [`TracksConfig`], failing closed on any violation
+    /// of org `allowedTracks` or glob-matched `trackPolicies` ceilings.
+    pub fn update_repo_tracks(
+        &self,
+        org_id: &str,
+        repo_name: &str,
+        tracks: &TracksConfig,
+    ) -> Result<RepoRecord, TenantError> {
+        validate_identifier(org_id, "org")?;
+        validate_identifier(repo_name, "repo")?;
+        let ns = format!("{org_id}/{repo_name}");
+        let org_lock = self.org_lock(org_id);
+        let _org_guard = org_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let repo_lock = self.repo_lock(&ns);
+        let _repo_guard = repo_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let org = self
+            .metadata
+            .get_org(org_id)?
+            .ok_or_else(|| TenantError::NotFound(format!("org '{org_id}' not found")))?;
+        let mut repo = self
+            .metadata
+            .get_repo(org_id, repo_name)?
+            .ok_or_else(|| TenantError::NotFound(format!("repo '{ns}' not found")))?;
+        let expected_version = repo.version;
+        let (allowed_tracks, _) = org
+            .policy
+            .effective_scope_bounds(repo_name, &repo.repo_override)
+            .map_err(TenantError::Forbidden)?;
+        if let Err(err) =
+            org.policy
+                .validate_tracks_config(repo_name, tracks, &allowed_tracks)
+        {
+            self.record_security_denial(
+                "capability_escalation",
+                "admin",
+                &err,
+                Some(ns),
+            );
+            return Err(TenantError::Forbidden(err));
+        }
+        let mut mgr = TrackManager::new(SemanticGraph::default());
+        mgr.restore_persisted_state(repo.track_state.clone());
+        mgr.apply_config(tracks).map_err(TenantError::BadRequest)?;
+        repo.track_state = mgr.export_persisted_state();
+        self.metadata
+            .compare_and_swap_repo(expected_version, repo)
+            .map_err(map_storage_error)
     }
 
     /// Update a repository's [`RepoCapabilityOverride`], failing closed on any escalation beyond org policy.
@@ -1710,10 +1831,33 @@ impl TenantManager {
             .policy
             .merge_repo_override(&caller.repo, &repo.repo_override)
             .map_err(TenantError::Forbidden)?;
-        let (allowed_envs, allowed_modules) = org
+        let (allowed_tracks, allowed_modules) = org
             .policy
             .effective_scope_bounds(&caller.repo, &repo.repo_override)
             .map_err(TenantError::Forbidden)?;
+
+        if let Some(ref pushed_tracks) = req.inventory.tracks {
+            if let Err(err) =
+                org.policy
+                    .validate_tracks_config(&caller.repo, pushed_tracks, &allowed_tracks)
+            {
+                self.record_security_denial(
+                    "capability_escalation",
+                    &caller.actor_id,
+                    &err,
+                    Some(ns),
+                );
+                return Err(TenantError::Forbidden(err));
+            }
+        }
+        let default_landing = req
+            .inventory
+            .tracks
+            .as_ref()
+            .and_then(|cfg| cfg.default_landing.clone())
+            .or_else(|| repo.track_state.to_config().default_landing)
+            .or_else(|| repo.track_state.tracks.keys().next().cloned())
+            .unwrap_or_default();
 
         let crl = self.ca.current_crl();
         let now = unix_now();
@@ -2019,7 +2163,7 @@ impl TenantManager {
             new_tip_graph,
             committed_ids_for_cache,
             verified_excised,
-            genesis_for_env,
+            genesis_for_tracks,
         ) = if can_incremental {
             let prev_inv = repo
                 .inventory
@@ -2177,9 +2321,12 @@ impl TenantManager {
                     }
                     if let Err(err) = authorize_hosted_synced_patch(
                         &repo,
+                        &org.policy,
+                        req.inventory.tracks.as_ref(),
+                        &default_landing,
                         &repo_policy,
                         repo_require_approval,
-                        &allowed_envs,
+                        &allowed_tracks,
                         &allowed_modules,
                         &verified_certs,
                         &working_graph,
@@ -2239,7 +2386,7 @@ impl TenantManager {
                 }
             }
 
-            let genesis_for_env = if repo.env_state.proposals.is_empty() {
+            let genesis_for_tracks = if repo.track_state.proposals.is_empty() {
                 SemanticGraph::default()
             } else {
                 let genesis_cp: FrontierCheckpoint =
@@ -2257,7 +2404,7 @@ impl TenantManager {
                 working_graph,
                 next_committed,
                 verified_excised,
-                genesis_for_env,
+                genesis_for_tracks,
             )
         } else {
             let genesis_cp: FrontierCheckpoint =
@@ -2483,9 +2630,12 @@ impl TenantManager {
                         }
                         if let Err(err) = authorize_hosted_synced_patch(
                             &repo,
+                            &org.policy,
+                            req.inventory.tracks.as_ref(),
+                            &default_landing,
                             &repo_policy,
                             repo_require_approval,
-                            &allowed_envs,
+                            &allowed_tracks,
                             &allowed_modules,
                             &verified_certs,
                             &replay_repo.graph,
@@ -2572,26 +2722,77 @@ impl TenantManager {
         self.objects
             .put_object(&ns, &format!("{}.json", req.head.manifest), &inv_bytes)?;
 
-        let mut env_mgr = EnvironmentManager::new(genesis_for_env);
-        env_mgr.restore_persisted_state(repo.env_state.clone());
-        for entry in &new_entries {
-            env_mgr.record_patch(entry.patch.clone());
-            if !verified_excised.contains(&entry.patch.id) {
-                if can_incremental {
-                    env_mgr
-                        .land_preverified_in_env("dev", entry.patch.clone())
-                        .map_err(TenantError::BadRequest)?;
+        let mut track_mgr = TrackManager::new(genesis_for_tracks);
+        track_mgr.restore_persisted_state(std::mem::take(&mut repo.track_state));
+        if let Some(ref pushed_tracks) = req.inventory.tracks {
+            if !pushed_tracks.definitions.is_empty() {
+                track_mgr
+                    .apply_config(pushed_tracks)
+                    .map_err(TenantError::BadRequest)?;
+            }
+        }
+        let active_default_landing = track_mgr.default_landing(None);
+        if req.inventory.track_heads.is_empty() {
+            for entry in &new_entries {
+                if verified_excised.contains(&entry.patch.id) {
+                    track_mgr.record_patch(entry.patch.clone());
                 } else {
-                    env_mgr
-                        .land_in_env("dev", entry.patch.clone())
+                    let target_track = entry
+                        .patch
+                        .authorization
+                        .as_ref()
+                        .map(|a| a.target_track.as_str())
+                        .filter(|name| track_mgr.tracks.contains_key(*name))
+                        .unwrap_or(active_default_landing.as_str())
+                        .to_string();
+                    if can_incremental {
+                        track_mgr
+                            .land_preverified_in_track(&target_track, entry.patch.clone())
+                            .map_err(TenantError::BadRequest)?;
+                    } else {
+                        track_mgr
+                            .land_in_track(&target_track, entry.patch.clone())
+                            .map_err(TenantError::BadRequest)?;
+                    }
+                }
+            }
+        } else {
+            for entry in &new_entries {
+                track_mgr.record_patch(entry.patch.clone());
+            }
+            for (track_name, head_ids) in &req.inventory.track_heads {
+                if !track_mgr.tracks.contains_key(track_name) {
+                    return Err(TenantError::BadRequest(format!(
+                        "Synced track_heads references unknown track '{track_name}'"
+                    )));
+                }
+                for pid in head_ids {
+                    if !committed_ids_for_cache.contains(pid) || verified_excised.contains(pid) {
+                        return Err(TenantError::BadRequest(format!(
+                            "Synced track_heads for '{track_name}' references unknown or excised patch '{pid}'"
+                        )));
+                    }
+                }
+                if !can_incremental {
+                    let _ = track_mgr
+                        .materialize_graph(head_ids)
                         .map_err(TenantError::BadRequest)?;
                 }
+                if let Some(track_state) = track_mgr.tracks.get_mut(track_name) {
+                    if track_state.patch_ids != *head_ids {
+                        track_state.patch_ids.clone_from(head_ids);
+                        track_state.frontier_index = head_ids.len();
+                    }
+                }
+            }
+            if !track_mgr.proposals.is_empty() {
+                track_mgr.refresh_all_proposals();
             }
         }
         if !verified_excised.is_empty() {
-            env_mgr.excise_patches(&verified_excised);
+            track_mgr.excise_patches(&verified_excised);
         }
-        repo.env_state = env_mgr.export_persisted_state();
+        repo.track_state = track_mgr.into_persisted_state();
 
         let new_entries_count = new_entries.len();
         let new_index_rows: Vec<AuditIndexEntry> = new_entries
@@ -2672,7 +2873,7 @@ impl TenantManager {
                         unified_body: new_body,
                         ..
                     } => {
-                        if let Some(conf) = ConfidentialityEnvelope::try_parse_from_body(new_body) {
+                        if let Some(conf) = ConfidentialityEnvelope::try_parse_from_body(new_body.as_str()) {
                             if conf.mode == ConfidentialityMode::OpaqueScope {
                                 opaque_scopes.insert(conf.scope_id);
                             }
@@ -2969,7 +3170,7 @@ impl TenantManager {
             .ok_or_else(|| {
                 TenantError::NotFound(format!("repo '{}/{}' not found", caller.org, caller.repo))
             })?;
-        Ok(repo.env_state.proposals.into_values().collect())
+        Ok(repo.track_state.proposals.into_values().collect())
     }
 
     /// Create a shared proposal inside `<org>/<repo>`, deriving authors from
@@ -2995,20 +3196,20 @@ impl TenantManager {
             .get_repo(&caller.org, &caller.repo)?
             .ok_or_else(|| TenantError::NotFound(format!("repo '{ns}' not found")))?;
         let expected_version = repo.version;
-        if repo.env_state.proposals.contains_key(&req.slug) {
+        if repo.track_state.proposals.contains_key(&req.slug) {
             return Err(TenantError::Conflict(format!(
                 "Proposal '{}' already exists in '{ns}'",
                 req.slug
             )));
         }
         let base_graph = self.load_repo_genesis_graph(&ns, &repo)?;
-        let mut mgr = EnvironmentManager::new(base_graph);
-        mgr.restore_persisted_state(repo.env_state.clone());
-        let base_env = mgr.default_proposal_base(req.base_env.as_deref());
+        let mut mgr = TrackManager::new(base_graph);
+        mgr.restore_persisted_state(repo.track_state.clone());
+        let base_track = mgr.default_proposal_base(req.base_track.as_deref());
         if let Some(scope) = caller.cert.as_ref().and_then(|c| c.scope.as_ref()) {
-            if !allows_pattern(&scope.allowed_envs, &base_env) {
+            if !allows_pattern(&scope.allowed_tracks, &base_track) {
                 return Err(TenantError::Forbidden(format!(
-                    "Caller '{}' certificate scope does not cover baseEnv '{base_env}'",
+                    "Caller '{}' certificate scope does not cover baseTrack '{base_track}'",
                     caller.actor_id
                 )));
             }
@@ -3022,7 +3223,7 @@ impl TenantManager {
         }
         let mut derived_authors = BTreeSet::new();
         for pid in &req.patch_ids {
-            if repo.env_state.excised_patch_ids.contains(pid) {
+            if repo.track_state.excised_patch_ids.contains(pid) {
                 return Err(TenantError::BadRequest(format!(
                     "Patch '{pid}' has been excised in '{ns}'"
                 )));
@@ -3059,11 +3260,11 @@ impl TenantManager {
             .create_proposal_with_authors(
                 &req.slug,
                 derived_authors.into_iter().collect(),
-                &base_env,
+                &base_track,
                 req.patch_ids,
             )
             .map_err(TenantError::BadRequest)?;
-        repo.env_state = mgr.export_persisted_state();
+        repo.track_state = mgr.export_persisted_state();
         self.metadata
             .compare_and_swap_repo(expected_version, repo)
             .map_err(map_storage_error)?;
@@ -3075,7 +3276,7 @@ impl TenantManager {
             json!({
                 "kind": "created",
                 "slug": prop.slug,
-                "baseEnv": prop.base_env,
+                "baseTrack": prop.base_track,
                 "baseFrontier": prop.base_frontier,
                 "patchIds": prop.patch_ids,
                 "rebaseCount": prop.rebase_count,
@@ -3118,33 +3319,33 @@ impl TenantManager {
             .policy
             .merge_repo_override(&caller.repo, &repo.repo_override)
             .map_err(TenantError::Forbidden)?;
-        let (allowed_envs, _) = org
+        let (allowed_tracks, _) = org
             .policy
             .effective_scope_bounds(&caller.repo, &repo.repo_override)
             .map_err(TenantError::Forbidden)?;
 
         let proposal = repo
-            .env_state
+            .track_state
             .proposals
             .get(slug)
             .cloned()
             .ok_or_else(|| TenantError::NotFound(format!("Unknown proposal: {slug}")))?;
-        let target_env = req
-            .target_env
+        let target_track = req
+            .target_track
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or(&proposal.base_env)
+            .unwrap_or(&proposal.base_track)
             .to_string();
-        if !repo.env_state.environments.contains_key(&target_env) {
+        if !repo.track_state.tracks.contains_key(&target_track) {
             return Err(TenantError::BadRequest(format!(
-                "Unknown target environment: {target_env}"
+                "Unknown target track: {target_track}"
             )));
         }
 
         let mut all_authors = proposal.all_authors();
         for pid in &proposal.patch_ids {
-            if let Some(patch) = repo.env_state.patch_catalog.get(pid) {
+            if let Some(patch) = repo.track_state.patch_catalog.get(pid) {
                 all_authors.insert(patch.author.clone());
                 if let Some(ref principal) = patch.principal {
                     all_authors.insert(principal.actor_id.clone());
@@ -3177,11 +3378,11 @@ impl TenantManager {
             self.record_security_denial("capability_escalation", &req.approver_id, &msg, Some(ns));
             return Err(TenantError::Forbidden(msg));
         }
-        if !allows_pattern(&repo_policy.can_approve_envs, &target_env)
-            || !allows_pattern(&allowed_envs, &target_env)
+        if !allows_pattern(&repo_policy.can_approve_tracks, &target_track)
+            || !allows_pattern(&allowed_tracks, &target_track)
         {
             let msg = format!(
-                "Repository '{ns}' policy forbids proposal approval targeting environment '{target_env}'"
+                "Repository '{ns}' policy forbids proposal approval targeting track '{target_track}'"
             );
             self.record_security_denial("capability_escalation", &req.approver_id, &msg, Some(ns));
             return Err(TenantError::Forbidden(msg));
@@ -3253,11 +3454,11 @@ impl TenantManager {
                 );
                 return Err(TenantError::Forbidden(msg.into()));
             }
-            if !allows_pattern(&scope.can_approve_envs, &target_env)
-                || !allows_pattern(&scope.allowed_envs, &target_env)
+            if !allows_pattern(&scope.can_approve_tracks, &target_track)
+                || !allows_pattern(&scope.allowed_tracks, &target_track)
             {
                 let msg = format!(
-                    "approver certificate scope does not authorize environment '{target_env}'"
+                    "approver certificate scope does not authorize track '{target_track}'"
                 );
                 self.record_security_denial(
                     "capability_escalation",
@@ -3359,7 +3560,7 @@ impl TenantManager {
         let payload = canonical_proposal_approval_payload(
             &workspace_id,
             slug,
-            &target_env,
+            &target_track,
             &proposal.base_frontier,
             &patch_ids_digest,
             &req.approver_id,
@@ -3403,7 +3604,7 @@ impl TenantManager {
         let record = ProposalApprovalRecord {
             workspace_id,
             slug: slug.to_string(),
-            target_env: target_env.clone(),
+            target_track: target_track.clone(),
             base_frontier: proposal.base_frontier,
             patch_ids_digest,
             approver_id: req.approver_id.clone(),
@@ -3414,12 +3615,12 @@ impl TenantManager {
         };
 
         let base_graph = self.load_repo_genesis_graph(&ns, &repo)?;
-        let mut mgr = EnvironmentManager::new(base_graph);
-        mgr.restore_persisted_state(repo.env_state.clone());
+        let mut mgr = TrackManager::new(base_graph);
+        mgr.restore_persisted_state(repo.track_state.clone());
         let prop = mgr
             .record_proposal_approval(slug, record)
             .map_err(TenantError::Forbidden)?;
-        repo.env_state = mgr.export_persisted_state();
+        repo.track_state = mgr.export_persisted_state();
         self.metadata
             .compare_and_swap_repo(expected_version, repo)
             .map_err(map_storage_error)?;
@@ -3431,9 +3632,9 @@ impl TenantManager {
             json!({
                 "kind": "approved",
                 "slug": prop.slug,
-                "targetEnv": target_env,
+                "targetTrack": target_track,
                 "approver": req.approver_id,
-                "baseEnv": prop.base_env,
+                "baseTrack": prop.base_track,
                 "baseFrontier": prop.base_frontier,
                 "patchIds": prop.patch_ids,
                 "rebaseCount": prop.rebase_count,
@@ -3857,8 +4058,8 @@ impl TenantManager {
                             }
                         },
                         {
-                            "name": "ket_envs",
-                            "description": "List environments and shared proposals for this tenant repository",
+                            "name": "ket_tracks",
+                            "description": "List tracks and shared proposals for this tenant repository",
                             "inputSchema": { "type": "object", "properties": {} }
                         },
                         {
@@ -3899,7 +4100,7 @@ impl TenantManager {
                             "merkleRoot": repo.latest_merkle_root,
                             "auditEntryCount": repo.audit_entry_count,
                             "auditTipHash": repo.audit_tip_hash,
-                            "proposalCount": repo.env_state.proposals.len(),
+                            "proposalCount": repo.track_state.proposals.len(),
                             "visibleNodeCount": visible_node_count,
                             "filtered": filtered,
                         })
@@ -4058,15 +4259,18 @@ impl TenantManager {
                             None => json!({ "error": "node_not_found", "tenant": ns }),
                         }
                     }
-                    "ket_envs" => {
+                    "ket_tracks" => {
                         let repo = self
                             .metadata
                             .get_repo(&caller.org, &caller.repo)?
                             .ok_or_else(|| TenantError::NotFound(format!("repo '{ns}' not found")))?;
+                        let cfg = repo.track_state.to_config();
                         json!({
                             "tenant": ns,
-                            "environments": repo.env_state.environments,
-                            "proposals": repo.env_state.proposals,
+                            "defaultLanding": cfg.default_landing,
+                            "defaultProposalBase": cfg.default_proposal_base,
+                            "tracks": repo.track_state.tracks,
+                            "proposals": repo.track_state.proposals,
                         })
                     }
                     "ket_provenance" => serde_json::to_value(self.export_provenance(caller)?)
@@ -4464,7 +4668,7 @@ fn policy_from_cert(cert: &ShortLivedCert) -> CapabilityPolicy {
             can_approve_effects: scope.can_approve_effects,
             can_approve_protected_witnesses: scope.can_approve_protected_witnesses,
             can_approve_proposals: scope.can_approve_proposals,
-            can_approve_envs: scope.can_approve_envs.clone(),
+            can_approve_tracks: scope.can_approve_tracks.clone(),
             can_issue_certs: scope.can_issue_certs,
             can_land_lens: scope.can_land_lens,
             can_sync_remote: scope.can_sync_remote,
@@ -4550,21 +4754,24 @@ fn modules_covered(graph: &SemanticGraph, allowed_modules: &[String], patch: &Ca
 #[allow(clippy::too_many_arguments)]
 fn authorize_hosted_synced_patch(
     repo: &RepoRecord,
+    org_policy: &OrgCapabilityPolicy,
+    pushed_tracks: Option<&TracksConfig>,
+    default_landing: &str,
     repo_policy: &CapabilityPolicy,
     repo_require_approval: bool,
-    allowed_envs: &[String],
+    allowed_tracks: &[String],
     allowed_modules: &[String],
     verified_certs: &BTreeMap<String, ShortLivedCert>,
     graph: &SemanticGraph,
     patch: &CausalPatch,
 ) -> Result<(), String> {
-    let target_env = patch
+    let target_track = patch
         .authorization
         .as_ref()
-        .map_or("dev", |a| a.target_env.as_str());
-    if !allows_pattern(allowed_envs, target_env) {
+        .map_or(default_landing, |a| a.target_track.as_str());
+    if !allows_pattern(allowed_tracks, target_track) {
         return Err(format!(
-            "Patch '{}' targets environment '{target_env}' outside org/repo allowedEnvs",
+            "Patch '{}' targets track '{target_track}' outside org/repo allowedTracks",
             patch.id
         ));
     }
@@ -4577,9 +4784,9 @@ fn authorize_hosted_synced_patch(
 
     let author_cert = verified_certs.get(&patch.author);
     if let Some(scope) = author_cert.and_then(|c| c.scope.as_ref()) {
-        if !allows_pattern(&scope.allowed_envs, target_env) {
+        if !allows_pattern(&scope.allowed_tracks, target_track) {
             return Err(format!(
-                "Patch '{}' targets environment '{target_env}' outside author certificate scope",
+                "Patch '{}' targets track '{target_track}' outside author certificate scope",
                 patch.id
             ));
         }
@@ -4600,13 +4807,20 @@ fn authorize_hosted_synced_patch(
         || author_cert
             .and_then(|c| c.scope.as_ref())
             .is_some_and(|s| s.require_approval);
-    let env_requires_approval = repo
-        .env_state
-        .environments
-        .get(target_env)
-        .is_some_and(|e| e.require_approval);
+    let track_requires_approval = pushed_tracks
+        .and_then(|cfg| cfg.definitions.get(target_track))
+        .map_or_else(
+            || {
+                repo.track_state
+                    .tracks
+                    .get(target_track)
+                    .is_some_and(|t| t.require_approval)
+            },
+            |def| def.require_approval,
+        )
+        || org_policy.effective_track_policy(target_track).require_approval;
 
-    if (author_requires_approval || env_requires_approval) && !patch.co_signed {
+    if (author_requires_approval || track_requires_approval) && !patch.co_signed {
         return Err(format!(
             "Patch '{}' requires independent co-signer approval",
             patch.id
@@ -4645,9 +4859,9 @@ fn authorize_hosted_synced_patch(
                     patch.id
                 ));
             }
-            if !allows_pattern(&scope.allowed_envs, target_env) {
+            if !allows_pattern(&scope.allowed_tracks, target_track) {
                 return Err(format!(
-                    "Co-signer '{cosigner_id}' certificate env scope does not cover '{target_env}' for patch '{}'",
+                    "Co-signer '{cosigner_id}' certificate track scope does not cover '{target_track}' for patch '{}'",
                     patch.id
                 ));
             }
@@ -4663,8 +4877,8 @@ fn authorize_hosted_synced_patch(
             cosigner_id,
             &cosigner_policy,
             patch,
-            target_env,
-            env_requires_approval,
+            target_track,
+            track_requires_approval,
             &[],
             &touched,
         )?;

@@ -1,0 +1,618 @@
+use super::{call_signed_tool, signer};
+use clap::{Args, Subcommand};
+use ket_core::{SecretScopeConfig, VerificationTier};
+use ket_daemon::KetWorkspaceServer;
+use serde_json::{json, Value};
+use std::path::PathBuf;
+
+#[derive(Args)]
+pub(crate) struct CreateArgs {
+    name: String,
+    /// Seed initial patches from an existing track instead of genesis
+    #[arg(long = "from")]
+    from_track: Option<String>,
+    /// Allowed upstream tracks in the integration DAG (comma-separated)
+    #[arg(long, value_delimiter = ',')]
+    integrate_from: Vec<String>,
+    /// Require independent approval (approver != author)
+    #[arg(long)]
+    require_approval: bool,
+    /// Minimum verification attestation tier: `none`, `self_attested`, or `runner_attested`
+    #[arg(long)]
+    min_verification_tier: Option<String>,
+    /// Confidentiality secret scope (defaults to secrets/<name>; pass "none" to disable)
+    #[arg(long)]
+    secret_scope: Option<String>,
+    /// Protect track from accidental deletion
+    #[arg(long)]
+    protected: bool,
+    /// Initialize the configured secretScope in .ket/keyring.json immediately
+    #[arg(long)]
+    init_secret_scope: bool,
+    #[arg(long)]
+    key_file: Option<PathBuf>,
+    #[arg(long)]
+    cert_file: Option<PathBuf>,
+}
+
+#[derive(Args)]
+pub(crate) struct UpdateArgs {
+    name: String,
+    #[arg(long, action = clap::ArgAction::Set)]
+    require_approval: Option<bool>,
+    /// Comma-separated allowed upstream tracks (pass empty string "" to clear)
+    #[arg(long)]
+    integrate_from: Option<String>,
+    /// Minimum verification attestation tier: `none`, `self_attested`, or `runner_attested`
+    #[arg(long)]
+    min_verification_tier: Option<String>,
+    /// Confidentiality secret scope ("none" to disable, "default" for secrets/<name>)
+    #[arg(long)]
+    secret_scope: Option<String>,
+    #[arg(long, action = clap::ArgAction::Set)]
+    protected: Option<bool>,
+    #[arg(long)]
+    key_file: Option<PathBuf>,
+    #[arg(long)]
+    cert_file: Option<PathBuf>,
+}
+
+#[derive(Args)]
+pub(crate) struct SetDefaultArgs {
+    name: String,
+    #[arg(long)]
+    proposal_base: Option<String>,
+    #[arg(long)]
+    key_file: Option<PathBuf>,
+    #[arg(long)]
+    cert_file: Option<PathBuf>,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum Action {
+    /// List tracks, integration graph, Frontier labels, active gates, secret scopes, and open proposals
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show detailed topology, gates, Frontier label, and secret scope binding for one track
+    Show {
+        name: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a new project track (requires canManagePolicy + ML-DSA-87 signing)
+    Create(Box<CreateArgs>),
+    /// Update declarative gates on an existing track (requires canManagePolicy + ML-DSA-87 signing)
+    Update(Box<UpdateArgs>),
+    /// Set defaultLanding and optionally defaultProposalBase (requires canManagePolicy + ML-DSA-87 signing)
+    SetDefault(Box<SetDefaultArgs>),
+    /// Delete a non-protected, non-default track not targeted by active proposals
+    Delete {
+        name: String,
+        #[arg(long)]
+        key_file: Option<PathBuf>,
+        #[arg(long)]
+        cert_file: Option<PathBuf>,
+    },
+    /// Configure whether a track requires independent approval
+    SetApproval {
+        /// Target track name
+        track: String,
+        #[arg(action = clap::ArgAction::Set)]
+        require_approval: bool,
+        #[arg(long)]
+        key_file: Option<PathBuf>,
+        #[arg(long)]
+        cert_file: Option<PathBuf>,
+    },
+    /// Integrate a source track or proposal:<slug> into a destination track
+    Integrate(Box<Integrate>),
+    /// Manage proposals
+    Proposal {
+        #[command(subcommand)]
+        action: Box<Proposal>,
+    },
+}
+
+#[derive(Args)]
+pub(crate) struct Integrate {
+    /// Source track or proposal:<slug>
+    from: String,
+    /// Destination track
+    to: String,
+    /// Optional explicit signing key for the integrating principal
+    #[arg(long)]
+    key_file: Option<PathBuf>,
+    /// Optional short-lived certificate for the integrating principal
+    #[arg(long)]
+    cert_file: Option<PathBuf>,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum Proposal {
+    /// Create a proposal from landed patch IDs
+    Create {
+        slug: String,
+        /// Base track (defaults to tracks.defaultProposalBase in .ket/config.json)
+        #[arg(long)]
+        base: Option<String>,
+        patches: Vec<String>,
+    },
+    /// Algebraically combine two or more proposals onto a shared base track
+    Combine {
+        slug: String,
+        #[arg(long)]
+        base: Option<String>,
+        #[arg(required = true, num_args = 2..)]
+        sources: Vec<String>,
+    },
+    /// Sign approval with an authorized principal's signing key
+    Approve {
+        slug: String,
+        /// Target track being approved (defaults to proposal baseTrack)
+        #[arg(long)]
+        target_track: Option<String>,
+        /// Use the key of a different authorized principal
+        #[arg(long)]
+        key_file: Option<PathBuf>,
+        /// Optional short-lived certificate for a cert-authenticated approver
+        #[arg(long)]
+        cert_file: Option<PathBuf>,
+    },
+    /// List active proposals
+    List,
+}
+
+fn load_key_and_cert(
+    ws: &KetWorkspaceServer,
+    key_file: Option<PathBuf>,
+    cert_file: Option<PathBuf>,
+) -> Result<(ket_crypto::ActorKeyPair, Option<Value>), String> {
+    match (key_file, cert_file) {
+        (Some(path), Some(cpath)) => {
+            let raw_k =
+                std::fs::read(&path).map_err(|e| format!("Read {}: {e}", path.display()))?;
+            let key: ket_crypto::ActorKeyPair = ket_crypto::schema::decode(&raw_k)?;
+            let raw_c =
+                std::fs::read(&cpath).map_err(|e| format!("Read {}: {e}", cpath.display()))?;
+            let cert: Value = serde_json::from_slice(&raw_c)
+                .map_err(|e| format!("Invalid {}: {e}", cpath.display()))?;
+            Ok((key, Some(cert)))
+        }
+        (Some(path), None) => Ok((ws.signer_at(&path)?, None)),
+        (None, Some(_)) => Err("Supply --key-file alongside --cert-file".into()),
+        (None, None) => Ok((signer(ws)?, None)),
+    }
+}
+
+fn secret_scope_to_json(raw: &str) -> Result<Value, String> {
+    match SecretScopeConfig::parse_cli(raw)? {
+        SecretScopeConfig::Default => Ok(Value::String("default".into())),
+        SecretScopeConfig::Disabled => Ok(Value::Null),
+        SecretScopeConfig::Custom(scope) => Ok(Value::String(scope)),
+    }
+}
+
+fn list_proposals(ws: &KetWorkspaceServer) {
+    for p in ws.tracks.proposals.values() {
+        let authors = if p.authors.is_empty() {
+            p.author.clone()
+        } else {
+            p.authors.join(", ")
+        };
+        println!(
+            "proposal:{} by {} on {}  clean={}  conflicts={}  approved=[{}]  patches=[{}]",
+            p.slug,
+            authors,
+            p.base_frontier,
+            p.clean,
+            p.conflict_count,
+            p.approved_by.join(", "),
+            p.patch_ids.join(", ")
+        );
+    }
+}
+
+fn list(ws: &KetWorkspaceServer) {
+    let default_landing = ws.default_landing_track();
+    let default_proposal_base = ws.default_proposal_base();
+    println!("defaults: landing={default_landing}  proposalBase={default_proposal_base}");
+    for track in ws.tracks.tracks.values() {
+        let mut flags = Vec::new();
+        if track.name == default_landing {
+            flags.push("defaultLanding".to_string());
+        }
+        if track.name == default_proposal_base {
+            flags.push("defaultProposalBase".to_string());
+        }
+        if track.require_approval {
+            flags.push("approval required".to_string());
+        }
+        if !track.min_verification_tier.is_none() {
+            flags.push(format!("minTier={}", track.min_verification_tier.as_str()));
+        }
+        if track.protected {
+            flags.push("protected".to_string());
+        }
+        if !track.integrate_from.is_empty() {
+            flags.push(format!("integrateFrom=[{}]", track.integrate_from.join(",")));
+        }
+        match track.resolved_secret_scope() {
+            Some(scope) => flags.push(format!("secretScope={scope}")),
+            None => flags.push("secretScope=none".to_string()),
+        }
+        let meta = if flags.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", flags.join(", "))
+        };
+        println!(
+            "{}{}  {}",
+            track.frontier_label(),
+            meta,
+            track.patch_ids.join(" ")
+        );
+    }
+    list_proposals(ws);
+}
+
+fn show(ws: &mut KetWorkspaceServer, name: &str, as_json: bool) -> Result<(), String> {
+    let res = ws.call_tool("ket_track_show", &json!({ "name": name }))?;
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+    let track = &res["track"];
+    println!("{}", track["frontierLabel"].as_str().unwrap_or(name));
+    println!(
+        "  defaultLanding:      {}",
+        track["isDefaultLanding"].as_bool().unwrap_or(false)
+    );
+    println!(
+        "  defaultProposalBase: {}",
+        track["isDefaultProposalBase"].as_bool().unwrap_or(false)
+    );
+    println!(
+        "  requireApproval:     {}",
+        track["requireApproval"].as_bool().unwrap_or(false)
+    );
+    println!(
+        "  minVerificationTier: {}",
+        track["minVerificationTier"].as_str().unwrap_or("none")
+    );
+    println!(
+        "  protected:           {}",
+        track["protected"].as_bool().unwrap_or(false)
+    );
+    let integrate_from: Vec<&str> = track["integrateFrom"]
+        .as_array()
+        .map_or_default(|a| a.iter().filter_map(Value::as_str).collect());
+    println!(
+        "  integrateFrom:       {}",
+        if integrate_from.is_empty() {
+            "(any)".to_string()
+        } else {
+            integrate_from.join(", ")
+        }
+    );
+    let downstream: Vec<&str> = track["downstreamTracks"]
+        .as_array()
+        .map_or_default(|a| a.iter().filter_map(Value::as_str).collect());
+    println!(
+        "  downstreamTracks:    {}",
+        if downstream.is_empty() {
+            "(none)".to_string()
+        } else {
+            downstream.join(", ")
+        }
+    );
+    println!(
+        "  secretScope:         {}",
+        track["resolvedSecretScope"]
+            .as_str()
+            .unwrap_or("disabled (null)")
+    );
+    let patches: Vec<&str> = track["patchIds"]
+        .as_array()
+        .map_or_default(|a| a.iter().filter_map(Value::as_str).collect());
+    println!("  patches ({}):         {}", patches.len(), patches.join(" "));
+    Ok(())
+}
+
+fn proposal(ws: &mut KetWorkspaceServer, action: Proposal) -> Result<Option<Value>, String> {
+    match action {
+        Proposal::List => {
+            if ws.tracks.proposals.is_empty() {
+                println!("No active proposals.");
+            } else {
+                list_proposals(ws);
+            }
+            Ok(None)
+        }
+        Proposal::Create {
+            slug,
+            base,
+            patches,
+        } => {
+            if ws.tracks.proposals.contains_key(&slug) {
+                return Err(format!("Proposal {slug} already exists"));
+            }
+            for id in &patches {
+                if !ws.log.entries.iter().any(|e| e.patch.id == *id)
+                    || ws.excised_patch_ids.contains(id)
+                {
+                    return Err(format!("Unknown or excised patch {id}"));
+                }
+            }
+            let base_track = base.unwrap_or_else(|| ws.default_proposal_base());
+            let key = signer(ws)?;
+            call_signed_tool(
+                ws,
+                "ket_proposal_create",
+                json!({
+                    "slug": slug, "actorId": key.actor_id, "baseTrack": base_track, "patchIds": patches,
+                }),
+                &key,
+                None,
+            )
+            .map(Some)
+        }
+        Proposal::Combine {
+            slug,
+            base,
+            sources,
+        } => {
+            let key = signer(ws)?;
+            call_signed_tool(
+                ws,
+                "ket_proposal_combine",
+                json!({
+                    "slug": slug,
+                    "actorId": key.actor_id,
+                    "baseTrack": base,
+                    "sourceSlugs": sources,
+                }),
+                &key,
+                None,
+            )
+            .map(Some)
+        }
+        Proposal::Approve {
+            slug,
+            target_track,
+            key_file,
+            cert_file,
+        } => {
+            let (key, cert) = load_key_and_cert(ws, key_file, cert_file)?;
+            let mut args = json!({
+                "slug": slug,
+                "approverId": key.actor_id,
+            });
+            if let Some(track) = target_track {
+                args["targetTrack"] = json!(track);
+            }
+            call_signed_tool(ws, "ket_proposal_approve", args, &key, cert.as_ref()).map(Some)
+        }
+    }
+}
+
+pub(super) fn run(ws: &mut KetWorkspaceServer, action: Action) -> Result<(), String> {
+    let result = match action {
+        Action::List { json: as_json } => {
+            if as_json {
+                let res = ws.call_tool("ket_tracks", &json!({}))?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+                );
+            } else {
+                list(ws);
+            }
+            return Ok(());
+        }
+        Action::Show { name, json: as_json } => {
+            show(ws, &name, as_json)?;
+            return Ok(());
+        }
+        Action::Create(args) => {
+            let CreateArgs {
+                name,
+                from_track,
+                integrate_from,
+                require_approval,
+                min_verification_tier,
+                secret_scope,
+                protected,
+                init_secret_scope,
+                key_file,
+                cert_file,
+            } = *args;
+            let (key, cert) = load_key_and_cert(ws, key_file, cert_file)?;
+            let mut payload = json!({
+                "name": name,
+                "actorId": key.actor_id,
+                "integrateFrom": integrate_from,
+                "requireApproval": require_approval,
+                "protected": protected,
+                "initSecretScope": init_secret_scope,
+            });
+            if let Some(src) = from_track {
+                payload["fromTrack"] = json!(src);
+            }
+            if let Some(tier_raw) = min_verification_tier {
+                let tier = VerificationTier::parse(&tier_raw)?;
+                payload["minVerificationTier"] = json!(tier.as_str());
+            }
+            if let Some(scope_raw) = secret_scope {
+                payload["secretScope"] = secret_scope_to_json(&scope_raw)?;
+            }
+            call_signed_tool(ws, "ket_track_create", payload, &key, cert.as_ref())?
+        }
+        Action::Update(args) => {
+            let UpdateArgs {
+                name,
+                require_approval,
+                integrate_from,
+                min_verification_tier,
+                secret_scope,
+                protected,
+                key_file,
+                cert_file,
+            } = *args;
+            let (key, cert) = load_key_and_cert(ws, key_file, cert_file)?;
+            let mut payload = json!({
+                "name": name,
+                "actorId": key.actor_id,
+            });
+            if let Some(req) = require_approval {
+                payload["requireApproval"] = json!(req);
+            }
+            if let Some(raw_upstreams) = integrate_from {
+                let list: Vec<String> = raw_upstreams
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect();
+                payload["integrateFrom"] = json!(list);
+            }
+            if let Some(tier_raw) = min_verification_tier {
+                let tier = VerificationTier::parse(&tier_raw)?;
+                payload["minVerificationTier"] = json!(tier.as_str());
+            }
+            if let Some(scope_raw) = secret_scope {
+                payload["secretScope"] = secret_scope_to_json(&scope_raw)?;
+            }
+            if let Some(prot) = protected {
+                payload["protected"] = json!(prot);
+            }
+            call_signed_tool(ws, "ket_track_update", payload, &key, cert.as_ref())?
+        }
+        Action::SetDefault(args) => {
+            let SetDefaultArgs {
+                name,
+                proposal_base,
+                key_file,
+                cert_file,
+            } = *args;
+            let (key, cert) = load_key_and_cert(ws, key_file, cert_file)?;
+            let mut payload = json!({
+                "actorId": key.actor_id,
+                "defaultLanding": name,
+            });
+            if let Some(base) = proposal_base {
+                payload["defaultProposalBase"] = json!(base);
+            }
+            call_signed_tool(ws, "ket_track_set_default", payload, &key, cert.as_ref())?
+        }
+        Action::Delete {
+            name,
+            key_file,
+            cert_file,
+        } => {
+            let (key, cert) = load_key_and_cert(ws, key_file, cert_file)?;
+            call_signed_tool(
+                ws,
+                "ket_track_delete",
+                json!({
+                    "name": name,
+                    "actorId": key.actor_id,
+                }),
+                &key,
+                cert.as_ref(),
+            )?
+        }
+        Action::SetApproval {
+            track,
+            require_approval,
+            key_file,
+            cert_file,
+        } => {
+            let (key, cert) = load_key_and_cert(ws, key_file, cert_file)?;
+            call_signed_tool(
+                ws,
+                "ket_track_update",
+                json!({
+                    "name": track,
+                    "actorId": key.actor_id,
+                    "requireApproval": require_approval,
+                }),
+                &key,
+                cert.as_ref(),
+            )?
+        }
+        Action::Proposal { action } => match proposal(ws, *action)? {
+            Some(v) => v,
+            None => return Ok(()),
+        },
+        Action::Integrate(args) => {
+            let Integrate {
+                from,
+                to,
+                key_file,
+                cert_file,
+            } = *args;
+            let (key, cert) = load_key_and_cert(ws, key_file, cert_file)?;
+            call_signed_tool(
+                ws,
+                "ket_integrate",
+                json!({
+                    "fromTrack": from,
+                    "toTrack": to,
+                    "proposalSlug": from.strip_prefix("proposal:"),
+                    "integratedBy": key.actor_id,
+                }),
+                &key,
+                cert.as_ref(),
+            )?
+        }
+    };
+    if result["ok"] != true {
+        return Err(result["reason"]
+            .as_str()
+            .unwrap_or("Track update rejected")
+            .into());
+    }
+    list(ws);
+    Ok(())
+}
+
+pub(super) fn excise(
+    ws: &mut KetWorkspaceServer,
+    actor: &str,
+    key_file: Option<PathBuf>,
+    cert_file: Option<PathBuf>,
+) -> Result<(), String> {
+    if !ws.log.entries.iter().any(|e| e.patch.author == actor)
+        && !ws.repo.pending_patches.iter().any(|p| p.author == actor)
+    {
+        return Err(format!("No patches by {actor}"));
+    }
+    let (key, cert) = load_key_and_cert(ws, key_file, cert_file)?;
+    let result = call_signed_tool(
+        ws,
+        "ket_excise_actor",
+        json!({
+            "actorId": actor,
+            "requesterId": key.actor_id,
+        }),
+        &key,
+        cert.as_ref(),
+    )?;
+    if result["ok"] != true {
+        return Err(result["reason"]
+            .as_str()
+            .unwrap_or("Actor excision rejected")
+            .into());
+    }
+    println!(
+        "Excised {actor} -> {} ({} total excised patches). Run 'ket sync' to update files.",
+        ws.repo.frontier_id(),
+        result["excisedCount"]
+    );
+    Ok(())
+}

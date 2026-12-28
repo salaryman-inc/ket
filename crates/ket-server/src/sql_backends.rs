@@ -651,12 +651,12 @@ pub fn migrate_json_dir_to_metadata_store(
 mod tests {
     use super::*;
     use crate::storage::{AuditIndexEntry, OrgRecord, RepoRecord, SyncCommit, TenantTokenRecord};
-    use ket_core::{EnvironmentManager, SemanticGraph};
+    use ket_core::{SemanticGraph, TrackManager};
     use ket_crypto::{CapabilityPolicy, OrgCapabilityPolicy, RepoCapabilityOverride};
     use tempfile::tempdir;
 
     fn sample_repo(org: &str, repo: &str) -> RepoRecord {
-        let env_state = EnvironmentManager::new(SemanticGraph::default()).export_persisted_state();
+        let track_state = TrackManager::new(SemanticGraph::default()).export_persisted_state();
         serde_json::from_value(serde_json::json!({
             "org": org,
             "repo": repo,
@@ -664,7 +664,7 @@ mod tests {
             "repoOverride": RepoCapabilityOverride::default(),
             "latestFrontier": "F0",
             "auditEntryCount": 0,
-            "envState": env_state,
+            "trackState": track_state,
             "createdAt": 1_700_000_000u64,
         }))
         .unwrap()

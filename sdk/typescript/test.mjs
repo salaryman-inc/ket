@@ -200,7 +200,7 @@ test("Web Review UI app.js reconnects with bounded backoff on clean SSE EOF and 
             superpositions: [],
             causalConflicts: [],
             auditLog: { integrity: { ok: true, checkedEntries: 0 }, entries: [] },
-            envs: { environments: [], proposals: [] },
+            tracks: { tracks: [], proposals: [] },
             narrative: { entries: [], goals: {} },
             actors: [],
           }),

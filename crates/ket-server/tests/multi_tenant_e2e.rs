@@ -407,7 +407,7 @@ fn multi_tenant_push_pull_convergence_and_strict_repo_isolation() {
         .send_json(CreateProposalRequest {
             slug: "promo-59".to_string(),
             author: "dev-a".to_string(),
-            base_env: Some("prod".to_string()),
+            base_track: Some("prod".to_string()),
             patch_ids: vec![patch_id],
         })
         .unwrap();
@@ -438,7 +438,7 @@ fn multi_tenant_push_pull_convergence_and_strict_repo_isolation() {
         .send_json(ApproveProposalRequest {
             approver_id: "dev-a".to_string(),
             approver_signature: self_sig,
-            target_env: Some("prod".to_string()),
+            target_track: Some("prod".to_string()),
             nonce: "nonce-self-59".to_string(),
             timestamp: apr_ts,
             approver_cert: None,
@@ -469,7 +469,7 @@ fn multi_tenant_push_pull_convergence_and_strict_repo_isolation() {
         .send_json(ApproveProposalRequest {
             approver_id: "reviewer-bot".to_string(),
             approver_signature: rev_sig,
-            target_env: Some("prod".to_string()),
+            target_track: Some("prod".to_string()),
             nonce: "nonce-rev-59".to_string(),
             timestamp: apr_ts,
             approver_cert: None,
@@ -659,7 +659,7 @@ fn oidc_workload_identity_ca_minting_offline_verification_subdelegation_and_crl_
             allowed_nodes: vec!["*".to_string()],
             requested_scope: CertScope {
                 allowed_modules: vec!["*".to_string()],
-                allowed_envs: vec!["dev".to_string()],
+                allowed_tracks: vec!["dev".to_string()],
                 can_sync_remote: true,
                 can_issue_certs: true,
                 ..CertScope::default()
@@ -840,7 +840,7 @@ fn oidc_workload_identity_ca_minting_offline_verification_subdelegation_and_crl_
         allowed_nodes: vec!["fn_lib_price".to_string()],
         scope: Some(CertScope {
             allowed_modules: vec!["lib".to_string()],
-            allowed_envs: vec!["dev".to_string()],
+            allowed_tracks: vec!["dev".to_string()],
             can_sync_remote: true,
             allowed_repos: vec!["acme/payments".to_string()],
             ..CertScope::default()
@@ -881,7 +881,7 @@ fn oidc_workload_identity_ca_minting_offline_verification_subdelegation_and_crl_
             allowed_nodes: vec!["fn_lib_price".to_string()],
             scope: Some(CertScope {
                 allowed_modules: vec!["lib".to_string()],
-                allowed_envs: vec!["dev".to_string()],
+                allowed_tracks: vec!["dev".to_string()],
                 allowed_repos: vec!["acme/payments".to_string(), "acme/billing".to_string()],
                 ..CertScope::default()
             }),
@@ -945,7 +945,7 @@ fn oidc_workload_identity_ca_minting_offline_verification_subdelegation_and_crl_
             allowed_nodes: vec!["*".to_string()],
             scope: Some(CertScope {
                 allowed_modules: vec!["*".to_string()],
-                allowed_envs: vec!["dev".to_string()],
+                allowed_tracks: vec!["dev".to_string()],
                 allow_network_effects: true,
                 allowed_repos: vec!["acme/payments".to_string()],
                 ..CertScope::default()
@@ -1062,7 +1062,7 @@ fn org_capability_policy_inheritance_rejects_escalation_and_allows_attenuation()
         can_approve_effects: true,
         can_approve_protected_witnesses: false,
         can_approve_proposals: true,
-        can_approve_envs: vec!["staging".to_string(), "prod".to_string()],
+        can_approve_tracks: vec!["staging".to_string(), "prod".to_string()],
         can_issue_certs: true,
         can_land_lens: true,
         can_sync_remote: true,
@@ -1101,7 +1101,7 @@ fn org_capability_policy_inheritance_rejects_escalation_and_allows_attenuation()
             ..RepoCapabilityOverride::default()
         },
         RepoCapabilityOverride {
-            can_approve_envs: Some(vec!["*".to_string()]),
+            can_approve_tracks: Some(vec!["*".to_string()]),
             ..RepoCapabilityOverride::default()
         },
         RepoCapabilityOverride {
@@ -1123,7 +1123,7 @@ fn org_capability_policy_inheritance_rejects_escalation_and_allows_attenuation()
 
     let valid_attenuation = RepoCapabilityOverride {
         allowed_nodes: Some(vec!["fn_pricing_tax".to_string()]),
-        can_approve_envs: Some(vec!["staging".to_string()]),
+        can_approve_tracks: Some(vec!["staging".to_string()]),
         extra_protected_witnesses: vec!["w_payments_guard".to_string()],
         ..RepoCapabilityOverride::default()
     };
@@ -1139,7 +1139,7 @@ fn org_capability_policy_inheritance_rejects_escalation_and_allows_attenuation()
         .unwrap();
     assert!(req_approval);
     assert_eq!(merged.allowed_nodes, vec!["fn_pricing_tax".to_string()]);
-    assert_eq!(merged.can_approve_envs, vec!["staging".to_string()]);
+    assert_eq!(merged.can_approve_tracks, vec!["staging".to_string()]);
     assert!(merged
         .protected_witnesses
         .contains(&"w_org_invariant".to_string()));
@@ -1910,7 +1910,7 @@ fn oidc_hardening_rejects_malformed_repo_unpinned_ids_can_issue_certs_escalation
                 },
                 require_approval: true,
                 allowed_repos: vec!["acme/payments".to_string()],
-                allowed_envs: vec!["dev".to_string()],
+                allowed_tracks: vec!["dev".to_string()],
                 allowed_modules: vec!["pricing".to_string()],
                 allowed_read_modules: vec![],
                 allowed_secret_scopes: vec![],
@@ -1921,7 +1921,7 @@ fn oidc_hardening_rejects_malformed_repo_unpinned_ids_can_issue_certs_escalation
                 policy_ceiling: CapabilityPolicy::operator_full(),
                 require_approval: false,
                 allowed_repos: vec!["acme/*".to_string()],
-                allowed_envs: vec!["*".to_string()],
+                allowed_tracks: vec!["*".to_string()],
                 allowed_modules: vec!["*".to_string()],
                 allowed_read_modules: vec![],
                 allowed_secret_scopes: vec![],
@@ -1942,7 +1942,7 @@ fn oidc_hardening_rejects_malformed_repo_unpinned_ids_can_issue_certs_escalation
     let agent = http_agent();
 
     let mut org_policy = OrgCapabilityPolicy::new("acme", restricted_ceiling);
-    org_policy.allowed_envs = vec!["dev".to_string(), "staging".to_string()];
+    org_policy.allowed_tracks = vec!["dev".to_string(), "staging".to_string()];
     org_policy.allowed_modules = vec!["pricing".to_string(), "tax".to_string()];
     server
         .manager
@@ -1982,7 +1982,7 @@ fn oidc_hardening_rejects_malformed_repo_unpinned_ids_can_issue_certs_escalation
             ttl_secs: 300,
             allowed_nodes: vec!["*".to_string()],
             requested_scope: CertScope {
-                allowed_envs: vec!["dev".to_string()],
+                allowed_tracks: vec!["dev".to_string()],
                 allowed_modules: vec!["pricing".to_string()],
                 can_sync_remote: true,
                 ..CertScope::default()
@@ -2016,7 +2016,7 @@ fn oidc_hardening_rejects_malformed_repo_unpinned_ids_can_issue_certs_escalation
             ttl_secs: 300,
             allowed_nodes: vec!["*".to_string()],
             requested_scope: CertScope {
-                allowed_envs: vec!["dev".to_string()],
+                allowed_tracks: vec!["dev".to_string()],
                 allowed_modules: vec!["pricing".to_string()],
                 can_sync_remote: true,
                 ..CertScope::default()
@@ -2048,7 +2048,7 @@ fn oidc_hardening_rejects_malformed_repo_unpinned_ids_can_issue_certs_escalation
             ttl_secs: 300,
             allowed_nodes: vec!["*".to_string()],
             requested_scope: CertScope {
-                allowed_envs: vec!["dev".to_string()],
+                allowed_tracks: vec!["dev".to_string()],
                 allowed_modules: vec!["pricing".to_string()],
                 can_sync_remote: true,
                 ..CertScope::default()
@@ -2085,7 +2085,7 @@ fn oidc_hardening_rejects_malformed_repo_unpinned_ids_can_issue_certs_escalation
             ttl_secs: 300,
             allowed_nodes: vec!["*".to_string()],
             requested_scope: CertScope {
-                allowed_envs: vec!["dev".to_string()],
+                allowed_tracks: vec!["dev".to_string()],
                 allowed_modules: vec!["pricing".to_string()],
                 can_sync_remote: true,
                 can_issue_certs: true,
@@ -2110,7 +2110,7 @@ fn oidc_hardening_rejects_malformed_repo_unpinned_ids_can_issue_certs_escalation
             ttl_secs: 300,
             allowed_nodes: vec!["*".to_string()],
             requested_scope: CertScope {
-                allowed_envs: vec!["prod".to_string()],
+                allowed_tracks: vec!["prod".to_string()],
                 allowed_modules: vec!["pricing".to_string()],
                 can_sync_remote: true,
                 ..CertScope::default()
@@ -2134,7 +2134,7 @@ fn oidc_hardening_rejects_malformed_repo_unpinned_ids_can_issue_certs_escalation
             ttl_secs: 300,
             allowed_nodes: vec!["*".to_string()],
             requested_scope: CertScope {
-                allowed_envs: vec!["dev".to_string()],
+                allowed_tracks: vec!["dev".to_string()],
                 allowed_modules: vec!["secrets".to_string()],
                 can_sync_remote: true,
                 ..CertScope::default()
@@ -2169,7 +2169,7 @@ fn oidc_hardening_rejects_malformed_repo_unpinned_ids_can_issue_certs_escalation
             ttl_secs: 300,
             allowed_nodes: vec!["*".to_string()],
             requested_scope: CertScope {
-                allowed_envs: vec!["dev".to_string()],
+                allowed_tracks: vec!["dev".to_string()],
                 allowed_modules: vec!["pricing".to_string()],
                 require_approval: false,
                 can_sync_remote: true,
@@ -2194,7 +2194,7 @@ fn oidc_hardening_rejects_malformed_repo_unpinned_ids_can_issue_certs_escalation
             ttl_secs: 300,
             allowed_nodes: vec!["*".to_string()],
             requested_scope: CertScope {
-                allowed_envs: vec!["dev".to_string()],
+                allowed_tracks: vec!["dev".to_string()],
                 allowed_modules: vec!["pricing".to_string()],
                 require_approval: true,
                 allow_network_effects: true,
@@ -2220,7 +2220,7 @@ fn oidc_hardening_rejects_malformed_repo_unpinned_ids_can_issue_certs_escalation
             ttl_secs: 300,
             allowed_nodes: vec!["*".to_string()],
             requested_scope: CertScope {
-                allowed_envs: vec!["dev".to_string()],
+                allowed_tracks: vec!["dev".to_string()],
                 allowed_modules: vec!["pricing".to_string()],
                 require_approval: true,
                 can_sync_remote: true,
@@ -2245,7 +2245,7 @@ fn oidc_hardening_rejects_malformed_repo_unpinned_ids_can_issue_certs_escalation
             ttl_secs: 300,
             allowed_nodes: vec!["*".to_string()],
             requested_scope: CertScope {
-                allowed_envs: vec!["dev".to_string()],
+                allowed_tracks: vec!["dev".to_string()],
                 allowed_modules: vec!["pricing".to_string()],
                 require_approval: true,
                 can_sync_remote: true,
@@ -2949,7 +2949,7 @@ fn hosted_proposal_approval_enforces_author_derivation_slug_uniqueness_env_scope
     let agent = http_agent();
 
     let mut org_policy = OrgCapabilityPolicy::new("acme", CapabilityPolicy::operator_full());
-    org_policy.allowed_envs = vec!["dev".to_string(), "staging".to_string(), "prod".to_string()];
+    org_policy.allowed_tracks = vec!["dev".to_string(), "staging".to_string(), "prod".to_string()];
     let org_resp = agent
         .post(&format!("{}/v1/orgs", server.addr))
         .header("Authorization", &format!("Bearer {admin}"))
@@ -3026,7 +3026,7 @@ fn hosted_proposal_approval_enforces_author_derivation_slug_uniqueness_env_scope
         .send_json(CreateProposalRequest {
             slug: "hosted-119".to_string(),
             author: "spoofed-non-author".to_string(),
-            base_env: Some("prod".to_string()),
+            base_track: Some("prod".to_string()),
             patch_ids: vec![patch_id.clone()],
         })
         .unwrap();
@@ -3041,7 +3041,7 @@ fn hosted_proposal_approval_enforces_author_derivation_slug_uniqueness_env_scope
         .send_json(CreateProposalRequest {
             slug: "hosted-119".to_string(),
             author: "spoofed-2".to_string(),
-            base_env: Some("prod".to_string()),
+            base_track: Some("prod".to_string()),
             patch_ids: vec![patch_id],
         })
         .unwrap();
@@ -3076,7 +3076,7 @@ fn hosted_proposal_approval_enforces_author_derivation_slug_uniqueness_env_scope
         .send_json(ApproveProposalRequest {
             approver_id: "dev-a".to_string(),
             approver_signature: self_sig,
-            target_env: Some("prod".to_string()),
+            target_track: Some("prod".to_string()),
             nonce: "nonce-self".to_string(),
             timestamp: now,
             approver_cert: None,
@@ -3099,7 +3099,7 @@ fn hosted_proposal_approval_enforces_author_derivation_slug_uniqueness_env_scope
         default_org: "acme".to_string(),
         default_policy_ceiling: CapabilityPolicy {
             can_approve_proposals: true,
-            can_approve_envs: vec!["staging".to_string()],
+            can_approve_tracks: vec!["staging".to_string()],
             ..CapabilityPolicy::default()
         },
         default_require_approval: false,
@@ -3133,9 +3133,9 @@ fn hosted_proposal_approval_enforces_author_derivation_slug_uniqueness_env_scope
             allowed_nodes: vec!["*".to_string()],
             requested_scope: CertScope {
                 allowed_modules: vec!["*".to_string()],
-                allowed_envs: vec!["staging".to_string()],
+                allowed_tracks: vec!["staging".to_string()],
                 can_approve_proposals: true,
-                can_approve_envs: vec!["staging".to_string()],
+                can_approve_tracks: vec!["staging".to_string()],
                 ..CertScope::default()
             },
             actor_id_hint: None,
@@ -3167,7 +3167,7 @@ fn hosted_proposal_approval_enforces_author_derivation_slug_uniqueness_env_scope
         .send_json(ApproveProposalRequest {
             approver_id: cert_actor,
             approver_signature: staging_cert_sig,
-            target_env: None,
+            target_track: None,
             nonce: "nonce-cert-env".to_string(),
             timestamp: now,
             approver_cert: Some(issued_staging_cert.cert),
@@ -3216,7 +3216,7 @@ fn hosted_proposal_approval_enforces_author_derivation_slug_uniqueness_env_scope
         .send_json(ApproveProposalRequest {
             approver_id: "revoked-reviewer".to_string(),
             approver_signature: revoked_sig,
-            target_env: Some("prod".to_string()),
+            target_track: Some("prod".to_string()),
             nonce: "nonce-revoked-nocert".to_string(),
             timestamp: now,
             approver_cert: None,
@@ -3235,7 +3235,7 @@ fn hosted_proposal_approval_enforces_author_derivation_slug_uniqueness_env_scope
             "acme",
             "payments",
             RepoCapabilityOverride {
-                can_approve_envs: Some(vec!["staging".to_string()]),
+                can_approve_tracks: Some(vec!["staging".to_string()]),
                 ..RepoCapabilityOverride::default()
             },
         )
@@ -3262,7 +3262,7 @@ fn hosted_proposal_approval_enforces_author_derivation_slug_uniqueness_env_scope
         .send_json(ApproveProposalRequest {
             approver_id: "reviewer-no-cert".to_string(),
             approver_signature: rev_sig_blocked,
-            target_env: Some("prod".to_string()),
+            target_track: Some("prod".to_string()),
             nonce: "nonce-cap-blocked".to_string(),
             timestamp: now,
             approver_cert: None,
@@ -3298,7 +3298,7 @@ fn hosted_proposal_approval_enforces_author_derivation_slug_uniqueness_env_scope
     let ok_req = ApproveProposalRequest {
         approver_id: "reviewer-no-cert".to_string(),
         approver_signature: valid_sig,
-        target_env: Some("prod".to_string()),
+        target_track: Some("prod".to_string()),
         nonce: "nonce-ok-119".to_string(),
         timestamp: now,
         approver_cert: None,

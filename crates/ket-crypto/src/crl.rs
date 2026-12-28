@@ -241,7 +241,7 @@ fn policy_from_cert(cert: &ShortLivedCert) -> CapabilityPolicy {
         policy.can_approve_effects = scope.can_approve_effects;
         policy.can_approve_protected_witnesses = scope.can_approve_protected_witnesses;
         policy.can_approve_proposals = scope.can_approve_proposals;
-        policy.can_approve_envs.clone_from(&scope.can_approve_envs);
+        policy.can_approve_tracks.clone_from(&scope.can_approve_tracks);
         policy.can_issue_certs = scope.can_issue_certs;
         policy.can_land_lens = scope.can_land_lens;
         policy.can_sync_remote = scope.can_sync_remote;

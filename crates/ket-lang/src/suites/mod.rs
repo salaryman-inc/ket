@@ -67,11 +67,11 @@ impl TestPolicy {
                 .any(|probe| probe.run_as_background_probe)
     }
 
-    /// Returns `true` if any behavioral probe is required synchronously when promoting into `env`.
-    pub fn has_promotion_probes(&self, env: &str) -> bool {
+    /// Returns `true` if any behavioral probe is required synchronously when integrating into `track`.
+    pub fn has_integration_probes(&self, track: &str) -> bool {
         self.behavioral_probes
             .iter()
-            .any(|probe| probe.requires_on_promote(env))
+            .any(|probe| probe.requires_on_integrate(track))
     }
 
     /// Collect all configured model-checking and property-based spec file patterns.
@@ -1108,18 +1108,18 @@ impl TestPolicy {
         Ok(None)
     }
 
-    /// Synchronously execute behavioral probes configured with `requireOnPromoteEnvs` matching
-    /// `target_env`, appending structured [`WitnessResult`] entries (with counterexamples) to `result`.
-    pub fn verify_promotion_probes_cached_with_sandbox(
+    /// Synchronously execute behavioral probes configured with `requireOnIntegrateTracks` matching
+    /// `target_track`, appending structured [`WitnessResult`] entries (with counterexamples) to `result`.
+    pub fn verify_integration_probes_cached_with_sandbox(
         &self,
         registry: &LanguageRegistry,
         graph: &SemanticGraph,
-        target_env: &str,
+        target_track: &str,
         cache: Option<&VerificationCache>,
         policy: &SandboxPolicy,
         result: &mut VerificationResult,
     ) -> Result<(), String> {
-        if !self.has_promotion_probes(target_env) {
+        if !self.has_integration_probes(target_track) {
             return Ok(());
         }
         self.require_trust()?;
@@ -1130,7 +1130,7 @@ impl TestPolicy {
         for probe in self
             .behavioral_probes
             .iter()
-            .filter(|p| p.requires_on_promote(target_env))
+            .filter(|p| p.requires_on_integrate(target_track))
         {
             let (check, cache_hit) = execute_behavioral_probe(
                 &workspace.root,

@@ -495,7 +495,7 @@ fn native_pull_rejects_untrusted_actors_policy_escalation_cosigner_revocation_an
             vec!["*".to_string()],
             ket_crypto::CertScope {
                 allowed_modules: vec!["lib".to_string()],
-                allowed_envs: vec!["dev".to_string()],
+                allowed_tracks: vec!["dev".to_string()],
                 allow_network_effects: false,
                 can_sync_remote: true,
                 ..ket_crypto::CertScope::default()

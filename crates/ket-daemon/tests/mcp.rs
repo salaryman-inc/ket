@@ -296,7 +296,7 @@ fn http_mcp_tools_list_schemas_and_builtin_prompts() {
                 "baseFrontier",
                 "parents",
                 "solveMode",
-                "targetEnv",
+                "targetTrack",
                 "witnesses",
                 "removedWitnesses",
                 "cert",
@@ -367,9 +367,9 @@ fn http_mcp_tools_list_schemas_and_builtin_prompts() {
             assert!(prop_create["inputSchema"]["properties"]
                 .as_object()
                 .unwrap()
-                .contains_key("baseEnv"));
-            let promote = tools.iter().find(|t| t["name"] == "ket_promote").unwrap();
-            assert!(promote["inputSchema"]["properties"]
+                .contains_key("baseTrack"));
+            let integrate = tools.iter().find(|t| t["name"] == "ket_integrate").unwrap();
+            assert!(integrate["inputSchema"]["properties"]
                 .as_object()
                 .unwrap()
                 .contains_key("proposalSlug"));

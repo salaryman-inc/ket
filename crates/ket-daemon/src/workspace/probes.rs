@@ -175,7 +175,7 @@ impl KetWorkspaceServer {
         if !self.migrations.nodes.is_empty() {
             self.migrations.sync_with_graph(&self.repo.graph);
         }
-        self.envs.excise_patches(&self.excised_patch_ids);
+        self.tracks.excise_patches(&self.excised_patch_ids);
         Ok(())
     }
 }

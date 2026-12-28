@@ -707,7 +707,7 @@ pub fn verify_non_widened_scope(
             let baseline = CertScope {
                 allowed_modules: vec!["*".into()],
                 allowed_read_modules: vec!["*".into()],
-                allowed_envs: vec!["*".into()],
+                allowed_tracks: vec!["*".into()],
                 ..CertScope::default()
             };
             verify_scope_attenuation(&baseline, next)
@@ -720,7 +720,7 @@ fn verify_scope_attenuation(prev: &CertScope, next: &CertScope) -> Result<(), St
         allowed_modules,
         allowed_read_modules,
         allowed_secret_scopes,
-        allowed_envs,
+        allowed_tracks,
         allow_network_effects,
         allow_db_effects,
         require_approval,
@@ -728,7 +728,7 @@ fn verify_scope_attenuation(prev: &CertScope, next: &CertScope) -> Result<(), St
         can_approve_effects,
         can_approve_protected_witnesses,
         can_approve_proposals,
-        can_approve_envs,
+        can_approve_tracks,
         can_issue_certs,
         can_land_lens,
         can_sync_remote,
@@ -747,8 +747,8 @@ fn verify_scope_attenuation(prev: &CertScope, next: &CertScope) -> Result<(), St
     if !patterns_attenuate(&prev.allowed_secret_scopes, allowed_secret_scopes) {
         return Err("Renewed certificate allowedSecretScopes widens previous scope".into());
     }
-    if !patterns_attenuate(&prev.allowed_envs, allowed_envs) {
-        return Err("Renewed certificate allowedEnvs widens previous scope".into());
+    if !patterns_attenuate(&prev.allowed_tracks, allowed_tracks) {
+        return Err("Renewed certificate allowedTracks widens previous scope".into());
     }
     if *allow_network_effects && !prev.allow_network_effects {
         return Err("Renewed certificate widens allowNetworkEffects".into());
@@ -771,8 +771,8 @@ fn verify_scope_attenuation(prev: &CertScope, next: &CertScope) -> Result<(), St
     if *can_approve_proposals && !prev.can_approve_proposals {
         return Err("Renewed certificate widens canApproveProposals".into());
     }
-    if !patterns_attenuate(&prev.can_approve_envs, can_approve_envs) {
-        return Err("Renewed certificate canApproveEnvs widens previous scope".into());
+    if !patterns_attenuate(&prev.can_approve_tracks, can_approve_tracks) {
+        return Err("Renewed certificate canApproveTracks widens previous scope".into());
     }
     if *can_issue_certs && !prev.can_issue_certs {
         return Err("Renewed certificate widens canIssueCerts".into());
@@ -1790,7 +1790,7 @@ mod tests {
         let now = unix_now_secs();
         let base_scope = CertScope {
             allowed_modules: vec!["m".into()],
-            allowed_envs: vec!["dev".into()],
+            allowed_tracks: vec!["dev".into()],
             allowed_repos: vec!["acme/app".into()],
             ..CertScope::default()
         };
@@ -2091,7 +2091,7 @@ mod tests {
         let now = unix_now_secs();
         let scope = CertScope {
             allowed_modules: vec!["m".into()],
-            allowed_envs: vec!["dev".into()],
+            allowed_tracks: vec!["dev".into()],
             ..CertScope::default()
         };
         let initial = scoped_cert(
@@ -2155,7 +2155,7 @@ mod tests {
         let now = unix_now_secs();
         let scope = CertScope {
             allowed_modules: vec!["m".into()],
-            allowed_envs: vec!["dev".into()],
+            allowed_tracks: vec!["dev".into()],
             ..CertScope::default()
         };
         let initial = scoped_cert(

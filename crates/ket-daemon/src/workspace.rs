@@ -51,13 +51,14 @@ use ket_core::{
     apply_patch_set, format_info_flow_violations, hash_body, hash_contract,
     proposal_patch_ids_digest, validate_patch_info_flow, ActorType, Assumption,
     BilingualMigrationTracker, BilingualNode, CausalPatch, CounterexampleTrace, DataWitness,
-    EdgeKind, EnvironmentManager, EnvironmentState, FinalityController, FrontierId,
-    GitExportPolicy, GraphOp, InfoFlowContext, KetRepo, LandingAuthorization, LivePairState,
-    MetricsTracker, MigrationStatus, NarrativeEntry, NarrativeLedger, NodeId, NodeKind, PatchId,
-    PersistedEnvState, Principal, Proposal, ProposalApprovalRecord, ProposalEvent,
-    RedactionRegistry, SemanticGraph, SolveReport, VerificationResult, VerificationTimings,
-    Witness,
+    EdgeKind, FinalityController, FrontierId, GitExportPolicy, GraphOp, InfoFlowContext, KetRepo,
+    LandingAuthorization, LivePairState, MetricsTracker, MigrationStatus, NarrativeEntry,
+    NarrativeLedger, NodeId, NodeKind, PatchId, PersistedTrackState, Principal, Proposal,
+    ProposalApprovalRecord, ProposalEvent, RedactionRegistry, SecretScopeConfig, SemanticGraph,
+    SolveReport, TrackDefinition, TrackManager, TrackState, TrackUpdate, VerificationResult,
+    VerificationTier, VerificationTimings, Witness,
 };
+pub use ket_core::TracksConfig;
 use ket_crypto::persistence::{read_json_lines_with_bytes, WorkspaceLock};
 use ket_crypto::schema;
 use ket_crypto::{
@@ -126,11 +127,16 @@ impl McpProfile {
                     | "ket_resolve_superposition"
                     | "ket_withdraw"
                     | "ket_story"
-                    | "ket_envs"
+                    | "ket_tracks"
+                    | "ket_track_show"
+                    | "ket_track_create"
+                    | "ket_track_update"
+                    | "ket_track_set_default"
+                    | "ket_track_delete"
                     | "ket_proposal_create"
                     | "ket_proposal_combine"
                     | "ket_proposal_approve"
-                    | "ket_promote"
+                    | "ket_integrate"
                     | "ket_excise_actor"
                     | "ket_metrics"
                     | "ket_migration_register"
@@ -244,13 +250,6 @@ fn is_default_git_export_policy(policy: &GitExportPolicy) -> bool {
     *policy == GitExportPolicy::default()
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct EnvironmentsConfig {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_proposal_base: Option<String>,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistedKetConfig {
@@ -263,7 +262,7 @@ pub struct PersistedKetConfig {
     #[serde(default)]
     pub webhook_urls: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub environments: Option<EnvironmentsConfig>,
+    pub tracks: Option<TracksConfig>,
     #[serde(default)]
     pub tests: TestPolicy,
     #[serde(default)]
@@ -298,7 +297,7 @@ impl PersistedKetConfig {
 }
 
 pub(crate) struct WorkspaceState {
-    pub(crate) env: PersistedEnvState,
+    pub(crate) track: PersistedTrackState,
     pub(crate) patch_counter: usize,
     pub(crate) log_entry_count: usize,
     pub(crate) log_tip: Option<String>,
@@ -325,11 +324,15 @@ struct WorkspaceStateWire {
         deserialize_with = "ket_crypto::schema::check_version"
     )]
     _schema_version: bool,
-    environments: BTreeMap<String, EnvironmentState>,
+    tracks: BTreeMap<String, TrackState>,
     proposals: BTreeMap<String, Proposal>,
     patch_catalog: BTreeMap<PatchId, CausalPatch>,
     #[serde(default)]
     excised_patch_ids: BTreeSet<PatchId>,
+    #[serde(default)]
+    default_landing: Option<String>,
+    #[serde(default)]
+    default_proposal_base: Option<String>,
     #[serde(default)]
     patch_counter: usize,
     #[serde(default)]
@@ -400,10 +403,14 @@ pub struct ConsumedActionNonce {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct WorkspaceStateRef<'a> {
-    environments: &'a BTreeMap<String, EnvironmentState>,
+    tracks: &'a BTreeMap<String, TrackState>,
     proposals: &'a BTreeMap<String, Proposal>,
     patch_catalog: &'a BTreeMap<PatchId, CausalPatch>,
     excised_patch_ids: &'a BTreeSet<PatchId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default_landing: &'a Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default_proposal_base: &'a Option<String>,
     patch_counter: usize,
     log_entry_count: usize,
     log_tip: &'a Option<String>,
@@ -431,10 +438,12 @@ struct WorkspaceStateRef<'a> {
 impl Serialize for WorkspaceState {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         WorkspaceStateRef {
-            environments: &self.env.environments,
-            proposals: &self.env.proposals,
-            patch_catalog: &self.env.patch_catalog,
-            excised_patch_ids: &self.env.excised_patch_ids,
+            tracks: &self.track.tracks,
+            proposals: &self.track.proposals,
+            patch_catalog: &self.track.patch_catalog,
+            excised_patch_ids: &self.track.excised_patch_ids,
+            default_landing: &self.track.default_landing,
+            default_proposal_base: &self.track.default_proposal_base,
             patch_counter: self.patch_counter,
             log_entry_count: self.log_entry_count,
             log_tip: &self.log_tip,
@@ -459,11 +468,13 @@ impl<'de> Deserialize<'de> for WorkspaceState {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let wire = WorkspaceStateWire::deserialize(deserializer)?;
         Ok(Self {
-            env: PersistedEnvState {
-                environments: wire.environments,
+            track: PersistedTrackState {
+                tracks: wire.tracks,
                 proposals: wire.proposals,
                 patch_catalog: wire.patch_catalog,
                 excised_patch_ids: wire.excised_patch_ids,
+                default_landing: wire.default_landing,
+                default_proposal_base: wire.default_proposal_base,
             },
             patch_counter: wire.patch_counter,
             log_entry_count: wire.log_entry_count,
@@ -1111,7 +1122,7 @@ pub(crate) struct DetachedEditCheckJob {
     candidate_graph: SemanticGraph,
     targeted_witnesses: Vec<Witness>,
     dry_patch: CausalPatch,
-    target_env: Option<String>,
+    target_track: Option<String>,
     op_count: usize,
     bound_symbols: Vec<ket_lang::BoundSymbol>,
     auth_decision: Option<AuthDecision>,
@@ -1125,7 +1136,7 @@ pub(crate) struct DetachedOnDemandCheckJob {
     verifier: DetachedVerifier,
     repo: KetRepo,
     frontier: FrontierId,
-    target_env: Option<String>,
+    target_track: Option<String>,
     tests_only: bool,
     typecheck_only: bool,
     scope: check::OnDemandScope,
@@ -1144,12 +1155,12 @@ impl DetachedCheckJob {
 
 impl DetachedEditCheckJob {
     fn execute(self) -> Value {
-        let verification = self.verifier.as_checks().verify_for_env(
+        let verification = self.verifier.as_checks().verify_for_track(
             &self.repo,
             &self.candidate_graph,
             &self.targeted_witnesses,
             &[self.dry_patch],
-            self.target_env.as_deref(),
+            self.target_track.as_deref(),
         );
         let ok = verification.ok;
         let raw_summary = diagnostics::format_verification_summary(
@@ -1186,7 +1197,7 @@ impl DetachedOnDemandCheckJob {
             self.selection.run_suites,
             self.selection.run_static_witnesses,
             self.tests_only,
-            self.target_env.as_deref(),
+            self.target_track.as_deref(),
         );
         let effective_redaction = check::sanitize_and_filter_on_demand_result(
             &self.repo.graph,
@@ -1333,16 +1344,16 @@ impl Checks<'_> {
         witnesses: &[Witness],
         patches: &[CausalPatch],
     ) -> VerificationResult {
-        self.verify_for_env(repo, graph, witnesses, patches, None)
+        self.verify_for_track(repo, graph, witnesses, patches, None)
     }
 
-    fn verify_for_env(
+    fn verify_for_track(
         &self,
         repo: &KetRepo,
         graph: &SemanticGraph,
         witnesses: &[Witness],
         patches: &[CausalPatch],
-        target_env: Option<&str>,
+        target_track: Option<&str>,
     ) -> VerificationResult {
         let policy = self.sandbox_policy(graph, patches);
         let base = match self.red_base(repo, patches, &policy) {
@@ -1403,7 +1414,7 @@ impl Checks<'_> {
             result.ok = false;
             result.type_errors.push(error);
         }
-        let secret_witnesses = ket_lang::evaluate_secret_and_env_witnesses(graph, target_env);
+        let secret_witnesses = ket_lang::evaluate_secret_and_env_witnesses(graph, target_track);
         for w in secret_witnesses {
             if !w.passed {
                 result.ok = false;
@@ -1443,7 +1454,7 @@ impl Checks<'_> {
         run_suites: bool,
         run_static_witnesses: bool,
         tests_only: bool,
-        target_env: Option<&str>,
+        target_track: Option<&str>,
     ) -> VerificationResult {
         let graph = &repo.graph;
         let policy = self.sandbox_policy(graph, &[]);
@@ -1481,7 +1492,7 @@ impl Checks<'_> {
             }
         }
         if run_static_witnesses {
-            let secret_witnesses = ket_lang::evaluate_secret_and_env_witnesses(graph, target_env);
+            let secret_witnesses = ket_lang::evaluate_secret_and_env_witnesses(graph, target_track);
             for w in secret_witnesses {
                 if !w.passed {
                     result.ok = false;
@@ -1627,7 +1638,7 @@ pub struct KetWorkspaceServer {
     pub registry: Arc<LanguageRegistry>,
     pub genesis_graph: SemanticGraph,
     pub repo: KetRepo,
-    pub envs: EnvironmentManager,
+    pub tracks: TrackManager,
     pub keys: KeyRegistry,
     pub policies: BTreeMap<String, CapabilityPolicy>,
     pub human_actors: BTreeSet<String>,
@@ -1659,7 +1670,7 @@ pub struct KetWorkspaceServer {
     staged_webhook_events: Arc<Mutex<Vec<ProposalEvent>>>,
     webhook_config: WebhookConfig,
     webhook_auto_dispatch: bool,
-    pub environments_config: Option<EnvironmentsConfig>,
+    pub tracks_config: Option<TracksConfig>,
     consumed_action_nonces: Vec<ConsumedActionNonce>,
     persisted_actors: RefCell<BTreeSet<String>>,
     last_persisted_log: RefCell<Option<PersistedLogDigest>>,
@@ -1820,7 +1831,7 @@ impl KetWorkspaceServer {
         let empty_excised = BTreeSet::new();
         let excised_ref = parsed_state
             .as_ref()
-            .map_or(&empty_excised, |st| &st.env.excised_patch_ids);
+            .map_or(&empty_excised, |st| &st.track.excised_patch_ids);
 
         let log_path = ket_dir.join("log.jsonl");
         let mut fast_path_result = None;
@@ -1934,11 +1945,11 @@ impl KetWorkspaceServer {
         let registry = Arc::new(registry);
         let repo = KetRepo::new(genesis_graph.clone(), vec![]);
         let genesis_graph_for_cp = genesis_graph.clone();
-        let mut envs = EnvironmentManager::new(genesis_graph.clone());
+        let mut tracks = TrackManager::new(genesis_graph.clone());
         let webhook_urls = Arc::new(Mutex::new(Vec::new()));
         let webhook_secrets = Arc::new(Mutex::new(BTreeMap::new()));
         let staged_webhook_events = Arc::new(Mutex::new(Vec::new()));
-        envs.register_proposal_hook(Box::new(StagingProposalWebhookHook::new(
+        tracks.register_proposal_hook(Box::new(StagingProposalWebhookHook::new(
             staged_webhook_events.clone(),
         )));
 
@@ -1957,7 +1968,7 @@ impl KetWorkspaceServer {
             registry,
             genesis_graph,
             repo,
-            envs,
+            tracks,
             keys: KeyRegistry::default(),
             policies: BTreeMap::new(),
             human_actors: BTreeSet::new(),
@@ -1989,7 +2000,7 @@ impl KetWorkspaceServer {
             staged_webhook_events,
             webhook_config: WebhookConfig::default(),
             webhook_auto_dispatch: true,
-            environments_config: None,
+            tracks_config: None,
             consumed_action_nonces: Vec::new(),
             persisted_actors: RefCell::default(),
             last_persisted_log: RefCell::new(last_persisted_log),
@@ -2017,11 +2028,11 @@ impl KetWorkspaceServer {
             unsafe_unsandboxed_witnesses: unsafe_unsandboxed_env_enabled(),
         };
 
-        if let Some(cfg) = parsed_config {
-            server.apply_persisted_config(cfg);
-        }
         if let Some(st) = parsed_state {
             server.apply_persisted_state(st)?;
+        }
+        if let Some(cfg) = parsed_config {
+            server.apply_persisted_config(cfg)?;
         }
 
         if let Some(cp) = latest_cp {
@@ -2154,14 +2165,55 @@ impl KetWorkspaceServer {
         format!("ket-ws-v1:{}", self.genesis_graph.merkle_root_hex())
     }
 
-    /// Resolve the default base environment for new proposals from `.ket/config.json`
-    /// (`environments.defaultProposalBase`), falling back to a configured environment.
+    /// Resolve the default landing track from `.ket/config.json` (`tracks.defaultLanding`)
+    /// or the active [`TrackManager`] topology.
+    pub fn default_landing_track(&self) -> String {
+        self.tracks.default_landing(
+            self.tracks_config
+                .as_ref()
+                .and_then(|cfg| cfg.default_landing.as_deref()),
+        )
+    }
+
+    /// Resolve the default base track for new proposals from `.ket/config.json`
+    /// (`tracks.defaultProposalBase`), falling back to a configured track.
     pub fn default_proposal_base(&self) -> String {
-        self.envs.default_proposal_base(
-            self.environments_config
+        self.tracks.default_proposal_base(
+            self.tracks_config
                 .as_ref()
                 .and_then(|cfg| cfg.default_proposal_base.as_deref()),
         )
+    }
+
+    /// Export the effective declarative [`TracksConfig`] for this workspace.
+    pub fn effective_tracks_config(&self) -> TracksConfig {
+        let mut cfg = self.tracks.to_config();
+        cfg.default_landing = Some(self.default_landing_track());
+        cfg.default_proposal_base = Some(self.default_proposal_base());
+        cfg
+    }
+
+    fn track_view_json(
+        &self,
+        track: &TrackState,
+        default_landing: &str,
+        default_proposal_base: &str,
+    ) -> Value {
+        json!({
+            "name": track.name,
+            "frontierIndex": track.frontier_index,
+            "frontierLabel": track.frontier_label(),
+            "patchIds": track.patch_ids,
+            "requireApproval": track.require_approval,
+            "integrateFrom": track.integrate_from,
+            "downstreamTracks": self.tracks.downstream_tracks(&track.name),
+            "minVerificationTier": track.min_verification_tier,
+            "secretScope": track.secret_scope,
+            "resolvedSecretScope": track.resolved_secret_scope(),
+            "protected": track.protected,
+            "isDefaultLanding": track.name == default_landing,
+            "isDefaultProposalBase": track.name == default_proposal_base,
+        })
     }
 
     /// Configure outbound proposal webhook timeouts, retry attempts, and outbox backoff.
@@ -2360,7 +2412,7 @@ impl KetWorkspaceServer {
         witnesses: &[Witness],
         actor_id: &str,
         cert: Option<&ShortLivedCert>,
-        target_env: Option<&str>,
+        target_track: Option<&str>,
         enc_kp: Option<&ket_crypto::ActorEncryptionKeyPair>,
         inject_secrets: bool,
     ) -> Result<VerificationResult, String> {
@@ -2381,18 +2433,19 @@ impl KetWorkspaceServer {
                 "security_rejected: actor encryption keypair is required to inject decrypted secrets"
                     .to_string()
             })?;
-            let env_name = target_env.unwrap_or("dev");
-            injected_secrets = self.decrypt_env_secrets_for_policy(env_name, policy, kp)?;
+            let default_track = self.default_landing_track();
+            let track_name = target_track.unwrap_or(default_track.as_str());
+            injected_secrets = self.decrypt_env_secrets_for_policy(track_name, policy, kp)?;
             if injected_secrets.is_empty() {
-                let has_env_secrets = self.repo.graph.nodes.values().any(|n| {
+                let has_track_secrets = self.repo.graph.nodes.values().any(|n| {
                     n.kind.is_secret()
                         && n.secret_metadata
                             .as_ref()
-                            .is_some_and(|m| m.encrypted_values.contains_key(env_name))
+                            .is_some_and(|m| m.encrypted_values.contains_key(track_name))
                 });
-                if has_env_secrets {
+                if has_track_secrets {
                     return Err(format!(
-                        "security_rejected: actor '{actor_id}' is not authorized for any secret scope in environment '{env_name}'"
+                        "security_rejected: actor '{actor_id}' is not authorized for any secret scope in track '{track_name}'"
                     ));
                 }
             }
@@ -2415,12 +2468,12 @@ impl KetWorkspaceServer {
         verifier.bypass_cache = bypass_cache;
         verifier.injected_secrets = injected_secrets;
         verifier.redaction = self.redaction_snapshot();
-        Ok(verifier.as_checks().verify_for_env(
+        Ok(verifier.as_checks().verify_for_track(
             &self.repo,
             &effective_graph,
             witnesses,
             &[],
-            target_env,
+            target_track,
         ))
     }
 
@@ -2503,8 +2556,12 @@ impl KetWorkspaceServer {
             return Ok(PreparedCheck::Immediate(rejection));
         }
 
-        if !self.envs.environments.contains_key(&opts.target_env) {
-            return Err(format!("Unknown environment: {}", opts.target_env));
+        let target_track = opts
+            .target_track
+            .clone()
+            .unwrap_or_else(|| self.default_landing_track());
+        if !self.tracks.tracks.contains_key(&target_track) {
+            return Err(format!("Unknown track: {target_track}"));
         }
 
         let scope = match check::resolve_on_demand_scope(
@@ -2551,7 +2608,7 @@ impl KetWorkspaceServer {
                 verifier,
                 repo: self.repo.clone(),
                 frontier: self.repo.frontier_id(),
-                target_env: Some(opts.target_env),
+                target_track: Some(target_track),
                 tests_only: opts.tests_only,
                 typecheck_only: opts.typecheck_only,
                 scope,
@@ -2570,7 +2627,10 @@ impl KetWorkspaceServer {
         check::reject_on_demand_flags_in_edit_mode(args)?;
         let actor_id = args["actorId"].as_str().unwrap_or("agent").to_string();
         let specs = ket_lang::surgical::parse_change_specs(args, "ket_check")?;
-        let env = args["targetEnv"].as_str().unwrap_or("dev");
+        let default_track = self.default_landing_track();
+        let track = args["targetTrack"]
+            .as_str()
+            .unwrap_or(default_track.as_str());
         let (_, policy) = match self.actor_credentials(&actor_id, args) {
             Ok(credentials) => credentials,
             Err(mut rejection) => {
@@ -2682,7 +2742,7 @@ impl KetWorkspaceServer {
         if let Err(reason) = self.bind_landing_authorization(
             &policy,
             &mut dry_patch,
-            env,
+            track,
             "immediate",
             args,
             false,
@@ -2694,7 +2754,7 @@ impl KetWorkspaceServer {
                 "summary": diagnostics::format_rejection_summary(&reason, None),
             })));
         }
-        let auth_decision = Some(policy.authorize(self, &dry_patch, env));
+        let auth_decision = Some(policy.authorize(self, &dry_patch, track));
         if let Some(ref dec) = auth_decision {
             if *dec != AuthDecision::Allowed {
                 let reason = format!("{dec:?}");
@@ -2708,8 +2768,8 @@ impl KetWorkspaceServer {
                 })));
             }
         }
-        if !self.envs.environments.contains_key(env) {
-            return Err(format!("Unknown environment: {env}"));
+        if !self.tracks.tracks.contains_key(track) {
+            return Err(format!("Unknown track: {track}"));
         }
         let mut dry_res = apply_patch_set(&self.repo.graph, std::slice::from_ref(&dry_patch));
         let touched_ids: BTreeSet<NodeId> = dry_patch
@@ -2765,7 +2825,7 @@ impl KetWorkspaceServer {
                 candidate_graph: dry_res.graph,
                 targeted_witnesses,
                 dry_patch,
-                target_env: Some(env.to_string()),
+                target_track: Some(track.to_string()),
                 op_count: compiled.ops.len(),
                 bound_symbols: compiled.bound_symbols,
                 auth_decision,
@@ -2810,8 +2870,11 @@ impl KetWorkspaceServer {
                 let (key, effective_policy) =
                     self.resolve_actor_authority(&actor_id, &args["cert"]).ok()?;
                 let specs = ket_lang::surgical::parse_change_specs(args, name).ok()?;
-                let target_env = args["targetEnv"].as_str().unwrap_or("dev");
-                if !self.envs.environments.contains_key(target_env) {
+                let default_track = self.default_landing_track();
+                let target_track = args["targetTrack"]
+                    .as_str()
+                    .unwrap_or(default_track.as_str());
+                if !self.tracks.tracks.contains_key(target_track) {
                     return None;
                 }
                 let actor_reads = self.read_tracking.for_actor(&actor_id);
@@ -2915,7 +2978,7 @@ impl KetWorkspaceServer {
                     .bind_landing_authorization(
                         &effective_policy,
                         &mut patch,
-                        target_env,
+                        target_track,
                         solve_mode,
                         args,
                         false,
@@ -2925,15 +2988,15 @@ impl KetWorkspaceServer {
                     return None;
                 }
                 if self
-                    .envs
-                    .environments
-                    .get(target_env)
-                    .is_some_and(|e| e.require_approval)
+                    .tracks
+                    .tracks
+                    .get(target_track)
+                    .is_some_and(|t| t.require_approval)
                     && !patch.co_signed
                 {
                     return None;
                 }
-                if effective_policy.authorize(self, &patch, target_env) != AuthDecision::Allowed {
+                if effective_policy.authorize(self, &patch, target_track) != AuthDecision::Allowed {
                     return None;
                 }
                 if !verify_patch_signature(&patch, &key) {
@@ -2942,7 +3005,7 @@ impl KetWorkspaceServer {
                 let extra_cert = effective_policy
                     .cert
                     .clone()
-                    .map(|c| (patch_id, c, target_env.to_string()));
+                    .map(|c| (patch_id, c, target_track.to_string()));
                 let mut speculative_repo = self.clone_speculative_repo_without_stale_pending();
                 speculative_repo.submit_patch(patch);
                 Some(SpeculativeSolveJob {
@@ -3101,19 +3164,21 @@ impl KetWorkspaceServer {
                     co_signed: false,
                     authorization: None,
                 };
+                let default_track = self.default_landing_track();
                 if self.validate_patch_paths(&synth_patch).is_err()
                     || self.validate_causal_parents(&synth_patch).is_err()
                     || self
                         .bind_landing_authorization(
                             &policy,
                             &mut synth_patch,
-                            "dev",
+                            &default_track,
                             "immediate",
                             args,
                             false,
                         )
                         .is_err()
-                    || policy.authorize(self, &synth_patch, "dev") != AuthDecision::Allowed
+                    || policy.authorize(self, &synth_patch, &default_track)
+                        != AuthDecision::Allowed
                     || !verify_patch_signature(&synth_patch, &key)
                 {
                     return None;
@@ -3121,7 +3186,7 @@ impl KetWorkspaceServer {
                 let extra_cert = policy
                     .cert
                     .clone()
-                    .map(|c| (synth_id, c, "dev".to_string()));
+                    .map(|c| (synth_id, c, default_track));
                 let mut speculative_repo = self.clone_speculative_repo_without_stale_pending();
                 speculative_repo.submit_patch(synth_patch);
                 Some(SpeculativeSolveJob {
@@ -3173,12 +3238,17 @@ impl KetWorkspaceServer {
             return None;
         }
         expected.signature.clone_from(&patch.signature);
+        let default_track = self.default_landing_track();
+        let patch_track = patch
+            .authorization
+            .as_ref()
+            .map_or(default_track.as_str(), |a| a.target_track.as_str());
         if expected != *patch
             || self.validate_patch_paths(patch).is_err()
             || self.validate_causal_parents(patch).is_err()
             || self.verify_lens_effect_edges(patch).is_err()
             || self.check_pending_authorization(patch).is_err()
-            || eff.authorize(self, patch, "dev") != AuthDecision::Allowed
+            || eff.authorize(self, patch, patch_track) != AuthDecision::Allowed
         {
             return None;
         }
@@ -3331,53 +3401,53 @@ impl KetWorkspaceServer {
         .verify(&self.repo, graph, witnesses, &[])
     }
 
-    /// Verify a Proposal (including after auto-rebase) against its current base environment.
+    /// Verify a Proposal (including after auto-rebase) against its current base track.
     pub fn verify_proposal(&self, slug: &str) -> Result<VerificationResult, String> {
         let prop = self
-            .envs
+            .tracks
             .proposals
             .get(slug)
             .ok_or_else(|| format!("Unknown proposal: {slug}"))?;
-        let base_env = self
-            .envs
-            .environments
-            .get(&prop.base_env)
-            .ok_or_else(|| format!("Unknown base environment: {}", prop.base_env))?;
-        let mut merged_ids = base_env.patch_ids.clone();
+        let base_track = self
+            .tracks
+            .tracks
+            .get(&prop.base_track)
+            .ok_or_else(|| format!("Unknown base track: {}", prop.base_track))?;
+        let mut merged_ids = base_track.patch_ids.clone();
         for pid in &prop.patch_ids {
             if !merged_ids.contains(pid) {
                 merged_ids.push(pid.clone());
             }
         }
-        self.verify_env_transition(&base_env.patch_ids, &merged_ids)
+        self.verify_track_transition(&base_track.patch_ids, &merged_ids)
     }
 
-    fn verify_env_transition(
+    fn verify_track_transition(
         &self,
         base_ids: &[String],
         merged_ids: &[String],
     ) -> Result<VerificationResult, String> {
-        self.verify_env_transition_for_env(base_ids, merged_ids, None)
+        self.verify_track_transition_for_track(base_ids, merged_ids, None)
     }
 
-    fn verify_env_transition_for_env(
+    fn verify_track_transition_for_track(
         &self,
         base_ids: &[String],
         merged_ids: &[String],
-        target_env: Option<&str>,
+        target_track: Option<&str>,
     ) -> Result<VerificationResult, String> {
-        let base_graph = self.envs.materialize_graph(base_ids)?;
-        let candidate_graph = self.envs.materialize_graph(merged_ids)?;
+        let base_graph = self.tracks.materialize_graph(base_ids)?;
+        let candidate_graph = self.tracks.materialize_graph(merged_ids)?;
         let changed = base_graph.diff_node_ids(&candidate_graph);
         let mut removed = BTreeSet::new();
-        let mut env_by_id: BTreeMap<String, Witness> = BTreeMap::new();
+        let mut track_by_id: BTreeMap<String, Witness> = BTreeMap::new();
         for pid in merged_ids {
-            if let Some(patch) = self.envs.patch_catalog.get(pid) {
+            if let Some(patch) = self.tracks.patch_catalog.get(pid) {
                 for r in &patch.removed_witnesses {
                     removed.insert(r.clone());
                 }
                 for w in &patch.witnesses {
-                    env_by_id.insert(w.id.clone(), w.clone());
+                    track_by_id.insert(w.id.clone(), w.clone());
                 }
             }
         }
@@ -3386,7 +3456,7 @@ impl KetWorkspaceServer {
             for w in &self.repo.registered_witnesses {
                 by_id.insert(w.id.clone(), w.clone());
             }
-            by_id.extend(env_by_id);
+            by_id.extend(track_by_id);
             by_id
                 .into_values()
                 .filter(|w| !removed.contains(&w.id))
@@ -3396,27 +3466,27 @@ impl KetWorkspaceServer {
                 .repo
                 .select_affected_witnesses(&candidate_graph, &changed);
             for w in selected_registered.witnesses {
-                if !removed.contains(&w.id) && !env_by_id.contains_key(&w.id) {
+                if !removed.contains(&w.id) && !track_by_id.contains_key(&w.id) {
                     by_id.insert(w.id.clone(), w.clone());
                 }
             }
-            let env_only: Vec<Witness> = env_by_id
+            let track_only: Vec<Witness> = track_by_id
                 .into_values()
                 .filter(|w| !removed.contains(&w.id))
                 .collect();
-            for w in candidate_graph.select_affected_witnesses(&changed, &env_only) {
+            for w in candidate_graph.select_affected_witnesses(&changed, &track_only) {
                 by_id.insert(w.id.clone(), w.clone());
             }
             by_id.into_values().collect()
         };
         let base_known_clean = self.is_graph_known_clean(&base_graph);
-        let env_patches: Vec<CausalPatch> = merged_ids
+        let track_patches: Vec<CausalPatch> = merged_ids
             .iter()
-            .filter_map(|pid| self.envs.patch_catalog.get(pid).cloned())
+            .filter_map(|pid| self.tracks.patch_catalog.get(pid).cloned())
             .collect();
         let policy = compute_sandbox_policy(
             &candidate_graph,
-            &env_patches,
+            &track_patches,
             &self.policies,
             &self.pending_certs,
             None,
@@ -3427,7 +3497,7 @@ impl KetWorkspaceServer {
             &self.warm_verifiers,
             &self.verification_cache,
             &self.verified_clean_roots,
-            "env",
+            "track",
             self.custom_verifier.as_ref(),
             &self.custom_verifier_fingerprint,
             Some(&base_graph),
@@ -3450,12 +3520,12 @@ impl KetWorkspaceServer {
                 result.type_errors.push(err);
             }
         }
-        if let Some(env_name) = target_env {
-            if result.ok && self.tests.has_promotion_probes(env_name) {
-                if let Err(err) = self.tests.verify_promotion_probes_cached_with_sandbox(
+        if let Some(track_name) = target_track {
+            if result.ok && self.tests.has_integration_probes(track_name) {
+                if let Err(err) = self.tests.verify_integration_probes_cached_with_sandbox(
                     &self.registry,
                     &candidate_graph,
-                    env_name,
+                    track_name,
                     Some(&self.verification_cache),
                     &policy,
                     &mut result,
@@ -3465,8 +3535,47 @@ impl KetWorkspaceServer {
                 }
             }
         }
-        let secret_witnesses =
-            ket_lang::evaluate_secret_and_env_witnesses(&candidate_graph, target_env);
+        let secret_witnesses = if let Some(track_name) = target_track {
+            let track_state = self.tracks.tracks.get(track_name);
+            let resolved_scope = track_state.and_then(TrackState::resolved_secret_scope);
+            let secret_scope_disabled =
+                track_state.is_some_and(|t| t.secret_scope.is_disabled());
+            let mut secret_check_graph = candidate_graph.clone();
+            for (node_id, repo_node) in &self.repo.graph.nodes {
+                if !repo_node.kind.is_secret() {
+                    continue;
+                }
+                if let Some(mut existing) = secret_check_graph.nodes.get(node_id).cloned() {
+                    if let (Some(dst_meta), Some(src_meta)) = (
+                        existing.secret_metadata.as_mut(),
+                        repo_node.secret_metadata.as_ref(),
+                    ) {
+                        for (env_k, env_v) in &src_meta.encrypted_values {
+                            dst_meta
+                                .encrypted_values
+                                .entry(env_k.clone())
+                                .or_insert_with(|| env_v.clone());
+                        }
+                    }
+                    secret_check_graph
+                        .nodes
+                        .insert(node_id.to_string(), existing);
+                } else {
+                    secret_check_graph
+                        .nodes
+                        .insert(node_id.to_string(), repo_node.clone());
+                }
+            }
+            let ctx = ket_lang::TrackSecretCheckContext {
+                target_track: Some(track_name),
+                enforce_referenced_secrets: true,
+                secret_scope: resolved_scope.as_deref(),
+                secret_scope_disabled,
+            };
+            ket_lang::evaluate_secret_and_env_witnesses_with_context(&secret_check_graph, &ctx)
+        } else {
+            ket_lang::evaluate_secret_and_env_witnesses(&candidate_graph, None)
+        };
         for w in secret_witnesses {
             if !w.passed {
                 result.ok = false;
@@ -3774,11 +3883,11 @@ impl KetWorkspaceServer {
             else {
                 continue;
             };
-            let env_name = landed_patch
+            let track_name = landed_patch
                 .authorization
                 .as_ref()
-                .map(|auth| auth.target_env.as_str())
-                .or_else(|| self.pending_certs.get(pid).map(|(_, env)| env.as_str()))
+                .map(|auth| auth.target_track.as_str())
+                .or_else(|| self.pending_certs.get(pid).map(|(_, track)| track.as_str()))
                 .or_else(|| {
                     (trigger_patch_id == Some(pid.as_str()))
                         .then_some(trigger_env)
@@ -3786,18 +3895,19 @@ impl KetWorkspaceServer {
                 })
                 .unwrap_or(default_env)
                 .to_string();
-            pending_commits.push((env_name, landed_patch));
+            pending_commits.push((track_name, landed_patch));
         }
 
         let validation_batch: Vec<(&str, &CausalPatch)> = pending_commits
             .iter()
-            .map(|(env_name, patch)| (env_name.as_str(), patch))
+            .map(|(track_name, patch)| (track_name.as_str(), patch))
             .collect();
-        self.envs.validate_land_batch(&validation_batch)?;
+        self.tracks.validate_land_batch(&validation_batch)?;
 
-        for (env_name, landed_patch) in pending_commits {
+        for (track_name, landed_patch) in pending_commits {
             let pid = landed_patch.id.clone();
-            self.envs.land_in_env(&env_name, landed_patch.clone())?;
+            self.tracks
+                .land_in_track(&track_name, landed_patch.clone())?;
             for op in &landed_patch.mutates {
                 self.read_tracking.record(
                     &landed_patch.author,
@@ -3989,7 +4099,7 @@ impl KetWorkspaceServer {
             version: 1,
             patch_digest_sha512: patch_digest_sha512(&patch)?,
             workspace_id: self.workspace_id(),
-            target_env: "dev".to_string(),
+            target_track: self.default_landing_track(),
             solve_mode: "immediate".to_string(),
             cosigner_id: None,
             cosignature: None,
@@ -4287,7 +4397,12 @@ impl KetWorkspaceServer {
         }
         self.verify_lens_effect_edges(&patch)?;
         self.check_pending_authorization(&patch)?;
-        let decision = eff.authorize(self, &patch, "dev");
+        let default_track = self.default_landing_track();
+        let target_track = patch
+            .authorization
+            .as_ref()
+            .map_or_else(|| default_track.clone(), |a| a.target_track.clone());
+        let decision = eff.authorize(self, &patch, &target_track);
         if decision != AuthDecision::Allowed {
             self.metrics.record("security_rejected", None, &patch_id);
             return Err(format!("Security policy rejected lens patch: {decision:?}"));
@@ -4295,17 +4410,21 @@ impl KetWorkspaceServer {
 
         let repo_before = self.repo.clone();
         let counter_before = self.patch_counter;
-        let had_env_patch = self.envs.patch_catalog.contains_key(&patch_id);
-        eff.record_cert(self, &patch_id, "dev");
+        let had_track_patch = self.tracks.patch_catalog.contains_key(&patch_id);
+        eff.record_cert(self, &patch_id, &target_track);
         self.patch_counter += 1;
-        self.envs.record_patch(patch.clone());
+        self.tracks.record_patch(patch.clone());
         self.repo.submit_patch(patch);
-        let (report, _) = self.solve_and_commit_repo("dev", Some(patch_id.as_str()), Some("dev"))?;
+        let (report, _) = self.solve_and_commit_repo(
+            &default_track,
+            Some(patch_id.as_str()),
+            Some(&target_track),
+        )?;
         let outcome = LensPatchOutcome::from_solve_report(&patch_id, &report, &self.repo.graph);
         if matches!(outcome, LensPatchOutcome::VerificationFailed { .. }) {
             self.pending_certs.remove(&patch_id);
-            if !had_env_patch {
-                self.envs.patch_catalog.remove(&patch_id);
+            if !had_track_patch {
+                self.tracks.patch_catalog.remove(&patch_id);
             }
             if report.advanced_patch_ids.is_empty() {
                 self.repo = repo_before;
@@ -4353,7 +4472,7 @@ impl KetWorkspaceServer {
                     GraphOp::ResolveSuperposition { supersedes, .. }
                         if supersedes.iter().any(|sid| sid == parent)
                 )
-            }) && self.envs.patch_catalog.contains_key(parent)
+            }) && self.tracks.patch_catalog.contains_key(parent)
                 && self.repo.active_superpositions.iter().any(|sup| {
                     sup.variants.iter().any(|variant| variant.patch_id == *parent)
                 });
@@ -4418,13 +4537,27 @@ impl KetWorkspaceServer {
         self.human_actors.insert(actor_id.to_string());
     }
 
-    pub fn set_env_require_approval(
+    pub fn set_track_require_approval(
         &mut self,
-        env_name: &str,
+        track_name: &str,
         require_approval: bool,
-    ) -> Result<EnvironmentState, String> {
+    ) -> Result<TrackState, String> {
         self.mutate(false, |ws| {
-            ws.envs.set_require_approval(env_name, require_approval)
+            if let Some(ref cfg) = ws.tracks_config {
+                if let Some(ref dl) = cfg.default_landing {
+                    if ws.tracks.tracks.contains_key(dl) {
+                        ws.tracks.default_landing = Some(dl.clone());
+                    }
+                }
+                if let Some(ref dpb) = cfg.default_proposal_base {
+                    if ws.tracks.tracks.contains_key(dpb) {
+                        ws.tracks.default_proposal_base = Some(dpb.clone());
+                    }
+                }
+            }
+            let updated = ws.tracks.set_require_approval(track_name, require_approval)?;
+            ws.tracks_config = Some(ws.tracks.to_config());
+            Ok(updated)
         })
     }
 
@@ -4621,11 +4754,11 @@ impl KetWorkspaceServer {
                 patch.id
             ));
         }
-        let env_requires_approval = self
-            .envs
-            .environments
-            .get(&auth.target_env)
-            .is_some_and(|e| e.require_approval);
+        let track_requires_approval = self
+            .tracks
+            .tracks
+            .get(&auth.target_track)
+            .is_some_and(|t| t.require_approval);
         if patch.co_signed
             || auth.cosigner_id.is_some()
             || auth.cosignature.is_some()
@@ -4674,8 +4807,8 @@ impl KetWorkspaceServer {
                 cosigner_id,
                 &cosigner_eff.policy,
                 patch,
-                &auth.target_env,
-                env_requires_approval,
+                &auth.target_track,
+                track_requires_approval,
                 &extra_protected,
                 &touched_targets,
             )
@@ -4692,10 +4825,10 @@ impl KetWorkspaceServer {
                 ));
             }
         }
-        if env_requires_approval && !patch.co_signed {
+        if track_requires_approval && !patch.co_signed {
             return Err(format!(
                 "Pending patch {} targeting {} requires independent approval",
-                patch.id, auth.target_env
+                patch.id, auth.target_track
             ));
         }
         Ok(())
@@ -4705,7 +4838,7 @@ impl KetWorkspaceServer {
         &self,
         author_policy: &access::EffectivePolicy,
         patch: &mut CausalPatch,
-        target_env: &str,
+        target_track: &str,
         solve_mode: &str,
         args: &Value,
         prepare_only: bool,
@@ -4717,11 +4850,11 @@ impl KetWorkspaceServer {
         let cosig_opt = args["cosignature"]
             .as_str()
             .or_else(|| args["humanCoSignature"].as_str());
-        let env_requires_approval = self
-            .envs
-            .environments
-            .get(target_env)
-            .is_some_and(|e| e.require_approval);
+        let track_requires_approval = self
+            .tracks
+            .tracks
+            .get(target_track)
+            .is_some_and(|t| t.require_approval);
         let author_requires_approval = author_policy.requires_approval(self, &actor_id);
         match (cosigner_opt, cosig_opt) {
             (None, None) => {
@@ -4730,7 +4863,7 @@ impl KetWorkspaceServer {
                     version: 1,
                     patch_digest_sha512: patch_digest_sha512(patch)?,
                     workspace_id: self.workspace_id(),
-                    target_env: target_env.to_string(),
+                    target_track: target_track.to_string(),
                     solve_mode: solve_mode.to_string(),
                     cosigner_id: None,
                     cosignature: None,
@@ -4757,8 +4890,8 @@ impl KetWorkspaceServer {
                     cosigner_id,
                     &cosigner_eff.policy,
                     patch,
-                    target_env,
-                    env_requires_approval,
+                    target_track,
+                    track_requires_approval,
                     &extra_protected,
                     &touched_targets,
                 )?;
@@ -4767,7 +4900,7 @@ impl KetWorkspaceServer {
                     version: 1,
                     patch_digest_sha512: patch_digest_sha512(patch)?,
                     workspace_id: self.workspace_id(),
-                    target_env: target_env.to_string(),
+                    target_track: target_track.to_string(),
                     solve_mode: solve_mode.to_string(),
                     cosigner_id: Some(cosigner_id.to_string()),
                     cosignature: None,
@@ -4794,8 +4927,8 @@ impl KetWorkspaceServer {
                     cosigner_id,
                     &cosigner_eff.policy,
                     patch,
-                    target_env,
-                    env_requires_approval,
+                    target_track,
+                    track_requires_approval,
                     &extra_protected,
                     &touched_targets,
                 )?;
@@ -4804,7 +4937,7 @@ impl KetWorkspaceServer {
                     version: 1,
                     patch_digest_sha512: patch_digest_sha512(patch)?,
                     workspace_id: self.workspace_id(),
-                    target_env: target_env.to_string(),
+                    target_track: target_track.to_string(),
                     solve_mode: solve_mode.to_string(),
                     cosigner_id: Some(cosigner_id.to_string()),
                     cosignature: Some(sig.to_string()),
@@ -5044,7 +5177,7 @@ impl KetWorkspaceServer {
             signed_crls: self.signed_crls.clone(),
             release_trust_roots: self.release_trust_roots.clone(),
             webhook_urls: webhook_urls.clone(),
-            environments: self.environments_config.clone(),
+            tracks: self.tracks_config.clone(),
             tests: self.tests.clone(),
             key_id: self.key_id.clone(),
             policy_model_version: 1,
@@ -5052,12 +5185,12 @@ impl KetWorkspaceServer {
             git_export: self.git_export_policy.clone(),
             trust_anchor_mac: None,
         };
-        let mut env_state = self.envs.export_persisted_state();
-        env_state
+        let mut track_state = self.tracks.export_persisted_state();
+        track_state
             .excised_patch_ids
             .clone_from(&self.excised_patch_ids);
         let mut state = WorkspaceState {
-            env: env_state,
+            track: track_state,
             patch_counter: self.patch_counter,
             log_entry_count: self.log.entries.len(),
             log_tip: Some(self.log.tip_hash()),
@@ -5375,7 +5508,7 @@ impl KetWorkspaceServer {
         Ok(())
     }
 
-    fn apply_persisted_config(&mut self, cfg: PersistedKetConfig) {
+    fn apply_persisted_config(&mut self, cfg: PersistedKetConfig) -> Result<(), String> {
         self.key_id = cfg.key_id;
         self.persisted_actors.replace(cfg.public_keys.keys().cloned().collect());
         self.access = cfg.access;
@@ -5412,10 +5545,14 @@ impl KetWorkspaceServer {
             .webhook_urls
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = cfg.webhook_urls;
-        self.environments_config = cfg.environments;
+        if let Some(ref track_cfg) = cfg.tracks {
+            self.tracks.apply_config(track_cfg)?;
+        }
+        self.tracks_config = cfg.tracks;
         self.tests = cfg.tests;
         self.external_plugins = cfg.external_plugins;
         self.git_export_policy = cfg.git_export;
+        Ok(())
     }
 
     fn apply_persisted_state(&mut self, st: WorkspaceState) -> Result<(), String> {
@@ -5427,10 +5564,10 @@ impl KetWorkspaceServer {
                 return Err("Workspace state and log.jsonl history disagree".into());
             }
         }
-        self.excised_patch_ids.clone_from(&st.env.excised_patch_ids);
+        self.excised_patch_ids.clone_from(&st.track.excised_patch_ids);
         self.excision_records = st.excision_records;
         self.remote_sync_anchors = st.remote_sync_anchors;
-        self.envs.restore_persisted_state(st.env);
+        self.tracks.restore_persisted_state(st.track);
         self.finality = st.finality;
         self.patch_counter = st.patch_counter;
         self.repo.frontier_tips.extend(st.frontier_tips);
@@ -5478,15 +5615,18 @@ impl KetWorkspaceServer {
         patch: CausalPatch,
     ) -> Result<ket_core::SolveReport, String> {
         let patch_id = patch.id.clone();
-        let target_env = patch
+        let default_track = self.default_landing_track();
+        let target_track = patch
             .authorization
             .as_ref()
-            .map_or("dev", |a| a.target_env.as_str())
-            .to_string();
-        self.envs.record_patch(patch.clone());
+            .map_or_else(|| default_track.clone(), |a| a.target_track.clone());
+        self.tracks.record_patch(patch.clone());
         self.repo.submit_patch(patch);
-        let (report, _quarantined) =
-            self.solve_and_commit_repo("dev", Some(patch_id.as_str()), Some(target_env.as_str()))?;
+        let (report, _quarantined) = self.solve_and_commit_repo(
+            &default_track,
+            Some(patch_id.as_str()),
+            Some(target_track.as_str()),
+        )?;
         Ok(report)
     }
 
@@ -5720,15 +5860,15 @@ impl KetWorkspaceServer {
             self.repo.active_causal_conflicts.retain(|c| {
                 c.patch_id != pid && !c.caused_by_patch_ids.iter().any(|id| id == pid)
             });
-            for proposal in self.envs.proposals.values_mut() {
+            for proposal in self.tracks.proposals.values_mut() {
                 if proposal.patch_ids.iter().any(|id| id == pid) {
                     proposal.patch_ids.retain(|id| id != pid);
                     proposal.clear_approvals();
                     proposal.base_frontier.clear();
                 }
             }
-            self.envs.refresh_all_proposals();
-            self.envs.patch_catalog.remove(pid);
+            self.tracks.refresh_all_proposals();
+            self.tracks.patch_catalog.remove(pid);
         }
         removed
     }
@@ -5740,7 +5880,7 @@ impl KetWorkspaceServer {
                 return Err(format!("Patch {pid} has been excised"));
             }
             let patch = self
-                .envs
+                .tracks
                 .patch_catalog
                 .get(pid)
                 .ok_or_else(|| format!("Unknown patch: {pid}"))?;
@@ -5766,12 +5906,12 @@ impl KetWorkspaceServer {
     fn verify_stored_proposal_approval(
         &self,
         prop: &Proposal,
-        to_env: &str,
+        to_track: &str,
         rec: &ProposalApprovalRecord,
     ) -> bool {
         if rec.workspace_id != self.workspace_id()
             || rec.slug != prop.slug
-            || rec.target_env != to_env
+            || rec.target_track != to_track
             || rec.base_frontier != prop.base_frontier
             || rec.patch_ids_digest != prop.patch_ids_digest()
         {
@@ -5803,19 +5943,19 @@ impl KetWorkspaceServer {
             return false;
         }
         if !eff.policy.can_approve_proposals
-            || !allows_pattern(&eff.policy.can_approve_envs, to_env)
+            || !allows_pattern(&eff.policy.can_approve_tracks, to_track)
         {
             return false;
         }
         if let Some(scope) = eff.cert.as_ref().and_then(|c| c.scope.as_ref()) {
-            if !allows_pattern(&scope.allowed_envs, to_env) {
+            if !allows_pattern(&scope.allowed_tracks, to_track) {
                 return false;
             }
         }
         let Ok(payload) = canonical_proposal_approval_payload(
             &rec.workspace_id,
             &rec.slug,
-            &rec.target_env,
+            &rec.target_track,
             &rec.base_frontier,
             &rec.patch_ids_digest,
             &rec.approver_id,
@@ -5989,10 +6129,14 @@ impl KetWorkspaceServer {
                     | "ket_pin_counterexample"
                     | "ket_solve"
                     | "ket_withdraw"
+                    | "ket_track_create"
+                    | "ket_track_update"
+                    | "ket_track_set_default"
+                    | "ket_track_delete"
                     | "ket_proposal_create"
                     | "ket_proposal_combine"
                     | "ket_proposal_approve"
-                    | "ket_promote"
+                    | "ket_integrate"
                     | "ket_excise_actor"
                     | "ket_migration_register"
                     | "ket_migration_verify"
@@ -6019,7 +6163,8 @@ impl KetWorkspaceServer {
             | "ket_read"
             | "ket_diff"
             | "ket_story"
-            | "ket_envs"
+            | "ket_tracks"
+            | "ket_track_show"
             | "ket_metrics"
             | "ket_list_nodes"
             | "ket_migration_status" => {
@@ -6370,7 +6515,10 @@ impl KetWorkspaceServer {
                         "Unsupported solveMode '{solve_mode}': expected 'immediate' or 'queue'"
                     ));
                 }
-                let target_env = args["targetEnv"].as_str().unwrap_or("dev");
+                let default_track = self.default_landing_track();
+                let target_track = args["targetTrack"]
+                    .as_str()
+                    .unwrap_or(default_track.as_str());
                 let prepare_only = args["prepareOnly"].as_bool() == Some(true);
 
                 let actor_reads = self.read_tracking.for_actor(&actor_id);
@@ -6481,7 +6629,7 @@ impl KetWorkspaceServer {
                 let (auth, cosigner_grant) = match self.bind_landing_authorization(
                     &effective_policy,
                     &mut patch,
-                    target_env,
+                    target_track,
                     solve_mode,
                     args,
                     prepare_only,
@@ -6498,10 +6646,10 @@ impl KetWorkspaceServer {
                 };
 
                 if self
-                    .envs
-                    .environments
-                    .get(target_env)
-                    .is_some_and(|e| e.require_approval)
+                    .tracks
+                    .tracks
+                    .get(target_track)
+                    .is_some_and(|t| t.require_approval)
                     && !patch.co_signed
                 {
                     self.metrics.record("security_rejected", None, &actor_id);
@@ -6509,12 +6657,12 @@ impl KetWorkspaceServer {
                         "ok": false,
                         "status": "security_rejected",
                         "reason": format!(
-                            "Direct landing into {target_env} requires independent approval"
+                            "Direct landing into {target_track} requires independent approval"
                         ),
                     }));
                 }
 
-                let decision = effective_policy.authorize(self, &patch, target_env);
+                let decision = effective_policy.authorize(self, &patch, target_track);
                 if decision != AuthDecision::Allowed {
                     self.metrics.record("security_rejected", None, &patch_id);
                     return Ok(json!({
@@ -6524,8 +6672,8 @@ impl KetWorkspaceServer {
                         "decision": decision,
                     }));
                 }
-                if !self.envs.environments.contains_key(target_env) {
-                    return Err(format!("Unknown environment: {target_env}"));
+                if !self.tracks.tracks.contains_key(target_track) {
+                    return Err(format!("Unknown track: {target_track}"));
                 }
 
                 if prepare_only {
@@ -6551,6 +6699,7 @@ impl KetWorkspaceServer {
                             "tips": self.repo.tip_patch_ids_at(&patch.base_frontier),
                             "reads": patch.read_deps,
                             "workspaceId": workspace_id,
+                            "targetTrack": target_track,
                             "authorization": auth,
                         }));
                     }
@@ -6558,6 +6707,7 @@ impl KetWorkspaceServer {
                         "ok": true,
                         "unsignedPatch": patch,
                         "workspaceId": workspace_id,
+                        "targetTrack": target_track,
                         "authorization": auth,
                     }));
                 }
@@ -6577,8 +6727,8 @@ impl KetWorkspaceServer {
                         self.pending_cosigner_certs.insert(patch_id.clone(), cert);
                     }
                 }
-                effective_policy.record_cert(self, &patch_id, target_env);
-                self.envs.record_patch(patch.clone());
+                effective_policy.record_cert(self, &patch_id, target_track);
+                self.tracks.record_patch(patch.clone());
 
                 if solve_mode == "queue" {
                     self.repo.submit_patch(patch);
@@ -6593,9 +6743,9 @@ impl KetWorkspaceServer {
 
                 self.repo.submit_patch(patch);
                 let (report, quarantined) = self.solve_and_commit_repo(
-                    "dev",
+                    &default_track,
                     Some(patch_id.as_str()),
-                    Some(target_env),
+                    Some(target_track),
                 )?;
                 let landed = report.advanced_patch_ids.contains(&patch_id);
                 if !landed && !report.active_superpositions.is_empty() {
@@ -6663,7 +6813,9 @@ impl KetWorkspaceServer {
                 } {
                     return Ok(prep);
                 }
-                let (report, quarantined) = self.solve_and_commit_repo("dev", None, None)?;
+                let default_track = self.default_landing_track();
+                let (report, quarantined) =
+                    self.solve_and_commit_repo(&default_track, None, None)?;
                 Ok(json!({
                     "ok": true,
                     "report": report,
@@ -6814,10 +6966,11 @@ impl KetWorkspaceServer {
                 };
                 self.validate_patch_paths(&synth_patch)?;
                 self.validate_causal_parents(&synth_patch)?;
+                let default_track = self.default_landing_track();
                 let (auth, cosigner_grant) = match self.bind_landing_authorization(
                     &policy,
                     &mut synth_patch,
-                    "dev",
+                    &default_track,
                     "immediate",
                     args,
                     prepare_only,
@@ -6825,7 +6978,7 @@ impl KetWorkspaceServer {
                     Ok(res) => res,
                     Err(reason) => return Ok(self.reject(synth_actor, &reason)),
                 };
-                let decision = policy.authorize(self, &synth_patch, "dev");
+                let decision = policy.authorize(self, &synth_patch, &default_track);
                 if decision != AuthDecision::Allowed {
                     let mut rejection = self.reject(synth_actor, "policy_denied");
                     rejection["decision"] = json!(decision);
@@ -6856,6 +7009,7 @@ impl KetWorkspaceServer {
                             "baseFrontier": frontier,
                             "superposition": sup,
                             "workspaceId": workspace_id,
+                            "targetTrack": default_track,
                             "authorization": auth,
                         }));
                     }
@@ -6863,6 +7017,7 @@ impl KetWorkspaceServer {
                         "ok": true,
                         "unsignedPatch": synth_patch,
                         "workspaceId": workspace_id,
+                        "targetTrack": default_track,
                         "authorization": auth,
                     }));
                 }
@@ -6884,10 +7039,13 @@ impl KetWorkspaceServer {
                         self.pending_cosigner_certs.insert(synth_id.clone(), cert);
                     }
                 }
-                policy.record_cert(self, &synth_id, "dev");
+                policy.record_cert(self, &synth_id, &default_track);
                 self.repo.submit_patch(synth_patch);
-                let (report, quarantined) =
-                    self.solve_and_commit_repo("dev", Some(synth_id.as_str()), Some("dev"))?;
+                let (report, quarantined) = self.solve_and_commit_repo(
+                    &default_track,
+                    Some(synth_id.as_str()),
+                    Some(&default_track),
+                )?;
                 let ok = report.advanced_patch_ids.contains(&synth_id);
                 if ok {
                     self.metrics.record("superposition_resolved", None, &synth_id);
@@ -6989,12 +7147,12 @@ impl KetWorkspaceServer {
                     return Ok(prep);
                 }
                 if self
-                    .envs
-                    .environments
+                    .tracks
+                    .tracks
                     .values()
-                    .any(|env| env.patch_ids.iter().any(|id| id == pid))
+                    .any(|track| track.patch_ids.iter().any(|id| id == pid))
                 {
-                    return Err("Cannot withdraw a patch already in an environment".to_string());
+                    return Err("Cannot withdraw a patch already in a track".to_string());
                 }
                 let removed = self.withdraw_patch_locked(pid);
                 let before_quarantined = self.quarantined_patches.len();
@@ -7030,7 +7188,8 @@ impl KetWorkspaceServer {
                     let before = entries.len();
                     let log_slice = self.log.entries.try_as_slice()?;
                     entries.retain(|entry| {
-                        let patch_opt = self.envs.patch_catalog.get(&entry.patch_id).or_else(|| {
+                        let patch_opt =
+                            self.tracks.patch_catalog.get(&entry.patch_id).or_else(|| {
                             log_slice
                                 .iter()
                                 .find(|le| le.patch.id == entry.patch_id)
@@ -7059,19 +7218,383 @@ impl KetWorkspaceServer {
                     "filtered": filtered,
                 }))
             }
-            "ket_envs" => Ok(json!({
-                "ok": true,
-                "environments": self.envs.environments.values().collect::<Vec<_>>(),
-                "proposals": self.envs.proposals.values().collect::<Vec<_>>(),
-                "emittedEvents": self.envs.emitted_events,
-            })),
+            "ket_tracks" => {
+                let default_landing = self.default_landing_track();
+                let default_proposal_base = self.default_proposal_base();
+                let tracks: Vec<Value> = self
+                    .tracks
+                    .tracks
+                    .values()
+                    .map(|t| self.track_view_json(t, &default_landing, &default_proposal_base))
+                    .collect();
+                Ok(json!({
+                    "ok": true,
+                    "defaultLanding": default_landing,
+                    "defaultProposalBase": default_proposal_base,
+                    "tracks": tracks,
+                    "proposals": self.tracks.proposals.values().collect::<Vec<_>>(),
+                    "emittedEvents": self.tracks.emitted_events,
+                }))
+            }
+            "ket_track_show" => {
+                let name = args["name"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("name required for ket_track_show")?;
+                let track = self
+                    .tracks
+                    .tracks
+                    .get(name)
+                    .ok_or_else(|| format!("Unknown track: {name}"))?;
+                let default_landing = self.default_landing_track();
+                let default_proposal_base = self.default_proposal_base();
+                Ok(json!({
+                    "ok": true,
+                    "track": self.track_view_json(track, &default_landing, &default_proposal_base),
+                    "defaultLanding": default_landing,
+                    "defaultProposalBase": default_proposal_base,
+                }))
+            }
+            "ket_track_create" => {
+                let name = args["name"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("name required for ket_track_create")?;
+                ket_core::validate_track_name(name)?;
+                let Some(actor) = args["actorId"]
+                    .as_str()
+                    .or_else(|| args["requesterId"].as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                else {
+                    return Ok(self.reject("", "actorId is required for ket_track_create"));
+                };
+                let (kp, eff) = match self.actor_credentials(&actor, args) {
+                    Ok(ok) => ok,
+                    Err(rej) => return Ok(rej),
+                };
+                if !eff.policy.can_manage_policy {
+                    return Ok(self.reject(
+                        &actor,
+                        &format!("Principal {actor} lacks policy management capability (canManagePolicy)"),
+                    ));
+                }
+                let from_track = args["fromTrack"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                let integrate_from: Vec<String> = match args.get("integrateFrom") {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(Value::Array(arr)) => arr
+                        .iter()
+                        .filter_map(|v| {
+                            v.as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(String::from)
+                        })
+                        .collect(),
+                    Some(_) => return Err("integrateFrom must be an array of track names".into()),
+                };
+                let require_approval = args["requireApproval"].as_bool().unwrap_or(false);
+                let min_verification_tier = match args["minVerificationTier"].as_str() {
+                    Some(raw) => VerificationTier::parse(raw)?,
+                    None => VerificationTier::None,
+                };
+                let secret_scope = match args.get("secretScope") {
+                    None => SecretScopeConfig::Default,
+                    Some(Value::Null) => SecretScopeConfig::Disabled,
+                    Some(Value::String(raw)) => SecretScopeConfig::parse_cli(raw)?,
+                    Some(_) => return Err("secretScope must be a scope string or null".into()),
+                };
+                let protected = args["protected"].as_bool().unwrap_or(false);
+                let init_secret_scope = args["initSecretScope"].as_bool().unwrap_or(false);
+                let def = TrackDefinition {
+                    integrate_from,
+                    require_approval,
+                    min_verification_tier,
+                    secret_scope,
+                    protected,
+                };
+                let target = json!({
+                    "name": name,
+                    "fromTrack": from_track,
+                    "definition": def,
+                    "initSecretScope": init_secret_scope,
+                });
+                let sig = args["signature"]
+                    .as_str()
+                    .or_else(|| args["clientSignature"].as_str());
+                if let Some(prep) = match self.prepare_or_verify_rpc_action(
+                    "ket_track_create",
+                    &actor,
+                    &kp,
+                    &target,
+                    args,
+                    sig,
+                ) {
+                    Ok(v) => v,
+                    Err(rej) => return Ok(rej),
+                } {
+                    return Ok(prep);
+                }
+                self.remember_signer(&kp);
+                let created = self
+                    .tracks
+                    .create_track(name, from_track.as_deref(), def)?;
+                self.tracks_config = Some(self.tracks.to_config());
+                let scope_initialized = if let Some(ref scope_id) = created.resolved_secret_scope()
+                {
+                    self.maybe_init_track_secret_scope(scope_id, &actor, init_secret_scope)?
+                } else {
+                    false
+                };
+                self.metrics
+                    .record("track_created", None, format!("{name}:{actor}"));
+                let default_landing = self.default_landing_track();
+                let default_proposal_base = self.default_proposal_base();
+                Ok(json!({
+                    "ok": true,
+                    "track": self.track_view_json(&created, &default_landing, &default_proposal_base),
+                    "secretScopeInitialized": scope_initialized,
+                    "defaultLanding": default_landing,
+                    "defaultProposalBase": default_proposal_base,
+                }))
+            }
+            "ket_track_update" => {
+                let name = args["name"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("name required for ket_track_update")?;
+                let Some(actor) = args["actorId"]
+                    .as_str()
+                    .or_else(|| args["requesterId"].as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                else {
+                    return Ok(self.reject("", "actorId is required for ket_track_update"));
+                };
+                let (kp, eff) = match self.actor_credentials(&actor, args) {
+                    Ok(ok) => ok,
+                    Err(rej) => return Ok(rej),
+                };
+                if !eff.policy.can_manage_policy {
+                    return Ok(self.reject(
+                        &actor,
+                        &format!("Principal {actor} lacks policy management capability (canManagePolicy)"),
+                    ));
+                }
+                let require_approval = args.get("requireApproval").and_then(Value::as_bool);
+                let integrate_from = match args.get("integrateFrom") {
+                    None => None,
+                    Some(Value::Null) => Some(Vec::new()),
+                    Some(Value::Array(arr)) => Some(
+                        arr.iter()
+                            .filter_map(|v| {
+                                v.as_str()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(String::from)
+                            })
+                            .collect(),
+                    ),
+                    Some(_) => return Err("integrateFrom must be an array of track names".into()),
+                };
+                let min_verification_tier = match args.get("minVerificationTier") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(raw)) => Some(VerificationTier::parse(raw)?),
+                    Some(_) => return Err("minVerificationTier must be a string".into()),
+                };
+                let secret_scope = match args.get("secretScope") {
+                    None => None,
+                    Some(Value::Null) => Some(SecretScopeConfig::Disabled),
+                    Some(Value::String(raw)) => Some(SecretScopeConfig::parse_cli(raw)?),
+                    Some(_) => return Err("secretScope must be a scope string or null".into()),
+                };
+                let protected = args.get("protected").and_then(Value::as_bool);
+                let target = json!({
+                    "name": name,
+                    "requireApproval": require_approval,
+                    "integrateFrom": integrate_from,
+                    "minVerificationTier": min_verification_tier,
+                    "secretScope": secret_scope,
+                    "protected": protected,
+                });
+                let sig = args["signature"]
+                    .as_str()
+                    .or_else(|| args["clientSignature"].as_str());
+                if let Some(prep) = match self.prepare_or_verify_rpc_action(
+                    "ket_track_update",
+                    &actor,
+                    &kp,
+                    &target,
+                    args,
+                    sig,
+                ) {
+                    Ok(v) => v,
+                    Err(rej) => return Ok(rej),
+                } {
+                    return Ok(prep);
+                }
+                self.remember_signer(&kp);
+                let updated = self.tracks.update_track(
+                    name,
+                    TrackUpdate {
+                        require_approval,
+                        integrate_from,
+                        min_verification_tier,
+                        secret_scope,
+                        protected,
+                    },
+                )?;
+                self.tracks_config = Some(self.tracks.to_config());
+                if let Some(ref scope_id) = updated.resolved_secret_scope() {
+                    let _ = self.maybe_init_track_secret_scope(scope_id, &actor, false)?;
+                }
+                let default_landing = self.default_landing_track();
+                let default_proposal_base = self.default_proposal_base();
+                Ok(json!({
+                    "ok": true,
+                    "track": self.track_view_json(&updated, &default_landing, &default_proposal_base),
+                    "defaultLanding": default_landing,
+                    "defaultProposalBase": default_proposal_base,
+                }))
+            }
+            "ket_track_set_default" => {
+                let Some(actor) = args["actorId"]
+                    .as_str()
+                    .or_else(|| args["requesterId"].as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                else {
+                    return Ok(self.reject("", "actorId is required for ket_track_set_default"));
+                };
+                let (kp, eff) = match self.actor_credentials(&actor, args) {
+                    Ok(ok) => ok,
+                    Err(rej) => return Ok(rej),
+                };
+                if !eff.policy.can_manage_policy {
+                    return Ok(self.reject(
+                        &actor,
+                        &format!("Principal {actor} lacks policy management capability (canManagePolicy)"),
+                    ));
+                }
+                let default_landing = args["defaultLanding"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                let default_proposal_base = args["defaultProposalBase"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                if default_landing.is_none() && default_proposal_base.is_none() {
+                    return Err(
+                        "ket_track_set_default requires defaultLanding and/or defaultProposalBase"
+                            .into(),
+                    );
+                }
+                let target = json!({
+                    "defaultLanding": default_landing,
+                    "defaultProposalBase": default_proposal_base,
+                });
+                let sig = args["signature"]
+                    .as_str()
+                    .or_else(|| args["clientSignature"].as_str());
+                if let Some(prep) = match self.prepare_or_verify_rpc_action(
+                    "ket_track_set_default",
+                    &actor,
+                    &kp,
+                    &target,
+                    args,
+                    sig,
+                ) {
+                    Ok(v) => v,
+                    Err(rej) => return Ok(rej),
+                } {
+                    return Ok(prep);
+                }
+                self.remember_signer(&kp);
+                let (dl, dpb) = self.tracks.set_defaults(
+                    default_landing.as_deref(),
+                    default_proposal_base.as_deref(),
+                )?;
+                self.tracks_config = Some(self.tracks.to_config());
+                Ok(json!({
+                    "ok": true,
+                    "defaultLanding": dl,
+                    "defaultProposalBase": dpb,
+                }))
+            }
+            "ket_track_delete" => {
+                let name = args["name"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("name required for ket_track_delete")?;
+                let Some(actor) = args["actorId"]
+                    .as_str()
+                    .or_else(|| args["requesterId"].as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                else {
+                    return Ok(self.reject("", "actorId is required for ket_track_delete"));
+                };
+                let (kp, eff) = match self.actor_credentials(&actor, args) {
+                    Ok(ok) => ok,
+                    Err(rej) => return Ok(rej),
+                };
+                if !eff.policy.can_manage_policy {
+                    return Ok(self.reject(
+                        &actor,
+                        &format!("Principal {actor} lacks policy management capability (canManagePolicy)"),
+                    ));
+                }
+                let target = json!({ "name": name });
+                let sig = args["signature"]
+                    .as_str()
+                    .or_else(|| args["clientSignature"].as_str());
+                if let Some(prep) = match self.prepare_or_verify_rpc_action(
+                    "ket_track_delete",
+                    &actor,
+                    &kp,
+                    &target,
+                    args,
+                    sig,
+                ) {
+                    Ok(v) => v,
+                    Err(rej) => return Ok(rej),
+                } {
+                    return Ok(prep);
+                }
+                self.remember_signer(&kp);
+                let deleted = self.tracks.delete_track(name)?;
+                self.tracks_config = Some(self.tracks.to_config());
+                self.metrics
+                    .record("track_deleted", None, format!("{name}:{actor}"));
+                Ok(json!({
+                    "ok": true,
+                    "deleted": deleted.name,
+                    "defaultLanding": self.default_landing_track(),
+                    "defaultProposalBase": self.default_proposal_base(),
+                }))
+            }
             "ket_proposal_create" => {
                 let slug = args["slug"]
                     .as_str()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or("slug required")?;
-                if self.envs.proposals.contains_key(slug) {
+                if self.tracks.proposals.contains_key(slug) {
                     return Err(format!("Proposal {slug} already exists"));
                 }
                 let actor_opt = args["actorId"].as_str().map(str::trim).filter(|s| !s.is_empty());
@@ -7088,19 +7611,19 @@ impl KetWorkspaceServer {
                     Ok(ok) => ok,
                     Err(rej) => return Ok(rej),
                 };
-                let base_env = args["baseEnv"]
+                let base_track = args["baseTrack"]
                     .as_str()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map_or_else(|| self.default_proposal_base(), String::from);
-                if !self.envs.environments.contains_key(&base_env) {
-                    return Err(format!("Unknown base environment: {base_env}"));
+                if !self.tracks.tracks.contains_key(&base_track) {
+                    return Err(format!("Unknown base track: {base_track}"));
                 }
                 if let Some(scope) = eff.cert.as_ref().and_then(|c| c.scope.as_ref()) {
-                    if !allows_pattern(&scope.allowed_envs, &base_env) {
+                    if !allows_pattern(&scope.allowed_tracks, &base_track) {
                         return Ok(self.reject(
                             &creator,
-                            &format!("Actor {creator} certificate scope does not cover baseEnv {base_env}"),
+                            &format!("Actor {creator} certificate scope does not cover baseTrack {base_track}"),
                         ));
                     }
                 }
@@ -7117,7 +7640,7 @@ impl KetWorkspaceServer {
                 }
                 let target = json!({
                     "slug": slug,
-                    "baseEnv": base_env,
+                    "baseTrack": base_track,
                     "patchIds": patch_ids,
                 });
                 let sig = args["signature"]
@@ -7136,10 +7659,10 @@ impl KetWorkspaceServer {
                 } {
                     return Ok(prep);
                 }
-                let prop = self.envs.create_proposal_with_authors(
+                let prop = self.tracks.create_proposal_with_authors(
                     slug,
                     derived_authors.into_iter().collect(),
-                    &base_env,
+                    &base_track,
                     patch_ids,
                 )?;
                 Ok(json!({ "ok": true, "proposal": prop }))
@@ -7150,7 +7673,7 @@ impl KetWorkspaceServer {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or("slug required")?;
-                if self.envs.proposals.contains_key(slug) {
+                if self.tracks.proposals.contains_key(slug) {
                     return Err(format!("Proposal {slug} already exists"));
                 }
                 let actor_opt = args["actorId"].as_str().map(str::trim).filter(|s| !s.is_empty());
@@ -7167,12 +7690,12 @@ impl KetWorkspaceServer {
                     Ok(ok) => ok,
                     Err(rej) => return Ok(rej),
                 };
-                let base_env = args["baseEnv"].as_str();
-                if let (Some(be), Some(scope)) = (base_env, eff.cert.as_ref().and_then(|c| c.scope.as_ref())) {
-                    if !allows_pattern(&scope.allowed_envs, be) {
+                let base_track = args["baseTrack"].as_str();
+                if let (Some(bt), Some(scope)) = (base_track, eff.cert.as_ref().and_then(|c| c.scope.as_ref())) {
+                    if !allows_pattern(&scope.allowed_tracks, bt) {
                         return Ok(self.reject(
                             &creator,
-                            &format!("Actor {creator} certificate scope does not cover baseEnv {be}"),
+                            &format!("Actor {creator} certificate scope does not cover baseTrack {bt}"),
                         ));
                     }
                 }
@@ -7187,7 +7710,7 @@ impl KetWorkspaceServer {
                 let mut source_fallback_authors = BTreeSet::new();
                 for src in &source_slugs {
                     let prop = self
-                        .envs
+                        .tracks
                         .proposals
                         .get(src)
                         .ok_or_else(|| format!("Unknown source proposal: {src}"))?;
@@ -7207,7 +7730,7 @@ impl KetWorkspaceServer {
                 }
                 let target = json!({
                     "slug": slug,
-                    "baseEnv": base_env,
+                    "baseTrack": base_track,
                     "sourceSlugs": source_slugs,
                 });
                 let sig = args["signature"]
@@ -7226,26 +7749,26 @@ impl KetWorkspaceServer {
                 } {
                     return Ok(prep);
                 }
-                let composed = self.envs.compose_proposals_with_authors(
+                let composed = self.tracks.compose_proposals_with_authors(
                     slug,
                     Some(derived_authors.into_iter().collect()),
                     &creator,
                     &source_slugs,
-                    base_env,
+                    base_track,
                 )?;
                 let verification = if composed.proposal.clean {
                     let base_ids = self
-                        .envs
-                        .environments
-                        .get(&composed.proposal.base_env)
-                        .map_or_default(|e| e.patch_ids.clone());
+                        .tracks
+                        .tracks
+                        .get(&composed.proposal.base_track)
+                        .map_or_default(|t| t.patch_ids.clone());
                     let mut combined = base_ids.clone();
                     for pid in &composed.proposal.patch_ids {
                         if !combined.contains(pid) {
                             combined.push(pid.clone());
                         }
                     }
-                    Some(self.verify_env_transition(&base_ids, &combined)?)
+                    Some(self.verify_track_transition(&base_ids, &combined)?)
                 } else {
                     None
                 };
@@ -7274,19 +7797,19 @@ impl KetWorkspaceServer {
                     return Ok(self.reject("", "approverId is required"));
                 };
                 let prop_snapshot = self
-                    .envs
+                    .tracks
                     .proposals
                     .get(slug)
                     .cloned()
                     .ok_or_else(|| format!("Unknown proposal: {slug}"))?;
-                let target_env = args["targetEnv"]
+                let target_track = args["targetTrack"]
                     .as_str()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .unwrap_or(&prop_snapshot.base_env)
+                    .unwrap_or(&prop_snapshot.base_track)
                     .to_string();
-                if !self.envs.environments.contains_key(&target_env) {
-                    return Err(format!("Unknown target environment: {target_env}"));
+                if !self.tracks.tracks.contains_key(&target_track) {
+                    return Err(format!("Unknown target track: {target_track}"));
                 }
                 let mut all_authors = self.derive_verified_patch_authors(&prop_snapshot.patch_ids)?;
                 all_authors.extend(prop_snapshot.all_authors());
@@ -7320,20 +7843,20 @@ impl KetWorkspaceServer {
                         &format!("Approver {approver} lacks proposal approval capability (canApproveProposals)"),
                     ));
                 }
-                if !allows_pattern(&approver_eff.policy.can_approve_envs, &target_env) {
+                if !allows_pattern(&approver_eff.policy.can_approve_tracks, &target_track) {
                     return Ok(self.reject(
                         &approver,
                         &format!(
-                            "Approver {approver} is not authorized to approve proposals targeting {target_env}"
+                            "Approver {approver} is not authorized to approve proposals targeting {target_track}"
                         ),
                     ));
                 }
                 if let Some(scope) = approver_eff.cert.as_ref().and_then(|c| c.scope.as_ref()) {
-                    if !allows_pattern(&scope.allowed_envs, &target_env) {
+                    if !allows_pattern(&scope.allowed_tracks, &target_track) {
                         return Ok(self.reject(
                             &approver,
                             &format!(
-                                "Approver {approver} certificate scope does not allow environment {target_env}"
+                                "Approver {approver} certificate scope does not allow track {target_track}"
                             ),
                         ));
                     }
@@ -7345,7 +7868,7 @@ impl KetWorkspaceServer {
                 let cert_id = approver_eff.cert.as_ref().map(|c| c.cert_id.clone());
                 let target = json!({
                     "slug": slug,
-                    "targetEnv": target_env,
+                    "targetTrack": target_track,
                     "baseFrontier": base_frontier,
                     "patchIdsDigest": patch_ids_digest,
                     "certId": cert_id,
@@ -7370,7 +7893,7 @@ impl KetWorkspaceServer {
                     let payload = canonical_proposal_approval_payload(
                         &workspace_id,
                         slug,
-                        &target_env,
+                        &target_track,
                         &base_frontier,
                         &patch_ids_digest,
                         &approver,
@@ -7452,7 +7975,7 @@ impl KetWorkspaceServer {
                 let payload = canonical_proposal_approval_payload(
                     &workspace_id,
                     slug,
-                    &target_env,
+                    &target_track,
                     &base_frontier,
                     &patch_ids_digest,
                     &approver,
@@ -7479,7 +8002,7 @@ impl KetWorkspaceServer {
                 let record = ProposalApprovalRecord {
                     workspace_id,
                     slug: slug.to_string(),
-                    target_env,
+                    target_track,
                     base_frontier,
                     patch_ids_digest,
                     approver_id: approver,
@@ -7488,77 +8011,82 @@ impl KetWorkspaceServer {
                     timestamp,
                     signature: sig.to_string(),
                 };
-                let prop = self.envs.record_proposal_approval(slug, record)?;
+                let prop = self.tracks.record_proposal_approval(slug, record)?;
                 Ok(json!({ "ok": true, "proposal": prop }))
             }
-            "ket_promote" => {
+            "ket_integrate" => {
                 let proposal_slug = args["proposalSlug"]
                     .as_str()
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
-                let to_env = args["toEnv"]
+                let to_track = args["toTrack"]
                     .as_str()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(String::from)
                     .or_else(|| {
                         proposal_slug
-                            .and_then(|slug| self.envs.proposals.get(slug))
-                            .map(|p| p.base_env.clone())
+                            .and_then(|slug| self.tracks.proposals.get(slug))
+                            .map(|p| p.base_track.clone())
                     })
                     .unwrap_or_else(|| self.default_proposal_base());
-                let Some(by) = args["promotedBy"]
+                let Some(by) = args["integratedBy"]
                     .as_str()
                     .or_else(|| args["actorId"].as_str())
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(String::from)
                 else {
-                    return Ok(self.reject("", "promotedBy or actorId is required for ket_promote"));
+                    return Ok(self.reject("", "integratedBy or actorId is required for ket_integrate"));
                 };
                 let (kp, eff) = match self.actor_credentials(&by, args) {
                     Ok(ok) => ok,
                     Err(rej) => return Ok(rej),
                 };
-                if !allows_pattern(&eff.policy.can_approve_envs, &to_env) {
+                if !allows_pattern(&eff.policy.can_approve_tracks, &to_track) {
                     return Ok(self.reject(
                         &by,
-                        &format!("Principal {by} lacks promotion authorization for {to_env} (canApproveEnvs)"),
+                        &format!("Principal {by} lacks integration authorization for {to_track} (canApproveTracks)"),
                     ));
                 }
                 if let Some(scope) = eff.cert.as_ref().and_then(|c| c.scope.as_ref()) {
-                    if !allows_pattern(&scope.allowed_envs, &to_env) {
+                    if !allows_pattern(&scope.allowed_tracks, &to_track) {
                         return Ok(self.reject(
                             &by,
-                            &format!("Principal {by} certificate scope does not cover {to_env}"),
+                            &format!("Principal {by} certificate scope does not cover {to_track}"),
                         ));
                     }
                 }
-                let from_env = args["fromEnv"].as_str().unwrap_or("dev");
-                if !self.envs.environments.contains_key(&to_env) {
-                    return Err(format!("Unknown target environment: {to_env}"));
+                let default_landing = self.default_landing_track();
+                let from_track = args["fromTrack"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(default_landing.as_str());
+                if !self.tracks.tracks.contains_key(&to_track) {
+                    return Err(format!("Unknown target track: {to_track}"));
                 }
                 let target = if let Some(slug) = proposal_slug {
                     let prop = self
-                        .envs
+                        .tracks
                         .proposals
                         .get(slug)
                         .ok_or_else(|| format!("Unknown proposal: {slug}"))?;
                     json!({
                         "proposalSlug": slug,
-                        "toEnv": to_env,
+                        "toTrack": to_track,
                         "baseFrontier": prop.base_frontier,
                         "patchIdsDigest": prop.patch_ids_digest(),
                     })
                 } else {
                     let src = self
-                        .envs
-                        .environments
-                        .get(from_env)
-                        .ok_or_else(|| format!("Unknown source environment: {from_env}"))?;
+                        .tracks
+                        .tracks
+                        .get(from_track)
+                        .ok_or_else(|| format!("Unknown source track: {from_track}"))?;
                     json!({
-                        "fromEnv": from_env,
-                        "toEnv": to_env,
+                        "fromTrack": from_track,
+                        "toTrack": to_track,
                         "baseFrontier": src.frontier_label(),
                         "patchIdsDigest": proposal_patch_ids_digest(&src.patch_ids),
                     })
@@ -7567,7 +8095,7 @@ impl KetWorkspaceServer {
                     .as_str()
                     .or_else(|| args["clientSignature"].as_str());
                 if let Some(prep) = match self.prepare_or_verify_rpc_action(
-                    "ket_promote",
+                    "ket_integrate",
                     &by,
                     &kp,
                     &target,
@@ -7581,37 +8109,37 @@ impl KetWorkspaceServer {
                 }
                 if let Some(slug) = proposal_slug {
                     if self
-                        .envs
-                        .environments
-                        .get(&to_env)
-                        .is_some_and(|e| e.require_approval)
+                        .tracks
+                        .tracks
+                        .get(&to_track)
+                        .is_some_and(|t| t.require_approval)
                     {
                         let prop = self
-                            .envs
+                            .tracks
                             .proposals
                             .get(slug)
                             .ok_or_else(|| format!("Unknown proposal: {slug}"))?;
                         let has_valid_approver = prop
                             .approvals
                             .iter()
-                            .any(|rec| self.verify_stored_proposal_approval(prop, &to_env, rec));
+                            .any(|rec| self.verify_stored_proposal_approval(prop, &to_track, rec));
                         if !has_valid_approver {
                             return Ok(self.reject(
                                 &by,
                                 &format!(
-                                    "Promotion to {to_env} requires approval by an active independent approver with a valid cryptographic approval bound to {to_env} on proposal:{slug}"
+                                    "Integration into {to_track} requires approval by an active independent approver with a valid cryptographic approval bound to {to_track} on proposal:{slug}"
                                 ),
                             ));
                         }
                     }
                 }
                 let (base_ids, merged_ids) = if let Some(slug) = proposal_slug {
-                    self.envs.proposal_promotion_plan(slug, &to_env)?
+                    self.tracks.proposal_integration_plan(slug, &to_track)?
                 } else {
-                    self.envs.env_promotion_plan(from_env, &to_env)?
+                    self.tracks.track_integration_plan(from_track, &to_track)?
                 };
                 let verification =
-                    self.verify_env_transition_for_env(&base_ids, &merged_ids, Some(&to_env))?;
+                    self.verify_track_transition_for_track(&base_ids, &merged_ids, Some(&to_track))?;
                 if !verification.ok {
                     let mut reasons = verification.type_errors.clone();
                     for wr in verification.witness_results.iter().filter(|w| !w.passed) {
@@ -7622,10 +8150,10 @@ impl KetWorkspaceServer {
                         ));
                     }
                     let reason = if reasons.is_empty() {
-                        format!("Verification failed before promoting to {to_env}")
+                        format!("Verification failed before integrating into {to_track}")
                     } else {
                         format!(
-                            "Promotion to {to_env} blocked by verification: {}",
+                            "Integration into {to_track} blocked by verification: {}",
                             reasons.join("; ")
                         )
                     };
@@ -7636,17 +8164,17 @@ impl KetWorkspaceServer {
                         "verification": verification,
                     }));
                 }
-                let env_state = if let Some(slug) = proposal_slug {
-                    self.envs.promote_proposal(slug, &to_env, &by)?
+                let track_state = if let Some(slug) = proposal_slug {
+                    self.tracks.integrate_proposal(slug, &to_track, &by)?
                 } else {
-                    self.envs.promote_env(from_env, &to_env)?
+                    self.tracks.integrate_track(from_track, &to_track)?
                 };
                 Ok(json!({
                     "ok": true,
                     "target": {
-                        "name": env_state.name,
-                        "frontierLabel": env_state.frontier_label(),
-                        "patchIds": env_state.patch_ids,
+                        "name": track_state.name,
+                        "frontierLabel": track_state.frontier_label(),
+                        "patchIds": track_state.patch_ids,
                     },
                     "verification": verification,
                 }))
@@ -7816,7 +8344,7 @@ impl KetWorkspaceServer {
                     self.migrations.sync_with_graph(&self.repo.graph);
                 }
 
-                self.envs.excise_patches(&self.excised_patch_ids);
+                self.tracks.excise_patches(&self.excised_patch_ids);
                 self.read_tracking.remove(bad_actor);
 
                 Ok(json!({
@@ -8088,9 +8616,12 @@ impl KetWorkspaceServer {
                 false
             };
 
-        let target_env = args["targetEnv"].as_str().unwrap_or("dev");
-        if !self.envs.environments.contains_key(target_env) {
-            return Err(format!("Unknown environment: {target_env}"));
+        let default_track = self.default_landing_track();
+        let target_track = args["targetTrack"]
+            .as_str()
+            .unwrap_or(default_track.as_str());
+        if !self.tracks.tracks.contains_key(target_track) {
+            return Err(format!("Unknown track: {target_track}"));
         }
         let prepare_only = args["prepareOnly"].as_bool() == Some(true);
         let patch_id = format!("p_{}_{}", self.patch_counter + 1, actor_id);
@@ -8124,7 +8655,7 @@ impl KetWorkspaceServer {
         let (auth, cosigner_grant) = match self.bind_landing_authorization(
             &effective_policy,
             &mut patch,
-            target_env,
+            target_track,
             "immediate",
             args,
             prepare_only,
@@ -8141,10 +8672,10 @@ impl KetWorkspaceServer {
         };
 
         if self
-            .envs
-            .environments
-            .get(target_env)
-            .is_some_and(|e| e.require_approval)
+            .tracks
+            .tracks
+            .get(target_track)
+            .is_some_and(|t| t.require_approval)
             && !patch.co_signed
         {
             self.metrics.record("security_rejected", None, &actor_id);
@@ -8152,12 +8683,12 @@ impl KetWorkspaceServer {
                 "ok": false,
                 "status": "security_rejected",
                 "reason": format!(
-                    "Direct landing into {target_env} requires independent approval"
+                    "Direct landing into {target_track} requires independent approval"
                 ),
             }));
         }
 
-        let decision = effective_policy.authorize(self, &patch, target_env);
+        let decision = effective_policy.authorize(self, &patch, target_track);
         if decision != AuthDecision::Allowed {
             self.metrics.record("security_rejected", None, &patch_id);
             return Ok(json!({
@@ -8188,7 +8719,7 @@ impl KetWorkspaceServer {
             return Ok(rejection);
         }
 
-        self.envs.validate_land_in_env(target_env, &patch)?;
+        self.tracks.validate_land_in_track(target_track, &patch)?;
         let repo_before = self.repo.clone();
         if let Err(err) = replay_frontier_batch_on_repo(
             &self.registry,
@@ -8198,7 +8729,7 @@ impl KetWorkspaceServer {
             self.repo = repo_before;
             return Err(err);
         }
-        if let Err(err) = self.envs.land_in_env(target_env, patch.clone()) {
+        if let Err(err) = self.tracks.land_in_track(target_track, patch.clone()) {
             self.repo = repo_before;
             return Err(err);
         }
@@ -9165,11 +9696,12 @@ impl KetWorkspaceServer {
                     payload.approver_id
                 )
             })?;
+            let base_track = ws.default_proposal_base();
             let approver_authorized = approver_policy.can_manage_policy
-                || allows_pattern(&approver_policy.can_approve_envs, "prod");
+                || allows_pattern(&approver_policy.can_approve_tracks, &base_track);
             if !approver_authorized {
                 return Err(format!(
-                    "Recovery approver '{}' lacks policy management or prod approval capability",
+                    "Recovery approver '{}' lacks policy management or '{base_track}' track approval capability",
                     payload.approver_id
                 ));
             }
@@ -9259,6 +9791,17 @@ pub fn init_ket_workspace_with_mode(
     key_home: Option<&Path>,
     mode: &InitKeyMode,
 ) -> Result<(PathBuf, PathBuf, ActorKeyPair), String> {
+    init_ket_workspace_with_options(store_root, actor_id, key_home, mode, None)
+}
+
+/// Initialize a Ket workspace with an explicit optional declarative [`TracksConfig`].
+pub fn init_ket_workspace_with_options(
+    store_root: &Path,
+    actor_id: Option<&str>,
+    key_home: Option<&Path>,
+    mode: &InitKeyMode,
+    tracks_config: Option<TracksConfig>,
+) -> Result<(PathBuf, PathBuf, ActorKeyPair), String> {
     let ket_dir = store_root.join(".ket");
     let _lock = WorkspaceLock::acquire(&ket_dir)?;
     Transaction::recover_with_key_home(store_root, key_home)?;
@@ -9266,6 +9809,13 @@ pub fn init_ket_workspace_with_mode(
     if config_path.try_exists().map_err(|e| e.to_string())? {
         return Err("Workspace already initialized. Refusing to replace existing keys.".into());
     }
+    let resolved_tracks = match tracks_config {
+        Some(cfg) => {
+            cfg.validate()?;
+            cfg
+        }
+        None => TracksConfig::standard_init_template(),
+    };
     let (key_path, key_id, kp) = identity::init_signer(store_root, actor_id, key_home, mode)?;
     let enrolled_actor = kp.actor_id.clone();
 
@@ -9289,7 +9839,7 @@ pub fn init_ket_workspace_with_mode(
         signed_crls: Vec::new(),
         release_trust_roots: Vec::new(),
         webhook_urls: vec![],
-        environments: None,
+        tracks: Some(resolved_tracks),
         tests: TestPolicy::default(),
         key_id,
         policy_model_version: 1,

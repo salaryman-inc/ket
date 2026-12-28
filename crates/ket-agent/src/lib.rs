@@ -860,10 +860,17 @@ impl AgentSigner {
                 return Err("Invalid causal parent in prepared patch".into());
             }
         }
-        let target_env = if resolve {
-            "dev"
+        let target_track = if resolve {
+            prepared["targetTrack"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or("Missing targetTrack in prepared resolution response")?
         } else {
-            args["targetEnv"].as_str().unwrap_or("dev")
+            args["targetTrack"]
+                .as_str()
+                .or_else(|| prepared["targetTrack"].as_str())
+                .filter(|s| !s.trim().is_empty())
+                .ok_or("Missing targetTrack in edit request and prepared response")?
         };
         let solve_mode = if resolve {
             "immediate"
@@ -884,7 +891,7 @@ impl AgentSigner {
                 version: 1,
                 patch_digest_sha512: patch_digest_sha512(&expected)?,
                 workspace_id,
-                target_env: target_env.to_owned(),
+                target_track: target_track.to_owned(),
                 solve_mode: solve_mode.to_owned(),
                 cosigner_id: args["cosignerId"]
                     .as_str()

@@ -161,7 +161,7 @@ impl EventHub {
 /// Reads never acquire the solver's workspace mutex or the cross-process file lock.
 pub(super) struct Snapshot {
     pub(super) status: Value,
-    pub(super) envs: Value,
+    pub(super) tracks: Value,
     pub(super) frontier: String,
     pub(super) graph: SemanticGraph,
     pub(super) tips: Vec<String>,
@@ -199,7 +199,7 @@ const fn op_kind_name(op: &GraphOp) -> &'static str {
 fn build_ui_state(
     ws: &KetWorkspaceServer,
     status: &Value,
-    envs: &Value,
+    tracks: &Value,
     frontier: &str,
     tips: &[String],
 ) -> Result<Value, String> {
@@ -390,7 +390,7 @@ fn build_ui_state(
                     "canApproveProposals": p.can_approve_proposals,
                     "canApproveEffects": p.can_approve_effects,
                     "canApproveProtectedWitnesses": p.can_approve_protected_witnesses,
-                    "canApproveEnvs": p.can_approve_envs,
+                    "canApproveTracks": p.can_approve_tracks,
                     "canIssueCerts": p.can_issue_certs,
                     "canLandLens": p.can_land_lens,
                     "canSyncRemote": p.can_sync_remote,
@@ -440,7 +440,7 @@ fn build_ui_state(
         "nodeCount": ws.repo.graph.nodes.len(),
         "tips": tips,
         "status": status,
-        "envs": envs,
+        "tracks": tracks,
         "superpositions": superpositions,
         "causalConflicts": ws.repo.active_causal_conflicts,
         "pendingPatches": pending_patches,
@@ -460,10 +460,10 @@ fn build_ui_state(
 impl Snapshot {
     pub(super) fn capture(ws: &mut KetWorkspaceServer) -> Result<Self, String> {
         let status = ws.call_tool_locked("ket_status", &Value::Null)?;
-        let envs = ws.call_tool_locked("ket_envs", &Value::Null)?;
+        let tracks = ws.call_tool_locked("ket_tracks", &Value::Null)?;
         let frontier = ws.repo.frontier_id();
         let tips = ws.repo.tip_patch_ids_at(&frontier);
-        let ui_state = build_ui_state(ws, &status, &envs, &frontier, &tips)?;
+        let ui_state = build_ui_state(ws, &status, &tracks, &frontier, &tips)?;
         let read_context = ws.build_read_context_data()?;
         let entries = ws.log.entries.try_as_slice()?;
         let mut patch_meta = BTreeMap::new();
@@ -485,7 +485,7 @@ impl Snapshot {
         let fingerprint = WorkspaceDirFingerprint::capture(&store_root);
         Ok(Self {
             status,
-            envs,
+            tracks,
             frontier,
             graph: ws.repo.graph.clone(),
             tips,
@@ -579,8 +579,8 @@ impl Snapshot {
             );
         }
         let mut emitted_proposal_event = false;
-        if let Some(curr_events) = self.envs["emittedEvents"].as_array() {
-            let prev_len = previous.envs["emittedEvents"]
+        if let Some(curr_events) = self.tracks["emittedEvents"].as_array() {
+            let prev_len = previous.tracks["emittedEvents"]
                 .as_array()
                 .map_or(0, Vec::len);
             if curr_events.len() > prev_len {
@@ -589,7 +589,7 @@ impl Snapshot {
                         Some("created") => event_types::PROPOSAL_CREATED,
                         Some("refreshed") => event_types::PROPOSAL_REFRESHED,
                         Some("approved") => event_types::PROPOSAL_APPROVED,
-                        Some("promoted") => event_types::PROPOSAL_PROMOTED,
+                        Some("integrated") => event_types::PROPOSAL_INTEGRATED,
                         Some("deleted") => event_types::PROPOSAL_DELETED,
                         _ => event_types::PROPOSAL_UPDATED,
                     };
@@ -598,7 +598,9 @@ impl Snapshot {
                 }
             }
         }
-        if !emitted_proposal_event && self.frontier == previous.frontier && self.envs != previous.envs
+        if !emitted_proposal_event
+            && self.frontier == previous.frontier
+            && self.tracks != previous.tracks
         {
             events.publish(
                 event_types::PROPOSAL_UPDATED,
@@ -690,7 +692,7 @@ impl Snapshot {
                 };
                 execute_search(&self.graph, &self.frontier, policy.as_ref(), args)
             }
-            "ket_envs" => Ok(self.envs.clone()),
+            "ket_tracks" => Ok(self.tracks.clone()),
             "ket_read" => self.tracking.read_authenticated(
                 &self.graph,
                 &self.frontier,
@@ -1073,7 +1075,7 @@ impl Dispatcher {
         if req["method"] != "tools/call"
             || matches!(
                 name,
-                "ket_read" | "ket_status" | "ket_explore" | "ket_search" | "ket_envs"
+                "ket_read" | "ket_status" | "ket_explore" | "ket_search" | "ket_tracks"
             )
         {
             let profile = self.profile;

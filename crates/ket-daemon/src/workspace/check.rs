@@ -46,7 +46,7 @@ pub(super) struct OnDemandCheckOptions {
     pub(super) symbol: Option<String>,
     pub(super) file: Option<String>,
     pub(super) module: Option<String>,
-    pub(super) target_env: String,
+    pub(super) target_track: Option<String>,
 }
 
 fn parse_optional_bool(args: &Value, key: &str) -> Result<bool, String> {
@@ -129,8 +129,7 @@ pub(super) fn parse_on_demand_options(args: &Value) -> Result<OnDemandCheckOptio
     let symbol = parse_optional_non_empty_str(args, "symbol")?;
     let file = parse_optional_non_empty_str(args, "file")?;
     let module = parse_optional_non_empty_str(args, "module")?;
-    let target_env =
-        parse_optional_non_empty_str(args, "targetEnv")?.unwrap_or_else(|| "dev".to_string());
+    let target_track = parse_optional_non_empty_str(args, "targetTrack")?;
     Ok(OnDemandCheckOptions {
         tests_only,
         typecheck_only,
@@ -139,7 +138,7 @@ pub(super) fn parse_on_demand_options(args: &Value) -> Result<OnDemandCheckOptio
         symbol,
         file,
         module,
-        target_env,
+        target_track,
     })
 }
 

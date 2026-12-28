@@ -22,8 +22,8 @@ pub struct LensRegistryEntry {
     pub key_file: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_modules: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub allowed_envs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty", alias = "allowedEnvs")]
+    pub allowed_tracks: Vec<String>,
     #[serde(default)]
     pub created_at: u64,
 }

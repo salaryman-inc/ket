@@ -162,7 +162,7 @@ pub(super) fn inspect(
     }
 
     let empty_excised = BTreeSet::new();
-    let excised = state.map_or(&empty_excised, |s| &s.env.excised_patch_ids);
+    let excised = state.map_or(&empty_excised, |s| &s.track.excised_patch_ids);
     for entry in &log.entries {
         if excised.contains(&entry.patch.id) {
             continue;
@@ -248,7 +248,7 @@ fn check_prefix_cache(
         return Ok(());
     }
     let empty = BTreeSet::new();
-    let excised = state.map_or(&empty, |s| &s.env.excised_patch_ids);
+    let excised = state.map_or(&empty, |s| &s.track.excised_patch_ids);
     let mut canonical_prefix = String::new();
     let mut dag = CausalDag::default();
     let mut last_writer_by_node = BTreeMap::new();

@@ -7,8 +7,9 @@ use crate::{write_atomic, ContentObjectStore, FrontierCheckpoint, KetWorkspaceSe
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use ket_core::{
-    apply_patch_set, ActorType, BlobRef, CausalPatch, EnvironmentManager, FinalityState, GraphOp,
-    KetRepo, LandingAuthorization, NodeKind, Principal, SemanticGraph, SemanticNode,
+    apply_patch_set, ActorType, BlobRef, CausalPatch, FinalityState, GraphOp, KetRepo,
+    LandingAuthorization, NodeKind, Principal, SemanticGraph, SemanticNode, TrackManager,
+    TracksConfig,
 };
 use ket_crypto::{
     allows_pattern, authorize_cosigner_with_context, authorize_patch_with_context,
@@ -109,6 +110,10 @@ pub struct SyncInventory {
     pub excision_epoch: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub excision_records: Vec<ExcisionSyncRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracks: Option<TracksConfig>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub track_heads: BTreeMap<String, Vec<String>>,
 }
 
 /// Response returned by `GET /v1/repos/{org}/{repo}/sync/refs` and `POST /v1/repos/{org}/{repo}/sync/pull`.
@@ -1084,7 +1089,7 @@ fn policy_from_sync_cert(cert: &ShortLivedCert, local_enrolled: Option<&Capabili
             can_approve_effects: scope.can_approve_effects,
             can_approve_protected_witnesses: scope.can_approve_protected_witnesses,
             can_approve_proposals: scope.can_approve_proposals,
-            can_approve_envs: scope.can_approve_envs.clone(),
+            can_approve_tracks: scope.can_approve_tracks.clone(),
             can_issue_certs: scope.can_issue_certs,
             can_land_lens: scope.can_land_lens,
             can_sync_remote: scope.can_sync_remote,
@@ -1739,6 +1744,12 @@ fn build_push_bundle(
         }
     }
     let excision_epoch = ws.excision_records.last().map_or(0, |r| r.epoch);
+    let track_heads: BTreeMap<String, Vec<String>> = ws
+        .tracks
+        .tracks
+        .iter()
+        .map(|(name, state)| (name.clone(), state.patch_ids.clone()))
+        .collect();
     let inventory = SyncInventory {
         version: 1,
         genesis: digest(&encode(&initial)?),
@@ -1754,6 +1765,8 @@ fn build_push_bundle(
         certs: certs_by_id.into_values().collect(),
         excision_epoch,
         excision_records: ws.excision_records.clone(),
+        tracks: Some(ws.effective_tracks_config()),
+        track_heads,
     };
     let manifest = digest(&encode(&inventory)?);
     let payload = format!("ket-sync-v1:{manifest}");
@@ -2467,15 +2480,16 @@ fn authorize_pulled_patch(
     keys: &KeyRegistry,
     verified_certs: &BTreeMap<String, ShortLivedCert>,
 ) -> Result<()> {
-    let target_env = patch
+    let default_track = ws.default_landing_track();
+    let target_track = patch
         .authorization
         .as_ref()
-        .map_or("dev", |a| a.target_env.as_str());
-    let env_requires_approval = ws
-        .envs
-        .environments
-        .get(target_env)
-        .is_some_and(|e| e.require_approval);
+        .map_or(default_track.as_str(), |a| a.target_track.as_str());
+    let track_requires_approval = ws
+        .tracks
+        .tracks
+        .get(target_track)
+        .is_some_and(|t| t.require_approval);
     let extra_protected = ws.tests.configured_spec_files();
     let touched = touched_targets_in_graph(graph, patch);
 
@@ -2483,9 +2497,9 @@ fn authorize_pulled_patch(
         verified_certs.get(&patch.author)
     {
         if let Some(ref scope) = cert.scope {
-            if !allows_pattern(&scope.allowed_envs, target_env) {
+            if !allows_pattern(&scope.allowed_tracks, target_track) {
                 return Err(format!(
-                    "Synced patch '{}' targets env '{target_env}' outside author certificate scope",
+                    "Synced patch '{}' targets track '{target_track}' outside author certificate scope",
                     patch.id
                 ));
             }
@@ -2512,7 +2526,7 @@ fn authorize_pulled_patch(
         )
     };
 
-    if (author_requires_approval || env_requires_approval) && !patch.co_signed {
+    if (author_requires_approval || track_requires_approval) && !patch.co_signed {
         return Err(format!(
             "Synced patch '{}' requires independent co-signer approval",
             patch.id
@@ -2573,8 +2587,8 @@ fn authorize_pulled_patch(
             cosigner_id,
             &cosigner_policy,
             patch,
-            target_env,
-            env_requires_approval,
+            target_track,
+            track_requires_approval,
             &extra_protected,
             &touched,
         )
@@ -2676,11 +2690,11 @@ fn build_reconciled_patch(
             orig.id, orig.author, orig.intent
         )
     };
-    let target_env = orig
+    let default_track = ws.default_landing_track();
+    let target_track = orig
         .authorization
         .as_ref()
-        .map_or("dev", |a| a.target_env.as_str())
-        .to_string();
+        .map_or_else(|| default_track.clone(), |a| a.target_track.clone());
     let principal = if same_author {
         orig.principal.clone().or_else(|| {
             Some(Principal {
@@ -2728,7 +2742,7 @@ fn build_reconciled_patch(
         version: 1,
         patch_digest_sha512: patch_digest_sha512(&patch)?,
         workspace_id: ws.workspace_id(),
-        target_env,
+        target_track,
         solve_mode: "immediate".to_string(),
         cosigner_id: None,
         cosignature: None,
@@ -2973,26 +2987,76 @@ fn pull_from_store_locked(
     if ws.genesis_graph != initial {
         ws.object_store
             .write_checkpoint_locked(Some("genesis"), "F0", 0, 0, &initial, None, None)?;
-        ws.envs.base_graph = initial.clone();
+        ws.tracks.base_graph = initial.clone();
         ws.genesis_graph = initial;
+    }
+    if let Some(ref track_cfg) = inventory.tracks {
+        track_cfg.validate()?;
+        if !track_cfg.definitions.is_empty() {
+            ws.tracks.apply_config(track_cfg)?;
+            ws.tracks_config = Some(ws.tracks.to_config());
+        }
     }
     if is_diverged {
         for orig in &local_diverged {
             ws.finality.records.remove(&orig.id);
         }
-        ws.envs = EnvironmentManager::new(ws.genesis_graph.clone());
+        let active_cfg = ws.effective_tracks_config();
+        ws.tracks = TrackManager::from_config(ws.genesis_graph.clone(), &active_cfg)?;
         for entry in &log.entries {
-            ws.envs.record_patch(entry.patch.clone());
-            if !verified_excised.contains(&entry.patch.id) {
-                ws.envs.land_in_env("dev", entry.patch.clone())?;
-            }
+            ws.tracks.record_patch(entry.patch.clone());
         }
     } else {
         for entry in &log.entries[common_prefix_len..] {
-            ws.envs.record_patch(entry.patch.clone());
+            ws.tracks.record_patch(entry.patch.clone());
+        }
+    }
+    if inventory.track_heads.is_empty() {
+        let default_landing = ws.default_landing_track();
+        let entries_to_land = if is_diverged {
+            &log.entries[..]
+        } else {
+            &log.entries[common_prefix_len..]
+        };
+        for entry in entries_to_land {
             if !verified_excised.contains(&entry.patch.id) {
-                ws.envs.land_in_env("dev", entry.patch.clone())?;
+                let target_track = entry
+                    .patch
+                    .authorization
+                    .as_ref()
+                    .map(|a| a.target_track.as_str())
+                    .filter(|name| ws.tracks.tracks.contains_key(*name))
+                    .unwrap_or(default_landing.as_str())
+                    .to_string();
+                ws.tracks
+                    .land_in_track(&target_track, entry.patch.clone())?;
             }
+        }
+    } else {
+        let committed_ids: BTreeSet<&str> = log.entries.iter().map(|e| e.patch.id.as_str()).collect();
+        for (track_name, head_ids) in &inventory.track_heads {
+            if !ws.tracks.tracks.contains_key(track_name) {
+                return Err(format!(
+                    "Synced track_heads references unknown track '{track_name}'"
+                ));
+            }
+            for pid in head_ids {
+                if !committed_ids.contains(pid.as_str()) || verified_excised.contains(pid) {
+                    return Err(format!(
+                        "Synced track_heads for '{track_name}' references unknown or excised patch '{pid}'"
+                    ));
+                }
+            }
+            let _ = ws.tracks.materialize_graph(head_ids)?;
+            if let Some(track_state) = ws.tracks.tracks.get_mut(track_name) {
+                if track_state.patch_ids != *head_ids {
+                    track_state.patch_ids.clone_from(head_ids);
+                    track_state.frontier_index = head_ids.len();
+                }
+            }
+        }
+        if !ws.tracks.proposals.is_empty() {
+            ws.tracks.refresh_all_proposals();
         }
     }
     if has_new_excision {
@@ -3006,7 +3070,7 @@ fn pull_from_store_locked(
         }
         ws.excised_patch_ids.clone_from(&verified_excised);
         ws.excision_records.clone_from(&inventory.excision_records);
-        ws.envs.excise_patches(&ws.excised_patch_ids);
+        ws.tracks.excise_patches(&ws.excised_patch_ids);
     }
     for (id, cert) in verified_certs {
         ws.keys

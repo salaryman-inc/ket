@@ -47,7 +47,7 @@ pub use lms::{
     ReleaseTrustRoot, ReleaseTrustRootStatus, DEFAULT_LOW_LEAF_PERCENT, DEFAULT_LOW_LEAF_THRESHOLD,
     D_INTR, D_LEAF, D_MESG, D_PBLC,
 };
-pub use policy::{OrgCapabilityPolicy, RepoCapabilityOverride};
+pub use policy::{OrgCapabilityPolicy, OrgTrackPolicyRule, RepoCapabilityOverride};
 pub use provenance::{
     build_signed_slsa_provenance_bundle, build_slsa_provenance_bundle,
     canonical_slsa_statement_payload, sign_slsa_provenance_bundle, slsa_statement_digest_sha512,
@@ -183,7 +183,7 @@ pub fn canonical_landing_approval_payload(
         "version": auth.version,
         "patchDigestSha512": auth.patch_digest_sha512,
         "workspaceId": auth.workspace_id,
-        "targetEnv": auth.target_env,
+        "targetTrack": auth.target_track,
         "solveMode": auth.solve_mode,
         "humanCosignerId": cosigner_id,
     });
@@ -216,14 +216,14 @@ pub fn canonical_rpc_action_payload(
 
 /// Canonical ML-DSA-87 signing payload for proposal approvals.
 ///
-/// Cryptographically binds workspace/tenant, proposal slug, target environment, base frontier,
+/// Cryptographically binds workspace/tenant, proposal slug, target track, base frontier,
 /// ordered patch set digest, approver identity, optional certificate ID, replay-protection nonce,
 /// and Unix timestamp.
 #[allow(clippy::too_many_arguments)]
 pub fn canonical_proposal_approval_payload(
     workspace_id: &str,
     slug: &str,
-    target_env: &str,
+    target_track: &str,
     base_frontier: &str,
     patch_ids_digest: &str,
     approver_id: &str,
@@ -235,7 +235,7 @@ pub fn canonical_proposal_approval_payload(
         "version": 2,
         "workspaceId": workspace_id,
         "slug": slug,
-        "targetEnv": target_env,
+        "targetTrack": target_track,
         "baseFrontier": base_frontier,
         "patchIdsDigest": patch_ids_digest,
         "approverId": approver_id,
@@ -275,7 +275,7 @@ pub fn sign_landing_approval(
 pub fn verify_landing_approval(auth: &LandingAuthorization, cosigner_kp: &ActorKeyPair) -> bool {
     if auth.version != 1
         || auth.workspace_id.is_empty()
-        || auth.target_env.is_empty()
+        || auth.target_track.is_empty()
         || !matches!(auth.solve_mode.as_str(), "immediate" | "queue")
     {
         return false;
@@ -345,7 +345,7 @@ pub fn verify_patch_signature(patch: &CausalPatch, kp: &ActorKeyPair) -> bool {
         };
         if auth.version != 1
             || auth.workspace_id.is_empty()
-            || auth.target_env.is_empty()
+            || auth.target_track.is_empty()
             || !matches!(auth.solve_mode.as_str(), "immediate" | "queue")
             || auth.patch_digest_sha512 != expected_digest
         {
@@ -429,9 +429,9 @@ pub struct CapabilityPolicy {
     /// Permission to approve proposals (`ket_proposal_approve`) authored by another actor.
     #[serde(default)]
     pub can_approve_proposals: bool,
-    /// Environments this principal can co-sign direct landings into or approve promotions for (e.g. `["staging", "prod"]` or `["*"]`).
+    /// Tracks this principal can co-sign direct landings into or approve integrations for (e.g. `["staging", "prod"]` or `["*"]`).
     #[serde(default)]
-    pub can_approve_envs: Vec<String>,
+    pub can_approve_tracks: Vec<String>,
     /// Permission to issue attenuated short-lived certificates to other actors.
     #[serde(default)]
     pub can_issue_certs: bool,
@@ -468,7 +468,7 @@ impl Default for CapabilityPolicy {
             can_approve_effects: false,
             can_approve_protected_witnesses: false,
             can_approve_proposals: false,
-            can_approve_envs: vec![],
+            can_approve_tracks: vec![],
             can_issue_certs: false,
             can_land_lens: true,
             can_sync_remote: false,
@@ -494,7 +494,7 @@ impl CapabilityPolicy {
             can_approve_effects: true,
             can_approve_protected_witnesses: true,
             can_approve_proposals: true,
-            can_approve_envs: vec!["*".to_string()],
+            can_approve_tracks: vec!["*".to_string()],
             can_issue_certs: true,
             can_land_lens: true,
             can_sync_remote: true,
@@ -518,7 +518,7 @@ impl CapabilityPolicy {
             can_approve_effects: true,
             can_approve_protected_witnesses: true,
             can_approve_proposals: true,
-            can_approve_envs: vec!["*".to_string()],
+            can_approve_tracks: vec!["*".to_string()],
             can_issue_certs: true,
             can_land_lens: true,
             can_sync_remote: true,
@@ -534,8 +534,8 @@ impl CapabilityPolicy {
         self.can_approve_effects = true;
         self.can_approve_protected_witnesses = true;
         self.can_approve_proposals = true;
-        if self.can_approve_envs.is_empty() {
-            self.can_approve_envs = vec!["*".to_string()];
+        if self.can_approve_tracks.is_empty() {
+            self.can_approve_tracks = vec!["*".to_string()];
         }
         if self.allowed_secret_scopes.is_empty() {
             self.allowed_secret_scopes = default_star_patterns();
@@ -549,11 +549,11 @@ impl CapabilityPolicy {
         self.can_rotate_deks = true;
     }
 
-    pub fn has_any_approval_capability(&self, target_env: &str) -> bool {
+    pub fn has_any_approval_capability(&self, target_track: &str) -> bool {
         self.can_approve_effects
             || self.can_approve_protected_witnesses
             || self.can_approve_proposals
-            || allows_pattern(&self.can_approve_envs, target_env)
+            || allows_pattern(&self.can_approve_tracks, target_track)
     }
 
     /// Returns `true` if this policy grants read access to `module` (handling both `/` and `__` separators).
@@ -596,7 +596,7 @@ impl CapabilityPolicy {
             && (!self.can_approve_effects || parent.can_approve_effects)
             && (!self.can_approve_protected_witnesses || parent.can_approve_protected_witnesses)
             && (!self.can_approve_proposals || parent.can_approve_proposals)
-            && patterns_attenuate(&parent.can_approve_envs, &self.can_approve_envs)
+            && patterns_attenuate(&parent.can_approve_tracks, &self.can_approve_tracks)
             && (!self.can_issue_certs || parent.can_issue_certs)
             && (!self.can_land_lens || parent.can_land_lens)
             && (!self.can_sync_remote || parent.can_sync_remote)
@@ -605,6 +605,17 @@ impl CapabilityPolicy {
             && (!self.can_manage_scopes || parent.can_manage_scopes)
             && (!self.can_rotate_deks || parent.can_rotate_deks)
     }
+}
+
+fn split_single_segment_glob(pattern: &str) -> Option<(&str, &str)> {
+    if pattern == "*" || pattern.contains('/') {
+        return None;
+    }
+    let (prefix, suffix) = pattern.split_once('*')?;
+    if suffix.contains('*') {
+        return None;
+    }
+    Some((prefix, suffix))
 }
 
 fn pattern_covers(pattern: &str, value: &str) -> bool {
@@ -619,6 +630,19 @@ fn pattern_covers(pattern: &str, value: &str) -> bool {
     if let Some(prefix) = pattern.strip_suffix("/*") {
         if let Some(rest) = value.strip_prefix(prefix).and_then(|s| s.strip_prefix('/')) {
             return !rest.is_empty() && rest != "**" && !rest.contains('/');
+        }
+    }
+    if let Some((prefix, suffix)) = split_single_segment_glob(pattern) {
+        if value.contains('/') {
+            return false;
+        }
+        if let Some((val_prefix, val_suffix)) = split_single_segment_glob(value) {
+            return val_prefix.starts_with(prefix) && val_suffix.ends_with(suffix);
+        }
+        if !value.contains('*') {
+            return value.starts_with(prefix)
+                && value.ends_with(suffix)
+                && value.len() >= prefix.len() + suffix.len();
         }
     }
     false
@@ -685,7 +709,7 @@ pub fn intersect_capability_policies(a: &CapabilityPolicy, b: &CapabilityPolicy)
         can_approve_protected_witnesses: a.can_approve_protected_witnesses
             && b.can_approve_protected_witnesses,
         can_approve_proposals: a.can_approve_proposals && b.can_approve_proposals,
-        can_approve_envs: intersect_patterns(&a.can_approve_envs, &b.can_approve_envs),
+        can_approve_tracks: intersect_patterns(&a.can_approve_tracks, &b.can_approve_tracks),
         can_issue_certs: a.can_issue_certs && b.can_issue_certs,
         can_land_lens: a.can_land_lens && b.can_land_lens,
         can_sync_remote: a.can_sync_remote && b.can_sync_remote,
@@ -949,15 +973,15 @@ pub fn authorize_patch_with_context(
 }
 
 /// Verify that an independent co-signing principal holds the specific capabilities required
-/// to authorize a patch's escalated effects, protected witness edits, target environment, or approval gate.
+/// to authorize a patch's escalated effects, protected witness edits, target track, or approval gate.
 pub fn authorize_cosigner(
     author_policy: &CapabilityPolicy,
     author_requires_approval: bool,
     cosigner_id: &str,
     cosigner_policy: &CapabilityPolicy,
     patch: &CausalPatch,
-    target_env: &str,
-    env_requires_approval: bool,
+    target_track: &str,
+    track_requires_approval: bool,
 ) -> Result<(), String> {
     authorize_cosigner_with_context(
         author_policy,
@@ -965,8 +989,8 @@ pub fn authorize_cosigner(
         cosigner_id,
         cosigner_policy,
         patch,
-        target_env,
-        env_requires_approval,
+        target_track,
+        track_requires_approval,
         &[],
         &[],
     )
@@ -981,8 +1005,8 @@ pub fn authorize_cosigner_with_context(
     cosigner_id: &str,
     cosigner_policy: &CapabilityPolicy,
     patch: &CausalPatch,
-    target_env: &str,
-    env_requires_approval: bool,
+    target_track: &str,
+    track_requires_approval: bool,
     extra_protected_patterns: &[String],
     touched_targets: &[String],
 ) -> Result<(), String> {
@@ -1024,17 +1048,18 @@ pub fn authorize_cosigner_with_context(
         ));
     }
 
-    if env_requires_approval && !allows_pattern(&cosigner_policy.can_approve_envs, target_env) {
+    if track_requires_approval && !allows_pattern(&cosigner_policy.can_approve_tracks, target_track)
+    {
         return Err(format!(
-            "Co-signer {cosigner_id} is not authorized to approve landings into {target_env}"
+            "Co-signer {cosigner_id} is not authorized to approve landings into {target_track}"
         ));
     }
 
     if author_requires_approval
         && !needs_effect_approval
         && !touches_protected
-        && !env_requires_approval
-        && !cosigner_policy.has_any_approval_capability(target_env)
+        && !track_requires_approval
+        && !cosigner_policy.has_any_approval_capability(target_track)
     {
         return Err(format!(
             "Co-signer {cosigner_id} lacks approval capabilities"
@@ -1043,9 +1068,9 @@ pub fn authorize_cosigner_with_context(
 
     if !needs_effect_approval
         && !touches_protected
-        && !env_requires_approval
+        && !track_requires_approval
         && !author_requires_approval
-        && !cosigner_policy.has_any_approval_capability(target_env)
+        && !cosigner_policy.has_any_approval_capability(target_track)
     {
         return Err(format!(
             "Co-signer {cosigner_id} lacks approval capabilities"
@@ -1447,7 +1472,7 @@ pub struct CertScope {
     /// Confidentiality / secret scope patterns readable by the certificate subject (default `[]`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_secret_scopes: Vec<String>,
-    pub allowed_envs: Vec<String>,
+    pub allowed_tracks: Vec<String>,
     pub allow_network_effects: bool,
     pub allow_db_effects: bool,
     /// Wire name retained as `requireHumanApproval` so previously signed certificates preserve identical canonical payloads.
@@ -1462,7 +1487,7 @@ pub struct CertScope {
     #[serde(default, skip_serializing_if = "is_false")]
     pub can_approve_proposals: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub can_approve_envs: Vec<String>,
+    pub can_approve_tracks: Vec<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub can_issue_certs: bool,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -1486,7 +1511,7 @@ impl Default for CertScope {
             allowed_modules: vec!["*".to_string()],
             allowed_read_modules: default_star_patterns(),
             allowed_secret_scopes: vec![],
-            allowed_envs: vec!["dev".to_string()],
+            allowed_tracks: vec!["*".to_string()],
             allow_network_effects: false,
             allow_db_effects: false,
             require_approval: false,
@@ -1494,7 +1519,7 @@ impl Default for CertScope {
             can_approve_effects: false,
             can_approve_protected_witnesses: false,
             can_approve_proposals: false,
-            can_approve_envs: vec![],
+            can_approve_tracks: vec![],
             can_issue_certs: false,
             can_land_lens: false,
             can_sync_remote: false,
@@ -1578,8 +1603,11 @@ pub fn verify_cert_attenuation(
         if child_scope.can_approve_proposals && !issuer_policy.can_approve_proposals {
             return Err("Child certificate cannot grant canApproveProposals beyond issuer policy".to_string());
         }
-        if !patterns_attenuate(&issuer_policy.can_approve_envs, &child_scope.can_approve_envs) {
-            return Err("Child certificate canApproveEnvs exceeds issuer policy".to_string());
+        if !patterns_attenuate(
+            &issuer_policy.can_approve_tracks,
+            &child_scope.can_approve_tracks,
+        ) {
+            return Err("Child certificate canApproveTracks exceeds issuer policy".to_string());
         }
         if child_scope.can_issue_certs && !issuer_policy.can_issue_certs {
             return Err("Child certificate cannot grant canIssueCerts beyond issuer policy".to_string());
@@ -1644,8 +1672,10 @@ pub fn verify_cert_attenuation(
                 "Child certificate allowedSecretScopes exceeds issuer certificate scope".to_string(),
             );
         }
-        if !patterns_attenuate(&parent_scope.allowed_envs, &child_scope.allowed_envs) {
-            return Err("Child certificate allowedEnvs exceeds issuer certificate scope".to_string());
+        if !patterns_attenuate(&parent_scope.allowed_tracks, &child_scope.allowed_tracks) {
+            return Err(
+                "Child certificate allowedTracks exceeds issuer certificate scope".to_string(),
+            );
         }
         if child_scope.allow_network_effects && !parent_scope.allow_network_effects {
             return Err("Child certificate cannot grant allowNetworkEffects beyond issuer cert".to_string());
@@ -1665,8 +1695,11 @@ pub fn verify_cert_attenuation(
         if child_scope.can_approve_proposals && !parent_scope.can_approve_proposals {
             return Err("Child certificate cannot grant canApproveProposals beyond issuer cert".to_string());
         }
-        if !patterns_attenuate(&parent_scope.can_approve_envs, &child_scope.can_approve_envs) {
-            return Err("Child certificate canApproveEnvs exceeds issuer cert".to_string());
+        if !patterns_attenuate(
+            &parent_scope.can_approve_tracks,
+            &child_scope.can_approve_tracks,
+        ) {
+            return Err("Child certificate canApproveTracks exceeds issuer cert".to_string());
         }
         if child_scope.can_issue_certs && !parent_scope.can_issue_certs {
             return Err("Child certificate cannot grant canIssueCerts beyond issuer cert".to_string());
@@ -2996,7 +3029,7 @@ mod tests {
                 can_approve_effects: c_eff,
                 can_approve_protected_witnesses: c_wit,
                 can_approve_proposals: c_prev,
-                can_approve_envs: c_envs.iter().copied().map(String::from).collect(),
+                can_approve_tracks: c_envs.iter().copied().map(String::from).collect(),
                 ..CapabilityPolicy::default()
             };
             let mut p = sample_patch("p_cosign", author_id, target);
@@ -3898,7 +3931,7 @@ mod tests {
             version: 1,
             patch_digest_sha512: patch_digest_sha512(&valid_cosigned).unwrap(),
             workspace_id: "ket-ws-v1:test".to_string(),
-            target_env: "prod".to_string(),
+            target_track: "prod".to_string(),
             solve_mode: "immediate".to_string(),
             cosigner_id: None,
             cosignature: None,
@@ -3976,7 +4009,7 @@ mod tests {
             version: 1,
             patch_digest_sha512: digest,
             workspace_id: "ws-1".to_string(),
-            target_env: "prod".to_string(),
+            target_track: "prod".to_string(),
             solve_mode: "immediate".to_string(),
             cosigner_id: None,
             cosignature: None,
@@ -4049,5 +4082,91 @@ mod tests {
                 "payload must start with domain tag and contain non-empty JSON body"
             );
         }
+    }
+
+    #[test]
+    fn org_capability_policy_enforces_glob_track_ceilings() {
+        assert!(allows_pattern(&["*-prod".to_string()], "eu-prod"));
+        assert!(allows_pattern(&["*-prod".to_string()], "us-prod"));
+        assert!(!allows_pattern(&["*-prod".to_string()], "staging"));
+        assert!(allows_pattern(&["prod*".to_string()], "prod"));
+        assert!(allows_pattern(&["prod*".to_string()], "prod-eu"));
+        assert!(patterns_attenuate(
+            &["*-prod".to_string()],
+            &["eu-prod".to_string(), "us-*-prod".to_string()]
+        ));
+        assert!(!patterns_attenuate(
+            &["*-prod".to_string()],
+            &["prod*".to_string()]
+        ));
+
+        let mut org = OrgCapabilityPolicy::new("acme", CapabilityPolicy::operator_full());
+        org.track_policies.push(OrgTrackPolicyRule {
+            track_pattern: "*-prod".to_string(),
+            require_approval: true,
+            min_verification_tier: ket_core::VerificationTier::RunnerAttested,
+            require_protected: true,
+            required_integrate_from: vec!["canary".to_string(), "qa".to_string()],
+            forbid_disabled_secret_scope: true,
+        });
+
+        let weak_cfg: ket_core::TracksConfig = serde_json::from_value(serde_json::json!({
+            "defaultLanding": "dev",
+            "defaultProposalBase": "eu-prod",
+            "definitions": {
+                "dev": { "requireApproval": false },
+                "canary": { "integrateFrom": ["dev"], "requireApproval": false },
+                "eu-prod": {
+                    "integrateFrom": ["canary"],
+                    "requireApproval": false,
+                    "minVerificationTier": "runner_attested",
+                    "protected": true
+                }
+            }
+        }))
+        .unwrap();
+        let err = org
+            .validate_tracks_config("payments", &weak_cfg, &["*".to_string()])
+            .unwrap_err();
+        assert!(err.contains("requireApproval=true"), "{err}");
+
+        let weak_tier_cfg: ket_core::TracksConfig = serde_json::from_value(serde_json::json!({
+            "defaultLanding": "dev",
+            "defaultProposalBase": "eu-prod",
+            "definitions": {
+                "dev": { "requireApproval": false },
+                "canary": { "integrateFrom": ["dev"], "requireApproval": false },
+                "eu-prod": {
+                    "integrateFrom": ["canary"],
+                    "requireApproval": true,
+                    "minVerificationTier": "self_attested",
+                    "protected": true
+                }
+            }
+        }))
+        .unwrap();
+        let err = org
+            .validate_tracks_config("payments", &weak_tier_cfg, &["*".to_string()])
+            .unwrap_err();
+        assert!(err.contains("minVerificationTier"), "{err}");
+
+        let valid_cfg: ket_core::TracksConfig = serde_json::from_value(serde_json::json!({
+            "defaultLanding": "dev",
+            "defaultProposalBase": "eu-prod",
+            "definitions": {
+                "dev": { "requireApproval": false },
+                "canary": { "integrateFrom": ["dev"], "requireApproval": false },
+                "eu-prod": {
+                    "integrateFrom": ["canary"],
+                    "requireApproval": true,
+                    "minVerificationTier": "runner_attested",
+                    "secretScope": "secrets/eu-prod",
+                    "protected": true
+                }
+            }
+        }))
+        .unwrap();
+        org.validate_tracks_config("payments", &valid_cfg, &["*".to_string()])
+            .unwrap();
     }
 }
