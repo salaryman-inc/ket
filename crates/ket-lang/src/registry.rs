@@ -61,6 +61,12 @@ pub struct IncrementalRelinkReport {
 }
 
 pub trait LanguageAdapter: Send + Sync {
+    /// Return lossless structural units or explicitly opt into bounded line merging.
+    /// Errors (including unsupported handlers) are terminal.
+    fn merge_units(&self, _source: &str) -> Result<crate::source_merge::Units, String> {
+        Err("Adapter does not support lossless source merging".into())
+    }
+
     fn id(&self) -> &str;
     fn extensions(&self) -> Vec<&str>;
 

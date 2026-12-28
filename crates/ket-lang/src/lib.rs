@@ -5,6 +5,7 @@ pub mod contracts;
 mod files;
 mod formatters;
 pub mod storage_codec;
+pub mod source_merge;
 pub mod text_merge;
 pub use assets::{
     asset_bytes, asset_bytes_with_store, asset_node, asset_node_from_blob_ref, binary_asset_digest,

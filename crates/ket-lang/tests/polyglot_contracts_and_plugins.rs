@@ -758,7 +758,29 @@ fn openapi_extractors_and_linker_handle_multibyte_utf8_across_window_boundaries(
 #[derive(Debug)]
 struct RawSilentFailAdapter;
 
+#[test]
+fn failing_merge_hook_cannot_fall_back_to_clean_lines() {
+    let (base, a, b) = ("a\nb\nc", "A\nb\nc", "a\nb\nC");
+    assert!(
+        ket_lang::text_merge::merge(base.as_bytes(), a.as_bytes(), b.as_bytes())
+            .unwrap()
+            .conflicts
+            .is_empty()
+    );
+    assert_eq!(
+        ket_lang::source_merge::merge(&RawSilentFailAdapter, base, &[a, b]).unwrap_err(),
+        "plugin failed"
+    );
+}
+
 impl LanguageAdapter for RawSilentFailAdapter {
+    fn merge_units(&self, source: &str) -> Result<ket_lang::source_merge::Units, String> {
+        if source.starts_with('A') {
+            return Err("plugin failed".into());
+        }
+        Ok(ket_lang::source_merge::Units::Lines)
+    }
+
     #[allow(clippy::unnecessary_literal_bound)]
     fn id(&self) -> &str {
         "rawfail"

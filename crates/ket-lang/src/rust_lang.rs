@@ -445,6 +445,11 @@ pub(super) fn test_cases(source: &str) -> Vec<(String, String)> {
 pub struct RustLanguageAdapter;
 
 impl LanguageAdapter for RustLanguageAdapter {
+    fn merge_units(&self, source: &str) -> Result<crate::source_merge::Units, String> {
+        syn::parse_str::<syn::Item>(source).map_err(|e| e.to_string())?;
+        Ok(crate::source_merge::Units::Lines)
+    }
+
     #[allow(clippy::unnecessary_literal_bound)]
     fn id(&self) -> &str {
         "rs"

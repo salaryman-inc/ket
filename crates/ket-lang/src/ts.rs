@@ -568,6 +568,42 @@ pub fn project_asset_nodes(graph: &SemanticGraph) -> Vec<ProjectedAsset> {
 pub struct TypeScriptLanguageAdapter;
 
 impl LanguageAdapter for TypeScriptLanguageAdapter {
+    fn merge_units(&self, source: &str) -> Result<crate::source_merge::Units, String> {
+        use crate::source_merge::Units;
+        let allocator = Allocator::default();
+        let parsed = Parser::new(&allocator, source, SourceType::tsx()).parse();
+        let [statement] = parsed.program.body.as_slice() else {
+            return Err("Expected one declaration".into());
+        };
+        if !parsed.errors.is_empty() || !parsed.program.directives.is_empty() {
+            return Err("Invalid TypeScript declaration".into());
+        }
+        let span = |s: oxc_span::Span| s.start as usize..s.end as usize;
+        let function = |f: &oxc_ast::ast::Function<'_>| {
+            f.body.as_ref().map_or(Units::Lines, |body| {
+                Units::Structural(body.statements.iter().map(|s| span(s.span())).collect())
+            })
+        };
+        let class = |c: &oxc_ast::ast::Class<'_>| {
+            Units::Structural(c.body.body.iter().map(|s| span(s.span())).collect())
+        };
+        Ok(match statement {
+            Statement::FunctionDeclaration(f) => function(f),
+            Statement::ClassDeclaration(c) => class(c),
+            Statement::ExportNamedDeclaration(e) => match &e.declaration {
+                Some(Declaration::FunctionDeclaration(f)) => function(f),
+                Some(Declaration::ClassDeclaration(c)) => class(c),
+                _ => Units::Lines,
+            },
+            Statement::ExportDefaultDeclaration(e) => match &e.declaration {
+                ExportDefaultDeclarationKind::FunctionDeclaration(f) => function(f),
+                ExportDefaultDeclarationKind::ClassDeclaration(c) => class(c),
+                _ => Units::Lines,
+            },
+            _ => Units::Lines,
+        })
+    }
+
     #[allow(clippy::unnecessary_literal_bound)]
     fn id(&self) -> &str {
         "ts"

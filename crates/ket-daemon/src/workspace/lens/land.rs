@@ -53,6 +53,8 @@ pub struct SuperpositionDetail {
     pub symbol: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_reason: Option<String>,
     pub variants: Vec<SuperpositionVariantSummary>,
 }
 
@@ -82,6 +84,7 @@ impl SuperpositionDetail {
             })
             .collect();
         Self {
+            merge_reason: None,
             resolution: node.resolution.clone(),
             age_secs: node
                 .resolution
@@ -522,6 +525,9 @@ fn format_superpositions_human(out: &mut String, superpositions: &[Superposition
         let _ = writeln!(out, "{label} on {} ({}){loc}:", sup.symbol, sup.node_id);
         if let Some(state) = &sup.resolution {
             let _ = writeln!(out, "  {state}");
+        }
+        if let Some(reason) = &sup.merge_reason {
+            let _ = writeln!(out, "  {reason}");
         }
         for (idx, v) in sup.variants.iter().enumerate() {
             let base = v
@@ -2006,7 +2012,7 @@ pub fn land_human_lens_with_options(
         match result {
             Ok(mut outcome) => {
                 if let Some((mut request, code)) =
-                    server.clean_resolution(&outcome, actor_id, &correlation)
+                    server.clean_resolution(&mut outcome, actor_id, &correlation)
                 {
                     if let Some(key) = signer
                         .as_ref()

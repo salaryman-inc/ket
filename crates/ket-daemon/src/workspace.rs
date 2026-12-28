@@ -7347,7 +7347,19 @@ impl KetWorkspaceServer {
                     }));
                 }
                 let text_request = args.get("textMerge");
-                let resolve_payload = if let Some(request) = text_request {
+                let source_merge = args["sourceMerge"] == true;
+                let resolve_payload = if source_merge {
+                    if access != NodeReadAccess::Full
+                        || ["code", "take", "baseVariant", "edits", "textMerge"]
+                            .iter()
+                            .any(|k| !args[*k].is_null())
+                        || args["parents"]
+                            != json!(sup.variants.iter().map(|v| &v.patch_id).collect::<Vec<_>>())
+                    {
+                        return Err("sourceMerge requires full read access, exact active parents and no other resolution mode".into());
+                    }
+                    ket_lang::surgical::ResolvePayload::Code(self.source_merge(&sup)?)
+                } else if let Some(request) = text_request {
                     if access != NodeReadAccess::Full
                         || ["code", "take", "baseVariant", "edits"]
                             .iter()
@@ -7417,7 +7429,9 @@ impl KetWorkspaceServer {
                 };
 
                 let lang = sup.base.language.clone();
-                let bound = if lang == "asset" {
+                let bound = if source_merge {
+                    self.bind_source_merge(&sup, &code)?
+                } else if lang == "asset" {
                     self.bind_asset_edit(
                         &self.repo.graph,
                         Some(node_id.as_str()),
@@ -7500,14 +7514,18 @@ impl KetWorkspaceServer {
                     None => supersedes.clone(),
                 };
                 let correlation = ket_core::PatchCorrelation::from_args(args)?;
+                let rationale = args["rationale"]
+                    .as_str()
+                    .unwrap_or("Synthesize superposition");
                 let mut synth_patch = CausalPatch {
                     metadata: correlation.metadata,
                     id: synth_id.clone(),
                     author: synth_actor.to_string(),
-                    intent: args["rationale"]
-                        .as_str()
-                        .unwrap_or("Synthesize superposition")
-                        .to_string(),
+                    intent: if source_merge {
+                        Self::source_intent(&sup.base, rationale)?
+                    } else {
+                        rationale.to_owned()
+                    },
                     goal_id: correlation.goal_id,
                     base_frontier: self.repo.frontier_id(),
                     parents,
