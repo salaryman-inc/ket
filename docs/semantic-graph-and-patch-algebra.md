@@ -41,7 +41,7 @@ In Ket, an edit is not a unified line diff. It is a **typed patch** (`CausalPatc
 | `MoveNode` | Moves a node to a different module; all callers automatically get updated imports on projection. |
 | `ResolveSuperposition` | Collapses a multi-variant conflict (`A ⊕ B`) on a node into one unified implementation, explicitly listing the superseded patch IDs. |
 
-Because these operations target stable IDs rather than line numbers, Ket can decide **mathematically** how any two concurrent operations interact:
+Ket currently classifies concurrent operations by their kinds and target identities. Two body edits can compete even when they touch different lines.
 
 | Operation A | Operation B | Result |
 | --- | --- | --- |
@@ -62,18 +62,27 @@ Every `CausalPatch` records three things:
 1. **`assumes` (Why the edit is valid):**
    - Whenever an agent edits a function, Ket automatically records **contract assumptions** for every referenced symbol (the exact signature/contract hash the author saw).
    - It can also record **behavioral tag assumptions** and **graph query assumptions** (for example, asserting the exact list of implementations in a module).
-   - Every patch also carries its **base Frontier** (`base_frontier`) and explicit **causal parents** (`parents`), so Ket can tell the difference between a stale concurrent write (which must form a superposition) and a deliberate follow-up write after reading the latest version (which cleanly advances).
+   - Every patch also carries its **base Frontier** (`base_frontier`) and explicit **causal parents** (`parents`), so Ket can tell the difference between a concurrent edit based on an earlier body and a follow-up that already incorporates the first change.
 2. **`mutates` (What changed):** The list of typed `GraphOp`s.
 3. **`witnesses` (How to prove it works):** Inline assertions or project test cases attached to the patch so verification — and later conflict resolution — knows what guarantees must survive.
 
 ## 4. First-Class Superpositions (`A ⊕ B`)
 
-In Git, a conflict corrupts files with `<<<<<<<` markers and halts rebases until somebody untangles it. In Ket, **a conflict is a structured value stored cleanly in the graph**:
+Today, Ket stores competing body edits as a structured value in the graph. The [workspace three-way merge](../crates/ket-daemon/src/workspace/lens/merge.rs) can splice clean declarations during sync, but it does not merge lines inside a locally edited declaration.
 
 - If Agent A adds idempotency checking to `processPayment` and Agent B adds fraud checking to `processPayment` from the same base Frontier, `processPayment` enters a **Superposition** holding the base version plus both competing variants and their witnesses.
 - **Unrelated work is never blocked:** Every other patch touching other functions keeps advancing into the Frontier immediately.
 - **Collapse requires full coverage and conservation:** Resolving a superposition (`ket_resolve` / `ket resolve`) produces a signed `ResolveSuperposition` patch that must name the exact current set of competing variants. If a third edit arrives concurrently on the same node, it is treated as a fresh conflict rather than silently overwritten; unrelated operations bundled in a superseded patch are never silently dropped.
 - **Both sides' witnesses stay enforced:** The unified resolution must pass compilation plus the witnesses from both competing variants.
+
+### Planned reconciliation within one node
+
+Under [#247](https://github.com/salaryman-inc/ket/issues/247), Ket could combine the two checks in `processPayment` automatically if they affect independent regions and pass verification. The original whole-body writes still compete. A separate resolution records the combined result and preserves both authors’ signed contributions.
+
+1. **Establish the inputs.** Apply the existing commutation and conflict rules first. For competing source edits, verify the common base, node identity, schema, projection context and complete set of variants. Preserve dirty local work during sync.
+2. **Propose a combined body.** Try the [adapter’s structural merge](languages-and-polyglot.md#merging-inside-a-declaration) when available. If the adapter lacks that capability or abstains, try a bounded three-way merge on lossless source where eligible. A concrete incompatibility blocks this fallback.
+3. **Verify the combined state.** Reparse and bind the candidate in context. Rebuild edges, symbol spans, contracts and assumptions. Check that every contribution survives, then run the required type checks, tests and witnesses from all variants. For example, two edits might each apply the same discount on different lines. A witness checking the final price can reject the double discount even when the lines merge cleanly.
+4. **Record or retain.** When policy permits, record a signed resolution covering the exact variants. Preserve unrelated operations and allow the server to replay the result without executing the adapter. A new variant invalidates a pending resolution. If the result depends on arrival order, verification fails or the inputs are ambiguous, retain the variants and explain what remains unresolved.
 
 ## 5. The Continuous Frontier Solver
 
