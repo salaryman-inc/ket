@@ -67,11 +67,39 @@ Each invocation writes one JSON-RPC 2.0 request line to plugin `stdin` and reads
 
 This protocol enables external adapters for Go, Java, C#, Ruby, and [Blood (`blood-lang`)](https://blood-lang.org/) (#100) without forking Ket.
 
-### Roadmap: First-Class Installable Plugin Ecosystem (#206, #207)
+### Plugin lifecycle roadmap
 
-To make external languages true first-class citizens (the Terraform-provider model) and keep core `ket` lightweight:
-- **[#206](https://github.com/salaryman-inc/ket/issues/206):** Replaces hardcoded extension checks in `ket-daemon/src/workspace/lens.rs` with dynamic `LanguageRegistry` lookup, adds persistent warm sandboxed plugin sessions + batched RPC (`parse_files`, `project_files`), adds optional `plugin/discover_tests` for `redToGreen` parity, and introduces signed official & custom/private plugin sources with `~/.ket/plugins/` caching and `ket plugin {source,install,sync,list,verify,remove,bundle,test}`.
-- **[#207](https://github.com/salaryman-inc/ket/issues/207):** Once `#206` is proven, extracts Ket's four first-party Rust adapters (`ts`, `rust`, `python`, `svelte`) into standalone official Rust plugin binaries (`ket-lang-*`) auto-detected on `ket init`—keeping `ket-server` completely plugin-free during algebraic `sync/push` replay.
+**Today**, the [CLI working-tree diff](../crates/ket-cli/src/daily/tree.rs) can show unified line diffs. The [generic asset handler](../crates/ket-lang/src/resource.rs) records a body change against one file identity. Concurrent writes to that identity can still produce a whole-file superposition. The following design describes planned behavior.
+
+#### Working without a plugin
+
+Under [#245](https://github.com/salaryman-inc/ket/issues/245), a team tracking Go before adopting a Go adapter can merge edits to separate functions using ordinary text rules. Ket keeps one stable file identity and computes line hunks against a verified common base. Inserting a line creates no new graph identity.
+
+| Input | Planned behavior |
+| --- | --- |
+| Unclaimed UTF-8 text, including extensionless files | Combine independent hunks and identical edits. Keep clean changes while users resolve overlapping regions individually. |
+| Binary or explicitly opaque content | Preserve bytes and competing variants without guessing at a textual merge. |
+| File with a required handler that is unavailable | Allow authorized recovery and read-only diffs where possible. Block operations that require the handler, including its verification gates. |
+
+An inline body and a `BlobRef` are storage choices. Crossing the 1 MiB inline threshold alone should never change merge policy. Preserve whitespace, BOM, line endings and the final newline exactly. If the base is unavailable or processing exceeds resource limits, retain the variants. Keep display markers out of recorded content. A clean text merge gives no evidence that the code compiles.
+
+#### Sharing handlers
+
+The [shared host](https://github.com/salaryman-inc/ket/issues/206) installs signed packages and runs sandboxed sessions. A package can offer language support, [resource inspection, editing or storage capabilities](https://github.com/salaryman-inc/ket/issues/240) independently. A diff viewer needs no write access. Before accepting custom storage, demonstrate offline byte recovery without the authoring plugin.
+
+The [repository lock](https://github.com/salaryman-inc/ket/issues/242) travels with each Frontier. It records handler assignments, release, protocol, semantic schema, storage format and signed artifact digests for each platform. Machine paths and credentials stay local. On clone, sync or Track changes, resolve the selected files and their verification dependencies under current trust policy. Reuse cached versions and report missing offline packages. Discovery can suggest support. Installing it locally cannot change tracked semantics.
+
+After parity and migration tests, [official language packages](https://github.com/salaryman-inc/ket/issues/207) and [structured data and prose packages](https://github.com/salaryman-inc/ket/issues/241) will use the public interface. Existing prose assignments such as `.txt` remain in effect until explicitly changed.
+
+#### Adopting a Go adapter
+
+1. **Preview** the [migration](https://github.com/salaryman-inc/ket/issues/243) at a fixed Frontier. Parse recoverable source with the target adapter and verify unchanged projection byte for byte. Distinguish original bytes from reconstructed source. Report unsupported syntax and allow explicit exclusions only where policy permits.
+2. **Reconcile** the existing file identity with the new symbols. Preserve stable IDs or record lineage, flag ambiguous mappings and recheck affected contracts and witnesses. Outstanding line edits from another Track need a verified base and an unambiguous mapping to integrate safely.
+3. **Apply** the validated graph, lineage and lock together. Reject a stale preview. A compatible release can update its pin alone. Removing semantic handling requires an explicit migration back to text. Rollback records a compensating change and checks for later edits.
+
+[Historical interpretation](https://github.com/salaryman-inc/ket/issues/244) can trace a function into earlier text revisions on demand. Compare both endpoints under one approved schema when possible, with a unified diff as fallback. Label inferred renames and gaps in coverage. Rebuilding this index must leave original roots, authorship and verification results intact. A representation-only migration adds no source changes to blame.
+
+The Go source in this example stays in Go. The separate workflow below handles rewriting code in another language.
 
 ## 5. Bilingual Migration Workflow (`BilingualMigrationTracker`)
 
