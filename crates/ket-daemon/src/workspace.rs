@@ -1,4 +1,6 @@
 mod binding;
+mod check;
+mod diagnostics;
 mod discovery;
 mod edit;
 mod mcp_tools;
@@ -827,7 +829,61 @@ fn run_verifier(
     witnesses: &[Witness],
     policy: &SandboxPolicy,
 ) -> VerificationResult {
+    run_verifier_with_options(
+        registry,
+        warm,
+        cache,
+        verified_clean_roots,
+        scope,
+        custom,
+        custom_fp,
+        base,
+        base_known_clean,
+        graph,
+        witnesses,
+        policy,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_verifier_with_options(
+    registry: &LanguageRegistry,
+    warm: &WarmVerificationPool,
+    cache: &VerificationCache,
+    verified_clean_roots: &RwLock<BTreeSet<String>>,
+    scope: &str,
+    custom: Option<&VerifierHook>,
+    custom_fp: &str,
+    base: Option<&SemanticGraph>,
+    base_known_clean: bool,
+    graph: &SemanticGraph,
+    witnesses: &[Witness],
+    policy: &SandboxPolicy,
+    skip_typecheck: bool,
+) -> VerificationResult {
     if let Some(hook) = custom {
+        if skip_typecheck {
+            if witnesses.is_empty() {
+                return VerificationResult {
+                    ok: true,
+                    type_errors: vec![],
+                    witness_results: vec![],
+                    timings: VerificationTimings::default(),
+                    sandbox: None,
+                };
+            }
+            let mut res = (hook.0)(graph, witnesses);
+            res.type_errors.clear();
+            res.timings.typecheck_ms = 0.0;
+            res.ok = res.witness_results.iter().all(|w| w.passed);
+            if policy.has_redactions() {
+                let mut reg = policy.redaction_registry();
+                reg.register_graph_opaque_nodes(graph);
+                ket_lang::scrub_verification_result_with_registry(&mut res, &reg);
+            }
+            return res;
+        }
         return run_custom_verifier_cached(
             hook,
             custom_fp,
@@ -840,7 +896,16 @@ fn run_verifier(
             policy,
         );
     }
-    match registry.verify_polyglot_graph_cached_with_sandbox(
+    if skip_typecheck && witnesses.is_empty() {
+        return VerificationResult {
+            ok: true,
+            type_errors: vec![],
+            witness_results: vec![],
+            timings: VerificationTimings::default(),
+            sandbox: None,
+        };
+    }
+    match registry.verify_polyglot_graph_cached_with_sandbox_options(
         warm,
         scope,
         base,
@@ -849,6 +914,7 @@ fn run_verifier(
         witnesses,
         cache,
         policy,
+        skip_typecheck,
     ) {
         Ok(mut res) => {
             if policy.has_redactions() {
@@ -856,7 +922,11 @@ fn run_verifier(
                 reg.register_graph_opaque_nodes(graph);
                 ket_lang::scrub_verification_result_with_registry(&mut res, &reg);
             }
-            if res.ok && !policy.bypass_verification_cache && !policy.has_redactions() {
+            if !skip_typecheck
+                && res.ok
+                && !policy.bypass_verification_cache
+                && !policy.has_redactions()
+            {
                 record_verified_clean_root(verified_clean_roots, graph.merkle_root_hex());
             }
             res
@@ -1030,7 +1100,12 @@ pub(crate) enum PreparedCheck {
     NeedsVerification(Box<DetachedCheckJob>),
 }
 
-pub(crate) struct DetachedCheckJob {
+pub(crate) enum DetachedCheckJob {
+    Edit(Box<DetachedEditCheckJob>),
+    OnDemand(Box<DetachedOnDemandCheckJob>),
+}
+
+pub(crate) struct DetachedEditCheckJob {
     verifier: DetachedVerifier,
     repo: KetRepo,
     candidate_graph: SemanticGraph,
@@ -1046,8 +1121,29 @@ pub(crate) struct DetachedCheckJob {
     resource_relink: IncrementalRelinkReport,
 }
 
+pub(crate) struct DetachedOnDemandCheckJob {
+    verifier: DetachedVerifier,
+    repo: KetRepo,
+    frontier: FrontierId,
+    target_env: Option<String>,
+    tests_only: bool,
+    typecheck_only: bool,
+    scope: check::OnDemandScope,
+    selection: check::OnDemandWitnessSelection,
+    actor_policy: Option<CapabilityPolicy>,
+}
+
 impl DetachedCheckJob {
     pub(crate) fn execute(self) -> Value {
+        match self {
+            Self::Edit(job) => job.execute(),
+            Self::OnDemand(job) => job.execute(),
+        }
+    }
+}
+
+impl DetachedEditCheckJob {
+    fn execute(self) -> Value {
         let verification = self.verifier.as_checks().verify_for_env(
             &self.repo,
             &self.candidate_graph,
@@ -1056,6 +1152,15 @@ impl DetachedCheckJob {
             self.target_env.as_deref(),
         );
         let ok = verification.ok;
+        let raw_summary = diagnostics::format_verification_summary(
+            ok,
+            Some(&verification),
+            &self.structural_conflicts,
+            &self.superpositions,
+            &self.causal_conflicts,
+            diagnostics::SummaryOptions::default(),
+        );
+        let summary = self.verifier.redaction.redact_text(&raw_summary);
         json!({
             "ok": ok,
             "dryRun": true,
@@ -1067,6 +1172,53 @@ impl DetachedCheckJob {
             "causalConflicts": self.causal_conflicts,
             "resourceRelink": self.resource_relink,
             "verification": verification,
+            "summary": summary,
+        })
+    }
+}
+
+impl DetachedOnDemandCheckJob {
+    fn execute(self) -> Value {
+        let mut verification = self.verifier.as_checks().verify_on_demand(
+            &self.repo,
+            &self.selection.registered_witnesses,
+            self.selection.selected_suite_ids.as_ref(),
+            self.selection.run_suites,
+            self.selection.run_static_witnesses,
+            self.tests_only,
+            self.target_env.as_deref(),
+        );
+        let effective_redaction = check::sanitize_and_filter_on_demand_result(
+            &self.repo.graph,
+            &self.scope,
+            self.tests_only,
+            self.actor_policy.as_ref(),
+            &self.verifier.redaction,
+            &mut verification,
+        );
+        let ok = verification.ok;
+        let raw_summary = diagnostics::format_verification_summary(
+            ok,
+            Some(&verification),
+            &[],
+            &[],
+            &[],
+            diagnostics::SummaryOptions {
+                tests_only: self.tests_only,
+                typecheck_only: self.typecheck_only,
+            },
+        );
+        let summary = effective_redaction.redact_text(&raw_summary);
+        json!({
+            "ok": ok,
+            "dryRun": true,
+            "mode": "on_demand",
+            "frontier": self.frontier,
+            "testsOnly": self.tests_only,
+            "typecheckOnly": self.typecheck_only,
+            "selectedWitnesses": self.selection.selected_witness_ids,
+            "verification": verification,
+            "summary": summary,
         })
     }
 }
@@ -1277,6 +1429,84 @@ impl Checks<'_> {
             .unwrap_or_else(RedactionRegistry::new);
         effective_redaction.merge(&policy.redaction_registry());
         effective_redaction.register_graph_opaque_nodes(&repo.graph);
+        effective_redaction.register_graph_opaque_nodes(graph);
+        ket_lang::scrub_verification_result_with_registry(&mut result, &effective_redaction);
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_on_demand(
+        &self,
+        repo: &KetRepo,
+        witnesses: &[Witness],
+        selected_suite_ids: Option<&BTreeSet<String>>,
+        run_suites: bool,
+        run_static_witnesses: bool,
+        tests_only: bool,
+        target_env: Option<&str>,
+    ) -> VerificationResult {
+        let graph = &repo.graph;
+        let policy = self.sandbox_policy(graph, &[]);
+        let mut result = run_verifier_with_options(
+            self.registry,
+            self.warm,
+            self.cache,
+            self.verified_clean_roots,
+            self.scope,
+            self.custom,
+            self.custom_fp,
+            None,
+            false,
+            graph,
+            witnesses,
+            &policy,
+            tests_only,
+        );
+        if run_suites {
+            let suite_cache = if self.bypass_cache || self.has_injected_secrets() {
+                None
+            } else {
+                Some(self.cache)
+            };
+            if let Err(error) = self.tests.verify_selected_suites_cached_with_sandbox(
+                self.registry,
+                graph,
+                selected_suite_ids,
+                suite_cache,
+                &policy,
+                &mut result,
+            ) {
+                result.ok = false;
+                result.type_errors.push(error);
+            }
+        }
+        if run_static_witnesses {
+            let secret_witnesses = ket_lang::evaluate_secret_and_env_witnesses(graph, target_env);
+            for w in secret_witnesses {
+                if !w.passed {
+                    result.ok = false;
+                }
+                result.witness_results.push(w);
+            }
+            let resource_witnesses = ket_lang::evaluate_resource_witnesses(graph);
+            for w in resource_witnesses {
+                if !result
+                    .witness_results
+                    .iter()
+                    .any(|existing| existing.witness_id == w.witness_id)
+                {
+                    if !w.passed {
+                        result.ok = false;
+                    }
+                    result.witness_results.push(w);
+                }
+            }
+        }
+        let mut effective_redaction = self
+            .redaction
+            .cloned()
+            .unwrap_or_else(RedactionRegistry::new);
+        effective_redaction.merge(&policy.redaction_registry());
         effective_redaction.register_graph_opaque_nodes(graph);
         ket_lang::scrub_verification_result_with_registry(&mut result, &effective_redaction);
         result
@@ -2219,16 +2449,138 @@ impl KetWorkspaceServer {
         cloned
     }
 
+    /// Prepare an on-demand `ket_check` against the current live Frontier without proposing an
+    /// edit or mutating `.ket/` state.
+    fn prepare_on_demand_check_locked(&mut self, args: &Value) -> Result<PreparedCheck, String> {
+        let opts = check::parse_on_demand_options(args)?;
+        let raw_actor = args["actorId"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let has_cert = !args["cert"].is_null();
+        let (actor_id, actor_policy) = if raw_actor.is_some() || has_cert {
+            let actor = raw_actor
+                .or_else(|| {
+                    args["cert"]["actorId"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                })
+                .unwrap_or_else(|| "agent".to_string());
+            let (_, effective) = match self.actor_credentials(&actor, args) {
+                Ok(credentials) => credentials,
+                Err(mut rejection) => {
+                    let reason = rejection["reason"]
+                        .as_str()
+                        .unwrap_or("security_rejected")
+                        .to_string();
+                    rejection["dryRun"] = json!(true);
+                    rejection["mode"] = json!("on_demand");
+                    rejection["summary"] =
+                        json!(diagnostics::format_rejection_summary(&reason, None));
+                    return Ok(PreparedCheck::Immediate(rejection));
+                }
+            };
+            (actor, Some(effective.policy))
+        } else {
+            ("operator".to_string(), None)
+        };
+
+        if args["injectSecrets"].as_bool() == Some(true)
+            && actor_policy
+                .as_ref()
+                .is_none_or(|p| p.allowed_secret_scopes.is_empty())
+        {
+            let mut rejection = reject_read("secret_injection_denied", None);
+            rejection["dryRun"] = json!(true);
+            rejection["mode"] = json!("on_demand");
+            rejection["summary"] = json!(diagnostics::format_rejection_summary(
+                "secret_injection_denied",
+                None
+            ));
+            return Ok(PreparedCheck::Immediate(rejection));
+        }
+
+        if !self.envs.environments.contains_key(&opts.target_env) {
+            return Err(format!("Unknown environment: {}", opts.target_env));
+        }
+
+        let scope = match check::resolve_on_demand_scope(
+            &self.repo.graph,
+            &opts,
+            actor_policy.as_ref(),
+            &actor_id,
+        )? {
+            Ok(scope) => scope,
+            Err(reason) => {
+                self.metrics.record("security_rejected", None, &actor_id);
+                let mut rejection = reject_read(&reason, None);
+                rejection["dryRun"] = json!(true);
+                rejection["mode"] = json!("on_demand");
+                rejection["summary"] =
+                    json!(diagnostics::format_rejection_summary(&reason, None));
+                return Ok(PreparedCheck::Immediate(rejection));
+            }
+        };
+
+        let selection = match check::select_on_demand_witnesses(
+            &self.repo,
+            &self.tests,
+            &opts,
+            &scope,
+            actor_policy.as_ref(),
+            &actor_id,
+        )? {
+            Ok(selection) => selection,
+            Err(reason) => {
+                self.metrics.record("security_rejected", None, &actor_id);
+                let mut rejection = reject_read(&reason, None);
+                rejection["dryRun"] = json!(true);
+                rejection["mode"] = json!("on_demand");
+                rejection["summary"] =
+                    json!(diagnostics::format_rejection_summary(&reason, None));
+                return Ok(PreparedCheck::Immediate(rejection));
+            }
+        };
+
+        let verifier = self.detached_verifier("repo", Some(false), None);
+        Ok(PreparedCheck::NeedsVerification(Box::new(
+            DetachedCheckJob::OnDemand(Box::new(DetachedOnDemandCheckJob {
+                verifier,
+                repo: self.repo.clone(),
+                frontier: self.repo.frontier_id(),
+                target_env: Some(opts.target_env),
+                tests_only: opts.tests_only,
+                typecheck_only: opts.typecheck_only,
+                scope,
+                selection,
+                actor_policy,
+            })),
+        )))
+    }
+
     /// Prepare a dry-run `ket_check` under the workspace lock, returning either an immediate
     /// response or a [`DetachedCheckJob`] that executes compiler/witness checks without locks.
     pub(crate) fn prepare_check_locked(&mut self, args: &Value) -> Result<PreparedCheck, String> {
+        if !check::has_edit_payload(args) {
+            return self.prepare_on_demand_check_locked(args);
+        }
+        check::reject_on_demand_flags_in_edit_mode(args)?;
         let actor_id = args["actorId"].as_str().unwrap_or("agent").to_string();
         let specs = ket_lang::surgical::parse_change_specs(args, "ket_check")?;
         let env = args["targetEnv"].as_str().unwrap_or("dev");
         let (_, policy) = match self.actor_credentials(&actor_id, args) {
             Ok(credentials) => credentials,
             Err(mut rejection) => {
+                let reason = rejection["reason"]
+                    .as_str()
+                    .unwrap_or("security_rejected")
+                    .to_string();
                 rejection["dryRun"] = json!(true);
+                rejection["summary"] =
+                    json!(diagnostics::format_rejection_summary(&reason, None));
                 return Ok(PreparedCheck::Immediate(rejection));
             }
         };
@@ -2237,6 +2589,10 @@ impl KetWorkspaceServer {
         {
             let mut rejection = reject_read("secret_injection_denied", None);
             rejection["dryRun"] = json!(true);
+            rejection["summary"] = json!(diagnostics::format_rejection_summary(
+                "secret_injection_denied",
+                None
+            ));
             return Ok(PreparedCheck::Immediate(rejection));
         }
         if let Err(reason) =
@@ -2245,6 +2601,7 @@ impl KetWorkspaceServer {
             self.metrics.record("security_rejected", None, &actor_id);
             let mut rejection = reject_read(&reason, None);
             rejection["dryRun"] = json!(true);
+            rejection["summary"] = json!(diagnostics::format_rejection_summary(&reason, None));
             return Ok(PreparedCheck::Immediate(rejection));
         }
         let compiled = ket_lang::surgical::compile_change_specs(
@@ -2263,6 +2620,7 @@ impl KetWorkspaceServer {
             self.metrics.record("security_rejected", None, &actor_id);
             let mut rejection = reject_read(&reason, None);
             rejection["dryRun"] = json!(true);
+            rejection["summary"] = json!(diagnostics::format_rejection_summary(&reason, None));
             return Ok(PreparedCheck::Immediate(rejection));
         }
         let extra_witnesses = parse_witnesses_arg(args)?;
@@ -2306,6 +2664,7 @@ impl KetWorkspaceServer {
         self.validate_patch_paths(&dry_patch)?;
         if let Err(detail) = self.validate_patch_info_flow_against(&self.repo.graph, &dry_patch) {
             let red = self.redaction_snapshot();
+            let redacted_detail = red.redact_text(&detail);
             self.metrics
                 .record_redacted("security_rejected", None, &actor_id, &red);
             return Ok(PreparedCheck::Immediate(json!({
@@ -2313,7 +2672,11 @@ impl KetWorkspaceServer {
                 "dryRun": true,
                 "status": "security_rejected",
                 "reason": "information_flow_violation",
-                "detail": red.redact_text(&detail),
+                "detail": redacted_detail,
+                "summary": diagnostics::format_rejection_summary(
+                    "information_flow_violation",
+                    Some(&redacted_detail),
+                ),
             })));
         }
         if let Err(reason) = self.bind_landing_authorization(
@@ -2328,17 +2691,20 @@ impl KetWorkspaceServer {
                 "ok": false,
                 "dryRun": true,
                 "reason": reason,
+                "summary": diagnostics::format_rejection_summary(&reason, None),
             })));
         }
         let auth_decision = Some(policy.authorize(self, &dry_patch, env));
         if let Some(ref dec) = auth_decision {
             if *dec != AuthDecision::Allowed {
+                let reason = format!("{dec:?}");
                 return Ok(PreparedCheck::Immediate(json!({
                     "ok": false,
                     "dryRun": true,
                     "opCount": compiled.ops.len(),
                     "boundSymbols": compiled.bound_symbols,
                     "authDecision": dec,
+                    "summary": diagnostics::format_rejection_summary("authorization_denied", Some(&reason)),
                 })));
             }
         }
@@ -2362,6 +2728,14 @@ impl KetWorkspaceServer {
             || !dry_res.superpositions.is_empty()
             || !dry_res.causal_conflicts.is_empty();
         if has_conflicts {
+            let summary = diagnostics::format_verification_summary(
+                false,
+                None,
+                &dry_res.structural_conflicts,
+                &dry_res.superpositions,
+                &dry_res.causal_conflicts,
+                diagnostics::SummaryOptions::default(),
+            );
             return Ok(PreparedCheck::Immediate(json!({
                 "ok": false,
                 "dryRun": true,
@@ -2373,6 +2747,7 @@ impl KetWorkspaceServer {
                 "causalConflicts": dry_res.causal_conflicts,
                 "resourceRelink": resource_relink,
                 "verification": Value::Null,
+                "summary": summary,
             })));
         }
         let targeted_witnesses = self
@@ -2383,21 +2758,23 @@ impl KetWorkspaceServer {
             Some(policy.policy.allow_new_network_effect),
             None,
         );
-        Ok(PreparedCheck::NeedsVerification(Box::new(DetachedCheckJob {
-            verifier,
-            repo: self.repo.clone(),
-            candidate_graph: dry_res.graph,
-            targeted_witnesses,
-            dry_patch,
-            target_env: Some(env.to_string()),
-            op_count: compiled.ops.len(),
-            bound_symbols: compiled.bound_symbols,
-            auth_decision,
-            structural_conflicts: dry_res.structural_conflicts,
-            superpositions: dry_res.superpositions,
-            causal_conflicts: dry_res.causal_conflicts,
-            resource_relink,
-        })))
+        Ok(PreparedCheck::NeedsVerification(Box::new(
+            DetachedCheckJob::Edit(Box::new(DetachedEditCheckJob {
+                verifier,
+                repo: self.repo.clone(),
+                candidate_graph: dry_res.graph,
+                targeted_witnesses,
+                dry_patch,
+                target_env: Some(env.to_string()),
+                op_count: compiled.ops.len(),
+                bound_symbols: compiled.bound_symbols,
+                auth_decision,
+                structural_conflicts: dry_res.structural_conflicts,
+                superpositions: dry_res.superpositions,
+                causal_conflicts: dry_res.causal_conflicts,
+                resource_relink,
+            })),
+        )))
     }
 
     /// Build a speculative solve job for slow verification tools (`ket_land`, `ket_edit`,
@@ -6224,11 +6601,22 @@ impl KetWorkspaceServer {
                 if !landed && !report.active_superpositions.is_empty() {
                     self.metrics.record("superposition_created", None, &patch_id);
                 }
-                let verification = report
+                let component = report
                     .components
                     .iter()
-                    .find(|cr| cr.patch_ids.contains(&patch_id))
-                    .and_then(|cr| cr.verification.clone());
+                    .find(|cr| cr.patch_ids.contains(&patch_id));
+                let verification = component.and_then(|cr| cr.verification.clone());
+                let structural_conflicts = component
+                    .map_or(&[][..], |cr| cr.structural_conflicts.as_slice());
+                let raw_summary = diagnostics::format_verification_summary(
+                    landed,
+                    verification.as_ref(),
+                    structural_conflicts,
+                    &report.active_superpositions,
+                    &report.active_causal_conflicts,
+                    diagnostics::SummaryOptions::default(),
+                );
+                let summary = self.redaction_snapshot().redact_text(&raw_summary);
 
                 Ok(json!({
                     "ok": landed,
@@ -6238,6 +6626,7 @@ impl KetWorkspaceServer {
                     "finality": self.finality.records.get(&patch_id),
                     "boundSymbols": compiled.bound_symbols,
                     "verification": verification,
+                    "summary": summary,
                     "activeSuperpositions": report.active_superpositions,
                     "activeCausalConflicts": report.active_causal_conflicts,
                     "quarantinedPatches": quarantined,

@@ -316,7 +316,20 @@ fn http_mcp_tools_list_schemas_and_builtin_prompts() {
 
             let check = tools.iter().find(|t| t["name"] == "ket_check").unwrap();
             let check_props = check["inputSchema"]["properties"].as_object().unwrap();
-            for expected in ["code", "edits", "patch", "changes", "nodeId", "symbol", "file", "module"] {
+            for expected in [
+                "code",
+                "edits",
+                "patch",
+                "changes",
+                "nodeId",
+                "symbol",
+                "file",
+                "module",
+                "witnessId",
+                "witnessIds",
+                "testsOnly",
+                "typecheckOnly",
+            ] {
                 assert!(
                     check_props.contains_key(expected),
                     "direct ket_check missing property {expected}"

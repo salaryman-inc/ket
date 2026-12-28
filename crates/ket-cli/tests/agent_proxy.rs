@@ -2914,3 +2914,266 @@ sys.stdout.write(json.dumps(cert))
         );
     }
 }
+
+#[test]
+fn agent_proxy_on_demand_ket_check_diagnostics_and_trust_enforcement() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(root.join("tests")).unwrap();
+    fs::write(
+        root.join("pricing.py"),
+        "def compute_tax(amount: int) -> int:\n    return amount * 8 // 100\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("shipping.py"),
+        "def compute_shipping(amount: int) -> int:\n    return 500\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/test_pricing.py"),
+        "from pricing import compute_tax\n\ndef test_tax():\n    assert compute_tax(100) == 10, 'expected 10% tax'\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/test_shipping.py"),
+        "from shipping import compute_shipping\n\ndef test_shipping():\n    assert compute_shipping(100) == 500\n",
+    )
+    .unwrap();
+    run(&root, &["init"]);
+
+    let cfg_path = root.join(".ket/config.json");
+    let mut cfg: Value = serde_json::from_slice(&fs::read(&cfg_path).unwrap()).unwrap();
+    let runner_script = r"import importlib.util, pathlib, sys, xml.etree.ElementTree as ET
+out = None
+target = None
+for a in sys.argv[1:]:
+    if a.startswith('--junitxml='):
+        out = a.split('=', 1)[1]
+    elif not a.startswith('-'):
+        target = a
+assert target
+p = pathlib.Path(target)
+suite = ET.Element('testsuite', name='pytest')
+failed = 0
+sys.path.insert(0, '.')
+spec = importlib.util.spec_from_file_location(p.stem, p)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+for name in sorted(dir(mod)):
+    if name.startswith('test_'):
+        tc = ET.SubElement(suite, 'testcase', classname=p.stem, name=name)
+        try:
+            getattr(mod, name)()
+        except Exception as e:
+            failed += 1
+            ET.SubElement(tc, 'failure', message=str(e)).text = str(e)
+if out:
+    ET.ElementTree(suite).write(out, encoding='utf-8', xml_declaration=True)
+sys.exit(1 if failed else 0)
+";
+    let python_bin = if Command::new("python3").arg("--version").output().is_ok() {
+        "python3"
+    } else {
+        "python"
+    };
+    cfg["tests"] = json!({
+        "runners": { "pytest": [python_bin, "-c", runner_script] }
+    });
+    fs::write(&cfg_path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+
+    run(
+        &root,
+        &[
+            "actor",
+            "keygen",
+            "alice",
+            "--key",
+            "../alice.key",
+            "--public-out",
+            "../alice.pub",
+        ],
+    );
+    run(
+        &root,
+        &[
+            "cert",
+            "issue",
+            "alice",
+            "--public-key",
+            "../alice.pub",
+            "--out",
+            "../alice.cert",
+            "--allowed-modules",
+            "*",
+        ],
+    );
+
+    let start_daemon = |trust: &str| {
+        let _ = fs::remove_file(root.join(".ket/daemon.json"));
+        let mut daemon = Process(
+            ket(&root)
+                .env("KET_TRUST_PROJECT_RUNNERS", trust)
+                .args(["serve-http", ".", "--profile", "agent", "--port", "0"])
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let start = Instant::now();
+        let descriptor: Value = loop {
+            if let Ok(raw) = fs::read(root.join(".ket/daemon.json")) {
+                break serde_json::from_slice(&raw).unwrap();
+            }
+            assert!(
+                daemon.0.try_wait().unwrap().is_none()
+                    && start.elapsed() < Duration::from_secs(20)
+            );
+            thread::sleep(Duration::from_millis(25));
+        };
+        (daemon, descriptor)
+    };
+
+    {
+        let (_daemon, descriptor) = start_daemon("0");
+        let mut proxy = Peer::start(
+            &root,
+            &[
+                "agent-proxy",
+                "--daemon",
+                descriptor["addr"].as_str().unwrap(),
+                "--cert",
+                "../alice.cert",
+                "--key",
+                "../alice.key",
+            ],
+        );
+
+        let tools = proxy.rpc("tools/list", json!({}))["tools"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let check_tool = tools.iter().find(|t| t["name"] == "ket_check").unwrap();
+        let check_props = check_tool["inputSchema"]["properties"].as_object().unwrap();
+        for expected in [
+            "symbol",
+            "nodeId",
+            "file",
+            "module",
+            "witnessId",
+            "witnessIds",
+            "testsOnly",
+            "typecheckOnly",
+        ] {
+            assert!(
+                check_props.contains_key(expected),
+                "proxy ket_check missing property {expected}"
+            );
+        }
+
+        let untrusted = proxy.tool("ket_check", &json!({}));
+        assert_eq!(untrusted["ok"], false, "{untrusted}");
+        assert!(
+            untrusted["summary"]
+                .as_str()
+                .unwrap()
+                .contains("KET_TRUST_PROJECT_RUNNERS=1"),
+            "{untrusted}"
+        );
+    }
+
+    {
+        let (_daemon, descriptor) = start_daemon("1");
+        let mut proxy = Peer::start(
+            &root,
+            &[
+                "agent-proxy",
+                "--daemon",
+                descriptor["addr"].as_str().unwrap(),
+                "--cert",
+                "../alice.cert",
+                "--key",
+                "../alice.key",
+            ],
+        );
+
+        let baseline = proxy.tool("ket_check", &json!({}));
+        assert_eq!(baseline["ok"], false, "{baseline}");
+        assert_eq!(baseline["mode"], "on_demand");
+        assert_eq!(baseline["frontier"], "F0");
+        let base_summary = baseline["summary"].as_str().unwrap();
+        assert!(
+            base_summary.contains("FAIL (")
+                && base_summary.contains("1/2 witnesses failed")
+                && base_summary.contains("expected 10% tax"),
+            "{base_summary}"
+        );
+
+        let shipping_only = proxy.tool(
+            "ket_check",
+            &json!({ "witnessId": "suite:tests/test_shipping.py", "testsOnly": true }),
+        );
+        assert_eq!(shipping_only["ok"], true, "{shipping_only}");
+        let ship_summary = shipping_only["summary"].as_str().unwrap();
+        assert!(
+            ship_summary.starts_with("PASS (")
+                && ship_summary.contains("typecheck skipped (testsOnly)")
+                && ship_summary.contains("1/1 witnesses passed"),
+            "{ship_summary}"
+        );
+
+        let missing_err = proxy.rpc_raw(
+            "tools/call",
+            json!({ "name": "ket_check", "arguments": { "witnessId": "suite:missing.py" } }),
+        );
+        assert!(
+            missing_err["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("Unknown witnessId")),
+            "{missing_err}"
+        );
+
+        let syntax_err = proxy.tool(
+            "ket_check",
+            &json!({
+                "file": "pricing.py",
+                "code": "def compute_tax(amount: int) -> int:\n    return amount *\n"
+            }),
+        );
+        assert_eq!(syntax_err["ok"], false, "{syntax_err}");
+        let syntax_summary = syntax_err["summary"].as_str().unwrap();
+        assert!(
+            syntax_summary.contains("FAIL (") && syntax_summary.contains("pricing.py:"),
+            "{syntax_summary}"
+        );
+
+        let _ = proxy.tool("ket_read", &json!({ "file": "pricing.py" }));
+        let landed = proxy.tool(
+            "ket_land",
+            &json!({
+                "file": "pricing.py",
+                "intent": "Update tax rate to 10%",
+                "edits": [{ "old": "amount * 8 // 100", "new": "amount * 10 // 100" }]
+            }),
+        );
+        assert_eq!(landed["ok"], true, "{landed}");
+        assert_eq!(landed["status"], "collapsed");
+        assert!(
+            landed["summary"]
+                .as_str()
+                .unwrap()
+                .starts_with("PASS ("),
+            "{landed}"
+        );
+
+        let post_land = proxy.tool("ket_check", &json!({}));
+        assert_eq!(post_land["ok"], true, "{post_land}");
+        assert_eq!(post_land["frontier"], "F1");
+        assert!(
+            post_land["summary"]
+                .as_str()
+                .unwrap()
+                .contains("2/2 witnesses passed"),
+            "{post_land}"
+        );
+    }
+}

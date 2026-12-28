@@ -87,6 +87,11 @@ impl TestPolicy {
         files.into_iter().collect()
     }
 
+    /// Returns `true` if at least one configured runner handles `language` (`"ts"`, `"py"`, `"rs"`).
+    pub fn has_runner_for_language(&self, language: &str) -> bool {
+        self.runners.keys().any(|r| r.language() == language)
+    }
+
     pub fn require_trust(&self) -> Result<(), String> {
         if (!self.runners.is_empty()
             || !self.probes.is_empty()
@@ -286,6 +291,28 @@ fn discover(graph: &SemanticGraph) -> Result<Vec<Suite>, String> {
         }
     }
     Ok(suites)
+}
+
+/// Metadata for a discovered project test suite witness on a [`SemanticGraph`].
+#[derive(Debug, Clone)]
+pub struct DiscoveredSuiteInfo {
+    pub witness: Witness,
+    pub node_id: String,
+    pub path: String,
+    pub language: &'static str,
+}
+
+/// Discover all project test suites in `graph` along with their backing node ID, path, and language.
+pub fn discover_suite_infos(graph: &SemanticGraph) -> Result<Vec<DiscoveredSuiteInfo>, String> {
+    Ok(discover(graph)?
+        .into_iter()
+        .map(|s| DiscoveredSuiteInfo {
+            witness: s.witness,
+            node_id: s.node,
+            path: s.path,
+            language: s.language,
+        })
+        .collect())
 }
 
 pub fn discover_witnesses(graph: &SemanticGraph) -> Result<Vec<Witness>, String> {
@@ -724,6 +751,108 @@ impl TestPolicy {
                     *runner,
                     cmd,
                     candidate,
+                    suite,
+                    &mut green,
+                    &suite_policy,
+                    result,
+                )?;
+                result.ok &= check.passed;
+                result.witness_results.push(check);
+            }
+        }
+        let ms = start.elapsed().as_secs_f64() * 1000.0;
+        result.timings.witnesses_ms += ms;
+        result.timings.total_ms += ms;
+        result.sandbox = aggregate_sandbox_telemetry(&result.witness_results);
+        Ok(())
+    }
+
+    /// Execute on-demand project test suites against `graph` under `policy` with content-addressed
+    /// caching, running either all discovered suites (`suite_ids == None`) or only those whose
+    /// witness ID is in `suite_ids`.
+    ///
+    /// Honors `KET_TRUST_PROJECT_RUNNERS=1` whenever runners or probes are configured and runs
+    /// strictly inside Ket's OS sandbox without red-to-green edit rejection.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_selected_suites_cached_with_sandbox(
+        &self,
+        registry: &LanguageRegistry,
+        graph: &SemanticGraph,
+        suite_ids: Option<&BTreeSet<String>>,
+        cache: Option<&VerificationCache>,
+        policy: &SandboxPolicy,
+        result: &mut VerificationResult,
+    ) -> Result<(), String> {
+        self.require_trust()?;
+        if self.runners.is_empty() || !result.ok {
+            return Ok(());
+        }
+        let suite_policy = policy.clone().with_timeout(self.timeout());
+        let start = Instant::now();
+        let suites = discover(graph)?;
+        let mut green = None;
+        for suite in suites
+            .iter()
+            .filter(|s| suite_ids.is_none_or(|ids| ids.contains(&s.witness.id)))
+        {
+            for (runner, cmd) in self
+                .runners
+                .iter()
+                .filter(|(r, _)| r.language() == suite.language)
+            {
+                if runner.supports_per_case_report() {
+                    let (parsed, telemetry) = run_report_suite_cached(
+                        cache,
+                        registry,
+                        *runner,
+                        cmd,
+                        graph,
+                        suite,
+                        &suite.witness.code,
+                        &mut green,
+                        &suite_policy,
+                        result,
+                    )?;
+                    match parsed {
+                        Ok(report) => {
+                            let plan = EvidencePlan {
+                                unchanged: true,
+                                ..EvidencePlan::default()
+                            };
+                            let (ok, mut cases) = evaluate_suite_reports(
+                                *runner,
+                                &suite.path,
+                                None,
+                                None,
+                                &report,
+                                &plan,
+                            );
+                            for c in &mut cases {
+                                c.sandbox.clone_from(&telemetry);
+                            }
+                            result.ok &= ok;
+                            result.witness_results.extend(cases);
+                        }
+                        Err(err) => {
+                            result.ok = false;
+                            result.witness_results.push(WitnessResult {
+                                witness_id: suite.witness.id.clone(),
+                                description: format!("{runner:?} {}", suite.selector),
+                                passed: false,
+                                error: Some(format!("{err}")),
+                                sandbox: telemetry,
+                                counterexample: None,
+                            });
+                        }
+                    }
+                    continue;
+                }
+                let check = run_simple_suite_cached(
+                    cache,
+                    registry,
+                    *runner,
+                    cmd,
+                    graph,
                     suite,
                     &mut green,
                     &suite_policy,

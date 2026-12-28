@@ -936,15 +936,44 @@ impl LanguageRegistry {
         cache: &crate::VerificationCache,
         policy: &crate::SandboxPolicy,
     ) -> Result<VerificationResult, String> {
+        self.verify_polyglot_graph_cached_with_sandbox_options(
+            pool,
+            scope,
+            base,
+            base_known_clean,
+            graph,
+            witnesses,
+            cache,
+            policy,
+            false,
+        )
+    }
+
+    /// Verify `graph` and `witnesses` under `policy` using both [`crate::VerificationCache`]
+    /// and a pooled [`crate::WarmVerifier`], optionally skipping static typechecking when
+    /// `skip_typecheck` is `true`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_polyglot_graph_cached_with_sandbox_options(
+        &self,
+        pool: &crate::WarmVerificationPool,
+        scope: &str,
+        base: Option<&SemanticGraph>,
+        base_known_clean: bool,
+        graph: &SemanticGraph,
+        witnesses: &[Witness],
+        cache: &crate::VerificationCache,
+        policy: &crate::SandboxPolicy,
+        skip_typecheck: bool,
+    ) -> Result<VerificationResult, String> {
         let _verify_span = tracing::info_span!(
             "ket.verify",
-            mode = "cached",
+            mode = if skip_typecheck { "cached_tests_only" } else { "cached" },
             scope = scope,
             nodes = graph.nodes.len(),
             witnesses = witnesses.len(),
         )
         .entered();
-        let res = pool.verify_cached_with_sandbox(
+        let res = pool.verify_cached_with_sandbox_options(
             self,
             scope,
             base,
@@ -953,6 +982,7 @@ impl LanguageRegistry {
             witnesses,
             cache,
             policy,
+            skip_typecheck,
         )?;
         emit_verification_telemetry(
             res.timings.total_ms,
