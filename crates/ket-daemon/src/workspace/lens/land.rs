@@ -2005,7 +2005,9 @@ pub fn land_human_lens_with_options(
         };
         match result {
             Ok(mut outcome) => {
-                if let Some((mut request, code)) = server.clean_resolution(&outcome, actor_id) {
+                if let Some((mut request, code)) =
+                    server.clean_resolution(&outcome, actor_id, &correlation)
+                {
                     if let Some(key) = signer
                         .as_ref()
                         .or_else(|| server.keys.get(actor_id))

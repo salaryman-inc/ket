@@ -1236,7 +1236,16 @@ fn text_lens_sync_and_land_signs_a_separate_resolution() {
     land(&mut ws, &a);
     fs::write(b.path().join("example.zig"), "a\nb\nC\n").unwrap();
     sync(&ws, &b);
+    let mut defaults = manifest(&b);
+    defaults.goal_id = Some("merge".into());
+    defaults.session_id = Some("merge-session".into());
+    defaults.metadata.insert("ticket".into(), "M-1".into());
+    defaults.save(b.path()).unwrap();
     let report = land_human_lens_detailed(b.path(), &mut ws, "dev", "second").unwrap();
+    let resolution = &ws.log.entries.last().unwrap().patch;
+    assert_eq!(resolution.session_id(), Some("merge-session"));
+    assert_eq!(resolution.goal_id.as_deref(), Some("merge"));
+    assert_eq!(resolution.metadata["ticket"], "M-1");
     assert!(
         report.ok,
         "{report:?} {:?}",
