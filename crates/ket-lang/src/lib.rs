@@ -32,6 +32,9 @@ pub mod python;
 pub(crate) mod py_scope;
 pub mod registry;
 pub mod replay;
+pub mod resource;
+pub mod resource_markdown;
+pub mod resource_structured;
 pub mod rust_lang;
 pub(crate) mod rust_scope;
 pub mod sandbox;
@@ -70,6 +73,26 @@ pub use registry::{
 pub use replay::{
     collect_touched_node_ids, relink_advanced_frontier_on_repo, replay_frontier_batch_on_graph,
     replay_frontier_batch_on_repo,
+};
+pub use resource::{
+    adapter_id_from_language, apply_resource_link_result, create_default_resource_registry,
+    evaluate_resource_witnesses, link_resource_contracts, normalize_media_type,
+    resource_language_for_adapter, OpaqueBlobResourceAdapter, ProjectedResource, ResourceAdapter,
+    ResourceBindResult, ResourceDiffSummary, ResourceIngestInput, ResourceIngestOutput,
+    ResourceRegistry, RESOURCE_ADAPTER_MARKDOWN, RESOURCE_ADAPTER_OPAQUE,
+    RESOURCE_ADAPTER_STRUCTURED, RESOURCE_LANGUAGE_PREFIX,
+};
+pub use resource_markdown::{
+    bind_markdown_links_in_graph, extract_markdown_code_symbol_mentions, extract_markdown_link_edges,
+    extract_markdown_links, markdown_block_id, markdown_doc_id, markdown_module_name,
+    plan_markdown_link_updates, relative_link_path, render_markdown_body_with_moved_links,
+    verify_markdown_references, DocLinkKind, ExtractedDocLink, MarkdownProseResourceAdapter,
+    ProseFormat, DOC_LINKS_WITNESS_ID,
+};
+pub use resource_structured::{
+    structured_doc_id, structured_entry_id, structured_module_name, verify_structured_contracts,
+    StructuredDataResourceAdapter, StructuredFormat, LOCALE_PARITY_WITNESS_ID,
+    SCHEMA_CONTRACT_WITNESS_ID, STRUCTURED_BLOB_OFFLOAD_THRESHOLD,
 };
 pub use rust_lang::RustLanguageAdapter;
 pub use sandbox::{
@@ -118,6 +141,7 @@ pub fn create_default_language_registry() -> LanguageRegistry {
     registry.register_resource_linker(link_sql_prisma_contracts);
     registry.register_resource_linker(link_graphql_contracts);
     registry.register_resource_linker(link_env_contracts);
+    registry.register_resource_linker(link_resource_contracts);
     registry
 }
 

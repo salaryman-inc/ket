@@ -427,7 +427,11 @@ fn extract_call_env_refs(
 
 /// Extract all live environment variable accesses from TS/Svelte, Rust, or Python code.
 pub fn extract_env_var_refs(node: &SemanticNode) -> Vec<EnvVarReference> {
-    if node.kind == NodeKind::Asset || node.kind.is_polyglot_resource() || node.kind.is_secret() {
+    if node.kind == NodeKind::Asset
+        || node.kind.is_polyglot_resource()
+        || node.kind.is_secret()
+        || node.kind.is_resource_semantic()
+    {
         return Vec::new();
     }
     let code = &node.body;
@@ -596,7 +600,10 @@ pub fn link_env_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkResult {
     }
 
     for node in graph.nodes.values() {
-        if node.kind == NodeKind::Asset || node.kind.is_polyglot_resource() || node.kind.is_secret()
+        if node.kind == NodeKind::Asset
+            || node.kind.is_polyglot_resource()
+            || node.kind.is_secret()
+            || node.kind.is_resource_semantic()
         {
             continue;
         }
@@ -669,7 +676,10 @@ pub fn validate_env_contracts(
 
     let mut referenced_keys: BTreeSet<String> = BTreeSet::new();
     for node in graph.nodes.values() {
-        if node.kind == NodeKind::Asset || node.kind.is_polyglot_resource() || node.kind.is_secret()
+        if node.kind == NodeKind::Asset
+            || node.kind.is_polyglot_resource()
+            || node.kind.is_secret()
+            || node.kind.is_resource_semantic()
         {
             continue;
         }
