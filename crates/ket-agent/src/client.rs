@@ -104,13 +104,21 @@ fn consume_sse_stream(
     response: ureq::http::Response<ureq::Body>,
     notify: &dyn Fn(Value),
     shutdown: &AtomicBool,
+    last_event_id: &mut Option<String>,
 ) -> Result<(), String> {
     let mut reader = BufReader::new(response.into_body().into_reader());
     let mut line = String::new();
     let mut data_lines: Vec<String> = Vec::new();
-    let dispatch = |lines: &mut Vec<String>| {
+    let mut frame_id: Option<String> = None;
+    let dispatch = |lines: &mut Vec<String>,
+                    frame_id: &mut Option<String>,
+                    last_event_id: &mut Option<String>| {
         if lines.is_empty() {
+            *frame_id = None;
             return;
+        }
+        if let Some(id) = frame_id.take() {
+            *last_event_id = Some(id);
         }
         let payload = lines.join("\n");
         lines.clear();
@@ -128,13 +136,18 @@ fn consume_sse_stream(
         line.clear();
         match reader.read_line(&mut line) {
             Ok(0) => {
-                dispatch(&mut data_lines);
+                dispatch(&mut data_lines, &mut frame_id, last_event_id);
                 return Err("MCP event stream closed (EOF)".into());
             }
             Ok(_) => {
                 let trimmed = line.trim_end_matches(['\r', '\n']);
                 if trimmed.is_empty() {
-                    dispatch(&mut data_lines);
+                    dispatch(&mut data_lines, &mut frame_id, last_event_id);
+                } else if let Some(rest) = trimmed.strip_prefix("id:") {
+                    let trimmed_id = rest.trim();
+                    if !trimmed_id.is_empty() {
+                        frame_id = Some(trimmed_id.to_string());
+                    }
                 } else if let Some(rest) = trimmed.strip_prefix("data:") {
                     data_lines.push(rest.trim_start().to_string());
                 }
@@ -333,6 +346,7 @@ impl AgentClient {
                     .name("ket-agent-sse".into())
                     .spawn(move || {
                         let mut current_stream = Some(initial_stream);
+                        let mut last_event_id: Option<String> = None;
                         loop {
                             let Some(stream) = current_stream.take() else {
                                 break;
@@ -341,6 +355,7 @@ impl AgentClient {
                                 stream,
                                 notify.as_ref(),
                                 &shutdown,
+                                &mut last_event_id,
                             ) {
                                 Ok(()) => {
                                     state.store(
@@ -410,14 +425,16 @@ impl AgentClient {
                                     );
                                     return;
                                 }
-                                match sse_http
+                                let mut reconnect_req = sse_http
                                     .get(&url)
                                     .header("Authorization", &auth)
                                     .header("Accept", "text/event-stream")
                                     .header(SESSION, &id)
-                                    .header(PROTOCOL, &version)
-                                    .call()
-                                {
+                                    .header(PROTOCOL, &version);
+                                if let Some(ref last_id) = last_event_id {
+                                    reconnect_req = reconnect_req.header("Last-Event-ID", last_id);
+                                }
+                                match reconnect_req.call() {
                                     Ok(resp) if resp.status() == 200 => {
                                         state.store(
                                             ConnectionState::Connected.to_u8(),

@@ -92,9 +92,16 @@ pub(super) fn affected(uri: &str, event: &str) -> bool {
     match event {
         "frontier" => uri != "ket://superpositions",
         "superposition" => matches!(uri, "ket://status" | "ket://superpositions"),
-        "excision" | "reset" => true,
-        "finality" | "pending" => uri == "ket://status",
+        "excision" | "reset" | "stream.reset" => true,
+        "finality" | "pending" | "frontier.pending" => uri == "ket://status",
         "envs" => uri == "ket://envs",
+        e if e.starts_with("frontier.") => uri != "ket://superpositions",
+        e if e.starts_with("superposition.") => {
+            matches!(uri, "ket://status" | "ket://superpositions")
+        }
+        e if e.starts_with("security.") || e.starts_with("crl.") => true,
+        e if e.starts_with("finality.") => uri == "ket://status",
+        e if e.starts_with("proposal.") => uri == "ket://envs",
         _ => false,
     }
 }
@@ -105,8 +112,11 @@ mod tests {
 
     #[test]
     fn finality_changes_status_and_excision_invalidates_all_views() {
-        assert!(affected("ket://status", "finality"));
-        assert!(!affected("ket://superpositions", "finality"));
+        assert!(affected("ket://status", "finality.settled"));
+        assert!(!affected("ket://superpositions", "finality.settled"));
+        assert!(affected("ket://envs", "proposal.created"));
+        assert!(affected("ket://frontier", "frontier.advanced"));
+        assert!(affected("ket://superpositions", "superposition.opened"));
         for uri in [
             "ket://status",
             "ket://frontier",
@@ -114,8 +124,9 @@ mod tests {
             "ket://envs",
             "ket://node/a",
         ] {
-            assert!(affected(uri, "excision"));
-            assert!(affected(uri, "reset"));
+            assert!(affected(uri, "security.excision"));
+            assert!(affected(uri, "crl.excision"));
+            assert!(affected(uri, "stream.reset"));
         }
     }
 }

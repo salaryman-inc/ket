@@ -391,7 +391,7 @@ assert price() == 1";
     });
     let events = finality_events(&old, &observer.finality);
     assert_eq!(events.len(), 2);
-    assert_eq!(events[0].0, "finality");
+    assert_eq!(events[0].0, "finality.excised");
     let data: Value = serde_json::from_str(&events[0].1).unwrap();
     assert_eq!(data["state"], "excised");
     assert_eq!(data["patchId"], "p_1_alice");

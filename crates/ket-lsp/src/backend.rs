@@ -168,6 +168,7 @@ fn consume_sse_stream(
     endpoint: &DaemonEndpoint,
     tx: &mpsc::Sender<ServerEvent>,
     stop: &AtomicBool,
+    last_event_id: &mut Option<u64>,
 ) -> Result<(), String> {
     if let Ok(ui) = fetch_ui_state(endpoint) {
         let state =
@@ -175,16 +176,22 @@ fn consume_sse_stream(
         let _ = tx.send(ServerEvent::StateUpdated(state));
     }
 
-    let response = sse_agent()
+    let mut req = sse_agent()
         .get(format!("{}/events", endpoint.addr))
         .header("Authorization", format!("Bearer {}", endpoint.token))
-        .header("Accept", "text/event-stream")
+        .header("Accept", "text/event-stream");
+    if let Some(seq) = *last_event_id {
+        req = req.header("Last-Event-ID", seq.to_string());
+    }
+    let response = req
         .call()
         .map_err(|e| format!("SSE connect failed: {e}"))?;
 
     let mut reader = BufReader::new(response.into_body().into_reader());
     let mut line = String::new();
     let mut event_name = String::new();
+    let mut event_id: Option<u64> = None;
+    let mut data_buf = String::new();
     let mut saw_data = false;
 
     while !stop.load(Ordering::Relaxed) {
@@ -197,23 +204,50 @@ fn consume_sse_stream(
         }
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
-            if saw_data && event_name != "connected" {
-                if let Ok(ui) = fetch_ui_state(endpoint) {
-                    let state = LspWorkspaceState::from_ui_state(
-                        &ui,
-                        Some(endpoint.addr.clone()),
-                        "connected_sse",
+            if saw_data {
+                let (ev_type, env_seq) =
+                    serde_json::from_str::<ket_core::KetEvent>(&data_buf).map_or_else(
+                        |_| (event_name.as_str().to_owned(), None),
+                        |env| {
+                            let ty = if env.event_type.is_empty() {
+                                event_name.clone()
+                            } else {
+                                env.event_type
+                            };
+                            (ty, Some(env.seq))
+                        },
                     );
-                    if tx.send(ServerEvent::StateUpdated(state)).is_err() {
-                        return Ok(());
+                if let Some(seq) = env_seq.or(event_id) {
+                    *last_event_id = Some(seq);
+                }
+                if ev_type != "stream.connected" && ev_type != "connected" {
+                    if let Ok(ui) = fetch_ui_state(endpoint) {
+                        let state = LspWorkspaceState::from_ui_state(
+                            &ui,
+                            Some(endpoint.addr.clone()),
+                            "connected_sse",
+                        );
+                        if tx.send(ServerEvent::StateUpdated(state)).is_err() {
+                            return Ok(());
+                        }
                     }
                 }
             }
             event_name.clear();
+            event_id = None;
+            data_buf.clear();
             saw_data = false;
+        } else if let Some(id_val) = trimmed.strip_prefix("id:") {
+            if let Ok(parsed) = id_val.trim().parse::<u64>() {
+                event_id = Some(parsed);
+            }
         } else if let Some(ev) = trimmed.strip_prefix("event:") {
             event_name = ev.trim().to_string();
-        } else if trimmed.starts_with("data:") {
+        } else if let Some(data) = trimmed.strip_prefix("data:") {
+            if saw_data {
+                data_buf.push('\n');
+            }
+            data_buf.push_str(data.strip_prefix(' ').unwrap_or(data));
             saw_data = true;
         }
     }
@@ -232,10 +266,16 @@ pub(crate) fn spawn_sse_watcher(
     thread::Builder::new()
         .name("ket-lsp-sse".to_string())
         .spawn(move || {
+            let mut last_event_id: Option<u64> = None;
+            let mut last_addr = String::new();
             while !stop.load(Ordering::Relaxed) {
                 if let Some(ep) = discover_endpoint(&workspace_root) {
+                    if ep.addr != last_addr {
+                        last_addr.clone_from(&ep.addr);
+                        last_event_id = None;
+                    }
                     local_cache.invalidate();
-                    if consume_sse_stream(&ep, &tx, &stop).is_ok() {
+                    if consume_sse_stream(&ep, &tx, &stop, &mut last_event_id).is_ok() {
                         break;
                     }
                 } else {

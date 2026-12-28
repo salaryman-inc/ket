@@ -177,13 +177,14 @@ test("Web Review UI app.js reconnects with bounded backoff on clean SSE EOF and 
 
   let stateFetches = 0;
   let sseFetches = 0;
+  const sseRequestHeaders = [];
   let releaseSecondStreamEof;
   const secondStreamEofGate = new Promise(resolveGate => {
     releaseSecondStreamEof = resolveGate;
   });
   const encoder = new TextEncoder();
 
-  const fakeFetch = async path => {
+  const fakeFetch = async (path, opts) => {
     if (path === "/api/ui/state") {
       stateFetches += 1;
       return {
@@ -207,6 +208,7 @@ test("Web Review UI app.js reconnects with bounded backoff on clean SSE EOF and 
     }
     if (path === "/events") {
       sseFetches += 1;
+      sseRequestHeaders.push((opts && opts.headers) || {});
       if (sseFetches === 1) {
         let step = 0;
         return {
@@ -218,9 +220,18 @@ test("Web Review UI app.js reconnects with bounded backoff on clean SSE EOF and 
                 async read() {
                   step += 1;
                   if (step === 1) {
+                    const ev = JSON.stringify({
+                      schemaVersion: 1,
+                      seq: 3,
+                      eventId: "evt_connected_3",
+                      type: "stream.connected",
+                      timestampUnixSecs: 1766900000,
+                      tenant: "local",
+                      payload: { frontier: "F1", latestSeq: 3, earliestAvailableSeq: 1 },
+                    });
                     return {
                       done: false,
-                      value: encoder.encode('event: connected\ndata: {"frontier":"F1"}\n\n'),
+                      value: encoder.encode(`id: 3\nevent: stream.connected\ndata: ${ev}\n\n`),
                     };
                   }
                   return { done: true, value: undefined };
@@ -245,9 +256,18 @@ test("Web Review UI app.js reconnects with bounded backoff on clean SSE EOF and 
                 async read() {
                   step += 1;
                   if (step === 1) {
+                    const ev = JSON.stringify({
+                      schemaVersion: 1,
+                      seq: 4,
+                      eventId: "evt_frontier_4",
+                      type: "frontier.advanced",
+                      timestampUnixSecs: 1766900001,
+                      tenant: "local",
+                      payload: { frontier: "F2", previousFrontier: "F1", tips: [] },
+                    });
                     return {
                       done: false,
-                      value: encoder.encode('event: connected\ndata: {"frontier":"F2"}\n\n'),
+                      value: encoder.encode(`id: 4\nevent: frontier.advanced\ndata: ${ev}\n\n`),
                     };
                   }
                   await secondStreamEofGate;
@@ -313,9 +333,12 @@ test("Web Review UI app.js reconnects with bounded backoff on clean SSE EOF and 
 
   await flushNextTimer();
   assert.equal(sseFetches, 3);
+  assert.equal(sseRequestHeaders[0]["Last-Event-ID"], undefined);
+  assert.equal(sseRequestHeaders[1]["Last-Event-ID"], "3");
+  assert.equal(sseRequestHeaders[2]["Last-Event-ID"], "3");
   assert.equal(pill.textContent, "SSE: Live");
   assert.equal(pill.className, "pill pill-ok");
-  assert.equal(stateFetches, 2, "reconnect must trigger a full /api/ui/state refresh");
+  assert.ok(stateFetches >= 2, "reconnect and frontier.advanced must refresh /api/ui/state");
   assert.equal(timers.size, 0);
 
   releaseSecondStreamEof();
@@ -325,6 +348,7 @@ test("Web Review UI app.js reconnects with bounded backoff on clean SSE EOF and 
 
   await flushNextTimer();
   assert.equal(sseFetches, 4);
+  assert.equal(sseRequestHeaders[3]["Last-Event-ID"], "4");
   assert.equal(pill.textContent, "SSE: Auth Required");
   assert.equal(getEl("auth-dialog").modalShown, 1);
   assert.equal(timers.size, 0, "401 must halt reconnect attempts until user re-authenticates");

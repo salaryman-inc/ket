@@ -1,6 +1,7 @@
 pub mod algebra;
 pub mod binding;
 pub mod environments;
+pub mod events;
 pub mod finality;
 pub mod graph;
 pub mod info_flow;
@@ -22,6 +23,12 @@ pub use environments::{
     proposal_patch_ids_digest, ComposedProposalResult, EnvironmentManager, EnvironmentState,
     PersistedEnvState, Proposal, ProposalApprovalRecord, ProposalEvent, ProposalEventKind,
     ProposalHook,
+};
+pub use events::{
+    event_types, extract_since_query_param, finality_event_type, generate_event_id,
+    parse_sse_cursor, EventReplayBuffer, KetEvent, KetEventFamily, ReplayPlan, SseCursor,
+    StreamConnectedPayload, StreamResetPayload, DEFAULT_EVENT_REPLAY_CAPACITY,
+    KET_EVENT_SCHEMA_VERSION,
 };
 pub use finality::{
     FinalityController, FinalityRecord, FinalityState, MetricEvent, MetricsSummary, MetricsTracker,

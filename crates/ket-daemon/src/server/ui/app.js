@@ -10,6 +10,7 @@
   let sseReconnectTimer = null;
   let sseAttempt = 0;
   let sseHasConnected = false;
+  let sseLastEventId = null;
   let editorDirty = false;
   let lastPreparedExcise = null;
   let lastPreparedApr = null;
@@ -146,8 +147,12 @@
     setSseStatus(sseHasConnected ? "Reconnecting" : "Connecting", sseHasConnected ? "warn" : "muted");
     let reader = null;
     try {
+      const sseHeaders = authHeaders({ Accept: "text/event-stream" });
+      if (sseLastEventId !== null) {
+        sseHeaders["Last-Event-ID"] = String(sseLastEventId);
+      }
       const resp = await fetch("/events", {
-        headers: authHeaders({ Accept: "text/event-stream" }),
+        headers: sseHeaders,
         signal: controller.signal,
       });
       if (controller.signal.aborted || controller !== sseController) return;
@@ -172,18 +177,40 @@
       const decoder = new TextDecoder();
       let buf = "";
       let evName = "message";
+      let evId = null;
       let evData = [];
       const flushLine = (line) => {
         if (line === "") {
           if (evData.length > 0) {
-            const payload = evData.join("\n");
-            appendEvent(evName, payload);
-            if (evName !== "connected") {
+            const rawPayload = evData.join("\n");
+            let displayName = evName;
+            let displayBody = rawPayload;
+            let envelope = null;
+            try {
+              const parsed = JSON.parse(rawPayload);
+              if (parsed && parsed.schemaVersion === 1 && typeof parsed.type === "string") {
+                envelope = parsed;
+                displayName = parsed.type;
+                displayBody = "#" + parsed.seq + " " + JSON.stringify(parsed.payload || {});
+                if (typeof parsed.seq === "number") {
+                  sseLastEventId = parsed.seq;
+                }
+              }
+            } catch (_) {}
+            if (envelope === null && evId !== null && /^\d+$/.test(evId)) {
+              sseLastEventId = Number(evId);
+            }
+            appendEvent(displayName, displayBody);
+            if (displayName !== "stream.connected" && displayName !== "connected") {
               refreshState();
             }
           }
           evName = "message";
+          evId = null;
           evData = [];
+        } else if (line.startsWith("id:")) {
+          const parsedId = line.slice(3).trim();
+          if (parsedId) evId = parsedId;
         } else if (line.startsWith("event:")) {
           evName = line.slice(6).trim();
         } else if (line.startsWith("data:")) {
@@ -584,6 +611,7 @@
       else sessionStorage.removeItem(TOKEN_KEY);
       $("auth-dialog").close();
       sseAttempt = 0;
+      sseLastEventId = null;
       refreshState();
       connectSse();
     });
