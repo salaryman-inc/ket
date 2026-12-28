@@ -703,7 +703,7 @@ h4 {
   }
 }
 @media (max-width: 510px) {
-  nav a:last-child {
+  nav a[href="#workflows"] {
     display: none;
   }
   nav {
@@ -730,3 +730,5 @@ h4 {
 .paused #changes div {
   animation: none;
 }
+
+aside a, .lead a { color: var(--accent); }
