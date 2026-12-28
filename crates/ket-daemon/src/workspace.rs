@@ -10871,6 +10871,7 @@ pub use access::{AccessControl, ActorRole};
 pub(crate) mod identity;
 pub use identity::InitKeyMode;
 pub(crate) mod lens;
+pub mod private_lens;
 pub use lens::{
     check_lens_edit_offline, clear_lens_reads, compute_node_provenance, dry_check_human_lens,
     evaluate_lens_check_edit, human_lens_status, hydrate_lens_asset, hydrate_lens_cone,

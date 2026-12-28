@@ -100,6 +100,7 @@ fn arb_capability_policy() -> impl Strategy<Value = CapabilityPolicy> {
                     can_rotate_deks,
                 ),
             )| CapabilityPolicy {
+                can_declassify: false,
                 allowed_nodes,
                 allowed_read_modules,
                 allowed_secret_scopes,
@@ -178,6 +179,7 @@ fn arb_repo_override() -> impl Strategy<Value = RepoCapabilityOverride> {
                 ),
                 (require_approval, allowed_tracks, allowed_modules),
             )| RepoCapabilityOverride {
+                can_declassify: None,
                 allowed_nodes,
                 allowed_read_modules,
                 allowed_secret_scopes,

@@ -415,6 +415,14 @@ impl OrgCapabilityPolicy {
             &mut effective.can_rotate_deks,
         )?;
 
+        check_bool_override(
+            repo_name,
+            &self.org_id,
+            "canDeclassify",
+            self.baseline.can_declassify,
+            override_cfg.can_declassify,
+            &mut effective.can_declassify,
+        )?;
         let effective_require_approval = match override_cfg.require_approval {
             Some(false) if self.require_approval => {
                 return Err(format!(
@@ -464,6 +472,7 @@ impl OrgCapabilityPolicy {
             can_excise_actors: Some(repo_policy.can_excise_actors),
             can_manage_policy: Some(repo_policy.can_manage_policy),
             can_manage_scopes: Some(repo_policy.can_manage_scopes),
+            can_declassify: Some(repo_policy.can_declassify),
             can_rotate_deks: Some(repo_policy.can_rotate_deks),
             require_approval: Some(repo_require_approval),
             allowed_tracks: None,
@@ -532,6 +541,8 @@ pub struct RepoCapabilityOverride {
     pub can_manage_scopes: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub can_rotate_deks: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub can_declassify: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub require_approval: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -1843,6 +1843,10 @@ pub struct RepoTipVerificationState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RepoRecord {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) private_lenses: BTreeMap<String, ket_daemon::workspace::private_lens::PrivateLens>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub(crate) retired_lenses: std::collections::BTreeSet<String>,
     #[serde(default)]
     pub restrictions: ket_daemon::security::Restrictions,
     pub org: String,
@@ -3217,6 +3221,8 @@ mod tests {
 
     fn sample_repo(org: &str, repo: &str) -> RepoRecord {
         RepoRecord {
+            private_lenses: BTreeMap::new(),
+            retired_lenses: std::collections::BTreeSet::new(),
             restrictions: ket_daemon::security::Restrictions::default(),
             org: org.to_string(),
             repo: repo.to_string(),
