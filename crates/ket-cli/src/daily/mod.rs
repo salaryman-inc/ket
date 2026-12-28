@@ -370,7 +370,18 @@ pub(super) fn run(command: Command) -> Result<(), String> {
         return resolve::run(&mut ws, &args, lens_hint.as_ref());
     }
     let (src, store, lens_dir, _manifest) = resolve_workspace_context(None, None)?;
-    let mut ws = KetWorkspaceServer::new(src, store, McpProfile::Full)?;
+    let inert = match &command {
+        Command::Proposal { action } => action.inert(),
+        Command::Track { action } => {
+            matches!(action.as_deref(),Some(track::Action::Proposal{action}) if action.inert())
+        }
+        _ => false,
+    };
+    let mut ws = if inert {
+        KetWorkspaceServer::open_for_review(src, store)?
+    } else {
+        KetWorkspaceServer::new(src, store, McpProfile::Full)?
+    };
     match command {
         Command::Goal { action } => goals::run(&mut ws, &lens_dir, *action),
         Command::Status { json } => {

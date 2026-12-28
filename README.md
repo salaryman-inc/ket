@@ -241,6 +241,8 @@ ket proposal approve checkout --key-file /path/to/reviewer-key.json
 ket integrate proposal:checkout prod
 ```
 
+To exchange changes between independently governed stores without a server, see [Signed offline Proposals](docs/tracks-proposals-and-workflows.md#signed-offline-proposals).
+
 See [Tracks, Proposals & Workflows](docs/tracks-proposals-and-workflows.md) for single-Track, staged, and branching Track DAG topologies, selective backports, automatic Proposal integration, and upgrading from pre-Track `environments`/`promote` configs.
 
 For a separate IDE directory, the explicit lens workflow remains available.

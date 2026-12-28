@@ -14,7 +14,7 @@ pub(crate) type ProposalJournal = BTreeMap<String, History>;
 pub(crate) struct History {
     #[serde(default, skip_serializing_if = "decision::Decision::legacy")]
     decision: decision::Decision,
-    proposer: String,
+    pub(super) proposer: String,
     outcome: String,
     revisions: Vec<Submission>,
     events: Vec<KetEvent>,
@@ -28,6 +28,8 @@ pub(crate) struct History {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Submission {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<Value>,
     pub(super) revision: u64,
     pub(super) patch_ids: Vec<String>,
     pub(super) patch_digests: BTreeMap<String, String>,
@@ -39,12 +41,43 @@ pub(super) struct Submission {
 }
 
 impl History {
+    pub(super) fn check_source(&self, view: &Value) -> Result<(), String> {
+        let origin = self
+            .revisions
+            .iter()
+            .rev()
+            .find_map(|r| r.origin.as_ref())
+            .ok_or("Local Proposal slug collision")?;
+        if origin["sourceKey"] != view["sourceKey"]
+            || origin["sourceProposal"] != view["sourceProposal"]
+            || origin["sourceRevision"].as_u64() > view["sourceRevision"].as_u64()
+        {
+            return Err("Stale or unrelated contributor revision".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn has_external_author(&self, ids: &[String], hash: &str) -> bool {
+        self.revisions.iter().any(|r| {
+            r.origin.as_ref().is_some_and(|o| {
+                r.patch_ids.iter().any(|id| ids.contains(id))
+                    && (o["sourceKey"] == hash
+                        || o["authors"]
+                            .as_array()
+                            .is_some_and(|authors| authors.iter().any(|a| a["key"] == hash)))
+            })
+        })
+    }
+
+    pub(super) fn record_origin(&mut self, value: Value) {
+        self.revisions.last_mut().unwrap().origin = Some(value);
+    }
     pub(super) fn invalidate_goal(&mut self) {
         self.decision.release();
         self.decision.invalidate_review();
         self.changes_requested = true;
     }
-    fn current(&self) -> &Submission {
+    pub(super) fn current(&self) -> &Submission {
         self.revisions.last().expect("submitted proposal")
     }
 }
@@ -182,6 +215,7 @@ impl KetWorkspaceServer {
             });
         let revision = p.revision.unwrap_or(1);
         h.revisions.push(Submission {
+            origin: None,
             revision,
             patch_ids: p.patch_ids.clone(),
             patch_digests,
@@ -444,7 +478,11 @@ impl KetWorkspaceServer {
         Ok(())
     }
 
-    fn may_read_submission(&self, r: &Submission, eff: &access::EffectivePolicy) -> bool {
+    pub(super) fn may_read_submission(
+        &self,
+        r: &Submission,
+        eff: &access::EffectivePolicy,
+    ) -> bool {
         if !self.selection_matches(r)
             || eff.policy.allowed_read_modules.is_empty()
             || eff
@@ -771,6 +809,7 @@ impl KetWorkspaceServer {
                 }
                 let authors = self.derive_verified_patch_authors(&ids)?;
                 let candidate = Submission {
+                    origin: None,
                     revision: number + 1,
                     patch_ids: ids.clone(),
                     patch_digests: self.patch_digests(&ids),

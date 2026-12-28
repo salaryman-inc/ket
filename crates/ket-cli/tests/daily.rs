@@ -1985,3 +1985,178 @@ fn goal_switch_completion_and_atomic_discard() {
     assert_eq!(view()["status"], "aborted");
     assert_eq!(server(root).excised_patch_ids.len(), 2);
 }
+
+#[test]
+fn signed_offline_bundle_repairs_failed_probe_across_independent_stores() {
+    let source = workspace();
+    let upstream = workspace();
+    let src = source.path();
+    let dst = upstream.path();
+    let mut ws = server(dst);
+    let reviewer = ket_crypto::ActorKeyPair::generate("reviewer").unwrap();
+    ws.register_human_public_key(
+        "reviewer",
+        &reviewer.public_key_b64,
+        ket_crypto::CapabilityPolicy::operator_full(),
+    );
+    let key = key_home(dst).join("reviewer.json");
+    fs::write(&key, serde_json::to_vec(&reviewer).unwrap()).unwrap();
+    let key = key.to_str().unwrap();
+    ws.tests.behavioral_probes.push(ket_lang::BehavioralProbeConfig {
+        id: "tax-policy".into(),
+        command: vec![
+            if cfg!(windows) { "python" } else { "python3" }.into(),
+            "-c".into(),
+            "import os; from b import tax; from nested.a import price; assert 'KET_HOME' not in os.environ and 'KET_SIGNING_KEY' not in os.environ; assert os.path.exists('advance.py') and (price() == 0 or tax() == 20)".into(),
+        ],
+        require_on_integrate_tracks: vec!["prod".into()],
+        run_as_background_probe: false,
+        ..ket_lang::BehavioralProbeConfig::default()
+    });
+    ws.persist_all().unwrap();
+    drop(ws);
+    let run = |args: &[&str], trusted: bool| {
+        let out = Command::new(env!("CARGO_BIN_EXE_ket"))
+            .current_dir(dst)
+            .env("KET_HOME", key_home(dst))
+            .env_remove("KET_SIGNING_KEY")
+            .env("KET_TRUST_PROJECT_RUNNERS", if trusted { "1" } else { "0" })
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let parse = |s: String| serde_json::from_str::<serde_json::Value>(&s).unwrap();
+    fs::write(src.join("nested/a.py"), "def price():\n    return 10\n").unwrap();
+    ket(src, &["land"]);
+    ket(
+        src,
+        &["proposal", "create", "rates", "--base", "prod", "p_1_alice"],
+    );
+    let exchange = |name: &str| {
+        let file = key_home(src).join(name);
+        let path = file.to_str().unwrap();
+        ket(src, &["proposal", "export", "rates", "--out", path]);
+        parse(run(
+            &["proposal", "import", path, "--target", "prod"],
+            false,
+        ))
+    };
+    let initial = exchange("first.json");
+    let id = initial["bundle"].as_str().unwrap();
+    let slug = initial["slug"].as_str().unwrap();
+    let inspect = || parse(run(&["proposal", "inspect", slug], false));
+    assert!(server(dst).log.entries.is_empty());
+    run(&["proposal", "admit", id, "--target", "prod"], true);
+    let failed = inspect();
+    assert_eq!(failed["verification"], "checks_failed", "{failed}");
+    assert!(server(dst).tracks.tracks["prod"].patch_ids.is_empty());
+    fs::write(src.join("b.py"), "def tax():\n    return 20\n").unwrap();
+    ket(src, &["land"]);
+    ket(
+        src,
+        &[
+            "proposal",
+            "revise",
+            "rates",
+            "--expected-revision",
+            "1",
+            "p_1_alice",
+            "p_2_alice",
+        ],
+    );
+    let revised = exchange("second.json");
+    assert_eq!(revised["slug"], slug);
+    let next = revised["bundle"].as_str().unwrap();
+    let before = server(dst).tracks.tracks;
+    let unavailable = Command::new(env!("CARGO_BIN_EXE_ket"))
+        .current_dir(dst)
+        .env("KET_HOME", key_home(dst))
+        .env_remove("KET_SIGNING_KEY")
+        .env("KET_TRUST_PROJECT_RUNNERS", "0")
+        .args([
+            "proposal",
+            "admit",
+            next,
+            "--target",
+            "prod",
+            "--expected-revision",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(!unavailable.status.success());
+    assert_eq!(server(dst).tracks.tracks, before);
+    run(
+        &[
+            "proposal",
+            "admit",
+            next,
+            "--target",
+            "prod",
+            "--expected-revision",
+            "1",
+        ],
+        true,
+    );
+    run(&["sync"], true);
+    fs::write(dst.join("follow.py"), "def follow():\n    return 5\n").unwrap();
+    run(&["land"], true);
+    run(
+        &[
+            "proposal",
+            "revise",
+            slug,
+            "--expected-revision",
+            "2",
+            "p_2_alice",
+            "p_3_alice",
+        ],
+        true,
+    );
+    let approve = [
+        "proposal",
+        "approve",
+        slug,
+        "--expected-revision",
+        "3",
+        "--key-file",
+        key,
+    ];
+    run(&approve, false);
+    let blocked = inspect();
+    assert_eq!(blocked["verification"], "checks_failed", "{blocked}");
+    assert!(server(dst).tracks.tracks["prod"].patch_ids.is_empty());
+    run(&["sync"], true);
+    fs::write(dst.join("advance.py"), "def advance():\n    return True\n").unwrap();
+    run(&["land"], true);
+    run(
+        &[
+            "proposal",
+            "create",
+            "advance",
+            "--base",
+            "prod",
+            "p_4_alice",
+        ],
+        true,
+    );
+    run(&["proposal", "approve", "advance", "--key-file", key], true);
+    let done = inspect();
+    assert_eq!(done["outcome"], "integrated", "{done}");
+    assert_eq!(done["revisions"][0]["origin"]["bundle"], id);
+    assert_eq!(done["revisions"][1]["origin"]["bundle"], next);
+    assert_eq!(
+        done["revisions"][1]["origin"]["authors"][0]["patch"],
+        "p_1_alice"
+    );
+    assert_ne!(
+        done["revisions"][1]["origin"]["sourceKey"],
+        serde_json::Value::Null
+    );
+    assert_eq!(
+        server(dst).tracks.tracks["prod"].patch_ids,
+        ["p_4_alice", "p_2_alice", "p_3_alice"]
+    );
+}

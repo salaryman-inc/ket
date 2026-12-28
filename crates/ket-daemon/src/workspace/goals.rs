@@ -607,105 +607,17 @@ impl crate::remote::SyncInventory {
         keys: &ket_crypto::KeyRegistry,
         genesis: &str,
     ) -> Result<(), String> {
-        if catalog
-            .values()
-            .filter_map(|p| p.goal_id.as_ref())
-            .any(|id| !self.goals.contains_key(id))
-        {
-            return Err("Missing synced Goal record".into());
-        }
-        for (id, g) in &self.goals {
-            let removed_members: BTreeSet<_> = removed
-                .iter()
-                .filter(|pid| catalog.get(*pid).and_then(|p| p.goal_id.as_ref()) == Some(id))
-                .cloned()
-                .collect();
-            if removed_members != g.excised
-                || g.integration_history.iter().any(|event| {
-                    event.patch_ids.is_empty()
-                        || event.patch_ids.iter().any(|pid| {
-                            catalog.get(pid).and_then(|p| p.goal_id.as_ref()) != Some(id)
-                        })
-                })
-            {
-                return Err(format!("Invalid history for Goal {id}"));
-            }
-            let members: BTreeSet<_> = catalog
-                .values()
-                .filter(|p| p.goal_id.as_ref() == Some(id) && !removed.contains(&p.id))
-                .map(|p| &p.id)
-                .collect();
-            for (track, head) in &self.track_heads {
-                let promoted = members.iter().any(|pid| {
-                    head.contains(pid)
-                        && catalog[*pid]
-                            .authorization
-                            .as_ref()
-                            .map(|a| a.target_track.as_str())
-                            .or_else(|| self.tracks.as_ref()?.default_landing.as_deref())
-                            != Some(track)
-                });
-                if promoted
-                    && !g.integration_history.iter().any(|event| {
-                        event.destination == *track
-                            && event
-                                .patch_ids
-                                .iter()
-                                .all(|pid| removed.contains(pid) || head.contains(pid))
-                            && members.iter().filter(|pid| head.contains(pid)).all(|pid| {
-                                event.patch_ids.contains(pid)
-                                    || catalog[*pid]
-                                        .authorization
-                                        .as_ref()
-                                        .is_some_and(|a| a.target_track == *track)
-                            })
-                    })
-                {
-                    return Err(format!(
-                        "Partial or unrecorded integration of Goal {id} on {track}"
-                    ));
-                }
-            }
-            if g.status == GoalStatus::Complete {
-                let proof = g
-                    .completion
-                    .as_ref()
-                    .ok_or("Missing signed Goal completion")?;
-                let signer = keys.get(&proof.actor).ok_or("Untrusted Goal signer")?;
-                let payload = ket_crypto::canonical_rpc_action_payload(
-                    &proof.action,
-                    &format!("ket-ws-v1:{genesis}"),
-                    &proof.frontier,
-                    &proof.actor,
-                    &proof.target,
-                    &proof.nonce,
-                    proof.timestamp,
-                )?;
-                let digests: BTreeMap<_, _> = members
-                    .iter()
-                    .map(|pid| Ok((*pid, ket_crypto::patch_digest_sha512(&catalog[*pid])?)))
-                    .collect::<Result<_, String>>()?;
-                if proof.target["goalId"] != *id
-                    || proof.target["goalMembers"] != json!(digests)
-                    || !(proof.action == "ket_goal_complete"
-                        || proof.action == "ket_proposal_create"
-                            && proof.target["complete"] == true)
-                    || !signer.verify_bytes(&payload, &proof.signature)
-                {
-                    return Err(format!("Invalid signed completion for Goal {id}"));
-                }
-            }
-            if !valid(id)
-                || g.goal_id != *id
-                || members.len() != g.patch_ids.len()
-                || members != g.patch_ids.iter().collect()
-                || g.status == GoalStatus::Complete && (members.is_empty() || g.repair_required)
-                || g.status == GoalStatus::Aborted && !members.is_empty()
-            {
-                return Err(format!("Invalid synced Goal {id}"));
-            }
-        }
-        Ok(())
+        validate_registry(
+            &self.goals,
+            catalog,
+            removed,
+            keys,
+            genesis,
+            &self.track_heads,
+            self.tracks
+                .as_ref()
+                .and_then(|t| t.default_landing.as_deref()),
+        )
     }
 
     pub fn guard_selection(
@@ -820,4 +732,125 @@ fn guard_membership(
         }
     }
     Ok(())
+}
+
+pub(super) fn validate_registry(
+    goals: &GoalRegistry,
+    catalog: &BTreeMap<String, CausalPatch>,
+    removed: &BTreeSet<String>,
+    keys: &ket_crypto::KeyRegistry,
+    genesis: &str,
+    heads: &BTreeMap<String, Vec<String>>,
+    landing: Option<&str>,
+) -> Result<(), String> {
+    if catalog
+        .values()
+        .filter_map(|p| p.goal_id.as_ref())
+        .any(|id| !goals.contains_key(id))
+    {
+        return Err("Missing synced Goal record".into());
+    }
+    for (id, g) in goals {
+        let removed_members: BTreeSet<_> = removed
+            .iter()
+            .filter(|pid| catalog.get(*pid).and_then(|p| p.goal_id.as_ref()) == Some(id))
+            .cloned()
+            .collect();
+        if removed_members != g.excised
+            || g.integration_history.iter().any(|event| {
+                event.patch_ids.is_empty()
+                    || event
+                        .patch_ids
+                        .iter()
+                        .any(|pid| catalog.get(pid).and_then(|p| p.goal_id.as_ref()) != Some(id))
+            })
+        {
+            return Err(format!("Invalid history for Goal {id}"));
+        }
+        let members: BTreeSet<_> = catalog
+            .values()
+            .filter(|p| p.goal_id.as_ref() == Some(id) && !removed.contains(&p.id))
+            .map(|p| &p.id)
+            .collect();
+        for (track, head) in heads {
+            let promoted = members.iter().any(|pid| {
+                head.contains(pid)
+                    && catalog[*pid]
+                        .authorization
+                        .as_ref()
+                        .map(|a| a.target_track.as_str())
+                        .or(landing)
+                        != Some(track)
+            });
+            if promoted
+                && !g.integration_history.iter().any(|event| {
+                    event.destination == *track
+                        && event
+                            .patch_ids
+                            .iter()
+                            .all(|pid| removed.contains(pid) || head.contains(pid))
+                        && members.iter().filter(|pid| head.contains(pid)).all(|pid| {
+                            event.patch_ids.contains(pid)
+                                || catalog[*pid]
+                                    .authorization
+                                    .as_ref()
+                                    .is_some_and(|a| a.target_track == *track)
+                        })
+                })
+            {
+                return Err(format!(
+                    "Partial or unrecorded integration of Goal {id} on {track}"
+                ));
+            }
+        }
+        if g.status == GoalStatus::Complete {
+            let proof = g
+                .completion
+                .as_ref()
+                .ok_or("Missing signed Goal completion")?;
+            let signer = keys.get(&proof.actor).ok_or("Untrusted Goal signer")?;
+            let payload = ket_crypto::canonical_rpc_action_payload(
+                &proof.action,
+                &format!("ket-ws-v1:{genesis}"),
+                &proof.frontier,
+                &proof.actor,
+                &proof.target,
+                &proof.nonce,
+                proof.timestamp,
+            )?;
+            let digests: BTreeMap<_, _> = members
+                .iter()
+                .map(|pid| Ok((*pid, ket_crypto::patch_digest_sha512(&catalog[*pid])?)))
+                .collect::<Result<_, String>>()?;
+            if proof.target["goalId"] != *id
+                || proof.target["goalMembers"] != json!(digests)
+                || !(proof.action == "ket_goal_complete"
+                    || proof.action == "ket_proposal_create" && proof.target["complete"] == true)
+                || !signer.verify_bytes(&payload, &proof.signature)
+            {
+                return Err(format!("Invalid signed completion for Goal {id}"));
+            }
+        }
+        if !valid(id)
+            || g.goal_id != *id
+            || members.len() != g.patch_ids.len()
+            || members != g.patch_ids.iter().collect()
+            || g.status == GoalStatus::Complete && (members.is_empty() || g.repair_required)
+            || g.status == GoalStatus::Aborted && !members.is_empty()
+        {
+            return Err(format!("Invalid synced Goal {id}"));
+        }
+    }
+    Ok(())
+}
+
+impl GoalRecord {
+    pub(super) fn portable(&self) -> Self {
+        let mut proof = Self::new(&self.goal_id, "", String::new());
+        proof.created_at = 0;
+        proof.status = self.status;
+        proof.patch_ids.clone_from(&self.patch_ids);
+        proof.completion.clone_from(&self.completion);
+        proof
+    }
 }
