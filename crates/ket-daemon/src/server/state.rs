@@ -235,7 +235,7 @@ fn build_ui_state(
                     "allowNewNetworkEffect": p.allow_new_network_effect,
                     "allowNewDbEffect": p.allow_new_db_effect,
                     "allowProtectedWitnessEdits": p.allow_protected_witness_edits,
-                    "canApprovePreviews": p.can_approve_previews,
+                    "canApproveProposals": p.can_approve_proposals,
                     "canApproveEffects": p.can_approve_effects,
                     "canApproveProtectedWitnesses": p.can_approve_protected_witnesses,
                     "canApproveEnvs": p.can_approve_envs,
@@ -345,6 +345,24 @@ impl Snapshot {
             }
             if self.envs != previous.envs {
                 let _ = events.send(("envs", self.frontier.clone()));
+            }
+        }
+        if let Some(curr_events) = self.envs["emittedEvents"].as_array() {
+            let prev_len = previous.envs["emittedEvents"]
+                .as_array()
+                .map_or(0, Vec::len);
+            if curr_events.len() > prev_len {
+                for ev in &curr_events[prev_len..] {
+                    let name = match ev["kind"].as_str() {
+                        Some("created") => "proposal.created",
+                        Some("refreshed") => "proposal.refreshed",
+                        Some("approved") => "proposal.approved",
+                        Some("promoted") => "proposal.promoted",
+                        Some("deleted") => "proposal.deleted",
+                        _ => "proposal.updated",
+                    };
+                    let _ = events.send((name, ev.to_string()));
+                }
             }
         }
         if self.excised != previous.excised {

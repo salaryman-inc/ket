@@ -45,7 +45,7 @@ pub(super) fn run(report: &mut Report<'_>) -> Result<()> {
         excision(report, *system)?;
     }
     for system in systems {
-        previews(report, system)?;
+        proposals(report, system)?;
     }
     Ok(())
 }
@@ -406,7 +406,7 @@ fn excision(report: &mut Report<'_>, system: System) -> Result<()> {
     Ok(())
 }
 
-fn previews(report: &mut Report<'_>, system: System) -> Result<()> {
+fn proposals(report: &mut Report<'_>, system: System) -> Result<()> {
     let graph = base(30);
     let mut expected = graph.clone();
     for i in 0..30 {
@@ -423,7 +423,7 @@ fn previews(report: &mut Report<'_>, system: System) -> Result<()> {
             let p = mutation(i);
             ids.push(p.id.clone());
             manager.record_patch(p.clone());
-            manager.create_preview(&p.id, "agent", "prod", vec![p.id.clone()])?;
+            manager.create_proposal(&p.id, "agent", "prod", vec![p.id.clone()])?;
         }
         for i in 10..30 {
             let mut p = mutation(i);
@@ -432,23 +432,23 @@ fn previews(report: &mut Report<'_>, system: System) -> Result<()> {
             manager.land_in_env("prod", p)?;
             us += micros(start);
             conflicts += manager
-                .previews
+                .proposals
                 .values()
-                .map(|pv| pv.conflict_count)
+                .map(|prop| prop.conflict_count)
                 .sum::<usize>();
         }
         refreshes = manager
-            .previews
+            .proposals
             .values()
-            .map(|pv| pv.rebase_count as usize)
+            .map(|prop| prop.rebase_count as usize)
             .sum();
         let start = Instant::now();
-        let combined = manager.create_preview("combined", "agent", "prod", ids)?;
+        let combined = manager.create_proposal("combined", "agent", "prod", ids)?;
         combined_us = micros(start);
         let mut all = manager.environments["prod"].patch_ids.clone();
         all.extend(combined.patch_ids);
         if !combined.clean || manager.materialize_graph(&all)? != expected {
-            return Err("incorrect combined ket preview".into());
+            return Err("incorrect combined ket proposal".into());
         }
     } else {
         let mut history = History::default();
@@ -488,7 +488,7 @@ fn previews(report: &mut Report<'_>, system: System) -> Result<()> {
                 conflicts += statuses.matches('X').count();
             } else {
                 for branch in &branches {
-                    conflicts += usize::from(repo.preview(&prod, branch)?);
+                    conflicts += usize::from(repo.proposal(&prod, branch)?);
                     refreshes += 1;
                 }
             }
@@ -497,7 +497,7 @@ fn previews(report: &mut Report<'_>, system: System) -> Result<()> {
         let start = Instant::now();
         for branch in &branches {
             if repo.merge(branch)? {
-                return Err("combined preview conflict".into());
+                return Err("combined proposal conflict".into());
             }
             repo.commit()?;
         }
@@ -509,7 +509,7 @@ fn previews(report: &mut Report<'_>, system: System) -> Result<()> {
     }
     report.row(
         Track::A,
-        "Preview drift",
+        "Proposal drift",
         10,
         system.label(),
         json!({

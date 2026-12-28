@@ -7,7 +7,7 @@ use ket_core::{
 use ket_crypto::{sign_patch, ActorKeyPair, CapabilityPolicy, CertScope};
 use ket_daemon::workspace::ActorRole;
 use ket_daemon::{
-    canonical_preview_approval_payload, canonical_read_payload, canonical_rpc_action_payload,
+    canonical_proposal_approval_payload, canonical_read_payload, canonical_rpc_action_payload,
     generate_action_nonce, init_ket_workspace_in, land_human_lens, open_human_lens, remote,
     sign_read_args, sign_rpc_action, KetHttpDaemon, KetWorkspaceServer, McpProfile,
 };
@@ -55,7 +55,7 @@ fn signed_call(
         args["nonce"] = prep["nonce"].clone();
         args["timestamp"] = prep["timestamp"].clone();
         match tool {
-            "ket_preview_approve" => args["approverSignature"] = json!(sig),
+            "ket_proposal_approve" => args["approverSignature"] = json!(sig),
             "ket_excise_actor" => args["requesterSignature"] = json!(sig),
             _ => args["signature"] = json!(sig),
         }
@@ -287,7 +287,7 @@ fn ket_excise_actor_blocks_missing_unsigned_forged_unprivileged_self_and_replaye
 }
 
 #[test]
-fn daemon_never_auto_signs_in_ket_edit_ket_pin_counterexample_or_ket_preview_approve() {
+fn daemon_never_auto_signs_in_ket_edit_ket_pin_counterexample_or_ket_proposal_approve() {
     let dir = tempfile::tempdir().unwrap();
     let key_home = tempfile::tempdir().unwrap();
     fs::write(
@@ -433,7 +433,7 @@ fn daemon_never_auto_signs_in_ket_edit_ket_pin_counterexample_or_ket_preview_app
     assert!(ws.keys.has_private_key("held-approver"));
     let pv = signed_call(
         &mut ws,
-        "ket_preview_create",
+        "ket_proposal_create",
         json!({
             "slug": "no-autosign-pv",
             "author": "held-private-bot",
@@ -446,7 +446,7 @@ fn daemon_never_auto_signs_in_ket_edit_ket_pin_counterexample_or_ket_preview_app
 
     let unsigned_approve_held = ws
         .call_tool(
-            "ket_preview_approve",
+            "ket_proposal_approve",
             &json!({
                 "slug": "no-autosign-pv",
                 "approverId": "held-approver"
@@ -455,7 +455,7 @@ fn daemon_never_auto_signs_in_ket_edit_ket_pin_counterexample_or_ket_preview_app
         .unwrap();
     assert_eq!(
         unsigned_approve_held["status"], "security_rejected",
-        "ket_preview_approve must never skip signature verification when private key is present: {unsigned_approve_held}"
+        "ket_proposal_approve must never skip signature verification when private key is present: {unsigned_approve_held}"
     );
 }
 
@@ -530,63 +530,27 @@ fn unauthenticated_mutating_rpc_tools_reject_bare_actor_strings_and_enforce_capa
 
     let unsigned_pv_create = ws
         .call_tool(
-            "ket_preview_create",
+            "ket_proposal_create",
             &json!({ "slug": "unauth-pv", "author": "dev-bot", "baseEnv": "prod", "patchIds": [] }),
         )
         .unwrap();
     assert_eq!(unsigned_pv_create["status"], "security_rejected");
 
-    let pv_ok = signed_call(
+    let prop_ok = signed_call(
         &mut ws,
-        "ket_preview_create",
-        json!({ "slug": "auth-pv", "author": "dev-bot", "baseEnv": "staging", "patchIds": [] }),
+        "ket_proposal_create",
+        json!({ "slug": "auth-prop", "author": "dev-bot", "baseEnv": "staging", "patchIds": [] }),
         &dev_bot,
     );
-    assert_eq!(pv_ok["ok"], true, "{pv_ok}");
+    assert_eq!(prop_ok["ok"], true, "{prop_ok}");
 
-    let unsigned_deploy = ws
-        .call_tool(
-            "ket_preview_set_deployment",
-            &json!({
-                "slug": "auth-pv",
-                "previewUrl": "https://auth-pv.example.test",
-                "status": "ready"
-            }),
-        )
-        .unwrap();
-    assert_eq!(unsigned_deploy["status"], "security_rejected");
-
-    let unpriv_deploy = signed_call(
-        &mut ws,
-        "ket_preview_set_deployment",
-        json!({
-            "actorId": "dev-bot",
-            "slug": "auth-pv",
-            "previewUrl": "https://auth-pv.example.test",
-            "status": "ready"
-        }),
-        &dev_bot,
-    );
-    assert_eq!(unpriv_deploy["status"], "security_rejected");
-
-    let ci_deploy = signed_call(
-        &mut ws,
-        "ket_preview_set_deployment",
-        json!({
-            "actorId": "ci-bot",
-            "slug": "auth-pv",
-            "previewUrl": "https://auth-pv.example.test",
-            "status": "ready"
-        }),
-        &ci_bot,
-    );
-    assert_eq!(ci_deploy["ok"], true, "{ci_deploy}");
+    assert!(ws.call_tool("ket_preview_set_deployment", &json!({})).is_err());
 
     let unsigned_promote = ws
         .call_tool(
             "ket_promote",
             &json!({
-                "previewSlug": "auth-pv",
+                "proposalSlug": "auth-prop",
                 "toEnv": "staging",
                 "promotedBy": "operator"
             }),
@@ -598,7 +562,7 @@ fn unauthenticated_mutating_rpc_tools_reject_bare_actor_strings_and_enforce_capa
         &mut ws,
         "ket_promote",
         json!({
-            "previewSlug": "auth-pv",
+            "proposalSlug": "auth-prop",
             "toEnv": "staging",
             "promotedBy": "dev-bot"
         }),
@@ -610,7 +574,7 @@ fn unauthenticated_mutating_rpc_tools_reject_bare_actor_strings_and_enforce_capa
         &mut ws,
         "ket_promote",
         json!({
-            "previewSlug": "auth-pv",
+            "proposalSlug": "auth-prop",
             "toEnv": "staging",
             "promotedBy": "operator"
         }),
@@ -711,9 +675,9 @@ fn mcp_profile_agent_blocks_disallowed_tools_on_direct_call_rpc_and_mcp_endpoint
         "ket_excise_actor",
         "ket_promote",
         "ket_withdraw",
-        "ket_preview_create",
-        "ket_preview_approve",
-        "ket_preview_set_deployment",
+        "ket_proposal_create",
+        "ket_proposal_combine",
+        "ket_proposal_approve",
         "ket_migration_register",
         "ket_migration_verify",
         "ket_migration_cutover",
@@ -925,7 +889,7 @@ fn read_tracking_requires_signed_authentication_and_enforces_bounded_lru_evictio
 }
 
 #[test]
-fn preview_approvals_bind_workspace_env_frontier_digest_derive_authors_reject_overwrite_and_invalidate() {
+fn proposal_approvals_bind_workspace_env_frontier_digest_derive_authors_reject_overwrite_and_invalidate() {
     let dir = tempfile::tempdir().unwrap();
     let key_home = tempfile::tempdir().unwrap();
     fs::write(
@@ -950,7 +914,7 @@ fn preview_approvals_bind_workspace_env_frontier_digest_derive_authors_reject_ov
         "reviewer",
         &reviewer.public_key_b64,
         CapabilityPolicy {
-            can_approve_previews: true,
+            can_approve_proposals: true,
             can_approve_envs: vec!["prod".to_string(), "staging".to_string()],
             ..CapabilityPolicy::default()
         },
@@ -959,7 +923,7 @@ fn preview_approvals_bind_workspace_env_frontier_digest_derive_authors_reject_ov
         "staging-rev",
         &staging_rev.public_key_b64,
         CapabilityPolicy {
-            can_approve_previews: true,
+            can_approve_proposals: true,
             can_approve_envs: vec!["staging".to_string()],
             ..CapabilityPolicy::default()
         },
@@ -1009,7 +973,7 @@ fn preview_approvals_bind_workspace_env_frontier_digest_derive_authors_reject_ov
 
     let created = signed_call(
         &mut ws,
-        "ket_preview_create",
+        "ket_proposal_create",
         json!({
             "slug": "feat-ab",
             "actorId": "operator",
@@ -1019,10 +983,10 @@ fn preview_approvals_bind_workspace_env_frontier_digest_derive_authors_reject_ov
         &operator,
     );
     assert_eq!(created["ok"], true, "{created}");
-    assert_eq!(ws.envs.previews["feat-ab"].authors, vec!["bot-a", "bot-b"]);
+    assert_eq!(ws.envs.proposals["feat-ab"].authors, vec!["bot-a", "bot-b"]);
 
     let overwrite = ws.call_tool(
-        "ket_preview_create",
+        "ket_proposal_create",
         &json!({
             "slug": "feat-ab",
             "actorId": "operator",
@@ -1035,14 +999,14 @@ fn preview_approvals_bind_workspace_env_frontier_digest_derive_authors_reject_ov
 
     let first_author_self = signed_call(
         &mut ws,
-        "ket_preview_approve",
+        "ket_proposal_approve",
         json!({ "slug": "feat-ab", "approverId": "bot-a", "targetEnv": "prod" }),
         &bot_a,
     );
     assert_eq!(first_author_self["status"], "security_rejected", "{first_author_self}");
     let second_author_self = signed_call(
         &mut ws,
-        "ket_preview_approve",
+        "ket_proposal_approve",
         json!({ "slug": "feat-ab", "approverId": "bot-b", "targetEnv": "prod" }),
         &bot_b,
     );
@@ -1050,7 +1014,7 @@ fn preview_approvals_bind_workspace_env_frontier_digest_derive_authors_reject_ov
 
     let staging_only_prod = signed_call(
         &mut ws,
-        "ket_preview_approve",
+        "ket_proposal_approve",
         json!({ "slug": "feat-ab", "approverId": "staging-rev", "targetEnv": "prod" }),
         &staging_rev,
     );
@@ -1061,7 +1025,7 @@ fn preview_approvals_bind_workspace_env_frontier_digest_derive_authors_reject_ov
 
     let staging_ok = signed_call(
         &mut ws,
-        "ket_preview_approve",
+        "ket_proposal_approve",
         json!({ "slug": "feat-ab", "approverId": "staging-rev", "targetEnv": "staging" }),
         &staging_rev,
     );
@@ -1071,7 +1035,7 @@ fn preview_approvals_bind_workspace_env_frontier_digest_derive_authors_reject_ov
         &mut ws,
         "ket_promote",
         json!({
-            "previewSlug": "feat-ab",
+            "proposalSlug": "feat-ab",
             "toEnv": "prod",
             "promotedBy": "operator",
         }),
@@ -1082,7 +1046,7 @@ fn preview_approvals_bind_workspace_env_frontier_digest_derive_authors_reject_ov
         "staging approval must not authorize prod promotion: {cross_env_promote}"
     );
 
-    let pv_snap = ws.envs.previews["feat-ab"].clone();
+    let pv_snap = ws.envs.proposals["feat-ab"].clone();
     let ws_id = ws.workspace_id();
     let ts = now_unix();
     let cases = [
@@ -1094,11 +1058,11 @@ fn preview_approvals_bind_workspace_env_frontier_digest_derive_authors_reject_ov
     ];
     for (label, w, s, e, f, d) in cases {
         let nonce = generate_action_nonce().unwrap();
-        let payload = canonical_preview_approval_payload(w, s, e, f, &d, "reviewer", None, &nonce, ts).unwrap();
+        let payload = canonical_proposal_approval_payload(w, s, e, f, &d, "reviewer", None, &nonce, ts).unwrap();
         let sig = reviewer.sign_bytes(&payload).unwrap();
         let res = ws
             .call_tool(
-                "ket_preview_approve",
+                "ket_proposal_approve",
                 &json!({
                     "slug": "feat-ab",
                     "approverId": "reviewer",
@@ -1117,16 +1081,16 @@ fn preview_approvals_bind_workspace_env_frontier_digest_derive_authors_reject_ov
 
     let prod_ok = signed_call(
         &mut ws,
-        "ket_preview_approve",
+        "ket_proposal_approve",
         json!({ "slug": "feat-ab", "approverId": "reviewer", "targetEnv": "prod" }),
         &reviewer,
     );
     assert_eq!(prod_ok["ok"], true, "{prod_ok}");
-    assert_eq!(ws.envs.previews["feat-ab"].approvals.len(), 2);
+    assert_eq!(ws.envs.proposals["feat-ab"].approvals.len(), 2);
 
     let other_pv = signed_call(
         &mut ws,
-        "ket_preview_create",
+        "ket_proposal_create",
         json!({
             "slug": "other-prod-change",
             "actorId": "operator",
@@ -1138,7 +1102,7 @@ fn preview_approvals_bind_workspace_env_frontier_digest_derive_authors_reject_ov
     assert_eq!(other_pv["ok"], true, "{other_pv}");
     let approve_other = signed_call(
         &mut ws,
-        "ket_preview_approve",
+        "ket_proposal_approve",
         json!({ "slug": "other-prod-change", "approverId": "reviewer", "targetEnv": "prod" }),
         &reviewer,
     );
@@ -1146,17 +1110,17 @@ fn preview_approvals_bind_workspace_env_frontier_digest_derive_authors_reject_ov
     let promote_other = signed_call(
         &mut ws,
         "ket_promote",
-        json!({ "previewSlug": "other-prod-change", "toEnv": "prod", "promotedBy": "operator" }),
+        json!({ "proposalSlug": "other-prod-change", "toEnv": "prod", "promotedBy": "operator" }),
         &operator,
     );
     assert_eq!(promote_other["ok"], true, "{promote_other}");
 
-    assert_eq!(ws.envs.previews["feat-ab"].rebase_count, 1);
-    assert!(ws.envs.previews["feat-ab"].approvals.is_empty());
-    assert!(ws.envs.previews["feat-ab"].approved_by.is_empty());
+    assert_eq!(ws.envs.proposals["feat-ab"].rebase_count, 1);
+    assert!(ws.envs.proposals["feat-ab"].approvals.is_empty());
+    assert!(ws.envs.proposals["feat-ab"].approved_by.is_empty());
 
     ws.envs
-        .previews
+        .proposals
         .get_mut("feat-ab")
         .unwrap()
         .approved_by
@@ -1164,23 +1128,23 @@ fn preview_approvals_bind_workspace_env_frontier_digest_derive_authors_reject_ov
     let tampered_promote = signed_call(
         &mut ws,
         "ket_promote",
-        json!({ "previewSlug": "feat-ab", "toEnv": "prod", "promotedBy": "operator" }),
+        json!({ "proposalSlug": "feat-ab", "toEnv": "prod", "promotedBy": "operator" }),
         &operator,
     );
     assert_eq!(
         tampered_promote["status"], "security_rejected",
         "unsigned approved_by string without cryptographic record must be rejected: {tampered_promote}"
     );
-    ws.envs.previews.get_mut("feat-ab").unwrap().approved_by.clear();
+    ws.envs.proposals.get_mut("feat-ab").unwrap().approved_by.clear();
 
     let reapproved = signed_call(
         &mut ws,
-        "ket_preview_approve",
+        "ket_proposal_approve",
         json!({ "slug": "feat-ab", "approverId": "reviewer", "targetEnv": "prod" }),
         &reviewer,
     );
     assert_eq!(reapproved["ok"], true, "{reapproved}");
-    assert_eq!(ws.envs.previews["feat-ab"].approvals.len(), 1);
+    assert_eq!(ws.envs.proposals["feat-ab"].approvals.len(), 1);
 
     let excise_b = signed_call(
         &mut ws,
@@ -1189,19 +1153,19 @@ fn preview_approvals_bind_workspace_env_frontier_digest_derive_authors_reject_ov
         &operator,
     );
     assert_eq!(excise_b["ok"], true, "{excise_b}");
-    assert!(ws.envs.previews["feat-ab"].approvals.is_empty());
-    assert!(ws.envs.previews["feat-ab"].approved_by.is_empty());
-    assert_eq!(ws.envs.previews["feat-ab"].authors, vec!["bot-a"]);
+    assert!(ws.envs.proposals["feat-ab"].approvals.is_empty());
+    assert!(ws.envs.proposals["feat-ab"].approved_by.is_empty());
+    assert_eq!(ws.envs.proposals["feat-ab"].authors, vec!["bot-a"]);
 
     let promote_after_excise = signed_call(
         &mut ws,
         "ket_promote",
-        json!({ "previewSlug": "feat-ab", "toEnv": "prod", "promotedBy": "operator" }),
+        json!({ "proposalSlug": "feat-ab", "toEnv": "prod", "promotedBy": "operator" }),
         &operator,
     );
     assert_eq!(
         promote_after_excise["status"], "security_rejected",
-        "excised preview must require fresh approval: {promote_after_excise}"
+        "excised proposal must require fresh approval: {promote_after_excise}"
     );
 }
 
@@ -1227,7 +1191,7 @@ fn cert_issuance_never_grants_operator_full_and_rechecks_cert_scope_expiry_and_c
     let narrow_scope = CertScope {
         allowed_modules: vec!["m".to_string()],
         allowed_envs: vec!["dev".to_string()],
-        can_approve_previews: false,
+        can_approve_proposals: false,
         can_approve_envs: vec![],
         can_sync_remote: false,
         can_land_lens: false,
@@ -1305,7 +1269,7 @@ fn cert_issuance_never_grants_operator_full_and_rechecks_cert_scope_expiry_and_c
 
     let pv = signed_call(
         &mut ws,
-        "ket_preview_create",
+        "ket_proposal_create",
         json!({
             "slug": "cert-test-pv",
             "actorId": "coder",
@@ -1318,7 +1282,7 @@ fn cert_issuance_never_grants_operator_full_and_rechecks_cert_scope_expiry_and_c
 
     let scoped_approve = signed_call(
         &mut ws,
-        "ket_preview_approve",
+        "ket_proposal_approve",
         json!({
             "slug": "cert-test-pv",
             "approverId": "scoped-bot",
@@ -1329,7 +1293,7 @@ fn cert_issuance_never_grants_operator_full_and_rechecks_cert_scope_expiry_and_c
     );
     assert_eq!(
         scoped_approve["status"], "security_rejected",
-        "narrow cert must not approve previews: {scoped_approve}"
+        "narrow cert must not approve proposals: {scoped_approve}"
     );
 
     let prod_approver = ActorKeyPair::generate("cert-approver").unwrap();
@@ -1343,7 +1307,7 @@ fn cert_issuance_never_grants_operator_full_and_rechecks_cert_scope_expiry_and_c
             CertScope {
                 allowed_modules: vec!["*".to_string()],
                 allowed_envs: vec!["prod".to_string()],
-                can_approve_previews: true,
+                can_approve_proposals: true,
                 can_approve_envs: vec!["prod".to_string()],
                 ..CertScope::default()
             },
@@ -1353,7 +1317,7 @@ fn cert_issuance_never_grants_operator_full_and_rechecks_cert_scope_expiry_and_c
 
     let cert_apr_ok = signed_call(
         &mut ws,
-        "ket_preview_approve",
+        "ket_proposal_approve",
         json!({
             "slug": "cert-test-pv",
             "approverId": "cert-approver",
@@ -1369,7 +1333,7 @@ fn cert_issuance_never_grants_operator_full_and_rechecks_cert_scope_expiry_and_c
         &mut ws,
         "ket_promote",
         json!({
-            "previewSlug": "cert-test-pv",
+            "proposalSlug": "cert-test-pv",
             "toEnv": "prod",
             "promotedBy": "operator",
         }),
@@ -1392,7 +1356,7 @@ fn cert_issuance_never_grants_operator_full_and_rechecks_cert_scope_expiry_and_c
             CertScope {
                 allowed_modules: vec!["*".to_string()],
                 allowed_envs: vec!["prod".to_string()],
-                can_approve_previews: true,
+                can_approve_proposals: true,
                 can_approve_envs: vec!["prod".to_string()],
                 ..CertScope::default()
             },
@@ -1400,7 +1364,7 @@ fn cert_issuance_never_grants_operator_full_and_rechecks_cert_scope_expiry_and_c
         .unwrap();
     let short_apr_ok = signed_call(
         &mut ws,
-        "ket_preview_approve",
+        "ket_proposal_approve",
         json!({
             "slug": "cert-test-pv",
             "approverId": "expiring-approver",
@@ -1415,7 +1379,7 @@ fn cert_issuance_never_grants_operator_full_and_rechecks_cert_scope_expiry_and_c
         &mut ws,
         "ket_promote",
         json!({
-            "previewSlug": "cert-test-pv",
+            "proposalSlug": "cert-test-pv",
             "toEnv": "prod",
             "promotedBy": "operator",
         }),

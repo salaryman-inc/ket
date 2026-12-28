@@ -2,7 +2,7 @@ use crate::daily;
 use clap::Subcommand;
 use ket_daemon::gc::{
     run_local_gc, GcOptions, GcReport, DEFAULT_GC_GRACE_SECS,
-    DEFAULT_RETIRED_PREVIEW_RETENTION_SECS,
+    DEFAULT_RETIRED_PROPOSAL_RETENTION_SECS,
 };
 use ket_daemon::workspace::maintenance;
 use ket_daemon::{KetWorkspaceServer, McpProfile};
@@ -40,9 +40,9 @@ pub(super) enum Commands {
         /// Optional audit reason recorded on crypto-shredded scope tombstones
         #[arg(long)]
         reason: Option<String>,
-        /// Retention window in seconds for retired previews before expiration
-        #[arg(long, default_value_t = DEFAULT_RETIRED_PREVIEW_RETENTION_SECS)]
-        retired_preview_retention_secs: u64,
+        /// Retention window in seconds for retired proposals before expiration
+        #[arg(long, default_value_t = DEFAULT_RETIRED_PROPOSAL_RETENTION_SECS)]
+        retired_proposal_retention_secs: u64,
         /// Output full JSON GC report
         #[arg(long)]
         json: bool,
@@ -99,7 +99,7 @@ pub(super) fn run(command: Commands) -> Result<(), String> {
             grace_secs,
             shred_scopes,
             reason,
-            retired_preview_retention_secs,
+            retired_proposal_retention_secs,
             json,
         } => {
             let root = daily::work_dir(root)?;
@@ -108,7 +108,7 @@ pub(super) fn run(command: Commands) -> Result<(), String> {
                 grace_secs,
                 shred_scopes,
                 shred_reason: reason,
-                retired_preview_retention_secs,
+                retired_proposal_retention_secs,
                 now_unix: None,
             };
             let report = if !options.dry_run && !options.shred_scopes.is_empty() {
@@ -206,7 +206,7 @@ fn format_legacy_report(report: &maintenance::LegacyInspectionReport) -> String 
 fn format_gc_report(report: &GcReport) -> String {
     let mode = if report.dry_run { "dry-run" } else { "sweep" };
     let mut out = format!(
-        "ket gc ({mode}, grace={}s)\n  live: {} object(s), {} bytes\n  reclaimable: {} object(s), {} bytes\n    abandoned_uploads: {} object(s), {} bytes\n    orphaned_chunks: {} object(s), {} bytes\n    expired_previews: {} object(s), {} bytes\n    excised_patches: {} object(s), {} bytes\n  swept: {} object(s), {} bytes\n  marked_pending_grace: {} object(s), {} bytes\n  active_leases: {}, expired_leases_cleaned: {}",
+        "ket gc ({mode}, grace={}s)\n  live: {} object(s), {} bytes\n  reclaimable: {} object(s), {} bytes\n    abandoned_uploads: {} object(s), {} bytes\n    orphaned_chunks: {} object(s), {} bytes\n    expired_proposals: {} object(s), {} bytes\n    excised_patches: {} object(s), {} bytes\n  swept: {} object(s), {} bytes\n  marked_pending_grace: {} object(s), {} bytes\n  active_leases: {}, expired_leases_cleaned: {}",
         report.grace_secs,
         report.live_objects,
         report.live_bytes,
@@ -216,8 +216,8 @@ fn format_gc_report(report: &GcReport) -> String {
         report.reclaimable.abandoned_uploads.bytes,
         report.reclaimable.orphaned_chunks.objects,
         report.reclaimable.orphaned_chunks.bytes,
-        report.reclaimable.expired_previews.objects,
-        report.reclaimable.expired_previews.bytes,
+        report.reclaimable.expired_proposals.objects,
+        report.reclaimable.expired_proposals.bytes,
         report.reclaimable.excised_patches.objects,
         report.reclaimable.excised_patches.bytes,
         report.swept_objects,

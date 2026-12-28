@@ -136,7 +136,7 @@ fn resolve_cert_policy_from_maps(
         policy.allow_protected_witness_edits &= scope.allow_protected_witness_edits;
         policy.can_approve_effects &= scope.can_approve_effects;
         policy.can_approve_protected_witnesses &= scope.can_approve_protected_witnesses;
-        policy.can_approve_previews &= scope.can_approve_previews;
+        policy.can_approve_proposals &= scope.can_approve_proposals;
         policy.can_approve_envs =
             intersect_patterns(&policy.can_approve_envs, &scope.can_approve_envs);
         policy.can_issue_certs &= scope.can_issue_certs;
@@ -511,8 +511,8 @@ impl KetWorkspaceServer {
                 ws.revoke_cert(cert_id);
             }
 
-            for preview in ws.envs.previews.values_mut() {
-                preview.remove_approvals_for(id);
+            for proposal in ws.envs.proposals.values_mut() {
+                proposal.remove_approvals_for(id);
             }
             let pending: Vec<_> = ws
                 .repo
@@ -851,7 +851,7 @@ impl KetWorkspaceServer {
             policy.allow_protected_witness_edits &= scope.allow_protected_witness_edits;
             policy.can_approve_effects &= scope.can_approve_effects;
             policy.can_approve_protected_witnesses &= scope.can_approve_protected_witnesses;
-            policy.can_approve_previews &= scope.can_approve_previews;
+            policy.can_approve_proposals &= scope.can_approve_proposals;
             policy.can_approve_envs =
                 intersect_patterns(&policy.can_approve_envs, &scope.can_approve_envs);
             policy.can_issue_certs &= scope.can_issue_certs;

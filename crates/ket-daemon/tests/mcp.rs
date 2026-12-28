@@ -279,15 +279,23 @@ fn http_mcp_tools_list_schemas_and_builtin_prompts() {
                 );
             }
         } else {
-            assert!(tools.len() >= 22);
-            let deploy = tools
+            assert!(tools.len() >= 21);
+            assert!(tools
                 .iter()
-                .find(|t| t["name"] == "ket_preview_set_deployment")
+                .all(|t| t["name"] != "ket_preview_set_deployment"));
+            let prop_create = tools
+                .iter()
+                .find(|t| t["name"] == "ket_proposal_create")
                 .unwrap();
-            assert_eq!(
-                deploy["inputSchema"]["properties"]["status"]["enum"],
-                json!(["pending", "building", "ready", "failed"])
-            );
+            assert!(prop_create["inputSchema"]["properties"]
+                .as_object()
+                .unwrap()
+                .contains_key("baseEnv"));
+            let promote = tools.iter().find(|t| t["name"] == "ket_promote").unwrap();
+            assert!(promote["inputSchema"]["properties"]
+                .as_object()
+                .unwrap()
+                .contains_key("proposalSlug"));
             let diff = tools.iter().find(|t| t["name"] == "ket_diff").unwrap();
             assert!(diff["inputSchema"]["properties"]
                 .as_object()

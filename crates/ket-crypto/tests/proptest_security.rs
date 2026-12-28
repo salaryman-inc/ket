@@ -88,7 +88,7 @@ fn arb_capability_policy() -> impl Strategy<Value = CapabilityPolicy> {
                 allow_protected_witness_edits,
                 can_approve_effects,
                 can_approve_protected_witnesses,
-                can_approve_previews,
+                can_approve_proposals,
                 can_approve_envs,
                 (
                     can_issue_certs,
@@ -109,7 +109,7 @@ fn arb_capability_policy() -> impl Strategy<Value = CapabilityPolicy> {
                 allow_protected_witness_edits,
                 can_approve_effects,
                 can_approve_protected_witnesses,
-                can_approve_previews,
+                can_approve_proposals,
                 can_approve_envs,
                 can_issue_certs,
                 can_land_lens,
@@ -164,7 +164,7 @@ fn arb_repo_override() -> impl Strategy<Value = RepoCapabilityOverride> {
                     allow_protected_witness_edits,
                     can_approve_effects,
                     can_approve_protected_witnesses,
-                    can_approve_previews,
+                    can_approve_proposals,
                     can_approve_envs,
                 ),
                 (
@@ -187,7 +187,7 @@ fn arb_repo_override() -> impl Strategy<Value = RepoCapabilityOverride> {
                 allow_protected_witness_edits,
                 can_approve_effects,
                 can_approve_protected_witnesses,
-                can_approve_previews,
+                can_approve_proposals,
                 can_approve_envs,
                 can_issue_certs,
                 can_land_lens,
@@ -802,7 +802,7 @@ proptest! {
             prop_assert!(!eff.allow_protected_witness_edits || baseline.allow_protected_witness_edits);
             prop_assert!(!eff.can_approve_effects || baseline.can_approve_effects);
             prop_assert!(!eff.can_approve_protected_witnesses || baseline.can_approve_protected_witnesses);
-            prop_assert!(!eff.can_approve_previews || baseline.can_approve_previews);
+            prop_assert!(!eff.can_approve_proposals || baseline.can_approve_proposals);
             prop_assert!(!eff.can_issue_certs || baseline.can_issue_certs);
             prop_assert!(!eff.can_land_lens || baseline.can_land_lens);
             prop_assert!(!eff.can_sync_remote || baseline.can_sync_remote);

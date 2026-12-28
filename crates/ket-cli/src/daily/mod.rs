@@ -34,17 +34,17 @@ pub(super) enum Command {
         #[arg(long, visible_alias = "out-dir")]
         out: Option<PathBuf>,
     },
-    /// Inspect and promote environments or manage previews
+    /// Inspect and promote environments or manage proposals
     Env {
         #[command(subcommand)]
         action: Option<env::Action>,
     },
-    /// Promote an environment or preview
+    /// Promote an environment or proposal
     Promote(env::Promote),
-    /// Create, approve or update a preview
-    Preview {
+    /// Create, combine, approve, or list proposals
+    Proposal {
         #[command(subcommand)]
-        action: env::Preview,
+        action: env::Proposal,
     },
     /// Excise a compromised actor and causally tainted changes
     Excise {
@@ -87,7 +87,7 @@ pub(crate) fn call_signed_tool(
 ) -> Result<Value, String> {
     if let Some(c) = cert {
         match name {
-            "ket_preview_approve" => args["approverCert"] = c.clone(),
+            "ket_proposal_approve" => args["approverCert"] = c.clone(),
             "ket_excise_actor" => args["requesterCert"] = c.clone(),
             _ => args["cert"] = c.clone(),
         }
@@ -111,7 +111,7 @@ pub(crate) fn call_signed_tool(
         args["nonce"] = prepared["nonce"].clone();
         args["timestamp"] = prepared["timestamp"].clone();
         match name {
-            "ket_preview_approve" => args["approverSignature"] = json!(sig),
+            "ket_proposal_approve" => args["approverSignature"] = json!(sig),
             "ket_excise_actor" => args["requesterSignature"] = json!(sig),
             _ => args["signature"] = json!(sig),
         }
@@ -134,7 +134,7 @@ pub(super) fn run(command: Command) -> Result<(), String> {
         Command::Resolve(args) => resolve::run(&mut ws, &args),
         Command::Env { action } => env::run(&mut ws, action.unwrap_or(env::Action::List)),
         Command::Promote(args) => env::run(&mut ws, env::Action::Promote(args)),
-        Command::Preview { action } => env::run(&mut ws, env::Action::Preview { action }),
+        Command::Proposal { action } => env::run(&mut ws, env::Action::Proposal { action }),
         Command::Excise {
             actor,
             key_file,

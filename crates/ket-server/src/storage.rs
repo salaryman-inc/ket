@@ -17,7 +17,7 @@ use ket_crypto::{
     RepoCapabilityOverride, ShortLivedCert, ShreddedScopeRecord, SignedCrl,
 };
 use ket_daemon::gc::{
-    GcCategory, DEFAULT_GC_GRACE_SECS, DEFAULT_RETIRED_PREVIEW_RETENTION_SECS,
+    GcCategory, DEFAULT_GC_GRACE_SECS, DEFAULT_RETIRED_PROPOSAL_RETENTION_SECS,
     DEFAULT_UPLOAD_LEASE_TTL_SECS,
 };
 use ket_daemon::remote::{SyncHead, SyncInventory};
@@ -1656,8 +1656,8 @@ const fn default_gc_grace_secs() -> u64 {
     DEFAULT_GC_GRACE_SECS
 }
 
-const fn default_retired_preview_retention_secs() -> u64 {
-    DEFAULT_RETIRED_PREVIEW_RETENTION_SECS
+const fn default_retired_proposal_retention_secs() -> u64 {
+    DEFAULT_RETIRED_PROPOSAL_RETENTION_SECS
 }
 
 /// Organization-wide or effective repository retention and storage quota policy.
@@ -1670,8 +1670,8 @@ pub struct RetentionQuotaPolicy {
     pub abandoned_upload_ttl_secs: u64,
     #[serde(default = "default_gc_grace_secs")]
     pub gc_grace_secs: u64,
-    #[serde(default = "default_retired_preview_retention_secs")]
-    pub retired_preview_retention_secs: u64,
+    #[serde(default = "default_retired_proposal_retention_secs")]
+    pub retired_proposal_retention_secs: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retained_audit_entries: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1684,7 +1684,7 @@ impl Default for RetentionQuotaPolicy {
             max_storage_bytes: None,
             abandoned_upload_ttl_secs: DEFAULT_UPLOAD_LEASE_TTL_SECS,
             gc_grace_secs: DEFAULT_GC_GRACE_SECS,
-            retired_preview_retention_secs: DEFAULT_RETIRED_PREVIEW_RETENTION_SECS,
+            retired_proposal_retention_secs: DEFAULT_RETIRED_PROPOSAL_RETENTION_SECS,
             retained_audit_entries: None,
             checkpoint_compaction_interval_secs: None,
         }
@@ -1702,7 +1702,7 @@ pub struct RepoRetentionQuotaOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gc_grace_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retired_preview_retention_secs: Option<u64>,
+    pub retired_proposal_retention_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retained_audit_entries: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1732,9 +1732,9 @@ impl RepoRetentionQuotaOverride {
                 .abandoned_upload_ttl_secs
                 .unwrap_or(org_policy.abandoned_upload_ttl_secs),
             gc_grace_secs: self.gc_grace_secs.unwrap_or(org_policy.gc_grace_secs),
-            retired_preview_retention_secs: self
-                .retired_preview_retention_secs
-                .unwrap_or(org_policy.retired_preview_retention_secs),
+            retired_proposal_retention_secs: self
+                .retired_proposal_retention_secs
+                .unwrap_or(org_policy.retired_proposal_retention_secs),
             retained_audit_entries: self
                 .retained_audit_entries
                 .or(org_policy.retained_audit_entries),
@@ -1766,10 +1766,10 @@ pub struct ServerUploadLease {
     pub keys: BTreeSet<String>,
 }
 
-/// Retired preview record retained until `retired_preview_retention_secs` expires.
+/// Retired proposal record retained until `retired_proposal_retention_secs` expires.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ServerRetiredPreview {
+pub struct ServerRetiredProposal {
     pub slug: String,
     pub retired_at_unix: u64,
     #[serde(default)]
@@ -1778,7 +1778,7 @@ pub struct ServerRetiredPreview {
     pub keys: BTreeSet<String>,
 }
 
-/// Persisted per-repository GC marks, active upload leases, retired previews, and shredded scopes.
+/// Persisted per-repository GC marks, active upload leases, retired proposals, and shredded scopes.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RepoGcState {
@@ -1787,7 +1787,7 @@ pub struct RepoGcState {
     #[serde(default)]
     pub upload_leases: BTreeMap<String, ServerUploadLease>,
     #[serde(default)]
-    pub retired_previews: Vec<ServerRetiredPreview>,
+    pub retired_proposals: Vec<ServerRetiredProposal>,
     #[serde(default)]
     pub shredded_scopes: BTreeMap<String, ShreddedScopeRecord>,
     #[serde(default)]

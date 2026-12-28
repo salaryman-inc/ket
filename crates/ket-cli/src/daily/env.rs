@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 
 #[derive(Subcommand)]
 pub(crate) enum Action {
-    /// List environment frontiers and open previews
+    /// List environment frontiers and open proposals
     List,
     /// Configure whether an environment requires independent approval
     SetApproval {
@@ -14,33 +14,34 @@ pub(crate) enum Action {
         #[arg(action = clap::ArgAction::Set)]
         require_approval: bool,
     },
-    /// Promote an environment or preview
+    /// Promote an environment or proposal
     Promote(Promote),
-    /// Manage a preview
-    Preview {
+    /// Manage proposals
+    Proposal {
         #[command(subcommand)]
-        action: Preview,
+        action: Proposal,
     },
 }
 
 #[derive(Args)]
 pub(crate) struct Promote {
-    /// Source environment or preview:<slug>
+    /// Source environment or proposal:<slug>
     from: String,
     /// Target environment
     to: String,
 }
 
 #[derive(Subcommand)]
-pub(crate) enum Preview {
-    /// Create a preview from landed patch IDs
+pub(crate) enum Proposal {
+    /// Create a proposal from landed patch IDs
     Create {
         slug: String,
-        #[arg(long, default_value = "prod")]
-        base: String,
+        /// Base environment (defaults to environments.defaultProposalBase in .ket/config.json)
+        #[arg(long)]
+        base: Option<String>,
         patches: Vec<String>,
     },
-    /// Algebraically combine two or more previews onto a shared base environment
+    /// Algebraically combine two or more proposals onto a shared base environment
     Combine {
         slug: String,
         #[arg(long)]
@@ -51,7 +52,7 @@ pub(crate) enum Preview {
     /// Sign approval with an authorized principal's signing key
     Approve {
         slug: String,
-        /// Target environment being approved (defaults to preview baseEnv)
+        /// Target environment being approved (defaults to proposal baseEnv)
         #[arg(long)]
         target_env: Option<String>,
         /// Use the key of a different authorized principal
@@ -61,16 +62,28 @@ pub(crate) enum Preview {
         #[arg(long)]
         cert_file: Option<std::path::PathBuf>,
     },
-    /// Record a deployment callback
-    Deploy {
-        slug: String,
-        #[arg(value_parser = ["pending", "building", "failed", "ready"])]
-        status: String,
-        #[arg(long)]
-        url: Option<String>,
-        #[arg(long)]
-        message: Option<String>,
-    },
+    /// List active proposals
+    List,
+}
+
+fn list_proposals(ws: &KetWorkspaceServer) {
+    for p in ws.envs.proposals.values() {
+        let authors = if p.authors.is_empty() {
+            p.author.clone()
+        } else {
+            p.authors.join(", ")
+        };
+        println!(
+            "proposal:{} by {} on {}  clean={}  conflicts={}  approved=[{}]  patches=[{}]",
+            p.slug,
+            authors,
+            p.base_frontier,
+            p.clean,
+            p.conflict_count,
+            p.approved_by.join(", "),
+            p.patch_ids.join(", ")
+        );
+    }
 }
 
 fn list(ws: &KetWorkspaceServer) {
@@ -87,35 +100,26 @@ fn list(ws: &KetWorkspaceServer) {
             env.patch_ids.join(" ")
         );
     }
-    for p in ws.envs.previews.values() {
-        let authors = if p.authors.is_empty() {
-            p.author.clone()
-        } else {
-            p.authors.join(", ")
-        };
-        println!(
-            "preview:{} by {} on {}  {:?} {}  conflicts={}  approved=[{}]  patches=[{}]",
-            p.slug,
-            authors,
-            p.base_frontier,
-            p.deploy_status,
-            p.preview_url.as_deref().unwrap_or_default(),
-            p.conflict_count,
-            p.approved_by.join(", "),
-            p.patch_ids.join(", ")
-        );
-    }
+    list_proposals(ws);
 }
 
-fn preview(ws: &mut KetWorkspaceServer, action: Preview) -> Result<Value, String> {
+fn proposal(ws: &mut KetWorkspaceServer, action: Proposal) -> Result<Option<Value>, String> {
     match action {
-        Preview::Create {
+        Proposal::List => {
+            if ws.envs.proposals.is_empty() {
+                println!("No active proposals.");
+            } else {
+                list_proposals(ws);
+            }
+            Ok(None)
+        }
+        Proposal::Create {
             slug,
             base,
             patches,
         } => {
-            if ws.envs.previews.contains_key(&slug) {
-                return Err(format!("Preview {slug} already exists"));
+            if ws.envs.proposals.contains_key(&slug) {
+                return Err(format!("Proposal {slug} already exists"));
             }
             for id in &patches {
                 if !ws.log.entries.iter().any(|e| e.patch.id == *id)
@@ -124,18 +128,20 @@ fn preview(ws: &mut KetWorkspaceServer, action: Preview) -> Result<Value, String
                     return Err(format!("Unknown or excised patch {id}"));
                 }
             }
+            let base_env = base.unwrap_or_else(|| ws.default_proposal_base());
             let key = signer(ws)?;
             call_signed_tool(
                 ws,
-                "ket_preview_create",
+                "ket_proposal_create",
                 json!({
-                    "slug": slug, "actorId": key.actor_id, "baseEnv": base, "patchIds": patches,
+                    "slug": slug, "actorId": key.actor_id, "baseEnv": base_env, "patchIds": patches,
                 }),
                 &key,
                 None,
             )
+            .map(Some)
         }
-        Preview::Combine {
+        Proposal::Combine {
             slug,
             base,
             sources,
@@ -143,7 +149,7 @@ fn preview(ws: &mut KetWorkspaceServer, action: Preview) -> Result<Value, String
             let key = signer(ws)?;
             call_signed_tool(
                 ws,
-                "ket_preview_combine",
+                "ket_proposal_combine",
                 json!({
                     "slug": slug,
                     "actorId": key.actor_id,
@@ -153,8 +159,9 @@ fn preview(ws: &mut KetWorkspaceServer, action: Preview) -> Result<Value, String
                 &key,
                 None,
             )
+            .map(Some)
         }
-        Preview::Approve {
+        Proposal::Approve {
             slug,
             target_env,
             key_file,
@@ -184,34 +191,7 @@ fn preview(ws: &mut KetWorkspaceServer, action: Preview) -> Result<Value, String
             if let Some(env) = target_env {
                 args["targetEnv"] = json!(env);
             }
-            call_signed_tool(
-                ws,
-                "ket_preview_approve",
-                args,
-                &key,
-                cert.as_ref(),
-            )
-        }
-        Preview::Deploy {
-            slug,
-            status,
-            url,
-            message,
-        } => {
-            let key = signer(ws)?;
-            call_signed_tool(
-                ws,
-                "ket_preview_set_deployment",
-                json!({
-                    "slug": slug,
-                    "actorId": key.actor_id,
-                    "status": status,
-                    "previewUrl": url,
-                    "message": message,
-                }),
-                &key,
-                None,
-            )
+            call_signed_tool(ws, "ket_proposal_approve", args, &key, cert.as_ref()).map(Some)
         }
     }
 }
@@ -230,7 +210,10 @@ pub(super) fn run(ws: &mut KetWorkspaceServer, action: Action) -> Result<(), Str
             list(ws);
             return Ok(());
         }
-        Action::Preview { action } => preview(ws, action)?,
+        Action::Proposal { action } => match proposal(ws, action)? {
+            Some(v) => v,
+            None => return Ok(()),
+        },
         Action::Promote(Promote { from, to }) => {
             let key = signer(ws)?;
             call_signed_tool(
@@ -239,7 +222,7 @@ pub(super) fn run(ws: &mut KetWorkspaceServer, action: Action) -> Result<(), Str
                 json!({
                     "fromEnv": from,
                     "toEnv": to,
-                    "previewSlug": from.strip_prefix("preview:"),
+                    "proposalSlug": from.strip_prefix("proposal:"),
                     "promotedBy": key.actor_id,
                 }),
                 &key,

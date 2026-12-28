@@ -1,8 +1,8 @@
 //! Property-based invariant suites for `ket-core` algebraic merging, Merkle hashing,
-//! cross-platform path safety, and preview URL validation.
+//! cross-platform path safety, and multi-patch solver equivalence.
 
 use ket_core::{
-    apply_patch_set, classify_op_pair, validate_path_component, validate_preview_url,
+    apply_patch_set, classify_op_pair, validate_path_component,
     validate_relative_path, Assumption, CausalPatch, Contract, Edge, EdgeKind, GraphOp, KetRepo,
     NodeKind, NodeProjection, QueryKind, SemanticGraph, SemanticNode,
 };
@@ -423,41 +423,6 @@ proptest! {
         let joined_ok = validate_relative_path(&joined).is_ok();
         let parts_ok = validate_path_component(&a).is_ok() && validate_path_component(&b).is_ok();
         prop_assert_eq!(joined_ok, parts_ok, "mismatch for joined path '{}'", joined);
-    }
-
-    #[test]
-    fn validate_preview_url_enforces_scheme_sanitization_and_idempotence(raw in ".*") {
-        if let Ok(normalized) = validate_preview_url(&raw) {
-            prop_assert!(
-                normalized.starts_with("http://") || normalized.starts_with("https://"),
-                "normalized URL must start with lowercase http(s)://"
-            );
-            prop_assert!(normalized.len() <= 2048);
-            let has_disallowed_char = normalized.chars().any(|c| {
-                c.is_control()
-                    || c.is_whitespace()
-                    || matches!(c, '<' | '>' | '"' | '\'' | '`' | '\\' | '{' | '}' | '|')
-            });
-            prop_assert!(!has_disallowed_char);
-            prop_assert_eq!(
-                validate_preview_url(&normalized),
-                Ok(normalized),
-                "validate_preview_url must be idempotent"
-            );
-        }
-    }
-
-    #[test]
-    fn validate_preview_url_accepts_well_formed_urls(
-        scheme in prop_oneof![Just("http"), Just("https"), Just("HTTP"), Just("HTTPS")],
-        host in "[a-z0-9]{1,8}(\\.[a-z0-9]{1,6}){0,2}",
-        port in prop::option::of(1u16..=65535),
-        path in "/[a-zA-Z0-9._~/-]{0,20}",
-    ) {
-        let port_part = port.map_or_else(String::new, |p| format!(":{p}"));
-        let url = format!("{scheme}://{host}{port_part}{path}");
-        let res = validate_preview_url(&url);
-        prop_assert!(res.is_ok(), "expected valid URL '{}' to pass, got {:?}", url, res);
     }
 
     #[test]

@@ -30,7 +30,7 @@ In [ket-core](crates/ket-core/src/algebra.rs), ket combines all five edits in on
 | **Silent broken merges** — Agent A changes a function's contract while Agent B writes a new caller against the old version; Git merges both files cleanly and breaks the build. | **Assumption tracking.** Every edit records the signatures and behavior it relied on, flagging contract breaks automatically before bad code lands. |
 | **Conflicts stall the queue** — `<<<<<<<` markers halt rebases and force a serial merge queue while dozens of agents wait. | **Side-by-side conflicts.** True same-function collisions stay isolated for review while all unrelated edits keep landing; merged fixes are verified against both sides' tests. |
 | **Silent logic regressions** — An edit compiles and passes a weak test, but subtly breaks edge-case behavior. | **Project tests and background probes.** Opt into a red-to-green gate and run integration or property checks asynchronously. A failing probe rolls back the tentative change. |
-| **Stale branches and preview deploys** — Open PRs and preview URLs drift out of date every time `main` moves, and testing two PRs together requires a throwaway branch. | **Live auto-rebasing previews.** Previews re-evaluate automatically whenever production changes, can be combined to test features together, and promote straight to `prod`. |
+| **Stale branches and merge queues** — Open PRs drift out of date every time `main` moves, and testing two PRs together requires a throwaway integration branch. | **Live auto-rebasing proposals.** Proposals (`proposal:<slug>`) re-evaluate automatically whenever the base environment moves, can be combined to test features together, and promote straight to `prod`. |
 | **Coarse agent permissions and messy reverts** — Git guards whole repos/branches and spoofs author names easily; reverting one compromised agent causes conflict cascades. | **Scoped agent keys + surgical removal.** Every change is signed client-side, checked against module/effect permissions, and a bad actor's changes (and anything tainted by them) can be excised cleanly without disturbing unrelated work. |
 
 ## Install & Quick Start
@@ -100,11 +100,11 @@ curl -fsS -H "$auth" -H 'Content-Type: application/json' "$addr/rpc" \
 curl -fsSN -H "$auth" "$addr/events"
 ```
 
-The dashboard (`GET /`), snapshot, UI API (`/api/ui/*`), RPC, lens and event endpoints require the bearer token. `GET /` serves the self-contained, zero-CDN **Interactive Local Web Review UI** with live SSE updates (`/events`), environment and `preview:<slug>` deployment views, side-by-side **Superposition Collapse** (with live non-mutating `ket_check`), a **Causal DAG & Audit Log** explorer (per-entry ML-DSA-87 verification badges, `ket_story` timelines, and causal taint preview), and a **Cryptographic Approval & Co-Sign** console for any independent authorized principal (human or permissioned agent). Every state-mutating UI action uses the prepare-sign-submit API (`/api/ui/prepare-resolve`, `/api/ui/prepare-approve`, `/api/ui/submit-signed`) and fails closed without an explicit client-side ML-DSA-87 signature — generate one locally with `ket sign --payload-b64 <payload>` without ever giving private keys to the daemon. During verification, `ket_read`, `ket_status`, `ket_explore`, `ket_envs` and the dashboard use the last committed snapshot. The event stream starts with `connected` and publishes `frontier` (a Frontier ID), `superposition` and `excision` updates. The daemon retains at most 128 updates in the broadcast buffer. Fetch a fresh snapshot on reconnect or a `reset` event, which reports the number of skipped updates.
+The dashboard (`GET /`), snapshot, UI API (`/api/ui/*`), RPC, lens and event endpoints require the bearer token. `GET /` serves the self-contained, zero-CDN **Interactive Local Web Review UI** with live SSE updates (`/events`), environment and `proposal:<slug>` views, side-by-side **Superposition Collapse** (with live non-mutating `ket_check`), a **Causal DAG & Audit Log** explorer (per-entry ML-DSA-87 verification badges, `ket_story` timelines, and causal taint preview), and a **Cryptographic Approval & Co-Sign** console for any independent authorized principal (human or permissioned agent). Every state-mutating UI action uses the prepare-sign-submit API (`/api/ui/prepare-resolve`, `/api/ui/prepare-approve`, `/api/ui/submit-signed`) and fails closed without an explicit client-side ML-DSA-87 signature — generate one locally with `ket sign --payload-b64 <payload>` without ever giving private keys to the daemon. During verification, `ket_read`, `ket_status`, `ket_explore`, `ket_envs` and the dashboard use the last committed snapshot. The event stream starts with `connected` and publishes `frontier` (a Frontier ID), `superposition`, `proposal.*` (`proposal.created`, `proposal.refreshed`, `proposal.approved`, `proposal.promoted`), and `excision` updates. The daemon retains at most 128 updates in the broadcast buffer. Fetch a fresh snapshot on reconnect or a `reset` event, which reports the number of skipped updates.
 
 `ket land` signs each lens patch locally and submits it to the running daemon for verification and commit. `ket sync` asks the daemon for the current store revision and checks it under the workspace lock before projecting files locally. Use the same store root for both commands. A stale or unauthenticated submission fails without retrying the write. Inspect `ket log` after a lost response. Without a live daemon, both commands work directly on disk. The lifetime lock on `.ket/daemon.lock` lets the CLI ignore a descriptor left by a crashed process. The daemon also checks for external commits every half second.
 
-Deployment callbacks are disabled until `KET_WEBHOOK_SECRET` is set. Configure the sender to POST the deployment JSON to `/api/preview/deployment` with `X-Hub-Signature-256: sha256=<hex>` (or `X-Ket-Signature: sha256=<hex>`), using HMAC-SHA256 over the exact request bytes with that secret. The bearer token alone cannot authorize this callback. To prevent replays and out-of-order overwrites, include `deliveryId` (unique delivery identifier), `timestamp` (Unix seconds within `KET_WEBHOOK_MAX_AGE_SECONDS`, default `300`), and `deploymentId` (or `revision`, plus optional `rebaseCount`) inside the signed JSON body. Exact retries of an already-processed `deliveryId` return `200 OK` (`idempotent: true`), while stale timestamps (`400`), conflicting replays (`409`), and older/reordered callbacks (`409`) are rejected across daemon restarts. Providers whose native payload omits these fields (such as generic CI/Vercel/Cloudflare webhooks) should wrap or transform the callback in a signed relay that embeds `deliveryId`, `timestamp`, and `deploymentId` before computing the HMAC. The separate `--webhook-url` (and optional `--webhook-secret`) options configure outbound HTTPS/HTTP preview notifications signed with `X-Ket-Signature`.
+Use `--webhook-url` (and optional `--webhook-secret` or `KET_WEBHOOK_SECRET`) to emit outbound HTTPS/HTTP proposal lifecycle notifications (`proposal.created`, `proposal.refreshed`, `proposal.approved`, `proposal.promoted`) signed with HMAC-SHA256 in `X-Ket-Signature: sha256=<hex>` so KetHub, Vercel, Cloudflare, or CI can trigger external builds and track deployment URLs outside Ket core.
 
 ### Check a project
 
@@ -147,15 +147,15 @@ When agents disagree, `ket status` lists the pending patches and conflicts. Run 
 
 `ket checkout F0` inspects the initial snapshot. Add `--out ../old-snapshot` to export into a **new** directory. `ket revert <patch-id>` lands a signed inverse and refuses overlapping edits or a failed verification. Use `ket excise <actor>` only for a compromised actor. This also removes causally tainted work. After a resolution, revert or excision, run `ket sync` to bring the frontier into your working files.
 
-Use `ket env` or `ket env list` to inspect environment frontiers and previews. `ket preview` and `ket promote` are also available under `ket env`.
+Use `ket env` or `ket env list` to inspect environment frontiers and proposals, or `ket proposal list` for active proposals. `ket proposal` and `ket promote` are also available under `ket env`.
 
 ```sh
 ket env promote dev staging
-ket preview create checkout p_1_operator-local --base prod
-ket preview deploy checkout ready --url https://example.org/checkout
+ket proposal create checkout p_1_operator-local --base prod
+ket proposal list
 # An independent authorized reviewer (human or permissioned agent) signs the approval.
-ket preview approve checkout --key-file /path/to/reviewer-key.json
-ket promote preview:checkout prod
+ket proposal approve checkout --key-file /path/to/reviewer-key.json
+ket promote proposal:checkout prod
 ```
 
 For a separate IDE directory, the explicit lens workflow remains available.
@@ -217,7 +217,7 @@ Ket syncs sibling temporary files before replacing state and syncs parent direct
 
 - **Connect an agent.** Use `ket serve <src-dir> --profile agent` over stdio or connect to `ket serve-http` at `/mcp` with Streamable HTTP. [The agent guide](AGENTS-MCP.md) covers resource subscriptions, local signing with `ket agent-proxy`, and the Rust and TypeScript clients. The agent profile lists `ket_explore`, `ket_read`, `ket_check`, `ket_land`, and `ket_resolve`.
 - **Polyglot & Tauri-aware.** ket unifies TypeScript/TSX (Next.js App Router directives, `tsconfig.json` paths, opaque assets), Rust (`#[tauri::command]` + `rustc` witness runner), Svelte SFC (lossless markup & `<style>` CST), and Python into one semantic graph — catching cross-language Rust ↔ Svelte IPC breaks before `cargo tauri build`.
-- **Review changes together.** Auto-rebasing Preview Lenses (`preview:<slug>`) refresh automatically when `prod` advances, emit vendor-neutral deploy webhooks (`--webhook-url`), accept live preview URL callbacks (`POST /api/preview/deployment`), and promote cleanly from `dev` → `staging` → `prod`.
+- **Review changes together.** Auto-rebasing Proposals (`proposal:<slug>`) refresh automatically when their base environment advances, emit vendor-neutral lifecycle webhooks (`--webhook-url`) and SSE events (`proposal.*`), and promote cleanly from `Goal → Proposal → Approve → Promote`.
 - **Manage access.** [Keys and certificates](ACCESS.md) covers user-scoped private keys, actor enrollment, short-lived agent certificates, revocation and policy gates.
 - **Sign & verify releases offline.** `ket release keygen --pin`, `ket release status`, `ket release sign`, `ket release verify`, `ket release rotate`, and `ket release revoke` attest frozen Frontier snapshots using standards-compliant **RFC 8554 / NIST SP 800-208 LMS/HSS** keypairs with pinned `.ket/config.json` trust roots and atomic WAL-journaled leaf reservation. Keep the key and its reservation journal together outside the workspace.
 - **Work with Git.** `ket git-export <src-dir> <git-dir>` exports any verified Frontier into a standard Git commit.
@@ -232,17 +232,17 @@ Ket syncs sibling temporary files before replacing state and syncs parent direct
 2. Inspect the returned `unsignedPatch` and `authorization` envelope, including the author, base frontier, parents, operations and witnesses. Sign `unsignedPatch` locally with `ket_crypto::sign_patch`, and have the independent co-signer sign `authorization` with `ket_crypto::sign_landing_approval` when required. Preparation never queues a patch or reserves its ID.
 3. Repeat the request with `prepareOnly: false`, `clientSignature`, and (when co-signed) `cosignature`. Legacy field names `humanCoSignerId` / `humanCoSignature` remain supported. If the patch changed, review and sign a fresh proposal.
 
-Legacy signatures over just the actor, module and code are rejected. Withdraw any such queued patches with `ket_withdraw` and resubmit using the steps above. Pending changes and conflicts survive restarts. Withdrawing a queued patch removes it from affected previews and clears their approvals and deployment details.
+Legacy signatures over just the actor, module and code are rejected. Withdraw any such queued patches with `ket_withdraw` and resubmit using the steps above. Pending changes and conflicts survive restarts. Withdrawing a queued patch removes it from affected proposals and clears their approvals.
 
 ## Repository map
 
 | Path | What you’ll find |
 | --- | --- |
 | [docs/](docs/README.md) | Plain-English architecture & design docs for the current system plus the [North Star Vision](docs/VISION.md) |
-| [crates/ket-core/](crates/ket-core/) | Semantic graph, Patch Algebra, Superpositions, Frontier Solver, Promotions/Previews & 600-trace Lean 4 oracle verifier |
+| [crates/ket-core/](crates/ket-core/) | Semantic graph, Patch Algebra, Superpositions, Frontier Solver, Environments/Proposals & 600-trace Lean 4 oracle verifier |
 | [crates/ket-crypto/](crates/ket-crypto/) | `ML-DSA-87` (FIPS 204), `SHA-512` hash-chained log with tip attestations, capability gate, taint excision, short-lived cert TTL/CRL & persistent stateful **RFC 8554 / SP 800-208 LMS/HSS** release signing |
 | [crates/ket-lang/](crates/ket-lang/) | Pluggable lazy `LanguageRegistry`, `oxc_parser` TS/TSX + Next.js, Rust (`rustc`), Svelte SFC, Python & Tauri IPC bridge |
-| [crates/ket-daemon/](crates/ket-daemon/) | Shared HTTP/SSE/MCP daemon, offline Interactive Web Review UI (`GET /`, `/api/ui/*`), 5-verb agent profile, preview deploy webhooks, durable `.ket/` store, IDE workspace loop, Git bridge & local/HTTP(S) sync |
+| [crates/ket-daemon/](crates/ket-daemon/) | Shared HTTP/SSE/MCP daemon, offline Interactive Web Review UI (`GET /`, `/api/ui/*`), 5-verb agent profile, outbound proposal lifecycle webhooks, durable `.ket/` store, IDE workspace loop, Git bridge & local/HTTP(S) sync |
 | [crates/ket-lsp/](crates/ket-lsp/) | Zero-`unsafe` JSON-RPC 2.0 Language Server (`ket lsp` / `ket-lsp`) with zero-polling SSE push diagnostics, hover provenance, CodeLens/CodeActions & `ket/status` |
 | [crates/ket-server/](crates/ket-server/) | Hosted multi-tenant Ket server (`ket-server`), pluggable local/S3 `ObjectStore` & JSON/SQL `MetadataStore`, OIDC/SSO `ML-DSA-87` CA + signed CRLs, org policy inheritance, OpenTelemetry/Prometheus metrics & SLSA v1.0 provenance |
 | [crates/ket-cli/](crates/ket-cli/) | Single static `ket` CLI binary |

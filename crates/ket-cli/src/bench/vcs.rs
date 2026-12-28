@@ -182,7 +182,7 @@ impl Repo {
         Ok(())
     }
 
-    pub(super) fn preview(&self, prod: &str, branch: &str) -> Result<bool> {
+    pub(super) fn proposal(&self, prod: &str, branch: &str) -> Result<bool> {
         let out = self
             .command("git")
             .args(["merge-tree", "--write-tree", prod, branch])

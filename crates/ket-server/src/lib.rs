@@ -38,14 +38,13 @@ pub use storage::{
     InMemoryObjectStore, InMemorySqlBackend, LocalFsObjectStore, LocalJsonMetadataStore,
     MetadataStore, ObjectStore, OrgRecord, RepoGcState, RepoRecord, RepoRetentionQuotaOverride,
     RepoTipVerificationState, RetentionQuotaPolicy, S3Config, S3ObjectStore, ServerGcMarkEntry,
-    ServerRetiredPreview, ServerUploadLease, SqlTableBackend, SqlWriteOp, StorageError,
+    ServerRetiredProposal, ServerUploadLease, SqlTableBackend, SqlWriteOp, StorageError,
     StructuredSqlMetadataStore, SyncCommit, TenantTokenRecord, SQL_LIKE_ESCAPE_CHAR,
 };
 pub use tenant::{
-    hosted_workspace_id, ApprovePreviewRequest, AttachReleaseRequest, CertPopAuth,
-    CreatePreviewRequest, IssuedTenantToken, RepoSseEvent, SyncVerificationMode, TenantCaller,
-    TenantError, TenantManager, UpdatePreviewDeploymentRequest, DEFAULT_TENANT_TOKEN_TTL_SECS,
-    MAX_TENANT_TOKEN_TTL_SECS,
+    hosted_workspace_id, ApproveProposalRequest, AttachReleaseRequest, CertPopAuth,
+    CreateProposalRequest, IssuedTenantToken, RepoSseEvent, SyncVerificationMode, TenantCaller,
+    TenantError, TenantManager, DEFAULT_TENANT_TOKEN_TTL_SECS, MAX_TENANT_TOKEN_TTL_SECS,
 };
 
 pub use sql_backends::{

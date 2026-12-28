@@ -10,7 +10,7 @@ A Ket workspace keeps all repository state under `.ket/` (always kept out of Git
 | --- | --- |
 | `.ket/config.json` | Schema-versioned (`schemaVersion: 1`) repository configuration: registered public keys, `CapabilityPolicy` map, `AccessControl` (roles, revocations, active certs, delegation lineage), trusted CAs, test/probe settings, webhooks, and opaque `keyId` bucket pointer. Never stores private keys. |
 | `.ket/log.jsonl` | Immutable append-only audit log of every committed `CausalPatch`, hash-chained with `SHA-512` and signed with `ML-DSA-87`. |
-| `.ket/state.json` | Durable snapshot of environment heads, previews, patch counter, log tip hash, pending patches/certs, superpositions, causal conflicts, finality records, and inbound webhook delivery records. |
+| `.ket/state.json` | Durable snapshot of environment heads, proposals, patch counter, log tip hash, pending patches/certs, superpositions, causal conflicts, and finality records. |
 | `.ket/objects/` | Content-addressed `SHA-384` object store (`objects/<2-hex>/<digest>.json` for semantic nodes, `.bin` for deduplicated binary assets >= 1 MiB). |
 | `.ket/checkpoints/` | Frontier checkpoint manifests, packed node bundles (`.pack`), delta-packed checkpoints, and verified prefix cache metadata for fast startup. |
 | `.ket/transaction.json` | Crash-recovery publication journal used to commit `config.json`, `state.json`, `log.jsonl`, and `metrics.jsonl` atomically. |
@@ -33,7 +33,7 @@ Ket includes dedicated maintenance commands (`crates/ket-daemon/src/workspace/ma
 - **`ket fsck [--repair] [--tip <path>]`:** Takes the workspace lock and verifies the entire store from raw objects up:
   - Every `SHA-384` node/binary blob and checkpoint manifest Merkle root
   - Complete `SHA-512` hash chain and `ML-DSA-87` signatures for every log entry (plus optional detached `LogTipAttestation` via `--tip` or `.ket/log-tip.json` to detect whole-store rollback)
-  - Causal parent validity, environment materialization, preview invariants, and finality consistency
+  - Causal parent validity, environment materialization, proposal invariants, and finality consistency
   - `--repair` reconstructs missing or damaged `.pack` files *only* after all cryptographic and structural checks pass; it never rewrites or silently forgives corrupt history.
 - **`ket migrate`:** Upgrades legacy unversioned store files to `schemaVersion: 1` inside a backed-up, rollback-safe transaction without altering signed audit payloads or touching private keys.
 - **`ket recover-legacy` (`inspect` / `prepare` / `apply`):** Provides a read-only diagnostic and explicit re-review/re-signing workflow for historical stores containing pre-full-patch legacy signatures — keeping the original `.ket/log.jsonl` immutable while re-landing reviewed changes as fresh full-patch signed commits.

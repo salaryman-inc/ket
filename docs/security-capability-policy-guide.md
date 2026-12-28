@@ -4,7 +4,7 @@ This playbook covers practical configuration for `.ket/config.json`, capability 
 
 ## 1. Capability Delegation & Separation of Duties
 
-Ket authorizes actions by **explicit capabilities**, never by hardcoded human-only checks. Every enrolled principal (`human`, `agent`, or `ci`) or short-lived certificate carries a least-privilege capability set, and **no principal may co-sign its own patch or approve its own preview (`approver != author`)**.
+Ket authorizes actions by **explicit capabilities**, never by hardcoded human-only checks. Every enrolled principal (`human`, `agent`, or `ci`) or short-lived certificate carries a least-privilege capability set, and **no principal may co-sign its own patch or approve its own proposal (`approver != author`)**.
 
 ### Recommended Team Role Profiles
 
@@ -13,7 +13,7 @@ Ket authorizes actions by **explicit capabilities**, never by hardcoded human-on
 | **Coding agent** (`coder-*`) | `--allowed-modules <mod>`, `--allowed-envs dev`, effect/approval gates closed | Read, check, and land pure changes inside its module scope; cannot add `EffectNet`/`EffectDb` or touch protected witnesses without an independent co-signer. |
 | **Orchestrator agent** (`orch-*`) | `--allowed-modules <subset>`, `--can-issue-certs` | Mint strictly attenuated, shorter-TTL certificates for ephemeral coding workers within its own scope. |
 | **Security/policy reviewer** (`sec-reviewer`) | `--can-approve-effects`, `--can-approve-protected-witnesses` | Audit and co-sign another actor's `EffectNet`/`EffectDb` additions or protected-witness changes within its scope. |
-| **QA / release agent** (`release-bot`) | `--can-approve-previews`, `--can-approve-envs staging,prod` | Approve another actor's verified preview (`ket preview approve`) and promote across `staging` → `prod`. |
+| **QA / release agent** (`release-bot`) | `--can-approve-proposals`, `--can-approve-envs staging,prod` | Approve another actor's verified proposal (`ket proposal approve`) and promote across `staging` → `prod`. |
 | **Bootstrap / team admin** | Full capabilities (initially created by `ket init`) | Enroll principals, manage policies, rotate keys, and revoke/excise compromised actors. |
 
 ### Configuring Policies via CLI
@@ -34,7 +34,7 @@ ket policy set sec-reviewer \
 ket actor keygen release-bot --key ~/.ket/release-bot.key --public-out release-bot.pub
 ket actor add release-bot --role ci --public-key release-bot.pub
 ket policy set release-bot \
-  --can-approve-previews true \
+  --can-approve-proposals true \
   --can-approve-envs staging,prod
 
 # Require an independent approver before promoting into prod (enabled by default)
@@ -98,7 +98,7 @@ Security invariants:
 If an agent or operator key is leaked or behaves maliciously:
 
 ```sh
-# 1. Immediately disable the actor, withdraw pending patches, strip preview approvals,
+# 1. Immediately disable the actor, withdraw pending patches, strip proposal approvals,
 #    and cascade-revoke every child certificate it minted
 ket actor revoke compromised-agent
 

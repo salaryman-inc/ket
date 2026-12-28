@@ -213,7 +213,7 @@ private def handleBatchLine (line : String) : String :=
       protectedWitnesses := [],
       canApproveEffects := cosigEff == "true",
       canApproveProtectedWitnesses := cosigWit == "true",
-      canApprovePreviews := cosigPrev == "true",
+      canApproveProposals := cosigPrev == "true",
       canApproveEnvs := splitCsv cosigEnvs
     }
     let edges : List Edge :=

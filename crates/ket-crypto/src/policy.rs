@@ -235,10 +235,10 @@ impl OrgCapabilityPolicy {
         check_bool_override(
             repo_name,
             &self.org_id,
-            "canApprovePreviews",
-            self.baseline.can_approve_previews,
-            override_cfg.can_approve_previews,
-            &mut effective.can_approve_previews,
+            "canApproveProposals",
+            self.baseline.can_approve_proposals,
+            override_cfg.can_approve_proposals,
+            &mut effective.can_approve_proposals,
         )?;
         if let Some(ref envs) = override_cfg.can_approve_envs {
             if !patterns_attenuate(&self.baseline.can_approve_envs, envs) {
@@ -351,7 +351,7 @@ impl OrgCapabilityPolicy {
             allow_protected_witness_edits: Some(repo_policy.allow_protected_witness_edits),
             can_approve_effects: Some(repo_policy.can_approve_effects),
             can_approve_protected_witnesses: Some(repo_policy.can_approve_protected_witnesses),
-            can_approve_previews: Some(repo_policy.can_approve_previews),
+            can_approve_proposals: Some(repo_policy.can_approve_proposals),
             can_approve_envs: Some(repo_policy.can_approve_envs.clone()),
             can_issue_certs: Some(repo_policy.can_issue_certs),
             can_land_lens: Some(repo_policy.can_land_lens),
@@ -410,7 +410,7 @@ pub struct RepoCapabilityOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub can_approve_protected_witnesses: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub can_approve_previews: Option<bool>,
+    pub can_approve_proposals: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub can_approve_envs: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

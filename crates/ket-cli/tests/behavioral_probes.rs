@@ -410,7 +410,7 @@ if res < 0:
             "fromEnv": "dev",
             "toEnv": "prod",
             "baseFrontier": dev_env.frontier_label(),
-            "patchIdsDigest": ket_core::preview_patch_ids_digest(&dev_env.patch_ids),
+            "patchIdsDigest": ket_core::proposal_patch_ids_digest(&dev_env.patch_ids),
         }),
         &promote_nonce,
         promote_ts,

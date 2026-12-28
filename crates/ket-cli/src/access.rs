@@ -116,7 +116,7 @@ pub(super) struct Issue {
     #[arg(long)]
     can_approve_protected_witnesses: bool,
     #[arg(long)]
-    can_approve_previews: bool,
+    can_approve_proposals: bool,
     #[arg(long, value_delimiter = ',')]
     can_approve_envs: Vec<String>,
     #[arg(long)]
@@ -167,7 +167,7 @@ pub(super) enum Policy {
         #[arg(long, action = clap::ArgAction::Set)]
         can_approve_protected_witnesses: Option<bool>,
         #[arg(long, action = clap::ArgAction::Set)]
-        can_approve_previews: Option<bool>,
+        can_approve_proposals: Option<bool>,
         #[arg(long, value_delimiter = ',')]
         can_approve_envs: Option<Vec<String>>,
         #[arg(long, action = clap::ArgAction::Set)]
@@ -235,7 +235,7 @@ fn issue(ws: &mut KetWorkspaceServer, args: Issue) -> Result<(), String> {
         allow_protected_witness_edits: args.allow_protected_witness_edits,
         can_approve_effects: args.can_approve_effects,
         can_approve_protected_witnesses: args.can_approve_protected_witnesses,
-        can_approve_previews: args.can_approve_previews,
+        can_approve_proposals: args.can_approve_proposals,
         can_approve_envs: args.can_approve_envs,
         can_issue_certs: args.can_issue_certs,
         can_land_lens: args.can_land_lens,
@@ -285,7 +285,7 @@ fn policy(ws: &mut KetWorkspaceServer, action: Policy) -> Result<(), String> {
             allow_protected_witness_edits,
             can_approve_effects,
             can_approve_protected_witnesses,
-            can_approve_previews,
+            can_approve_proposals,
             can_approve_envs,
             can_issue_certs,
             can_land_lens,
@@ -326,8 +326,8 @@ fn policy(ws: &mut KetWorkspaceServer, action: Policy) -> Result<(), String> {
                 if let Some(v) = can_approve_protected_witnesses {
                     policy.can_approve_protected_witnesses = v;
                 }
-                if let Some(v) = can_approve_previews {
-                    policy.can_approve_previews = v;
+                if let Some(v) = can_approve_proposals {
+                    policy.can_approve_proposals = v;
                 }
                 if let Some(envs) = can_approve_envs {
                     policy.can_approve_envs = envs;
@@ -382,7 +382,7 @@ fn policy(ws: &mut KetWorkspaceServer, action: Policy) -> Result<(), String> {
                         "allowProtectedWitnessEdits": p.allow_protected_witness_edits,
                         "canApproveEffects": p.can_approve_effects,
                         "canApproveProtectedWitnesses": p.can_approve_protected_witnesses,
-                        "canApprovePreviews": p.can_approve_previews,
+                        "canApproveProposals": p.can_approve_proposals,
                         "canApproveEnvs": p.can_approve_envs,
                         "canIssueCerts": p.can_issue_certs,
                         "canLandLens": p.can_land_lens,

@@ -5,7 +5,7 @@ Git's security model relies on coarse branch permissions and spoofable author me
 Ket's security design follows three core principles:
 
 1. **Zero-trust client-side cryptography:** The daemon holds *only* public keys and cannot forge patches for any actor.
-2. **Capabilities and separation of duties — not "human-only" gates:** Any action in Ket (co-signing escalations, approving previews, promoting to `prod`, landing local lenses, syncing remotes, excising compromised actors, or minting sub-delegated certificates) can be performed by **any** active principal — human, agent, or CI — that has been explicitly granted the matching capability, while strictly enforcing **separation of duties (`approver != author`)**.
+2. **Capabilities and separation of duties — not "human-only" gates:** Any action in Ket (co-signing escalations, approving proposals, promoting to `prod`, landing local lenses, syncing remotes, excising compromised actors, or minting sub-delegated certificates) can be performed by **any** active principal — human, agent, or CI — that has been explicitly granted the matching capability, while strictly enforcing **separation of duties (`approver != author`)**.
 3. **Fail-closed defaults & surgical recovery:** New principals start with least privilege, every change is recorded in an immutable hash-chained audit log, and a compromised actor's work (plus everything causally tainted by it) can be excised cleanly without breaking unrelated work.
 
 ## 1. Post-Quantum Cryptographic Suite
@@ -14,7 +14,7 @@ Ket uses post-quantum primitives natively across identities, audit trails, and r
 
 | Surface | Algorithm | Purpose |
 | --- | --- | --- |
-| **Patch, approval & certificate signatures** | **ML-DSA-87** (NIST FIPS 204, Category 5) | Stateless post-quantum signatures for every `CausalPatch`, `LandingAuthorization`, preview approval, sync `HEAD`, and `ShortLivedCert`. |
+| **Patch, approval & certificate signatures** | **ML-DSA-87** (NIST FIPS 204, Category 5) | Stateless post-quantum signatures for every `CausalPatch`, `LandingAuthorization`, proposal approval, sync `HEAD`, and `ShortLivedCert`. |
 | **Audit log chain & patch digests** | **SHA-512** | Hash-chains `.ket/log.jsonl` entries, signs detached `LogTipAttestation`s, and binds `LandingAuthorization` digests. |
 | **Content-addressed blobs & contracts** | **SHA-384** | Addresses immutable semantic node objects, binary assets, and contract digests (Merkle trie internal nodes use `SHA-256`). |
 | **Offline release attestations** | Stateful **RFC 8554 / NIST SP 800-208 LMS + HSS** | Signs frozen Frontier release manifests (`ket release keygen` / `status` / `sign` / `verify` / `rotate` / `revoke`) using standard IANA/SP 800-208 SHA-256 and SHAKE256 parameter sets (`L=1..3`, default `L=2` `H=10/H=10` with `1,048,576` leaves and automatic lower-tree rotation), official RFC 8554 Appendix F & RFC 9858 KAT vectors, pinned `releaseTrustRoots` in `.ket/config.json`, low-leaf warnings, and atomic locked + WAL-journaled leaf reservation so a one-time leaf can never be reused across crashes or concurrent signers. |
@@ -43,8 +43,8 @@ Rather than checking whether a signer is a human vs. an agent, Ket enforces an e
 | `requireApproval` | Requires an independent authorized co-signer on every patch submitted by this principal. |
 | `canApproveEffects` | Authorizes co-signing *another* actor's `EffectNet` / `EffectDb` escalation within this approver's node/module scope. |
 | `canApproveProtectedWitnesses` | Authorizes co-signing *another* actor's edit to protected witnesses within scope. |
-| `canApprovePreviews` | Authorizes approving a `preview:<slug>` authored by *another* actor (`ket_preview_approve`). |
-| `canApproveEnvs` | Lists environments (e.g., `["staging", "prod"]` or `["*"]`) this principal can co-sign direct landings into or approve preview promotions for. |
+| `canApproveProposals` | Authorizes approving a `proposal:<slug>` authored by *another* actor (`ket_proposal_approve`). |
+| `canApproveEnvs` | Lists environments (e.g., `["staging", "prod"]` or `["*"]`) this principal can co-sign direct landings into or approve proposal promotions for. |
 | `canIssueCerts` | Authorizes minting attenuated short-lived certificates for other actors. |
 | `canLandLens` | Authorizes landing local filesystem lens edits (`ket land`) with this principal's signing key. |
 | `canSyncRemote` | Authorizes `ket push`, `ket git-import`, and `ket recover-legacy apply`. |
@@ -53,8 +53,8 @@ Rather than checking whether a signer is a human vs. an agent, Ket enforces an e
 
 ### How Least Privilege & Separation of Duties Work Together
 
-- **No self-approval or self-cosigning:** Even an actor holding `canApproveEffects` or `canApprovePreviews` **cannot** co-sign its own patch (`cosigner_id == author_id`) or approve its own preview (`approver_id == preview.author`).
-- **Capability-matched co-signing:** Co-signing is not a blank check. A `qa-bot` with only `canApprovePreviews: true, canApproveEnvs: ["staging"]` cannot co-sign a `coder-bot`'s `EffectNet` addition, cannot co-sign edits to a protected `.qnt`/`.tla`/property spec file, and cannot approve a preview targeting `prod`. A `sec-bot` with `canApproveEffects: true` can co-sign the network effect, a `verifier-bot` with `canApproveProtectedWitnesses: true` (or `allowProtectedWitnessEdits: true`) can co-sign or author protected invariant updates (`approver != author`), and a `release-bot` with `canApprovePreviews: true, canApproveEnvs: ["prod"]` can approve and promote the preview to `prod` — with zero human bottleneck required.
+- **No self-approval or self-cosigning:** Even an actor holding `canApproveEffects` or `canApproveProposals` **cannot** co-sign its own patch (`cosigner_id == author_id`) or approve its own proposal (`approver_id == proposal.author`).
+- **Capability-matched co-signing:** Co-signing is not a blank check. A `qa-bot` with only `canApproveProposals: true, canApproveEnvs: ["staging"]` cannot co-sign a `coder-bot`'s `EffectNet` addition, cannot co-sign edits to a protected `.qnt`/`.tla`/property spec file, and cannot approve a proposal targeting `prod`. A `sec-bot` with `canApproveEffects: true` can co-sign the network effect, a `verifier-bot` with `canApproveProtectedWitnesses: true` (or `allowProtectedWitnessEdits: true`) can co-sign or author protected invariant updates (`approver != author`), and a `release-bot` with `canApproveProposals: true, canApproveEnvs: ["prod"]` can approve and promote the proposal to `prod` — with zero human bottleneck required.
 - **Bootstrap operator:** `ket init` creates one initial operator key with full capabilities (which can belong to a person or an automation bootstrap) that delegates narrow, task-specific capabilities to specialized agents and collaborators.
 - **No-bypass pending re-checks:** Queued patches and co-signer approvals are re-verified against current policies, active certificates, and revocations right before solving.
 - **Runtime OS sandbox enforcement:** Static `EffectNet` authorization flows directly into the OS-level witness sandbox (`crates/ket-lang/src/sandbox.rs`). Outbound sockets are blocked at the kernel level (Linux `bwrap --unshare-net` / `unshare -r -n`, macOS Seatbelt `(deny network*)`, Windows AppContainer with zero network capabilities) unless the patch declares/touches `EffectNet` and is authorized by effective capability policy (including `CertScope.allowNetworkEffects` attenuation) or an independent co-signer. Filesystem isolation hides host secrets such as `$HOME/.ket` and restricts writes to the scratch verification directory, while resource caps (`prlimit` / `ulimit` / Win32 Job Objects) terminate memory and fork bombs cleanly. Missing OS sandbox primitives fail closed unless explicitly overridden with `--unsafe-unsandboxed-witnesses` or `KET_UNSAFE_UNSANDBOXED_WITNESSES=1`.
@@ -69,7 +69,7 @@ Instead of enrolling every ephemeral worker agent permanently, any active princi
   - An approval-gated issuer cannot mint an ungated child.
   - The child's validity window (`notBefore..notAfter`) fits strictly inside the issuer's certificate TTL.
 - **Cert-authenticated approvers:** Even reviewer, security, and release agents can authenticate with short-lived scoped certificates (`cosignerCert` / `approverCert`) rather than permanent static keys.
-- **Cascading revocation:** Revoking an actor (`ket actor revoke <id>`) removes its active policy, withdraws its pending patches, strips its preview approvals, revokes its active cert, and **transitively revokes every child certificate it issued** across the delegation chain. Its public audit key is retained solely to verify historical log entries.
+- **Cascading revocation:** Revoking an actor (`ket actor revoke <id>`) removes its active policy, withdraws its pending patches, strips its proposal approvals, revokes its active cert, and **transitively revokes every child certificate it issued** across the delegation chain. Its public audit key is retained solely to verify historical log entries.
 
 ### OIDC/SSO Short-Lived CA, Signed CRLs & Org-Wide Policy Inheritance (`ket-server`)
 
@@ -92,7 +92,7 @@ If an agent or operator key is compromised after landing malicious work while in
    - **Malicious (`M`):** Patches authored by the compromised actor.
    - **Tainted (`T`):** Innocent patches that read, depended on, or merged with `M`.
    - **Clean (`C`):** All unrelated patches with zero causal overlap with `M`.
-3. **Algebraic Frontier rebuild (`ket excise <actor>`):** Ket excises `M ∪ T`, rebuilds the Frontier cleanly from genesis by replaying `C` in causal order, updates all environment heads and previews, and preserves the immutable audit log for forensics. Because unrelated patches commute mathematically, **100% of independent work survives with zero revert conflicts**.
+3. **Algebraic Frontier rebuild (`ket excise <actor>`):** Ket excises `M ∪ T`, rebuilds the Frontier cleanly from genesis by replaying `C` in causal order, updates all environment heads and proposals, and preserves the immutable audit log for forensics. Because unrelated patches commute mathematically, **100% of independent work survives with zero revert conflicts**.
 
 This taint-closure completeness property — proving zero tainted patches can ever escape into `C` — is machine-checked in Lean 4 (`spec/KetSpec/Security.lean`).
 
@@ -108,4 +108,3 @@ This taint-closure completeness property — proving zero tainted patches can ev
 - **Honest 3-Tier `VerificationAttestation` & Optional `ket runner` ([#199](https://github.com/salaryman-inc/ket/issues/199)):** Distinguishes `unattested`, `self_attested` (local edge `ket daemon`), and `runner_attested` (independent enrolled runner holding `canAttestVerification` with `verifier != author`) in `SlsaProvenanceBundle` and per-environment promotion gates (#211).
 - **Deterministic Security Signals & Graduated Actuators ([#200](https://github.com/salaryman-inc/ket/issues/200), [#201](https://github.com/salaryman-inc/ket/issues/201)):** Ket stays deterministic and heuristic-free—exposing unified `SecurityEvent` signals (`capability_denial`, `sandbox_violation`, `canary_leak`, `effect_path_introduced`, `read_probe`, `cert_lifecycle`) over the versioned `KetEvent` envelope plus signed actuators (`quarantine`, `step-up`, `revoke` + CRL, `excise --dry-run` / `M/T/C` excision). Behavioral anomaly scoring, autonomous Security Sentinel agents, SOAR playbooks, and multi-repo dashboards live cleanly on top of Ket (in KetHub or external SIEMs).
 - **Whole-Goal Excision ([#209](https://github.com/salaryman-inc/ket/issues/209)):** Extends `ket excise` with `ket goal abort <goal_id>` and `ket excise <actor> --whole-goals` so abandoned experiments and half-completed compromised goals can be cleanly removed as one atomic unit.
-- **Proposal Naming Alignment ([#210](https://github.com/salaryman-inc/ket/issues/210)):** Renames `canApprovePreviews` cleanly to `canApproveProposals`.

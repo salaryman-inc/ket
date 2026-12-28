@@ -324,7 +324,7 @@ fn server_gc_quota_shredding_and_prometheus_metrics_e2e() {
             "maxStorageBytes": 200_000u64,
             "abandonedUploadTtlSecs": 120u64,
             "gcGraceSecs": 60u64,
-            "retiredPreviewRetentionSecs": 300u64
+            "retiredProposalRetentionSecs": 300u64
         }))
         .unwrap();
     assert_eq!(org_ret_resp.status().as_u16(), 200);
@@ -543,7 +543,7 @@ fn concurrent_http_push_and_server_gc_stress_preserves_every_chunk_and_fsck() {
                 max_storage_bytes: None,
                 abandoned_upload_ttl_secs: 600,
                 gc_grace_secs: 0,
-                retired_preview_retention_secs: 60,
+                retired_proposal_retention_secs: 60,
                 retained_audit_entries: None,
                 checkpoint_compaction_interval_secs: None,
             },

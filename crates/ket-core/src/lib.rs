@@ -19,9 +19,9 @@ pub use binding::{
     BindingContext, BindingContextCacheHint, BindingSymbolStub, BINDING_CONTEXT_VERSION,
 };
 pub use environments::{
-    preview_patch_ids_digest, validate_preview_url, ComposedPreviewResult, EnvironmentManager,
-    EnvironmentState, PersistedEnvState, PreviewApprovalRecord, PreviewDeployEvent,
-    PreviewDeployEventKind, PreviewDeployHook, PreviewDeployStatus, PreviewEnvironment,
+    proposal_patch_ids_digest, ComposedProposalResult, EnvironmentManager, EnvironmentState,
+    PersistedEnvState, Proposal, ProposalApprovalRecord, ProposalEvent, ProposalEventKind,
+    ProposalHook,
 };
 pub use finality::{
     FinalityController, FinalityRecord, FinalityState, MetricEvent, MetricsSummary, MetricsTracker,
@@ -227,10 +227,10 @@ mod tests {
     }
 
     #[test]
-    fn preview_environments_auto_rebase_and_emit_vendor_neutral_deploy_hooks() {
-        struct RecordingHook(Arc<Mutex<Vec<PreviewDeployEvent>>>);
-        impl PreviewDeployHook for RecordingHook {
-            fn on_preview_event(&self, event: &PreviewDeployEvent) {
+    fn proposals_auto_rebase_and_emit_lifecycle_events() {
+        struct RecordingHook(Arc<Mutex<Vec<ProposalEvent>>>);
+        impl ProposalHook for RecordingHook {
+            fn on_proposal_event(&self, event: &ProposalEvent) {
                 self.0.lock().unwrap().push(event.clone());
             }
         }
@@ -243,7 +243,7 @@ mod tests {
         )]);
         let mut mgr = EnvironmentManager::new(base);
         let log = Arc::new(Mutex::new(Vec::new()));
-        mgr.register_deploy_hook(Box::new(RecordingHook(log.clone())));
+        mgr.register_proposal_hook(Box::new(RecordingHook(log.clone())));
 
         let p_hotfix = make_patch(
             "p_hotfix",
@@ -261,75 +261,32 @@ mod tests {
         );
         mgr.record_patch(p_feat);
 
-        let pv = mgr
-            .create_preview("feat-x", "agent", "prod", vec!["p_feat".to_string()])
+        let proposal = mgr
+            .create_proposal("feat-x", "agent", "prod", vec!["p_feat".to_string()])
             .unwrap();
-        assert!(pv.clean);
-        assert_eq!(pv.base_frontier, "prod@F0");
-
-        let updated = mgr
-            .set_preview_deployment(
-                "feat-x",
-                Some("https://feat-x.preview.kethub.dev".to_string()),
-                PreviewDeployStatus::Ready,
-                Some("Deployed cleanly".to_string()),
-            )
-            .unwrap();
-        assert_eq!(
-            updated.preview_url.as_deref(),
-            Some("https://feat-x.preview.kethub.dev")
-        );
-        assert!(mgr
-            .set_preview_deployment(
-                "feat-x",
-                Some("javascript:alert(1)".to_string()),
-                PreviewDeployStatus::Ready,
-                None,
-            )
-            .is_err());
-        assert!(validate_preview_url("http://127.0.0.1:8080/preview?x=1#top").is_ok());
-        assert!(validate_preview_url("https://[::1]:8443/preview").is_ok());
-        assert_eq!(
-            validate_preview_url("HTTPS://Preview.Example.Test/a").unwrap(),
-            "https://Preview.Example.Test/a"
-        );
-        for invalid in [
-            "",
-            "javascript:alert(1)",
-            "data:text/html,hi",
-            "vbscript:msgbox(1)",
-            "file:///etc/passwd",
-            "//evil.example/path",
-            "https://",
-            "https://user:pass@evil.example",
-            "https://evil.example/a\nb",
-            "éééé://example.com",
-        ] {
-            assert!(
-                validate_preview_url(invalid).is_err(),
-                "expected invalid preview URL to be rejected: {invalid:?}"
-            );
-        }
+        assert!(proposal.clean);
+        assert_eq!(proposal.base_frontier, "prod@F0");
 
         let mut p_hotfix = p_hotfix;
         p_hotfix.co_signed = true;
         mgr.land_in_env("prod", p_hotfix).unwrap();
-        let pv_after = mgr.previews.get("feat-x").unwrap();
-        assert_eq!(pv_after.base_frontier, "prod@F1");
-        assert_eq!(pv_after.rebase_count, 1);
-        assert!(pv_after.clean);
+        let proposal_after = mgr.proposals.get("feat-x").unwrap();
+        assert_eq!(proposal_after.base_frontier, "prod@F1");
+        assert_eq!(proposal_after.rebase_count, 1);
+        assert!(proposal_after.clean);
 
-        assert!(mgr.promote_preview("feat-x", "prod", "agent").is_err());
-        mgr.approve_preview("feat-x", "alice").unwrap();
-        let prod = mgr.promote_preview("feat-x", "prod", "alice").unwrap();
+        assert!(mgr.promote_proposal("feat-x", "prod", "agent").is_err());
+        mgr.approve_proposal("feat-x", "alice").unwrap();
+        let prod = mgr.promote_proposal("feat-x", "prod", "alice").unwrap();
         assert_eq!(prod.frontier_label(), "prod@F2");
         assert_eq!(prod.patch_ids.len(), 2);
 
         let events = log.lock().unwrap();
-        assert_eq!(events.len(), 3);
-        assert_eq!(events[0].kind, PreviewDeployEventKind::Created);
-        assert_eq!(events[1].kind, PreviewDeployEventKind::Refreshed);
-        assert_eq!(events[2].kind, PreviewDeployEventKind::Promoted);
+        assert_eq!(events.len(), 4);
+        assert_eq!(events[0].kind, ProposalEventKind::Created);
+        assert_eq!(events[1].kind, ProposalEventKind::Refreshed);
+        assert_eq!(events[2].kind, ProposalEventKind::Approved);
+        assert_eq!(events[3].kind, ProposalEventKind::Promoted);
     }
 
     fn lean_oracle_path() -> Option<PathBuf> {
@@ -1503,7 +1460,7 @@ mod tests {
     }
 
     #[test]
-    fn sequential_environment_history_materializes_promotes_and_creates_clean_previews() {
+    fn sequential_environment_history_materializes_promotes_and_creates_clean_proposals() {
         let base = SemanticGraph::new([make_fn("fn_a", "m", "a", "1")]);
         let mut mgr = EnvironmentManager::new(base.clone());
         mgr.land_in_env(
@@ -1548,7 +1505,7 @@ mod tests {
             }],
         ));
         let pv = mgr
-            .create_preview("feat", "c", "staging", vec!["p_feat".to_string()])
+            .create_proposal("feat", "c", "staging", vec!["p_feat".to_string()])
             .unwrap();
         assert!(pv.clean);
         assert_eq!(pv.conflict_count, 0);
@@ -1922,7 +1879,7 @@ mod tests {
     }
 
     #[test]
-    fn environments_block_unapproved_prod_land_and_preview_self_approval() {
+    fn environments_block_unapproved_prod_land_and_proposal_self_approval() {
         let base = SemanticGraph::new([make_fn("fn_a", "m", "a", "1")]);
         let mut mgr = EnvironmentManager::new(base);
         let p = make_patch(
@@ -1941,13 +1898,13 @@ mod tests {
 
         mgr.record_patch(p);
         let _ = mgr
-            .create_preview("pv1", "agent-1", "prod", vec!["p_direct".to_string()])
+            .create_proposal("prop1", "agent-1", "prod", vec!["p_direct".to_string()])
             .unwrap();
-        assert!(mgr.approve_preview("pv1", "agent-1").is_err());
-        assert!(mgr.promote_preview("pv1", "prod", "agent-1").is_err());
+        assert!(mgr.approve_proposal("prop1", "agent-1").is_err());
+        assert!(mgr.promote_proposal("prop1", "prod", "agent-1").is_err());
 
-        mgr.approve_preview("pv1", "human-reviewer").unwrap();
-        let prod = mgr.promote_preview("pv1", "prod", "human-reviewer").unwrap();
+        mgr.approve_proposal("prop1", "human-reviewer").unwrap();
+        let prod = mgr.promote_proposal("prop1", "prod", "human-reviewer").unwrap();
         assert_eq!(prod.patch_ids, vec!["p_direct"]);
     }
 
@@ -2873,7 +2830,7 @@ mod tests {
     }
 
     #[test]
-    fn preview_rejects_slug_overwrite_derives_authors_and_invalidates_approvals_on_rebase_and_excision() {
+    fn proposal_rejects_slug_overwrite_derives_authors_and_invalidates_approvals_on_rebase_and_excision() {
         let base = SemanticGraph::new(vec![
             make_fn("fn_a", "m", "a", "1"),
             make_fn("fn_b", "m", "b", "2"),
@@ -2904,60 +2861,60 @@ mod tests {
         mgr.record_patch(p_feat);
         mgr.record_patch(p_other.clone());
 
-        let pv = mgr
-            .create_preview("feat-1", "spoofed-author", "prod", vec!["p_feat".to_string()])
+        let prop = mgr
+            .create_proposal("feat-1", "spoofed-author", "prod", vec!["p_feat".to_string()])
             .unwrap();
-        assert_eq!(pv.author, "agent-a");
-        assert_eq!(pv.authors, vec!["agent-a".to_string()]);
-        assert!(mgr.approve_preview("feat-1", "agent-a").is_err());
+        assert_eq!(prop.author, "agent-a");
+        assert_eq!(prop.authors, vec!["agent-a".to_string()]);
+        assert!(mgr.approve_proposal("feat-1", "agent-a").is_err());
 
         let overwrite_err = mgr
-            .create_preview("feat-1", "agent-b", "prod", vec!["p_other".to_string()])
+            .create_proposal("feat-1", "agent-b", "prod", vec!["p_other".to_string()])
             .unwrap_err();
         assert!(overwrite_err.contains("already exists"), "{overwrite_err}");
 
-        let rec = PreviewApprovalRecord {
+        let rec = ProposalApprovalRecord {
             workspace_id: "ws-1".to_string(),
             slug: "feat-1".to_string(),
             target_env: "staging".to_string(),
-            base_frontier: pv.base_frontier.clone(),
-            patch_ids_digest: pv.patch_ids_digest(),
+            base_frontier: prop.base_frontier.clone(),
+            patch_ids_digest: prop.patch_ids_digest(),
             approver_id: "reviewer".to_string(),
             cert_id: None,
             nonce: "n-1".to_string(),
             timestamp: 100,
             signature: "sig".to_string(),
         };
-        let approved = mgr.record_preview_approval("feat-1", rec).unwrap();
+        let approved = mgr.record_proposal_approval("feat-1", rec).unwrap();
         assert!(approved.has_approval_for("staging"));
         assert!(!approved.has_approval_for("prod"));
-        assert!(mgr.promote_preview("feat-1", "prod", "reviewer").is_err());
+        assert!(mgr.promote_proposal("feat-1", "prod", "reviewer").is_err());
 
-        let prod_rec = PreviewApprovalRecord {
+        let prod_rec = ProposalApprovalRecord {
             workspace_id: "ws-1".to_string(),
             slug: "feat-1".to_string(),
             target_env: "prod".to_string(),
-            base_frontier: pv.base_frontier.clone(),
-            patch_ids_digest: pv.patch_ids_digest(),
+            base_frontier: prop.base_frontier.clone(),
+            patch_ids_digest: prop.patch_ids_digest(),
             approver_id: "reviewer".to_string(),
             cert_id: None,
             nonce: "n-2".to_string(),
             timestamp: 101,
             signature: "sig2".to_string(),
         };
-        let approved_prod = mgr.record_preview_approval("feat-1", prod_rec).unwrap();
+        let approved_prod = mgr.record_proposal_approval("feat-1", prod_rec).unwrap();
         assert!(approved_prod.has_approval_for("prod"));
 
         let mut p_prod = p_other;
         p_prod.co_signed = true;
         mgr.land_in_env("prod", p_prod).unwrap();
-        let after_rebase = mgr.previews["feat-1"].clone();
+        let after_rebase = mgr.proposals["feat-1"].clone();
         assert_eq!(after_rebase.rebase_count, 1);
         assert!(after_rebase.approved_by.is_empty());
         assert!(after_rebase.approvals.is_empty());
-        assert!(mgr.promote_preview("feat-1", "prod", "reviewer").is_err());
+        assert!(mgr.promote_proposal("feat-1", "prod", "reviewer").is_err());
 
-        let prod_rec_after = PreviewApprovalRecord {
+        let prod_rec_after = ProposalApprovalRecord {
             workspace_id: "ws-1".to_string(),
             slug: "feat-1".to_string(),
             target_env: "prod".to_string(),
@@ -2969,13 +2926,13 @@ mod tests {
             timestamp: 102,
             signature: "sig3".to_string(),
         };
-        mgr.record_preview_approval("feat-1", prod_rec_after).unwrap();
-        assert_eq!(mgr.previews["feat-1"].approvals.len(), 1);
+        mgr.record_proposal_approval("feat-1", prod_rec_after).unwrap();
+        assert_eq!(mgr.proposals["feat-1"].approvals.len(), 1);
 
         let mut excised = std::collections::BTreeSet::new();
         excised.insert("p_feat".to_string());
         mgr.excise_patches(&excised);
-        let after_excise = &mgr.previews["feat-1"];
+        let after_excise = &mgr.proposals["feat-1"];
         assert!(after_excise.patch_ids.is_empty());
         assert!(after_excise.approved_by.is_empty());
         assert!(after_excise.approvals.is_empty());

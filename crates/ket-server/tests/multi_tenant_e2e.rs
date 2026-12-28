@@ -1,6 +1,6 @@
 //! End-to-end integration tests for `ket-server`:
 //! - Multi-tenant HTTP `ket push` / `ket pull`, Frontier convergence, strict repo isolation,
-//!   MCP Streamable HTTP, live SSE, and shared preview environments.
+//!   MCP Streamable HTTP, live SSE, and shared proposals.
 //! - Real cryptographic OIDC/SSO JWT verification (`EdDSA` + `ES256`, HTTP JWKS),
 //!   ML-DSA-87 short-lived CA minting, attenuated sub-delegation, and signed CRL revocation
 //!   enforced both locally and on `ket-server`.
@@ -13,7 +13,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use ket_core::{
     Assumption, CausalPatch, Contract, GraphOp, KetRepo, KetTelemetryLayer, NodeKind,
-    PreviewDeployStatus, SemanticGraph, SemanticNode, TelemetryCollector, Witness,
+    SemanticGraph, SemanticNode, TelemetryCollector, Witness,
 };
 use ket_crypto::{
     sign_cert, sign_cert_pop_request, verify_crl_offline, verify_signed_cert_with_crl,
@@ -23,15 +23,15 @@ use ket_crypto::{
     SLSA_PROVENANCE_V1,
 };
 use ket_daemon::remote::{self, RemoteAuth};
-use ket_daemon::workspace::canonical_preview_approval_payload;
+use ket_daemon::workspace::canonical_proposal_approval_payload;
 use ket_daemon::{init_ket_workspace_in, KetWorkspaceServer, McpProfile};
 use ket_lang::{
     create_default_language_registry, SandboxPolicy, VerificationCache, VerificationCacheConfig,
     WarmVerificationPool,
 };
 use ket_server::{
-    export_otlp_traces_http, load_oidc_providers_from_path, ApprovePreviewRequest,
-    AttachReleaseRequest, CreatePreviewRequest, Ed25519OidcSigner, Es256OidcSigner,
+    export_otlp_traces_http, load_oidc_providers_from_path, ApproveProposalRequest,
+    AttachReleaseRequest, CreateProposalRequest, Ed25519OidcSigner, Es256OidcSigner,
     HttpJwksProvider, InMemoryObjectStore, InMemorySqlBackend, JwksProvider, KetServerConfig,
     KetServerHandle, McpSessionStore, MetadataStore, ObjectStore, OidcClaimPolicyRule,
     OidcIssueRequest, OidcIssueResponse, OidcProviderConfig, OidcProviderKind, RevokeCertRequest,
@@ -401,29 +401,29 @@ fn multi_tenant_push_pull_convergence_and_strict_repo_isolation() {
     remote::push_url(&ws_a1, &pay_url, Some(&pay_auth)).unwrap();
 
     let patch_id = ws_a1.log.entries.last().unwrap().patch.id.clone();
-    let mut pv_create = agent
-        .post(&format!("{pay_url}/previews"))
+    let mut prop_create = agent
+        .post(&format!("{pay_url}/proposals"))
         .header("Authorization", &format!("Bearer {pay_token}"))
-        .send_json(CreatePreviewRequest {
+        .send_json(CreateProposalRequest {
             slug: "promo-59".to_string(),
             author: "dev-a".to_string(),
-            base_env: "prod".to_string(),
+            base_env: Some("prod".to_string()),
             patch_ids: vec![patch_id],
         })
         .unwrap();
-    assert_eq!(pv_create.status().as_u16(), 201);
-    let created_pv: ket_core::PreviewEnvironment = pv_create.body_mut().read_json().unwrap();
+    assert_eq!(prop_create.status().as_u16(), 201);
+    let created_prop: ket_core::Proposal = prop_create.body_mut().read_json().unwrap();
     let ws_id = ket_server::hosted_workspace_id("acme", "payments");
     let apr_ts = unix_now();
 
     let self_sig = key_a1
         .sign_bytes(
-            &canonical_preview_approval_payload(
+            &canonical_proposal_approval_payload(
                 &ws_id,
                 "promo-59",
                 "prod",
-                &created_pv.base_frontier,
-                &created_pv.patch_ids_digest(),
+                &created_prop.base_frontier,
+                &created_prop.patch_ids_digest(),
                 "dev-a",
                 None,
                 "nonce-self-59",
@@ -433,9 +433,9 @@ fn multi_tenant_push_pull_convergence_and_strict_repo_isolation() {
         )
         .unwrap();
     let self_approve = agent
-        .post(&format!("{pay_url}/previews/promo-59/approve"))
+        .post(&format!("{pay_url}/proposals/promo-59/approve"))
         .header("Authorization", &format!("Bearer {pay_token}"))
-        .send_json(ApprovePreviewRequest {
+        .send_json(ApproveProposalRequest {
             approver_id: "dev-a".to_string(),
             approver_signature: self_sig,
             target_env: Some("prod".to_string()),
@@ -449,12 +449,12 @@ fn multi_tenant_push_pull_convergence_and_strict_repo_isolation() {
 
     let rev_sig = reviewer_key
         .sign_bytes(
-            &canonical_preview_approval_payload(
+            &canonical_proposal_approval_payload(
                 &ws_id,
                 "promo-59",
                 "prod",
-                &created_pv.base_frontier,
-                &created_pv.patch_ids_digest(),
+                &created_prop.base_frontier,
+                &created_prop.patch_ids_digest(),
                 "reviewer-bot",
                 None,
                 "nonce-rev-59",
@@ -464,9 +464,9 @@ fn multi_tenant_push_pull_convergence_and_strict_repo_isolation() {
         )
         .unwrap();
     let rev_approve = agent
-        .post(&format!("{pay_url}/previews/promo-59/approve"))
+        .post(&format!("{pay_url}/proposals/promo-59/approve"))
         .header("Authorization", &format!("Bearer {pay_token}"))
-        .send_json(ApprovePreviewRequest {
+        .send_json(ApproveProposalRequest {
             approver_id: "reviewer-bot".to_string(),
             approver_signature: rev_sig,
             target_env: Some("prod".to_string()),
@@ -478,51 +478,12 @@ fn multi_tenant_push_pull_convergence_and_strict_repo_isolation() {
         .unwrap();
     assert_eq!(rev_approve.status().as_u16(), 200);
 
-    for bad_url in [
-        "javascript:alert(1)",
-        "JAVASCRIPT:alert(1)",
-        "data:text/html,<script>alert(1)</script>",
-        "vbscript:msgbox(1)",
-        "https://bad.example/a\nb",
-        "https://",
-    ] {
-        let bad_deploy = agent
-            .post(&format!("{pay_url}/previews/promo-59/deployment"))
-            .header("Authorization", &format!("Bearer {pay_token}"))
-            .send_json(ket_server::UpdatePreviewDeploymentRequest {
-                preview_url: Some(bad_url.to_string()),
-                status: PreviewDeployStatus::Ready,
-                message: Some("Attempted XSS".to_string()),
-            })
-            .unwrap();
-        assert_eq!(
-            bad_deploy.status().as_u16(),
-            400,
-            "ket-server must reject invalid previewUrl '{bad_url}'"
-        );
-    }
-
-    let deploy_http_resp = agent
-        .post(&format!("{pay_url}/previews/promo-59/deployment"))
+    let removed_deploy_endpoint = agent
+        .post(&format!("{pay_url}/proposals/promo-59/deployment"))
         .header("Authorization", &format!("Bearer {pay_token}"))
-        .send_json(ket_server::UpdatePreviewDeploymentRequest {
-            preview_url: Some("http://127.0.0.1:4173/promo-59".to_string()),
-            status: PreviewDeployStatus::Ready,
-            message: Some("Local preview".to_string()),
-        })
+        .send_json(json!({ "status": "ready" }))
         .unwrap();
-    assert_eq!(deploy_http_resp.status().as_u16(), 200);
-
-    let deploy_resp = agent
-        .post(&format!("{pay_url}/previews/promo-59/deployment"))
-        .header("Authorization", &format!("Bearer {pay_token}"))
-        .send_json(ket_server::UpdatePreviewDeploymentRequest {
-            preview_url: Some("https://promo-59.preview.acme.dev".to_string()),
-            status: PreviewDeployStatus::Ready,
-            message: Some("Deployed".to_string()),
-        })
-        .unwrap();
-    assert_eq!(deploy_resp.status().as_u16(), 200);
+    assert_eq!(removed_deploy_endpoint.status().as_u16(), 404);
 
     let tampered_push = agent
         .post(&format!("{pay_url}/sync/push"))
@@ -735,7 +696,7 @@ fn oidc_workload_identity_ca_minting_offline_verification_subdelegation_and_crl_
             allowed_nodes: vec!["*".to_string()],
             requested_scope: CertScope {
                 can_sync_remote: true,
-                can_approve_previews: true,
+                can_approve_proposals: true,
                 ..CertScope::default()
             },
             actor_id_hint: None,
@@ -837,7 +798,7 @@ fn oidc_workload_identity_ca_minting_offline_verification_subdelegation_and_crl_
         &ci_key,
         &[],
         "GET",
-        "/v1/repos/acme/payments/previews",
+        "/v1/repos/acme/payments/proposals",
         &[],
         pop_ts,
         "nonce-wrong-path",
@@ -1100,7 +1061,7 @@ fn org_capability_policy_inheritance_rejects_escalation_and_allows_attenuation()
         allow_protected_witness_edits: false,
         can_approve_effects: true,
         can_approve_protected_witnesses: false,
-        can_approve_previews: true,
+        can_approve_proposals: true,
         can_approve_envs: vec!["staging".to_string(), "prod".to_string()],
         can_issue_certs: true,
         can_land_lens: true,
@@ -2978,7 +2939,7 @@ fn oidc_bootstrap_config_file_registers_provider_and_mints_cert() {
 }
 
 #[test]
-fn hosted_preview_approval_enforces_author_derivation_slug_uniqueness_env_scope_crl_and_replay() {
+fn hosted_proposal_approval_enforces_author_derivation_slug_uniqueness_env_scope_crl_and_replay() {
     let dir = tempdir().unwrap();
     let admin = "admin-token-issue-119".to_string();
     let cfg = KetServerConfig::local(dir.path().join("server-data"), "127.0.0.1:0", &admin).unwrap();
@@ -3058,34 +3019,34 @@ fn hosted_preview_approval_enforces_author_derivation_slug_uniqueness_env_scope_
     let patch_id = ws_a.log.entries.last().unwrap().patch.id.clone();
 
     let mut create_resp = agent
-        .post(&format!("{pay_url}/previews"))
+        .post(&format!("{pay_url}/proposals"))
         .header("Authorization", &format!("Bearer {token}"))
-        .send_json(CreatePreviewRequest {
+        .send_json(CreateProposalRequest {
             slug: "hosted-119".to_string(),
             author: "spoofed-non-author".to_string(),
-            base_env: "prod".to_string(),
+            base_env: Some("prod".to_string()),
             patch_ids: vec![patch_id.clone()],
         })
         .unwrap();
     assert_eq!(create_resp.status().as_u16(), 201);
-    let pv: ket_core::PreviewEnvironment = create_resp.body_mut().read_json().unwrap();
+    let pv: ket_core::Proposal = create_resp.body_mut().read_json().unwrap();
     assert_eq!(pv.author, "dev-a");
     assert_eq!(pv.authors, vec!["dev-a".to_string()]);
 
     let duplicate = agent
-        .post(&format!("{pay_url}/previews"))
+        .post(&format!("{pay_url}/proposals"))
         .header("Authorization", &format!("Bearer {token}"))
-        .send_json(CreatePreviewRequest {
+        .send_json(CreateProposalRequest {
             slug: "hosted-119".to_string(),
             author: "spoofed-2".to_string(),
-            base_env: "prod".to_string(),
+            base_env: Some("prod".to_string()),
             patch_ids: vec![patch_id],
         })
         .unwrap();
     assert_eq!(
         duplicate.status().as_u16(),
         409,
-        "hosted create_preview must reject silent slug overwrite"
+        "hosted create_proposal must reject silent slug overwrite"
     );
 
     let ws_id = ket_server::hosted_workspace_id("acme", "payments");
@@ -3093,7 +3054,7 @@ fn hosted_preview_approval_enforces_author_derivation_slug_uniqueness_env_scope_
 
     let self_sig = key_a
         .sign_bytes(
-            &canonical_preview_approval_payload(
+            &canonical_proposal_approval_payload(
                 &ws_id,
                 "hosted-119",
                 "prod",
@@ -3108,9 +3069,9 @@ fn hosted_preview_approval_enforces_author_derivation_slug_uniqueness_env_scope_
         )
         .unwrap();
     let self_resp = agent
-        .post(&format!("{pay_url}/previews/hosted-119/approve"))
+        .post(&format!("{pay_url}/proposals/hosted-119/approve"))
         .header("Authorization", &format!("Bearer {token}"))
-        .send_json(ApprovePreviewRequest {
+        .send_json(ApproveProposalRequest {
             approver_id: "dev-a".to_string(),
             approver_signature: self_sig,
             target_env: Some("prod".to_string()),
@@ -3135,7 +3096,7 @@ fn hosted_preview_approval_enforces_author_derivation_slug_uniqueness_env_scope_
         audience: "ket-server-119".to_string(),
         default_org: "acme".to_string(),
         default_policy_ceiling: CapabilityPolicy {
-            can_approve_previews: true,
+            can_approve_proposals: true,
             can_approve_envs: vec!["staging".to_string()],
             ..CapabilityPolicy::default()
         },
@@ -3171,7 +3132,7 @@ fn hosted_preview_approval_enforces_author_derivation_slug_uniqueness_env_scope_
             requested_scope: CertScope {
                 allowed_modules: vec!["*".to_string()],
                 allowed_envs: vec!["staging".to_string()],
-                can_approve_previews: true,
+                can_approve_proposals: true,
                 can_approve_envs: vec!["staging".to_string()],
                 ..CertScope::default()
             },
@@ -3184,7 +3145,7 @@ fn hosted_preview_approval_enforces_author_derivation_slug_uniqueness_env_scope_
 
     let staging_cert_sig = staging_bot_key
         .sign_bytes(
-            &canonical_preview_approval_payload(
+            &canonical_proposal_approval_payload(
                 &ws_id,
                 "hosted-119",
                 "prod",
@@ -3199,9 +3160,9 @@ fn hosted_preview_approval_enforces_author_derivation_slug_uniqueness_env_scope_
         )
         .unwrap();
     let cert_env_denied = agent
-        .post(&format!("{pay_url}/previews/hosted-119/approve"))
+        .post(&format!("{pay_url}/proposals/hosted-119/approve"))
         .header("Authorization", &format!("Bearer {token}"))
-        .send_json(ApprovePreviewRequest {
+        .send_json(ApproveProposalRequest {
             approver_id: cert_actor,
             approver_signature: staging_cert_sig,
             target_env: None,
@@ -3214,7 +3175,7 @@ fn hosted_preview_approval_enforces_author_derivation_slug_uniqueness_env_scope_
     assert_eq!(
         cert_env_denied.status().as_u16(),
         403,
-        "approver_cert lacking can_approve_envs for preview.base_env must be rejected"
+        "approver_cert lacking can_approve_envs for proposal.base_env must be rejected"
     );
 
     let revoke_resp = agent
@@ -3233,7 +3194,7 @@ fn hosted_preview_approval_enforces_author_derivation_slug_uniqueness_env_scope_
 
     let revoked_sig = revoked_rev
         .sign_bytes(
-            &canonical_preview_approval_payload(
+            &canonical_proposal_approval_payload(
                 &ws_id,
                 "hosted-119",
                 "prod",
@@ -3248,9 +3209,9 @@ fn hosted_preview_approval_enforces_author_derivation_slug_uniqueness_env_scope_
         )
         .unwrap();
     let revoked_denied = agent
-        .post(&format!("{pay_url}/previews/hosted-119/approve"))
+        .post(&format!("{pay_url}/proposals/hosted-119/approve"))
         .header("Authorization", &format!("Bearer {token}"))
-        .send_json(ApprovePreviewRequest {
+        .send_json(ApproveProposalRequest {
             approver_id: "revoked-reviewer".to_string(),
             approver_signature: revoked_sig,
             target_env: Some("prod".to_string()),
@@ -3279,7 +3240,7 @@ fn hosted_preview_approval_enforces_author_derivation_slug_uniqueness_env_scope_
         .unwrap();
     let rev_sig_blocked = reviewer
         .sign_bytes(
-            &canonical_preview_approval_payload(
+            &canonical_proposal_approval_payload(
                 &ws_id,
                 "hosted-119",
                 "prod",
@@ -3294,9 +3255,9 @@ fn hosted_preview_approval_enforces_author_derivation_slug_uniqueness_env_scope_
         )
         .unwrap();
     let cap_blocked = agent
-        .post(&format!("{pay_url}/previews/hosted-119/approve"))
+        .post(&format!("{pay_url}/proposals/hosted-119/approve"))
         .header("Authorization", &format!("Bearer {token}"))
-        .send_json(ApprovePreviewRequest {
+        .send_json(ApproveProposalRequest {
             approver_id: "reviewer-no-cert".to_string(),
             approver_signature: rev_sig_blocked,
             target_env: Some("prod".to_string()),
@@ -3318,7 +3279,7 @@ fn hosted_preview_approval_enforces_author_derivation_slug_uniqueness_env_scope_
         .unwrap();
     let valid_sig = reviewer
         .sign_bytes(
-            &canonical_preview_approval_payload(
+            &canonical_proposal_approval_payload(
                 &ws_id,
                 "hosted-119",
                 "prod",
@@ -3332,7 +3293,7 @@ fn hosted_preview_approval_enforces_author_derivation_slug_uniqueness_env_scope_
             .unwrap(),
         )
         .unwrap();
-    let ok_req = ApprovePreviewRequest {
+    let ok_req = ApproveProposalRequest {
         approver_id: "reviewer-no-cert".to_string(),
         approver_signature: valid_sig,
         target_env: Some("prod".to_string()),
@@ -3342,21 +3303,21 @@ fn hosted_preview_approval_enforces_author_derivation_slug_uniqueness_env_scope_
         approver_cert_chain: vec![],
     };
     let ok_resp = agent
-        .post(&format!("{pay_url}/previews/hosted-119/approve"))
+        .post(&format!("{pay_url}/proposals/hosted-119/approve"))
         .header("Authorization", &format!("Bearer {token}"))
         .send_json(&ok_req)
         .unwrap();
     assert_eq!(ok_resp.status().as_u16(), 200);
 
     let replay_resp = agent
-        .post(&format!("{pay_url}/previews/hosted-119/approve"))
+        .post(&format!("{pay_url}/proposals/hosted-119/approve"))
         .header("Authorization", &format!("Bearer {token}"))
         .send_json(&ok_req)
         .unwrap();
     assert_eq!(
         replay_resp.status().as_u16(),
         401,
-        "replayed preview approval nonce must be rejected"
+        "replayed proposal approval nonce must be rejected"
     );
 
     server.stop();

@@ -25,7 +25,7 @@ Running an entire repository's test suite on every small edit does not scale to 
 
 ## 2. Warm Incremental Verification & Content-Addressed Verification Cache
 
-Cold-compiling a whole project from scratch on every agent edit adds seconds of unnecessary overhead, and agents frequently retry edits, rebase previews over unrelated advances, or promote already-checked changes. Ket combines two complementary acceleration layers:
+Cold-compiling a whole project from scratch on every agent edit adds seconds of unnecessary overhead, and agents frequently retry edits, rebase proposals over unrelated advances, or promote already-checked changes. Ket combines two complementary acceleration layers:
 
 1. **Warm incremental overlays (`WarmVerificationPool`, `crates/ket-lang/src/warm.rs`):**
    - Instead of exporting the entire repository to a brand-new temp directory every time, Ket keeps a warm overlay directory per workspace.
@@ -37,7 +37,7 @@ Cold-compiling a whole project from scratch on every agent edit adds seconds of 
      - **Witness / suite definition & runner config:** Inline witness body/targets or selected test suite source, selector, and runner argv.
      - **Config & lockfile assets:** Content digests of `tsconfig.json`, `Cargo.toml`, `Cargo.lock`, `package.json`, `pyproject.toml`, type definitions, and other non-test assets.
      - **Verifier & sandbox fingerprint:** Compiler/interpreter/runner binary digest and `--version` output (e.g. `tsc`, `rustc`, `cargo`, `python`, or configured test runner scripts) plus determinism/sandbox tier.
-   - **Positive and negative caching:** Exact hits skip redundant typecheck, inline witness, and selected test-suite execution across `ket_check`, `ket_land`, preview auto-rebase, and promotion gates — returning both passing verdicts and cached compiler/test failure diagnostics immediately when an agent regenerates a semantically identical subgraph.
+   - **Positive and negative caching:** Exact hits skip redundant typecheck, inline witness, and selected test-suite execution across `ket_check`, `ket_land`, proposal auto-rebase, and promotion gates — returning both passing verdicts and cached compiler/test failure diagnostics immediately when an agent regenerates a semantically identical subgraph.
    - **Strict safety & determinism boundaries:**
      - **Red-to-green stays strictly sound:** Base-Frontier and candidate-Frontier outcomes are cached separately under their exact subgraph digests, and per-case red-on-base / green-on-candidate evaluation always runs on the reports.
      - **Determinism tier scoping:** Caches deterministic typechecks and sandboxed local unit witnesses/suites by default, supports seed-keyed bounded-TTL entries, and **never** caches across external-network effects (`EffectNet`), unsandboxed witness runs (`--unsafe-unsandboxed-witnesses`), transient infrastructure errors/timeouts, or Loop-2 behavioral probes.

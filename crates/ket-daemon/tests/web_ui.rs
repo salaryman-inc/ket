@@ -3,7 +3,7 @@ use base64::Engine;
 use ket_core::{CausalPatch, LandingAuthorization};
 use ket_crypto::{sign_landing_approval, sign_patch, ActorKeyPair, CapabilityPolicy};
 use ket_daemon::{
-    canonical_preview_approval_payload, canonical_rpc_action_payload, generate_action_nonce,
+    canonical_proposal_approval_payload, canonical_rpc_action_payload, generate_action_nonce,
     sign_read_args, KetHttpDaemon, KetWorkspaceServer, McpProfile,
 };
 use serde_json::{json, Value};
@@ -217,10 +217,6 @@ fn web_ui_serves_offline_html_and_live_state_with_sse_updates() {
     assert!(
         js.contains("/api/ui/submit-signed"),
         "missing zero-trust signed submit endpoint"
-    );
-    assert!(
-        js.contains("sanitizeHttpUrl"),
-        "missing client-side previewUrl scheme validation"
     );
     assert!(
         !js.contains("style=\""),
@@ -540,7 +536,7 @@ fn end_to_end_signed_superposition_collapse_fails_closed_and_lands_with_ml_dsa_8
 }
 
 #[test]
-fn end_to_end_signed_prod_preview_approval_effect_cosign_and_excision_by_authorized_agents() {
+fn end_to_end_signed_prod_proposal_approval_effect_cosign_and_excision_by_authorized_agents() {
     let (_dir, mut ws) = oxc_workspace();
     ws.set_env_require_approval("prod", true).unwrap();
 
@@ -553,7 +549,7 @@ fn end_to_end_signed_prod_preview_approval_effect_cosign_and_excision_by_authori
 
     let release_agent_key = ActorKeyPair::generate("release-agent").unwrap();
     let release_policy = CapabilityPolicy {
-        can_approve_previews: true,
+        can_approve_proposals: true,
         can_approve_envs: vec!["prod".to_string()],
         ..CapabilityPolicy::default()
     };
@@ -604,7 +600,7 @@ fn end_to_end_signed_prod_preview_approval_effect_cosign_and_excision_by_authori
 
     let pv = signed_rpc_call(
         &daemon,
-        "ket_preview_create",
+        "ket_proposal_create",
         json!({
             "slug": "checkout-v2",
             "author": "coding-agent",
@@ -619,7 +615,7 @@ fn end_to_end_signed_prod_preview_approval_effect_cosign_and_excision_by_authori
         &daemon,
         "/api/ui/prepare-approve",
         &json!({
-            "kind": "preview_approve",
+            "kind": "proposal_approve",
             "slug": "checkout-v2",
             "approverId": "coding-agent",
         }),
@@ -630,7 +626,7 @@ fn end_to_end_signed_prod_preview_approval_effect_cosign_and_excision_by_authori
         &daemon,
         "/api/ui/prepare-approve",
         &json!({
-            "kind": "preview_approve",
+            "kind": "proposal_approve",
             "slug": "checkout-v2",
             "approverId": "security-agent",
         }),
@@ -641,7 +637,7 @@ fn end_to_end_signed_prod_preview_approval_effect_cosign_and_excision_by_authori
         &daemon,
         "/api/ui/prepare-approve",
         &json!({
-            "kind": "preview_approve",
+            "kind": "proposal_approve",
             "slug": "checkout-v2",
             "approverId": "release-agent",
             "targetEnv": "prod",
@@ -653,7 +649,7 @@ fn end_to_end_signed_prod_preview_approval_effect_cosign_and_excision_by_authori
         .unwrap();
     assert_eq!(
         apr_payload,
-        canonical_preview_approval_payload(
+        canonical_proposal_approval_payload(
             prep_apr["workspaceId"].as_str().unwrap(),
             "checkout-v2",
             "prod",
@@ -671,7 +667,7 @@ fn end_to_end_signed_prod_preview_approval_effect_cosign_and_excision_by_authori
         &daemon,
         "/api/ui/submit-signed",
         &json!({
-            "kind": "preview_approve",
+            "kind": "proposal_approve",
             "slug": "checkout-v2",
             "approverId": "release-agent",
             "nonce": prep_apr["nonce"],
@@ -685,7 +681,7 @@ fn end_to_end_signed_prod_preview_approval_effect_cosign_and_excision_by_authori
         &daemon,
         "/api/ui/submit-signed",
         &json!({
-            "kind": "preview_approve",
+            "kind": "proposal_approve",
             "slug": "checkout-v2",
             "approverId": "release-agent",
             "approverSignature": wrong_sig,
@@ -699,7 +695,7 @@ fn end_to_end_signed_prod_preview_approval_effect_cosign_and_excision_by_authori
         &daemon,
         "/api/ui/prepare-approve",
         &json!({
-            "kind": "promote_preview",
+            "kind": "promote_proposal",
             "slug": "checkout-v2",
             "toEnv": "prod",
             "actorId": "release-agent",
@@ -714,7 +710,7 @@ fn end_to_end_signed_prod_preview_approval_effect_cosign_and_excision_by_authori
         &daemon,
         "/api/ui/submit-signed",
         &json!({
-            "kind": "promote_preview",
+            "kind": "promote_proposal",
             "slug": "checkout-v2",
             "toEnv": "prod",
             "actorId": "release-agent",
@@ -730,7 +726,7 @@ fn end_to_end_signed_prod_preview_approval_effect_cosign_and_excision_by_authori
         &daemon,
         "/api/ui/submit-signed",
         &json!({
-            "kind": "preview_approve",
+            "kind": "proposal_approve",
             "slug": "checkout-v2",
             "approverId": "release-agent",
             "approverSignature": valid_apr_sig,
@@ -746,7 +742,7 @@ fn end_to_end_signed_prod_preview_approval_effect_cosign_and_excision_by_authori
         &daemon,
         "/api/ui/prepare-approve",
         &json!({
-            "kind": "promote_preview",
+            "kind": "promote_proposal",
             "slug": "checkout-v2",
             "toEnv": "prod",
             "actorId": "release-agent",
@@ -760,7 +756,7 @@ fn end_to_end_signed_prod_preview_approval_effect_cosign_and_excision_by_authori
         &daemon,
         "/api/ui/submit-signed",
         &json!({
-            "kind": "promote_preview",
+            "kind": "promote_proposal",
             "slug": "checkout-v2",
             "toEnv": "prod",
             "actorId": "release-agent",
@@ -892,164 +888,7 @@ fn end_to_end_signed_prod_preview_approval_effect_cosign_and_excision_by_authori
 }
 
 #[test]
-fn preview_url_rejects_xss_schemes_across_rpc_and_webhook_and_accepts_http_https() {
-    use hmac::{Hmac, Mac};
-    use sha2::Sha256;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    let (_dir, mut ws) = oxc_workspace();
-    let agent_a = ActorKeyPair::generate("agent-a").unwrap();
-    ws.register_public_key_agent(
-        "agent-a",
-        &agent_a.public_key_b64,
-        CapabilityPolicy::operator_full(),
-    );
-    let webhook_secret = "preview-url-xss-secret";
-    let daemon = KetHttpDaemon::start_with_auth(
-        Arc::new(Mutex::new(ws)),
-        0,
-        None,
-        Some(webhook_secret.to_string()),
-    )
-    .unwrap();
-
-    let land = signed_rpc_call(
-        &daemon,
-        "ket_land",
-        json!({
-            "actorId": "agent-a",
-            "symbol": "f",
-            "module": "m",
-            "code": "export function f(): number { return 99; }"
-        }),
-        &agent_a,
-    );
-    assert_eq!(land["ok"], true, "{land}");
-    let patch_id = land["patchId"].as_str().unwrap().to_string();
-
-    let pv = signed_rpc_call(
-        &daemon,
-        "ket_preview_create",
-        json!({
-            "slug": "xss-check",
-            "author": "agent-a",
-            "baseEnv": "prod",
-            "patchIds": [patch_id],
-        }),
-        &agent_a,
-    );
-    assert_eq!(pv["ok"], true, "{pv}");
-
-    let bad_urls = [
-        "javascript:alert(1)",
-        "JAVASCRIPT:alert(document.domain)",
-        "data:text/html,<script>alert(1)</script>",
-        "vbscript:msgbox(1)",
-        "file:///etc/passwd",
-        "//evil.example/preview",
-        "https://evil.example/a\nb",
-        "https://evil.example/\" onclick=\"alert(1)",
-        "https://",
-        "",
-    ];
-
-    for bad in bad_urls {
-        let req = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": {
-                "name": "ket_preview_set_deployment",
-                "arguments": {
-                    "slug": "xss-check",
-                    "previewUrl": bad,
-                    "status": "ready"
-                }
-            }
-        });
-        let resp: Value = agent()
-            .post(format!("{}/rpc", daemon.addr))
-            .header("Authorization", format!("Bearer {}", daemon.token()))
-            .send_json(req)
-            .unwrap()
-            .body_mut()
-            .read_json()
-            .unwrap();
-        assert!(
-            resp.get("error").is_some() || resp["result"]["isError"] == true,
-            "ket_preview_set_deployment must reject '{bad}': {resp}"
-        );
-    }
-
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    let send_webhook = |payload: &Value| -> (u16, Value) {
-        let bytes = serde_json::to_vec(payload).unwrap();
-        let mut mac = Hmac::<Sha256>::new_from_slice(webhook_secret.as_bytes()).unwrap();
-        mac.update(&bytes);
-        let sig = format!("sha256={}", hex::encode(mac.finalize().into_bytes()));
-        let mut resp = agent()
-            .post(format!("{}/api/preview/deployment", daemon.addr))
-            .header("Content-Type", "application/json")
-            .header("X-Hub-Signature-256", &sig)
-            .send(&bytes[..])
-            .unwrap();
-        let status = resp.status().as_u16();
-        let body: Value = resp.body_mut().read_json().unwrap();
-        (status, body)
-    };
-
-    for (idx, bad) in bad_urls.iter().enumerate() {
-        let (status, body) = send_webhook(&json!({
-            "slug": "xss-check",
-            "deliveryId": format!("bad-url-{idx}"),
-            "timestamp": now,
-            "deploymentId": format!("dep-bad-{idx}"),
-            "status": "ready",
-            "previewUrl": bad
-        }));
-        assert_eq!(
-            status, 400,
-            "webhook must reject '{bad}' with 400 Bad Request: {body}"
-        );
-    }
-
-    let ok_http = signed_rpc_call(
-        &daemon,
-        "ket_preview_set_deployment",
-        json!({
-            "actorId": "agent-a",
-            "slug": "xss-check",
-            "previewUrl": "http://127.0.0.1:4173/preview?tab=1",
-            "status": "ready"
-        }),
-        &agent_a,
-    );
-    assert_eq!(ok_http["ok"], true, "{ok_http}");
-    assert_eq!(
-        ok_http["preview"]["previewUrl"],
-        "http://127.0.0.1:4173/preview?tab=1"
-    );
-
-    let (ok_wh_status, ok_wh_body) = send_webhook(&json!({
-        "slug": "xss-check",
-        "deliveryId": "good-url-1",
-        "timestamp": now,
-        "deploymentId": "dep-good-1",
-        "status": "ready",
-        "previewUrl": "https://xss-check.preview.example.test/app"
-    }));
-    assert_eq!(ok_wh_status, 200, "{ok_wh_body}");
-    assert_eq!(
-        ok_wh_body["preview"]["previewUrl"],
-        "https://xss-check.preview.example.test/app"
-    );
-}
-
-#[test]
-fn web_ui_preview_approval_binds_target_env_and_prevents_staging_to_prod_promotion() {
+fn web_ui_proposal_approval_binds_target_env_and_prevents_staging_to_prod_promotion() {
     let (_dir, mut ws) = oxc_workspace();
     ws.set_env_require_approval("prod", true).unwrap();
 
@@ -1061,7 +900,7 @@ fn web_ui_preview_approval_binds_target_env_and_prevents_staging_to_prod_promoti
         "staging-approver",
         &staging_approver.public_key_b64,
         CapabilityPolicy {
-            can_approve_previews: true,
+            can_approve_proposals: true,
             can_approve_envs: vec!["staging".to_string()],
             ..CapabilityPolicy::default()
         },
@@ -1072,7 +911,7 @@ fn web_ui_preview_approval_binds_target_env_and_prevents_staging_to_prod_promoti
         "prod-promoter",
         &prod_promoter.public_key_b64,
         CapabilityPolicy {
-            can_approve_previews: true,
+            can_approve_proposals: true,
             can_approve_envs: vec!["prod".to_string(), "staging".to_string()],
             ..CapabilityPolicy::default()
         },
@@ -1111,7 +950,7 @@ fn web_ui_preview_approval_binds_target_env_and_prevents_staging_to_prod_promoti
 
     let pv = signed_rpc_call(
         &daemon,
-        "ket_preview_create",
+        "ket_proposal_create",
         json!({
             "slug": "env-bound-ui",
             "actorId": "coder-ui",
@@ -1126,7 +965,7 @@ fn web_ui_preview_approval_binds_target_env_and_prevents_staging_to_prod_promoti
         &daemon,
         "/api/ui/prepare-approve",
         &json!({
-            "kind": "preview_approve",
+            "kind": "proposal_approve",
             "slug": "env-bound-ui",
             "approverId": "staging-approver",
             "targetEnv": "staging",
@@ -1144,7 +983,7 @@ fn web_ui_preview_approval_binds_target_env_and_prevents_staging_to_prod_promoti
         &daemon,
         "/api/ui/submit-signed",
         &json!({
-            "kind": "preview_approve",
+            "kind": "proposal_approve",
             "slug": "env-bound-ui",
             "approverId": "staging-approver",
             "approverSignature": staging_sig,
@@ -1159,7 +998,7 @@ fn web_ui_preview_approval_binds_target_env_and_prevents_staging_to_prod_promoti
         &daemon,
         "/api/ui/submit-signed",
         &json!({
-            "kind": "preview_approve",
+            "kind": "proposal_approve",
             "slug": "env-bound-ui",
             "approverId": "staging-approver",
             "approverSignature": staging_sig,
@@ -1174,7 +1013,7 @@ fn web_ui_preview_approval_binds_target_env_and_prevents_staging_to_prod_promoti
         &daemon,
         "/api/ui/prepare-approve",
         &json!({
-            "kind": "promote_preview",
+            "kind": "promote_proposal",
             "slug": "env-bound-ui",
             "toEnv": "prod",
             "actorId": "prod-promoter",
@@ -1191,7 +1030,7 @@ fn web_ui_preview_approval_binds_target_env_and_prevents_staging_to_prod_promoti
         &daemon,
         "/api/ui/submit-signed",
         &json!({
-            "kind": "promote_preview",
+            "kind": "promote_proposal",
             "slug": "env-bound-ui",
             "toEnv": "prod",
             "actorId": "prod-promoter",

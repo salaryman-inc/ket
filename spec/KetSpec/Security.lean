@@ -10,7 +10,7 @@ structure CapabilityPolicy where
   allowProtectedWitnessEdits : Bool := false
   canApproveEffects : Bool := false
   canApproveProtectedWitnesses : Bool := false
-  canApprovePreviews : Bool := false
+  canApproveProposals : Bool := false
   canApproveEnvs : List String := []
   canIssueCerts : Bool := false
   canExciseActors : Bool := false
@@ -49,7 +49,7 @@ def nodeAllowed (pol : CapabilityPolicy) (nodeId : NodeID) : Bool :=
 def hasAnyApprovalCapability (pol : CapabilityPolicy) (targetEnv : String) : Bool :=
   pol.canApproveEffects ||
   pol.canApproveProtectedWitnesses ||
-  pol.canApprovePreviews ||
+  pol.canApproveProposals ||
   allowsPattern pol.canApproveEnvs targetEnv
 
 def normalizePatternChars (cs : List Char) : List Char :=
@@ -223,7 +223,7 @@ def attenuatesPolicy (issuer child : CapabilityPolicy) : Bool :=
   (!child.allowProtectedWitnessEdits || issuer.allowProtectedWitnessEdits) &&
   (!child.canApproveEffects || issuer.canApproveEffects) &&
   (!child.canApproveProtectedWitnesses || issuer.canApproveProtectedWitnesses) &&
-  (!child.canApprovePreviews || issuer.canApprovePreviews) &&
+  (!child.canApproveProposals || issuer.canApproveProposals) &&
   patternsAttenuate issuer.canApproveEnvs child.canApproveEnvs &&
   (!child.canIssueCerts || issuer.canIssueCerts) &&
   (!child.canExciseActors || issuer.canExciseActors)
@@ -409,7 +409,7 @@ theorem cosigner_requires_some_approval_capability
     (targetEnv : String) (extraPat : List WitnessID) (touched : List String)
     (hEff : cosignerPol.canApproveEffects = false)
     (hWit : cosignerPol.canApproveProtectedWitnesses = false)
-    (hPrev : cosignerPol.canApprovePreviews = false)
+    (hPrev : cosignerPol.canApproveProposals = false)
     (hEnv : allowsPattern cosignerPol.canApproveEnvs targetEnv = false) :
     authorizeCosignerWithContext authorPol cosignerPol authorReq p cosignerId targetEnv envReq extraPat touched = false := by
   unfold authorizeCosignerWithContext hasAnyApprovalCapability
