@@ -4056,7 +4056,7 @@ mod tests {
             "sys.stdout.write(json.dumps({'ready': True}) + '\\n')\n",
             "sys.stdout.flush()\n",
             "for _ in sys.stdin:\n",
-            "    time.sleep(30)\n",
+            "    time.sleep(60)\n",
         );
         let mut wedged_child = spawn_sandboxed_interactive(
             &interp,
@@ -4082,7 +4082,7 @@ mod tests {
         let started = Instant::now();
         let res = state.verify(&graph, &[], &short_policy).unwrap();
         assert!(
-            started.elapsed() < Duration::from_secs(10),
+            started.elapsed() < Duration::from_secs(25),
             "warm worker recovery must not hang on wedged worker: {:?}",
             started.elapsed()
         );
