@@ -43,11 +43,15 @@ fn open_ws(dir: &Path) -> KetWorkspaceServer {
 }
 
 fn make_ts_ws(actor: &str) -> (TempDir, KetWorkspaceServer, ActorKeyPair) {
+    make_ws_with_source(actor, SAMPLE_TS)
+}
+
+fn make_ws_with_source(actor: &str, source: &str) -> (TempDir, KetWorkspaceServer, ActorKeyPair) {
     let dir = tempdir().unwrap();
     let root = dir.path().join("project");
     let home = dir.path().join("ket-home");
     fs::create_dir_all(&root).unwrap();
-    fs::write(root.join("lib.ts"), SAMPLE_TS).unwrap();
+    fs::write(root.join("lib.ts"), source).unwrap();
     let (_, _, key) = init_ket_workspace_in(&root, actor, Some(&home)).unwrap();
     let ws = open_ws(dir.path());
     (dir, ws, key)
@@ -199,8 +203,22 @@ fn disjoint_offline_divergence_commutes_and_converges_against_ket_server() {
 
 #[test]
 fn colliding_offline_edits_materialize_superposition_and_push_after_resolve() {
-    let (_dir_a, mut ws_a, key_a) = make_ts_ws("alice");
-    let (_dir_b, mut ws_b, key_b) = make_ts_ws("bob");
+    hosted_resolution(false);
+}
+
+#[test]
+fn hosted_source_merge_replays_signed_inputs_and_rebuilt_spans() {
+    hosted_resolution(true);
+}
+
+fn hosted_resolution(source_merge: bool) {
+    let source = if source_merge {
+        SAMPLE_TS.replace("return 2;", "const n = 1; return 2;")
+    } else {
+        SAMPLE_TS.to_string()
+    };
+    let (_dir_a, mut ws_a, key_a) = make_ws_with_source("alice", &source);
+    let (_dir_b, mut ws_b, key_b) = make_ws_with_source("bob", &source);
 
     let resolver = ActorKeyPair::generate("resolver").unwrap();
     ws_a.enroll_actor(&resolver, ActorRole::Agent).unwrap();
@@ -215,8 +233,49 @@ fn colliding_offline_edits_materialize_superposition_and_push_after_resolve() {
     let auth_a = RemoteAuth::bearer(&tokens[0]);
     let auth_b = RemoteAuth::bearer(&tokens[1]);
 
-    land_fn_edit(&mut ws_a, &key_a, "tax", 15);
-    land_fn_edit(&mut ws_b, &key_b, "tax", 20);
+    if source_merge {
+        for (ws, key, code) in [
+            (
+                &mut ws_a,
+                &key_a,
+                "export function tax(): number { const n = price(); return 2; }",
+            ),
+            (
+                &mut ws_b,
+                &key_b,
+                "export function tax(): number { const n = 1; return shipping(); }",
+            ),
+        ] {
+            let bound = ws
+                .registry
+                .get_adapter("ts")
+                .unwrap()
+                .bind_edit(
+                    &ws.repo.graph,
+                    &ket_lang::LanguageBindRequest {
+                        module: "lib".into(),
+                        code: code.into(),
+                        target_node_id: Some("fn_lib_tax".into()),
+                        behavior_tags: vec![],
+                    },
+                )
+                .unwrap();
+            ws.land_ops_patch_with_signer(
+                &key.actor_id,
+                "edit tax",
+                ws.repo.frontier_id(),
+                bound.assumes,
+                bound.ops,
+                Some(key),
+            )
+            .unwrap()
+            .unwrap();
+            ws.persist_all().unwrap();
+        }
+    } else {
+        land_fn_edit(&mut ws_a, &key_a, "tax", 15);
+        land_fn_edit(&mut ws_b, &key_b, "tax", 20);
+    }
 
     remote::push_url(&ws_b, &repo_url, Some(&auth_b)).unwrap();
 
@@ -229,11 +288,16 @@ fn colliding_offline_edits_materialize_superposition_and_push_after_resolve() {
     assert_eq!(sup.node_id, "fn_lib_tax");
     assert_eq!(sup.variants.len(), 2);
 
-    let mut args = json!({
-        "nodeId": "fn_lib_tax",
-        "code": "export function tax(): number { return 18; }",
-        "prepareOnly": true,
-    });
+    let mut args = if source_merge {
+        json!({"nodeId":sup.node_id,"sourceMerge":true,"prepareOnly":true,
+            "parents":sup.variants.iter().map(|v| &v.patch_id).collect::<Vec<_>>()})
+    } else {
+        json!({
+            "nodeId": "fn_lib_tax",
+            "code": "export function tax(): number { return 18; }",
+            "prepareOnly": true,
+        })
+    };
     for author in [&key_a, &key_b] {
         args["actorId"] = json!(author.actor_id);
         let denied = ws_a.call_tool("ket_resolve_superposition", &args).unwrap();
@@ -258,7 +322,27 @@ fn colliding_offline_edits_materialize_superposition_and_push_after_resolve() {
 
     let pull_b = remote::pull_url(&mut ws_b, &repo_url, Some(&auth_b)).unwrap();
     assert_eq!(pull_b.frontier, "F2");
-    assert!(ws_b.repo.graph.get_node("fn_lib_tax").unwrap().body.contains("18"));
+    if source_merge {
+        let tax = ws_b.repo.graph.get_node("fn_lib_tax").unwrap();
+        assert_eq!(
+            tax.body,
+            "export function tax(): number { const n = price(); return shipping(); }"
+        );
+        assert_eq!(tax.edges.len(), 2);
+        assert_eq!(tax.symbol_spans.len(), 3);
+        assert_eq!(
+            ws_a.repo.graph.merkle_root_hex(),
+            ws_b.repo.graph.merkle_root_hex()
+        );
+    } else {
+        assert!(ws_b
+            .repo
+            .graph
+            .get_node("fn_lib_tax")
+            .unwrap()
+            .body
+            .contains("18"));
+    }
     assert!(ws_b.log.verify_integrity(Some(&ws_b.keys)).ok);
 
     server.stop();

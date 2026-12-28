@@ -75,3 +75,29 @@ The strategy accepts public, NUL-free UTF-8 including empty files, retaining BOM
 Each input and result is limited to 4 MiB, 100,000 lines and 256 KiB per line. Unified display uses a 300 ms diff deadline. Merge trims common ends and compares interned lines using at most four million longest-common-subsequence cells per side. It coalesces identical edits, handles adjacent line replacements independently and groups moves and ambiguous repeated deletions conservatively. Git may group adjacent edits or align repeated lines differently. File moves and removals continue through the existing structural conflict rules.
 
 Source adapters can reuse `ket_lang::text_merge::merge(base, first, second)` and the fixtures in `crates/ket-lang/tests/text_merge.rs`. The returned clean segments alternate with conflicts starting at one-based base lines. Call `resolve` with ordered choices. The caller owns base verification, parsing, binding and semantic verification. This operation makes no handler assignment or schema changes.
+
+## Concurrent edits within a declaration
+
+Two edits can share a NodeId. For example, one author changes a validation statement in `processOrder` while another changes the return statement. Ket keeps the function ID. It can also combine changes to different methods on one class.
+
+A dirty human lens keeps public, span-indexed declaration bases under `.ket-lens/source`. The cache key includes identity, language, projection, contract and the original declaration hash. Sync checks the bytes against the manifest before splicing a proposal into the working copy. A missing base, changed context or ambiguous edit leaves the local declaration intact. Independent declarations still sync. Sync retains the original dirty base and makes no repository decision. The cache is disposable. A lens with a formatter that changed declaration bytes may have no matching base.
+
+On land, the eligible owner of a single clean collision can sign a separate resolution automatically. For an escalated collision, an independent resolver can prepare the same proposal through `ket_resolve` or `ket_resolve_superposition`. Use the exact ordered patch IDs from the active variants.
+
+```json
+{
+  "actorId": "reviewer",
+  "nodeId": "fn_orders_processOrder",
+  "parents": ["p_alice", "p_bob"],
+  "sourceMerge": true,
+  "prepareOnly": true
+}
+```
+
+Review and sign `unsignedPatch` and resubmit with `prepareOnly` false and `clientSignature`. A changed parent set requires fresh preparation. Remote collisions and three or more writers retain the independent resolver requirement. Full read access, signing authority, Track approvals, capability checks and ordinary integration gates still apply. Never combine this mode with a variant selection, manual code or text choices.
+
+The workspace verifies each signed body write against its recorded base node and checks the complete active writer set. It accepts two through eight writers. The assigned adapter's `LanguageAdapter::merge_units` hook can return ordered byte ranges, opt into line merging, or fail. Ket copies original slices including the gaps between units. TypeScript uses parser spans for function statements and class members. With different unit counts, or for Rust items parsed without structural support, Ket tries the bounded `ket-lines-v1` merge in deterministic source order. Missing handlers, unsupported lossless projection, adapter errors and competing edits to the same structural unit stop the proposal. Conflict diagnostics identify base bytes or lines when available. No persistent statement IDs are created.
+
+A same-line class edit can therefore succeed even if Git and the line merge report a conflict. A multiline expression can conflict even if Git merges it cleanly. Repeated lines and formatting are preserved as source bytes. Parsing and binding must yield a single update with the same declaration identity, export shape and contract. The resolver rebuilds edges, spans and assumptions, checks contributed references and runs verification with all variants' witnesses. Two separate edits that each apply a discount may combine cleanly and still fail a test requiring exactly one discount. Both variants stay available for review.
+
+The signed resolution records the base node digest in its intent and the exact variant IDs in its parents and supersession list. The signed inputs and sibling operations remain in history. Hosted replay applies the recorded graph operation without invoking the merge hook. Historical patch encodings and roots are unchanged.

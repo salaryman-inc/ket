@@ -827,7 +827,9 @@ pub fn open_human_lens_with_mode(
     frontier: &str,
     mode: &LensMaterializationMode,
 ) -> Result<LocalLensManifest, String> {
-    materialize_lens(registry, graph, work_dir, frontier, mode, true)
+    let manifest = materialize_lens(registry, graph, work_dir, frontier, mode, true)?;
+    merge::cache_sources(work_dir, graph, &manifest)?;
+    Ok(manifest)
 }
 
 fn materialize_lens(
@@ -896,7 +898,16 @@ pub fn open_lens_for_actor(
 ) -> Result<LocalLensManifest, String> {
     let view = ws.decrypt_graph_for_actor(policy, enc_kp)?;
     let frontier = ws.repo.frontier_id();
-    if enc_kp.is_some() {
+    if view.decrypted_confidential {
+        materialize_lens(
+            &ws.registry,
+            &view.graph,
+            work_dir,
+            &frontier,
+            &LensMaterializationMode::Eager,
+            true,
+        )
+    } else if enc_kp.is_some() {
         open_human_lens(&ws.registry, &view.graph, work_dir, &frontier)
     } else {
         open_agent_lens(&ws.registry, &view.graph, work_dir, &frontier)
@@ -1373,8 +1384,13 @@ fn reconcile(
             let final_local = if let Some(decls) =
                 eff_decls.as_ref().filter(|_| remote_changed || had_preserved)
             {
+                let context = old.base_node_names.get(rel).map(|names| merge::Context {
+                    dir: work_dir,
+                    graph,
+                    names,
+                });
                 if let Some(merged) =
-                    merge::three_way(registry, lang, decls, &local_bytes, remote_bytes)
+                    merge::three_way(registry, lang, context, decls, &local_bytes, remote_bytes)
                 {
                     if merged != local_bytes {
                         write_file(work_dir, rel, &merged)?;
@@ -1411,6 +1427,7 @@ fn reconcile(
         preserve_whole_file(old, &mut next, graph, frontier, rel, landed_nodes);
     }
     next.copy_bindings_from(old);
+    merge::cache_sources(work_dir, graph, &next)?;
     next.save(work_dir)?;
     Ok((updated, preserved))
 }

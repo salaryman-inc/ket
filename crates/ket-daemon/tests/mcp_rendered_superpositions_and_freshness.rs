@@ -1022,3 +1022,129 @@ fn losing_read_scope_escalates_without_disclosing_the_conflict() {
     let result = signed_resolve(&mut ws, json!({"nodeId":sup["nodeId"],"take":1}), &bob).unwrap();
     assert_eq!(result["status"], "security_rejected");
 }
+
+#[test]
+fn source_merge_rejects_double_discount_and_keeps_signed_variants() {
+    let root = tempfile::tempdir().unwrap();
+    let base = "export function total(): number {\n  const n = 100;\n  const subtotal = n;\n  return subtotal;\n}";
+    fs::write(root.path().join("pricing.ts"), base).unwrap();
+    let mut ws = KetWorkspaceServer::new(root.path(), None, McpProfile::Full).unwrap();
+    ws.set_custom_verifier(Some(Arc::new(|graph, witnesses| {
+        ket_lang::verify_ts_syntax_and_witnesses(graph, witnesses).unwrap()
+    })));
+    let keys = ["alice", "bob"].map(|id| ActorKeyPair::generate(id).unwrap());
+    for key in &keys {
+        ws.enroll_actor(key, ActorRole::Agent).unwrap();
+        ws.call_tool(
+            "ket_read",
+            &sign_read(key, json!({"symbol":"pricing::total"})),
+        )
+        .unwrap();
+    }
+    for (key, code) in keys.iter().zip([
+        base.replace("100;", "100 - 10;"),
+        base.replace("return subtotal;", "return subtotal - 10;"),
+    ]) {
+        let result = signed_land(
+            &mut ws,
+            json!({
+                "symbol":"pricing::total","intent":"discount once","code":code,
+                "witnesses":[{"id":key.actor_id,"description":"single discount","code":"if (total() !== 90) throw Error('discount applied twice');"}]
+            }),
+            key,
+        );
+        assert!(
+            result["ok"] == true || result["status"] == "superposition",
+            "{result}"
+        );
+    }
+    let sup = ws.repo.active_superpositions[0].clone();
+    let candidate = ws.source_merge(&sup).unwrap();
+    assert_eq!(candidate.matches("- 10").count(), 2);
+    let parents: Vec<_> = sup.variants.iter().map(|v| &v.patch_id).collect();
+    let request = json!({"nodeId":sup.node_id,"sourceMerge":true,"parents":parents});
+    let result = signed_resolve(&mut ws, request, &keys[1]).unwrap();
+    assert_eq!(result["ok"], false, "{result}");
+    assert_eq!(result["witnessIds"], json!(["alice", "bob"]), "{result}");
+    assert_eq!(ws.repo.active_superpositions[0].variants, sup.variants);
+    assert_eq!(
+        ws.repo.active_superpositions[0]
+            .resolution
+            .as_ref()
+            .unwrap()
+            .attempt_count,
+        1
+    );
+    assert_eq!(ws.log.entries.len(), 1);
+}
+
+#[test]
+fn source_merge_three_writers_reject_stale_signatures_in_every_order() {
+    for order in [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let base = "export function total() { const a = 1; const b = 2; return a + b + 3; }";
+        fs::write(root.path().join("pricing.ts"), base).unwrap();
+        let mut ws = KetWorkspaceServer::new(root.path(), None, McpProfile::Full).unwrap();
+        ws.set_custom_verifier(Some(Arc::new(|graph, witnesses| {
+            ket_lang::verify_ts_syntax_and_witnesses(graph, witnesses).unwrap()
+        })));
+        let keys =
+            ["alice", "bob", "carol", "resolver"].map(|id| ActorKeyPair::generate(id).unwrap());
+        for key in &keys {
+            ws.enroll_actor(key, ActorRole::Agent).unwrap();
+            ws.call_tool(
+                "ket_read",
+                &sign_read(key, json!({"symbol":"pricing::total"})),
+            )
+            .unwrap();
+        }
+        let mut request = json!({"actorId":"resolver","symbol":"pricing::total","sourceMerge":true,"prepareOnly":true});
+        for (index, i) in order.into_iter().enumerate() {
+            let code = base.replace(&(i + 1).to_string(), &((i + 1) * 10).to_string());
+            signed_land(
+                &mut ws,
+                json!({"symbol":"pricing::total","baseFrontier":"F0","intent":"scale","code":code}),
+                &keys[i],
+            );
+            if index == 1 {
+                request["parents"] = json!(ws.repo.active_superpositions[0]
+                    .variants
+                    .iter()
+                    .map(|v| &v.patch_id)
+                    .collect::<Vec<_>>());
+                let prep = ws.call_tool("ket_resolve", &request).unwrap();
+                let mut patch: CausalPatch =
+                    serde_json::from_value(prep["unsignedPatch"].clone()).unwrap();
+                request["clientSignature"] = json!(sign_patch(&mut patch, &keys[3]).unwrap());
+                request["prepareOnly"] = json!(false);
+            }
+        }
+        assert!(ws
+            .call_tool("ket_resolve", &request)
+            .unwrap_err()
+            .contains("exact active parents"));
+        let sup = &ws.repo.active_superpositions[0];
+        assert_eq!(sup.variants.len(), 3);
+        assert!(sup.resolution.as_ref().unwrap().escalated);
+        let parents: Vec<_> = sup.variants.iter().map(|v| v.patch_id.clone()).collect();
+        let result = signed_resolve(
+            &mut ws,
+            json!({"symbol":"pricing::total","sourceMerge":true,"parents":parents}),
+            &keys[3],
+        )
+        .unwrap();
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(
+            ws.repo.graph.get_node("fn_pricing_total").unwrap().body,
+            "export function total() { const a = 10; const b = 20; return a + b + 30; }"
+        );
+        assert!(ws.log.verify_integrity(Some(&ws.keys)).ok);
+    }
+}

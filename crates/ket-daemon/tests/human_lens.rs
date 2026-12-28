@@ -472,6 +472,7 @@ fn overlapping_lens_sync_preserves_symbol_base_and_raises_superposition_on_land(
     assert!(
         err.contains("Superposition")
             && err.contains("m::a")
+            && err.contains("Incompatible source edits at byte")
             && err.contains("fn_m_a")
             && err.contains("ket diff a")
             && err.contains("ket resolve a --from-lens"),
@@ -1392,4 +1393,109 @@ fn text_history_keeps_assigned_handlers_and_missing_pins_fail_closed() {
     ws.persist_all().unwrap();
     let result = KetWorkspaceServer::new(root.path().join("project"), None, McpProfile::Full);
     assert!(matches!(result, Err(reason) if reason.contains("Plugin entry not found")));
+}
+
+#[test]
+fn source_merge_dirty_sync_and_signed_concurrent_landing() {
+    for (base, id) in [
+        (
+            "export function order() { const n = 1; return n + 2; }",
+            "fn_m_order",
+        ),
+        (
+            "export class Order { first() { return 1; } last() { return 2; } }",
+            "cls_m_Order",
+        ),
+    ] {
+        for sync_first in [true, false] {
+            let source = format!("{base}\n\nexport function fee() {{ return 3; }}\n");
+            let (root, mut ws, a) = setup(&[("m.ts", &source)]);
+            let b = open(&ws);
+            let remote = source.replace("1;", "fee();");
+            let local = source
+                .replace("2;", "20;")
+                .replace("return 3;", "return 4;");
+            let expected = remote
+                .replace("2;", "20;")
+                .replace("return 3;", "return 4;");
+            fs::write(a.path().join("m.ts"), remote).unwrap();
+            land(&mut ws, &a);
+            fs::write(b.path().join("m.ts"), local).unwrap();
+            if sync_first {
+                sync(&ws, &b);
+                assert_eq!(fs::read_to_string(b.path().join("m.ts")).unwrap(), expected);
+                assert_eq!(ws.log.entries.len(), 1);
+                assert!(manifest(&b).preserved_node_bases.contains_key(id));
+            }
+            let report = land_human_lens_detailed(b.path(), &mut ws, "dev", "local").unwrap();
+            assert!(
+                report.ok,
+                "{report:?} {:?}",
+                ws.repo
+                    .active_superpositions
+                    .first()
+                    .map(|s| ws.source_merge(s))
+            );
+            assert_eq!(report.landed_patches.len(), 3);
+            let fresh = server(root.path());
+            let node = fresh.repo.graph.get_node(id).unwrap();
+            assert!(!node.edges.is_empty());
+            assert!(node.symbol_spans.len() >= 2);
+            assert_eq!(
+                fs::read_to_string(open(&fresh).path().join("m.ts")).unwrap(),
+                expected
+            );
+            let entries = &fresh.log.entries;
+            let writers =
+                entries
+                    .iter()
+                    .filter(|entry| {
+                        entry.patch.mutates.iter().any(
+                            |op| matches!(op, GraphOp::MutateBody {node_id,..} if node_id == id),
+                        )
+                    })
+                    .map(|entry| entry.patch.id.clone())
+                    .collect::<Vec<_>>();
+            let resolution = entries
+                .iter()
+                .find(|entry| {
+                    matches!(
+                        entry.patch.mutates.as_slice(),
+                        [GraphOp::ResolveSuperposition { .. }]
+                    )
+                })
+                .unwrap();
+            assert_eq!(writers.len(), 2);
+            assert_eq!(resolution.patch.parents, writers);
+            assert!(!resolution.patch.assumes.is_empty());
+            assert!(fresh.log.verify_integrity(Some(&fresh.keys)).ok);
+        }
+    }
+}
+
+#[test]
+fn source_merge_ignores_tampered_cache_and_unsigned_variants() {
+    let source = "export function f() { let n = 1; return n + 2; }\n";
+    let (_root, mut ws, first) = setup(&[("m.ts", source)]);
+    let local = open(&ws);
+    let path = local.path().join("m.ts");
+    let dirty = source.replace("2;", "20;");
+    fs::write(&path, &dirty).unwrap();
+    fs::write(first.path().join("m.ts"), source.replace("1;", "10;")).unwrap();
+    land(&mut ws, &first);
+    for item in fs::read_dir(local.path().join(".ket-lens/source")).unwrap() {
+        fs::write(item.unwrap().path(), "invalid").unwrap();
+    }
+    sync(&ws, &local);
+    assert_eq!(fs::read_to_string(&path).unwrap(), dirty);
+    ws.superposition_policy
+        .independent_resolver_modules
+        .insert("m".into());
+    let report = land_human_lens_detailed(local.path(), &mut ws, "dev", "second").unwrap();
+    assert_eq!(report.status, LensLandStatus::Superposition);
+    let sup = &ws.repo.active_superpositions[0];
+    assert!(ws.source_merge(sup).is_ok());
+    ws.repo.pending_patches[0].signature = None;
+    assert!(ws.source_merge(sup).is_err());
+    assert_eq!(sup.variants.len(), 2);
 }
