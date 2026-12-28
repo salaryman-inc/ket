@@ -219,22 +219,11 @@ fn environments_approval_and_excision_persist() {
     ket(root, &["land"]);
     assert!(ket(root, &["env", "list"]).contains("dev@F1"));
     assert!(ket(root, &["env", "promote", "dev", "staging"]).contains("staging@F1"));
-    fails(root, &["preview", "create", "test", "bogus"]);
-    ket(root, &["env", "preview", "create", "test", "p_1_alice"]);
-    ket(
-        root,
-        &[
-            "preview",
-            "deploy",
-            "test",
-            "ready",
-            "--url",
-            "https://example.org",
-        ],
-    );
-    assert!(ket(root, &["env"]).contains("https://example.org"));
-    assert!(fails(root, &["promote", "preview:test", "prod"]).contains("requires approval"));
-    assert!(fails(root, &["preview", "approve", "test"]).contains("cannot self-approve"));
+    fails(root, &["proposal", "create", "test", "bogus"]);
+    ket(root, &["env", "proposal", "create", "test", "p_1_alice"]);
+    assert!(ket(root, &["proposal", "list"]).contains("proposal:test"));
+    assert!(fails(root, &["promote", "proposal:test", "prod"]).contains("requires approval"));
+    assert!(fails(root, &["proposal", "approve", "test"]).contains("cannot self-approve"));
     let mut ws = server(root);
     let reviewer = ket_crypto::ActorKeyPair::generate("reviewer").unwrap();
     ws.register_human_public_key(
@@ -251,7 +240,7 @@ fn environments_approval_and_excision_persist() {
     assert!(ket(
         root,
         &[
-            "preview",
+            "proposal",
             "approve",
             "test",
             "--key-file",
@@ -259,7 +248,7 @@ fn environments_approval_and_excision_persist() {
         ]
     )
     .contains("approved=[reviewer]"));
-    assert!(ket(root, &["promote", "preview:test", "prod"]).contains("prod@F1"));
+    assert!(ket(root, &["promote", "proposal:test", "prod"]).contains("prod@F1"));
     assert!(fails(root, &["excise", "alice"]).contains("cannot excise self"));
     assert!(ket(
         root,
@@ -542,7 +531,7 @@ fn revert_git_move_restores_original_path_and_binary_asset() {
 }
 
 #[test]
-fn preview_combine_auto_rebase_and_verified_promotion_gate() {
+fn proposal_combine_auto_rebase_and_verified_promotion_gate() {
     let tmp = workspace();
     let root = tmp.path();
 
@@ -551,38 +540,38 @@ fn preview_combine_auto_rebase_and_verified_promotion_gate() {
     fs::write(root.join("b.py"), "def tax():\n    return 20\n").unwrap();
     ket(root, &["land"]);
 
-    ket(root, &["preview", "create", "feat-a", "--base", "staging", "p_1_alice"]);
-    ket(root, &["preview", "create", "feat-b", "--base", "staging", "p_2_alice"]);
-    ket(root, &["preview", "create", "dev-watch", "--base", "dev", "p_1_alice"]);
+    ket(root, &["proposal", "create", "feat-a", "--base", "staging", "p_1_alice"]);
+    ket(root, &["proposal", "create", "feat-b", "--base", "staging", "p_2_alice"]);
+    ket(root, &["proposal", "create", "dev-watch", "--base", "dev", "p_1_alice"]);
 
-    let combined = ket(root, &["preview", "combine", "bundle", "feat-a", "feat-b"]);
-    assert!(combined.contains("preview:bundle"), "{combined}");
+    let combined = ket(root, &["proposal", "combine", "bundle", "feat-a", "feat-b"]);
+    assert!(combined.contains("proposal:bundle"), "{combined}");
     assert!(combined.contains("conflicts=0"), "{combined}");
 
     let ws_before = server(root);
-    let pv = &ws_before.envs.previews["bundle"];
-    assert!(pv.clean);
-    assert_eq!(pv.base_env, "staging");
-    assert_eq!(pv.patch_ids, vec!["p_1_alice", "p_2_alice"]);
-    assert_eq!(pv.rebase_count, 0);
+    let prop = &ws_before.envs.proposals["bundle"];
+    assert!(prop.clean);
+    assert_eq!(prop.base_env, "staging");
+    assert_eq!(prop.patch_ids, vec!["p_1_alice", "p_2_alice"]);
+    assert_eq!(prop.rebase_count, 0);
     drop(ws_before);
 
     fs::write(root.join("nested/a.py"), "def price():\n    return 15\n").unwrap();
     ket(root, &["land"]);
     let ws_after_dev = server(root);
-    assert_eq!(ws_after_dev.envs.previews["dev-watch"].rebase_count, 1);
-    assert_eq!(ws_after_dev.envs.previews["dev-watch"].base_frontier, "dev@F3");
-    assert_eq!(ws_after_dev.envs.previews["bundle"].rebase_count, 0);
+    assert_eq!(ws_after_dev.envs.proposals["dev-watch"].rebase_count, 1);
+    assert_eq!(ws_after_dev.envs.proposals["dev-watch"].base_frontier, "dev@F3");
+    assert_eq!(ws_after_dev.envs.proposals["bundle"].rebase_count, 0);
     drop(ws_after_dev);
 
     ket(root, &["promote", "dev", "staging"]);
     let ws_after_staging = server(root);
-    assert_eq!(ws_after_staging.envs.previews["bundle"].rebase_count, 1);
+    assert_eq!(ws_after_staging.envs.proposals["bundle"].rebase_count, 1);
     assert_eq!(
-        ws_after_staging.envs.previews["bundle"].base_frontier,
+        ws_after_staging.envs.proposals["bundle"].base_frontier,
         "staging@F1"
     );
-    assert_eq!(ws_after_staging.envs.previews["feat-a"].rebase_count, 1);
+    assert_eq!(ws_after_staging.envs.proposals["feat-a"].rebase_count, 1);
 
     let mut ws = ws_after_staging;
     let alice = ws.local_signer().unwrap();
@@ -652,7 +641,7 @@ fn preview_combine_auto_rebase_and_verified_promotion_gate() {
     assert_eq!(
         signed_tool(
             &mut ws,
-            "ket_preview_create",
+            "ket_proposal_create",
             json!({"slug": "conf-a", "author": "bot-a", "baseEnv": "prod", "patchIds": [p1]}),
             &bot_a,
         )
@@ -662,7 +651,7 @@ fn preview_combine_auto_rebase_and_verified_promotion_gate() {
     assert_eq!(
         signed_tool(
             &mut ws,
-            "ket_preview_create",
+            "ket_proposal_create",
             json!({"slug": "conf-b", "author": "bot-b", "baseEnv": "prod", "patchIds": [p2]}),
             &bot_b,
         )
@@ -671,12 +660,12 @@ fn preview_combine_auto_rebase_and_verified_promotion_gate() {
     );
     let conflict_combine = signed_tool(
         &mut ws,
-        "ket_preview_combine",
+        "ket_proposal_combine",
         json!({"slug": "conf-merged", "author": "alice", "sourceSlugs": ["conf-a", "conf-b"]}),
         &alice,
     )
     .unwrap();
-    assert_eq!(conflict_combine["preview"]["clean"], false, "{conflict_combine}");
+    assert_eq!(conflict_combine["proposal"]["clean"], false, "{conflict_combine}");
     assert!(
         !conflict_combine["superpositions"]
             .as_array()
@@ -687,7 +676,7 @@ fn preview_combine_auto_rebase_and_verified_promotion_gate() {
     let promote_conflict = signed_tool(
         &mut ws,
         "ket_promote",
-        json!({"previewSlug": "conf-merged", "toEnv": "staging", "promotedBy": "alice"}),
+        json!({"proposalSlug": "conf-merged", "toEnv": "staging", "promotedBy": "alice"}),
         &alice,
     );
     assert!(promote_conflict.is_err());
@@ -695,14 +684,14 @@ fn preview_combine_auto_rebase_and_verified_promotion_gate() {
     let blocked = signed_tool(
         &mut ws,
         "ket_promote",
-        json!({"previewSlug": "conf-a", "toEnv": "staging", "promotedBy": "alice"}),
+        json!({"proposalSlug": "conf-a", "toEnv": "staging", "promotedBy": "alice"}),
         &alice,
     )
     .unwrap();
     assert_eq!(blocked["ok"], false, "{blocked}");
     assert_eq!(blocked["status"], "verification_failed", "{blocked}");
     assert_eq!(ws.envs.environments["staging"].frontier_index, 2);
-    assert!(ws.envs.previews.contains_key("conf-a"));
+    assert!(ws.envs.proposals.contains_key("conf-a"));
 }
 
 #[test]

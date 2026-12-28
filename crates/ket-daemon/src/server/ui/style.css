@@ -189,9 +189,9 @@ body {
 .env-card .env-meta { font-size: 12px; color: var(--muted); margin-top: 4px; }
 .env-card .env-gate { margin-top: 6px; }
 
-.preview-list { display: flex; flex-direction: column; gap: 10px; }
+.proposal-list { display: flex; flex-direction: column; gap: 10px; }
 
-.preview-item {
+.proposal-item {
   display: flex;
   flex-wrap: wrap;
   justify-content: space-between;
@@ -202,9 +202,6 @@ body {
   border-radius: 8px;
   padding: 12px;
 }
-
-.preview-item a { color: var(--accent); text-decoration: none; }
-.preview-item a:hover { text-decoration: underline; }
 
 .event-log {
   list-style: none;

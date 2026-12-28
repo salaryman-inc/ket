@@ -331,7 +331,7 @@ fn persistence_simultaneous_stdio_daemons_refresh_without_a_log_advance() {
     for ((_, input, _), slug) in children.iter_mut().zip(["one", "two"]) {
         let nonce = ket_daemon::generate_action_nonce().unwrap();
         let sig = ket_daemon::sign_rpc_action(
-            "ket_preview_create",
+            "ket_proposal_create",
             &ws_id,
             &frontier,
             &human,
@@ -346,7 +346,7 @@ fn persistence_simultaneous_stdio_daemons_refresh_without_a_log_advance() {
             json!({
                 "method":"tools/call", "id":2,
                 "params":{
-                    "name":"ket_preview_create",
+                    "name":"ket_proposal_create",
                     "arguments":{
                         "slug":slug,
                         "author":human.actor_id,
@@ -369,7 +369,7 @@ fn persistence_simultaneous_stdio_daemons_refresh_without_a_log_advance() {
         assert_eq!(result["result"]["isError"], false, "{line}");
     }
     let ws = open(dir.path()).unwrap();
-    assert_eq!(ws.envs.previews.len(), 2);
+    assert_eq!(ws.envs.proposals.len(), 2);
     assert!(ws.log.entries.is_empty());
 }
 

@@ -1,6 +1,6 @@
 //! Exhaustive finite-state model checks using `stateright` for core `ket-core` state machines:
 //! - `FinalityController` (Theorem 11: Loop-2 finality safety)
-//! - `EnvironmentManager` (preview separation-of-duties, auto-rebase approval invalidation, excision)
+//! - `EnvironmentManager` (proposal separation-of-duties, auto-rebase approval invalidation, excision)
 //! - `KetRepo` (concurrent submission, superposition formation, partial advancement, and resolution)
 
 use ket_core::{
@@ -234,7 +234,7 @@ fn stateright_finality_controller_theorem_11() {
         .assert_properties();
 }
 
-/// Finite-state model checking `EnvironmentManager` multi-actor preview, promotion,
+/// Finite-state model checking `EnvironmentManager` multi-actor proposal, promotion,
 /// auto-rebase approval invalidation, and excision workflows.
 #[derive(Debug, Clone)]
 struct EnvironmentWorkflowModel {
@@ -248,7 +248,7 @@ struct EnvModelState {
     excised: BTreeSet<String>,
     stale_approval_detected: bool,
     unapproved_prod_bypass: bool,
-    dirty_preview_promoted: bool,
+    dirty_proposal_promoted: bool,
     depth: u8,
 }
 
@@ -256,11 +256,11 @@ impl EnvModelState {
     fn canonical_key(&self) -> Vec<u8> {
         serde_json::to_vec(&(
             &self.persisted.environments,
-            &self.persisted.previews,
+            &self.persisted.proposals,
             &self.excised,
             self.stale_approval_detected,
             self.unapproved_prod_bypass,
-            self.dirty_preview_promoted,
+            self.dirty_proposal_promoted,
             self.depth,
         ))
         .unwrap_or_default()
@@ -286,16 +286,16 @@ enum EnvAction {
     LandInDev(&'static str),
     LandInProdUncosigned(&'static str),
     LandInProdCosigned(&'static str),
-    CreatePreview {
+    CreateProposal {
         slug: &'static str,
         patch_id: &'static str,
         base_env: &'static str,
     },
-    ApprovePreview {
+    ApproveProposal {
         slug: &'static str,
         approver: &'static str,
     },
-    PromotePreviewToProd(&'static str),
+    PromoteProposalToProd(&'static str),
     PromoteDevToProd,
     ExcisePatch(&'static str),
 }
@@ -382,7 +382,7 @@ impl Model for EnvironmentWorkflowModel {
             excised: BTreeSet::new(),
             stale_approval_detected: false,
             unapproved_prod_bypass: false,
-            dirty_preview_promoted: false,
+            dirty_proposal_promoted: false,
             depth: 0,
         }]
     }
@@ -395,20 +395,20 @@ impl Model for EnvironmentWorkflowModel {
         actions.push(EnvAction::LandInProdUncosigned("p_alice"));
         actions.push(EnvAction::LandInProdCosigned("p_bob_n2"));
         actions.push(EnvAction::LandInProdCosigned("p_bob_conflict_n1"));
-        actions.push(EnvAction::CreatePreview {
-            slug: "pv1",
+        actions.push(EnvAction::CreateProposal {
+            slug: "prop1",
             patch_id: "p_alice",
             base_env: "prod",
         });
-        actions.push(EnvAction::ApprovePreview {
-            slug: "pv1",
+        actions.push(EnvAction::ApproveProposal {
+            slug: "prop1",
             approver: "alice",
         });
-        actions.push(EnvAction::ApprovePreview {
-            slug: "pv1",
+        actions.push(EnvAction::ApproveProposal {
+            slug: "prop1",
             approver: "carol",
         });
-        actions.push(EnvAction::PromotePreviewToProd("pv1"));
+        actions.push(EnvAction::PromoteProposalToProd("prop1"));
         actions.push(EnvAction::PromoteDevToProd);
         actions.push(EnvAction::ExcisePatch("p_alice"));
     }
@@ -419,7 +419,7 @@ impl Model for EnvironmentWorkflowModel {
         next.depth += 1;
 
         let prev_frontiers: BTreeMap<String, String> = mgr
-            .previews
+            .proposals
             .iter()
             .map(|(k, v)| (k.clone(), v.base_frontier.clone()))
             .collect();
@@ -455,7 +455,7 @@ impl Model for EnvironmentWorkflowModel {
                     return None;
                 }
             }
-            EnvAction::CreatePreview {
+            EnvAction::CreateProposal {
                 slug,
                 patch_id,
                 base_env,
@@ -464,29 +464,29 @@ impl Model for EnvironmentWorkflowModel {
                     return None;
                 }
                 if mgr
-                    .create_preview(slug, "alice", base_env, vec![patch_id.to_string()])
+                    .create_proposal(slug, "alice", base_env, vec![patch_id.to_string()])
                     .is_err()
                 {
                     return None;
                 }
             }
-            EnvAction::ApprovePreview { slug, approver } => {
-                if mgr.approve_preview(slug, approver).is_err() {
+            EnvAction::ApproveProposal { slug, approver } => {
+                if mgr.approve_proposal(slug, approver).is_err() {
                     return None;
                 }
             }
-            EnvAction::PromotePreviewToProd(slug) => {
+            EnvAction::PromoteProposalToProd(slug) => {
                 let was_dirty = mgr
-                    .previews
+                    .proposals
                     .get(slug)
-                    .is_some_and(|pv| !pv.clean || pv.conflict_count > 0);
+                    .is_some_and(|prop| !prop.clean || prop.conflict_count > 0);
                 let had_approval = mgr
-                    .previews
+                    .proposals
                     .get(slug)
-                    .is_some_and(|pv| pv.has_approval_for("prod"));
-                if mgr.promote_preview(slug, "prod", "carol").is_ok() {
+                    .is_some_and(|prop| prop.has_approval_for("prod"));
+                if mgr.promote_proposal(slug, "prod", "carol").is_ok() {
                     if was_dirty {
-                        next.dirty_preview_promoted = true;
+                        next.dirty_proposal_promoted = true;
                     }
                     if !had_approval {
                         next.unapproved_prod_bypass = true;
@@ -510,10 +510,10 @@ impl Model for EnvironmentWorkflowModel {
             }
         }
 
-        for (slug, pv) in &mgr.previews {
+        for (slug, prop) in &mgr.proposals {
             if let Some(old_frontier) = prev_frontiers.get(slug) {
-                if old_frontier != &pv.base_frontier
-                    && (!pv.approved_by.is_empty() || !pv.approvals.is_empty())
+                if old_frontier != &prop.base_frontier
+                    && (!prop.approved_by.is_empty() || !prop.approvals.is_empty())
                 {
                     next.stale_approval_detected = true;
                 }
@@ -529,33 +529,33 @@ impl Model for EnvironmentWorkflowModel {
             Property::<Self>::always("no unapproved prod bypass", |_, s| {
                 !s.unapproved_prod_bypass
             }),
-            Property::<Self>::always("dirty previews are never promoted", |_, s| {
-                !s.dirty_preview_promoted
+            Property::<Self>::always("dirty proposals are never promoted", |_, s| {
+                !s.dirty_proposal_promoted
             }),
-            Property::<Self>::always("rebasing a preview always clears stale approvals", |_, s| {
+            Property::<Self>::always("rebasing a proposal always clears stale approvals", |_, s| {
                 !s.stale_approval_detected
             }),
-            Property::<Self>::always("separation of duties on all preview approvals", |_, s| {
-                s.persisted.previews.values().all(|pv| {
-                    let authors = pv.all_authors();
-                    pv.approved_by.iter().all(|a| !authors.contains(a))
-                        && pv.approvals.iter().all(|r| !authors.contains(&r.approver_id))
+            Property::<Self>::always("separation of duties on all proposal approvals", |_, s| {
+                s.persisted.proposals.values().all(|prop| {
+                    let authors = prop.all_authors();
+                    prop.approved_by.iter().all(|a| !authors.contains(a))
+                        && prop.approvals.iter().all(|r| !authors.contains(&r.approver_id))
                 })
             }),
-            Property::<Self>::always("preview clean flag matches zero conflict count", |_, s| {
+            Property::<Self>::always("proposal clean flag matches zero conflict count", |_, s| {
                 s.persisted
-                    .previews
+                    .proposals
                     .values()
-                    .all(|pv| pv.clean == (pv.conflict_count == 0))
+                    .all(|prop| prop.clean == (prop.conflict_count == 0))
             }),
-            Property::<Self>::always("excised patches never remain in envs or previews", |_, s| {
+            Property::<Self>::always("excised patches never remain in envs or proposals", |_, s| {
                 let env_clean = s.persisted.environments.values().all(|env| {
                     env.patch_ids.iter().all(|pid| !s.excised.contains(pid))
                 });
-                let pv_clean = s.persisted.previews.values().all(|pv| {
-                    pv.patch_ids.iter().all(|pid| !s.excised.contains(pid))
+                let prop_clean = s.persisted.proposals.values().all(|prop| {
+                    prop.patch_ids.iter().all(|pid| !s.excised.contains(pid))
                 });
-                env_clean && pv_clean
+                env_clean && prop_clean
             }),
             Property::<Self>::always("all environments remain cleanly materializable", |m, s| {
                 let mgr = m.hydrate(s);
@@ -563,7 +563,7 @@ impl Model for EnvironmentWorkflowModel {
                     .values()
                     .all(|env| mgr.materialize_graph(&env.patch_ids).is_ok())
             }),
-            Property::<Self>::sometimes("can create, approve, and promote preview to prod", |_, s| {
+            Property::<Self>::sometimes("can create, approve, and promote proposal to prod", |_, s| {
                 s.persisted
                     .environments
                     .get("prod")
@@ -571,9 +571,9 @@ impl Model for EnvironmentWorkflowModel {
             }),
             Property::<Self>::sometimes("auto-rebase invalidates approval when prod moves", |_, s| {
                 s.persisted
-                    .previews
-                    .get("pv1")
-                    .is_some_and(|pv| pv.rebase_count > 0 && pv.approved_by.is_empty())
+                    .proposals
+                    .get("prop1")
+                    .is_some_and(|prop| prop.rebase_count > 0 && prop.approved_by.is_empty())
             }),
         ]
     }

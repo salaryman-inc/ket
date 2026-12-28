@@ -3,7 +3,7 @@
 
 use crate::storage::{
     validate_identifier, validate_object_key, BatchDeleteError, OrgRecord, RepoGcState,
-    RepoRetentionQuotaOverride, RetentionQuotaPolicy, ServerGcMarkEntry, ServerRetiredPreview,
+    RepoRetentionQuotaOverride, RetentionQuotaPolicy, ServerGcMarkEntry, ServerRetiredProposal,
     ServerUploadLease, StorageError,
 };
 use crate::tenant::{TenantCaller, TenantError, TenantManager};
@@ -633,15 +633,15 @@ impl TenantManager {
         Ok(())
     }
 
-    /// Retire an active preview in `<org>/<repo>`, moving its patches/objects into
-    /// `gc_state.retired_previews` so they are preserved during `retired_preview_retention_secs`
-    /// and later reclaimed under `expired_previews`.
-    pub fn retire_preview(
+    /// Retire an active proposal in `<org>/<repo>`, moving its patches/objects into
+    /// `gc_state.retired_proposals` so they are preserved during `retired_proposal_retention_secs`
+    /// and later reclaimed under `expired_proposals`.
+    pub fn retire_proposal(
         &self,
         caller: &TenantCaller,
         slug: &str,
         now_unix: Option<u64>,
-    ) -> Result<ServerRetiredPreview, TenantError> {
+    ) -> Result<ServerRetiredProposal, TenantError> {
         let ns = format!("{}/{}", caller.org, caller.repo);
         let repo_lock = self.repo_lock_handle(&ns);
         let _repo_guard = repo_lock
@@ -652,25 +652,25 @@ impl TenantManager {
             .get_repo(&caller.org, &caller.repo)?
             .ok_or_else(|| TenantError::NotFound(format!("repo '{ns}' not found")))?;
         let expected_version = repo.version;
-        let preview = repo
+        let proposal = repo
             .env_state
-            .previews
+            .proposals
             .remove(slug)
-            .ok_or_else(|| TenantError::NotFound(format!("preview '{slug}' not found")))?;
+            .ok_or_else(|| TenantError::NotFound(format!("proposal '{slug}' not found")))?;
         let mut keys = BTreeSet::new();
-        for pid in &preview.patch_ids {
+        for pid in &proposal.patch_ids {
             if let Some(patch) = repo.env_state.patch_catalog.get(pid) {
                 collect_patch_keys(self.objects.as_ref(), &ns, patch, &mut keys);
             }
         }
-        let retired = ServerRetiredPreview {
+        let retired = ServerRetiredProposal {
             slug: slug.to_string(),
             retired_at_unix: now_unix.unwrap_or_else(unix_now),
-            patch_ids: preview.patch_ids,
+            patch_ids: proposal.patch_ids,
             keys,
         };
-        repo.gc_state.retired_previews.retain(|r| r.slug != slug);
-        repo.gc_state.retired_previews.push(retired.clone());
+        repo.gc_state.retired_proposals.retain(|r| r.slug != slug);
+        repo.gc_state.retired_proposals.push(retired.clone());
         self.metadata
             .compare_and_swap_repo(expected_version, repo)
             .map_err(map_storage_error)?;
@@ -857,7 +857,7 @@ impl TenantManager {
 
         let mut live_keys: BTreeSet<String> = BTreeSet::new();
         let mut abandoned_keys: BTreeSet<String> = BTreeSet::new();
-        let mut expired_preview_keys: BTreeSet<String> = BTreeSet::new();
+        let mut expired_proposal_keys: BTreeSet<String> = BTreeSet::new();
         let mut excised_keys: BTreeSet<String> = BTreeSet::new();
 
         live_keys.insert("keyring.json".to_string());
@@ -908,8 +908,8 @@ impl TenantManager {
             }
         }
 
-        for preview in repo.env_state.previews.values() {
-            for pid in &preview.patch_ids {
+        for proposal in repo.env_state.proposals.values() {
+            for pid in &proposal.patch_ids {
                 if let Some(patch) = repo.env_state.patch_catalog.get(pid) {
                     collect_patch_keys(self.objects.as_ref(), &ns, patch, &mut live_keys);
                 }
@@ -925,12 +925,12 @@ impl TenantManager {
             }
         }
 
-        let mut surviving_retired_previews = Vec::new();
-        for rp in &repo.gc_state.retired_previews {
+        let mut surviving_retired_proposals = Vec::new();
+        for rp in &repo.gc_state.retired_proposals {
             let expired = now_unix.saturating_sub(rp.retired_at_unix)
-                >= effective.retired_preview_retention_secs;
+                >= effective.retired_proposal_retention_secs;
             let target = if expired {
-                &mut expired_preview_keys
+                &mut expired_proposal_keys
             } else {
                 &mut live_keys
             };
@@ -943,7 +943,7 @@ impl TenantManager {
                 collect_key_with_closure(self.objects.as_ref(), &ns, k, target);
             }
             if !expired {
-                surviving_retired_previews.push(rp.clone());
+                surviving_retired_proposals.push(rp.clone());
             }
         }
 
@@ -1021,8 +1021,8 @@ impl TenantManager {
             unreachable_keys.insert(key.clone());
             let computed_category = if excised_keys.contains(key) {
                 GcCategory::ExcisedPatches
-            } else if expired_preview_keys.contains(key) {
-                GcCategory::ExpiredPreviews
+            } else if expired_proposal_keys.contains(key) {
+                GcCategory::ExpiredProposals
             } else if abandoned_keys.contains(key) {
                 GcCategory::AbandonedUploads
             } else {
@@ -1084,7 +1084,7 @@ impl TenantManager {
                     self.prune_expired_auto_upload_leases(&ns, now_unix);
             }
             repo.gc_state.marks = marks.clone();
-            repo.gc_state.retired_previews = surviving_retired_previews;
+            repo.gc_state.retired_proposals = surviving_retired_proposals;
 
             let updated_gc_state: RepoGcState = repo.gc_state.clone();
             repo.gc_state = updated_gc_state;

@@ -81,19 +81,6 @@
       .replace(/'/g, "&#39;");
   }
 
-  function sanitizeHttpUrl(raw) {
-    if (typeof raw !== "string") return null;
-    const trimmed = raw.trim();
-    if (!trimmed || /[\u0000-\u001F\u007F\s]/.test(trimmed)) return null;
-    try {
-      const parsed = new URL(trimmed);
-      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
-      return parsed.href;
-    } catch (_) {
-      return null;
-    }
-  }
-
   function activateTab(tabName) {
     document.querySelectorAll(".tab").forEach((btn) => {
       const active = btn.dataset.tab === tabName;
@@ -271,7 +258,7 @@
     dagBadge.className = "pill " + (integ.ok ? "pill-ok" : "pill-danger");
 
     renderEnvironments();
-    renderPreviews();
+    renderProposals();
     renderSuperpositions();
     renderAuditDag();
     renderNarrative();
@@ -302,41 +289,37 @@
       .join("");
   }
 
-  function renderPreviews() {
-    const previews = (state.envs && state.envs.previews) || [];
-    const el = $("previews-list");
-    if (!previews.length) {
-      el.innerHTML = '<p class="hint">No active preview lenses. Create one with <code>ket preview create</code>.</p>';
+  function renderProposals() {
+    const proposals = (state.envs && state.envs.proposals) || [];
+    const el = $("proposals-list");
+    if (!proposals.length) {
+      el.innerHTML = '<p class="hint">No active proposals. Create one with <code>ket proposal create</code>.</p>';
       return;
     }
-    el.innerHTML = previews
+    el.innerHTML = proposals
       .map((p) => {
-        const status = String(p.deployStatus || "pending").toLowerCase();
-        const pillCls = status === "ready" ? "pill-ok" : status === "failed" ? "pill-danger" : "pill-warn";
-        const safeUrl = sanitizeHttpUrl(p.previewUrl);
-        const urlHtml = safeUrl
-          ? '<a href="' + escapeHtml(safeUrl) + '" target="_blank" rel="noopener noreferrer">' + escapeHtml(safeUrl) + "</a>"
-          : p.previewUrl
-            ? '<span class="hint">Blocked invalid deployment URL</span>'
-            : '<span class="hint">No deployment URL yet</span>';
+        const cleanPill = p.clean
+          ? '<span class="pill pill-ok">clean</span>'
+          : '<span class="pill pill-danger">' + escapeHtml(p.conflictCount || 0) + ' conflict(s)</span>';
         const approved = (p.approvals || []).length
           ? "Approved by: " + escapeHtml(p.approvals.map((a) => a.approverId + " (" + a.targetEnv + ")").join(", "))
           : (p.approvedBy || []).length
             ? "Approved by: " + escapeHtml(p.approvedBy.join(", "))
             : "Awaiting independent approval";
-        const pvAuthors = (p.authors && p.authors.length ? p.authors : [p.author]).join(", ");
+        const propAuthors = (p.authors && p.authors.length ? p.authors : [p.author]).join(", ");
+        const targetEnv = p.baseEnv || "prod";
         return (
-          '<div class="preview-item">' +
+          '<div class="proposal-item">' +
           "<div>" +
-          '<div><strong class="mono">preview:' + escapeHtml(p.slug) + "</strong> " +
-          '<span class="pill ' + pillCls + '">' + escapeHtml(status) + "</span> " +
-          '<span class="pill pill-muted">base ' + escapeHtml(p.baseFrontier || p.baseEnv) + "</span> " +
+          '<div><strong class="mono">proposal:' + escapeHtml(p.slug) + "</strong> " +
+          cleanPill + " " +
+          '<span class="pill pill-muted">base ' + escapeHtml(p.baseFrontier || targetEnv) + "</span> " +
           '<span class="pill pill-muted">rebases: ' + escapeHtml(p.rebaseCount || 0) + "</span></div>" +
-          '<div class="hint">Author: <code>' + escapeHtml(pvAuthors) + "</code> &bull; " + approved + " &bull; " + urlHtml + "</div>" +
+          '<div class="hint">Author: <code>' + escapeHtml(propAuthors) + "</code> &bull; " + approved + "</div>" +
           "</div>" +
           '<div class="btn-row">' +
-          '<button class="btn btn-sm btn-primary" data-approve-slug="' + escapeHtml(p.slug) + '" type="button">Approve</button>' +
-          '<button class="btn btn-sm btn-success" data-promote-slug="' + escapeHtml(p.slug) + '" type="button">Promote to prod</button>' +
+          '<button class="btn btn-sm btn-primary" data-approve-slug="' + escapeHtml(p.slug) + '" data-target-env="' + escapeHtml(targetEnv) + '" type="button">Approve</button>' +
+          '<button class="btn btn-sm btn-success" data-promote-slug="' + escapeHtml(p.slug) + '" data-target-env="' + escapeHtml(targetEnv) + '" type="button">Promote to ' + escapeHtml(targetEnv) + "</button>" +
           "</div>" +
           "</div>"
         );
@@ -346,15 +329,16 @@
     el.querySelectorAll("[data-approve-slug]").forEach((btn) => {
       btn.addEventListener("click", () => {
         $("apr-slug").value = btn.getAttribute("data-approve-slug");
-        $("apr-kind").value = "preview_approve";
+        $("apr-kind").value = "proposal_approve";
+        $("apr-env").value = btn.getAttribute("data-target-env") || "prod";
         activateTab("approvals");
       });
     });
     el.querySelectorAll("[data-promote-slug]").forEach((btn) => {
       btn.addEventListener("click", () => {
         $("apr-slug").value = btn.getAttribute("data-promote-slug");
-        $("apr-kind").value = "promote_preview";
-        $("apr-env").value = "prod";
+        $("apr-kind").value = "promote_proposal";
+        $("apr-env").value = btn.getAttribute("data-target-env") || "prod";
         activateTab("approvals");
       });
     });
@@ -552,7 +536,7 @@
           '<td class="mono">' + escapeHtml(a.actorId) + "</td>" +
           "<td>" + escapeHtml(a.role) + "</td>" +
           "<td>" + status + "</td>" +
-          "<td>" + yn(cap.canApprovePreviews) + "</td>" +
+          "<td>" + yn(cap.canApproveProposals) + "</td>" +
           "<td>" + yn(cap.canApproveEffects) + "</td>" +
           '<td class="mono">' + escapeHtml((cap.canApproveEnvs || []).join(", ") || "-") + "</td>" +
           "<td>" + yn(cap.canExciseActors) + "</td>" +
@@ -754,7 +738,7 @@
       try {
         const kind = $("apr-kind").value;
         const payload =
-          kind === "preview_approve"
+          kind === "proposal_approve"
             ? {
                 kind,
                 slug: $("apr-slug").value.trim(),
@@ -799,7 +783,7 @@
         const nonce = lastPreparedApr && lastPreparedApr.kind === kind ? lastPreparedApr.nonce : undefined;
         const timestamp = lastPreparedApr && lastPreparedApr.kind === kind ? lastPreparedApr.timestamp : undefined;
         const payload =
-          kind === "preview_approve"
+          kind === "proposal_approve"
             ? {
                 kind,
                 slug: $("apr-slug").value.trim(),

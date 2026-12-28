@@ -331,25 +331,25 @@ pub(super) fn tool_definitions(profile: McpProfile) -> Vec<Value> {
         }),
         json!({
             "name": "ket_envs",
-            "description": "List dev/staging/prod environments and active preview Lenses",
+            "description": "List configured environments and active proposals",
             "inputSchema": {
                 "type": "object",
                 "properties": {}
             }
         }),
         json!({
-            "name": "ket_preview_create",
-            "description": "Create an auto-rebasing Preview Lens",
+            "name": "ket_proposal_create",
+            "description": "Create an auto-rebasing Proposal",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "slug": { "type": "string", "description": "Unique URL-safe slug for the new Preview Lens" },
+                    "slug": { "type": "string", "description": "Unique URL-safe slug for the new Proposal" },
                     "actorId": { "type": "string", "description": "Creator actor ID (also accepts author)" },
-                    "baseEnv": { "type": "string", "description": "Base environment name (defaults to prod)" },
+                    "baseEnv": { "type": "string", "description": "Base environment name (defaults to configured environments.defaultProposalBase)" },
                     "patchIds": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Patch IDs to include in the preview"
+                        "description": "Patch IDs to include in the proposal"
                     },
                     "cert": cert_prop("Optional short-lived ML-DSA-87 actor certificate"),
                     "prepareOnly": { "type": "boolean", "description": "Return canonical RPC action payload for client-side ML-DSA-87 signing" },
@@ -361,16 +361,16 @@ pub(super) fn tool_definitions(profile: McpProfile) -> Vec<Value> {
             }
         }),
         json!({
-            "name": "ket_preview_combine",
-            "description": "Algebraically combine multiple previews onto a shared base environment",
+            "name": "ket_proposal_combine",
+            "description": "Algebraically combine multiple proposals onto a shared base environment",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "slug": { "type": "string", "description": "Unique slug for the combined Preview Lens" },
+                    "slug": { "type": "string", "description": "Unique slug for the combined Proposal" },
                     "sourceSlugs": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Existing preview slugs to combine"
+                        "description": "Existing proposal slugs to combine"
                     },
                     "actorId": { "type": "string", "description": "Creator actor ID (also accepts author)" },
                     "baseEnv": { "type": "string", "description": "Optional shared base environment name" },
@@ -384,18 +384,18 @@ pub(super) fn tool_definitions(profile: McpProfile) -> Vec<Value> {
             }
         }),
         json!({
-            "name": "ket_preview_approve",
-            "description": "Record authorized approval on a Preview Lens",
+            "name": "ket_proposal_approve",
+            "description": "Record authorized approval on a Proposal",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "slug": { "type": "string", "description": "Preview Lens slug to approve" },
+                    "slug": { "type": "string", "description": "Proposal slug to approve" },
                     "approverId": { "type": "string", "description": "Independent approver actor ID" },
-                    "targetEnv": { "type": "string", "description": "Target environment name (defaults to the preview baseEnv)" },
+                    "targetEnv": { "type": "string", "description": "Target environment name (defaults to the proposal baseEnv)" },
                     "approverCert": cert_prop("Optional short-lived ML-DSA-87 certificate for the approver"),
                     "cert": cert_prop("Optional short-lived ML-DSA-87 certificate for the approver"),
-                    "prepareOnly": { "type": "boolean", "description": "Return canonical preview approval payload for client-side signing" },
-                    "approverSignature": { "type": "string", "description": "ML-DSA-87 signature over the canonical preview approval payload" },
+                    "prepareOnly": { "type": "boolean", "description": "Return canonical proposal approval payload for client-side signing" },
+                    "approverSignature": { "type": "string", "description": "ML-DSA-87 signature over the canonical proposal approval payload" },
                     "nonce": { "type": "string", "description": "Single-use replay-protection nonce from prepareOnly" },
                     "timestamp": { "type": "integer", "description": "Unix timestamp in seconds bound to the signature" }
                 },
@@ -403,38 +403,14 @@ pub(super) fn tool_definitions(profile: McpProfile) -> Vec<Value> {
             }
         }),
         json!({
-            "name": "ket_preview_set_deployment",
-            "description": "Callback to record live preview URL & deployment status (Issue #9)",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "slug": { "type": "string", "description": "Preview Lens slug" },
-                    "actorId": { "type": "string", "description": "Authorized CI or operator actor ID (also accepts requesterId)" },
-                    "status": {
-                        "type": "string",
-                        "enum": ["pending", "building", "ready", "failed"],
-                        "description": "Preview deployment status (defaults to ready)"
-                    },
-                    "previewUrl": { "type": "string", "description": "Optional live preview URL" },
-                    "message": { "type": "string", "description": "Optional deployment status message" },
-                    "cert": cert_prop("Optional short-lived ML-DSA-87 actor certificate"),
-                    "prepareOnly": { "type": "boolean", "description": "Return canonical RPC action payload for client-side ML-DSA-87 signing" },
-                    "signature": { "type": "string", "description": "ML-DSA-87 signature over the canonical RPC action payload" },
-                    "nonce": { "type": "string", "description": "Single-use replay-protection nonce from prepareOnly" },
-                    "timestamp": { "type": "integer", "description": "Unix timestamp in seconds bound to the signature" }
-                },
-                "required": ["slug", "actorId"]
-            }
-        }),
-        json!({
             "name": "ket_promote",
-            "description": "Promote an environment or approved preview to staging/prod",
+            "description": "Promote an environment or approved proposal to a target environment",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "toEnv": { "type": "string", "description": "Target environment name (defaults to prod)" },
-                    "fromEnv": { "type": "string", "description": "Source environment name when promoting directly (defaults to dev)" },
-                    "previewSlug": { "type": "string", "description": "Preview Lens slug to promote instead of fromEnv" },
+                    "toEnv": { "type": "string", "description": "Target environment name (defaults to proposal baseEnv or defaultProposalBase)" },
+                    "fromEnv": { "type": "string", "description": "Source environment name when promoting directly" },
+                    "proposalSlug": { "type": "string", "description": "Proposal slug to promote instead of fromEnv" },
                     "promotedBy": { "type": "string", "description": "Promoting principal actor ID (provide promotedBy or actorId)" },
                     "actorId": { "type": "string", "description": "Alias for promotedBy" },
                     "cert": cert_prop("Optional short-lived ML-DSA-87 actor certificate"),

@@ -1083,7 +1083,7 @@ fn policy_from_sync_cert(cert: &ShortLivedCert, local_enrolled: Option<&Capabili
             allow_protected_witness_edits: scope.allow_protected_witness_edits,
             can_approve_effects: scope.can_approve_effects,
             can_approve_protected_witnesses: scope.can_approve_protected_witnesses,
-            can_approve_previews: scope.can_approve_previews,
+            can_approve_proposals: scope.can_approve_proposals,
             can_approve_envs: scope.can_approve_envs.clone(),
             can_issue_certs: scope.can_issue_certs,
             can_land_lens: scope.can_land_lens,

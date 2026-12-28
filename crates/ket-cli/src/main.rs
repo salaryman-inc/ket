@@ -578,9 +578,9 @@ fn run(cli: Cli) -> Result<(), String> {
             let secret = webhook_secret.or_else(|| std::env::var("KET_WEBHOOK_SECRET").ok());
             if let Some(u) = webhook_url {
                 if let Some(ref s) = secret {
-                    ws.add_deploy_webhook_with_secret(u, s);
+                    ws.add_proposal_webhook_with_secret(u, s);
                 } else {
-                    ws.add_deploy_webhook(u);
+                    ws.add_proposal_webhook(u);
                 }
             }
             let shared = Arc::new(Mutex::new(ws));
@@ -593,10 +593,9 @@ fn run(cli: Cli) -> Result<(), String> {
                 shared,
                 port,
                 std::env::var("KET_DAEMON_TOKEN").ok(),
-                secret,
             )?;
             println!(
-                "ket Rust daemon listening at {} (MCP /mcp, POST /rpc, GET /, GET /api/snapshot, POST /api/preview/deployment, GET /events)",
+                "ket Rust daemon listening at {} (MCP /mcp, POST /rpc, GET /, GET /api/snapshot, GET /events)",
                 daemon.addr
             );
             stopped.recv().map_err(|e| e.to_string())?;

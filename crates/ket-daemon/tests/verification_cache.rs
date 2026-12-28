@@ -1,5 +1,5 @@
 //! Integration tests for Issue #98: content-addressed verification cache across
-//! `ket_check`, `ket_land`, preview auto-rebase, promotion gates, per-case red-to-green,
+//! `ket_check`, `ket_land`, proposal auto-rebase, promotion gates, per-case red-to-green,
 //! determinism tier / `EffectNet` exclusions, LRU bounds, corruption/deletion resilience,
 //! and `ket fsck` / native sync isolation.
 
@@ -144,7 +144,7 @@ fn attach_counting_verifier(ws: &mut KetWorkspaceServer) -> Arc<AtomicUsize> {
 }
 
 #[test]
-fn repeated_check_land_preview_rebase_and_promote_hit_cache_for_pass_and_fail() {
+fn repeated_check_land_proposal_rebase_and_promote_hit_cache_for_pass_and_fail() {
     let dir = make_py_repo();
     let mut ws = KetWorkspaceServer::new(dir.path(), None, McpProfile::Full).unwrap();
     let key_a = ActorKeyPair::generate("agent-a").unwrap();
@@ -234,7 +234,7 @@ fn repeated_check_land_preview_rebase_and_promote_hit_cache_for_pass_and_fail() 
 
     let pv_tax = signed_call(
         &mut ws,
-        "ket_preview_create",
+        "ket_proposal_create",
         json!({
             "slug": "pv-tax",
             "author": "agent-a",
@@ -260,7 +260,7 @@ fn repeated_check_land_preview_rebase_and_promote_hit_cache_for_pass_and_fail() 
 
     let pv_ship = signed_call(
         &mut ws,
-        "ket_preview_create",
+        "ket_proposal_create",
         json!({
             "slug": "pv-ship",
             "author": "agent-b",
@@ -274,7 +274,7 @@ fn repeated_check_land_preview_rebase_and_promote_hit_cache_for_pass_and_fail() 
         &mut ws,
         "ket_promote",
         json!({
-            "previewSlug": "pv-ship",
+            "proposalSlug": "pv-ship",
             "toEnv": "staging",
             "promotedBy": "operator",
         }),
@@ -282,17 +282,17 @@ fn repeated_check_land_preview_rebase_and_promote_hit_cache_for_pass_and_fail() 
     );
     assert_eq!(ship_promote["ok"], true, "{ship_promote}");
     assert_eq!(
-        ws.envs.previews["pv-tax"].rebase_count, 1,
+        ws.envs.proposals["pv-tax"].rebase_count, 1,
         "pv-tax must have auto-rebased onto staging@F1"
     );
 
     let calls_before_rebase_verify = calls.load(Ordering::SeqCst);
-    let rebased_ver = ws.verify_preview("pv-tax").unwrap();
+    let rebased_ver = ws.verify_proposal("pv-tax").unwrap();
     assert!(rebased_ver.ok, "{rebased_ver:?}");
     assert_eq!(
         calls.load(Ordering::SeqCst),
         calls_before_rebase_verify,
-        "verify_preview after unrelated auto-rebase must hit dirty-cone positive cache"
+        "verify_proposal after unrelated auto-rebase must hit dirty-cone positive cache"
     );
     assert_eq!(rebased_ver.timings.cache_hits, 1);
 
@@ -300,7 +300,7 @@ fn repeated_check_land_preview_rebase_and_promote_hit_cache_for_pass_and_fail() 
         &mut ws,
         "ket_promote",
         json!({
-            "previewSlug": "pv-tax",
+            "proposalSlug": "pv-tax",
             "toEnv": "staging",
             "promotedBy": "operator",
         }),
@@ -310,7 +310,7 @@ fn repeated_check_land_preview_rebase_and_promote_hit_cache_for_pass_and_fail() 
     assert_eq!(
         calls.load(Ordering::SeqCst),
         calls_before_rebase_verify,
-        "ket_promote of rebased preview must hit positive cache"
+        "ket_promote of rebased proposal must hit positive cache"
     );
     assert_eq!(promote_tax["verification"]["timings"]["cacheHits"], 1);
 
@@ -372,7 +372,7 @@ fn repeated_check_land_preview_rebase_and_promote_hit_cache_for_pass_and_fail() 
 
     let pv_bad = signed_call(
         &mut ws,
-        "ket_preview_create",
+        "ket_proposal_create",
         json!({
             "slug": "pv-bad",
             "author": "agent-a",
@@ -397,7 +397,7 @@ fn repeated_check_land_preview_rebase_and_promote_hit_cache_for_pass_and_fail() 
     let extra_ship_id = extra_ship_land["patchId"].as_str().unwrap().to_owned();
     let pv_ship2 = signed_call(
         &mut ws,
-        "ket_preview_create",
+        "ket_proposal_create",
         json!({
             "slug": "pv-ship2",
             "author": "agent-b",
@@ -411,30 +411,30 @@ fn repeated_check_land_preview_rebase_and_promote_hit_cache_for_pass_and_fail() 
         &mut ws,
         "ket_promote",
         json!({
-            "previewSlug": "pv-ship2",
+            "proposalSlug": "pv-ship2",
             "toEnv": "staging",
             "promotedBy": "operator",
         }),
         &key_op,
     );
     assert_eq!(extra_ship_promote["ok"], true, "{extra_ship_promote}");
-    assert_eq!(ws.envs.previews["pv-bad"].rebase_count, 1);
+    assert_eq!(ws.envs.proposals["pv-bad"].rebase_count, 1);
 
     let calls_before_bad_rebase = calls.load(Ordering::SeqCst);
-    let bad_preview_ver = ws.verify_preview("pv-bad").unwrap();
-    assert!(!bad_preview_ver.ok);
+    let bad_proposal_ver = ws.verify_proposal("pv-bad").unwrap();
+    assert!(!bad_proposal_ver.ok);
     assert_eq!(
         calls.load(Ordering::SeqCst),
         calls_before_bad_rebase,
-        "failing rebased preview must hit negative dirty-cone cache"
+        "failing rebased proposal must hit negative dirty-cone cache"
     );
-    assert_eq!(bad_preview_ver.timings.cache_hits, 1);
+    assert_eq!(bad_proposal_ver.timings.cache_hits, 1);
 
     let bad_promote = signed_call(
         &mut ws,
         "ket_promote",
         json!({
-            "previewSlug": "pv-bad",
+            "proposalSlug": "pv-bad",
             "toEnv": "staging",
             "promotedBy": "operator",
         }),
@@ -445,7 +445,7 @@ fn repeated_check_land_preview_rebase_and_promote_hit_cache_for_pass_and_fail() 
     assert_eq!(
         calls.load(Ordering::SeqCst),
         calls_before_bad_rebase,
-        "blocked promotion of failing preview must hit negative cache"
+        "blocked promotion of failing proposal must hit negative cache"
     );
     assert_eq!(bad_promote["verification"]["timings"]["cacheHits"], 1);
 

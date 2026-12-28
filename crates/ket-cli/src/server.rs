@@ -108,7 +108,7 @@ enum OrgAction {
         #[arg(long)]
         gc_grace_secs: Option<u64>,
         #[arg(long)]
-        retired_preview_retention_secs: Option<u64>,
+        retired_proposal_retention_secs: Option<u64>,
         #[arg(long)]
         retained_audit_entries: Option<usize>,
     },
@@ -144,7 +144,7 @@ enum RepoAction {
         #[arg(long)]
         gc_grace_secs: Option<u64>,
         #[arg(long)]
-        retired_preview_retention_secs: Option<u64>,
+        retired_proposal_retention_secs: Option<u64>,
         #[arg(long)]
         retained_audit_entries: Option<usize>,
     },
@@ -386,13 +386,13 @@ pub(super) fn run(cmd: ServerCommand) -> Result<(), String> {
                 max_storage_bytes,
                 abandoned_upload_ttl_secs,
                 gc_grace_secs,
-                retired_preview_retention_secs,
+                retired_proposal_retention_secs,
                 retained_audit_entries,
             } => {
                 let has_updates = max_storage_bytes.is_some()
                     || abandoned_upload_ttl_secs.is_some()
                     || gc_grace_secs.is_some()
-                    || retired_preview_retention_secs.is_some()
+                    || retired_proposal_retention_secs.is_some()
                     || retained_audit_entries.is_some();
                 if has_updates {
                     let mut current = client.get(&format!("/v1/orgs/{org_id}/retention"), true)?;
@@ -405,8 +405,8 @@ pub(super) fn run(cmd: ServerCommand) -> Result<(), String> {
                     if let Some(v) = gc_grace_secs {
                         current["gcGraceSecs"] = json!(v);
                     }
-                    if let Some(v) = retired_preview_retention_secs {
-                        current["retiredPreviewRetentionSecs"] = json!(v);
+                    if let Some(v) = retired_proposal_retention_secs {
+                        current["retiredProposalRetentionSecs"] = json!(v);
                     }
                     if let Some(v) = retained_audit_entries {
                         current["retainedAuditEntries"] = json!(v);
@@ -450,20 +450,20 @@ pub(super) fn run(cmd: ServerCommand) -> Result<(), String> {
                 max_storage_bytes,
                 abandoned_upload_ttl_secs,
                 gc_grace_secs,
-                retired_preview_retention_secs,
+                retired_proposal_retention_secs,
                 retained_audit_entries,
             } => {
                 let has_updates = max_storage_bytes.is_some()
                     || abandoned_upload_ttl_secs.is_some()
                     || gc_grace_secs.is_some()
-                    || retired_preview_retention_secs.is_some()
+                    || retired_proposal_retention_secs.is_some()
                     || retained_audit_entries.is_some();
                 if has_updates {
                     let body = json!({
                         "maxStorageBytes": max_storage_bytes,
                         "abandonedUploadTtlSecs": abandoned_upload_ttl_secs,
                         "gcGraceSecs": gc_grace_secs,
-                        "retiredPreviewRetentionSecs": retired_preview_retention_secs,
+                        "retiredProposalRetentionSecs": retired_proposal_retention_secs,
                         "retainedAuditEntries": retained_audit_entries,
                     });
                     client.put_json(&format!("/v1/repos/{org}/{repo}/retention"), &body)?

@@ -2,7 +2,7 @@
 //!
 //! Exposes OIDC/SSO CA endpoints, org/repo policy management, authenticated
 //! `ket push`/`ket pull` sync, multi-tenant MCP Streamable HTTP, isolated per-repo
-//! live SSE, shared preview environments, SLSA v1.0 provenance export, and
+//! live SSE, shared proposals, SLSA v1.0 provenance export, and
 //! Prometheus/JSON metrics.
 
 use crate::gc::{AcquireUploadLeaseRequest, ServerGcRequest, ServerShredScopeRequest};
@@ -15,8 +15,8 @@ use crate::storage::{
     RepoRetentionQuotaOverride, RetentionQuotaPolicy, StorageError,
 };
 use crate::tenant::{
-    ApprovePreviewRequest, AttachReleaseRequest, CertPopAuth, CreatePreviewRequest,
-    IssuedTenantToken, TenantCaller, TenantError, TenantManager, UpdatePreviewDeploymentRequest,
+    ApproveProposalRequest, AttachReleaseRequest, CertPopAuth, CreateProposalRequest,
+    IssuedTenantToken, TenantCaller, TenantError, TenantManager,
     DEFAULT_TENANT_TOKEN_TTL_SECS,
 };
 use axum::body::{Body, Bytes};
@@ -1961,7 +1961,7 @@ async fn repo_mcp_delete(
     }
 }
 
-async fn list_previews(
+async fn list_proposals(
     State(state): State<AppState>,
     method: Method,
     uri: Uri,
@@ -1983,8 +1983,8 @@ async fn list_previews(
             Ok(c) => c,
             Err(err) => return error_response(&err),
         };
-        match state_clone.manager.list_previews(&caller) {
-            Ok(previews) => (StatusCode::OK, Json(previews)).into_response(),
+        match state_clone.manager.list_proposals(&caller) {
+            Ok(proposals) => (StatusCode::OK, Json(proposals)).into_response(),
             Err(err) => error_response(&err),
         }
     })
@@ -1995,7 +1995,7 @@ async fn list_previews(
     }
 }
 
-async fn create_preview(
+async fn create_proposal(
     State(state): State<AppState>,
     method: Method,
     uri: Uri,
@@ -2018,12 +2018,12 @@ async fn create_preview(
             Ok(c) => c,
             Err(err) => return error_response(&err),
         };
-        let req: CreatePreviewRequest = match parse_json_body(&body) {
+        let req: CreateProposalRequest = match parse_json_body(&body) {
             Ok(r) => r,
             Err(err) => return error_response(&err),
         };
-        match state_clone.manager.create_preview(&caller, req) {
-            Ok(pv) => (StatusCode::CREATED, Json(pv)).into_response(),
+        match state_clone.manager.create_proposal(&caller, req) {
+            Ok(prop) => (StatusCode::CREATED, Json(prop)).into_response(),
             Err(err) => error_response(&err),
         }
     })
@@ -2034,7 +2034,7 @@ async fn create_preview(
     }
 }
 
-async fn approve_preview(
+async fn approve_proposal(
     State(state): State<AppState>,
     method: Method,
     uri: Uri,
@@ -2057,54 +2057,12 @@ async fn approve_preview(
             Ok(c) => c,
             Err(err) => return error_response(&err),
         };
-        let req: ApprovePreviewRequest = match parse_json_body(&body) {
+        let req: ApproveProposalRequest = match parse_json_body(&body) {
             Ok(r) => r,
             Err(err) => return error_response(&err),
         };
-        match state_clone.manager.approve_preview(&caller, &slug, &req) {
-            Ok(pv) => (StatusCode::OK, Json(pv)).into_response(),
-            Err(err) => error_response(&err),
-        }
-    })
-    .await
-    {
-        Ok(resp) => resp,
-        Err(err) => error_response(&err),
-    }
-}
-
-async fn update_preview_deployment(
-    State(state): State<AppState>,
-    method: Method,
-    uri: Uri,
-    headers: HeaderMap,
-    Path((org, repo, slug)): Path<(String, String, String)>,
-    body: Bytes,
-) -> Response {
-    let state_clone = state.clone();
-    match run_blocking(&state, move || {
-        let caller = match authenticate_repo(
-            &state_clone,
-            &org,
-            &repo,
-            &method,
-            &uri,
-            &headers,
-            &body,
-            true,
-        ) {
-            Ok(c) => c,
-            Err(err) => return error_response(&err),
-        };
-        let req: UpdatePreviewDeploymentRequest = match parse_json_body(&body) {
-            Ok(r) => r,
-            Err(err) => return error_response(&err),
-        };
-        match state_clone
-            .manager
-            .set_preview_deployment(&caller, &slug, req)
-        {
-            Ok(pv) => (StatusCode::OK, Json(pv)).into_response(),
+        match state_clone.manager.approve_proposal(&caller, &slug, &req) {
+            Ok(prop) => (StatusCode::OK, Json(prop)).into_response(),
             Err(err) => error_response(&err),
         }
     })
@@ -2418,7 +2376,7 @@ async fn sync_release_lease(
     }
 }
 
-async fn retire_preview(
+async fn retire_proposal(
     State(state): State<AppState>,
     method: Method,
     uri: Uri,
@@ -2440,7 +2398,7 @@ async fn retire_preview(
             Ok(c) => c,
             Err(err) => return error_response(&err),
         };
-        match state_clone.manager.retire_preview(&caller, &slug, None) {
+        match state_clone.manager.retire_proposal(&caller, &slug, None) {
             Ok(retired) => (StatusCode::OK, Json(retired)).into_response(),
             Err(err) => error_response(&err),
         }
@@ -2543,20 +2501,16 @@ fn build_router(state: AppState) -> Router {
         )
         .route("/v1/repos/{org}/{repo}/events", get(repo_events))
         .route(
-            "/v1/repos/{org}/{repo}/previews",
-            get(list_previews).post(create_preview),
+            "/v1/repos/{org}/{repo}/proposals",
+            get(list_proposals).post(create_proposal),
         )
         .route(
-            "/v1/repos/{org}/{repo}/previews/{slug}",
-            delete(retire_preview),
+            "/v1/repos/{org}/{repo}/proposals/{slug}",
+            delete(retire_proposal),
         )
         .route(
-            "/v1/repos/{org}/{repo}/previews/{slug}/approve",
-            post(approve_preview),
-        )
-        .route(
-            "/v1/repos/{org}/{repo}/previews/{slug}/deployment",
-            post(update_preview_deployment),
+            "/v1/repos/{org}/{repo}/proposals/{slug}/approve",
+            post(approve_proposal),
         )
         .route("/v1/repos/{org}/{repo}/releases", post(attach_release))
         .route("/v1/repos/{org}/{repo}/provenance", get(export_provenance))

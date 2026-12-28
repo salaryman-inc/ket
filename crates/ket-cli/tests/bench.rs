@@ -163,7 +163,7 @@ fn two_track_comparison() {
             50
         );
         assert_eq!(
-            metrics(&report, "Preview drift", system, 10)["refreshes"],
+            metrics(&report, "Proposal drift", system, 10)["refreshes"],
             200
         );
     }

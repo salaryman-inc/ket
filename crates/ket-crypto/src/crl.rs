@@ -240,7 +240,7 @@ fn policy_from_cert(cert: &ShortLivedCert) -> CapabilityPolicy {
         policy.allow_protected_witness_edits = scope.allow_protected_witness_edits;
         policy.can_approve_effects = scope.can_approve_effects;
         policy.can_approve_protected_witnesses = scope.can_approve_protected_witnesses;
-        policy.can_approve_previews = scope.can_approve_previews;
+        policy.can_approve_proposals = scope.can_approve_proposals;
         policy.can_approve_envs.clone_from(&scope.can_approve_envs);
         policy.can_issue_certs = scope.can_issue_certs;
         policy.can_land_lens = scope.can_land_lens;

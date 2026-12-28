@@ -339,7 +339,7 @@ async fn ui_prepare_resolve(State(state): State<Shared>, Json(mut body): Json<Va
     }
 }
 
-fn prepare_preview_approve(
+fn prepare_proposal_approve(
     ws: &mut KetWorkspaceServer,
     body: &Value,
 ) -> Result<(StatusCode, Value), String> {
@@ -355,10 +355,10 @@ fn prepare_preview_approve(
             json!({"ok": false, "status": "security_rejected", "reason": "approverId is required"}),
         ));
     };
-    if !ws.envs.previews.contains_key(slug) {
+    if !ws.envs.proposals.contains_key(slug) {
         return Ok((
             StatusCode::NOT_FOUND,
-            json!({"ok": false, "reason": format!("Unknown preview: {slug}")}),
+            json!({"ok": false, "reason": format!("Unknown proposal: {slug}")}),
         ));
     }
     let mut tool_args = json!({
@@ -372,7 +372,7 @@ fn prepare_preview_approve(
     if !body["approverCert"].is_null() {
         tool_args["approverCert"] = body["approverCert"].clone();
     }
-    let mut prepared = ws.call_tool_locked("ket_preview_approve", &tool_args)?;
+    let mut prepared = ws.call_tool_locked("ket_proposal_approve", &tool_args)?;
     if prepared["ok"] != true {
         return Ok((StatusCode::FORBIDDEN, prepared));
     }
@@ -380,7 +380,7 @@ fn prepare_preview_approve(
         .as_str()
         .unwrap_or_default()
         .to_string();
-    prepared["kind"] = json!("preview_approve");
+    prepared["kind"] = json!("proposal_approve");
     prepared["slug"] = json!(slug);
     prepared["approverId"] = json!(approver);
     prepared["targetEnv"] = prepared["target"]["targetEnv"].clone();
@@ -390,7 +390,7 @@ fn prepare_preview_approve(
     Ok((StatusCode::OK, prepared))
 }
 
-fn prepare_promote_preview(
+fn prepare_promote_proposal(
     ws: &mut KetWorkspaceServer,
     body: &Value,
 ) -> Result<(StatusCode, Value), String> {
@@ -400,21 +400,22 @@ fn prepare_promote_preview(
             json!({"ok": false, "reason": "slug is required"}),
         ));
     };
-    let to_env = non_empty_str(body, "toEnv").unwrap_or("prod");
     let Some(actor_id) = non_empty_str(body, "actorId") else {
         return Ok((
             StatusCode::FORBIDDEN,
             json!({"ok": false, "status": "security_rejected", "reason": "actorId is required"}),
         ));
     };
-    if !ws.envs.previews.contains_key(slug) {
+    let Some(prop) = ws.envs.proposals.get(slug) else {
         return Ok((
             StatusCode::NOT_FOUND,
-            json!({"ok": false, "reason": format!("Unknown preview: {slug}")}),
+            json!({"ok": false, "reason": format!("Unknown proposal: {slug}")}),
         ));
-    }
+    };
+    let to_env =
+        non_empty_str(body, "toEnv").map_or_else(|| prop.base_env.clone(), String::from);
     let mut tool_args = json!({
-        "previewSlug": slug,
+        "proposalSlug": slug,
         "toEnv": to_env,
         "promotedBy": actor_id,
         "prepareOnly": true,
@@ -430,7 +431,7 @@ fn prepare_promote_preview(
         .as_str()
         .unwrap_or_default()
         .to_string();
-    prepared["kind"] = json!("promote_preview");
+    prepared["kind"] = json!("promote_proposal");
     prepared["slug"] = json!(slug);
     prepared["toEnv"] = json!(to_env);
     prepared["actorId"] = json!(actor_id);
@@ -481,18 +482,18 @@ fn prepare_excise_actor(
 
 async fn ui_prepare_approve(State(state): State<Shared>, Json(mut body): Json<Value>) -> Response {
     let kind = non_empty_str(&body, "kind")
-        .unwrap_or("preview_approve")
+        .unwrap_or("proposal_approve")
         .to_string();
     match kind.as_str() {
-        "preview_approve" => match state
-            .query(move |ws| prepare_preview_approve(ws, &body))
+        "proposal_approve" => match state
+            .query(move |ws| prepare_proposal_approve(ws, &body))
             .await
         {
             Ok((status, val)) => (status, Json(val)).into_response(),
             Err(err) => bad_request(err),
         },
-        "promote_preview" => match state
-            .query(move |ws| prepare_promote_preview(ws, &body))
+        "promote_proposal" => match state
+            .query(move |ws| prepare_promote_proposal(ws, &body))
             .await
         {
             Ok((status, val)) => (status, Json(val)).into_response(),
@@ -591,7 +592,7 @@ fn submit_resolve_superposition(
     }
 }
 
-fn submit_preview_approve(
+fn submit_proposal_approve(
     ws: &mut KetWorkspaceServer,
     body: &Value,
 ) -> Result<(StatusCode, Value), String> {
@@ -617,10 +618,10 @@ fn submit_preview_approve(
             }),
         ));
     };
-    if !ws.envs.previews.contains_key(slug) {
+    if !ws.envs.proposals.contains_key(slug) {
         return Ok((
             StatusCode::NOT_FOUND,
-            json!({"ok": false, "reason": format!("Unknown preview: {slug}")}),
+            json!({"ok": false, "reason": format!("Unknown proposal: {slug}")}),
         ));
     }
     let mut tool_args = json!({
@@ -636,7 +637,7 @@ fn submit_preview_approve(
     if !body["approverCert"].is_null() {
         tool_args["approverCert"] = body["approverCert"].clone();
     }
-    let result = ws.call_tool("ket_preview_approve", &tool_args)?;
+    let result = ws.call_tool("ket_proposal_approve", &tool_args)?;
     if result["ok"] == true {
         Ok((StatusCode::OK, result))
     } else {
@@ -644,14 +645,13 @@ fn submit_preview_approve(
     }
 }
 
-fn submit_promote_preview(ws: &mut KetWorkspaceServer, body: &Value) -> (StatusCode, Value) {
+fn submit_promote_proposal(ws: &mut KetWorkspaceServer, body: &Value) -> (StatusCode, Value) {
     let Some(slug) = non_empty_str(body, "slug") else {
         return (
             StatusCode::BAD_REQUEST,
             json!({"ok": false, "reason": "slug is required"}),
         );
     };
-    let to_env = non_empty_str(body, "toEnv").unwrap_or("prod");
     let Some(actor_id) = non_empty_str(body, "actorId") else {
         return (
             StatusCode::FORBIDDEN,
@@ -668,14 +668,16 @@ fn submit_promote_preview(ws: &mut KetWorkspaceServer, body: &Value) -> (StatusC
             }),
         );
     };
-    if !ws.envs.previews.contains_key(slug) {
+    let Some(prop) = ws.envs.proposals.get(slug) else {
         return (
             StatusCode::NOT_FOUND,
-            json!({"ok": false, "reason": format!("Unknown preview: {slug}")}),
+            json!({"ok": false, "reason": format!("Unknown proposal: {slug}")}),
         );
-    }
+    };
+    let to_env =
+        non_empty_str(body, "toEnv").map_or_else(|| prop.base_env.clone(), String::from);
     let mut tool_args = json!({
-        "previewSlug": slug,
+        "proposalSlug": slug,
         "toEnv": to_env,
         "promotedBy": actor_id,
         "signature": sig,
@@ -814,8 +816,8 @@ async fn ui_submit_signed(State(state): State<Shared>, Json(body): Json<Value>) 
     let outcome = state
         .write(move |ws| match kind.as_str() {
             "resolve_superposition" => submit_resolve_superposition(ws, body),
-            "preview_approve" => submit_preview_approve(ws, &body),
-            "promote_preview" => Ok(submit_promote_preview(ws, &body)),
+            "proposal_approve" => submit_proposal_approve(ws, &body),
+            "promote_proposal" => Ok(submit_promote_proposal(ws, &body)),
             "land_cosigned" => submit_land_cosigned(ws, body),
             "excise_actor" => submit_excise_actor(ws, &body),
             other => Ok((
@@ -827,7 +829,7 @@ async fn ui_submit_signed(State(state): State<Shared>, Json(body): Json<Value>) 
     match outcome {
         Ok((status, val)) => (status, Json(val)).into_response(),
         Err(err) => {
-            if err.contains("Unknown preview") || err.contains("No active superposition") {
+            if err.contains("Unknown proposal") || err.contains("No active superposition") {
                 not_found(err)
             } else {
                 bad_request(err)

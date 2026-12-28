@@ -827,7 +827,7 @@ fn durable_transactional_webhook_outbox_never_fires_pre_commit_and_retries_until
         &agent.public_key_b64,
         CapabilityPolicy::default(),
     );
-    ws.add_deploy_webhook_with_secret(format!("http://{hook_addr}/hook"), "outbox-secret-136");
+    ws.add_proposal_webhook_with_secret(format!("http://{hook_addr}/hook"), "outbox-secret-136");
     ws.persist_all().unwrap();
 
     let mut prep_q = json!({
@@ -849,9 +849,9 @@ fn durable_transactional_webhook_outbox_never_fires_pre_commit_and_retries_until
     let pid = queued["patchId"].as_str().unwrap().to_string();
 
     let failed_pv = ws.call_tool(
-        "ket_preview_create",
+        "ket_proposal_create",
         &json!({
-            "slug": "bad-preview",
+            "slug": "bad-proposal",
             "author": "agent-wh",
             "baseEnv": "nonexistent-env",
             "patchIds": [&pid]
@@ -863,15 +863,15 @@ fn durable_transactional_webhook_outbox_never_fires_pre_commit_and_retries_until
 
     let created = signed_rpc_call(
         &mut ws,
-        "ket_preview_create",
+        "ket_proposal_create",
         &agent,
         &json!({
-            "slug": "good-preview",
+            "slug": "good-proposal",
             "baseEnv": "prod",
             "patchIds": [&pid]
         }),
         json!({
-            "slug": "good-preview",
+            "slug": "good-proposal",
             "author": "agent-wh",
             "baseEnv": "prod",
             "patchIds": [pid]
@@ -918,7 +918,7 @@ fn durable_transactional_webhook_outbox_never_fires_pre_commit_and_retries_until
         outbox_max_attempts: 3,
         outbox_base_backoff_secs: 0,
     });
-    reopened.add_deploy_webhook_with_secret(format!("http://{hook_addr}/hook"), "outbox-secret-136");
+    reopened.add_proposal_webhook_with_secret(format!("http://{hook_addr}/hook"), "outbox-secret-136");
     let second_flush = reopened.flush_webhook_outbox_force().unwrap();
     assert_eq!(second_flush.attempted, 1);
     assert_eq!(second_flush.delivered, 1);
@@ -960,7 +960,7 @@ fn durable_transactional_webhook_outbox_never_fires_pre_commit_and_retries_until
     let closed_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let closed_port = closed_listener.local_addr().unwrap().port();
     drop(closed_listener);
-    dl_ws.add_deploy_webhook(format!("http://127.0.0.1:{closed_port}/dead"));
+    dl_ws.add_proposal_webhook(format!("http://127.0.0.1:{closed_port}/dead"));
     dl_ws.persist_all().unwrap();
 
     let mut q2 = json!({
@@ -982,15 +982,15 @@ fn durable_transactional_webhook_outbox_never_fires_pre_commit_and_retries_until
 
     let dl_created = signed_rpc_call(
         &mut dl_ws,
-        "ket_preview_create",
+        "ket_proposal_create",
         &agent,
         &json!({
-            "slug": "dead-letter-preview",
+            "slug": "dead-letter-proposal",
             "baseEnv": "prod",
             "patchIds": [&q2_pid]
         }),
         json!({
-            "slug": "dead-letter-preview",
+            "slug": "dead-letter-proposal",
             "author": "agent-wh",
             "baseEnv": "prod",
             "patchIds": [q2_pid]

@@ -809,11 +809,11 @@ fn metrics_jsonl_webhook_outbox_and_diagnostics_redact_secrets_and_opaque_scopes
         }
     });
 
-    ws.add_deploy_webhook(format!("http://{addr}/hook"));
-    let sensitive_slug = format!("pv-{secret_plain}-secretVaultFn-{opaque_id}");
-    let create_pv = signed_action_call(
+    ws.add_proposal_webhook(format!("http://{addr}/hook"));
+    let sensitive_slug = format!("prop-{secret_plain}-{secret_url}-secretVaultFn-{opaque_id}");
+    let create_prop = signed_action_call(
         &mut ws,
-        "ket_preview_create",
+        "ket_proposal_create",
         json!({
             "actorId": "alice",
             "slug": sensitive_slug,
@@ -822,23 +822,10 @@ fn metrics_jsonl_webhook_outbox_and_diagnostics_redact_secrets_and_opaque_scopes
         }),
         &alice_kp,
     );
-    assert_eq!(create_pv["ok"], true, "{create_pv}");
-    let deploy_pv = signed_action_call(
-        &mut ws,
-        "ket_preview_set_deployment",
-        json!({
-            "actorId": "alice",
-            "slug": sensitive_slug,
-            "status": "ready",
-            "previewUrl": format!("https://preview.example.com/stealth/vault.ts?token={secret_url}&sym=secretVaultFn"),
-            "detail": "ready"
-        }),
-        &alice_kp,
-    );
-    assert_eq!(deploy_pv["ok"], true, "{deploy_pv}");
+    assert_eq!(create_prop["ok"], true, "{create_prop}");
     ws.land_ops_patch_with_signer(
         "alice",
-        "Trigger preview rebase webhook",
+        "Trigger proposal rebase webhook",
         ws.repo.frontier_id(),
         vec![],
         vec![GraphOp::MutateBody {

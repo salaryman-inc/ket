@@ -120,7 +120,7 @@ On Windows, use forward slashes or escaped backslashes in paths (e.g. `C:/Users/
 
 ## 5. Multi-Agent Scoping & Delegated Autonomy
 
-Ket has **zero hardcoded human-only gates**. Any workflow—sub-delegating worker certificates, co-signing network/DB effects, approving previews, or promoting to `prod`—can be delegated to dedicated principals while enforcing **separation of duties (`approver != author`)**:
+Ket has **zero hardcoded human-only gates**. Any workflow—sub-delegating worker certificates, co-signing network/DB effects, approving proposals, or promoting to `prod`—can be delegated to dedicated principals while enforcing **separation of duties (`approver != author`)**:
 
 ```sh
 # 1. Grant an orchestrator agent narrow certificate-issuance authority over pricing & checkout

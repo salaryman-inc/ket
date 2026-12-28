@@ -8,7 +8,7 @@ Key files contain plaintext secrets. Ket restricts them to mode `0600` on Unix a
 
 The repository config holds public keys, issuer trust, revocation records and policy. Protect write access to the store. Operators with that access can change trust. Native sync transfers public audit keys and history. It leaves local policy and private keys in place.
 
-CLI land, resolve, revert, approvals, Git import and push use the local signing key. Set `KET_SIGNING_KEY` to an explicit key file for any active enrolled principal (human, agent, or CI) holding the required capabilities (`canLandLens`, `canSyncRemote`, `canApprovePreviews`, etc.). New checkouts record an opaque `keyId` bucket identifier in `.ket/config.json` so moving a checkout preserves access to its enrolled key. For older checkouts moved to a new path, run `ket actor reconnect-key` (or `ket actor reconnect-key --key <path>`) to verify and bind the enrolled key without overwriting secrets.
+CLI land, resolve, revert, approvals, Git import and push use the local signing key. Set `KET_SIGNING_KEY` to an explicit key file for any active enrolled principal (human, agent, or CI) holding the required capabilities (`canLandLens`, `canSyncRemote`, `canApproveProposals`, etc.). New checkouts record an opaque `keyId` bucket identifier in `.ket/config.json` so moving a checkout preserves access to its enrolled key. For older checkouts moved to a new path, run `ket actor reconnect-key` (or `ket actor reconnect-key --key <path>`) to verify and bind the enrolled key without overwriting secrets.
 
 If `ket init` finds an existing key in the default bucket (from an interrupted `ket init` or a previously moved checkout at the same path), it refuses to overwrite or silently reuse it:
 - Recover an interrupted init with the existing key: `ket init --recover-key <path> --actor <actor>`
@@ -31,7 +31,7 @@ The roles are `human`, `agent` and `ci`. Authorization is governed by **explicit
 - Newly enrolled `agent` and `ci` principals start with all nodes in scope, local lens landing enabled, and effect/approval/delegation gates closed until granted via `ket policy set` or a scoped certificate.
 - Newly enrolled `human` principals start with operator approval/delegation capabilities enabled and effect gates closed on their own patches.
 - The initial operator created by `ket init` starts with full bootstrap capabilities and can delegate narrow permissions to any human, agent, or CI principal.
-- Any independent active principal holding the matching capability (`canApproveEffects`, `canApproveProtectedWitnesses`, `canApprovePreviews`, `canApproveEnvs`) can co-sign patches or approve previews—whether it is a human or a dedicated reviewer, security, QA, or release agent. Self-cosigning and self-approval are always rejected.
+- Any independent active principal holding the matching capability (`canApproveEffects`, `canApproveProtectedWitnesses`, `canApproveProposals`, `canApproveEnvs`) can co-sign patches or approve proposals—whether it is a human or a dedicated reviewer, security, QA, or release agent. Self-cosigning and self-approval are always rejected.
 
 ## Issue a scoped certificate and sub-delegate
 
@@ -47,7 +47,7 @@ ket cert verify bot.cert
 
 Issuing a certificate registers the issuer's public key as a trusted CA and pins the subject's public key. The signed JSON uses `ShortLivedCert` with a signed `scope` for module, environment, effect, approval, and delegation limits. Existing unscoped certificates retain their original signature encoding. Inspection only decodes the claims. Verification checks issuer trust, signature, time window, revocation, pinned identity, and any ancestor certificate chain.
 
-TTL is measured in seconds and defaults to 3600, with a maximum of 86400. Node and module lists default to `*`. The default environment is `dev`. Use comma-separated exact IDs or module names. Scope flags include `--allow-network-effects`, `--allow-db-effects`, `--require-approval`, `--allow-protected-witness-edits`, `--can-approve-effects`, `--can-approve-protected-witnesses`, `--can-approve-previews`, `--can-approve-envs`, `--can-issue-certs`, `--can-land-lens`, `--can-sync-remote`, and `--can-excise-actors`. A certificate cannot widen the repository policy or its issuer's authority.
+TTL is measured in seconds and defaults to 3600, with a maximum of 86400. Node and module lists default to `*`. The default environment is `dev`. Use comma-separated exact IDs or module names. Scope flags include `--allow-network-effects`, `--allow-db-effects`, `--require-approval`, `--allow-protected-witness-edits`, `--can-approve-effects`, `--can-approve-protected-witnesses`, `--can-approve-proposals`, `--can-approve-envs`, `--can-issue-certs`, `--can-land-lens`, `--can-sync-remote`, and `--can-excise-actors`. A certificate cannot widen the repository policy or its issuer's authority.
 
 ### Attenuated agent sub-delegation
 
@@ -68,7 +68,7 @@ Send the certificate with both steps of [client signing](README.md#signing-an-ed
 ```sh
 ket policy show
 ket policy set bot --allow-network-effects false --allow-db-effects false --require-approval true
-ket policy set reviewer-bot --can-approve-effects true --can-approve-previews true --can-approve-envs staging,prod
+ket policy set reviewer-bot --can-approve-effects true --can-approve-proposals true --can-approve-envs staging,prod
 ket policy show reviewer-bot
 ket env set-approval prod true
 ket actor revoke bot
@@ -78,7 +78,7 @@ Only the supplied gates change. `--allowed-nodes` accepts comma-separated IDs or
 
 Environment approval gates default to `requireApproval: true` on `prod` and `false` on `dev`/`staging`, and can be adjusted per environment with `ket env set-approval <env> <true|false>`.
 
-Revocation disables the actor ID, removes its active policy, invalidates issuer trust, cascade-revokes any delegated certificates it issued, withdraws its pending work, and removes its preview approvals. The public audit key remains available for historical signatures. Enroll a new ID for a replacement key. Use `ket excise` separately if you need to remove compromised changes from the Frontier.
+Revocation disables the actor ID, removes its active policy, invalidates issuer trust, cascade-revokes any delegated certificates it issued, withdraws its pending work, and removes its proposal approvals. The public audit key remains available for historical signatures. Enroll a new ID for a replacement key. Use `ket excise` separately if you need to remove compromised changes from the Frontier.
 
 ## Stateful release signing
 

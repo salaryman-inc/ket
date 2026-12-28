@@ -8,11 +8,11 @@ pub mod workspace;
 
 pub use gc::{
     acquire_upload_lease, list_upload_leases, pin_provenance_bundle_for_gc,
-    pin_release_attestation_for_gc, record_retired_preview, record_scope_ciphertext_refs,
+    pin_release_attestation_for_gc, record_retired_proposal, record_scope_ciphertext_refs,
     release_upload_lease, run_local_gc, write_upload_lease, GcCategory, GcCategoryBreakdown,
-    GcCategorySummary, GcOptions, GcReport, RetiredPreviewRecord, ScopeCiphertextIndex,
+    GcCategorySummary, GcOptions, GcReport, RetiredProposalRecord, ScopeCiphertextIndex,
     ScopeCiphertextRefs, UploadLease, UploadLeaseGuard, DEFAULT_GC_GRACE_SECS,
-    DEFAULT_RETIRED_PREVIEW_RETENTION_SECS, DEFAULT_UPLOAD_LEASE_TTL_SECS,
+    DEFAULT_RETIRED_PROPOSAL_RETENTION_SECS, DEFAULT_UPLOAD_LEASE_TTL_SECS,
 };
 pub use ket_crypto::persistence::write_atomic;
 pub use object_store::{
@@ -24,15 +24,15 @@ pub use server::{serve_stdio, KetHttpDaemon};
 pub use workspace::{canonical_client_edit_payload, canonical_human_cosign_payload};
 pub use git::{GitExportOptions, GIT_BLOB_MANIFEST_FILE};
 pub use workspace::{
-    canonical_preview_approval_payload, canonical_read_payload, canonical_rpc_action_payload,
+    canonical_proposal_approval_payload, canonical_read_payload, canonical_rpc_action_payload,
     compute_webhook_signature, deliver_webhook_json, export_frontier_to_git,
     export_frontier_to_git_with_options, flush_webhook_outbox, flush_webhook_outbox_redacted,
     generate_action_nonce, human_lens_status, hydrate_lens_asset, hydrate_lens_cone,
     init_ket_workspace, init_ket_workspace_in, init_ket_workspace_with_mode, land_human_lens,
     load_pinned_release_trust_roots, open_agent_lens, open_human_lens, open_human_lens_with_mode,
     open_lens_for_actor, sign_read_args, sign_rpc_action, sync_human_lens,
-    sync_human_lens_with_mode, verify_webhook_signature, DecryptedGraphView, FileMetadataStamp,
-    GrantScopeReport, HttpPreviewWebhookHook, InitKeyMode, KetWorkspaceServer,
+    sync_human_lens_with_mode, verify_webhook_signature, DecryptedGraphView, EnvironmentsConfig,
+    FileMetadataStamp, GrantScopeReport, HttpProposalWebhookHook, InitKeyMode, KetWorkspaceServer,
     LensMaterializationMode, LocalLensManifest, McpProfile, PersistedKetConfig, PreservedBase,
     QuarantinedPatch,
     ReadOnlyWorkspaceSnapshot, RevokeScopeReport, ScopeAuditEntry, SecretAuditReport,
@@ -94,14 +94,7 @@ mod tests {
     fn http_post(daemon: &KetHttpDaemon, path: &str, body: &str) -> String {
         let host_port = daemon.addr.strip_prefix("http://").unwrap();
         let mut s = TcpStream::connect(host_port).unwrap();
-        let auth = if path == "/rpc" {
-            format!("Authorization: Bearer {}", daemon.token())
-        } else {
-            use hmac::{Hmac, Mac};
-            let mut mac = Hmac::<sha2::Sha256>::new_from_slice(b"hook-key").unwrap();
-            mac.update(body.as_bytes());
-            format!("X-Hub-Signature-256: sha256={}", hex::encode(mac.finalize().into_bytes()))
-        };
+        let auth = format!("Authorization: Bearer {}", daemon.token());
         let req = format!(
             "POST {path} HTTP/1.1\r\nHost: {host_port}\r\n{auth}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
@@ -134,7 +127,7 @@ mod tests {
             args["nonce"] = prep["nonce"].clone();
             args["timestamp"] = prep["timestamp"].clone();
             match tool {
-                "ket_preview_approve" => args["approverSignature"] = json!(sig),
+                "ket_proposal_approve" => args["approverSignature"] = json!(sig),
                 "ket_excise_actor" => args["requesterSignature"] = json!(sig),
                 _ => args["signature"] = json!(sig),
             }
@@ -183,7 +176,7 @@ mod tests {
             args["nonce"] = prep["nonce"].clone();
             args["timestamp"] = prep["timestamp"].clone();
             match tool {
-                "ket_preview_approve" => args["approverSignature"] = json!(sig),
+                "ket_proposal_approve" => args["approverSignature"] = json!(sig),
                 "ket_excise_actor" => args["requesterSignature"] = json!(sig),
                 _ => args["signature"] = json!(sig),
             }
@@ -479,7 +472,7 @@ mod tests {
     }
 
     #[test]
-    fn http_daemon_and_vendor_neutral_preview_deploy_webhook_issue_9() {
+    fn http_daemon_and_vendor_neutral_proposal_lifecycle_webhook() {
         let sample_src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../sample-app/src");
         let store_tmp = tempfile::tempdir().unwrap();
 
@@ -538,11 +531,10 @@ mod tests {
             &agent_http.public_key_b64,
             CapabilityPolicy::default(),
         );
-        ws.add_deploy_webhook(format!("http://{hook_addr}/hook"));
+        ws.add_proposal_webhook(format!("http://{hook_addr}/hook"));
 
         let shared = Arc::new(Mutex::new(ws));
-        let mut daemon =
-            KetHttpDaemon::start_with_auth(shared, 0, None, Some("hook-key".into())).unwrap();
+        let mut daemon = KetHttpDaemon::start_with_auth(shared, 0, None).unwrap();
 
         let edit_payload = signed_http_rpc(
             &daemon,
@@ -551,7 +543,7 @@ mod tests {
             json!({
                 "actorId": "agent-http",
                 "module": "pricing",
-                "intent": "Preview promo helper",
+                "intent": "Proposal promo helper",
                 "solveMode": "queue",
                 "code": "export function promoDeal(c: MoneyCents): MoneyCents { return Math.floor(c * 0.8); }"
             }),
@@ -559,10 +551,10 @@ mod tests {
         );
         let pid = edit_payload["patchId"].as_str().unwrap().to_string();
 
-        let pv_payload = signed_http_rpc(
+        let prop_payload = signed_http_rpc(
             &daemon,
             2,
-            "ket_preview_create",
+            "ket_proposal_create",
             json!({
                 "slug": "promo-deal",
                 "author": "agent-http",
@@ -571,40 +563,114 @@ mod tests {
             }),
             &agent_http,
         );
-        assert_eq!(pv_payload["ok"], true, "{pv_payload}");
+        assert_eq!(prop_payload["ok"], true, "{prop_payload}");
 
         let _ = hook_thread.join();
         let hooks = received.lock().unwrap();
-        assert_eq!(hooks.len(), 1, "Expected PreviewDeployWebhook to fire on preview create");
+        assert_eq!(hooks.len(), 1, "Expected ProposalWebhook to fire on proposal create");
         assert_eq!(hooks[0]["kind"], "created");
         assert_eq!(hooks[0]["slug"], "promo-deal");
 
-        let now_unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        let cb_resp: Value = serde_json::from_str(&http_post(
-            &daemon,
-            "/api/preview/deployment",
-            &json!({
-                "slug": "promo-deal",
-                "deliveryId": "deliv-issue9-1",
-                "timestamp": now_unix,
-                "deploymentId": "dep-promo-1",
-                "previewUrl": "https://promo-deal.preview.kethub.dev",
-                "status": "ready",
-                "message": "Built in 4.2s"
-            })
-            .to_string(),
-        ))
-        .unwrap();
-        assert_eq!(cb_resp["ok"], true);
-        assert_eq!(
-            cb_resp["preview"]["previewUrl"],
-            "https://promo-deal.preview.kethub.dev"
-        );
-
         daemon.stop();
+    }
+
+    #[test]
+    fn default_proposal_base_reads_environments_config_and_emits_lifecycle_events() {
+        let src = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        fs::write(
+            src.path().join("m.ts"),
+            "export function a() { return 1; }\nexport function b() { return 2; }\n",
+        )
+        .unwrap();
+        let key_home = tempfile::tempdir().unwrap();
+        let (_, _, reviewer) =
+            init_ket_workspace_in(store.path(), "reviewer", Some(key_home.path())).unwrap();
+        let mut ws = KetWorkspaceServer::new_with_key_home(
+            src.path(),
+            Some(store.path().to_path_buf()),
+            McpProfile::Full,
+            Some(key_home.path().to_path_buf()),
+        )
+        .unwrap();
+        attach_oxc_fallback_if_no_tsc(&mut ws);
+        ws.environments_config = Some(EnvironmentsConfig {
+            default_proposal_base: Some("staging".to_string()),
+        });
+        ws.set_env_require_approval("staging", true).unwrap();
+        let bot = ActorKeyPair::generate("bot").unwrap();
+        ws.register_public_key_agent("bot", &bot.public_key_b64, CapabilityPolicy::default());
+        ws.persist_all().unwrap();
+
+        let mut ws = KetWorkspaceServer::new_with_key_home(
+            src.path(),
+            Some(store.path().to_path_buf()),
+            McpProfile::Full,
+            Some(key_home.path().to_path_buf()),
+        )
+        .unwrap();
+        attach_oxc_fallback_if_no_tsc(&mut ws);
+        assert_eq!(ws.default_proposal_base(), "staging");
+
+        let edit_a = signed_call(
+            &mut ws,
+            "ket_land",
+            json!({
+                "actorId": "bot",
+                "symbol": "a",
+                "code": "export function a() { return 10; }"
+            }),
+            &bot,
+        );
+        assert_eq!(edit_a["ok"], true, "{edit_a}");
+        let pid_a = edit_a["patchId"].as_str().unwrap().to_string();
+
+        let created = signed_call(
+            &mut ws,
+            "ket_proposal_create",
+            json!({
+                "slug": "default-base-prop",
+                "actorId": "bot",
+                "patchIds": [pid_a]
+            }),
+            &bot,
+        );
+        assert_eq!(created["ok"], true, "{created}");
+        assert_eq!(created["proposal"]["baseEnv"], "staging");
+
+        let approved = signed_call(
+            &mut ws,
+            "ket_proposal_approve",
+            json!({
+                "slug": "default-base-prop",
+                "approverId": "reviewer"
+            }),
+            &reviewer,
+        );
+        assert_eq!(approved["ok"], true, "{approved}");
+
+        let promoted = signed_call(
+            &mut ws,
+            "ket_promote",
+            json!({
+                "proposalSlug": "default-base-prop",
+                "toEnv": "staging",
+                "promotedBy": "reviewer"
+            }),
+            &reviewer,
+        );
+        assert_eq!(promoted["ok"], true, "{promoted}");
+
+        let kinds: Vec<&str> = ws
+            .envs
+            .emitted_events
+            .iter()
+            .map(|e| e.kind.as_event_name())
+            .collect();
+        assert_eq!(
+            kinds,
+            vec!["proposal.created", "proposal.approved", "proposal.promoted"]
+        );
     }
 
     #[test]
@@ -815,7 +881,7 @@ mod tests {
     }
 
     #[test]
-    fn previews_promotions_and_withdrawal_survive_immediate_restart() {
+    fn proposals_promotions_and_withdrawal_survive_immediate_restart() {
         let src = tempfile::tempdir().unwrap();
         let store = tempfile::tempdir().unwrap();
         fs::write(
@@ -859,18 +925,13 @@ mod tests {
         drop(ws);
         for (name, args, signer_key) in [
             (
-                "ket_preview_create",
+                "ket_proposal_create",
                 json!({"slug":"feature", "author":"bot", "patchIds":[edit["patchId"]]}),
                 &bot,
             ),
             (
-                "ket_preview_approve",
+                "ket_proposal_approve",
                 json!({"slug":"feature", "approverId":"reviewer"}),
-                &human,
-            ),
-            (
-                "ket_preview_set_deployment",
-                json!({"slug":"feature", "actorId":"reviewer", "previewUrl":"https://example.invalid", "status":"ready"}),
                 &human,
             ),
             (
@@ -880,11 +941,11 @@ mod tests {
             ),
             (
                 "ket_promote",
-                json!({"previewSlug":"feature","toEnv":"prod","promotedBy":"reviewer"}),
+                json!({"proposalSlug":"feature","toEnv":"prod","promotedBy":"reviewer"}),
                 &human,
             ),
             (
-                "ket_preview_create",
+                "ket_proposal_create",
                 json!({"slug":"draft", "author":"bot", "patchIds":[queued["patchId"]]}),
                 &bot,
             ),
@@ -901,12 +962,12 @@ mod tests {
             let before = ws.call_tool("ket_envs", &json!({})).unwrap();
             drop(ws);
             let after = open().call_tool("ket_envs", &json!({})).unwrap();
-            assert_eq!(after["previews"], before["previews"], "{name}");
+            assert_eq!(after["proposals"], before["proposals"], "{name}");
             assert_eq!(after["environments"], before["environments"], "{name}");
         }
         let ws = open();
         assert!(ws.repo.pending_patches.is_empty());
-        assert!(ws.envs.previews["draft"].patch_ids.is_empty());
+        assert!(ws.envs.proposals["draft"].patch_ids.is_empty());
         assert_eq!(
             ws.envs.environments["prod"].patch_ids,
             [edit["patchId"].as_str().unwrap()]
@@ -1561,30 +1622,30 @@ mod tests {
             &bot1,
         );
         let q_pid = queued["patchId"].as_str().unwrap().to_string();
-        let pv_created = signed_call(
+        let prop_created = signed_call(
             &mut ws,
-            "ket_preview_create",
+            "ket_proposal_create",
             json!({ "slug": "feat-other", "author": "bot-1", "baseEnv": "prod", "patchIds": [q_pid] }),
             &bot1,
         );
-        assert_eq!(pv_created["ok"], true, "{pv_created}");
+        assert_eq!(prop_created["ok"], true, "{prop_created}");
         let self_approve = ws
             .call_tool(
-                "ket_preview_approve",
+                "ket_proposal_approve",
                 &json!({ "slug": "feat-other", "approverId": "bot-1" }),
             )
             .unwrap();
         assert_eq!(self_approve["ok"], false);
         let unsigned_human_approve = ws
             .call_tool(
-                "ket_preview_approve",
+                "ket_proposal_approve",
                 &json!({ "slug": "feat-other", "approverId": "alice-human" }),
             )
             .unwrap();
         assert_eq!(unsigned_human_approve["ok"], false);
         let approved = signed_call(
             &mut ws,
-            "ket_preview_approve",
+            "ket_proposal_approve",
             json!({
                 "slug": "feat-other",
                 "approverId": "alice-human",
@@ -3281,7 +3342,7 @@ mod tests {
     }
 
     #[test]
-    fn capability_delegation_enforces_least_privilege_cosign_preview_and_cert_subdelegation() {
+    fn capability_delegation_enforces_least_privilege_cosign_proposal_and_cert_subdelegation() {
         let src_dir = tempfile::tempdir().unwrap();
         let store_dir = tempfile::tempdir().unwrap();
         fs::write(
@@ -3316,7 +3377,7 @@ mod tests {
             "qa-bot",
             &qa_bot.public_key_b64,
             CapabilityPolicy {
-                can_approve_previews: true,
+                can_approve_proposals: true,
                 can_approve_envs: vec!["staging".into()],
                 ..CapabilityPolicy::default()
             },
@@ -3336,7 +3397,7 @@ mod tests {
             "release-bot",
             &release_bot.public_key_b64,
             CapabilityPolicy {
-                can_approve_previews: true,
+                can_approve_proposals: true,
                 can_approve_envs: vec!["prod".into()],
                 can_excise_actors: true,
                 ..CapabilityPolicy::default()
@@ -3425,7 +3486,7 @@ mod tests {
 
         let created = signed_call(
             &mut ws,
-            "ket_preview_create",
+            "ket_proposal_create",
             json!({
                 "slug": "feat-agent-approved",
                 "author": "coder-bot",
@@ -3438,7 +3499,7 @@ mod tests {
 
         let qa_denied = signed_call(
             &mut ws,
-            "ket_preview_approve",
+            "ket_proposal_approve",
             json!({
                 "slug": "feat-agent-approved",
                 "approverId": "qa-bot"
@@ -3449,7 +3510,7 @@ mod tests {
 
         let rel_ok = signed_call(
             &mut ws,
-            "ket_preview_approve",
+            "ket_proposal_approve",
             json!({
                 "slug": "feat-agent-approved",
                 "approverId": "release-bot"
@@ -3461,7 +3522,7 @@ mod tests {
             &mut ws,
             "ket_promote",
             json!({
-                "previewSlug": "feat-agent-approved",
+                "proposalSlug": "feat-agent-approved",
                 "toEnv": "prod",
                 "promotedBy": "release-bot"
             }),

@@ -1,9 +1,9 @@
-//! Timeout-bounded HTTPS/HTTP preview webhook dispatcher with HMAC-SHA256 signing
+//! Timeout-bounded HTTPS/HTTP proposal webhook dispatcher with HMAC-SHA256 signing
 //! and a durable transactional outbox (`.ket/webhook_outbox.json`).
 
 use crate::write_atomic;
 use hmac::{Hmac, Mac};
-use ket_core::{PreviewDeployEvent, PreviewDeployHook, RedactionRegistry};
+use ket_core::{ProposalEvent, ProposalHook, RedactionRegistry};
 use ket_crypto::persistence::ensure_directory;
 use ket_crypto::schema;
 use rand_core::{OsRng, RngCore};
@@ -56,7 +56,7 @@ pub enum WebhookOutboxStatus {
     DeadLetter,
 }
 
-/// Durable outbound preview webhook record persisted atomically with the workspace commit.
+/// Durable outbound proposal webhook record persisted atomically with the workspace commit.
 ///
 /// Signing secrets are never persisted in outbox entries; they are resolved at dispatch time
 /// from in-memory configuration or `KET_WEBHOOK_SECRET`.
@@ -161,7 +161,7 @@ impl WebhookOutbox {
     /// Append one pending outbox entry per `(event, url)` pair with pattern redaction applied.
     pub fn enqueue_events(
         &mut self,
-        events: &[PreviewDeployEvent],
+        events: &[ProposalEvent],
         urls: &[String],
         now_unix: u64,
         max_attempts: u32,
@@ -180,7 +180,7 @@ impl WebhookOutbox {
     /// `.ket/webhook_outbox.json`.
     pub fn enqueue_events_redacted(
         &mut self,
-        events: &[PreviewDeployEvent],
+        events: &[ProposalEvent],
         urls: &[String],
         now_unix: u64,
         max_attempts: u32,
@@ -197,11 +197,7 @@ impl WebhookOutbox {
             redaction.redact_json_value(&mut value);
             let payload_json = serde_json::to_string(&value)
                 .map_err(|e| format!("Serialize redacted webhook event: {e}"))?;
-            let event_kind = serde_json::to_value(&event.kind)
-                .ok()
-                .and_then(|v| v.as_str().map(String::from))
-                .unwrap_or_else(|| "preview".to_string());
-            let event_kind = redaction.redact_text(&event_kind);
+            let event_kind = redaction.redact_text(event.kind.as_event_name());
             for url in urls {
                 self.entries.push(WebhookOutboxEntry {
                     id: random_entry_id()?,
@@ -297,7 +293,7 @@ pub fn load_webhook_outbox(ket_dir: &Path) -> Result<WebhookOutbox, String> {
 /// so concurrent background outbox flushes cannot race with newly committed entries.
 pub(crate) fn stage_outbox_for_transaction(
     ket_dir: &Path,
-    staged_events: &[PreviewDeployEvent],
+    staged_events: &[ProposalEvent],
     urls: &[String],
     config: &WebhookConfig,
     redaction: &RedactionRegistry,
@@ -572,21 +568,21 @@ pub fn deliver_webhook_json(
     Err(last_err)
 }
 
-/// Staging hook that captures preview deploy events during a transaction without performing
+/// Staging hook that captures proposal lifecycle events during a transaction without performing
 /// any network I/O before commit succeeds.
 #[derive(Debug)]
-pub(crate) struct StagingPreviewWebhookHook {
-    pub(crate) staged: Arc<Mutex<Vec<PreviewDeployEvent>>>,
+pub(crate) struct StagingProposalWebhookHook {
+    pub(crate) staged: Arc<Mutex<Vec<ProposalEvent>>>,
 }
 
-impl StagingPreviewWebhookHook {
-    pub(crate) const fn new(staged: Arc<Mutex<Vec<PreviewDeployEvent>>>) -> Self {
+impl StagingProposalWebhookHook {
+    pub(crate) const fn new(staged: Arc<Mutex<Vec<ProposalEvent>>>) -> Self {
         Self { staged }
     }
 }
 
-impl PreviewDeployHook for StagingPreviewWebhookHook {
-    fn on_preview_event(&self, event: &PreviewDeployEvent) {
+impl ProposalHook for StagingProposalWebhookHook {
+    fn on_proposal_event(&self, event: &ProposalEvent) {
         self.staged
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -594,15 +590,15 @@ impl PreviewDeployHook for StagingPreviewWebhookHook {
     }
 }
 
-/// Issue #9 & #52: Vendor-neutral HTTPS/HTTP Preview Deploy Webhook dispatcher.
+/// Vendor-neutral HTTPS/HTTP Proposal Lifecycle Webhook dispatcher.
 #[derive(Debug)]
-pub struct HttpPreviewWebhookHook {
+pub struct HttpProposalWebhookHook {
     pub urls: Arc<Mutex<Vec<String>>>,
     pub secrets: Arc<Mutex<BTreeMap<String, String>>>,
     pub config: WebhookConfig,
 }
 
-impl HttpPreviewWebhookHook {
+impl HttpProposalWebhookHook {
     pub fn new(
         urls: Arc<Mutex<Vec<String>>>,
         secrets: Arc<Mutex<BTreeMap<String, String>>>,
@@ -615,8 +611,8 @@ impl HttpPreviewWebhookHook {
     }
 }
 
-impl PreviewDeployHook for HttpPreviewWebhookHook {
-    fn on_preview_event(&self, event: &PreviewDeployEvent) {
+impl ProposalHook for HttpProposalWebhookHook {
+    fn on_proposal_event(&self, event: &ProposalEvent) {
         let urls = self
             .urls
             .lock()
@@ -641,10 +637,7 @@ impl PreviewDeployHook for HttpPreviewWebhookHook {
         let Ok(body) = serde_json::to_vec(&val) else {
             return;
         };
-        let event_kind = serde_json::to_value(&event.kind)
-            .ok()
-            .and_then(|v| v.as_str().map(String::from))
-            .unwrap_or_else(|| "preview".to_string());
+        let event_kind = event.kind.as_event_name().to_string();
         let config = self.config.clone();
         let _ = thread::Builder::new()
             .name("ket-webhook".into())

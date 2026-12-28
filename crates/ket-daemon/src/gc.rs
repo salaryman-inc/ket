@@ -19,8 +19,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Default two-phase GC grace window in seconds (1 hour).
 pub const DEFAULT_GC_GRACE_SECS: u64 = 3600;
-/// Default retention window for retired previews in seconds (24 hours).
-pub const DEFAULT_RETIRED_PREVIEW_RETENTION_SECS: u64 = 86_400;
+/// Default retention window for retired proposals in seconds (24 hours).
+pub const DEFAULT_RETIRED_PROPOSAL_RETENTION_SECS: u64 = 86_400;
 /// Default lease TTL in seconds for active upload/ingest streams (1 hour).
 pub const DEFAULT_UPLOAD_LEASE_TTL_SECS: u64 = 3600;
 
@@ -30,7 +30,7 @@ pub const DEFAULT_UPLOAD_LEASE_TTL_SECS: u64 = 3600;
 pub enum GcCategory {
     AbandonedUploads,
     OrphanedChunks,
-    ExpiredPreviews,
+    ExpiredProposals,
     ExcisedPatches,
 }
 
@@ -55,7 +55,7 @@ impl GcCategorySummary {
 pub struct GcCategoryBreakdown {
     pub abandoned_uploads: GcCategorySummary,
     pub orphaned_chunks: GcCategorySummary,
-    pub expired_previews: GcCategorySummary,
+    pub expired_proposals: GcCategorySummary,
     pub excised_patches: GcCategorySummary,
 }
 
@@ -65,7 +65,7 @@ impl GcCategoryBreakdown {
         match category {
             GcCategory::AbandonedUploads => self.abandoned_uploads.add(bytes),
             GcCategory::OrphanedChunks => self.orphaned_chunks.add(bytes),
-            GcCategory::ExpiredPreviews => self.expired_previews.add(bytes),
+            GcCategory::ExpiredProposals => self.expired_proposals.add(bytes),
             GcCategory::ExcisedPatches => self.excised_patches.add(bytes),
         }
     }
@@ -74,7 +74,7 @@ impl GcCategoryBreakdown {
     pub const fn total_objects(&self) -> usize {
         self.abandoned_uploads.objects
             + self.orphaned_chunks.objects
-            + self.expired_previews.objects
+            + self.expired_proposals.objects
             + self.excised_patches.objects
     }
 
@@ -82,7 +82,7 @@ impl GcCategoryBreakdown {
     pub const fn total_bytes(&self) -> u64 {
         self.abandoned_uploads.bytes
             + self.orphaned_chunks.bytes
-            + self.expired_previews.bytes
+            + self.expired_proposals.bytes
             + self.excised_patches.bytes
     }
 }
@@ -97,14 +97,14 @@ pub struct GcOptions {
     pub shred_scopes: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shred_reason: Option<String>,
-    #[serde(default = "default_retired_preview_retention_secs")]
-    pub retired_preview_retention_secs: u64,
+    #[serde(default = "default_retired_proposal_retention_secs")]
+    pub retired_proposal_retention_secs: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub now_unix: Option<u64>,
 }
 
-const fn default_retired_preview_retention_secs() -> u64 {
-    DEFAULT_RETIRED_PREVIEW_RETENTION_SECS
+const fn default_retired_proposal_retention_secs() -> u64 {
+    DEFAULT_RETIRED_PROPOSAL_RETENTION_SECS
 }
 
 impl Default for GcOptions {
@@ -114,7 +114,7 @@ impl Default for GcOptions {
             grace_secs: DEFAULT_GC_GRACE_SECS,
             shred_scopes: Vec::new(),
             shred_reason: None,
-            retired_preview_retention_secs: DEFAULT_RETIRED_PREVIEW_RETENTION_SECS,
+            retired_proposal_retention_secs: DEFAULT_RETIRED_PROPOSAL_RETENTION_SECS,
             now_unix: None,
         }
     }
@@ -191,11 +191,11 @@ impl Drop for UploadLeaseGuard {
     }
 }
 
-/// Record of a retired preview whose exclusively-referenced objects are retained until
-/// `retired_preview_retention_secs` expires and then reclaimed under `expired_previews`.
+/// Record of a retired proposal whose exclusively-referenced objects are retained until
+/// `retired_proposal_retention_secs` expires and then reclaimed under `expired_proposals`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct RetiredPreviewRecord {
+pub struct RetiredProposalRecord {
     pub slug: String,
     pub retired_at_unix: u64,
     #[serde(default)]
@@ -292,7 +292,7 @@ struct LiveRootSet {
 #[derive(Debug, Default)]
 struct CandidateSets {
     abandoned_uploads: LiveRootSet,
-    expired_previews: LiveRootSet,
+    expired_proposals: LiveRootSet,
     excised_patches: LiveRootSet,
 }
 
@@ -342,8 +342,8 @@ fn marks_path(store_root: &Path) -> PathBuf {
     gc_dir(store_root).join("marks.json")
 }
 
-fn retired_previews_path(store_root: &Path) -> PathBuf {
-    gc_dir(store_root).join("retired_previews.json")
+fn retired_proposals_path(store_root: &Path) -> PathBuf {
+    gc_dir(store_root).join("retired_proposals.json")
 }
 
 fn scope_objects_path(store_root: &Path) -> PathBuf {
@@ -439,14 +439,14 @@ pub fn list_upload_leases(store_root: &Path) -> Result<Vec<UploadLease>, String>
     Ok(leases)
 }
 
-/// Record a retired preview so its exclusive chunks are retained for
-/// `retired_preview_retention_secs` and later categorized under `expired_previews`.
-pub fn record_retired_preview(
+/// Record a retired proposal so its exclusive chunks are retained for
+/// `retired_proposal_retention_secs` and later categorized under `expired_proposals`.
+pub fn record_retired_proposal(
     store_root: &Path,
-    record: RetiredPreviewRecord,
+    record: RetiredProposalRecord,
 ) -> Result<(), String> {
-    let path = retired_previews_path(store_root);
-    let mut records = load_retired_previews(store_root)?;
+    let path = retired_proposals_path(store_root);
+    let mut records = load_retired_proposals(store_root)?;
     records.retain(|r| r.slug != record.slug);
     records.push(record);
     let encoded = serde_json::to_vec_pretty(&records).map_err(|e| e.to_string())?;
@@ -518,8 +518,8 @@ pub fn pin_provenance_bundle_for_gc(
     Ok(path)
 }
 
-fn load_retired_previews(store_root: &Path) -> Result<Vec<RetiredPreviewRecord>, String> {
-    let path = retired_previews_path(store_root);
+fn load_retired_proposals(store_root: &Path) -> Result<Vec<RetiredProposalRecord>, String> {
+    let path = retired_proposals_path(store_root);
     if !path.try_exists().map_err(|e| e.to_string())? {
         return Ok(Vec::new());
     }
@@ -761,8 +761,8 @@ fn collect_patch_refs(
 fn classify_unreachable(obj: &LocalObjectKind, candidates: &CandidateSets) -> GcCategory {
     if candidates.excised_patches.contains(obj) {
         GcCategory::ExcisedPatches
-    } else if candidates.expired_previews.contains(obj) {
-        GcCategory::ExpiredPreviews
+    } else if candidates.expired_proposals.contains(obj) {
+        GcCategory::ExpiredProposals
     } else if candidates.abandoned_uploads.contains(obj) {
         GcCategory::AbandonedUploads
     } else {
@@ -895,8 +895,8 @@ pub(crate) fn run_local_gc_locked(
     }
 
     if let Some(ref st) = state {
-        for preview in st.env.previews.values() {
-            for pid in &preview.patch_ids {
+        for proposal in st.env.proposals.values() {
+            for pid in &proposal.patch_ids {
                 if let Some(patch) = st.env.patch_catalog.get(pid) {
                     collect_patch_refs(chunk_store, patch, &mut live);
                 }
@@ -924,13 +924,13 @@ pub(crate) fn run_local_gc_locked(
         }
     }
 
-    let retired_previews = load_retired_previews(store_root)?;
-    let mut surviving_retired_previews = Vec::new();
-    for rp in retired_previews {
+    let retired_proposals = load_retired_proposals(store_root)?;
+    let mut surviving_retired_proposals = Vec::new();
+    for rp in retired_proposals {
         let expired = now_unix.saturating_sub(rp.retired_at_unix)
-            >= options.retired_preview_retention_secs;
+            >= options.retired_proposal_retention_secs;
         let target = if expired {
-            &mut candidates.expired_previews
+            &mut candidates.expired_proposals
         } else {
             &mut live
         };
@@ -946,7 +946,7 @@ pub(crate) fn run_local_gc_locked(
         target.node_blobs.extend(rp.object_hashes.iter().cloned());
         target.legacy_bins.extend(rp.object_hashes.iter().cloned());
         if !expired {
-            surviving_retired_previews.push(rp);
+            surviving_retired_proposals.push(rp);
         }
     }
 
@@ -1101,13 +1101,13 @@ pub(crate) fn run_local_gc_locked(
             report.expired_leases_cleaned += 1;
         }
 
-        if retired_previews_path(store_root)
+        if retired_proposals_path(store_root)
             .try_exists()
             .map_err(|e| e.to_string())?
         {
-            let encoded = serde_json::to_vec_pretty(&surviving_retired_previews)
+            let encoded = serde_json::to_vec_pretty(&surviving_retired_proposals)
                 .map_err(|e| e.to_string())?;
-            write_atomic(&retired_previews_path(store_root), &encoded)?;
+            write_atomic(&retired_proposals_path(store_root), &encoded)?;
         }
 
         save_mark_state(store_root, &mark_state)?;

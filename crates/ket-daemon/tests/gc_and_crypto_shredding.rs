@@ -7,9 +7,9 @@ use base64::Engine as _;
 use ket_core::{SecretValueKind, SemanticGraph, VerificationResult, VerificationTimings, Witness};
 use ket_crypto::{ActorEncryptionKeyPair, ActorKeyPair, HssParams, LmsReleaseKeyPair};
 use ket_daemon::gc::{
-    acquire_upload_lease, pin_release_attestation_for_gc, record_retired_preview,
+    acquire_upload_lease, pin_release_attestation_for_gc, record_retired_proposal,
     record_scope_ciphertext_refs, run_local_gc, write_upload_lease, GcOptions,
-    RetiredPreviewRecord, ScopeCiphertextRefs, UploadLease,
+    RetiredProposalRecord, ScopeCiphertextRefs, UploadLease,
 };
 use ket_daemon::workspace::maintenance::fsck;
 use ket_daemon::{
@@ -191,10 +191,10 @@ fn local_gc_two_phase_mark_sweep_preserves_live_roots_and_categorizes_reclaimabl
     chunk_store
         .put_chunk(&expired_pv_hash, &expired_pv_bytes)
         .unwrap();
-    record_retired_preview(
+    record_retired_proposal(
         src_dir.path(),
-        RetiredPreviewRecord {
-            slug: "old-preview".to_string(),
+        RetiredProposalRecord {
+            slug: "old-proposal".to_string(),
             retired_at_unix: 100,
             patch_ids: vec![],
             chunk_hashes: BTreeSet::from([expired_pv_hash.clone()]),
@@ -215,7 +215,7 @@ fn local_gc_two_phase_mark_sweep_preserves_live_roots_and_categorizes_reclaimabl
         &GcOptions {
             dry_run: true,
             grace_secs: 300,
-            retired_preview_retention_secs: 500,
+            retired_proposal_retention_secs: 500,
             now_unix: Some(1000),
             ..GcOptions::default()
         },
@@ -228,9 +228,9 @@ fn local_gc_two_phase_mark_sweep_preserves_live_roots_and_categorizes_reclaimabl
         dry_report.reclaimable.abandoned_uploads.bytes,
         abandoned_bytes.len() as u64
     );
-    assert_eq!(dry_report.reclaimable.expired_previews.objects, 1);
+    assert_eq!(dry_report.reclaimable.expired_proposals.objects, 1);
     assert_eq!(
-        dry_report.reclaimable.expired_previews.bytes,
+        dry_report.reclaimable.expired_proposals.bytes,
         expired_pv_bytes.len() as u64
     );
     assert!(dry_report.reclaimable.orphaned_chunks.objects >= 1);
@@ -242,7 +242,7 @@ fn local_gc_two_phase_mark_sweep_preserves_live_roots_and_categorizes_reclaimabl
         &GcOptions {
             dry_run: false,
             grace_secs: 300,
-            retired_preview_retention_secs: 500,
+            retired_proposal_retention_secs: 500,
             now_unix: Some(1000),
             ..GcOptions::default()
         },
@@ -257,7 +257,7 @@ fn local_gc_two_phase_mark_sweep_preserves_live_roots_and_categorizes_reclaimabl
         &GcOptions {
             dry_run: false,
             grace_secs: 300,
-            retired_preview_retention_secs: 500,
+            retired_proposal_retention_secs: 500,
             now_unix: Some(1200),
             ..GcOptions::default()
         },
@@ -270,7 +270,7 @@ fn local_gc_two_phase_mark_sweep_preserves_live_roots_and_categorizes_reclaimabl
         &GcOptions {
             dry_run: false,
             grace_secs: 300,
-            retired_preview_retention_secs: 500,
+            retired_proposal_retention_secs: 500,
             now_unix: Some(1301),
             ..GcOptions::default()
         },
@@ -278,7 +278,7 @@ fn local_gc_two_phase_mark_sweep_preserves_live_roots_and_categorizes_reclaimabl
     .unwrap();
     assert!(phase2.swept_objects >= 4);
     assert_eq!(phase2.swept.abandoned_uploads.objects, 1);
-    assert_eq!(phase2.swept.expired_previews.objects, 1);
+    assert_eq!(phase2.swept.expired_proposals.objects, 1);
     assert!(phase2.swept.orphaned_chunks.objects >= 1);
     assert!(phase2.swept.excised_patches.objects >= 1);
 

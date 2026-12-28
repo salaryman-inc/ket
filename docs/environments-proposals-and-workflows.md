@@ -1,11 +1,10 @@
 # Environments, Proposals & Workflows
 
-In Git, teams create dozens of long-lived branches that drift out of date every time `main` moves, and testing two pull requests together requires building a throwaway integration branch. Ket replaces branches with **Goals**, **Lenses**, **named environments**, and **auto-rebasing Proposals** (currently implemented as *Preview Lenses*, renaming cleanly to *Proposals* in [#210](https://github.com/salaryman-inc/ket/issues/210)) backed by a single live Patch DAG.
+In Git, teams create dozens of long-lived branches that drift out of date every time `main` moves, and testing two pull requests together requires building a throwaway integration branch. Ket replaces branches with **Goals**, **Lenses**, **named environments**, and **auto-rebasing Proposals** (`Goal → Proposal → Approve → Promote`) backed by a single live Patch DAG.
 
-> **Implementing M1–M2 Roadmap Issues?** Several naming and lifecycle upgrades are scheduled as clean breaks (no deprecated aliases):
+> **Implementing M1–M2 Roadmap Issues?** Several remaining naming and lifecycle upgrades are scheduled as clean breaks (no deprecated aliases):
 > - `ket serve-http` → auto-managed **`ket daemon`** + `remotes.origin` ([#194](https://github.com/salaryman-inc/ket/issues/194)) and `ket clone` / `ket login` ([#212](https://github.com/salaryman-inc/ket/issues/212)).
 > - Hardcoded `dev`/`staging`/`prod` → declarative project-configurable environments & `promoteFrom` DAG in `.ket/config.json` ([#211](https://github.com/salaryman-inc/ket/issues/211)).
-> - `Preview` (`ket preview`, `preview:<slug>`, `canApprovePreviews`) → **`Proposal`** (`ket proposal`, `proposal:<slug>`, `canApproveProposals`), moving deployment URL/status tracking (`previewUrl`, inbound deployment callbacks) out of Ket core to KetHub/CI ([#210](https://github.com/salaryman-inc/ket/issues/210)).
 > - First-class stored/synced **`Goal`** lifecycle (`open` → explicit `complete` → `promoted`, automatic safety regressions to `open`/`degraded`, and `ket goal abort` whole-goal excision) ([#209](https://github.com/salaryman-inc/ket/issues/209)).
 >
 > See [VISION.md](VISION.md) for the full target architecture. The sections below describe **what runs on `main` today** alongside these planned transitions.
@@ -29,19 +28,19 @@ Ket maintains named environments (`crates/ket-core/src/environments.rs`) — cur
 - **Independent environment roots:** Changes landed in `dev` never leak into `prod` until explicitly promoted (including across restarts and checkpoints).
 - **Configurable approval & secret gates:** Each environment has a `requireApproval` flag (configurable via `ket env set-approval <env> <true|false>`), integrates with per-environment encrypted `.env` / `SecretNode` scopes (`#166`, blocking promotion when required target-env secrets are missing), and will enforce `minVerificationTier` (`none` | `self_attested` | `runner_attested`, [#199](https://github.com/salaryman-inc/ket/issues/199)).
 - **Verified promotions:** Promoting an environment or proposal (`ket promote` / `ket_promote`) runs full verification on the exact merged target graph before advancing the destination environment.
-- **Delegatable approvals:** When an environment requires approval, either an independent authorized co-signer (for direct landings) or an approved Proposal/Preview signed by an independent principal (`approver != author`, human or permissioned agent) satisfies the gate.
+- **Delegatable approvals:** When an environment requires approval, either an independent authorized co-signer (for direct landings) or an approved Proposal signed by an independent principal (`approver != author`, human or permissioned agent) satisfies the gate.
 
 ---
 
-## 3. Auto-Rebasing Proposals (Currently `preview:<slug>`, Renaming in #210)
+## 3. Auto-Rebasing Proposals (`proposal:<slug>`)
 
-An auto-rebasing Proposal (currently invoked as `ket preview` / `preview:<slug>`, renaming cleanly to `ket proposal` / `proposal:<slug>` in [#210](https://github.com/salaryman-inc/ket/issues/210)) stages, verifies, approves, and promotes one goal, multiple combined goals, or explicit patches against a target base environment:
+An auto-rebasing Proposal (`ket proposal` / `proposal:<slug>`) stages, verifies, approves, and promotes one goal, multiple combined goals, or explicit patches against a target base environment (`Goal → Proposal → Approve → Promote`):
 
-1. **Create (`ket preview create` / target `ket proposal create`):** Creates an isolated integration view over `baseEnv` with one or more patch IDs (or `--goal <goalId>` in #209).
-2. **Automatic rebasing:** Whenever the base environment advances, Ket automatically re-materializes every active proposal on top of the new base Frontier, increments `rebaseCount`, updates `clean` / `conflictCount`, invalidates stale approvals if rebased, and emits a lifecycle event. Proposals never silently go stale.
-3. **Algebraic composition (`ket preview combine` / target `ket proposal combine`):** Combine two or more proposals onto a shared base environment to test multiple features or release candidates together before promoting any of them — with full structural, superposition, causal-conflict, and compiler verification.
-4. **Independent approval & promotion:** An authorized approver (`approver != author`) signs approval with `ML-DSA-87`, and `ket promote` verifies and promotes atomically.
-5. **Lifecycle events vs. external deployment tracking:** Ket emits signed outbound lifecycle events (`created`, `refreshed`, `approved`, `promoted` — standardizing on the `KetEvent` envelope in [#201](https://github.com/salaryman-inc/ket/issues/201)). While `main` currently includes inbound deployment URL/status callbacks (`POST /api/preview/deployment`, `previewUrl`), [#210](https://github.com/salaryman-inc/ket/issues/210) removes deployment-provider state from Ket core so KetHub, Vercel, Cloudflare, and CI own deployment URLs and build status externally.
+1. **Create (`ket proposal create <slug> [patches...]`):** Creates an isolated integration view over `baseEnv` (defaulting to `environments.defaultProposalBase` in `.ket/config.json`) with one or more patch IDs (or `--goal <goalId>` in #209).
+2. **Automatic rebasing:** Whenever the base environment advances, Ket automatically re-materializes every active proposal on top of the new base Frontier, increments `rebaseCount`, updates `clean` / `conflictCount`, invalidates stale approvals if rebased, and emits a `proposal.refreshed` lifecycle event. Proposals never silently go stale.
+3. **Algebraic composition (`ket proposal combine <slug> <src1> <src2>...`):** Combine two or more proposals onto a shared base environment to test multiple features or release candidates together before promoting any of them — with full structural, superposition, causal-conflict, and compiler verification.
+4. **Independent approval & promotion:** An authorized approver (`canApproveProposals` + `canApproveEnvs`, `approver != author`) signs approval with `ML-DSA-87` (`ket proposal approve <slug>`), and `ket promote proposal:<slug> <env>` verifies and promotes atomically.
+5. **Lifecycle events vs. external deployment tracking:** Ket owns the version-control and verification truth of each Proposal and emits signed outbound lifecycle events (`proposal.created`, `proposal.refreshed`, `proposal.approved`, `proposal.promoted` via SSE and `--webhook-url` — standardizing on the `KetEvent` envelope in [#201](https://github.com/salaryman-inc/ket/issues/201)). External platforms (KetHub, Vercel, Cloudflare, CI) subscribe to those events and own deployment URLs and build status externally.
 
 ---
 

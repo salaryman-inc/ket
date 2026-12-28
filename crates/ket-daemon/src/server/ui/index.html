@@ -77,10 +77,10 @@
 
       <div class="card">
         <div class="card-head">
-          <h2>Active Preview Lenses (preview:&lt;slug&gt;)</h2>
-          <span class="hint">Auto-rebasing lenses with signed deployment status &amp; independent approval</span>
+          <h2>Active Proposals (proposal:&lt;slug&gt;)</h2>
+          <span class="hint">Auto-rebasing, composable promotion candidates with independent cryptographic approval</span>
         </div>
-        <div id="previews-list" class="preview-list"></div>
+        <div id="proposals-list" class="proposal-list"></div>
       </div>
     </section>
 
@@ -255,24 +255,24 @@
     <section id="panel-approvals" class="panel" role="tabpanel">
       <div class="banner">
         <strong>Zero-Trust Capability-Based Approval (#46 / #48 / #102):</strong>
-        Any independent authorized principal (human operator, reviewer agent, security agent, or release agent with matching capability flags and <code>approver != author</code>) can cryptographically approve previews, promote to <code>prod</code>, or co-sign escalated <code>EffectNet</code>/<code>EffectDb</code> capabilities using client-side ML-DSA-87 signatures.
+        Any independent authorized principal (human operator, reviewer agent, security agent, or release agent with matching capability flags and <code>approver != author</code>) can cryptographically approve proposals, promote to gated environments, or co-sign escalated <code>EffectNet</code>/<code>EffectDb</code> capabilities using client-side ML-DSA-87 signatures.
       </div>
 
       <div class="split-2">
         <div class="card">
           <div class="card-head">
-            <h2>Preview Approval &amp; Promotion</h2>
+            <h2>Proposal Approval &amp; Promotion</h2>
           </div>
           <div class="form-grid">
             <label>
-              <span>Preview Slug</span>
+              <span>Proposal Slug</span>
               <input id="apr-slug" type="text" placeholder="e.g. checkout">
             </label>
             <label>
               <span>Action</span>
               <select id="apr-kind">
-                <option value="preview_approve">Approve Preview (canApprovePreviews)</option>
-                <option value="promote_preview">Promote Preview to Environment</option>
+                <option value="proposal_approve">Approve Proposal (canApproveProposals)</option>
+                <option value="promote_proposal">Promote Proposal to Environment</option>
               </select>
             </label>
             <label>
@@ -359,7 +359,7 @@
                 <th>Actor ID</th>
                 <th>Role</th>
                 <th>Status</th>
-                <th>Approve Previews</th>
+                <th>Approve Proposals</th>
                 <th>Approve Effects</th>
                 <th>Approve Envs</th>
                 <th>Excise Actors</th>

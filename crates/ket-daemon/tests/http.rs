@@ -134,16 +134,11 @@ fn clients_receive_live_commits_and_conflicts_while_reads_bypass_the_verifier() 
 }
 
 #[test]
-fn descriptor_lifetime_auth_origin_and_webhook_rejections() {
+fn descriptor_lifetime_auth_and_origin_rejections() {
     let (dir, ws) = workspace();
     let shared = Arc::new(Mutex::new(ws));
-    let mut daemon = KetHttpDaemon::start_with_auth(
-        shared.clone(),
-        0,
-        Some("rpc-token".into()),
-        Some("secret".into()),
-    )
-    .unwrap();
+    let mut daemon =
+        KetHttpDaemon::start_with_auth(shared.clone(), 0, Some("rpc-token".into())).unwrap();
     let path = dir.path().join(".ket/daemon.json");
     let bytes = fs::read(&path).unwrap();
     let descriptor: Value = serde_json::from_slice(&bytes).unwrap();
@@ -151,7 +146,6 @@ fn descriptor_lifetime_auth_origin_and_webhook_rejections() {
     assert_eq!(descriptor["addr"], daemon.addr);
     assert_eq!(descriptor["token"], "rpc-token");
     assert!(!format!("{daemon:?}").contains("rpc-token"));
-    assert!(!String::from_utf8_lossy(&bytes).contains("secret"));
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -228,24 +222,14 @@ fn descriptor_lifetime_auth_origin_and_webhook_rejections() {
             .status(),
         403
     );
-    let hook = format!("{}/api/preview/deployment", daemon.addr);
     assert_eq!(
         agent
-            .post(&hook)
+            .post(format!("{}/api/preview/deployment", daemon.addr))
             .header("Authorization", "Bearer rpc-token")
             .send_json(json!({}))
             .unwrap()
             .status(),
-        401
-    );
-    assert_eq!(
-        agent
-            .post(&hook)
-            .header("X-Hub-Signature-256", format!("sha256={}", "00".repeat(32)))
-            .send_json(json!({}))
-            .unwrap()
-            .status(),
-        401
+        404
     );
     let active = DaemonClient::discover(dir.path()).unwrap().unwrap();
     active.sync().unwrap();
@@ -265,14 +249,6 @@ fn descriptor_lifetime_auth_origin_and_webhook_rejections() {
     }
     let next = KetHttpDaemon::start(shared, 0).unwrap();
     assert_eq!(next.token().len(), 64);
-    assert_eq!(
-        agent
-            .post(format!("{}/api/preview/deployment", next.addr))
-            .send_json(json!({}))
-            .unwrap()
-            .status(),
-        403
-    );
 }
 
 #[test]
@@ -467,190 +443,4 @@ fn outbound_webhook_signs_hmac_retries_503_enforces_timeout_and_accepts_https() 
     assert!(!err.contains("Only http://"), "{err}");
     let handshake = tls_probe.join().unwrap();
     assert_eq!(handshake[0], 0x16, "Expected TLS ClientHello record");
-}
-
-#[test]
-fn inbound_deployment_callbacks_reject_replays_stale_and_out_of_order_across_restarts() {
-    use base64::engine::general_purpose::STANDARD as B64;
-    use base64::Engine;
-    use ket_daemon::compute_webhook_signature;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    let (dir, mut ws) = workspace();
-    let bot = ActorKeyPair::generate("bot").unwrap();
-    ws.register_public_key_agent("bot", &bot.public_key_b64, ket_crypto::CapabilityPolicy::default());
-    ws.set_webhook_max_age_secs(120);
-    let prep = ws
-        .call_tool(
-            "ket_preview_create",
-            &json!({"slug": "feat", "author": "bot", "baseEnv": "prod", "patchIds": [], "prepareOnly": true}),
-        )
-        .unwrap();
-    let sig = bot
-        .sign_bytes(&B64.decode(prep["canonicalPayloadB64"].as_str().unwrap()).unwrap())
-        .unwrap();
-    let created = ws
-        .call_tool(
-            "ket_preview_create",
-            &json!({
-                "slug": "feat",
-                "author": "bot",
-                "baseEnv": "prod",
-                "patchIds": [],
-                "nonce": prep["nonce"],
-                "timestamp": prep["timestamp"],
-                "signature": sig,
-            }),
-        )
-        .unwrap();
-    assert_eq!(created["ok"], true, "{created}");
-    ws.persist_all().unwrap();
-
-    let secret = "inbound-callback-secret-74";
-    let mut daemon = KetHttpDaemon::start_with_auth(
-        Arc::new(Mutex::new(ws)),
-        0,
-        Some("tok-74".into()),
-        Some(secret.into()),
-    )
-    .unwrap();
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    let send_cb = |addr: &str, payload: &Value| -> (u16, Value) {
-        let raw = serde_json::to_vec(payload).unwrap();
-        let sig = compute_webhook_signature(secret, &raw).unwrap();
-        let mut resp = client()
-            .post(format!("{addr}/api/preview/deployment"))
-            .header("Content-Type", "application/json")
-            .header("X-Hub-Signature-256", sig)
-            .send(&raw)
-            .unwrap();
-        let status = resp.status().as_u16();
-        let body: Value = resp.body_mut().read_json().unwrap();
-        (status, body)
-    };
-
-    let missing_meta = json!({"slug": "feat", "status": "ready"});
-    assert_eq!(send_cb(&daemon.addr, &missing_meta).0, 400);
-
-    let stale = json!({
-        "slug": "feat",
-        "deliveryId": "deliv-stale",
-        "timestamp": now.saturating_sub(300),
-        "deploymentId": "dep-old",
-        "status": "ready"
-    });
-    assert_eq!(send_cb(&daemon.addr, &stale).0, 400);
-
-    let future = json!({
-        "slug": "feat",
-        "deliveryId": "deliv-future",
-        "timestamp": now + 300,
-        "deploymentId": "dep-future",
-        "status": "ready"
-    });
-    assert_eq!(send_cb(&daemon.addr, &future).0, 400);
-
-    let building = json!({
-        "slug": "feat",
-        "deliveryId": "deliv-1",
-        "timestamp": now,
-        "deploymentId": "dep-1",
-        "status": "building",
-        "message": "building"
-    });
-    let (code, body) = send_cb(&daemon.addr, &building);
-    assert_eq!(code, 200, "{body}");
-    assert_eq!(body["idempotent"], false);
-
-    let ready = json!({
-        "slug": "feat",
-        "deliveryId": "deliv-2",
-        "timestamp": now,
-        "deploymentId": "dep-1",
-        "status": "ready",
-        "previewUrl": "https://feat-1.example.test",
-        "message": "live"
-    });
-    let (code, body) = send_cb(&daemon.addr, &ready);
-    assert_eq!(code, 200, "{body}");
-    assert_eq!(body["preview"]["deployStatus"], "ready");
-
-    let (retry_code, retry_body) = send_cb(&daemon.addr, &ready);
-    assert_eq!(retry_code, 200, "{retry_body}");
-    assert_eq!(retry_body["idempotent"], true);
-
-    let conflicting_replay = json!({
-        "slug": "feat",
-        "deliveryId": "deliv-2",
-        "timestamp": now,
-        "deploymentId": "dep-1",
-        "status": "failed",
-        "message": "tampered"
-    });
-    let (conf_code, conf_body) = send_cb(&daemon.addr, &conflicting_replay);
-    assert_eq!(conf_code, 409, "{conf_body}");
-    assert_eq!(conf_body["status"], "replay_rejected");
-
-    let older_ts = json!({
-        "slug": "feat",
-        "deliveryId": "deliv-3",
-        "timestamp": now.saturating_sub(10),
-        "deploymentId": "dep-0",
-        "status": "failed",
-        "previewUrl": "https://old.example.test"
-    });
-    let (ooo_code, ooo_body) = send_cb(&daemon.addr, &older_ts);
-    assert_eq!(ooo_code, 409, "{ooo_body}");
-    assert_eq!(ooo_body["status"], "out_of_order");
-
-    let regressed_status = json!({
-        "slug": "feat",
-        "deliveryId": "deliv-4",
-        "timestamp": now,
-        "deploymentId": "dep-1",
-        "status": "building"
-    });
-    assert_eq!(send_cb(&daemon.addr, &regressed_status).0, 409);
-
-    daemon.stop();
-
-    let mut reopened = KetWorkspaceServer::new(dir.path(), None, McpProfile::Full).unwrap();
-    reopened.set_webhook_max_age_secs(120);
-    assert_eq!(
-        reopened.envs.previews["feat"].preview_url.as_deref(),
-        Some("https://feat-1.example.test")
-    );
-    let mut restarted = KetHttpDaemon::start_with_auth(
-        Arc::new(Mutex::new(reopened)),
-        0,
-        Some("tok-74-b".into()),
-        Some(secret.into()),
-    )
-    .unwrap();
-
-    let (post_retry_code, post_retry_body) = send_cb(&restarted.addr, &ready);
-    assert_eq!(post_retry_code, 200, "{post_retry_body}");
-    assert_eq!(post_retry_body["idempotent"], true);
-
-    assert_eq!(send_cb(&restarted.addr, &conflicting_replay).0, 409);
-    assert_eq!(send_cb(&restarted.addr, &older_ts).0, 409);
-
-    let newer = json!({
-        "slug": "feat",
-        "deliveryId": "deliv-5",
-        "timestamp": now + 1,
-        "deploymentId": "dep-2",
-        "status": "ready",
-        "previewUrl": "https://feat-2.example.test"
-    });
-    let (new_code, new_body) = send_cb(&restarted.addr, &newer);
-    assert_eq!(new_code, 200, "{new_body}");
-    assert_eq!(
-        new_body["preview"]["previewUrl"],
-        "https://feat-2.example.test"
-    );
-    restarted.stop();
 }

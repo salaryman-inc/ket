@@ -214,13 +214,13 @@ pub fn canonical_rpc_action_payload(
     canonical_domain_payload(b"ket-rpc-action-v1:", &body)
 }
 
-/// Canonical ML-DSA-87 signing payload for preview approvals.
+/// Canonical ML-DSA-87 signing payload for proposal approvals.
 ///
-/// Cryptographically binds workspace/tenant, preview slug, target environment, base frontier,
+/// Cryptographically binds workspace/tenant, proposal slug, target environment, base frontier,
 /// ordered patch set digest, approver identity, optional certificate ID, replay-protection nonce,
 /// and Unix timestamp.
 #[allow(clippy::too_many_arguments)]
-pub fn canonical_preview_approval_payload(
+pub fn canonical_proposal_approval_payload(
     workspace_id: &str,
     slug: &str,
     target_env: &str,
@@ -243,7 +243,7 @@ pub fn canonical_preview_approval_payload(
         "nonce": nonce,
         "timestamp": timestamp,
     });
-    canonical_domain_payload(b"ket-preview-approve-v2:", &body)
+    canonical_domain_payload(b"ket-proposal-approve-v2:", &body)
 }
 
 /// Canonical ML-DSA-87 signing payload for authenticated `ket_read` tracking.
@@ -426,9 +426,9 @@ pub struct CapabilityPolicy {
     /// Permission to co-sign another actor's edits to protected witnesses within scope.
     #[serde(default)]
     pub can_approve_protected_witnesses: bool,
-    /// Permission to approve previews (`ket_preview_approve`) authored by another actor.
+    /// Permission to approve proposals (`ket_proposal_approve`) authored by another actor.
     #[serde(default)]
-    pub can_approve_previews: bool,
+    pub can_approve_proposals: bool,
     /// Environments this principal can co-sign direct landings into or approve promotions for (e.g. `["staging", "prod"]` or `["*"]`).
     #[serde(default)]
     pub can_approve_envs: Vec<String>,
@@ -467,7 +467,7 @@ impl Default for CapabilityPolicy {
             allow_protected_witness_edits: false,
             can_approve_effects: false,
             can_approve_protected_witnesses: false,
-            can_approve_previews: false,
+            can_approve_proposals: false,
             can_approve_envs: vec![],
             can_issue_certs: false,
             can_land_lens: true,
@@ -493,7 +493,7 @@ impl CapabilityPolicy {
             allow_protected_witness_edits: true,
             can_approve_effects: true,
             can_approve_protected_witnesses: true,
-            can_approve_previews: true,
+            can_approve_proposals: true,
             can_approve_envs: vec!["*".to_string()],
             can_issue_certs: true,
             can_land_lens: true,
@@ -517,7 +517,7 @@ impl CapabilityPolicy {
             allow_protected_witness_edits: false,
             can_approve_effects: true,
             can_approve_protected_witnesses: true,
-            can_approve_previews: true,
+            can_approve_proposals: true,
             can_approve_envs: vec!["*".to_string()],
             can_issue_certs: true,
             can_land_lens: true,
@@ -533,7 +533,7 @@ impl CapabilityPolicy {
     pub fn grant_operator_capabilities(&mut self) {
         self.can_approve_effects = true;
         self.can_approve_protected_witnesses = true;
-        self.can_approve_previews = true;
+        self.can_approve_proposals = true;
         if self.can_approve_envs.is_empty() {
             self.can_approve_envs = vec!["*".to_string()];
         }
@@ -552,7 +552,7 @@ impl CapabilityPolicy {
     pub fn has_any_approval_capability(&self, target_env: &str) -> bool {
         self.can_approve_effects
             || self.can_approve_protected_witnesses
-            || self.can_approve_previews
+            || self.can_approve_proposals
             || allows_pattern(&self.can_approve_envs, target_env)
     }
 
@@ -595,7 +595,7 @@ impl CapabilityPolicy {
             && (!self.allow_protected_witness_edits || parent.allow_protected_witness_edits)
             && (!self.can_approve_effects || parent.can_approve_effects)
             && (!self.can_approve_protected_witnesses || parent.can_approve_protected_witnesses)
-            && (!self.can_approve_previews || parent.can_approve_previews)
+            && (!self.can_approve_proposals || parent.can_approve_proposals)
             && patterns_attenuate(&parent.can_approve_envs, &self.can_approve_envs)
             && (!self.can_issue_certs || parent.can_issue_certs)
             && (!self.can_land_lens || parent.can_land_lens)
@@ -684,7 +684,7 @@ pub fn intersect_capability_policies(a: &CapabilityPolicy, b: &CapabilityPolicy)
         can_approve_effects: a.can_approve_effects && b.can_approve_effects,
         can_approve_protected_witnesses: a.can_approve_protected_witnesses
             && b.can_approve_protected_witnesses,
-        can_approve_previews: a.can_approve_previews && b.can_approve_previews,
+        can_approve_proposals: a.can_approve_proposals && b.can_approve_proposals,
         can_approve_envs: intersect_patterns(&a.can_approve_envs, &b.can_approve_envs),
         can_issue_certs: a.can_issue_certs && b.can_issue_certs,
         can_land_lens: a.can_land_lens && b.can_land_lens,
@@ -1460,7 +1460,7 @@ pub struct CertScope {
     #[serde(default, skip_serializing_if = "is_false")]
     pub can_approve_protected_witnesses: bool,
     #[serde(default, skip_serializing_if = "is_false")]
-    pub can_approve_previews: bool,
+    pub can_approve_proposals: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub can_approve_envs: Vec<String>,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -1493,7 +1493,7 @@ impl Default for CertScope {
             allow_protected_witness_edits: false,
             can_approve_effects: false,
             can_approve_protected_witnesses: false,
-            can_approve_previews: false,
+            can_approve_proposals: false,
             can_approve_envs: vec![],
             can_issue_certs: false,
             can_land_lens: false,
@@ -1575,8 +1575,8 @@ pub fn verify_cert_attenuation(
         if child_scope.can_approve_protected_witnesses && !issuer_policy.can_approve_protected_witnesses {
             return Err("Child certificate cannot grant canApproveProtectedWitnesses beyond issuer policy".to_string());
         }
-        if child_scope.can_approve_previews && !issuer_policy.can_approve_previews {
-            return Err("Child certificate cannot grant canApprovePreviews beyond issuer policy".to_string());
+        if child_scope.can_approve_proposals && !issuer_policy.can_approve_proposals {
+            return Err("Child certificate cannot grant canApproveProposals beyond issuer policy".to_string());
         }
         if !patterns_attenuate(&issuer_policy.can_approve_envs, &child_scope.can_approve_envs) {
             return Err("Child certificate canApproveEnvs exceeds issuer policy".to_string());
@@ -1662,8 +1662,8 @@ pub fn verify_cert_attenuation(
         if child_scope.can_approve_protected_witnesses && !parent_scope.can_approve_protected_witnesses {
             return Err("Child certificate cannot grant canApproveProtectedWitnesses beyond issuer cert".to_string());
         }
-        if child_scope.can_approve_previews && !parent_scope.can_approve_previews {
-            return Err("Child certificate cannot grant canApprovePreviews beyond issuer cert".to_string());
+        if child_scope.can_approve_proposals && !parent_scope.can_approve_proposals {
+            return Err("Child certificate cannot grant canApproveProposals beyond issuer cert".to_string());
         }
         if !patterns_attenuate(&parent_scope.can_approve_envs, &child_scope.can_approve_envs) {
             return Err("Child certificate canApproveEnvs exceeds issuer cert".to_string());
@@ -2995,7 +2995,7 @@ mod tests {
                 allowed_nodes: c_allowed.iter().copied().map(String::from).collect(),
                 can_approve_effects: c_eff,
                 can_approve_protected_witnesses: c_wit,
-                can_approve_previews: c_prev,
+                can_approve_proposals: c_prev,
                 can_approve_envs: c_envs.iter().copied().map(String::from).collect(),
                 ..CapabilityPolicy::default()
             };
@@ -4025,8 +4025,8 @@ mod tests {
                 .unwrap(),
             ),
             (
-                b"ket-preview-approve-v2:",
-                canonical_preview_approval_payload(
+                b"ket-proposal-approve-v2:",
+                canonical_proposal_approval_payload(
                     "ws-1", "slug", "prod", "F0", "digest", "bob", None, "n2", 100,
                 )
                 .unwrap(),

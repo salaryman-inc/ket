@@ -2,7 +2,7 @@ use super::{KetWorkspaceServer, KeyRegistry, PatchLogStore, Result, WorkspaceSta
 use crate::FrontierCheckpoint;
 use ket_core::{CausalPatch, EnvironmentManager, GraphOp, SemanticGraph};
 use ket_crypto::{
-    canonical_preview_approval_payload, verify_landing_approval, verify_patch_signature,
+    canonical_proposal_approval_payload, verify_landing_approval, verify_patch_signature,
 };
 use ket_lang::{replay_frontier_batch_on_graph, LanguageRegistry};
 use std::collections::{BTreeMap, BTreeSet};
@@ -250,23 +250,23 @@ fn check_state(
         }
         manager.materialize_graph(&environment.patch_ids)?;
     }
-    for (name, preview) in &env.previews {
-        let mut authors = preview.all_authors();
-        for pid in &preview.patch_ids {
+    for (name, proposal) in &env.proposals {
+        let mut authors = proposal.all_authors();
+        for pid in &proposal.patch_ids {
             if let Some(patch) = env.patch_catalog.get(pid) {
                 authors.insert(patch.author.clone());
             }
         }
-        let digest = preview.patch_ids_digest();
-        let approvals_valid = preview.approvals.iter().all(|rec| {
+        let digest = proposal.patch_ids_digest();
+        let approvals_valid = proposal.approvals.iter().all(|rec| {
             rec.workspace_id == expected_workspace_id
-                && rec.slug == preview.slug
+                && rec.slug == proposal.slug
                 && env.environments.contains_key(&rec.target_env)
-                && rec.base_frontier == preview.base_frontier
+                && rec.base_frontier == proposal.base_frontier
                 && rec.patch_ids_digest == digest
                 && !authors.contains(&rec.approver_id)
                 && keys.get(&rec.approver_id).is_some_and(|kp| {
-                    canonical_preview_approval_payload(
+                    canonical_proposal_approval_payload(
                         &rec.workspace_id,
                         &rec.slug,
                         &rec.target_env,
@@ -280,14 +280,14 @@ fn check_state(
                     .is_ok_and(|payload| kp.verify_bytes(&payload, &rec.signature))
                 })
         });
-        if name != &preview.slug
-            || !env.environments.contains_key(&preview.base_env)
-            || !valid_ids(&preview.patch_ids)
-            || preview.approved_by.iter().any(|a| authors.contains(a))
+        if name != &proposal.slug
+            || !env.environments.contains_key(&proposal.base_env)
+            || !valid_ids(&proposal.patch_ids)
+            || proposal.approved_by.iter().any(|a| authors.contains(a))
             || !approvals_valid
-            || preview.clean != (preview.conflict_count == 0)
+            || proposal.clean != (proposal.conflict_count == 0)
         {
-            return Err(format!("Inconsistent preview {name}"));
+            return Err(format!("Inconsistent proposal {name}"));
         }
     }
     Ok(())

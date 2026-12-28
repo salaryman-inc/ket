@@ -6,7 +6,7 @@ const RESOURCES: [(&str, &str); 4] = [
     ("ket://frontier", "Frontier"),
     ("ket://status", "Workspace status"),
     ("ket://superpositions", "Active superpositions"),
-    ("ket://envs", "Environments and previews"),
+    ("ket://envs", "Environments and proposals"),
 ];
 
 pub(super) type Subscriptions = BTreeSet<String>;

@@ -230,7 +230,7 @@ fn read_capabilities_enforced_across_tools_and_web_review_ui() {
     let bob_cert_b64 = B64.encode(serde_json::to_vec(&bob_cert).unwrap());
 
     let shared = Arc::new(Mutex::new(ws));
-    let mut daemon = KetHttpDaemon::start_with_auth(shared, 0, None, None).unwrap();
+    let mut daemon = KetHttpDaemon::start_with_auth(shared, 0, None).unwrap();
 
     let (st, body) = http_get_with_headers(&daemon, "/api/ui/state?actorId=bob", &[]);
     assert_eq!(st, 200, "{body}");
