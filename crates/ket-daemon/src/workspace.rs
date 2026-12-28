@@ -11,6 +11,8 @@ mod read;
 mod readonly;
 mod secrets;
 mod superposition;
+pub use superposition::SuperpositionPolicy;
+pub(crate) use superposition::{add_ownership, format_superpositions_for_mcp};
 mod webhook;
 pub(crate) use access::ReadAuthoritySnapshot;
 pub(crate) use discovery::{build_explore_response, execute_search};
@@ -19,7 +21,6 @@ pub(crate) use read::{
     reject_read, render_safe_node_code, NodeReadAccess, ReadContextData, ReadTracking,
     WitnessSummary,
 };
-pub(crate) use superposition::format_superpositions_for_mcp;
 pub(crate) use readonly::replay_frontier_graph_readonly;
 pub use readonly::{FileMetadataStamp, ReadOnlyWorkspaceSnapshot, WorkspaceDirFingerprint};
 pub use secrets::{
@@ -265,6 +266,7 @@ pub struct RemoteConfig {
 pub struct PersistedKetConfig {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub remotes: BTreeMap<String, RemoteConfig>,
+    pub superposition: SuperpositionPolicy,
     pub version: u32,
     pub domain: String,
     pub policies: BTreeMap<String, CapabilityPolicy>,
@@ -308,6 +310,8 @@ pub struct PersistedKetConfig {
 struct PersistedKetConfigWire {
     #[serde(default)]
     remotes: BTreeMap<String, RemoteConfig>,
+    #[serde(default)]
+    superposition: SuperpositionPolicy,
     #[serde(
         rename = "schemaVersion",
         default,
@@ -360,6 +364,7 @@ impl<'de> serde::Deserialize<'de> for PersistedKetConfig {
         let wire = PersistedKetConfigWire::deserialize(deserializer)?;
         Ok(Self {
             remotes: wire.remotes,
+            superposition: wire.superposition,
             version: wire.version,
             domain: wire.domain,
             policies: wire.policies,
@@ -1855,6 +1860,8 @@ pub struct KetWorkspaceServer {
     webhook_auto_dispatch: bool,
     pub remotes: BTreeMap<String, RemoteConfig>,
     pub tracks_config: Option<TracksConfig>,
+    pub superposition_policy: SuperpositionPolicy,
+    staged_escalations: RefCell<BTreeSet<String>>,
     consumed_action_nonces: Vec<ConsumedActionNonce>,
     persisted_actors: RefCell<BTreeSet<String>>,
     last_persisted_log: RefCell<Option<PersistedLogDigest>>,
@@ -2191,6 +2198,8 @@ impl KetWorkspaceServer {
             webhook_auto_dispatch: true,
             remotes: BTreeMap::new(),
             tracks_config: None,
+            superposition_policy: SuperpositionPolicy::default(),
+            staged_escalations: RefCell::default(),
             consumed_action_nonces: Vec::new(),
             persisted_actors: RefCell::default(),
             last_persisted_log: RefCell::new(last_persisted_log),
@@ -3287,6 +3296,9 @@ impl KetWorkspaceServer {
                     .iter()
                     .find(|s| s.node_id == node_id)
                     .cloned()?;
+                if self.resolver_denied(&sup, synth_actor) {
+                    return None;
+                }
                 let live_node = self.repo.graph.get_node(&node_id).unwrap_or(&sup.base);
                 let access = classify_node_read_access(live_node, Some(&policy.policy));
                 if access == NodeReadAccess::Denied
@@ -3393,7 +3405,10 @@ impl KetWorkspaceServer {
                     co_signed: false,
                     authorization: None,
                 };
-                let default_track = self.default_landing_track();
+                let default_track = sup
+                    .resolution
+                    .as_ref()
+                    .map_or_else(|| self.default_landing_track(), |r| r.target_track.clone());
                 if self.validate_patch_paths(&synth_patch).is_err()
                     || self.validate_causal_parents(&synth_patch).is_err()
                     || self
@@ -3406,6 +3421,11 @@ impl KetWorkspaceServer {
                             false,
                         )
                         .is_err()
+                    || self
+                        .tracks
+                        .tracks
+                        .get(&default_track)
+                        .is_none_or(|track| track.require_approval && !synth_patch.co_signed)
                     || policy.authorize(self, &synth_patch, &default_track)
                         != AuthDecision::Allowed
                     || !verify_patch_signature(&synth_patch, &key)
@@ -3957,11 +3977,12 @@ impl KetWorkspaceServer {
         default_env: &str,
         trigger_patch_id: Option<&str>,
         trigger_env: Option<&str>,
+        remote: bool,
     ) -> Result<(SolveReport, Vec<QuarantinedPatch>), String> {
         let quarantined = self.quarantine_stale_pending_patches();
         let repo_before = self.repo.clone();
         let migrations_before = self.migrations.clone();
-        let report = match self.solve_repo_after_quarantine() {
+        let mut report = match self.solve_repo_after_quarantine() {
             Ok(report) => report,
             Err(err) => {
                 self.repo = repo_before;
@@ -3975,6 +3996,21 @@ impl KetWorkspaceServer {
             self.repo = repo_before;
             self.migrations = migrations_before;
             return Err(err);
+        }
+        self.refresh_ownership(Some(&repo_before.active_superpositions), remote);
+        report
+            .active_superpositions
+            .clone_from(&self.repo.active_superpositions);
+        for component in &mut report.components {
+            for sup in &mut component.superpositions {
+                if let Some(active) = report
+                    .active_superpositions
+                    .iter()
+                    .find(|s| s.node_id == sup.node_id)
+                {
+                    sup.resolution.clone_from(&active.resolution);
+                }
+            }
         }
         Ok((report, quarantined))
     }
@@ -4677,6 +4713,7 @@ impl KetWorkspaceServer {
             &default_track,
             Some(patch_id.as_str()),
             Some(&target_track),
+            false,
         )?;
         let outcome = LensPatchOutcome::from_solve_report(&patch_id, &report, &self.repo.graph);
         if matches!(
@@ -5426,6 +5463,7 @@ impl KetWorkspaceServer {
             .clone();
         let mut cfg = PersistedKetConfig {
             remotes: self.remotes.clone(),
+            superposition: self.superposition_policy.clone(),
             version: 1,
             domain: "ket.local".to_string(),
             policies: self.policies.clone(),
@@ -5613,10 +5651,22 @@ impl KetWorkspaceServer {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
+        let escalations: Vec<_> = self
+            .repo
+            .active_superpositions
+            .iter()
+            .filter(|s| {
+                self.staged_escalations.borrow().contains(&s.node_id)
+                    && s.resolution.as_ref().is_some_and(|r| r.escalated)
+            })
+            .filter_map(|s| self.escalation_bundle(s))
+            .collect();
         let staged_outbox = stage_outbox_for_transaction(
             &ket_dir,
             &staged_events,
             &webhook_urls,
+            &escalations,
+            &self.superposition_policy.webhook_urls,
             &self.webhook_config,
             &redaction,
         )?;
@@ -5657,6 +5707,7 @@ impl KetWorkspaceServer {
         self.metrics_append_state.replace(Some(next_metrics_state));
         self.persisted_actors
             .replace(cfg.public_keys.into_keys().collect());
+        self.staged_escalations.borrow_mut().clear();
         if added_outbox_entries > 0 && self.webhook_auto_dispatch {
             spawn_outbox_flush(
                 ket_dir,
@@ -5817,6 +5868,7 @@ impl KetWorkspaceServer {
         if let Some(ref track_cfg) = cfg.tracks {
             self.tracks.apply_config(track_cfg)?;
         }
+        self.superposition_policy = cfg.superposition;
         self.tracks_config = cfg.tracks;
         self.tests = cfg.tests;
         self.deps.config = cfg.deps;
@@ -5856,7 +5908,8 @@ impl KetWorkspaceServer {
         self.last_persisted_log.replace(None);
         self.log_append_state.replace(None);
         self.log = log;
-        self.repo = repo;
+        let old = std::mem::replace(&mut self.repo, repo);
+        self.refresh_ownership(Some(&old.active_superpositions), true);
     }
 
     pub(crate) fn allocate_next_patch_id(&mut self, actor_id: &str) -> String {
@@ -5896,6 +5949,7 @@ impl KetWorkspaceServer {
             &default_track,
             Some(patch_id.as_str()),
             Some(target_track.as_str()),
+            true,
         )?;
         Ok(report)
     }
@@ -6389,6 +6443,12 @@ impl KetWorkspaceServer {
 
     pub fn call_tool(&mut self, name: &str, args: &Value) -> Result<Value, String> {
         check_tool_profile(self.profile, name)?;
+        if matches!(
+            name,
+            "ket_status" | "ket_explore" | "ket_resolve" | "ket_resolve_superposition"
+        ) {
+            self.refresh_superpositions()?;
+        }
         if args["prepareOnly"].as_bool() == Some(true)
             && matches!(
                 name,
@@ -7029,6 +7089,7 @@ impl KetWorkspaceServer {
                     &default_track,
                     Some(patch_id.as_str()),
                     Some(target_track),
+                    false,
                 )?;
                 let landed = report.advanced_patch_ids.contains(&patch_id);
                 if !landed && !report.active_superpositions.is_empty() {
@@ -7061,7 +7122,7 @@ impl KetWorkspaceServer {
                     raw_superpositions,
                 );
 
-                Ok(json!({
+                let mut response = json!({
                     "ok": landed,
                     "status": if landed { "collapsed" } else if !report.active_superpositions.is_empty() { "superposition" } else { "held" },
                     "patchId": patch_id,
@@ -7073,7 +7134,20 @@ impl KetWorkspaceServer {
                     "activeSuperpositions": rendered_superpositions,
                     "activeCausalConflicts": report.active_causal_conflicts,
                     "quarantinedPatches": quarantined,
-                }))
+                });
+                let owned: Vec<_> = report
+                    .active_superpositions
+                    .iter()
+                    .filter(|s| s.variants.iter().any(|v| v.patch_id == patch_id))
+                    .filter_map(|s| s.resolution.as_ref())
+                    .collect();
+                if !owned.is_empty() {
+                    response["resolutionOwner"] = json!(owned[0].owner_actor_id);
+                    response["canSelfResolve"] = json!(owned
+                        .iter()
+                        .all(|r| r.can_self_resolve && r.owner_actor_id == actor_id));
+                }
+                Ok(response)
             }
             "ket_solve" => {
                 let Some(actor_id) = args["actorId"]
@@ -7108,7 +7182,7 @@ impl KetWorkspaceServer {
                 }
                 let default_track = self.default_landing_track();
                 let (report, quarantined) =
-                    self.solve_and_commit_repo(&default_track, None, None)?;
+                    self.solve_and_commit_repo(&default_track, None, None, false)?;
                 Ok(json!({
                     "ok": true,
                     "report": report,
@@ -7128,6 +7202,10 @@ impl KetWorkspaceServer {
                     .or_else(|| args["symbol"].as_str())
                     .and_then(|s| self.resolve_symbol_alias(s))
                     .ok_or_else(|| "ket_resolve requires nodeId or symbol".to_string())?;
+                let prepare_only = args["prepareOnly"].as_bool() == Some(true);
+                if !prepare_only {
+                    self.refresh_ownership(None, false);
+                }
                 let resolve_payload = ket_lang::surgical::parse_resolve_payload(args, name)?;
                 let sup = self
                     .repo
@@ -7143,6 +7221,9 @@ impl KetWorkspaceServer {
                         synth_actor,
                         "Actor lacks read access to resolve superposed node",
                     ));
+                }
+                if self.resolver_denied(&sup, synth_actor) {
+                    return Ok(self.reject(synth_actor, "independent_resolver_required"));
                 }
                 if !matches!(
                     resolve_payload,
@@ -7160,7 +7241,6 @@ impl KetWorkspaceServer {
                     &self.repo.graph,
                 )?;
 
-                let prepare_only = args["prepareOnly"].as_bool() == Some(true);
                 let lang = sup.base.language.clone();
                 let bound = if lang == "asset" {
                     self.bind_asset_edit(
@@ -7279,7 +7359,10 @@ impl KetWorkspaceServer {
                 };
                 self.validate_patch_paths(&synth_patch)?;
                 self.validate_causal_parents(&synth_patch)?;
-                let default_track = self.default_landing_track();
+                let default_track = sup
+                    .resolution
+                    .as_ref()
+                    .map_or_else(|| self.default_landing_track(), |r| r.target_track.clone());
                 let (auth, cosigner_grant) = match self.bind_landing_authorization(
                     &policy,
                     &mut synth_patch,
@@ -7291,6 +7374,16 @@ impl KetWorkspaceServer {
                     Ok(res) => res,
                     Err(reason) => return Ok(self.reject(synth_actor, &reason)),
                 };
+                if self
+                    .tracks
+                    .tracks
+                    .get(&default_track)
+                    .is_none_or(|track| track.require_approval && !synth_patch.co_signed)
+                {
+                    return Ok(
+                        self.reject(synth_actor, "resolution_track_missing_or_requires_approval")
+                    );
+                }
                 let decision = policy.authorize(self, &synth_patch, &default_track);
                 if decision != AuthDecision::Allowed {
                     let mut rejection = self.reject(synth_actor, "policy_denied");
@@ -7363,11 +7456,13 @@ impl KetWorkspaceServer {
                     }
                 }
                 policy.record_cert(self, &synth_id, &default_track);
+                let supersedes_for_response = synth_patch.parents.clone();
                 self.repo.submit_patch(synth_patch);
                 let (report, quarantined) = self.solve_and_commit_repo(
                     &default_track,
                     Some(synth_id.as_str()),
                     Some(&default_track),
+                    false,
                 )?;
                 let ok = report.advanced_patch_ids.contains(&synth_id);
                 if ok {
@@ -7386,7 +7481,7 @@ impl KetWorkspaceServer {
                             .iter()
                             .any(|s| s.node_id == node_id)
                         {
-                            self.repo.active_superpositions.push(sup);
+                            self.repo.active_superpositions.push(sup.clone());
                         }
                     }
                 }
@@ -7395,14 +7490,41 @@ impl KetWorkspaceServer {
                     .iter()
                     .find(|c| c.patch_ids.contains(&synth_id))
                     .and_then(|c| c.verification.clone());
+                if !ok && verification.as_ref().is_some_and(|v| !v.ok) {
+                    if let Some(state) = self
+                        .repo
+                        .active_superpositions
+                        .iter_mut()
+                        .find(|s| s.node_id == node_id)
+                        .and_then(|s| s.resolution.as_mut())
+                        .filter(|r| r.owner_actor_id == synth_actor && !r.escalated)
+                    {
+                        state.attempt_count = state.attempt_count.saturating_add(1);
+                    }
+                    self.refresh_ownership(None, false);
+                }
                 let mut payload = json!({
                     "ok": ok,
                     "resolutionPatchId": synth_id,
-                    "resolvedNodeId": if ok { Some(node_id) } else { None },
+                    "resolvedNodeId": if ok { Some(&node_id) } else { None },
+                    "resolverActorId": synth_actor,
+                    "supersedes": supersedes_for_response,
                     "frontier": self.repo.frontier_id(),
                     "remainingSuperpositions": self.repo.active_superpositions.len(),
                     "quarantinedPatches": quarantined,
                 });
+                let reviewed = self
+                    .repo
+                    .active_superpositions
+                    .iter()
+                    .find(|s| s.node_id == node_id)
+                    .unwrap_or(&sup);
+                add_ownership(&mut payload, reviewed);
+                payload["witnessIds"] = json!(sup
+                    .variants
+                    .iter()
+                    .flat_map(|v| v.witnesses.iter().map(|w| &w.id))
+                    .collect::<BTreeSet<_>>());
                 if let Some(ver) = verification {
                     payload["verification"] = json!(ver);
                 }
@@ -10164,6 +10286,7 @@ pub fn init_ket_workspace_with_options(
 
     let mut cfg = PersistedKetConfig {
         remotes: BTreeMap::new(),
+        superposition: SuperpositionPolicy::default(),
         version: 1,
         domain: "ket.local".to_string(),
         policies,

@@ -65,6 +65,16 @@ struct DepsArgs {
 }
 
 #[derive(clap::Args)]
+struct SuperpositionPolicyArgs {
+    /// JSON file containing the complete superposition policy
+    file: PathBuf,
+    #[arg(long, default_value = ".")]
+    src: PathBuf,
+    #[arg(long)]
+    store: Option<PathBuf>,
+}
+
+#[derive(clap::Args)]
 struct LandArgs {
     work_dir: Option<PathBuf>,
     #[arg(long)]
@@ -142,6 +152,8 @@ struct CheckArgs {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Replace the workspace superposition policy and update the config trust anchor
+    SuperpositionPolicy(Box<SuperpositionPolicyArgs>),
     /// Inspect or refresh local dependency environments
     Deps(Box<DepsArgs>),
     #[command(flatten)]
@@ -350,6 +362,12 @@ fn run(cli: Cli) -> Result<(), String> {
         ket_daemon::workspace::use_probe_process()?;
     }
     match cli.command {
+        Commands::SuperpositionPolicy(args) => {
+            let bytes = std::fs::read(&args.file).map_err(|e| e.to_string())?;
+            let policy = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+            return KetWorkspaceServer::new(args.src, args.store, McpProfile::Full)?
+                .set_superposition_policy(policy);
+        }
         Commands::ProbeWorker { source, store } => {
             return ket_daemon::workspace::run_probe_worker(&source, &store)
         }

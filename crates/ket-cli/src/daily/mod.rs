@@ -341,7 +341,10 @@ pub(super) fn run(command: Command) -> Result<(), String> {
     let (src, store, lens_dir, _manifest) = resolve_workspace_context(None, None)?;
     let mut ws = KetWorkspaceServer::new(src, store, McpProfile::Full)?;
     match command {
-        Command::Status { json } => tree::inspect(&ws, &lens_dir, false, None, json, None),
+        Command::Status { json } => {
+            ws.refresh_superpositions()?;
+            tree::inspect(&ws, &lens_dir, false, None, json, None)
+        }
         Command::Diff { target, format } => {
             tree::inspect(&ws, &lens_dir, true, target.as_deref(), false, format)
         }

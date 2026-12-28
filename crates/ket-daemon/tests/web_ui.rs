@@ -437,6 +437,12 @@ fn end_to_end_signed_superposition_collapse_fails_closed_and_lands_with_ml_dsa_8
         .read_json()
         .unwrap();
     assert_eq!(sups["superpositions"].as_array().unwrap().len(), 1);
+    let active = &sups["superpositions"][0];
+    assert_eq!(active["ownerActorId"], "agent-b");
+    assert_eq!(active["canSelfResolve"], true);
+    assert_eq!(active["attemptCount"], 0);
+    assert_eq!(active["escalated"], false);
+    assert!(active["createdAt"].is_u64());
     let node_id = sups["superpositions"][0]["nodeId"].as_str().unwrap().to_string();
 
     let unified_code = "export function f(): number { return 3; }";

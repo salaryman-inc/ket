@@ -215,6 +215,9 @@ pub(crate) fn compute_config_trust_anchor_mac(
     if !cfg.remotes.is_empty() {
         canonical["remotes"] = serde_json::json!(&cfg.remotes);
     }
+    if cfg.superposition != super::SuperpositionPolicy::default() {
+        canonical["superposition"] = serde_json::json!(&cfg.superposition);
+    }
     if cfg.git_export != ket_core::GitExportPolicy::default() {
         canonical["gitExport"] = serde_json::json!(&cfg.git_export);
     }
@@ -243,6 +246,9 @@ pub(crate) fn compute_state_trust_anchor_mac(
         "quarantinedPatches": &state.quarantined_patches,
         "consumedActionNonces": &state.consumed_action_nonces,
     });
+    if state.superpositions.iter().any(|s| s.resolution.is_some()) {
+        canonical["superpositions"] = serde_json::json!(&state.superpositions);
+    }
     if !state.excision_records.is_empty() {
         canonical["excisionRecords"] = serde_json::json!(&state.excision_records);
     }

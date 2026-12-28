@@ -66,7 +66,7 @@ fn edit(ws: &mut KetWorkspaceServer, key: &ActorKeyPair, name: &str, num: usize)
     };
     assert!(ws
         .land_ops_patch_with_signer(
-            "dev",
+            &key.actor_id,
             "local",
             ws.repo.frontier_id(),
             vec![],
@@ -582,4 +582,31 @@ fn native_sync_blocks_publishing_unsettled_tentative_patches() {
     let stats = remote::push(&reopened, remote_dir.path()).unwrap();
     assert_eq!(stats.frontier, "F1");
     assert_eq!(stats.new_entries, 1);
+}
+
+#[test]
+fn diverged_remote_collision_escalates_on_reconciliation() {
+    let (_dir, mut upstream, key) = fixture();
+    let remote = tempdir().unwrap();
+    let copy = tempdir().unwrap();
+    edit(&mut upstream, &key, "price", 14);
+    remote::push(&upstream, remote.path()).unwrap();
+    let root = copy.path().join("project");
+    fs::create_dir_all(&root).unwrap();
+    let (_, _, replica) =
+        init_ket_workspace_in(&root, "replica", Some(&copy.path().join("ket-home"))).unwrap();
+    let mut local = open(copy.path());
+    local.keys.register_public_key("dev", &key.public_key_b64);
+    remote::pull(&mut local, remote.path()).unwrap();
+    edit(&mut local, &replica, "tax", 21);
+    edit(&mut upstream, &key, "tax", 22);
+    remote::push(&upstream, remote.path()).unwrap();
+    let stats = remote::sync(&mut local, remote.path()).unwrap();
+    assert_eq!(stats.superpositions, 1);
+    let ownership = local.repo.active_superpositions[0]
+        .resolution
+        .as_ref()
+        .unwrap();
+    assert_eq!(ownership.escalation_reason.as_deref(), Some("remote_sync"));
+    assert!(!ownership.can_self_resolve);
 }

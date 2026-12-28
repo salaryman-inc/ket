@@ -547,7 +547,11 @@ fn repeated_syncs_retain_original_f0_base_across_restart_and_mixed_land() {
     assert_eq!(report.landed_patches.len(), 1);
     assert_eq!(report.superpositions.len(), 1);
     assert_eq!(report.superpositions[0].node_id, "fn_m_a");
+    let ownership = report.superpositions[0].resolution.as_ref().unwrap();
+    assert_eq!(ownership.owner_actor_id, "dev");
+    assert!(ownership.can_self_resolve);
     let formatted = report.format_human();
+    assert!(formatted.contains("canSelfResolve=true"), "{formatted}");
     assert!(
         formatted.contains("Partially landed") && formatted.contains("Superposition on m::a"),
         "{formatted}"

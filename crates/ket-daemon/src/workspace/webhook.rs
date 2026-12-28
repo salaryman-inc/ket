@@ -189,18 +189,35 @@ impl WebhookOutbox {
         max_attempts: u32,
         redaction: &RedactionRegistry,
     ) -> Result<usize, String> {
+        let payloads = events
+            .iter()
+            .map(|event| {
+                serde_json::to_value(event)
+                    .map(|payload| (event.kind.as_event_name(), payload))
+                    .map_err(|e| format!("Serialize webhook event: {e}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        self.enqueue_payloads(&payloads, urls, now_unix, max_attempts, redaction)
+    }
+
+    fn enqueue_payloads(
+        &mut self,
+        events: &[(&str, serde_json::Value)],
+        urls: &[String],
+        now_unix: u64,
+        max_attempts: u32,
+        redaction: &RedactionRegistry,
+    ) -> Result<usize, String> {
         if events.is_empty() || urls.is_empty() {
             return Ok(0);
         }
         let mut added = 0usize;
         let max_attempts = max_attempts.max(1);
-        for event in events {
+        for (kind, payload) in events {
             self.last_seq = self.last_seq.saturating_add(1);
             let seq = self.last_seq;
-            let payload = serde_json::to_value(event)
-                .map_err(|e| format!("Serialize webhook event: {e}"))?;
-            let envelope = KetEvent::new(seq, event.kind.as_event_name(), "local", payload)
-                .with_timestamp(now_unix);
+            let envelope =
+                KetEvent::new(seq, *kind, "local", payload.clone()).with_timestamp(now_unix);
             let mut value = serde_json::to_value(&envelope)
                 .map_err(|e| format!("Serialize webhook event envelope: {e}"))?;
             redaction.redact_json_value(&mut value);
@@ -304,10 +321,14 @@ pub(crate) fn stage_outbox_for_transaction(
     ket_dir: &Path,
     staged_events: &[ProposalEvent],
     urls: &[String],
+    escalations: &[serde_json::Value],
+    resolver_urls: &[String],
     config: &WebhookConfig,
     redaction: &RedactionRegistry,
 ) -> Result<Option<(OutboxLock, String, usize)>, String> {
-    if staged_events.is_empty() || urls.is_empty() {
+    if (staged_events.is_empty() || urls.is_empty())
+        && (escalations.is_empty() || resolver_urls.is_empty())
+    {
         return Ok(None);
     }
     let guard = OutboxLock::acquire(ket_dir)?;
@@ -319,6 +340,19 @@ pub(crate) fn stage_outbox_for_transaction(
         config.outbox_max_attempts,
         redaction,
     )?;
+    let payloads: Vec<_> = escalations
+        .iter()
+        .cloned()
+        .map(|p| (ket_core::event_types::SUPERPOSITION_ESCALATED, p))
+        .collect();
+    let added = added
+        + outbox.enqueue_payloads(
+            &payloads,
+            resolver_urls,
+            unix_now_secs(),
+            config.outbox_max_attempts,
+            redaction,
+        )?;
     if added == 0 {
         return Ok(None);
     }

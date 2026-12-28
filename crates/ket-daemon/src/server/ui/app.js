@@ -407,6 +407,11 @@
             '<button type="button" class="sup-item' + active + '" data-node="' + escapeHtml(s.nodeId) + '">' +
             '<div class="sup-sym">' + escapeHtml(s.symbol) + "</div>" +
             '<div class="sup-sub mono">' + escapeHtml(s.nodeId) + "</div>" +
+            (s.ownerActorId ? '<div class="sup-sub">Owner ' + escapeHtml(s.ownerActorId) +
+              " · " + Math.max(0, Math.floor(Date.now() / 1000) - Number(s.createdAt)) + "s · " +
+              Number(s.attemptCount) + " failed attempts · " +
+              (s.escalated ? "Escalated (" + escapeHtml(s.escalationReason) + ")" :
+                s.canSelfResolve ? "Owner can resolve" : "Independent resolver required") + "</div>" : "") +
             '<div class="sup-sub">' + (s.variants || []).length + " variants (" + escapeHtml(authors) + ")</div>" +
             "</button>"
           );

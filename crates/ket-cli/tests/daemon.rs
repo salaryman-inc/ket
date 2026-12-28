@@ -246,6 +246,13 @@ fn remote_mutations_preserve_config_and_reject_secrets_and_tampering() {
         assert!(!String::from_utf8_lossy(&output.stderr).contains("secret"));
     }
     repo.ok(&["remote", "add", "origin", "../local"]);
+    fs::write(
+        repo.root.join(".ket/policy.json"),
+        r#"{"escalationTimeoutSecs":73}"#,
+    )
+    .unwrap();
+    repo.ok(&["superposition-policy", ".ket/policy.json"]);
+    assert!(repo.ok(&["remote", "list"]).contains("origin"));
     assert!(!repo
         .run(&["remote", "add", "origin", "../other"])
         .status
@@ -258,6 +265,7 @@ fn remote_mutations_preserve_config_and_reject_secrets_and_tampering() {
     let raw = fs::read_to_string(&config).unwrap();
     assert!(!raw.contains("upstream-secret"));
     let mut value: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(value["superposition"]["escalationTimeoutSecs"], 73);
     value["remotes"]["origin"]["url"] = "https://host/v1/repos/a/b".into();
     fs::write(config, value.to_string()).unwrap();
     assert!(!repo.run(&["daemon", "start"]).status.success());

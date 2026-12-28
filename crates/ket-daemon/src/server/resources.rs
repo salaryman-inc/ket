@@ -96,7 +96,9 @@ pub(super) fn affected(uri: &str, event: &str) -> bool {
         "finality" | "pending" | "frontier.pending" => uri == "ket://status",
         "tracks" => uri == "ket://tracks",
         e if e.starts_with("frontier.") => uri != "ket://superpositions",
-        e if e.starts_with("superposition.") => {
+        e if e.starts_with("superposition.")
+            || e == ket_core::event_types::SUPERPOSITION_ESCALATED =>
+        {
             matches!(uri, "ket://status" | "ket://superpositions")
         }
         e if e.starts_with("security.") || e.starts_with("crl.") => true,
@@ -117,6 +119,7 @@ mod tests {
         assert!(affected("ket://tracks", "proposal.created"));
         assert!(affected("ket://frontier", "frontier.advanced"));
         assert!(affected("ket://superpositions", "superposition.opened"));
+        assert!(affected("ket://superpositions", "superposition_escalated"));
         for uri in [
             "ket://status",
             "ket://frontier",

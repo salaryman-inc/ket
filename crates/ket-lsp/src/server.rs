@@ -119,7 +119,7 @@ impl LspServer {
                 .iter()
                 .map(|v| format!("{} ({})", v.author, v.patch_id))
                 .collect();
-            let msg = if is_valid_node_id(&sup.node_id) {
+            let mut msg = if is_valid_node_id(&sup.node_id) {
                 format!(
                     "Active superposition on {} ({}): {} competing variants [{}]. Run `Open Superposition Diff` or `ket resolve {}`.",
                     sup.symbol,
@@ -137,6 +137,10 @@ impl LspServer {
                     authors.join(" vs ")
                 )
             };
+            if let Some(state) = &sup.resolution {
+                use std::fmt::Write;
+                let _ = write!(msg, " {state}");
+            }
             by_uri.entry(uri).or_default().push(json!({
                 "range": range.to_json(),
                 "severity": 1,
@@ -760,6 +764,7 @@ mod tests {
             frontier: "F1".to_string(),
             superpositions: vec![
                 SuperpositionRecord {
+                    resolution: None,
                     node_id: "fn_m_safeFn".to_string(),
                     symbol: "m::safeFn".to_string(),
                     module: "m".to_string(),
@@ -773,6 +778,7 @@ mod tests {
                     }],
                 },
                 SuperpositionRecord {
+                    resolution: None,
                     node_id: "fn_m_evilFn; touch /tmp/pwn".to_string(),
                     symbol: "m::evilFn".to_string(),
                     module: "m".to_string(),
@@ -786,6 +792,7 @@ mod tests {
                     }],
                 },
                 SuperpositionRecord {
+                    resolution: None,
                     node_id: "--editor".to_string(),
                     symbol: "m::flagFn".to_string(),
                     module: "m".to_string(),
