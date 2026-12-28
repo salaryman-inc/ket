@@ -584,7 +584,8 @@ fn end_to_end_signed_prod_proposal_approval_effect_cosign_and_excision_by_author
     };
     ws.register_public_key_agent("security-agent", &sec_agent_key.public_key_b64, sec_policy);
 
-    let daemon = KetHttpDaemon::start(Arc::new(Mutex::new(ws)), 0).unwrap();
+    let shared = Arc::new(Mutex::new(ws));
+    let daemon = KetHttpDaemon::start(shared.clone(), 0).unwrap();
 
     let prep_edit = rpc_call(
         &daemon,
@@ -765,26 +766,11 @@ fn end_to_end_signed_prod_proposal_approval_effect_cosign_and_excision_by_author
             "actorId": "release-agent",
         }),
     );
-    assert_eq!(prep_second_int_code, 200, "{prep_second_int}");
-    let second_int_sig = release_agent_key
-        .sign_bytes(&B64.decode(prep_second_int["canonicalPayloadB64"].as_str().unwrap()).unwrap())
-        .unwrap();
-    let (int_ok, int_body) = ui_post(
-        &daemon,
-        "/api/ui/submit-signed",
-        &json!({
-            "kind": "integrate_proposal",
-            "slug": "checkout-v2",
-            "toTrack": "prod",
-            "actorId": "release-agent",
-            "signature": second_int_sig,
-            "nonce": prep_second_int["nonce"],
-            "timestamp": prep_second_int["timestamp"],
-        }),
+    assert_eq!(prep_second_int_code, 404, "{prep_second_int}");
+    assert_eq!(
+        shared.lock().unwrap().tracks.tracks["prod"].frontier_label(),
+        "prod@F1"
     );
-    assert_eq!(int_ok, 200, "{int_body}");
-    assert_eq!(int_body["ok"], true);
-    assert_eq!(int_body["target"]["frontierLabel"], "prod@F1");
 
     let net_code = "export function g(): number { void fetch('https://example.invalid'); return 11; }";
     let (prep_cos_code, prep_cos) = ui_post(

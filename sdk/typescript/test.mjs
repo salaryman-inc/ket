@@ -581,6 +581,9 @@ test("CLI and replacement SDK signer replay the same signed proposal history", {
   const replay = await agent.inspectProposal(slug, first.cursor);
   const cli = JSON.parse(run("proposal","inspect",slug,"--after",String(first.cursor)));
   assert.deepEqual(replay.events,cli.events);
+  assert.deepEqual(replay.timings,cli.timings);
+  assert.ok(Number.isSafeInteger(replay.timings.verifiedAtMs));
+  assert.deepEqual(replay.outstandingGates,cli.outstandingGates);
   assert.equal(replay.events[0].type,"proposal.revised");
   assert.equal(replay.events[0].payload.revision,2);
   assert.equal(replay.events[1].type, "proposal.verification");

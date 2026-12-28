@@ -677,17 +677,9 @@ mod tests {
         );
         assert_eq!(approved["ok"], true, "{approved}");
 
-        let integrated = signed_call(
-            &mut ws,
-            "ket_integrate",
-            json!({
-                "proposalSlug": "default-base-prop",
-                "toTrack": "staging",
-                "integratedBy": "reviewer"
-            }),
-            &reviewer,
-        );
-        assert_eq!(integrated["ok"], true, "{integrated}");
+        assert!(!ws.tracks.proposals.contains_key("default-base-prop"));
+        assert_eq!(ws.tracks.tracks["staging"].patch_ids, [pid_a]);
+        assert_eq!(ws.tracks.tracks["staging"].frontier_index, 1);
 
         let kinds: Vec<&str> = ws
             .tracks
@@ -965,11 +957,6 @@ mod tests {
             (
                 "ket_integrate",
                 json!({"fromTrack":"dev","toTrack":"staging","integratedBy":"reviewer"}),
-                &human,
-            ),
-            (
-                "ket_integrate",
-                json!({"proposalSlug":"feature","toTrack":"prod","integratedBy":"reviewer"}),
                 &human,
             ),
             (
@@ -3546,17 +3533,9 @@ mod tests {
             &release_bot,
         );
         assert_eq!(rel_ok["ok"], true, "{rel_ok}");
-        let integrated = signed_call(
-            &mut ws,
-            "ket_integrate",
-            json!({
-                "proposalSlug": "feat-agent-approved",
-                "toTrack": "prod",
-                "integratedBy": "release-bot"
-            }),
-            &release_bot,
-        );
-        assert_eq!(integrated["ok"], true, "{integrated}");
+        assert!(!ws.tracks.proposals.contains_key("feat-agent-approved"));
+        assert_eq!(ws.tracks.tracks["prod"].patch_ids, [landed_pid]);
+        assert_eq!(ws.tracks.tracks["prod"].frontier_index, 1);
 
         let mut p_drop = ket_core::CausalPatch {
             id: "p_drop".into(),

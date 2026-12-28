@@ -247,8 +247,8 @@ fn tracks_approval_and_excision_persist() {
             ".ket/reviewer.json"
         ]
     )
-    .contains("approved=[reviewer]"));
-    assert!(ket(root, &["integrate", "proposal:test", "prod"]).contains("prod@F1"));
+    .contains("prod@F1"));
+    assert_eq!(server(root).tracks.tracks["prod"].frontier_index, 1);
     assert!(fails(root, &["excise", "alice"]).contains("cannot excise self"));
     assert!(ket(
         root,
@@ -564,6 +564,23 @@ fn proposal_combine_auto_rebase_and_verified_promotion_gate() {
     fs::write(root.join("b.py"), "def tax():\n    return 20\n").unwrap();
     ket(root, &["land"]);
 
+    let mut setup = server(root);
+    let operator = ket_crypto::ActorKeyPair::generate("operator").unwrap();
+    setup.register_public_key_agent(
+        "operator",
+        &operator.public_key_b64,
+        ket_crypto::CapabilityPolicy::operator_full(),
+    );
+    setup
+        .policies
+        .get_mut("alice")
+        .unwrap()
+        .can_approve_tracks
+        .clear();
+    setup.persist_all().unwrap();
+    let key = key_home(root).join("operator.json");
+    fs::write(&key, serde_json::to_vec(&operator).unwrap()).unwrap();
+    drop(setup);
     ket(root, &["proposal", "create", "feat-a", "--base", "staging", "p_1_alice"]);
     ket(root, &["proposal", "create", "feat-b", "--base", "staging", "p_2_alice"]);
     ket(root, &["proposal", "create", "dev-watch", "--base", "dev", "p_1_alice"]);
@@ -588,7 +605,16 @@ fn proposal_combine_auto_rebase_and_verified_promotion_gate() {
     assert_eq!(ws_after_dev.tracks.proposals["bundle"].rebase_count, 0);
     drop(ws_after_dev);
 
-    ket(root, &["integrate", "dev", "staging"]);
+    ket(
+        root,
+        &[
+            "integrate",
+            "dev",
+            "staging",
+            "--key-file",
+            key.to_str().unwrap(),
+        ],
+    );
     let ws_after_staging = server(root);
     assert_eq!(ws_after_staging.tracks.proposals["bundle"].rebase_count, 1);
     assert_eq!(
@@ -598,7 +624,7 @@ fn proposal_combine_auto_rebase_and_verified_promotion_gate() {
     assert_eq!(ws_after_staging.tracks.proposals["feat-a"].rebase_count, 1);
 
     let mut ws = ws_after_staging;
-    let alice = ws.local_signer().unwrap();
+
     let bot_a = ket_crypto::ActorKeyPair::generate("bot-a").unwrap();
     let bot_b = ket_crypto::ActorKeyPair::generate("bot-b").unwrap();
     ws.register_public_key_agent("bot-a", &bot_a.public_key_b64, ket_crypto::CapabilityPolicy::default());
@@ -626,8 +652,8 @@ fn proposal_combine_auto_rebase_and_verified_promotion_gate() {
     let integrate_witness = signed_tool(
         &mut ws,
         "ket_integrate",
-        json!({"fromTrack": "dev", "toTrack": "staging", "integratedBy": "alice"}),
-        &alice,
+        json!({"fromTrack": "dev", "toTrack": "staging", "integratedBy": "operator"}),
+        &operator,
     )
     .unwrap();
     assert_eq!(integrate_witness["ok"], true, "{integrate_witness}");
@@ -685,8 +711,8 @@ fn proposal_combine_auto_rebase_and_verified_promotion_gate() {
     let conflict_combine = signed_tool(
         &mut ws,
         "ket_proposal_combine",
-        json!({"slug": "conf-merged", "author": "alice", "sourceSlugs": ["conf-a", "conf-b"]}),
-        &alice,
+        json!({"slug": "conf-merged", "author": "operator", "sourceSlugs": ["conf-a", "conf-b"]}),
+        &operator,
     )
     .unwrap();
     assert_eq!(conflict_combine["proposal"]["clean"], false, "{conflict_combine}");
@@ -700,16 +726,16 @@ fn proposal_combine_auto_rebase_and_verified_promotion_gate() {
     let integrate_conflict = signed_tool(
         &mut ws,
         "ket_integrate",
-        json!({"proposalSlug": "conf-merged", "toTrack": "staging", "integratedBy": "alice"}),
-        &alice,
+        json!({"proposalSlug": "conf-merged", "toTrack": "staging", "integratedBy": "operator"}),
+        &operator,
     );
     assert!(integrate_conflict.is_err());
 
     let stale_conflict = signed_tool(
         &mut ws,
         "ket_integrate",
-        json!({"proposalSlug": "conf-a", "toTrack": "staging", "integratedBy": "alice"}),
-        &alice,
+        json!({"proposalSlug": "conf-a", "toTrack": "staging", "integratedBy": "operator"}),
+        &operator,
     );
     assert!(
         stale_conflict.is_err(),
@@ -743,8 +769,8 @@ fn proposal_combine_auto_rebase_and_verified_promotion_gate() {
     let blocked = signed_tool(
         &mut ws,
         "ket_integrate",
-        json!({"proposalSlug": "bad-tax", "toTrack": "staging", "integratedBy": "alice"}),
-        &alice,
+        json!({"proposalSlug": "bad-tax", "toTrack": "staging", "integratedBy": "operator"}),
+        &operator,
     )
     .unwrap();
     assert_eq!(blocked["ok"], false, "{blocked}");
@@ -1577,10 +1603,10 @@ fn proposal_revision_lifecycle_runs_destination_probes_and_replays_after_restart
     let parse = |s: String| serde_json::from_str::<serde_json::Value>(&s).unwrap();
     run(
         &["proposal", "create", "rates", "--base", "prod", "p_1_alice"],
-        true,
+        false,
     );
     let verify = ["proposal", "verify", "rates", "--expected-revision", "1"];
-    let outage = parse(run(&verify, false));
+    let outage = parse(run(&["proposal", "inspect", "rates"], false));
     assert_eq!(outage["state"], "infrastructure_unavailable", "{outage}");
     assert_eq!(outage["events"][1]["payload"]["retryable"], true);
     let failed = parse(run(&verify, true));
@@ -1649,12 +1675,16 @@ fn proposal_revision_lifecycle_runs_destination_probes_and_replays_after_restart
         ],
         true,
     );
-    run(&["integrate", "proposal:rates", "prod"], true);
+
     let history = parse(run(
         &["proposal", "inspect", "rates", "--diff-revision", "1"],
         true,
     ));
-    assert_eq!(history["outcome"], "integrated");
+    assert_eq!(history["outcome"], "integrated", "{history}");
+    assert!(history["timings"]["integrationDelayMs"].is_u64());
+    assert!(
+        history["timings"]["verifiedAtMs"].as_u64() <= history["timings"]["reviewedAtMs"].as_u64()
+    );
     assert_eq!(history["revisions"].as_array().unwrap().len(), 3);
     assert_eq!(history["diff"].as_array().unwrap().len(), 1);
     assert_eq!(

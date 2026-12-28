@@ -367,7 +367,6 @@
           "</div>" +
           '<div class="btn-row">' +
           '<button class="btn btn-sm btn-primary" data-approve-slug="' + escapeHtml(p.slug) + '" data-target-track="' + escapeHtml(targetTrack) + '" type="button">Approve</button>' +
-          '<button class="btn btn-sm btn-success" data-integrate-slug="' + escapeHtml(p.slug) + '" data-target-track="' + escapeHtml(targetTrack) + '" type="button">Integrate into ' + escapeHtml(targetTrack) + "</button>" +
           "</div>" +
           "</div>"
         );
@@ -378,14 +377,6 @@
       btn.addEventListener("click", () => {
         $("apr-slug").value = btn.getAttribute("data-approve-slug");
         $("apr-kind").value = "proposal_approve";
-        $("apr-track").value = btn.getAttribute("data-target-track") || defaultProposalBase;
-        activateTab("approvals");
-      });
-    });
-    el.querySelectorAll("[data-integrate-slug]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        $("apr-slug").value = btn.getAttribute("data-integrate-slug");
-        $("apr-kind").value = "integrate_proposal";
         $("apr-track").value = btn.getAttribute("data-target-track") || defaultProposalBase;
         activateTab("approvals");
       });

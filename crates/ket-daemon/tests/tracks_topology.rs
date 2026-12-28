@@ -368,18 +368,7 @@ fn branching_dag_enforces_integrate_from_prevents_proposal_bypass_and_binds_appr
     .unwrap();
     assert_eq!(eu_approved["ok"], true, "{eu_approved}");
 
-    let to_eu_prod = signed_tool(
-        &mut ws,
-        "ket_integrate",
-        json!({
-            "proposalSlug": "release-v1",
-            "toTrack": "eu-prod",
-            "integratedBy": "operator"
-        }),
-        &op,
-    )
-    .unwrap();
-    assert_eq!(to_eu_prod["ok"], true, "{to_eu_prod}");
+    assert!(!ws.tracks.proposals.contains_key("release-v1"));
     assert_eq!(ws.tracks.tracks["eu-prod"].patch_ids, vec![dev_pid.clone()]);
 
     let us_prop = signed_tool(
@@ -407,18 +396,7 @@ fn branching_dag_enforces_integrate_from_prevents_proposal_bypass_and_binds_appr
     )
     .unwrap();
     assert_eq!(us_approved_2["ok"], true, "{us_approved_2}");
-    let to_us_prod = signed_tool(
-        &mut ws,
-        "ket_integrate",
-        json!({
-            "proposalSlug": "release-us-v1",
-            "toTrack": "us-prod",
-            "integratedBy": "operator"
-        }),
-        &op,
-    )
-    .unwrap();
-    assert_eq!(to_us_prod["ok"], true, "{to_us_prod}");
+    assert!(!ws.tracks.proposals.contains_key("release-us-v1"));
     assert_eq!(ws.tracks.tracks["us-prod"].patch_ids, vec![dev_pid]);
 
     let reverse_direct = signed_tool(
@@ -618,18 +596,7 @@ fn selective_backports_preserve_destination_only_patches_and_verify_resulting_st
     .unwrap();
     assert_eq!(backport_approved["ok"], true, "{backport_approved}");
 
-    let backport_ok = signed_tool(
-        &mut ws,
-        "ket_integrate",
-        json!({
-            "proposalSlug": "backport-sec-fix",
-            "toTrack": "release-1",
-            "integratedBy": "operator"
-        }),
-        &op,
-    )
-    .unwrap();
-    assert_eq!(backport_ok["ok"], true, "{backport_ok}");
+    assert!(!ws.tracks.proposals.contains_key("backport-sec-fix"));
 
     let release_patch_ids = &ws.tracks.tracks["release-1"].patch_ids;
     assert!(

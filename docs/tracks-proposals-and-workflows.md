@@ -5,7 +5,6 @@ In Git, teams create dozens of long-lived branches that drift out of date every 
 A **Track** is a named line of development with its own advancing Frontier and policies. **Land** submits new changes to a Track. **Integrate** incorporates existing changes from a Track or Proposal into a destination Track while preserving destination-only work. **Approve** authorizes a candidate under policy. Neither landing nor integrating implies deployment—deployment belongs to external systems consuming Ket's lifecycle events.
 
 > **Implementing M1–M2 Roadmap Issues?** Several remaining lifecycle upgrades are tracked on `main` (clean breaks, no deprecated aliases):
-> - Automatic Proposal integration once the final required gate passes ([#230](https://github.com/salaryman-inc/ket/issues/230)) and structured revision history / immediate failure feedback ([#231](https://github.com/salaryman-inc/ket/issues/231)).
 > - Auto-managed **`ket daemon`** + `remotes.origin` ([#194](https://github.com/salaryman-inc/ket/issues/194)) and `ket clone` / `ket login` ([#212](https://github.com/salaryman-inc/ket/issues/212)).
 > - First-class stored/synced **`Goal`** lifecycle (`open` → explicit `complete` → `integrated`, automatic safety regressions to `open`/`degraded`, and `ket goal abort` whole-goal excision) ([#209](https://github.com/salaryman-inc/ket/issues/209)).
 >
@@ -47,7 +46,7 @@ ket track show eu-prod
 
 ### Integration Invariants
 
-- **Independent Track Frontiers:** Changes landed on `dev` never leak into `prod` or `eu-prod` until explicitly integrated (including across restarts and checkpoints).
+- **Independent Track Frontiers:** Changes landed on `dev` never leak into `prod` or `eu-prod` until an authorized integration (including across restarts and checkpoints).
 - **Preserve destination-only work:** `ket integrate <source> <destination>` (and MCP `ket_integrate`) merges source patches onto the destination Track's current Frontier without discarding patches that landed only on the destination.
 - **Source restrictions & selective backports:** A track with non-empty `integrateFrom` rejects direct integrations from unlisted tracks and rejects proposals whose patches violate the upstream path. To selectively backport a specific fix onto a maintenance track (for example `main` → `release-1`, where `release-1` declares `integrateFrom: ["main"]` and `requireApproval: true`, while `main` does **not** list `release-1`), submit a targeted Proposal containing only the fix patches authorized by an independent principal holding `canApproveProposals` + `canApproveTracks` for `release-1`. Destination-only patches on `release-1` stay preserved, unrelated `main` patches stay excluded, and no reverse `release-1` → `main` path is granted.
 - **Target-bound approval, secret scopes & verification:** Integrating into a destination Track enforces `requireApproval` (`approver != author`, cryptographically bound to `workspaceId`, `targetTrack`, `baseFrontier`, and `patchIdsDigest`), verifies referenced `.env`/`SecretNode` values against the destination's `secretScope`, checks `minVerificationTier`, and runs full verification (including any `requireOnIntegrateTracks` behavioral probes) on the resulting destination graph before advancing the Frontier.
@@ -56,11 +55,19 @@ ket track show eu-prod
 
 ## 3. Proposals: Submission as Integration Request, Approval as Authorization
 
-Submitting a Proposal requests integration into the selected Track. Ket records a revision and evaluates compatibility immediately. Verification and independent review can proceed in either order. The final integration command checks authorization and reruns verification before advancing the Track.
+Submitting a Proposal requests integration into the selected Track. Ket records a revision and evaluates compatibility immediately. Verification and independent review can proceed in either order. Once the final gate passes, Ket advances the Track and records the terminal outcome in the same transaction. Submission and review use signed requests. The proposer can disconnect. The daemon publishes the request before running verification outside the writer, and standalone commands finish their verification before returning. Reopening the workspace resumes interrupted decisions.
+
+On an approval-free Track, the submitter needs integration authority for the destination (`canApproveTracks`). An eligible independent approval can supply that authority. On a gated Track, a human or delegated reviewer must have both `canApproveProposals` and destination rights. Ket rechecks certificate validity, current policy, signed authors, read scope and upstream lineage. A requested attestation tier with no eligible attestation stays blocked. Automatic processing only accepts signed patches present in the local audit log. An external submission needs upstream admission first. Until #209 supplies stored Goal completion, a named Goal must include every active landed patch in that Goal.
+
+### Concurrent changes and protection
+
+An approved revision waiting on checks has priority for five minutes. Ket checks the incoming change together with all protected selections on the destination, including their assumptions and witnesses. For example, renaming a symbol and changing its body can compose. Two competing replacements for the same body cannot. Conflicts return a generic message or a `protected` gate so restricted work stays private. Unapproved work has no priority. Failure, requested edits, supersession, loss of authority and terminal outcomes release protection. A stalled request stays open and must regain eligibility against the current state. Safety rollback and security excision take precedence.
+
+Inspection exposes `timings` in integer Unix milliseconds. Compare `reviewedAtMs` and `verifiedAtMs` with `submittedAtMs` to measure the overlapping gates. `integrationDelayMs` is the time from `lastGatePassedAtMs` to `integratedAtMs`. The terminal event carries the same timings. Absent timestamps are null.
 
 ### Repair and replay
 
-Use one slug throughout a repair. Each submission records an ordered patch selection, patch digests, verified authors, destination, submission Frontier, timestamp and optional Goal. A refresh updates the live Frontier and invalidates verification without incrementing the revision. Historical decisions remain available. The current approval check still requires a matching Frontier. Compatible review transfer and automatic integration belong to [#230](https://github.com/salaryman-inc/ket/issues/230).
+Use one slug throughout a repair. Each submission records an ordered patch selection, patch digests, verified authors, destination, submission Frontier, timestamp and optional Goal. A refresh updates the live Frontier and invalidates verification without incrementing the revision. Historical decisions remain available. Ket checks the signature against its original reviewed Frontier and requires the new base to extend that exact history with compatible changes. A changed dependency, conflicting operation, different revision or different destination requires fresh approval. Refreshed verification is bound to the resulting Track and current check inputs.
 
 ```sh
 ket proposal inspect checkout
@@ -69,7 +76,6 @@ ket proposal revise checkout --expected-revision 1 --goal checkout-fix
 ket proposal request-changes checkout --expected-revision 2 --instructions "Add a zero-total test" --key-file ~/.ket/reviewer.key
 ket proposal revise checkout --expected-revision 2 p_4_coder-1 p_5_coder-1
 ket proposal approve checkout --expected-revision 3 --key-file ~/.ket/reviewer.key
-ket integrate proposal:checkout prod
 ket proposal inspect checkout --diff-revision 1 --after 2
 ```
 
@@ -98,12 +104,11 @@ ket proposal list
 # 3. Independent reviewer authorizes the exact revision for prod (approver != author)
 ket proposal approve checkout --target-track prod --key-file ~/.ket/reviewer.key
 
-# 4. Under #230, passing the final gate integrates automatically without a second action;
-#    on current main, invoke ket integrate to execute the atomic integration immediately:
-ket integrate proposal:checkout prod
+# 4. Inspect the durable result at any time
+ket proposal inspect checkout
 ```
 
-### MCP Example (`ket://tracks`, `ket_tracks`, `ket_proposal_approve`, `ket_integrate`)
+### MCP Example (`ket://tracks`, `ket_tracks`, `ket_proposal_approve`)
 
 Subscribe to `ket://tracks` over Streamable HTTP (`/mcp`) to react to `proposal.created`, `proposal.refreshed`, `proposal.approved`, and `proposal.integrated` without polling:
 
@@ -134,24 +139,13 @@ Subscribe to `ket://tracks` over Streamable HTTP (`/mcp`) to react to `proposal.
   }
 }
 
-// 4. Current main executes atomic integration via ket_integrate
-//    (eliminated as a second manual step once #230 automatic integration lands)
-{
-  "name": "ket_integrate",
-  "arguments": {
-    "proposalSlug": "checkout",
-    "toTrack": "prod",
-    "integratedBy": "release-bot",
-    "prepareOnly": true
-  }
-}
 ```
 
 ### Local Web Review UI Example (`GET /`)
 
 1. Open **Frontier & Tracks** (`GET /`) to view each declared Track (`<name>@F<n>`, `integrateFrom` edges, and `Direct` vs `Approval Gate` badge) alongside the live `/events` `KetEvent` feed (`proposal.created`, `proposal.refreshed`, `proposal.approved`, `proposal.integrated`).
 2. Under **Active Proposals (`proposal:<slug>`)**, each row displays real-time gate status (`clean` vs `<k> conflict(s)`), current `baseFrontier`, `rebaseCount`, authors, and recorded target-bound approvals.
-3. Click **Approve** to open **Cryptographic Approvals**, prepare the `ket-proposal-approve-v2` payload bound to the destination Track, sign locally with `ket sign --payload-b64 <payload>`, and submit. When automatic integration (#230) is enabled, approving the final open gate integrates automatically with no extra click; on current `main`, click **Integrate into `<track>`** to execute and observe `proposal.integrated` live in the SSE stream.
+3. Click **Approve** to open **Cryptographic Approvals**, prepare the `ket-proposal-approve-v2` payload bound to the destination Track, sign locally with `ket sign --payload-b64 <payload>`, and submit. Watch for `proposal.integrated` in the event stream after the last gate passes.
 
 ---
 

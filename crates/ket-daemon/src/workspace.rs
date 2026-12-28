@@ -1924,6 +1924,7 @@ impl KetWorkspaceServer {
         let mut server =
             Self::load_locked(source_dir, store_root, profile, key_home.as_deref(), &lock)?;
         server.key_home_override = key_home;
+        server.resume_decisions(lock)?;
         server.schedule_probes();
         Ok(server)
     }
@@ -3712,7 +3713,25 @@ impl KetWorkspaceServer {
             self.registry.relink_incremental(graph, &touched).map(|_| ())
         };
         let base_graph = self.tracks.materialize_graph_with(base_ids, relink_step)?;
-        let candidate_graph = self.tracks.materialize_graph_with(merged_ids, relink_step)?;
+        let candidate_graph = self
+            .tracks
+            .materialize_graph_with(merged_ids, relink_step)?;
+        if candidate_graph
+            .collect_stale_assumption_conflicts(merged_ids)
+            .iter()
+            .any(|conflict| {
+                let scope_checked = match &conflict.assumption {
+                    Assumption::Contract { node_id, .. }
+                    | Assumption::BehaviorTag { node_id, .. } => base_graph
+                        .get_node(node_id)
+                        .is_some_and(|n| matches!(n.kind, NodeKind::Secret | NodeKind::EnvVar)),
+                    Assumption::Query { .. } => false,
+                };
+                !scope_checked && base_graph.check_assumption(&conflict.assumption).is_ok()
+            })
+        {
+            return Err("Resulting Track has stale assumptions".into());
+        }
         let changed = base_graph.diff_node_ids(&candidate_graph);
         let mut removed = BTreeSet::new();
         let mut track_by_id: BTreeMap<String, Witness> = BTreeMap::new();
@@ -3781,6 +3800,24 @@ impl KetWorkspaceServer {
             &affected,
             &policy,
         );
+        if result.ok
+            && (!result.type_errors.is_empty() || result.witness_results.iter().any(|w| !w.passed))
+        {
+            result.ok = false;
+        }
+        if result.ok
+            && affected.iter().any(|w| {
+                !result
+                    .witness_results
+                    .iter()
+                    .any(|r| r.witness_id == w.id && r.passed)
+            })
+        {
+            result.ok = false;
+            result
+                .type_errors
+                .push("Verification failed (fail-closed): missing witness evidence".into());
+        }
         let mut unavailable = result
             .type_errors
             .iter()
@@ -4204,6 +4241,7 @@ impl KetWorkspaceServer {
             .iter()
             .map(|(track_name, patch)| (track_name.as_str(), patch))
             .collect();
+        self.protect_landings(&validation_batch)?;
         let registry = &self.registry;
         let relink_step = |graph: &mut SemanticGraph, patch: &CausalPatch| {
             let touched = ket_lang::collect_touched_node_ids(std::slice::from_ref(patch));
@@ -5346,6 +5384,7 @@ impl KetWorkspaceServer {
                 .custom_verifier_fingerprint
                 .clone_from(&self.custom_verifier_fingerprint);
             fresh.key_home_override = self.key_home_override.take();
+            fresh.tracks.emitted_events = std::mem::take(&mut self.tracks.emitted_events);
             fresh.read_tracking = std::mem::take(&mut self.read_tracking);
             fresh.narrative = std::mem::take(&mut self.narrative);
             *self = fresh;
@@ -5429,6 +5468,16 @@ impl KetWorkspaceServer {
         checkpoint: bool,
         operation: impl FnOnce(&mut Self) -> Result<T, String>,
     ) -> Result<T, String> {
+        let (value, job) = self.commit_with_decisions(checkpoint, operation)?;
+        self.run_decisions(job)?;
+        Ok(value)
+    }
+
+    fn commit_with_decisions<T>(
+        &mut self,
+        checkpoint: bool,
+        operation: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<(T, Option<(Proposal, u64)>), String> {
         let _lock = self.lock_current()?;
         let before = self.log.entries.len();
         self.clear_staged_webhooks();
@@ -5441,7 +5490,7 @@ impl KetWorkspaceServer {
                 return Err(err);
             }
         };
-        self.record_proposal_refreshes();
+        let job = self.reconcile(false)?;
         self.enforce_metrics_bounds();
         if let Err(err) = self.persist_metadata() {
             self.clear_staged_webhooks();
@@ -5450,7 +5499,7 @@ impl KetWorkspaceServer {
         if checkpoint || self.log.entries.len() > before + 1 {
             self.persist_checkpoint()?;
         }
-        Ok(value)
+        Ok((value, job))
     }
 
     pub fn persist_all(&self) -> Result<(), String> {
@@ -6272,7 +6321,7 @@ impl KetWorkspaceServer {
         if rec.workspace_id != self.workspace_id()
             || rec.slug != prop.slug
             || rec.target_track != to_track
-            || rec.base_frontier != prop.base_frontier
+            || (rec.base_frontier != prop.base_frontier && self.reviewed_base(prop, rec).is_none())
             || rec.patch_ids_digest != prop.patch_ids_digest()
         {
             return false;
@@ -8225,6 +8274,7 @@ impl KetWorkspaceServer {
                     patch_ids,
                 )?;
                 self.submit_revision(&prop, &creator, goal);
+                self.request_integration(&prop, &eff);
                 Ok(json!({ "ok": true, "proposal": prop, "revision": 1 }))
             }
             "ket_proposal_combine" => {
@@ -8290,9 +8340,23 @@ impl KetWorkspaceServer {
                 if derived_authors.is_empty() {
                     derived_authors.insert(creator.clone());
                 }
+                let destination = base_track.or_else(|| {
+                    source_slugs
+                        .first()
+                        .map(|src| self.tracks.proposals[src].base_track.as_str())
+                });
+                if let (Some(track), Some(scope)) = (
+                    destination,
+                    eff.cert.as_ref().and_then(|c| c.scope.as_ref()),
+                ) {
+                    if !allows_pattern(&scope.allowed_tracks, track) {
+                        return Ok(self.reject(&creator, "Combined Proposal out of scope"));
+                    }
+                }
                 let target = json!({
                     "slug": slug,
-                    "baseTrack": base_track,
+                    "baseTrack": destination,
+                    "patchIds": combined_patch_ids,
                     "sourceSlugs": source_slugs,
                 });
                 let sig = args["signature"]
@@ -8319,28 +8383,7 @@ impl KetWorkspaceServer {
                     base_track,
                 )?;
                 self.submit_revision(&composed.proposal, &creator, None);
-                let verification = if composed.proposal.clean {
-                    let base_ids = self
-                        .tracks
-                        .tracks
-                        .get(&composed.proposal.base_track)
-                        .map_or_default(|t| t.patch_ids.clone());
-                    let mut combined = base_ids.clone();
-                    for pid in &composed.proposal.patch_ids {
-                        if !combined.contains(pid) {
-                            combined.push(pid.clone());
-                        }
-                    }
-                    let (result, unavailable) = self.verify_track_transition_for_track(
-                        &base_ids,
-                        &combined,
-                        Some(&composed.proposal.base_track),
-                    )?;
-                    self.record_verification(&composed.proposal, &result, unavailable)?;
-                    Some(result)
-                } else {
-                    None
-                };
+                self.request_integration(&composed.proposal, &eff);
                 Ok(json!({
                     "ok": true,
                     "proposal": composed.proposal,
@@ -8348,7 +8391,6 @@ impl KetWorkspaceServer {
                     "structuralConflicts": composed.structural_conflicts,
                     "superpositions": composed.superpositions,
                     "causalConflicts": composed.causal_conflicts,
-                    "verification": verification,
                 }))
             }
             "ket_proposal_approve" => {
@@ -8718,6 +8760,11 @@ impl KetWorkspaceServer {
                 } else {
                     self.tracks.track_integration_plan(from_track, &to_track)?
                 };
+                if let Err(reason) =
+                    self.protect_transition(&to_track, &merged_ids[base_ids.len()..], proposal_slug)
+                {
+                    return Ok(json!({"ok":false,"status":"protected","reason":reason}));
+                }
                 let (verification, unavailable) = self.verify_track_transition_for_track(
                     &base_ids,
                     &merged_ids,
@@ -8752,7 +8799,16 @@ impl KetWorkspaceServer {
                         "verification": verification,
                     }));
                 }
+                if !self.tracks.tracks[&to_track]
+                    .min_verification_tier
+                    .is_none()
+                {
+                    return Ok(self.reject(&by, "Missing verification attestation for this Track"));
+                }
                 let track_state = if let Some(slug) = proposal_slug {
+                    if let Err(reason) = self.check_manual_gates(&self.tracks.proposals[slug]) {
+                        return Ok(self.reject(&by, &reason));
+                    }
                     let integrated = self.tracks.integrate_proposal(slug, &to_track, &by)?;
                     self.finish_proposal(slug, "integrated", &by, "");
                     integrated
@@ -9309,6 +9365,7 @@ impl KetWorkspaceServer {
             return Ok(rejection);
         }
 
+        self.protect_landings(&[(target_track, &patch)])?;
         let registry = &self.registry;
         let relink_step = |graph: &mut SemanticGraph, patch: &CausalPatch| {
             let touched = ket_lang::collect_touched_node_ids(std::slice::from_ref(patch));

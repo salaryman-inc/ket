@@ -1200,6 +1200,34 @@ impl Dispatcher {
             }
             return Ok(first);
         }
+        if matches!(
+            name,
+            "ket_proposal_create" | "ket_proposal_revise" | "ket_proposal_combine"
+        ) && req["params"]["arguments"]["prepareOnly"] != true
+        {
+            let args = req["params"]["arguments"].clone();
+            let tool = name.to_owned();
+            let state = self.clone();
+            let response = tokio::spawn(async move {
+                let (response, job) = state
+                    .write(move |ws| ws.submission_worker(&tool, &args))
+                    .await?;
+                let events = tokio::task::spawn_blocking(job)
+                    .await
+                    .map_err(|e| format!("Proposal worker failed: {e}"))??;
+                state
+                    .write(move |ws| {
+                        let _lock = ws.lock_current()?;
+                        ws.tracks.emitted_events.extend(events);
+                        Ok(())
+                    })
+                    .await?;
+                Ok::<_, String>(response)
+            })
+            .await
+            .map_err(|e| format!("Proposal task failed: {e}"))?;
+            return Ok(handle_json_rpc(&req, &self.tools, |_, _| response.clone()));
+        }
         if name == "ket_proposal_verify" && req["params"]["arguments"]["prepareOnly"] != true {
             let args = req["params"]["arguments"].clone();
             let job = self.query(move |ws| Ok(ws.proposal_worker(args))).await?;
