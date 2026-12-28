@@ -101,6 +101,14 @@ pub(super) fn affected(uri: &str, event: &str) -> bool {
         {
             matches!(uri, "ket://status" | "ket://superpositions")
         }
+        "security.capability_denial"
+        | "security.auth_failure"
+        | "security.protected_witness_attempt"
+        | "security.effect_escalation"
+        | "security.effect_path_introduced"
+        | "security.sandbox_violation"
+        | "security.canary_leak"
+        | "security.read_probe" => uri == "ket://status",
         e if e.starts_with("security.") || e.starts_with("crl.") => true,
         e if e.starts_with("finality.") => uri == "ket://status",
         e if e.starts_with("proposal.") => uri == "ket://tracks",
@@ -111,6 +119,33 @@ pub(super) fn affected(uri: &str, event: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::affected;
+
+    #[test]
+    fn audit_signals_do_not_invalidate_graph_resources() {
+        use crate::security::{signal, Context, Kind};
+
+        for kind in [
+            Kind::CapabilityDenial,
+            Kind::AuthFailure,
+            Kind::ProtectedWitnessAttempt,
+            Kind::EffectEscalation,
+            Kind::EffectPathIntroduced,
+            Kind::SandboxViolation,
+            Kind::CanaryLeak,
+            Kind::ReadProbe,
+        ] {
+            let (event, _) = signal(kind, &Context::default(), "test");
+            assert!(affected("ket://status", &event));
+            for uri in [
+                "ket://frontier",
+                "ket://superpositions",
+                "ket://tracks",
+                "ket://node/a",
+            ] {
+                assert!(!affected(uri, &event), "{event} invalidated {uri}");
+            }
+        }
+    }
 
     #[test]
     fn finality_changes_status_and_excision_invalidates_all_views() {
