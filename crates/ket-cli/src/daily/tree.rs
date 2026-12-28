@@ -53,10 +53,12 @@ pub(crate) fn initialize(ws: &KetWorkspaceServer) -> Result<(), String> {
 
 pub(crate) fn prepare_land(ws: &mut KetWorkspaceServer, dir: &Path) -> Result<(), String> {
     ensure_lens(ws, dir)?;
-    let base = LocalLensManifest::load(dir)?.base_frontier;
-    if base != ws.repo.frontier_id() {
-        let graph = history::graph_at(ws, &base)?;
-        ws.repo.frontier_snapshots.insert(base, graph);
+    let manifest = LocalLensManifest::load(dir)?;
+    for base in manifest.referenced_base_frontiers() {
+        if base != ws.repo.frontier_id() && !ws.repo.frontier_snapshots.contains_key(&base) {
+            let graph = history::graph_at(ws, &base)?;
+            ws.repo.frontier_snapshots.insert(base, graph);
+        }
     }
     Ok(())
 }
@@ -157,7 +159,7 @@ pub(super) fn inspect(
     } else {
         projected(ws)?
     };
-    let base = match history::graph_at(ws, &m.base_frontier) {
+    let mut base = match history::graph_at(ws, &m.base_frontier) {
         Ok(graph) => graph,
         Err(_) if !ws.excised_patch_ids.is_empty() => {
             println!("Working base predates excision. Run 'ket sync' to refresh it.");
@@ -165,6 +167,26 @@ pub(super) fn inspect(
         }
         Err(e) => return Err(e),
     };
+    if !m.preserved_node_bases.is_empty() {
+        let mut extra_graphs = std::collections::BTreeMap::new();
+        for pb in m.preserved_node_bases.values() {
+            if pb.base_frontier != m.base_frontier
+                && !extra_graphs.contains_key(&pb.base_frontier)
+            {
+                if let Ok(graph) = history::graph_at(ws, &pb.base_frontier) {
+                    extra_graphs.insert(pb.base_frontier.clone(), graph);
+                }
+            }
+        }
+        for (node_id, pb) in &m.preserved_node_bases {
+            if let Some(node) = extra_graphs
+                .get(&pb.base_frontier)
+                .and_then(|g| g.get_node(node_id))
+            {
+                base.upsert_node(node.clone());
+            }
+        }
+    }
     println!(
         "Frontier {}  working base {}",
         ws.repo.frontier_id(),

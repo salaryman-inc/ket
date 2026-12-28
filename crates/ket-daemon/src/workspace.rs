@@ -3795,6 +3795,7 @@ impl KetWorkspaceServer {
             ));
         }
         let patch_id = patch.id.clone();
+        self.ensure_frontier_snapshot(&patch.base_frontier)?;
         self.validate_patch_paths(&patch)?;
         self.validate_causal_parents(&patch)?;
         if let Err(detail) = self.validate_patch_info_flow_against(&self.repo.graph, &patch) {
@@ -5261,6 +5262,72 @@ impl KetWorkspaceServer {
             return Err("remote rewrote previously synced Frontier checkpoint without authorized excision".into());
         }
         Ok(())
+    }
+
+    /// Ensure `frontier` is materialized in `self.repo.frontier_snapshots`, replaying from
+    /// genesis through the signed audit log on demand when an intermediate snapshot was not
+    /// cached at startup.
+    pub(crate) fn ensure_frontier_snapshot(
+        &mut self,
+        frontier: &str,
+    ) -> Result<Option<SemanticGraph>, String> {
+        if let Some(graph) = self.repo.graph_at_frontier(frontier) {
+            return Ok(Some(graph.clone()));
+        }
+        if frontier == self.repo.frontier_id() {
+            self.repo
+                .frontier_snapshots
+                .insert(frontier.to_string(), self.repo.graph.clone());
+            return Ok(Some(self.repo.graph.clone()));
+        }
+        let Some(target_idx) = frontier
+            .strip_prefix('F')
+            .and_then(|s| s.parse::<usize>().ok())
+        else {
+            return Ok(None);
+        };
+        if target_idx > self.repo.frontier_index {
+            return Ok(None);
+        }
+        if target_idx == 0 {
+            let graph = self.genesis_graph.clone().with_store_root(&self.store_root);
+            self.repo
+                .frontier_snapshots
+                .insert("F0".to_string(), graph.clone());
+            return Ok(Some(graph));
+        }
+        let all_entries = self.log.entries_from(0)?;
+        let mut patches = all_entries
+            .iter()
+            .map(|entry| &entry.patch)
+            .filter(|patch| !self.excised_patch_ids.contains(&patch.id))
+            .peekable();
+        let mut graph = self.genesis_graph.clone().with_store_root(&self.store_root);
+        for step in 1..=target_idx {
+            let Some(first) = patches.peek() else {
+                return Ok(None);
+            };
+            let next = format!("F{step}");
+            let mut tips = self.repo.tip_patch_ids_at(&next);
+            if tips.is_empty() {
+                tips.push(first.id.clone());
+            }
+            let mut batch = Vec::with_capacity(tips.len());
+            for id in &tips {
+                let Some(patch) = patches.next().filter(|patch| &patch.id == id) else {
+                    return Ok(None);
+                };
+                batch.push(patch.clone());
+            }
+            let (next_graph, _) =
+                ket_lang::replay_frontier_batch_on_graph(&self.registry, &graph, &batch)?;
+            graph = next_graph.with_store_root(&self.store_root);
+            self.repo
+                .frontier_snapshots
+                .entry(next)
+                .or_insert_with(|| graph.clone());
+        }
+        Ok(Some(graph))
     }
 
     /// Reconstruct each solver advance as a single frontier even if it contains
@@ -8821,7 +8888,7 @@ pub use lens::{
     human_lens_status, hydrate_lens_asset, hydrate_lens_cone, land_human_lens,
     land_human_lens_with_daemon, open_agent_lens, open_human_lens, open_human_lens_with_mode,
     open_lens_for_actor, sync_human_lens, sync_human_lens_with_mode, LensMaterializationMode,
-    LocalLensManifest,
+    LocalLensManifest, PreservedBase,
 };
 
 pub fn init_ket_workspace(

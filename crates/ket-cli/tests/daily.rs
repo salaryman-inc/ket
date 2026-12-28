@@ -704,3 +704,197 @@ fn preview_combine_auto_rebase_and_verified_promotion_gate() {
     assert_eq!(ws.envs.environments["staging"].frontier_index, 2);
     assert!(ws.envs.previews.contains_key("conf-a"));
 }
+
+#[test]
+fn watch_sync_subscribes_to_daemon_sse_preserves_dirty_bases_and_falls_back_to_polling() {
+    use ket_daemon::{open_human_lens, KetHttpDaemon, LocalLensManifest};
+    use std::process::Stdio;
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("project");
+    fs::create_dir_all(&root).unwrap();
+    let initial = "def foo():\n    return 1\n\ndef bar():\n    return 2\n";
+    fs::write(root.join("m.py"), initial).unwrap();
+    ket(&root, &["init", "--actor", "alice"]);
+
+    let lens_a = tempfile::tempdir().unwrap();
+    let lens_b = tempfile::tempdir().unwrap();
+    {
+        let ws = server(&root);
+        open_human_lens(&ws.registry, &ws.repo.graph, lens_a.path(), &ws.repo.frontier_id())
+            .unwrap();
+        open_human_lens(&ws.registry, &ws.repo.graph, lens_b.path(), &ws.repo.frontier_id())
+            .unwrap();
+    }
+
+    let shared = Arc::new(Mutex::new(server(&root)));
+    let mut daemon = KetHttpDaemon::start(shared.clone(), 0).unwrap();
+
+    fs::write(lens_b.path().join("m.py"), initial.replace("return 1", "return 20")).unwrap();
+
+    let mut watcher = Command::new(env!("CARGO_BIN_EXE_ket"))
+        .env("KET_HOME", key_home(&root))
+        .env_remove("KET_SIGNING_KEY")
+        .args([
+            "watch",
+            root.to_str().unwrap(),
+            lens_b.path().to_str().unwrap(),
+            "--sync",
+            "--interval-ms",
+            "60000",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    thread::sleep(Duration::from_millis(200));
+
+    fs::write(
+        lens_a.path().join("m.py"),
+        initial
+            .replace("return 1", "return 10")
+            .replace("return 2", "return 22"),
+    )
+    .unwrap();
+    ket(
+        &root,
+        &[
+            "land",
+            lens_a.path().to_str().unwrap(),
+            "--src",
+            root.to_str().unwrap(),
+            "-m",
+            "agent A updates foo and bar",
+        ],
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut synced_via_sse = false;
+    while Instant::now() < deadline {
+        if let Ok(m) = LocalLensManifest::load(lens_b.path()) {
+            if m.base_frontier == "F1" {
+                synced_via_sse = true;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    let _ = watcher.kill();
+    let _ = watcher.wait();
+    assert!(
+        synced_via_sse,
+        "ket watch --sync should sync F1 via SSE without waiting for 60s poll interval"
+    );
+
+    let b_disk = fs::read_to_string(lens_b.path().join("m.py")).unwrap();
+    assert!(b_disk.contains("return 20"), "{b_disk}");
+    assert!(b_disk.contains("return 22"), "{b_disk}");
+    assert_eq!(shared.lock().unwrap().repo.frontier_id(), "F1");
+
+    let m = LocalLensManifest::load(lens_b.path()).unwrap();
+    assert_eq!(m.base_frontier, "F1");
+    let foo_id = shared.lock().unwrap().repo.graph.find_by_name("foo")[0]
+        .id
+        .clone();
+    assert_eq!(
+        m.preserved_node_bases
+            .get(&foo_id)
+            .map(|p| p.base_frontier.as_str()),
+        Some("F0")
+    );
+
+    let land_err = fails(
+        &root,
+        &[
+            "land",
+            lens_b.path().to_str().unwrap(),
+            "--src",
+            root.to_str().unwrap(),
+            "-m",
+            "agent B concurrent foo edit",
+        ],
+    );
+    assert!(land_err.contains("did not advance"), "{land_err}");
+    {
+        let ws = server(&root);
+        assert_eq!(ws.repo.frontier_id(), "F1");
+        assert_eq!(ws.repo.active_superpositions.len(), 1);
+        assert_eq!(ws.repo.active_superpositions[0].node_id, foo_id);
+        assert!(ws.repo.active_superpositions[0]
+            .variants
+            .iter()
+            .any(|v| v.body.contains("return 10")));
+        assert!(ws.repo.active_superpositions[0]
+            .variants
+            .iter()
+            .any(|v| v.body.contains("return 20")));
+    }
+
+    daemon.stop();
+    let mut offline_watcher = Command::new(env!("CARGO_BIN_EXE_ket"))
+        .env("KET_HOME", key_home(&root))
+        .env_remove("KET_SIGNING_KEY")
+        .args([
+            "watch",
+            root.to_str().unwrap(),
+            lens_b.path().to_str().unwrap(),
+            "--sync",
+            "--interval-ms",
+            "100",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    fs::write(
+        lens_a.path().join("m.py"),
+        initial
+            .replace("return 1", "return 10")
+            .replace("return 2", "return 33"),
+    )
+    .unwrap();
+    ket(
+        &root,
+        &[
+            "land",
+            lens_a.path().to_str().unwrap(),
+            "--src",
+            root.to_str().unwrap(),
+            "-m",
+            "offline bar update",
+        ],
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut synced_offline = false;
+    while Instant::now() < deadline {
+        if let Ok(m) = LocalLensManifest::load(lens_b.path()) {
+            if m.base_frontier == "F2" {
+                synced_offline = true;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    let _ = offline_watcher.kill();
+    let _ = offline_watcher.wait();
+    assert!(
+        synced_offline,
+        "ket watch --sync should fall back to disk polling when daemon is offline"
+    );
+    let b_disk_after = fs::read_to_string(lens_b.path().join("m.py")).unwrap();
+    assert!(b_disk_after.contains("return 20"), "{b_disk_after}");
+    assert!(b_disk_after.contains("return 33"), "{b_disk_after}");
+    let m2 = LocalLensManifest::load(lens_b.path()).unwrap();
+    assert_eq!(
+        m2.preserved_node_bases
+            .get(&foo_id)
+            .map(|p| p.base_frontier.as_str()),
+        Some("F0")
+    );
+}
