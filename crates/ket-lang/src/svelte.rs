@@ -329,6 +329,7 @@ impl LanguageAdapter for SvelteLanguageAdapter {
                     assumptions: vec![],
                     blob_ref: None,
                     secret_metadata: None,
+                    confidentiality: None,
                 });
             }
 
@@ -373,6 +374,7 @@ impl LanguageAdapter for SvelteLanguageAdapter {
                     assumptions: vec![],
                     blob_ref: None,
                     secret_metadata: None,
+                    confidentiality: None,
                 });
             }
 
@@ -405,6 +407,7 @@ impl LanguageAdapter for SvelteLanguageAdapter {
                     assumptions: vec![],
                     blob_ref: None,
                     secret_metadata: None,
+                    confidentiality: None,
                 });
             }
 
@@ -435,6 +438,7 @@ impl LanguageAdapter for SvelteLanguageAdapter {
                     assumptions: vec![],
                     blob_ref: None,
                     secret_metadata: None,
+                    confidentiality: None,
                 });
             }
         }
@@ -639,6 +643,7 @@ impl LanguageAdapter for SvelteLanguageAdapter {
                         assumptions: vec![],
                         blob_ref: None,
                     secret_metadata: None,
+                    confidentiality: None,
                     },
                 });
             }
@@ -666,9 +671,17 @@ impl LanguageAdapter for SvelteLanguageAdapter {
             let mut sv_nodes: Vec<&SemanticNode> = graph
                 .get_nodes_by_module(module)
                 .into_iter()
-                .filter(|n| n.language == "svelte")
+                .filter(|n| n.language == "svelte" && !n.is_opaque_scope())
                 .collect();
             if sv_nodes.is_empty() {
+                continue;
+            }
+            if sv_nodes.iter().all(|n| n.is_body_only()) {
+                if let Some(stub_mod) =
+                    crate::stubs::project_contract_stub_module(graph, module, "svelte")?
+                {
+                    out.push(stub_mod);
+                }
                 continue;
             }
             sv_nodes.sort_by_key(|n| n.order_rank.unwrap_or(9999));
@@ -683,8 +696,14 @@ impl LanguageAdapter for SvelteLanguageAdapter {
                     )
                 })
                 .collect();
-            let markup_node = sv_nodes.iter().copied().find(|n| n.name == "__svelte_markup__");
-            let style_node = sv_nodes.iter().copied().find(|n| n.name == "__svelte_style__");
+            let markup_node = sv_nodes
+                .iter()
+                .copied()
+                .find(|n| n.name == "__svelte_markup__" && !n.is_body_only());
+            let style_node = sv_nodes
+                .iter()
+                .copied()
+                .find(|n| n.name == "__svelte_style__" && !n.is_body_only());
             let open_tag = sv_nodes
                 .iter()
                 .find_map(|n| n.directive.clone())
@@ -714,7 +733,11 @@ impl LanguageAdapter for SvelteLanguageAdapter {
                 script_lines.push(generated_imports.join("\n"));
             }
             for n in &script_nodes {
-                let rendered = render_ts_node_capture_safe(n, graph)?;
+                let rendered = if n.is_body_only() {
+                    crate::stubs::render_node_contract_stub(n, graph)?
+                } else {
+                    render_ts_node_capture_safe(n, graph)?
+                };
                 let trimmed = rendered.trim();
                 if let Some(trivia) = n.leading_trivia.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     if trimmed.is_empty() {

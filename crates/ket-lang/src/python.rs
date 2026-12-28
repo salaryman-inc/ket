@@ -215,6 +215,7 @@ impl LanguageAdapter for PythonLanguageAdapter {
                     assumptions: vec![],
                     blob_ref: None,
                     secret_metadata: None,
+                    confidentiality: None,
                 });
                 continue;
             }
@@ -268,6 +269,7 @@ impl LanguageAdapter for PythonLanguageAdapter {
                     assumptions: vec![],
                     blob_ref: None,
                     secret_metadata: None,
+                    confidentiality: None,
                 });
             }
         }
@@ -453,6 +455,7 @@ impl LanguageAdapter for PythonLanguageAdapter {
                         assumptions: vec![],
                         blob_ref: None,
                     secret_metadata: None,
+                    confidentiality: None,
                     },
                 });
             }
@@ -479,9 +482,17 @@ impl LanguageAdapter for PythonLanguageAdapter {
             let mut py_nodes: Vec<&SemanticNode> = graph
                 .get_nodes_by_module(module)
                 .into_iter()
-                .filter(|n| n.language == "py")
+                .filter(|n| n.language == "py" && !n.is_opaque_scope())
                 .collect();
             if py_nodes.is_empty() {
+                continue;
+            }
+            if py_nodes.iter().all(|n| n.is_body_only()) {
+                if let Some(stub_mod) =
+                    crate::stubs::project_contract_stub_module(graph, module, "py")?
+                {
+                    out.push(stub_mod);
+                }
                 continue;
             }
             py_nodes.sort_by_key(|n| n.order_rank.unwrap_or(9999));
@@ -507,7 +518,10 @@ impl LanguageAdapter for PythonLanguageAdapter {
                 }
                 for edge in &n.edges {
                     if let Some(target) = graph.get_node(&edge.to) {
-                        if target.language == "py" && target.module != *module {
+                        if target.language == "py"
+                            && target.module != *module
+                            && !target.is_opaque_scope()
+                        {
                             let py_mod = if exact_path.ends_with("__init__.py") {
                                 let pkg_prefix = module
                                     .strip_suffix("____init__")
@@ -540,7 +554,11 @@ impl LanguageAdapter for PythonLanguageAdapter {
                 blocks.push(generated_imports.join("\n"));
             }
             for n in &py_nodes {
-                let rendered = render_py_node_capture_safe(n, graph)?;
+                let rendered = if n.is_body_only() {
+                    crate::stubs::render_node_contract_stub(n, graph)?
+                } else {
+                    render_py_node_capture_safe(n, graph)?
+                };
                 let trimmed = rendered.trim();
                 if let Some(trivia) = n
                     .leading_trivia

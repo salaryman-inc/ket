@@ -2,9 +2,9 @@
 use super::KetWorkspaceServer;
 use ket_core::{CausalPatch, GraphOp, NodeKind};
 use ket_crypto::{
-    allows_pattern, authorize_patch_with_context, sign_cert, verify_cert_attenuation,
-    verify_signed_cert_with_crl, ActorKeyPair, AuthDecision, CapabilityPolicy, CertDecision,
-    CertScope, KeyRegistry, ShortLivedCert, SignedCrl,
+    allows_pattern, authorize_patch_with_context, intersect_capability_policies, intersect_patterns,
+    sign_cert, verify_cert_attenuation, verify_signed_cert_with_crl, ActorKeyPair, AuthDecision,
+    CapabilityPolicy, CertDecision, CertScope, KeyRegistry, ShortLivedCert, SignedCrl,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -34,11 +34,11 @@ impl ReadAuthoritySnapshot {
         }
     }
 
-    pub(crate) fn verify_actor(
+    pub(crate) fn resolve_actor_policy(
         &self,
         actor: &str,
         cert_val: &Value,
-    ) -> Result<ActorKeyPair, (String, Option<CertDecision>)> {
+    ) -> Result<(ActorKeyPair, CapabilityPolicy), (String, Option<CertDecision>)> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
@@ -52,7 +52,7 @@ impl ReadAuthoritySnapshot {
                 return Err(("certificate_required".into(), None));
             }
             return match (self.keys.get(actor), self.policies.get(actor)) {
-                (Some(key), Some(_)) => Ok(key.clone()),
+                (Some(key), Some(policy)) => Ok((key.clone(), policy.clone())),
                 _ => Err(("unknown_actor_not_registered".into(), None)),
             };
         }
@@ -75,13 +75,81 @@ impl ReadAuthoritySnapshot {
         ) {
             return Err(("invalid_certificate".into(), Some(decision)));
         }
-        Ok(ActorKeyPair {
-            actor_id: cert.actor_id,
-            algorithm: "ML-DSA-87".to_string(),
-            public_key_b64: cert.subject_public_key_b64,
-            private_key_b64: None,
-        })
+        let policy = resolve_cert_policy_from_maps(
+            &self.access,
+            &self.policies,
+            &self.trusted_cas,
+            &cert,
+            &mut BTreeSet::new(),
+        );
+        Ok((
+            ActorKeyPair {
+                actor_id: cert.actor_id,
+                algorithm: "ML-DSA-87".to_string(),
+                public_key_b64: cert.subject_public_key_b64,
+                private_key_b64: None,
+            },
+            policy,
+        ))
     }
+}
+
+fn resolve_cert_policy_from_maps(
+    access: &AccessControl,
+    policies: &BTreeMap<String, CapabilityPolicy>,
+    trusted_cas: &BTreeMap<String, ActorKeyPair>,
+    cert: &ShortLivedCert,
+    visited: &mut BTreeSet<String>,
+) -> CapabilityPolicy {
+    if !visited.insert(cert.cert_id.clone()) {
+        return CapabilityPolicy::default();
+    }
+    let mut policy = if let Some(parent_id) = &cert.issuer_cert_id {
+        access.issued_certs.get(parent_id).map_or_else(
+            CapabilityPolicy::default,
+            |parent| resolve_cert_policy_from_maps(access, policies, trusted_cas, parent, visited),
+        )
+    } else if let Some(issuer_policy) = policies.get(&cert.issuer_id) {
+        issuer_policy.clone()
+    } else if trusted_cas.contains_key(&cert.issuer_id) {
+        if cert.scope.is_some() {
+            CapabilityPolicy::operator_full()
+        } else {
+            CapabilityPolicy::default()
+        }
+    } else {
+        CapabilityPolicy::default()
+    };
+
+    if let Some(enrolled) = policies.get(&cert.actor_id) {
+        policy = intersect_policies(&policy, enrolled);
+    }
+
+    policy.allowed_nodes = intersect_patterns(&policy.allowed_nodes, &cert.allowed_nodes);
+    if let Some(scope) = &cert.scope {
+        policy.allowed_read_modules =
+            intersect_patterns(&policy.allowed_read_modules, &scope.allowed_read_modules);
+        policy.allowed_secret_scopes =
+            intersect_patterns(&policy.allowed_secret_scopes, &scope.allowed_secret_scopes);
+        policy.allow_new_network_effect &= scope.allow_network_effects;
+        policy.allow_new_db_effect &= scope.allow_db_effects;
+        policy.allow_protected_witness_edits &= scope.allow_protected_witness_edits;
+        policy.can_approve_effects &= scope.can_approve_effects;
+        policy.can_approve_protected_witnesses &= scope.can_approve_protected_witnesses;
+        policy.can_approve_previews &= scope.can_approve_previews;
+        policy.can_approve_envs =
+            intersect_patterns(&policy.can_approve_envs, &scope.can_approve_envs);
+        policy.can_issue_certs &= scope.can_issue_certs;
+        policy.can_land_lens &= scope.can_land_lens;
+        policy.can_sync_remote &= scope.can_sync_remote;
+        policy.can_excise_actors &= scope.can_excise_actors;
+        policy.can_manage_scopes &= scope.can_manage_scopes;
+        policy.can_rotate_deks &= scope.can_rotate_deks;
+    } else {
+        policy = intersect_policies(&policy, &CapabilityPolicy::default());
+    }
+    policy.can_manage_policy = false;
+    policy
 }
 
 fn is_actor_revoked_by_crl(signed_crls: &[SignedCrl], actor: &str, now: u64) -> bool {
@@ -241,40 +309,8 @@ fn allows(patterns: &[String], value: &str) -> bool {
     allows_pattern(patterns, value)
 }
 
-fn intersect_patterns(a: &[String], b: &[String]) -> Vec<String> {
-    if a.iter().any(|p| p == "*") {
-        return b.to_vec();
-    }
-    if b.iter().any(|p| p == "*") {
-        return a.to_vec();
-    }
-    a.iter()
-        .filter(|p| b.iter().any(|q| q == *p))
-        .cloned()
-        .collect()
-}
-
 fn intersect_policies(a: &CapabilityPolicy, b: &CapabilityPolicy) -> CapabilityPolicy {
-    let mut protected: BTreeSet<String> = a.protected_witnesses.iter().cloned().collect();
-    protected.extend(b.protected_witnesses.iter().cloned());
-    CapabilityPolicy {
-        allowed_nodes: intersect_patterns(&a.allowed_nodes, &b.allowed_nodes),
-        allow_new_network_effect: a.allow_new_network_effect && b.allow_new_network_effect,
-        allow_new_db_effect: a.allow_new_db_effect && b.allow_new_db_effect,
-        protected_witnesses: protected.into_iter().collect(),
-        allow_protected_witness_edits: a.allow_protected_witness_edits
-            && b.allow_protected_witness_edits,
-        can_approve_effects: a.can_approve_effects && b.can_approve_effects,
-        can_approve_protected_witnesses: a.can_approve_protected_witnesses
-            && b.can_approve_protected_witnesses,
-        can_approve_previews: a.can_approve_previews && b.can_approve_previews,
-        can_approve_envs: intersect_patterns(&a.can_approve_envs, &b.can_approve_envs),
-        can_issue_certs: a.can_issue_certs && b.can_issue_certs,
-        can_land_lens: a.can_land_lens && b.can_land_lens,
-        can_sync_remote: a.can_sync_remote && b.can_sync_remote,
-        can_excise_actors: a.can_excise_actors && b.can_excise_actors,
-        can_manage_policy: a.can_manage_policy && b.can_manage_policy,
-    }
+    intersect_capability_policies(a, b)
 }
 
 fn deny(reason: &str) -> AuthDecision {
@@ -806,6 +842,10 @@ impl KetWorkspaceServer {
 
         policy.allowed_nodes = intersect_patterns(&policy.allowed_nodes, &cert.allowed_nodes);
         if let Some(scope) = &cert.scope {
+            policy.allowed_read_modules =
+                intersect_patterns(&policy.allowed_read_modules, &scope.allowed_read_modules);
+            policy.allowed_secret_scopes =
+                intersect_patterns(&policy.allowed_secret_scopes, &scope.allowed_secret_scopes);
             policy.allow_new_network_effect &= scope.allow_network_effects;
             policy.allow_new_db_effect &= scope.allow_db_effects;
             policy.allow_protected_witness_edits &= scope.allow_protected_witness_edits;
@@ -818,6 +858,8 @@ impl KetWorkspaceServer {
             policy.can_land_lens &= scope.can_land_lens;
             policy.can_sync_remote &= scope.can_sync_remote;
             policy.can_excise_actors &= scope.can_excise_actors;
+            policy.can_manage_scopes &= scope.can_manage_scopes;
+            policy.can_rotate_deks &= scope.can_rotate_deks;
         } else {
             policy = intersect_policies(&policy, &CapabilityPolicy::default());
         }

@@ -123,6 +123,12 @@ pub struct SyncRefsResponse {
     pub frontier: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crl: Option<SignedCrl>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filtered: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filtered_nodes: Option<Vec<ket_core::SemanticNode>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract_stubs: Option<Vec<ket_core::ProjectedModule>>,
 }
 
 /// Request payload for `POST /v1/repos/{org}/{repo}/sync/push`.
@@ -1054,43 +1060,11 @@ impl RemoteStore for HttpStore {
     }
 }
 
-fn intersect_pattern_lists(a: &[String], b: &[String]) -> Vec<String> {
-    if a.iter().any(|p| p == "*") {
-        return b.to_vec();
-    }
-    if b.iter().any(|p| p == "*") {
-        return a.to_vec();
-    }
-    a.iter()
-        .filter(|p| b.iter().any(|q| q == *p))
-        .cloned()
-        .collect()
-}
-
 fn intersect_capability_policies(
     a: &CapabilityPolicy,
     b: &CapabilityPolicy,
 ) -> CapabilityPolicy {
-    let mut protected: BTreeSet<String> = a.protected_witnesses.iter().cloned().collect();
-    protected.extend(b.protected_witnesses.iter().cloned());
-    CapabilityPolicy {
-        allowed_nodes: intersect_pattern_lists(&a.allowed_nodes, &b.allowed_nodes),
-        allow_new_network_effect: a.allow_new_network_effect && b.allow_new_network_effect,
-        allow_new_db_effect: a.allow_new_db_effect && b.allow_new_db_effect,
-        protected_witnesses: protected.into_iter().collect(),
-        allow_protected_witness_edits: a.allow_protected_witness_edits
-            && b.allow_protected_witness_edits,
-        can_approve_effects: a.can_approve_effects && b.can_approve_effects,
-        can_approve_protected_witnesses: a.can_approve_protected_witnesses
-            && b.can_approve_protected_witnesses,
-        can_approve_previews: a.can_approve_previews && b.can_approve_previews,
-        can_approve_envs: intersect_pattern_lists(&a.can_approve_envs, &b.can_approve_envs),
-        can_issue_certs: a.can_issue_certs && b.can_issue_certs,
-        can_land_lens: a.can_land_lens && b.can_land_lens,
-        can_sync_remote: a.can_sync_remote && b.can_sync_remote,
-        can_excise_actors: a.can_excise_actors && b.can_excise_actors,
-        can_manage_policy: a.can_manage_policy && b.can_manage_policy,
-    }
+    ket_crypto::intersect_capability_policies(a, b)
 }
 
 fn policy_from_sync_cert(cert: &ShortLivedCert, local_enrolled: Option<&CapabilityPolicy>) -> CapabilityPolicy {
@@ -1101,6 +1075,8 @@ fn policy_from_sync_cert(cert: &ShortLivedCert, local_enrolled: Option<&Capabili
             } else {
                 cert.allowed_nodes.clone()
             },
+            allowed_read_modules: scope.allowed_read_modules.clone(),
+            allowed_secret_scopes: scope.allowed_secret_scopes.clone(),
             allow_new_network_effect: scope.allow_network_effects,
             allow_new_db_effect: scope.allow_db_effects,
             protected_witnesses: vec![],
@@ -1114,6 +1090,8 @@ fn policy_from_sync_cert(cert: &ShortLivedCert, local_enrolled: Option<&Capabili
             can_sync_remote: scope.can_sync_remote,
             can_excise_actors: scope.can_excise_actors,
             can_manage_policy: false,
+            can_manage_scopes: scope.can_manage_scopes,
+            can_rotate_deks: scope.can_rotate_deks,
         }
     } else {
         CapabilityPolicy {

@@ -161,6 +161,7 @@ impl MarkdownProseResourceAdapter {
             assumptions: Vec::new(),
             blob_ref: None,
             secret_metadata: None,
+            confidentiality: None,
         }
     }
 
@@ -195,6 +196,7 @@ impl MarkdownProseResourceAdapter {
             assumptions: Vec::new(),
             blob_ref: None,
             secret_metadata: None,
+            confidentiality: None,
         }
     }
 

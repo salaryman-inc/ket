@@ -169,7 +169,7 @@ impl SandboxCapabilities {
 }
 
 /// Execution policy governing OS-level containment for a witness or project test invocation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SandboxPolicy {
     pub allow_network: bool,
     pub require_network_isolation: bool,
@@ -184,6 +184,36 @@ pub struct SandboxPolicy {
     pub extra_read_paths: Vec<PathBuf>,
     pub extra_env: Vec<(String, String)>,
     pub force_unavailable_for_test: bool,
+    /// When `true`, verification runs MUST bypass shared verification caches (e.g. when accessing
+    /// decrypted secrets or decrypted confidential modules).
+    pub bypass_verification_cache: bool,
+    /// Known decrypted secret byte sequences to scrub from compiler/witness `stdout`/`stderr`.
+    pub secret_redaction_values: Vec<Vec<u8>>,
+}
+
+impl fmt::Debug for SandboxPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SandboxPolicy")
+            .field("allow_network", &self.allow_network)
+            .field("require_network_isolation", &self.require_network_isolation)
+            .field("require_filesystem_isolation", &self.require_filesystem_isolation)
+            .field("require_resource_limits", &self.require_resource_limits)
+            .field("unsafe_allow_unsandboxed", &self.unsafe_allow_unsandboxed)
+            .field("max_memory_bytes", &self.max_memory_bytes)
+            .field("max_processes", &self.max_processes)
+            .field("max_cpu_secs", &self.max_cpu_secs)
+            .field("max_output_bytes", &self.max_output_bytes)
+            .field("timeout", &self.timeout)
+            .field("extra_read_paths", &self.extra_read_paths)
+            .field("extra_env_count", &self.extra_env.len())
+            .field("force_unavailable_for_test", &self.force_unavailable_for_test)
+            .field("bypass_verification_cache", &self.bypass_verification_cache)
+            .field(
+                "secret_redaction_values_count",
+                &self.secret_redaction_values.len(),
+            )
+            .finish()
+    }
 }
 
 impl Default for SandboxPolicy {
@@ -210,6 +240,8 @@ impl SandboxPolicy {
             extra_read_paths: Vec::new(),
             extra_env: Vec::new(),
             force_unavailable_for_test: false,
+            bypass_verification_cache: false,
+            secret_redaction_values: Vec::new(),
         }
     }
 
@@ -259,6 +291,36 @@ impl SandboxPolicy {
     /// Return a copy of this policy with an additional scrubbed-safe environment variable.
     pub fn with_extra_env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.extra_env.push((key.into(), value.into()));
+        self
+    }
+
+    /// Return a copy of this policy with an authorized decrypted secret environment variable.
+    ///
+    /// Automatically enables shared verification cache bypass and diagnostic secret scrubbing.
+    pub fn with_secret_env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        let val = value.into();
+        if !val.is_empty() {
+            self.secret_redaction_values.push(val.as_bytes().to_vec());
+        }
+        self.extra_env.push((key.into(), val));
+        self.bypass_verification_cache = true;
+        self
+    }
+
+    /// Return a copy of this policy with verification cache bypass toggled.
+    pub const fn with_bypass_verification_cache(mut self, bypass: bool) -> Self {
+        self.bypass_verification_cache = bypass;
+        self
+    }
+
+    /// Return a copy of this policy with additional secret byte sequences to scrub from diagnostics.
+    pub fn with_secret_redaction_values(mut self, values: impl IntoIterator<Item = Vec<u8>>) -> Self {
+        for v in values {
+            if !v.is_empty() {
+                self.secret_redaction_values.push(v);
+                self.bypass_verification_cache = true;
+            }
+        }
         self
     }
 
@@ -492,6 +554,20 @@ fn run_sandboxed_inner(
             "Witness rejected due to sandbox violation: {:?}",
             output.telemetry.violations
         );
+    }
+    if !policy.secret_redaction_values.is_empty() {
+        output.stdout =
+            crate::secrets::scrub_secrets_from_text(&output.stdout, &policy.secret_redaction_values);
+        output.stderr =
+            crate::secrets::scrub_secrets_from_text(&output.stderr, &policy.secret_redaction_values);
+        output.status_desc = crate::secrets::scrub_secrets_from_text(
+            &output.status_desc,
+            &policy.secret_redaction_values,
+        );
+        if let Some(ref mut detail) = output.telemetry.detail {
+            *detail =
+                crate::secrets::scrub_secrets_from_text(detail, &policy.secret_redaction_values);
+        }
     }
     Ok(output)
 }

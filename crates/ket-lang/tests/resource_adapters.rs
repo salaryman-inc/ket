@@ -164,6 +164,7 @@ impl ResourceAdapter for MagicBinResourceAdapter {
             assumptions: Vec::new(),
             blob_ref: Some(blob_ref.clone()),
             secret_metadata: None,
+            confidentiality: None,
         };
         Ok(ResourceIngestOutput {
             adapter_id: self.id().to_string(),

@@ -269,6 +269,10 @@ pub struct OidcClaimPolicyRule {
     pub allowed_envs: Vec<String>,
     #[serde(default)]
     pub allowed_modules: Vec<String>,
+    #[serde(default)]
+    pub allowed_read_modules: Vec<String>,
+    #[serde(default)]
+    pub allowed_secret_scopes: Vec<String>,
 }
 
 /// Configuration for a trusted OIDC / SSO identity provider registered with the CA.
@@ -882,6 +886,14 @@ fn map_provider_claims(
             if !rule.allowed_modules.is_empty() {
                 mapped_modules = intersect_patterns(&mapped_modules, &rule.allowed_modules);
             }
+            if !rule.allowed_read_modules.is_empty() {
+                ceiling.allowed_read_modules =
+                    intersect_patterns(&ceiling.allowed_read_modules, &rule.allowed_read_modules);
+            }
+            if !rule.allowed_secret_scopes.is_empty() {
+                ceiling.allowed_secret_scopes =
+                    intersect_patterns(&ceiling.allowed_secret_scopes, &rule.allowed_secret_scopes);
+            }
         }
     }
 
@@ -1287,6 +1299,24 @@ impl CaService {
                 scope.allowed_modules, effective_allowed_modules
             )));
         }
+        if !patterns_attenuate(
+            &effective_ceiling.allowed_read_modules,
+            &scope.allowed_read_modules,
+        ) {
+            return Err(CaError::Forbidden(format!(
+                "Requested allowedReadModules {:?} exceeds org/OIDC policy {:?}",
+                scope.allowed_read_modules, effective_ceiling.allowed_read_modules
+            )));
+        }
+        if !patterns_attenuate(
+            &effective_ceiling.allowed_secret_scopes,
+            &scope.allowed_secret_scopes,
+        ) {
+            return Err(CaError::Forbidden(format!(
+                "Requested allowedSecretScopes {:?} exceeds org/OIDC policy {:?}",
+                scope.allowed_secret_scopes, effective_ceiling.allowed_secret_scopes
+            )));
+        }
         if scope.can_issue_certs && !effective_ceiling.can_issue_certs {
             return Err(CaError::Forbidden(
                 "Requested canIssueCerts capability is disallowed by org/OIDC policy".into(),
@@ -1637,30 +1667,7 @@ fn intersect_patterns(a: &[String], b: &[String]) -> Vec<String> {
 }
 
 fn intersect_policies(a: &CapabilityPolicy, b: &CapabilityPolicy) -> CapabilityPolicy {
-    let mut protected = a.protected_witnesses.clone();
-    for w in &b.protected_witnesses {
-        if !protected.contains(w) {
-            protected.push(w.clone());
-        }
-    }
-    CapabilityPolicy {
-        allowed_nodes: intersect_patterns(&a.allowed_nodes, &b.allowed_nodes),
-        allow_new_network_effect: a.allow_new_network_effect && b.allow_new_network_effect,
-        allow_new_db_effect: a.allow_new_db_effect && b.allow_new_db_effect,
-        protected_witnesses: protected,
-        allow_protected_witness_edits: a.allow_protected_witness_edits
-            && b.allow_protected_witness_edits,
-        can_approve_effects: a.can_approve_effects && b.can_approve_effects,
-        can_approve_protected_witnesses: a.can_approve_protected_witnesses
-            && b.can_approve_protected_witnesses,
-        can_approve_previews: a.can_approve_previews && b.can_approve_previews,
-        can_approve_envs: intersect_patterns(&a.can_approve_envs, &b.can_approve_envs),
-        can_issue_certs: a.can_issue_certs && b.can_issue_certs,
-        can_land_lens: a.can_land_lens && b.can_land_lens,
-        can_sync_remote: a.can_sync_remote && b.can_sync_remote,
-        can_excise_actors: a.can_excise_actors && b.can_excise_actors,
-        can_manage_policy: a.can_manage_policy && b.can_manage_policy,
-    }
+    ket_crypto::intersect_capability_policies(a, b)
 }
 
 fn unix_now() -> u64 {

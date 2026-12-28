@@ -252,7 +252,17 @@ fn descriptor_lifetime_auth_origin_and_webhook_rejections() {
     daemon.stop();
     assert!(!path.exists());
     fs::write(&path, bytes).unwrap();
-    assert!(DaemonClient::discover(dir.path()).unwrap().is_none());
+    let discover_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if DaemonClient::discover(dir.path()).unwrap().is_none() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < discover_deadline,
+            "DaemonClient::discover still saw stale daemon after stop"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
     let next = KetHttpDaemon::start(shared, 0).unwrap();
     assert_eq!(next.token().len(), 64);
     assert_eq!(

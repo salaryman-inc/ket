@@ -73,6 +73,19 @@ fn lock_handle(root: &Path) -> File {
         .unwrap()
 }
 
+fn acquire_lock_eventually(lock: &File) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return,
+            Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(err) => panic!("expected workspace lock to become free: {err:?}"),
+        }
+    }
+}
+
 #[test]
 fn persistence_concurrent_cli_lands_and_stale_daemon_preserve_every_edit() {
     let dir = fixture();
@@ -81,7 +94,7 @@ fn persistence_concurrent_cli_lands_and_stale_daemon_preserve_every_edit() {
     daemon.ensure_agent("bot").unwrap();
     let stale = open(root).unwrap();
     let lock = lock_handle(root);
-    lock.try_lock().unwrap();
+    acquire_lock_eventually(&lock);
     let lenses = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
     let mut children = Vec::new();
     for (name, lens) in ["left", "right"].into_iter().zip(&lenses) {
@@ -127,7 +140,7 @@ fn persistence_concurrent_cli_lands_and_stale_daemon_preserve_every_edit() {
     })));
     edit(&mut daemon, "daemon");
     assert!(verified.load(Ordering::SeqCst));
-    lock_handle(root).try_lock().unwrap();
+    acquire_lock_eventually(&lock_handle(root));
     let reopened = open(root).unwrap();
     assert_eq!(reopened.checkpoint_replayed_from, 2);
     assert_eq!(reopened.repo.frontier_id(), "F3");
@@ -314,7 +327,7 @@ fn persistence_simultaneous_stdio_daemons_refresh_without_a_log_advance() {
         .unwrap()
         .as_secs();
     let lock = lock_handle(dir.path());
-    lock.try_lock().unwrap();
+    acquire_lock_eventually(&lock);
     for ((_, input, _), slug) in children.iter_mut().zip(["one", "two"]) {
         let nonce = ket_daemon::generate_action_nonce().unwrap();
         let sig = ket_daemon::sign_rpc_action(

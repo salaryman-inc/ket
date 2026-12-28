@@ -128,6 +128,14 @@ pub(super) struct Issue {
     #[arg(long)]
     can_excise_actors: bool,
     #[arg(long, value_delimiter = ',')]
+    allowed_read_modules: Option<Vec<String>>,
+    #[arg(long, value_delimiter = ',')]
+    allowed_secret_scopes: Vec<String>,
+    #[arg(long)]
+    can_manage_scopes: bool,
+    #[arg(long)]
+    can_rotate_deks: bool,
+    #[arg(long, value_delimiter = ',')]
     allowed_repos: Vec<String>,
 }
 
@@ -140,6 +148,10 @@ pub(super) enum Policy {
         actor: String,
         #[arg(long, value_delimiter = ',')]
         allowed_nodes: Option<Vec<String>>,
+        #[arg(long, value_delimiter = ',')]
+        allowed_read_modules: Option<Vec<String>>,
+        #[arg(long, value_delimiter = ',')]
+        allowed_secret_scopes: Option<Vec<String>>,
         #[arg(long, action = clap::ArgAction::Set)]
         allow_network_effects: Option<bool>,
         #[arg(long, action = clap::ArgAction::Set)]
@@ -168,6 +180,10 @@ pub(super) enum Policy {
         can_excise_actors: Option<bool>,
         #[arg(long, action = clap::ArgAction::Set)]
         can_manage_policy: Option<bool>,
+        #[arg(long, action = clap::ArgAction::Set)]
+        can_manage_scopes: Option<bool>,
+        #[arg(long, action = clap::ArgAction::Set)]
+        can_rotate_deks: Option<bool>,
     },
 }
 
@@ -208,6 +224,10 @@ fn issue(ws: &mut KetWorkspaceServer, args: Issue) -> Result<(), String> {
     };
     let scope = CertScope {
         allowed_modules: args.allowed_modules,
+        allowed_read_modules: args
+            .allowed_read_modules
+            .unwrap_or_else(|| vec!["*".to_string()]),
+        allowed_secret_scopes: args.allowed_secret_scopes,
         allowed_envs: args.allowed_envs,
         allow_network_effects: args.allow_network_effects,
         allow_db_effects: args.allow_db_effects,
@@ -221,6 +241,8 @@ fn issue(ws: &mut KetWorkspaceServer, args: Issue) -> Result<(), String> {
         can_land_lens: args.can_land_lens,
         can_sync_remote: args.can_sync_remote,
         can_excise_actors: args.can_excise_actors,
+        can_manage_scopes: args.can_manage_scopes,
+        can_rotate_deks: args.can_rotate_deks,
         allowed_repos: args.allowed_repos,
     };
     let cert = if let Some(issuer_key_path) = args.issuer_key {
@@ -254,6 +276,8 @@ fn policy(ws: &mut KetWorkspaceServer, action: Policy) -> Result<(), String> {
         Policy::Set {
             actor,
             allowed_nodes,
+            allowed_read_modules,
+            allowed_secret_scopes,
             allow_network_effects,
             allow_db_effects,
             require_approval,
@@ -268,10 +292,18 @@ fn policy(ws: &mut KetWorkspaceServer, action: Policy) -> Result<(), String> {
             can_sync_remote,
             can_excise_actors,
             can_manage_policy,
+            can_manage_scopes,
+            can_rotate_deks,
         } => {
             ws.update_policy(&actor, |policy, approval| {
                 if let Some(nodes) = allowed_nodes {
                     policy.allowed_nodes = nodes;
+                }
+                if let Some(read_mods) = allowed_read_modules {
+                    policy.allowed_read_modules = read_mods;
+                }
+                if let Some(secret_scopes) = allowed_secret_scopes {
+                    policy.allowed_secret_scopes = secret_scopes;
                 }
                 if let Some(net) = allow_network_effects {
                     policy.allow_new_network_effect = net;
@@ -315,6 +347,12 @@ fn policy(ws: &mut KetWorkspaceServer, action: Policy) -> Result<(), String> {
                 if let Some(v) = can_manage_policy {
                     policy.can_manage_policy = v;
                 }
+                if let Some(v) = can_manage_scopes {
+                    policy.can_manage_scopes = v;
+                }
+                if let Some(v) = can_rotate_deks {
+                    policy.can_rotate_deks = v;
+                }
             })?;
             Some(actor)
         }
@@ -335,6 +373,8 @@ fn policy(ws: &mut KetWorkspaceServer, action: Policy) -> Result<(), String> {
                     id.clone(),
                     json!({
                         "allowedNodes": p.allowed_nodes,
+                        "allowedReadModules": p.allowed_read_modules,
+                        "allowedSecretScopes": p.allowed_secret_scopes,
                         "allowNetworkEffects": p.allow_new_network_effect,
                         "allowDbEffects": p.allow_new_db_effect,
                         "requireApproval": ws.access.require_approval.contains(&id),
@@ -349,6 +389,8 @@ fn policy(ws: &mut KetWorkspaceServer, action: Policy) -> Result<(), String> {
                         "canSyncRemote": p.can_sync_remote,
                         "canExciseActors": p.can_excise_actors,
                         "canManagePolicy": p.can_manage_policy,
+                        "canManageScopes": p.can_manage_scopes,
+                        "canRotateDeks": p.can_rotate_deks,
                     }),
                 );
             }

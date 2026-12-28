@@ -1,16 +1,16 @@
 //! Offline interactive Web Review UI and zero-trust prepare/sign/submit HTTP API.
 
-use super::state::Dispatcher;
-use crate::workspace::KetWorkspaceServer;
+use super::state::{Dispatcher, Snapshot};
+use crate::workspace::{filter_ui_state_for_policy, KetWorkspaceServer};
 use axum::extract::{Path as AxumPath, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use ket_core::{CausalPatch, LandingAuthorization};
-use ket_crypto::{canonical_landing_approval_payload, canonical_patch_payload};
+use ket_crypto::{canonical_landing_approval_payload, canonical_patch_payload, CapabilityPolicy};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -108,31 +108,144 @@ async fn app_js() -> Response {
     ui_asset_response("text/javascript; charset=utf-8", APP_JS)
 }
 
-async fn ui_state(State(state): State<Shared>) -> Json<Value> {
-    Json(state.snapshot().ui_state.clone())
+fn query_param(uri: &Uri, key: &str) -> Option<String> {
+    let query = uri.query()?;
+    for pair in query.split('&') {
+        let (k, v) = pair.split_once('=')?;
+        if k == key && !v.trim().is_empty() {
+            return Some(percent_decode(v));
+        }
+    }
+    None
 }
 
-async fn ui_superpositions(State(state): State<Shared>) -> Json<Value> {
-    let view = state.snapshot();
-    Json(json!({
-        "ok": true,
-        "frontier": view.frontier,
-        "superpositions": view.ui_state["superpositions"],
-        "causalConflicts": view.ui_state["causalConflicts"],
-    }))
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(b) = u8::from_str_radix(hex_str, 16) {
+                    out.push(b);
+                    i += 3;
+                    continue;
+                }
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
 }
 
-async fn ui_story(State(state): State<Shared>, AxumPath(goal_id): AxumPath<String>) -> Json<Value> {
+fn resolve_ui_read_policy(
+    view: &Snapshot,
+    uri: &Uri,
+    headers: &HeaderMap,
+) -> Result<Option<CapabilityPolicy>, Box<Response>> {
+    let actor_from_query = query_param(uri, "actorId");
+    let actor_id = actor_from_query
+        .as_deref()
+        .or_else(|| headers.get("x-ket-actor").and_then(|v| v.to_str().ok()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(actor) = actor_id else {
+        return Ok(None);
+    };
+    let cert_from_query = query_param(uri, "certB64");
+    let cert_b64 = cert_from_query
+        .as_deref()
+        .or_else(|| headers.get("x-ket-cert").and_then(|v| v.to_str().ok()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let cert_val = if let Some(b64) = cert_b64 {
+        let raw = B64
+            .decode(b64)
+            .map_err(|_| Box::new(security_error("Invalid base64 certificate header")))?;
+        serde_json::from_slice::<Value>(&raw)
+            .map_err(|_| Box::new(security_error("Invalid JSON certificate header")))?
+    } else {
+        Value::Null
+    };
+    view.resolve_actor_policy(actor, &cert_val)
+        .map(|(_, policy)| Some(policy))
+        .map_err(|(reason, _)| Box::new(security_error(reason)))
+}
+
+fn default_ui_state_for_anonymous(view: &Snapshot) -> Value {
+    let has_opaque = view
+        .graph
+        .nodes
+        .values()
+        .any(ket_core::SemanticNode::is_opaque_scope);
+    if !has_opaque {
+        return view.ui_state.clone();
+    }
+    let anon = CapabilityPolicy::default();
+    filter_ui_state_for_policy(&view.ui_state, &view.graph, &anon)
+}
+
+async fn ui_state(State(state): State<Shared>, uri: Uri, headers: HeaderMap) -> Response {
     let view = state.snapshot();
-    let entries = view.ui_state["narrative"]["goals"]
+    match resolve_ui_read_policy(&view, &uri, &headers) {
+        Ok(Some(policy)) => {
+            let filtered = filter_ui_state_for_policy(&view.ui_state, &view.graph, &policy);
+            (StatusCode::OK, Json(filtered)).into_response()
+        }
+        Ok(None) => (StatusCode::OK, Json(default_ui_state_for_anonymous(&view))).into_response(),
+        Err(resp) => *resp,
+    }
+}
+
+async fn ui_superpositions(State(state): State<Shared>, uri: Uri, headers: HeaderMap) -> Response {
+    let view = state.snapshot();
+    let ui_state = match resolve_ui_read_policy(&view, &uri, &headers) {
+        Ok(Some(policy)) => filter_ui_state_for_policy(&view.ui_state, &view.graph, &policy),
+        Ok(None) => default_ui_state_for_anonymous(&view),
+        Err(resp) => return *resp,
+    };
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "frontier": view.frontier,
+            "superpositions": ui_state["superpositions"],
+            "causalConflicts": ui_state["causalConflicts"],
+        })),
+    )
+        .into_response()
+}
+
+async fn ui_story(
+    State(state): State<Shared>,
+    AxumPath(goal_id): AxumPath<String>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    let view = state.snapshot();
+    let ui_state = match resolve_ui_read_policy(&view, &uri, &headers) {
+        Ok(Some(policy)) => filter_ui_state_for_policy(&view.ui_state, &view.graph, &policy),
+        Ok(None) => default_ui_state_for_anonymous(&view),
+        Err(resp) => return *resp,
+    };
+    let entries = ui_state["narrative"]["goals"]
         .get(&goal_id)
         .cloned()
         .unwrap_or_else(|| json!([]));
-    Json(json!({
-        "ok": true,
-        "goalId": goal_id,
-        "entries": entries,
-    }))
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "goalId": goal_id,
+            "entries": entries,
+        })),
+    )
+        .into_response()
 }
 
 async fn ui_taint_preview(State(state): State<Shared>, Json(body): Json<Value>) -> Response {

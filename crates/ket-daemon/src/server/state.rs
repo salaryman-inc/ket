@@ -1,7 +1,8 @@
 use super::handle_json_rpc;
 use crate::workspace::{
-    check_tool_profile, unix_now_secs, KetWorkspaceServer, McpProfile, PreparedCheck,
-    ReadAuthoritySnapshot, ReadTracking,
+    check_tool_profile, filter_status_payload_for_policy, reject_read, render_safe_node_code,
+    unix_now_secs, KetWorkspaceServer, McpProfile, PreparedCheck, ReadAuthoritySnapshot,
+    ReadTracking,
 };
 use ket_core::{CausalPatch, EdgeKind, GraphOp, SemanticGraph};
 use ket_crypto::{verify_landing_approval, verify_patch_signature};
@@ -133,7 +134,7 @@ fn build_ui_state(
         .active_superpositions
         .iter()
         .map(|sup| {
-            let base_code = ket_core::render_node_body(&sup.base, &ws.repo.graph)
+            let base_code = render_safe_node_code(&sup.base, &ws.repo.graph)
                 .unwrap_or_else(|_| sup.base.body.clone());
             let variants: Vec<Value> = sup
                 .variants
@@ -229,6 +230,8 @@ fn build_ui_state(
                 "activeCertId": ws.access.active_certs.get(id),
                 "capabilities": pol.map(|p| json!({
                     "allowedNodes": p.allowed_nodes,
+                    "allowedReadModules": p.allowed_read_modules,
+                    "allowedSecretScopes": p.allowed_secret_scopes,
                     "allowNewNetworkEffect": p.allow_new_network_effect,
                     "allowNewDbEffect": p.allow_new_db_effect,
                     "allowProtectedWitnessEdits": p.allow_protected_witness_edits,
@@ -241,6 +244,8 @@ fn build_ui_state(
                     "canSyncRemote": p.can_sync_remote,
                     "canExciseActors": p.can_excise_actors,
                     "canManagePolicy": p.can_manage_policy,
+                    "canManageScopes": p.can_manage_scopes,
+                    "canRotateDeks": p.can_rotate_deks,
                     "requireApproval": ws.access.require_approval.contains(id),
                 })),
             })
@@ -253,7 +258,7 @@ fn build_ui_state(
         .nodes
         .values()
         .map(|n| {
-            json!({
+            let mut item = json!({
                 "id": n.id,
                 "symbol": format!("{}::{}", n.module, n.name),
                 "module": n.module,
@@ -265,7 +270,12 @@ fn build_ui_state(
                 "behaviorTags": n.contract.behavior_tags,
                 "edges": n.edges,
                 "recentProvenance": latest_provenance.get(&n.id),
-            })
+            });
+            if n.is_confidential() {
+                item["redacted"] = json!(true);
+                item["confidentialityMode"] = json!(n.confidentiality_mode().as_str());
+            }
+            item
         })
         .collect();
 
@@ -347,16 +357,41 @@ impl Snapshot {
             let _ = events.send(update);
         }
     }
+    pub(super) fn resolve_actor_policy(
+        &self,
+        actor_id: &str,
+        cert_val: &Value,
+    ) -> Result<(ket_crypto::ActorKeyPair, ket_crypto::CapabilityPolicy), (String, Option<ket_crypto::CertDecision>)> {
+        self.authority.resolve_actor_policy(actor_id, cert_val)
+    }
+
     fn read(&self, name: &str, args: &Value) -> Result<Value, String> {
         match name {
-            "ket_status" | "ket_explore" => Ok(self.status.clone()),
+            "ket_status" | "ket_explore" => {
+                if let Some(actor_id) = args["actorId"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    match self.authority.resolve_actor_policy(actor_id, &args["cert"]) {
+                        Ok((_, policy)) => Ok(filter_status_payload_for_policy(
+                            &self.status,
+                            &self.graph,
+                            &policy,
+                        )),
+                        Err((reason, cert_decision)) => Ok(reject_read(&reason, cert_decision)),
+                    }
+                } else {
+                    Ok(self.status.clone())
+                }
+            }
             "ket_envs" => Ok(self.envs.clone()),
             "ket_read" => self.tracking.read_authenticated(
                 &self.graph,
                 &self.frontier,
                 args,
                 unix_now_secs(),
-                |actor, cert| self.authority.verify_actor(actor, cert),
+                |actor, cert| self.authority.resolve_actor_policy(actor, cert),
             ),
             _ => Err(format!("Not a snapshot tool: {name}")),
         }
@@ -670,6 +705,19 @@ impl Dispatcher {
                 check_tool_profile(profile, tool)?;
                 view.read(tool, args)
             }));
+        }
+        if name == "ket_diff" {
+            if let Err(err) = check_tool_profile(self.profile, name) {
+                return Ok(handle_json_rpc(&req, &self.tools, |_, _| Err(err.clone())));
+            }
+            let state = self.clone();
+            return self
+                .query(move |ws| {
+                    Ok(handle_json_rpc(&req, &state.tools, |tool, args| {
+                        ws.call_tool_locked(tool, args)
+                    }))
+                })
+                .await;
         }
         if name == "ket_check" {
             if let Err(err) = check_tool_profile(self.profile, name) {

@@ -69,6 +69,7 @@ impl BindingSymbolStub {
             assumptions: Vec::new(),
             blob_ref: None,
             secret_metadata: None,
+            confidentiality: None,
         }
     }
 }

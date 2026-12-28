@@ -217,6 +217,7 @@ fn node(i: usize, module: &str) -> SemanticNode {
         assumptions: vec![],
         blob_ref: None,
         secret_metadata: None,
+        confidentiality: None,
     }
 }
 

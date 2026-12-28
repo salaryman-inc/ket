@@ -190,6 +190,7 @@ impl StructuredDataResourceAdapter {
             assumptions: Vec::new(),
             blob_ref: Some(blob_ref),
             secret_metadata: None,
+            confidentiality: None,
         })
     }
 
@@ -241,6 +242,7 @@ impl StructuredDataResourceAdapter {
             assumptions: Vec::new(),
             blob_ref: None,
             secret_metadata: None,
+            confidentiality: None,
         }
     }
 
@@ -276,6 +278,7 @@ impl StructuredDataResourceAdapter {
             assumptions: Vec::new(),
             blob_ref: None,
             secret_metadata: None,
+            confidentiality: None,
         }
     }
 
@@ -2671,6 +2674,7 @@ fn extract_locale_parity_contracts(
             assumptions: Vec::new(),
             blob_ref: None,
             secret_metadata: None,
+            confidentiality: None,
         };
         out.added_nodes.push(schema_node);
         out.added_edges.push((
@@ -2867,6 +2871,7 @@ fn extract_json_schema_contracts(
                 assumptions: Vec::new(),
                 blob_ref: None,
                 secret_metadata: None,
+                confidentiality: None,
             });
             out.added_edges.push((
                 schema_doc.doc_node_id.clone(),

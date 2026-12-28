@@ -600,6 +600,7 @@ impl LanguageAdapter for RustLanguageAdapter {
                     assumptions: vec![],
                     blob_ref: None,
                     secret_metadata: None,
+                    confidentiality: None,
                 });
             }
         }
@@ -837,6 +838,7 @@ impl LanguageAdapter for RustLanguageAdapter {
                         assumptions: vec![],
                         blob_ref: None,
                     secret_metadata: None,
+                    confidentiality: None,
                     },
                 });
             }
@@ -864,7 +866,7 @@ impl LanguageAdapter for RustLanguageAdapter {
             let mut rs_nodes: Vec<&SemanticNode> = graph
                 .get_nodes_by_module(module)
                 .into_iter()
-                .filter(|n| n.language == "rs")
+                .filter(|n| n.language == "rs" && !n.is_opaque_scope())
                 .collect();
             if rs_nodes.is_empty() {
                 continue;
@@ -881,7 +883,10 @@ impl LanguageAdapter for RustLanguageAdapter {
             for n in &rs_nodes {
                 for e in &n.edges {
                     if let Some(target) = graph.get_node(&e.to) {
-                        if target.language == "rs" && target.module != *module {
+                        if target.language == "rs"
+                            && target.module != *module
+                            && !target.is_opaque_scope()
+                        {
                             let rust_mod = target
                                 .module
                                 .rsplit_once("__src__")
@@ -908,7 +913,14 @@ impl LanguageAdapter for RustLanguageAdapter {
                 blocks.push(generated_imports.join("\n"));
             }
             for n in &rs_nodes {
-                let rendered = render_rust_node_capture_safe(n, graph)?;
+                let rendered = if n.is_body_only() {
+                    crate::stubs::render_node_contract_stub(n, graph)?
+                } else {
+                    render_rust_node_capture_safe(n, graph)?
+                };
+                if rendered.trim().is_empty() {
+                    continue;
+                }
                 if let Some(trivia) = n.leading_trivia.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     blocks.push(format!("{trivia}\n{}", rendered.trim()));
                 } else {

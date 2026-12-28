@@ -5,11 +5,15 @@ mod readonly;
 mod secrets;
 mod webhook;
 pub(crate) use access::ReadAuthoritySnapshot;
-pub(crate) use read::ReadTracking;
+pub(crate) use read::{
+    classify_node_read_access, filter_status_payload_for_policy, filter_ui_state_for_policy,
+    reject_read, render_safe_node_code, NodeReadAccess, ReadTracking,
+};
 pub use readonly::{FileMetadataStamp, ReadOnlyWorkspaceSnapshot, WorkspaceDirFingerprint};
 pub use secrets::{
-    GrantScopeReport, RevokeScopeReport, ScopeAuditEntry, SecretAuditReport, SecretKeyAuditEntry,
-    SecretNeedsRotationEntry, SetSecretReport, SetSecretRequest, ShredScopeReport,
+    DecryptedGraphView, GrantScopeReport, RevokeScopeReport, ScopeAuditEntry, SecretAuditReport,
+    SecretKeyAuditEntry, SecretNeedsRotationEntry, SetConfidentialityReport, SetSecretReport,
+    SetSecretRequest, ShredScopeReport,
 };
 pub use ket_crypto::{
     canonical_preview_approval_payload, canonical_read_payload, canonical_rpc_action_payload,
@@ -101,6 +105,7 @@ impl McpProfile {
                     | "ket_explore"
                     | "ket_list_nodes"
                     | "ket_read"
+                    | "ket_diff"
                     | "ket_check"
                     | "ket_edit"
                     | "ket_land"
@@ -697,8 +702,14 @@ fn run_custom_verifier_cached(
     };
     if bypass_net || !sandbox_policy_is_cacheable(policy) {
         cache.record_bypass();
-        let res = (hook.0)(graph, witnesses);
-        if res.ok {
+        let mut res = (hook.0)(graph, witnesses);
+        if !policy.secret_redaction_values.is_empty() {
+            ket_lang::scrub_verification_result(&mut res, &policy.secret_redaction_values);
+        }
+        if res.ok
+            && !policy.bypass_verification_cache
+            && policy.secret_redaction_values.is_empty()
+        {
             record_verified_clean_root(verified_clean_roots, graph.merkle_root_hex());
         }
         return res;
@@ -820,8 +831,14 @@ fn run_verifier(
         cache,
         policy,
     ) {
-        Ok(res) => {
-            if res.ok {
+        Ok(mut res) => {
+            if !policy.secret_redaction_values.is_empty() {
+                ket_lang::scrub_verification_result(&mut res, &policy.secret_redaction_values);
+            }
+            if res.ok
+                && !policy.bypass_verification_cache
+                && policy.secret_redaction_values.is_empty()
+            {
                 record_verified_clean_root(verified_clean_roots, graph.merkle_root_hex());
             }
             res
@@ -961,6 +978,8 @@ pub(crate) struct DetachedVerifier {
     pending_certs: BTreeMap<String, (ShortLivedCert, String)>,
     override_allow_network: Option<bool>,
     unsafe_unsandboxed: bool,
+    bypass_cache: bool,
+    injected_secrets: BTreeMap<String, String>,
 }
 
 impl DetachedVerifier {
@@ -978,6 +997,8 @@ impl DetachedVerifier {
             pending_certs: &self.pending_certs,
             override_allow_network: self.override_allow_network,
             unsafe_unsandboxed: self.unsafe_unsandboxed,
+            bypass_cache: self.bypass_cache,
+            injected_secrets: Some(&self.injected_secrets),
         }
     }
 }
@@ -1081,10 +1102,19 @@ struct Checks<'a> {
     pending_certs: &'a BTreeMap<String, (ShortLivedCert, String)>,
     override_allow_network: Option<bool>,
     unsafe_unsandboxed: bool,
+    bypass_cache: bool,
+    injected_secrets: Option<&'a BTreeMap<String, String>>,
 }
 
 impl Checks<'_> {
+    fn has_injected_secrets(&self) -> bool {
+        self.injected_secrets.is_some_and(|m| !m.is_empty())
+    }
+
     fn is_clean(&self, graph: &SemanticGraph) -> bool {
+        if self.bypass_cache || self.has_injected_secrets() {
+            return false;
+        }
         let root = graph.merkle_root_hex();
         if contains_verified_clean_root(self.verified_clean_roots, &root) {
             return true;
@@ -1097,14 +1127,23 @@ impl Checks<'_> {
     }
 
     fn sandbox_policy(&self, graph: &SemanticGraph, patches: &[CausalPatch]) -> SandboxPolicy {
-        compute_sandbox_policy(
+        let mut policy = compute_sandbox_policy(
             graph,
             patches,
             self.policies,
             self.pending_certs,
             self.override_allow_network,
             self.unsafe_unsandboxed,
-        )
+        );
+        if self.bypass_cache {
+            policy = policy.with_bypass_verification_cache(true);
+        }
+        if let Some(secrets) = self.injected_secrets {
+            for (key, value) in secrets {
+                policy = policy.with_secret_env(key.clone(), value.clone());
+            }
+        }
+        policy
     }
 
     fn verify(
@@ -1167,12 +1206,17 @@ impl Checks<'_> {
                 }
             }
         }
+        let suite_cache = if self.bypass_cache || self.has_injected_secrets() {
+            None
+        } else {
+            Some(self.cache)
+        };
         if let Err(error) = self.tests.verify_suites_cached_with_sandbox(
             self.registry,
             &repo.graph,
             base,
             graph,
-            Some(self.cache),
+            suite_cache,
             &policy,
             &mut result,
         ) {
@@ -1198,6 +1242,9 @@ impl Checks<'_> {
                 }
                 result.witness_results.push(w);
             }
+        }
+        if !policy.secret_redaction_values.is_empty() {
+            ket_lang::scrub_verification_result(&mut result, &policy.secret_redaction_values);
         }
         result
     }
@@ -1934,7 +1981,83 @@ impl KetWorkspaceServer {
             pending_certs,
             override_allow_network,
             unsafe_unsandboxed: self.unsafe_unsandboxed_witnesses,
+            bypass_cache: false,
+            injected_secrets: BTreeMap::new(),
         }
+    }
+
+    /// Run actor-scoped verification, enforcing `allowed_secret_scopes`, transparently
+    /// decrypting authorized confidential modules when `enc_kp` is provided, bypassing shared
+    /// verification caches whenever decrypted secrets or decrypted confidential modules are
+    /// accessed, and scrubbing all decrypted secret bytes from returned diagnostics.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_for_actor(
+        &self,
+        graph: &SemanticGraph,
+        witnesses: &[Witness],
+        actor_id: &str,
+        cert: Option<&ShortLivedCert>,
+        target_env: Option<&str>,
+        enc_kp: Option<&ket_crypto::ActorEncryptionKeyPair>,
+        inject_secrets: bool,
+    ) -> Result<VerificationResult, String> {
+        let cert_val = cert.map_or(Value::Null, |c| json!(c));
+        let (_, effective) = self
+            .resolve_actor_authority(actor_id, &cert_val)
+            .map_err(|(reason, _)| format!("security_rejected: {reason}"))?;
+        let policy = &effective.policy;
+
+        let mut injected_secrets = BTreeMap::new();
+        if inject_secrets {
+            if policy.allowed_secret_scopes.is_empty() {
+                return Err(format!(
+                    "security_rejected: actor '{actor_id}' has no allowed_secret_scopes for secret injection"
+                ));
+            }
+            let kp = enc_kp.ok_or_else(|| {
+                "security_rejected: actor encryption keypair is required to inject decrypted secrets"
+                    .to_string()
+            })?;
+            let env_name = target_env.unwrap_or("dev");
+            injected_secrets = self.decrypt_env_secrets_for_policy(env_name, policy, kp)?;
+            if injected_secrets.is_empty() {
+                let has_env_secrets = self.repo.graph.nodes.values().any(|n| {
+                    n.kind.is_secret()
+                        && n.secret_metadata
+                            .as_ref()
+                            .is_some_and(|m| m.encrypted_values.contains_key(env_name))
+                });
+                if has_env_secrets {
+                    return Err(format!(
+                        "security_rejected: actor '{actor_id}' is not authorized for any secret scope in environment '{env_name}'"
+                    ));
+                }
+            }
+        }
+
+        let view = self.decrypt_graph_for_actor(policy, enc_kp)?;
+        let mut effective_graph = graph.clone();
+        if view.decrypted_confidential {
+            for (nid, decrypted_node) in &view.graph.nodes {
+                if effective_graph
+                    .get_node(nid)
+                    .is_some_and(ket_core::SemanticNode::is_confidential)
+                {
+                    effective_graph.nodes.insert(nid.to_string(), decrypted_node.clone());
+                }
+            }
+        }
+        let bypass_cache = view.decrypted_confidential || !injected_secrets.is_empty();
+        let mut verifier = self.detached_verifier("actor_verify", Some(policy.allow_new_network_effect), None);
+        verifier.bypass_cache = bypass_cache;
+        verifier.injected_secrets = injected_secrets;
+        Ok(verifier.as_checks().verify_for_env(
+            &self.repo,
+            &effective_graph,
+            witnesses,
+            &[],
+            target_env,
+        ))
     }
 
     pub(crate) fn matches_preverified(&self, preverified: &PreverifiedSolve) -> bool {
@@ -2053,6 +2176,23 @@ impl KetWorkspaceServer {
                 return Ok(PreparedCheck::Immediate(rejection));
             }
         };
+        if args["injectSecrets"].as_bool() == Some(true)
+            && policy.policy.allowed_secret_scopes.is_empty()
+        {
+            let mut rejection = reject_read("secret_injection_denied", None);
+            rejection["dryRun"] = json!(true);
+            return Ok(PreparedCheck::Immediate(rejection));
+        }
+        if dry_patch.mutates.iter().any(|op| {
+            self.repo
+                .graph
+                .get_node(op.target_node_id())
+                .is_some_and(|n| !policy.policy.allows_read_module(&n.module))
+        }) {
+            let mut rejection = reject_read("read_module_denied", None);
+            rejection["dryRun"] = json!(true);
+            return Ok(PreparedCheck::Immediate(rejection));
+        }
         if let Err(reason) = self.bind_landing_authorization(
             &policy,
             &mut dry_patch,
@@ -2650,6 +2790,8 @@ impl KetWorkspaceServer {
             pending_certs: &self.pending_certs,
             override_allow_network: None,
             unsafe_unsandboxed: self.unsafe_unsandboxed_witnesses,
+            bypass_cache: false,
+            injected_secrets: None,
         }
         .verify(&self.repo, graph, witnesses, &[])
     }
@@ -2899,6 +3041,8 @@ impl KetWorkspaceServer {
             pending_certs: &self.pending_certs,
             override_allow_network: None,
             unsafe_unsandboxed: self.unsafe_unsandboxed_witnesses,
+            bypass_cache: false,
+            injected_secrets: None,
         };
         let preverified = self.preverified_solve.borrow().clone();
         let mut report = self
@@ -3342,6 +3486,11 @@ impl KetWorkspaceServer {
                         }
                         continue;
                     }
+                    if ket_core::ConfidentialityEnvelope::try_parse_from_body(new_body).is_some()
+                        || existing.is_confidential()
+                    {
+                        continue;
+                    }
                     let rendered = if let Some(spans) = new_symbol_spans.as_deref() {
                         ket_core::render_span_indexed(
                             new_body,
@@ -3386,6 +3535,7 @@ impl KetWorkspaceServer {
                     if node.kind == NodeKind::Asset
                         || node.kind.is_polyglot_resource()
                         || node.kind.is_secret()
+                        || node.is_opaque_scope()
                     {
                         if !submitted.is_empty() {
                             return Err(format!(
@@ -3393,6 +3543,10 @@ impl KetWorkspaceServer {
                                 node.id
                             ));
                         }
+                        eval_graph.nodes.insert(node.id.clone(), node.clone());
+                        continue;
+                    }
+                    if node.is_confidential() {
                         eval_graph.nodes.insert(node.id.clone(), node.clone());
                         continue;
                     }
@@ -4994,6 +5148,7 @@ impl KetWorkspaceServer {
             json!({ "name": "ket_status", "description": "Inspect Frontier, superpositions, pending patches & SHA-512 log integrity" }),
             json!({ "name": "ket_list_nodes", "description": "List semantic nodes in the active Frontier" }),
             json!({ "name": "ket_read", "description": "Read a node by nodeId or module::name alias" }),
+            json!({ "name": "ket_diff", "description": "Inspect semantic diff between frontiers subject to read capabilities" }),
             json!({ "name": "ket_edit", "description": "Prepare an edit with prepareOnly, then submit or queue it with a clientSignature over unsignedPatch" }),
             json!({ "name": "ket_solve", "description": "Solve queued patches component-by-component" }),
             json!({ "name": "ket_resolve_superposition", "description": "Resolve an active A ⊕ B superposition" }),
@@ -5341,6 +5496,7 @@ impl KetWorkspaceServer {
             "ket_status"
             | "ket_explore"
             | "ket_read"
+            | "ket_diff"
             | "ket_story"
             | "ket_envs"
             | "ket_metrics"
@@ -5356,14 +5512,30 @@ impl KetWorkspaceServer {
     pub(crate) fn call_tool_locked(&mut self, name: &str, args: &Value) -> Result<Value, String> {
         match name {
             "ket_status" | "ket_explore" => {
+                let actor_policy = if let Some(actor_id) = args["actorId"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    match self.resolve_actor_authority(actor_id, &args["cert"]) {
+                        Ok((_, eff)) => Some(eff.policy),
+                        Err((reason, cert_decision)) => {
+                            self.metrics.record("security_rejected", None, actor_id);
+                            return Ok(reject_read(&reason, cert_decision));
+                        }
+                    }
+                } else {
+                    None
+                };
                 let integrity = self.log.verify_integrity(Some(&self.keys));
                 let nodes: Vec<Value> = self
                     .repo
                     .graph
                     .nodes
                     .values()
+                    .filter(|n| !n.is_opaque_scope() || actor_policy.is_some())
                     .map(|n| {
-                        json!({
+                        let mut item = json!({
                             "id": n.id,
                             "symbol": format!("{}::{}", n.module, n.name),
                             "module": n.module,
@@ -5371,7 +5543,13 @@ impl KetWorkspaceServer {
                             "kind": n.kind,
                             "language": n.language,
                             "signature": n.contract.signature,
-                        })
+                        });
+                        if n.is_confidential() {
+                            item["redacted"] = json!(true);
+                            item["confidentialityMode"] =
+                                json!(n.confidentiality_mode().as_str());
+                        }
+                        item
                     })
                     .collect();
                 let counterexamples: BTreeMap<String, &CounterexampleTrace> = self
@@ -5383,10 +5561,10 @@ impl KetWorkspaceServer {
                     })
                     .collect();
                 let secret_audit = self.audit_secrets().ok();
-                Ok(json!({
+                let raw = json!({
                     "ok": true,
                     "frontier": self.repo.frontier_id(),
-                    "nodeCount": self.repo.graph.nodes.len(),
+                    "nodeCount": nodes.len(),
                     "nodes": nodes,
                     "pendingPatches": self.repo.pending_patches.iter().map(|p| &p.id).collect::<Vec<_>>(),
                     "quarantinedPatches": self.quarantined_patches,
@@ -5404,23 +5582,52 @@ impl KetWorkspaceServer {
                         .collect::<Vec<_>>(),
                     "testWitnesses": ket_lang::suites::discover_witnesses(&self.repo.graph)?
                         .iter().map(|w| json!({"id": w.id, "targetNodes": w.target_nodes})).collect::<Vec<_>>(),
-                }))
+                });
+                Ok(match actor_policy {
+                    Some(ref pol) => filter_status_payload_for_policy(&raw, &self.repo.graph, pol),
+                    None => raw,
+                })
             }
             "ket_list_nodes" => {
+                let actor_policy = if let Some(actor_id) = args["actorId"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    match self.resolve_actor_authority(actor_id, &args["cert"]) {
+                        Ok((_, eff)) => Some(eff.policy),
+                        Err((reason, cert_decision)) => {
+                            self.metrics.record("security_rejected", None, actor_id);
+                            return Ok(reject_read(&reason, cert_decision));
+                        }
+                    }
+                } else {
+                    None
+                };
                 let nodes: Vec<Value> = self
                     .repo
                     .graph
                     .nodes
                     .values()
+                    .filter(|n| {
+                        classify_node_read_access(n, actor_policy.as_ref())
+                            != NodeReadAccess::Denied
+                    })
                     .map(|n| {
-                        json!({
+                        let mut item = json!({
                             "id": n.id,
                             "module": n.module,
                             "name": n.name,
                             "kind": n.kind,
                             "language": n.language,
                             "signature": n.contract.signature,
-                        })
+                        });
+                        if n.is_confidential() {
+                            item["redacted"] = json!(true);
+                            item["confidentialityMode"] =
+                                json!(n.confidentiality_mode().as_str());
+                        }
+                        item
                     })
                     .collect();
                 Ok(json!({
@@ -5436,13 +5643,105 @@ impl KetWorkspaceServer {
                     &frontier,
                     args,
                     unix_now_secs(),
-                    |actor, cert| self.resolve_actor_authority(actor, cert).map(|(kp, _)| kp),
+                    |actor, cert| {
+                        self.resolve_actor_authority(actor, cert)
+                            .map(|(kp, eff)| (kp, eff.policy))
+                    },
                 )?;
                 if res["status"] == "security_rejected" {
                     let actor = args["actorId"].as_str().unwrap_or("");
                     self.metrics.record("security_rejected", None, actor);
                 }
                 Ok(res)
+            }
+            "ket_diff" => {
+                let actor_policy = if let Some(actor_id) = args["actorId"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    match self.resolve_actor_authority(actor_id, &args["cert"]) {
+                        Ok((_, eff)) => Some(eff.policy),
+                        Err((reason, cert_decision)) => {
+                            self.metrics.record("security_rejected", None, actor_id);
+                            return Ok(reject_read(&reason, cert_decision));
+                        }
+                    }
+                } else {
+                    None
+                };
+                let to_frontier = args["toFrontier"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map_or_else(|| self.repo.frontier_id(), String::from);
+                let from_frontier = args["fromFrontier"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map_or_else(|| "F0".to_string(), String::from);
+                let from_graph = self
+                    .repo
+                    .graph_at_frontier(&from_frontier)
+                    .ok_or_else(|| format!("Unknown fromFrontier: {from_frontier}"))?;
+                let to_graph = self
+                    .repo
+                    .graph_at_frontier(&to_frontier)
+                    .ok_or_else(|| format!("Unknown toFrontier: {to_frontier}"))?;
+
+                let mut all_ids: BTreeSet<String> =
+                    from_graph.nodes.iter().map(|(k, _)| k.to_string()).collect();
+                all_ids.extend(to_graph.nodes.iter().map(|(k, _)| k.to_string()));
+                let mut changes = Vec::new();
+                let mut hidden_count = 0usize;
+
+                for nid in &all_ids {
+                    let before = from_graph.get_node(nid);
+                    let after = to_graph.get_node(nid);
+                    if before == after {
+                        continue;
+                    }
+                    let primary = after.or(before).unwrap();
+                    let access = classify_node_read_access(primary, actor_policy.as_ref());
+                    if access == NodeReadAccess::Denied {
+                        hidden_count += 1;
+                        continue;
+                    }
+                    let before_code = before
+                        .map(|n| render_safe_node_code(n, from_graph))
+                        .transpose()?;
+                    let after_code = after
+                        .map(|n| render_safe_node_code(n, to_graph))
+                        .transpose()?;
+                    let status = match (before, after) {
+                        (None, Some(_)) => "added",
+                        (Some(_), None) => "removed",
+                        (Some(_), Some(_)) => "modified",
+                        (None, None) => continue,
+                    };
+                    changes.push(json!({
+                        "nodeId": nid,
+                        "symbol": format!("{}::{}", primary.module, primary.name),
+                        "module": primary.module,
+                        "kind": primary.kind,
+                        "status": status,
+                        "redacted": matches!(access, NodeReadAccess::ContractStub | NodeReadAccess::RedactedSecret),
+                        "confidentialityMode": primary.confidentiality_mode().as_str(),
+                        "beforeSignature": before.map(|n| &n.contract.signature),
+                        "afterSignature": after.map(|n| &n.contract.signature),
+                        "beforeCode": before_code,
+                        "afterCode": after_code,
+                    }));
+                }
+
+                Ok(json!({
+                    "ok": true,
+                    "fromFrontier": from_frontier,
+                    "toFrontier": to_frontier,
+                    "changes": changes,
+                    "filtered": hidden_count > 0,
+                    "hiddenCount": hidden_count,
+                }))
             }
             "ket_check" => match self.prepare_check_locked(args)? {
                 PreparedCheck::Immediate(val) => Ok(val),
@@ -5480,6 +5779,28 @@ impl KetWorkspaceServer {
                             .map(|n| n.module.clone())
                     })
                     .ok_or_else(|| "ket_edit requires module or existing symbol/nodeId".to_string())?;
+                if !effective_policy.policy.allows_read_module(&module) {
+                    return Ok(self.reject(
+                        &actor_id,
+                        &format!("Actor {actor_id} lacks read access to module '{module}'"),
+                    ));
+                }
+                if let Some(target_node) = target_node_id
+                    .as_deref()
+                    .and_then(|id| self.repo.graph.get_node(id))
+                {
+                    if let Some(scope_id) = target_node.confidentiality_scope() {
+                        if !effective_policy.policy.allows_secret_scope(scope_id) {
+                            return Ok(self.reject(
+                                &actor_id,
+                                &format!(
+                                    "Actor {actor_id} lacks confidentiality scope '{scope_id}' to edit confidential node '{}'",
+                                    target_node.id
+                                ),
+                            ));
+                        }
+                    }
+                }
 
                 let code = args["code"]
                     .as_str()
@@ -6068,8 +6389,54 @@ impl KetWorkspaceServer {
                 let gid = args["goalId"]
                     .as_str()
                     .ok_or_else(|| "ket_story requires goalId".to_string())?;
-                let entries = self.narrative.story_for_goal(gid);
-                Ok(json!({ "ok": true, "goalId": gid, "entries": entries }))
+                let actor_policy = if let Some(actor_id) = args["actorId"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    match self.resolve_actor_authority(actor_id, &args["cert"]) {
+                        Ok((_, eff)) => Some(eff.policy),
+                        Err((reason, cert_decision)) => {
+                            self.metrics.record("security_rejected", None, actor_id);
+                            return Ok(reject_read(&reason, cert_decision));
+                        }
+                    }
+                } else {
+                    None
+                };
+                let mut entries = self.narrative.story_for_goal(gid);
+                let filtered = if let Some(ref pol) = actor_policy {
+                    let before = entries.len();
+                    let log_slice = self.log.entries.try_as_slice()?;
+                    entries.retain(|entry| {
+                        let patch_opt = self.envs.patch_catalog.get(&entry.patch_id).or_else(|| {
+                            log_slice
+                                .iter()
+                                .find(|le| le.patch.id == entry.patch_id)
+                                .map(|le| &le.patch)
+                        });
+                        patch_opt.is_none_or(|patch| {
+                            patch.mutates.iter().all(|op| {
+                                self.repo
+                                    .graph
+                                    .get_node(op.target_node_id())
+                                    .is_none_or(|n| {
+                                        classify_node_read_access(n, Some(pol))
+                                            != NodeReadAccess::Denied
+                                    })
+                            })
+                        })
+                    });
+                    entries.len() != before
+                } else {
+                    false
+                };
+                Ok(json!({
+                    "ok": true,
+                    "goalId": gid,
+                    "entries": entries,
+                    "filtered": filtered,
+                }))
             }
             "ket_envs" => Ok(json!({
                 "ok": true,
@@ -8307,7 +8674,8 @@ mod lens;
 pub use lens::{
     human_lens_status, hydrate_lens_asset, hydrate_lens_cone, land_human_lens,
     land_human_lens_with_daemon, open_agent_lens, open_human_lens, open_human_lens_with_mode,
-    sync_human_lens, sync_human_lens_with_mode, LensMaterializationMode, LocalLensManifest,
+    open_lens_for_actor, sync_human_lens, sync_human_lens_with_mode, LensMaterializationMode,
+    LocalLensManifest,
 };
 
 pub fn init_ket_workspace(

@@ -1,7 +1,12 @@
-//! First-class typed `.env` and encrypted `NodeKind::Secret` schema metadata.
+//! First-class typed `.env`, encrypted `NodeKind::Secret` schema metadata, and
+//! code-module confidentiality envelopes (`BodyOnly` and `OpaqueScope`).
 
-use crate::types::{ActorId, Contract, NodeId, NodeKind, PatchId, SemanticNode};
+use crate::types::{
+    ActorId, Assumption, BlobRef, Contract, Edge, ExternalImport, ModuleName, NodeId, NodeKind,
+    PatchId, SemanticNode, SymbolSpanRef,
+};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha384};
 use std::collections::BTreeMap;
 
 /// Module name reserved for first-class `NodeKind::Secret` nodes.
@@ -10,8 +15,192 @@ pub const SECRETS_MODULE: &str = "__secrets__";
 /// Language identifier reserved for `NodeKind::Secret` nodes.
 pub const SECRETS_LANGUAGE: &str = "secret";
 
+/// Module name reserved for `ConfidentialityMode::OpaqueScope` ciphertext-only nodes.
+pub const OPAQUE_SCOPE_MODULE: &str = "__opaque__";
+
+/// Language identifier reserved for `ConfidentialityMode::OpaqueScope` ciphertext-only nodes.
+pub const OPAQUE_SCOPE_LANGUAGE: &str = "opaque";
+
 /// Canonical algorithm identifier for CNSA 2.0 ML-KEM-1024 + HKDF-SHA-512 + AES-256-GCM envelopes.
 pub const SECRET_ENVELOPE_ALGORITHM: &str = "ML-KEM-1024+HKDF-SHA-512+AES-256-GCM";
+
+/// Confidentiality protection mode for code and resource scopes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfidentialityMode {
+    /// Standard cleartext semantic node.
+    #[default]
+    Public,
+    /// Encrypts the implementation body under a scope DEK while keeping the public contract visible
+    /// so unauthorized callers can type-check against compilable interface stubs.
+    BodyOnly,
+    /// Encrypts node names, file paths, contracts, edges, and bodies inside an opaque envelope so
+    /// unauthorized peers only observe ciphertext digests while offline integrity checks still pass.
+    OpaqueScope,
+}
+
+impl ConfidentialityMode {
+    /// Canonical lowercase representation used in Merkle digests and diagnostics.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Public => "public",
+            Self::BodyOnly => "body_only",
+            Self::OpaqueScope => "opaque_scope",
+        }
+    }
+}
+
+/// Encrypted scope envelope metadata attached to a `BodyOnly` or `OpaqueScope` [`SemanticNode`].
+///
+/// Cryptographically bound into `SemanticNode::merkle_digest` (`SHA-512`) and `CausalPatch`
+/// `ML-DSA-87` signatures.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfidentialityEnvelope {
+    pub mode: ConfidentialityMode,
+    pub scope_id: String,
+    pub envelope: EncryptedEnvValue,
+}
+
+impl ConfidentialityEnvelope {
+    /// Serialize this confidentiality envelope as a canonical JSON marker suitable for storing
+    /// in `SemanticNode.body` and `GraphOp::MutateBody` without exposing plaintext.
+    pub fn canonical_body_json(&self) -> Result<String, String> {
+        serde_json::to_string(self).map_err(|e| format!("Serialize ConfidentialityEnvelope: {e}"))
+    }
+
+    /// Attempt to parse a canonical `ConfidentialityEnvelope` JSON marker from a node body string.
+    pub fn try_parse_from_body(body: &str) -> Option<Self> {
+        let trimmed = body.trim();
+        if !trimmed.starts_with("{\"mode\":") {
+            return None;
+        }
+        let parsed: Self = serde_json::from_str(trimmed).ok()?;
+        if parsed.mode == ConfidentialityMode::Public {
+            return None;
+        }
+        Some(parsed)
+    }
+}
+
+/// Plaintext payload encrypted inside a `ConfidentialityMode::BodyOnly` envelope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BodyOnlyPlaintext {
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub symbol_spans: Vec<SymbolSpanRef>,
+    #[serde(default)]
+    pub span_indexed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leading_trivia: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edges: Vec<Edge>,
+}
+
+/// Plaintext payload encrypted inside a `ConfidentialityMode::OpaqueScope` envelope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpaqueNodePlaintext {
+    pub id: NodeId,
+    pub module: ModuleName,
+    pub kind: NodeKind,
+    pub name: String,
+    pub language: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directive: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order_rank: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leading_trivia: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub previous_names: Vec<String>,
+    #[serde(default)]
+    pub exported: bool,
+    #[serde(default)]
+    pub is_default_export: bool,
+    #[serde(default)]
+    pub contract: Contract,
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edges: Vec<Edge>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_imports: Vec<ExternalImport>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub symbol_spans: Vec<SymbolSpanRef>,
+    #[serde(default)]
+    pub span_indexed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assumptions: Vec<Assumption>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob_ref: Option<BlobRef>,
+}
+
+impl OpaqueNodePlaintext {
+    /// Capture all semantic fields of a cleartext [`SemanticNode`] for opaque encryption.
+    pub fn from_node(node: &SemanticNode) -> Self {
+        Self {
+            id: node.id.clone(),
+            module: node.module.clone(),
+            kind: node.kind.clone(),
+            name: node.name.clone(),
+            language: node.language.clone(),
+            file_path: node.file_path.clone(),
+            directive: node.directive.clone(),
+            order_rank: node.order_rank,
+            leading_trivia: node.leading_trivia.clone(),
+            previous_names: node.previous_names.clone(),
+            exported: node.exported,
+            is_default_export: node.is_default_export,
+            contract: node.contract.clone(),
+            body: node.body.clone(),
+            edges: node.edges.clone(),
+            external_imports: node.external_imports.clone(),
+            symbol_spans: node.symbol_spans.clone(),
+            span_indexed: node.span_indexed,
+            assumptions: node.assumptions.clone(),
+            blob_ref: node.blob_ref.clone(),
+        }
+    }
+
+    /// Reconstruct a cleartext [`SemanticNode`] after authorized decryption in memory.
+    pub fn into_semantic_node(self) -> SemanticNode {
+        SemanticNode {
+            id: self.id,
+            module: self.module,
+            kind: self.kind,
+            name: self.name,
+            language: self.language,
+            file_path: self.file_path,
+            directive: self.directive,
+            order_rank: self.order_rank,
+            leading_trivia: self.leading_trivia,
+            previous_names: self.previous_names,
+            exported: self.exported,
+            is_default_export: self.is_default_export,
+            contract: self.contract,
+            body: self.body,
+            edges: self.edges,
+            external_imports: self.external_imports,
+            symbol_spans: self.symbol_spans,
+            span_indexed: self.span_indexed,
+            assumptions: self.assumptions,
+            blob_ref: self.blob_ref,
+            secret_metadata: None,
+            confidentiality: None,
+        }
+    }
+}
+
+/// Deterministic AAD `contract_hash` bound into `ConfidentialityMode::OpaqueScope` envelopes.
+pub fn opaque_scope_aad_contract_hash(scope_id: &str) -> String {
+    let mut h = Sha384::new();
+    h.update(b"ket-opaque-scope-aad-v1:");
+    h.update(scope_id.as_bytes());
+    hex::encode(h.finalize())
+}
 
 /// Typed validator kind for an environment variable or secret contract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
@@ -369,6 +558,7 @@ impl SecretMetadata {
             assumptions: vec![],
             blob_ref: None,
             secret_metadata: Some(self.clone()),
+            confidentiality: None,
         })
     }
 }

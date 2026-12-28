@@ -648,6 +648,7 @@ mod tests {
             assumptions: vec![],
             blob_ref: None,
             secret_metadata: None,
+            confidentiality: None,
         }
     }
 

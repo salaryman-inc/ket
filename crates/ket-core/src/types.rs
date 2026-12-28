@@ -307,6 +307,9 @@ pub struct SemanticNode {
     /// Typed public schema contract and per-environment encrypted values for `NodeKind::Secret`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_metadata: Option<crate::secrets::SecretMetadata>,
+    /// Optional confidentiality scope envelope for `BodyOnly` or `OpaqueScope` encrypted nodes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidentiality: Option<crate::secrets::ConfidentialityEnvelope>,
 }
 
 fn default_ts_lang() -> String {
@@ -367,6 +370,36 @@ impl SemanticNode {
     /// Returns `true` when this node uses lossless span-indexed projection rather than legacy `@{...}` templates.
     pub const fn is_span_indexed(&self) -> bool {
         self.span_indexed || !self.symbol_spans.is_empty()
+    }
+
+    /// Return the active [`crate::secrets::ConfidentialityMode`] for this node.
+    pub fn confidentiality_mode(&self) -> crate::secrets::ConfidentialityMode {
+        self.confidentiality
+            .as_ref()
+            .map_or(crate::secrets::ConfidentialityMode::Public, |c| c.mode)
+    }
+
+    /// Return the confidentiality scope identifier if this node is encrypted (`BodyOnly` or `OpaqueScope`).
+    pub fn confidentiality_scope(&self) -> Option<&str> {
+        self.confidentiality
+            .as_ref()
+            .filter(|c| c.mode != crate::secrets::ConfidentialityMode::Public)
+            .map(|c| c.scope_id.as_str())
+    }
+
+    /// Returns `true` if this node carries a non-public confidentiality envelope.
+    pub fn is_confidential(&self) -> bool {
+        self.confidentiality_mode() != crate::secrets::ConfidentialityMode::Public
+    }
+
+    /// Returns `true` if this node is encrypted in `ConfidentialityMode::BodyOnly` mode.
+    pub fn is_body_only(&self) -> bool {
+        self.confidentiality_mode() == crate::secrets::ConfidentialityMode::BodyOnly
+    }
+
+    /// Returns `true` if this node is encrypted in `ConfidentialityMode::OpaqueScope` mode.
+    pub fn is_opaque_scope(&self) -> bool {
+        self.confidentiality_mode() == crate::secrets::ConfidentialityMode::OpaqueScope
     }
 
     pub fn projection(&self) -> NodeProjection {

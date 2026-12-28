@@ -10,18 +10,19 @@ use crate::storage::{
     RetentionQuotaPolicy, StorageError, SyncCommit, TenantTokenRecord,
 };
 use ket_core::{
-    validate_preview_url, BlobRef, CausalPatch, EnvironmentManager, GraphOp, KetRepo, NodeKind,
-    PreviewApprovalRecord, PreviewDeployStatus, PreviewEnvironment, SemanticGraph, SemanticNode,
-    TelemetryCollector,
+    validate_preview_url, BlobRef, CausalPatch, ConfidentialityEnvelope, ConfidentialityMode,
+    EnvironmentManager, GraphOp, KetRepo, NodeKind, PreviewApprovalRecord, PreviewDeployStatus,
+    PreviewEnvironment, SemanticGraph, SemanticNode, TelemetryCollector,
 };
 use ket_crypto::{
     allows_pattern, authorize_cosigner_with_context, authorize_patch_with_context,
     build_slsa_provenance_bundle, canonical_preview_approval_payload, verify_cert_pop_request,
-    verify_landing_approval, verify_lms_release_against_pinned_roots, verify_patch_signature,
-    verify_release_rotation_attestation, verify_secret_node_envelopes, ActorKeyPair, AuthDecision, CapabilityPolicy, KeyRegistry,
-    LmsReleaseAttestation, LogEntry, OrgCapabilityPolicy, PatchLogStore, ProvenanceBuildInput,
-    ReleaseTrustRoot, ReleaseTrustRootStatus, RepoCapabilityOverride, ShortLivedCert, SignedCrl,
-    SlsaProvenanceBundle,
+    verify_confidential_node_envelope, verify_landing_approval,
+    verify_lms_release_against_pinned_roots, verify_patch_signature,
+    verify_release_rotation_attestation, verify_secret_node_envelopes, ActorKeyPair, AuthDecision,
+    CapabilityPolicy, KeyRegistry, LmsReleaseAttestation, LogEntry, OrgCapabilityPolicy,
+    PatchLogStore, ProvenanceBuildInput, ReleaseTrustRoot, ReleaseTrustRootStatus,
+    RepoCapabilityOverride, ShortLivedCert, SignedCrl, SlsaProvenanceBundle,
 };
 use ket_daemon::object_store::FrontierCheckpoint;
 use ket_daemon::remote::{
@@ -193,6 +194,109 @@ struct CachedRepoTip {
     committed_patch_ids: HashSet<String>,
 }
 
+/// Structured per-repository SSE event carrying scope metadata for defense-in-depth read filtering.
+#[derive(Debug, Clone)]
+pub struct RepoSseEvent {
+    pub event_name: String,
+    pub data: String,
+    pub touched_modules: BTreeSet<String>,
+    pub touched_secret_scopes: BTreeSet<String>,
+    pub opaque_scopes: BTreeSet<String>,
+}
+
+impl RepoSseEvent {
+    /// Create a public repository event with no restricted scope metadata.
+    pub fn public(event_name: impl Into<String>, data: impl Into<String>) -> Self {
+        Self {
+            event_name: event_name.into(),
+            data: data.into(),
+            touched_modules: BTreeSet::new(),
+            touched_secret_scopes: BTreeSet::new(),
+            opaque_scopes: BTreeSet::new(),
+        }
+    }
+
+    /// Return whether `policy` is permitted to receive this SSE event without leaking
+    /// restricted `OpaqueScope`, secret-scope, or disallowed-module activity.
+    pub fn is_permitted_for(&self, policy: &CapabilityPolicy) -> bool {
+        if !self.opaque_scopes.is_empty()
+            && !self.opaque_scopes.iter().all(|s| policy.allows_secret_scope(s))
+        {
+            return false;
+        }
+        if !self.touched_secret_scopes.is_empty()
+            && !self
+                .touched_secret_scopes
+                .iter()
+                .all(|s| policy.allows_secret_scope(s))
+        {
+            return false;
+        }
+        if !self.touched_modules.is_empty()
+            && !self
+                .touched_modules
+                .iter()
+                .any(|m| policy.allows_read_module(m))
+        {
+            return false;
+        }
+        true
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TenantNodeReadAccess {
+    Full,
+    ContractStub,
+    Denied,
+}
+
+fn classify_tenant_node_access(
+    node: &SemanticNode,
+    policy: &CapabilityPolicy,
+) -> TenantNodeReadAccess {
+    if let Some(scope_id) = node.confidentiality_scope() {
+        if node.is_opaque_scope() {
+            return if policy.allows_secret_scope(scope_id) {
+                TenantNodeReadAccess::Full
+            } else {
+                TenantNodeReadAccess::Denied
+            };
+        }
+        if node.is_body_only() {
+            if !policy.allows_read_module(&node.module) {
+                return TenantNodeReadAccess::Denied;
+            }
+            return if policy.allows_secret_scope(scope_id) {
+                TenantNodeReadAccess::Full
+            } else {
+                TenantNodeReadAccess::ContractStub
+            };
+        }
+    }
+    if node.kind.is_secret() {
+        if let Some(ref meta) = node.secret_metadata {
+            if !policy.allows_secret_scope(&meta.scope_id) {
+                return TenantNodeReadAccess::Denied;
+            }
+        }
+        return TenantNodeReadAccess::Full;
+    }
+    if node.kind == NodeKind::Asset
+        || node.kind.is_polyglot_resource()
+        || policy.allows_read_module(&node.module)
+    {
+        TenantNodeReadAccess::Full
+    } else {
+        TenantNodeReadAccess::Denied
+    }
+}
+
+fn policy_is_unrestricted_for_reads(policy: &CapabilityPolicy) -> bool {
+    allows_pattern(&policy.allowed_read_modules, "*")
+        && allows_pattern(&policy.allowed_secret_scopes, "*")
+}
+
 /// Core multi-tenant coordinator holding pluggable storage, CA, telemetry, and per-repo SSE channels.
 pub struct TenantManager {
     pub objects: Arc<dyn ObjectStore>,
@@ -201,7 +305,7 @@ pub struct TenantManager {
     pub telemetry: Arc<TelemetryCollector>,
     registry: ket_lang::LanguageRegistry,
     admin_token_sha256: String,
-    repo_events: Mutex<BTreeMap<String, broadcast::Sender<(String, String)>>>,
+    repo_events: Mutex<BTreeMap<String, broadcast::Sender<RepoSseEvent>>>,
     org_write_locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
     repo_write_locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
     pop_nonces: Mutex<BTreeMap<(String, String), u64>>,
@@ -866,7 +970,86 @@ impl TenantManager {
         self.put_object_with_quota_and_lease(caller, &key, bytes)
     }
 
-    /// Retrieve a content-addressed `SHA-384` object from `<org>/<repo>`.
+    /// Compute the effective read [`CapabilityPolicy`] for `caller` within `<org>/<repo>`,
+    /// intersecting org/repo policy guardrails, enrolled per-actor policy, and any caller cert.
+    pub fn effective_read_policy(&self, caller: &TenantCaller) -> Result<CapabilityPolicy, TenantError> {
+        if caller.is_admin {
+            return Ok(CapabilityPolicy::operator_full());
+        }
+        let org = self
+            .metadata
+            .get_org(&caller.org)?
+            .ok_or_else(|| TenantError::NotFound(format!("org '{}' not found", caller.org)))?;
+        let repo = self
+            .metadata
+            .get_repo(&caller.org, &caller.repo)?
+            .ok_or_else(|| {
+                TenantError::NotFound(format!("repo '{}/{}' not found", caller.org, caller.repo))
+            })?;
+        let (repo_policy, _) = org
+            .policy
+            .merge_repo_override(&repo.repo, &repo.repo_override)
+            .map_err(TenantError::Forbidden)?;
+        Ok(effective_sync_actor_policy(
+            &repo_policy,
+            repo.enrolled_policies.get(&caller.actor_id),
+            caller.cert.as_ref(),
+        ))
+    }
+
+    fn log_entry_is_permitted_for_policy(
+        entry: &LogEntry,
+        graph: &SemanticGraph,
+        policy: &CapabilityPolicy,
+    ) -> bool {
+        for op in &entry.patch.mutates {
+            match op {
+                GraphOp::AddNode { node } => {
+                    if classify_tenant_node_access(node, policy) != TenantNodeReadAccess::Full {
+                        return false;
+                    }
+                }
+                GraphOp::MutateBody { new_body, .. }
+                | GraphOp::ChangeContract { new_body, .. }
+                | GraphOp::ResolveSuperposition {
+                    unified_body: new_body,
+                    ..
+                } => {
+                    if let Some(conf) = ConfidentialityEnvelope::try_parse_from_body(new_body) {
+                        if !policy.allows_secret_scope(&conf.scope_id) {
+                            return false;
+                        }
+                    }
+                    if let Some(node) = graph.get_node(op.target_node_id()) {
+                        if classify_tenant_node_access(node, policy) != TenantNodeReadAccess::Full {
+                            return false;
+                        }
+                    }
+                }
+                GraphOp::MoveNode { target_module, .. } => {
+                    if !policy.allows_read_module(target_module) {
+                        return false;
+                    }
+                    if let Some(node) = graph.get_node(op.target_node_id()) {
+                        if classify_tenant_node_access(node, policy) != TenantNodeReadAccess::Full {
+                            return false;
+                        }
+                    }
+                }
+                _ => {
+                    if let Some(node) = graph.get_node(op.target_node_id()) {
+                        if classify_tenant_node_access(node, policy) != TenantNodeReadAccess::Full {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Retrieve a content-addressed `SHA-384` object from `<org>/<repo>`, enforcing
+    /// `allowed_read_modules` and `allowed_secret_scopes` on JSON graph/audit objects.
     pub fn get_sync_object(
         &self,
         caller: &TenantCaller,
@@ -879,6 +1062,7 @@ impl TenantManager {
                 "unsupported object extension '{ext}'"
             )));
         }
+        let policy = self.effective_read_policy(caller)?;
         let ns = format!("{}/{}", caller.org, caller.repo);
         let key = format!("{hash}.{ext}");
         let Some(bytes) = self.objects.get_object(&ns, &key)? else {
@@ -888,6 +1072,52 @@ impl TenantManager {
             return Err(TenantError::Internal(format!(
                 "corrupt stored object {hash}.{ext}"
             )));
+        }
+        if ext == "json" && !policy_is_unrestricted_for_reads(&policy) {
+            if let Ok(node) = serde_json::from_slice::<SemanticNode>(&bytes) {
+                if classify_tenant_node_access(&node, &policy) != TenantNodeReadAccess::Full {
+                    self.record_security_denial(
+                        "read_access_denied",
+                        &caller.actor_id,
+                        &format!("restricted node object '{}' denied", node.id),
+                        Some(ns),
+                    );
+                    return Err(TenantError::Forbidden(format!(
+                        "read access denied for restricted node object '{hash}'"
+                    )));
+                }
+            } else if let Ok(entry) = serde_json::from_slice::<LogEntry>(&bytes) {
+                let repo = self.metadata.get_repo(&caller.org, &caller.repo)?;
+                let graph = match repo {
+                    Some(ref r) => self.load_repo_latest_graph(&ns, r).unwrap_or_default(),
+                    None => SemanticGraph::default(),
+                };
+                if !Self::log_entry_is_permitted_for_policy(&entry, &graph, &policy) {
+                    self.record_security_denial(
+                        "read_access_denied",
+                        &caller.actor_id,
+                        &format!("restricted audit entry '{}' denied", entry.patch.id),
+                        Some(ns),
+                    );
+                    return Err(TenantError::Forbidden(format!(
+                        "read access denied for restricted audit entry '{hash}'"
+                    )));
+                }
+            } else if serde_json::from_slice::<FrontierCheckpoint>(&bytes).is_ok() {
+                if let Some(repo) = self.metadata.get_repo(&caller.org, &caller.repo)? {
+                    if let Ok(graph) = self.load_repo_latest_graph(&ns, &repo) {
+                        let has_restricted = graph.nodes.values().any(|n| {
+                            classify_tenant_node_access(n, &policy) != TenantNodeReadAccess::Full
+                        });
+                        if has_restricted {
+                            return Err(TenantError::Forbidden(
+                                "checkpoint contains restricted nodes; use filtered /sync/pull"
+                                    .into(),
+                            ));
+                        }
+                    }
+                }
+            }
         }
         Ok(bytes)
     }
@@ -1128,7 +1358,8 @@ impl TenantManager {
         Ok(())
     }
 
-    /// Return current signed head, inventory, latest Frontier ID, and signed CRL for `<org>/<repo>`.
+    /// Return current signed head, inventory, latest Frontier ID, and signed CRL for `<org>/<repo>`,
+    /// enforcing defense-in-depth `allowed_read_modules` and `allowed_secret_scopes` read filtering.
     pub fn get_sync_refs(&self, caller: &TenantCaller) -> Result<SyncRefsResponse, TenantError> {
         let repo = self
             .metadata
@@ -1136,11 +1367,86 @@ impl TenantManager {
             .ok_or_else(|| {
                 TenantError::NotFound(format!("repo '{}/{}' not found", caller.org, caller.repo))
             })?;
+        let policy = self.effective_read_policy(caller)?;
+        let ns = format!("{}/{}", caller.org, caller.repo);
+
+        if repo.inventory.is_none() {
+            return Ok(SyncRefsResponse {
+                head: repo.head,
+                inventory: repo.inventory,
+                frontier: repo.latest_frontier,
+                crl: Some(self.ca.current_crl()),
+                filtered: None,
+                filtered_nodes: None,
+                contract_stubs: None,
+            });
+        }
+
+        let latest_graph = self.load_repo_latest_graph(&ns, &repo)?;
+        let needs_filtering = latest_graph
+            .nodes
+            .values()
+            .any(|n| classify_tenant_node_access(n, &policy) != TenantNodeReadAccess::Full);
+
+        if !needs_filtering {
+            return Ok(SyncRefsResponse {
+                head: repo.head,
+                inventory: repo.inventory,
+                frontier: repo.latest_frontier,
+                crl: Some(self.ca.current_crl()),
+                filtered: None,
+                filtered_nodes: None,
+                contract_stubs: None,
+            });
+        }
+
+        let mut filtered_nodes = Vec::new();
+        let mut stub_groups: BTreeSet<(String, String)> = BTreeSet::new();
+        for node in latest_graph.nodes.values() {
+            match classify_tenant_node_access(node, &policy) {
+                TenantNodeReadAccess::Full => filtered_nodes.push(node.clone()),
+                TenantNodeReadAccess::ContractStub => {
+                    stub_groups.insert((node.module.clone(), node.language.clone()));
+                    let stub_body = ket_lang::render_node_contract_stub(node, &latest_graph)
+                        .unwrap_or_else(|_| node.contract.signature.clone());
+                    let mut stub_node = node.clone();
+                    stub_node.body = stub_body;
+                    stub_node.symbol_spans.clear();
+                    stub_node.leading_trivia = None;
+                    stub_node.confidentiality = None;
+                    filtered_nodes.push(stub_node);
+                }
+                TenantNodeReadAccess::Denied => {}
+            }
+        }
+        let mut contract_stubs = Vec::new();
+        for (module, language) in stub_groups {
+            if let Some(projected) =
+                ket_lang::project_contract_stub_module(&latest_graph, &module, &language)
+                    .map_err(TenantError::Internal)?
+            {
+                contract_stubs.push(projected);
+            }
+        }
+
+        let filtered_inventory = repo.inventory.map(|mut inv| {
+            inv.audit.retain(|hash| {
+                self.load_verified_json_object::<LogEntry>(&ns, hash)
+                    .is_ok_and(|entry| {
+                        Self::log_entry_is_permitted_for_policy(&entry, &latest_graph, &policy)
+                    })
+            });
+            inv
+        });
+
         Ok(SyncRefsResponse {
             head: repo.head,
-            inventory: repo.inventory,
+            inventory: filtered_inventory,
             frontier: repo.latest_frontier,
             crl: Some(self.ca.current_crl()),
+            filtered: Some(true),
+            filtered_nodes: Some(filtered_nodes),
+            contract_stubs: Some(contract_stubs),
         })
     }
 
@@ -1696,6 +2002,10 @@ impl TenantManager {
                     verify_secret_node_envelopes(node, None, &trusted_keys)
                         .map_err(TenantError::BadRequest)?;
                 }
+                if node.is_confidential() {
+                    verify_confidential_node_envelope(node, None, &trusted_keys)
+                        .map_err(TenantError::BadRequest)?;
+                }
             }
 
             let mut updated_ts = prev_ts.clone();
@@ -1982,6 +2292,10 @@ impl TenantManager {
                     verify_secret_node_envelopes(node, Some(&expected_ws_id), &historical_keys)
                         .map_err(TenantError::BadRequest)?;
                 }
+                if node.is_confidential() {
+                    verify_confidential_node_envelope(node, Some(&expected_ws_id), &historical_keys)
+                        .map_err(TenantError::BadRequest)?;
+                }
             }
 
             let mut actor_max_recorded_at: BTreeMap<String, u64> = BTreeMap::new();
@@ -2085,6 +2399,55 @@ impl TenantManager {
             })
             .map_err(map_storage_error)?;
 
+        let mut touched_modules = BTreeSet::new();
+        let mut touched_secret_scopes = BTreeSet::new();
+        let mut opaque_scopes = BTreeSet::new();
+        for entry in &new_entries {
+            for op in &entry.patch.mutates {
+                let target_id = op.target_node_id();
+                if let GraphOp::AddNode { node } = op {
+                    if node.is_opaque_scope() {
+                        if let Some(scope) = node.confidentiality_scope() {
+                            opaque_scopes.insert(scope.to_string());
+                        }
+                    } else if node.kind.is_secret() {
+                        if let Some(ref meta) = node.secret_metadata {
+                            touched_secret_scopes.insert(meta.scope_id.clone());
+                        }
+                    } else {
+                        touched_modules.insert(node.module.clone());
+                    }
+                } else if let Some(node) = new_tip_graph.get_node(target_id) {
+                    if node.is_opaque_scope() {
+                        if let Some(scope) = node.confidentiality_scope() {
+                            opaque_scopes.insert(scope.to_string());
+                        }
+                    } else if node.kind.is_secret() {
+                        if let Some(ref meta) = node.secret_metadata {
+                            touched_secret_scopes.insert(meta.scope_id.clone());
+                        }
+                    } else {
+                        touched_modules.insert(node.module.clone());
+                    }
+                }
+                match op {
+                    GraphOp::MutateBody { new_body, .. }
+                    | GraphOp::ChangeContract { new_body, .. }
+                    | GraphOp::ResolveSuperposition {
+                        unified_body: new_body,
+                        ..
+                    } => {
+                        if let Some(conf) = ConfidentialityEnvelope::try_parse_from_body(new_body) {
+                            if conf.mode == ConfidentialityMode::OpaqueScope {
+                                opaque_scopes.insert(conf.scope_id);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
         {
             let mut cache = self
                 .tip_cache
@@ -2104,16 +2467,21 @@ impl TenantManager {
             );
         }
 
-        self.broadcast_repo_event(
+        self.broadcast_repo_event_scoped(
             &ns,
-            "frontier",
-            json!({
-                "tenant": ns,
-                "frontier": frontier,
-                "newEntries": new_entries_count,
-                "auditTipHash": new_tip_hash,
-            })
-            .to_string(),
+            RepoSseEvent {
+                event_name: "frontier".to_string(),
+                data: json!({
+                    "tenant": ns,
+                    "frontier": frontier,
+                    "newEntries": new_entries_count,
+                    "auditTipHash": new_tip_hash,
+                })
+                .to_string(),
+                touched_modules,
+                touched_secret_scopes,
+                opaque_scopes,
+            },
         );
 
         Ok(SyncPushResponse {
@@ -2296,7 +2664,7 @@ impl TenantManager {
     }
 
     /// Subscribe to isolated live SSE events for `<org>/<repo>`.
-    pub fn subscribe_repo_events(&self, org: &str, repo: &str) -> broadcast::Receiver<(String, String)> {
+    pub fn subscribe_repo_events(&self, org: &str, repo: &str) -> broadcast::Receiver<RepoSseEvent> {
         let ns = format!("{org}/{repo}");
         self.repo_event_sender(&ns).subscribe()
     }
@@ -2321,7 +2689,7 @@ impl TenantManager {
             "excisedActor": excised_actor,
         })
         .to_string();
-        let senders: Vec<broadcast::Sender<(String, String)>> = self
+        let senders: Vec<broadcast::Sender<RepoSseEvent>> = self
             .repo_events
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2330,7 +2698,7 @@ impl TenantManager {
             .map(|(_, tx)| tx.clone())
             .collect();
         for tx in senders {
-            let _ = tx.send(("excision".to_string(), payload.clone()));
+            let _ = tx.send(RepoSseEvent::public("excision", payload.clone()));
         }
     }
 
@@ -3223,6 +3591,11 @@ impl TenantManager {
                             "inputSchema": { "type": "object", "properties": {} }
                         },
                         {
+                            "name": "ket_explore",
+                            "description": "Explore semantic nodes visible under caller read capabilities",
+                            "inputSchema": { "type": "object", "properties": {} }
+                        },
+                        {
                             "name": "ket_read",
                             "description": "Read a semantic node by ID or symbol name from this tenant repository",
                             "inputSchema": {
@@ -3249,12 +3622,27 @@ impl TenantManager {
             "tools/call" => {
                 let name = req["params"]["name"].as_str().unwrap_or_default();
                 let args = &req["params"]["arguments"];
+                let policy = self.effective_read_policy(caller)?;
                 let payload = match name {
                     "ket_status" => {
                         let repo = self
                             .metadata
                             .get_repo(&caller.org, &caller.repo)?
                             .ok_or_else(|| TenantError::NotFound(format!("repo '{ns}' not found")))?;
+                        let mut filtered = false;
+                        let mut visible_node_count = 0usize;
+                        if repo.inventory.is_some() {
+                            let graph = self.load_repo_latest_graph(&ns, &repo)?;
+                            for n in graph.nodes.values() {
+                                if classify_tenant_node_access(n, &policy)
+                                    == TenantNodeReadAccess::Denied
+                                {
+                                    filtered = true;
+                                } else {
+                                    visible_node_count += 1;
+                                }
+                            }
+                        }
                         json!({
                             "tenant": ns,
                             "frontier": repo.latest_frontier.unwrap_or_else(|| "F0".to_string()),
@@ -3262,6 +3650,62 @@ impl TenantManager {
                             "auditEntryCount": repo.audit_entry_count,
                             "auditTipHash": repo.audit_tip_hash,
                             "previewCount": repo.env_state.previews.len(),
+                            "visibleNodeCount": visible_node_count,
+                            "filtered": filtered,
+                        })
+                    }
+                    "ket_explore" => {
+                        let repo = self
+                            .metadata
+                            .get_repo(&caller.org, &caller.repo)?
+                            .ok_or_else(|| TenantError::NotFound(format!("repo '{ns}' not found")))?;
+                        let graph = self.load_repo_latest_graph(&ns, &repo)?;
+                        let mut nodes = Vec::new();
+                        let mut filtered = false;
+                        for n in graph.nodes.values() {
+                            match classify_tenant_node_access(n, &policy) {
+                                TenantNodeReadAccess::Denied => {
+                                    filtered = true;
+                                }
+                                TenantNodeReadAccess::ContractStub => {
+                                    nodes.push(json!({
+                                        "id": n.id,
+                                        "symbol": format!("{}::{}", n.module, n.name),
+                                        "module": n.module,
+                                        "name": n.name,
+                                        "kind": n.kind,
+                                        "language": n.language,
+                                        "signature": n.contract.signature,
+                                        "redacted": true,
+                                        "confidentialityMode": n.confidentiality_mode().as_str(),
+                                    }));
+                                }
+                                TenantNodeReadAccess::Full => {
+                                    let mut item = json!({
+                                        "id": n.id,
+                                        "symbol": format!("{}::{}", n.module, n.name),
+                                        "module": n.module,
+                                        "name": n.name,
+                                        "kind": n.kind,
+                                        "language": n.language,
+                                        "signature": n.contract.signature,
+                                    });
+                                    if n.kind.is_secret() || n.is_confidential() {
+                                        item["redacted"] = json!(true);
+                                        item["confidentialityMode"] =
+                                            json!(n.confidentiality_mode().as_str());
+                                    }
+                                    nodes.push(item);
+                                }
+                            }
+                        }
+                        json!({
+                            "ok": true,
+                            "tenant": ns,
+                            "frontier": repo.latest_frontier.unwrap_or_else(|| "F0".to_string()),
+                            "nodeCount": nodes.len(),
+                            "nodes": nodes,
+                            "filtered": filtered,
                         })
                     }
                     "ket_read" => {
@@ -3280,14 +3724,87 @@ impl TenantManager {
                             None
                         };
                         match node {
-                            Some(n) => json!({
-                                "tenant": ns,
-                                "nodeId": n.id,
-                                "module": n.module,
-                                "name": n.name,
-                                "body": n.body,
-                                "contract": n.contract,
-                            }),
+                            Some(n) => match classify_tenant_node_access(n, &policy) {
+                                TenantNodeReadAccess::Denied => {
+                                    let reason = if n.is_opaque_scope() {
+                                        "opaque_scope_read_denied"
+                                    } else if n.kind.is_secret() {
+                                        "secret_scope_read_denied"
+                                    } else {
+                                        "read_module_denied"
+                                    };
+                                    self.record_security_denial(
+                                        "read_access_denied",
+                                        &caller.actor_id,
+                                        &format!("MCP ket_read denied for '{}': {reason}", n.id),
+                                        Some(ns.clone()),
+                                    );
+                                    json!({
+                                        "ok": false,
+                                        "status": "security_rejected",
+                                        "reason": reason,
+                                        "tenant": ns,
+                                    })
+                                }
+                                TenantNodeReadAccess::ContractStub => {
+                                    let stub = ket_lang::render_node_contract_stub(n, &graph)
+                                        .unwrap_or_else(|_| n.contract.signature.clone());
+                                    json!({
+                                        "ok": true,
+                                        "tenant": ns,
+                                        "nodeId": n.id,
+                                        "module": n.module,
+                                        "name": n.name,
+                                        "redacted": true,
+                                        "confidentialityMode": n.confidentiality_mode().as_str(),
+                                        "body": stub,
+                                        "contractStub": stub,
+                                        "contract": n.contract,
+                                    })
+                                }
+                                TenantNodeReadAccess::Full => {
+                                    if n.kind.is_secret() {
+                                        let schema_view = n.secret_metadata.as_ref().map_or_else(
+                                            || format!("{}=<REDACTED>", n.name),
+                                            ket_core::SecretMetadata::redacted_schema_view,
+                                        );
+                                        json!({
+                                            "ok": true,
+                                            "tenant": ns,
+                                            "nodeId": n.id,
+                                            "module": n.module,
+                                            "name": n.name,
+                                            "redacted": true,
+                                            "body": schema_view,
+                                            "contract": n.contract,
+                                        })
+                                    } else if n.is_body_only() {
+                                        let stub = ket_lang::render_node_contract_stub(n, &graph)
+                                            .unwrap_or_else(|_| n.contract.signature.clone());
+                                        json!({
+                                            "ok": true,
+                                            "tenant": ns,
+                                            "nodeId": n.id,
+                                            "module": n.module,
+                                            "name": n.name,
+                                            "redacted": true,
+                                            "confidentialityMode": n.confidentiality_mode().as_str(),
+                                            "body": stub,
+                                            "contractStub": stub,
+                                            "contract": n.contract,
+                                        })
+                                    } else {
+                                        json!({
+                                            "tenant": ns,
+                                            "nodeId": n.id,
+                                            "module": n.module,
+                                            "name": n.name,
+                                            "body": n.body,
+                                            "contract": n.contract,
+                                        })
+                                    }
+                                }
+                            },
                             None => json!({ "error": "node_not_found", "tenant": ns }),
                         }
                     }
@@ -3424,7 +3941,7 @@ impl TenantManager {
             .clone()
     }
 
-    fn repo_event_sender(&self, ns: &str) -> broadcast::Sender<(String, String)> {
+    fn repo_event_sender(&self, ns: &str) -> broadcast::Sender<RepoSseEvent> {
         let mut channels = self
             .repo_events
             .lock()
@@ -3436,8 +3953,12 @@ impl TenantManager {
     }
 
     fn broadcast_repo_event(&self, ns: &str, event: &str, data: String) {
+        self.broadcast_repo_event_scoped(ns, RepoSseEvent::public(event, data));
+    }
+
+    fn broadcast_repo_event_scoped(&self, ns: &str, event: RepoSseEvent) {
         let tx = self.repo_event_sender(ns);
-        let _ = tx.send((event.to_string(), data));
+        let _ = tx.send(event);
     }
 
     fn load_verified_json_object<T: serde::de::DeserializeOwned>(
@@ -3650,40 +4171,8 @@ fn sha384_hex(data: &[u8]) -> String {
     hex::encode(Sha384::digest(data))
 }
 
-fn intersect_patterns(a: &[String], b: &[String]) -> Vec<String> {
-    if a.iter().any(|p| p == "*") {
-        return b.to_vec();
-    }
-    if b.iter().any(|p| p == "*") {
-        return a.to_vec();
-    }
-    a.iter()
-        .filter(|p| b.iter().any(|q| q == *p))
-        .cloned()
-        .collect()
-}
-
 fn intersect_policies(a: &CapabilityPolicy, b: &CapabilityPolicy) -> CapabilityPolicy {
-    let mut protected: BTreeSet<String> = a.protected_witnesses.iter().cloned().collect();
-    protected.extend(b.protected_witnesses.iter().cloned());
-    CapabilityPolicy {
-        allowed_nodes: intersect_patterns(&a.allowed_nodes, &b.allowed_nodes),
-        allow_new_network_effect: a.allow_new_network_effect && b.allow_new_network_effect,
-        allow_new_db_effect: a.allow_new_db_effect && b.allow_new_db_effect,
-        protected_witnesses: protected.into_iter().collect(),
-        allow_protected_witness_edits: a.allow_protected_witness_edits
-            && b.allow_protected_witness_edits,
-        can_approve_effects: a.can_approve_effects && b.can_approve_effects,
-        can_approve_protected_witnesses: a.can_approve_protected_witnesses
-            && b.can_approve_protected_witnesses,
-        can_approve_previews: a.can_approve_previews && b.can_approve_previews,
-        can_approve_envs: intersect_patterns(&a.can_approve_envs, &b.can_approve_envs),
-        can_issue_certs: a.can_issue_certs && b.can_issue_certs,
-        can_land_lens: a.can_land_lens && b.can_land_lens,
-        can_sync_remote: a.can_sync_remote && b.can_sync_remote,
-        can_excise_actors: a.can_excise_actors && b.can_excise_actors,
-        can_manage_policy: a.can_manage_policy && b.can_manage_policy,
-    }
+    ket_crypto::intersect_capability_policies(a, b)
 }
 
 fn policy_from_cert(cert: &ShortLivedCert) -> CapabilityPolicy {
@@ -3694,6 +4183,8 @@ fn policy_from_cert(cert: &ShortLivedCert) -> CapabilityPolicy {
             } else {
                 cert.allowed_nodes.clone()
             },
+            allowed_read_modules: scope.allowed_read_modules.clone(),
+            allowed_secret_scopes: scope.allowed_secret_scopes.clone(),
             allow_new_network_effect: scope.allow_network_effects,
             allow_new_db_effect: scope.allow_db_effects,
             protected_witnesses: vec![],
@@ -3707,6 +4198,8 @@ fn policy_from_cert(cert: &ShortLivedCert) -> CapabilityPolicy {
             can_sync_remote: scope.can_sync_remote,
             can_excise_actors: scope.can_excise_actors,
             can_manage_policy: false,
+            can_manage_scopes: scope.can_manage_scopes,
+            can_rotate_deks: scope.can_rotate_deks,
         }
     } else {
         CapabilityPolicy {

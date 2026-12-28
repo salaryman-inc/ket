@@ -43,9 +43,11 @@ pub use path_safety::{
     validate_graph_op_paths, validate_node_paths, validate_path_component, validate_relative_path,
 };
 pub use secrets::{
-    infer_env_from_scope, secret_node_id, validate_env_key_name, validate_scope_id,
-    EncryptedEnvValue, SecretEnvelopeAad, SecretMetadata, SecretValueKind, SECRETS_LANGUAGE,
-    SECRETS_MODULE, SECRET_ENVELOPE_ALGORITHM,
+    infer_env_from_scope, opaque_scope_aad_contract_hash, secret_node_id, validate_env_key_name,
+    validate_scope_id, BodyOnlyPlaintext, ConfidentialityEnvelope, ConfidentialityMode,
+    EncryptedEnvValue, OpaqueNodePlaintext, SecretEnvelopeAad, SecretMetadata, SecretValueKind,
+    OPAQUE_SCOPE_LANGUAGE, OPAQUE_SCOPE_MODULE, SECRETS_LANGUAGE, SECRETS_MODULE,
+    SECRET_ENVELOPE_ALGORITHM,
 };
 pub use solver::{CausalDag, KetRepo};
 pub use telemetry::{
@@ -90,6 +92,7 @@ mod tests {
             assumptions: vec![],
             blob_ref: None,
             secret_metadata: None,
+            confidentiality: None,
         }
     }
 

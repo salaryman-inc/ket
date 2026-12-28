@@ -39,6 +39,7 @@ pub mod rust_lang;
 pub(crate) mod rust_scope;
 pub mod sandbox;
 pub mod secrets;
+pub mod stubs;
 pub mod svelte;
 pub mod tauri_bridge;
 pub mod ts;
@@ -108,9 +109,14 @@ pub use sandbox::{
 pub use secrets::{
     evaluate_secret_and_env_witnesses, extract_env_var_refs, is_client_bundle_node, is_env_asset,
     link_env_contracts, render_redacted_env_projection, scan_graph_for_plaintext_secrets,
-    scan_text_for_plaintext_secrets, validate_env_contracts, EnvContractViolation,
-    EnvContractViolationKind, EnvVarReference, SecretLeakFinding, ENV_CONTRACT_WITNESS_ID,
+    scan_text_for_plaintext_secrets, scrub_secrets_from_text, scrub_verification_result,
+    validate_env_contracts, EnvContractViolation, EnvContractViolationKind, EnvVarReference,
+    SecretLeakFinding, ENV_CONTRACT_WITNESS_ID, SCRUBBED_SECRET_PLACEHOLDER,
     SECRET_SCANNER_WITNESS_ID,
+};
+pub use stubs::{
+    contract_stub_file_path, project_contract_stub_module, render_node_contract_stub,
+    stub_ts_import_specifier,
 };
 pub use verification::validate_project_dep_dir;
 pub use svelte::SvelteLanguageAdapter;

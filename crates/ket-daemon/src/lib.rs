@@ -28,14 +28,14 @@ pub use workspace::{
     generate_action_nonce, human_lens_status, hydrate_lens_asset, hydrate_lens_cone,
     init_ket_workspace, init_ket_workspace_in, init_ket_workspace_with_mode, land_human_lens,
     load_pinned_release_trust_roots, open_agent_lens, open_human_lens, open_human_lens_with_mode,
-    sign_read_args, sign_rpc_action, sync_human_lens, sync_human_lens_with_mode,
-    verify_webhook_signature, FileMetadataStamp, GrantScopeReport, HttpPreviewWebhookHook,
-    InitKeyMode, KetWorkspaceServer, LensMaterializationMode, LocalLensManifest, McpProfile,
-    PersistedKetConfig, QuarantinedPatch, ReadOnlyWorkspaceSnapshot, RevokeScopeReport,
-    ScopeAuditEntry, SecretAuditReport, SecretKeyAuditEntry, SecretNeedsRotationEntry,
-    SetSecretReport, SetSecretRequest, ShredScopeReport, StartupTimings, WebhookConfig,
-    WebhookFlushReport, WebhookOutbox, WebhookOutboxEntry, WebhookOutboxStatus,
-    WorkspaceDirFingerprint,
+    open_lens_for_actor, sign_read_args, sign_rpc_action, sync_human_lens,
+    sync_human_lens_with_mode, verify_webhook_signature, DecryptedGraphView, FileMetadataStamp,
+    GrantScopeReport, HttpPreviewWebhookHook, InitKeyMode, KetWorkspaceServer,
+    LensMaterializationMode, LocalLensManifest, McpProfile, PersistedKetConfig, QuarantinedPatch,
+    ReadOnlyWorkspaceSnapshot, RevokeScopeReport, ScopeAuditEntry, SecretAuditReport,
+    SecretKeyAuditEntry, SecretNeedsRotationEntry, SetConfidentialityReport, SetSecretReport,
+    SetSecretRequest, ShredScopeReport, StartupTimings, WebhookConfig, WebhookFlushReport,
+    WebhookOutbox, WebhookOutboxEntry, WebhookOutboxStatus, WorkspaceDirFingerprint,
 };
 
 #[cfg(test)]
@@ -1881,6 +1881,7 @@ mod tests {
             assumptions: vec![],
             blob_ref: None,
             secret_metadata: None,
+            confidentiality: None,
         };
         commit_signed_patch(
             &mut ws,
@@ -1954,6 +1955,7 @@ mod tests {
             assumptions: vec![],
             blob_ref: None,
             secret_metadata: None,
+            confidentiality: None,
         };
         commit_signed_patch(
             &mut ws,
@@ -2011,6 +2013,7 @@ mod tests {
             assumptions: vec![],
             blob_ref: None,
             secret_metadata: None,
+            confidentiality: None,
         };
         commit_signed_patch(
             &mut ws,
@@ -2326,6 +2329,7 @@ mod tests {
                 assumptions: vec![],
                 blob_ref: None,
             secret_metadata: None,
+            confidentiality: None,
             });
         }
         let graph = SemanticGraph::new(nodes);
@@ -2996,6 +3000,7 @@ mod tests {
                             assumptions: vec![],
                             blob_ref: None,
             secret_metadata: None,
+            confidentiality: None,
                         },
                     }
                 } else {
@@ -3124,6 +3129,7 @@ mod tests {
                 assumptions: vec![],
                 blob_ref: None,
             secret_metadata: None,
+            confidentiality: None,
             });
         }
         let binary_payload = vec![0x00, 0xff, 0x13, 0x37, 0x42];
@@ -3188,6 +3194,7 @@ mod tests {
             assumptions: vec![],
             blob_ref: None,
             secret_metadata: None,
+            confidentiality: None,
         });
         let (s2, cp2) = store
             .write_incremental_checkpoint_with_limit("F2", 2, 2, &g1, "F1", &cp1, &g2, 3)

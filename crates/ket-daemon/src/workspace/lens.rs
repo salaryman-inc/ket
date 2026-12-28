@@ -93,7 +93,12 @@ pub(crate) fn file_sha512_streaming(work_dir: &Path, rel: &str) -> Result<Option
 }
 
 fn language(rel: &str) -> Option<&'static str> {
-    if rel.ends_with(".d.ts") || ket_lang::suites::standalone_test(rel) {
+    if rel.ends_with(".d.ts")
+        || Path::new(rel)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("pyi"))
+        || ket_lang::suites::standalone_test(rel)
+    {
         return None;
     }
     match Path::new(rel)
@@ -276,6 +281,7 @@ fn project(
             }
         } else if !node.kind.is_polyglot_resource()
             && !node.kind.is_secret()
+            && !node.is_opaque_scope()
             && !node.kind.is_resource_semantic()
         {
             languages.insert(node.language.as_str());
@@ -322,6 +328,7 @@ fn project(
                     node.language == lang
                         && !node.kind.is_polyglot_resource()
                         && !node.kind.is_secret()
+                        && !node.is_opaque_scope()
                         && !node.kind.is_resource_semantic()
                 })
                 .map(|node| (node.id.clone(), digest(&node.body)))
@@ -445,6 +452,28 @@ pub fn open_human_lens_with_mode(
     }
     manifest.save(work_dir)?;
     Ok(manifest)
+}
+
+/// Open a capability- and confidentiality-scoped lens for a principal.
+///
+/// - Authorized principals holding a scope's DEK (and allowed by `policy.allowed_secret_scopes`
+///   and `policy.allowed_read_modules`) transparently receive decrypted source bodies.
+/// - Unauthorized principals/agents receive compilable contract stubs (`.d.ts`, `.pyi`, Rust
+///   `unimplemented!()` stubs) for `BodyOnly` and read-restricted modules, zero files for
+///   `OpaqueScope` modules, and schema-only `<REDACTED:scope>` `.env.example` / `.env` files.
+pub fn open_lens_for_actor(
+    ws: &KetWorkspaceServer,
+    work_dir: &Path,
+    policy: &ket_crypto::CapabilityPolicy,
+    enc_kp: Option<&ket_crypto::ActorEncryptionKeyPair>,
+) -> Result<LocalLensManifest, String> {
+    let view = ws.decrypt_graph_for_actor(policy, enc_kp)?;
+    let frontier = ws.repo.frontier_id();
+    if enc_kp.is_some() {
+        open_human_lens(&ws.registry, &view.graph, work_dir, &frontier)
+    } else {
+        open_agent_lens(&ws.registry, &view.graph, work_dir, &frontier)
+    }
 }
 
 /// Hydrate a single lazy binary [`BlobRef`] asset in `work_dir` on demand by streaming

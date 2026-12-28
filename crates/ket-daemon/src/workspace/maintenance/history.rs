@@ -99,6 +99,13 @@ pub(super) fn check(
                             keys,
                         )?;
                     }
+                    if node.is_confidential() {
+                        ket_crypto::verify_confidential_node_envelope(
+                            node,
+                            Some(&expected_workspace_id),
+                            keys,
+                        )?;
+                    }
                 }
                 graph = replayed_graph;
                 batch.clear();

@@ -540,6 +540,7 @@ pub fn link_openapi_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkResu
                 assumptions: vec![],
                 blob_ref: None,
                 secret_metadata: None,
+                confidentiality: None,
             };
             added_nodes.push(route_node.clone());
             added_edges.push((
@@ -904,6 +905,7 @@ pub fn link_sql_prisma_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkR
                 assumptions: vec![],
                 blob_ref: None,
                 secret_metadata: None,
+                confidentiality: None,
             };
             added_nodes.push(table_node.clone());
             added_edges.push((
@@ -954,6 +956,7 @@ pub fn link_sql_prisma_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkR
                     assumptions: vec![],
                     blob_ref: None,
                     secret_metadata: None,
+                confidentiality: None,
                 };
                 added_nodes.push(col_node.clone());
                 added_edges.push((
@@ -1183,6 +1186,7 @@ pub fn link_graphql_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkResu
                 assumptions: vec![],
                 blob_ref: None,
                 secret_metadata: None,
+                confidentiality: None,
             };
             added_nodes.push(res_node.clone());
             added_edges.push((
