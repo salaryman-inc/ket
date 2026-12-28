@@ -646,6 +646,7 @@ mod tests {
             symbol_spans: vec![],
             span_indexed: false,
             assumptions: vec![],
+            blob_ref: None,
         }
     }
 

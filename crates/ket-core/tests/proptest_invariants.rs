@@ -34,6 +34,7 @@ fn make_fn(id: &str, module: &str, name: &str, body: &str) -> SemanticNode {
         symbol_spans: vec![],
         span_indexed: false,
         assumptions: vec![],
+        blob_ref: None,
     }
 }
 
@@ -99,6 +100,7 @@ fn arb_graph_op() -> impl Strategy<Value = GraphOp> {
             new_body,
             new_edges: vec![],
             new_symbol_spans: None,
+            new_blob_ref: None,
         }),
         (arb_node_id(), arb_ident(), arb_body()).prop_map(|(node_id, sig, new_body)| {
             GraphOp::ChangeContract {
@@ -111,6 +113,7 @@ fn arb_graph_op() -> impl Strategy<Value = GraphOp> {
                 new_body,
                 new_edges: vec![],
                 new_symbol_spans: None,
+                new_blob_ref: None,
             }
         }),
         (arb_node_id(), arb_ident()).prop_map(|(node_id, new_name)| GraphOp::RenameSymbol {
@@ -146,6 +149,7 @@ fn arb_graph_op() -> impl Strategy<Value = GraphOp> {
                 unified_body,
                 unified_edges: vec![],
                 unified_symbol_spans: None,
+                unified_blob_ref: None,
             }
         }),
     ]
@@ -166,6 +170,7 @@ fn arb_commuting_op_for_existing() -> impl Strategy<Value = GraphOp> {
             new_body,
             new_edges: vec![],
             new_symbol_spans: None,
+            new_blob_ref: None,
         }),
         (arb_node_id(), arb_ident()).prop_map(|(node_id, new_name)| GraphOp::RenameSymbol {
             node_id,
@@ -333,6 +338,7 @@ proptest! {
                     kind: EdgeKind::Calls,
                 }],
                 new_symbol_spans: None,
+                new_blob_ref: None,
             }],
         );
         let p2 = make_patch(

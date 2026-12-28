@@ -23,7 +23,7 @@ impl Workspace {
         let root = temp.path().to_owned();
         let (sources, original, _) = Self::prepare_overlay(&root, graph, markers)?;
         for node in graph.nodes.values().filter(|n| n.kind == NodeKind::Asset) {
-            crate::assets::write_asset(&sources, node)?;
+            crate::assets::write_asset_for_graph(&sources, graph, node, true)?;
         }
         Ok(Self {
             _temp: temp,

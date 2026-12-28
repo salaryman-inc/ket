@@ -166,6 +166,58 @@ impl SymbolSpanRef {
     }
 }
 
+/// First-class pointer-only cryptographic reference to binary or large asset bytes.
+///
+/// Only compact metadata is carried inside [`SemanticNode`]s, [`GraphOp`]s,
+/// `CausalPatch`es, and `.ket/log.jsonl`; actual bytes live out-of-band as
+/// immutable `SHA-512` content-addressed chunks and manifests.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlobRef {
+    pub sha512: String,
+    pub byte_len: u64,
+    pub media_type: String,
+    pub tree_root: String,
+    pub codec_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_manifest: Option<String>,
+}
+
+impl BlobRef {
+    /// Validate that all SHA-512 hex digests and metadata fields are well-formed.
+    pub fn validate(&self) -> Result<(), String> {
+        let valid_sha512 = |s: &str| {
+            s.len() == 128 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        };
+        if !valid_sha512(&self.sha512) {
+            return Err(format!(
+                "Invalid BlobRef sha512 digest '{}': expected 128 lowercase hex chars",
+                self.sha512
+            ));
+        }
+        if !valid_sha512(&self.tree_root) {
+            return Err(format!(
+                "Invalid BlobRef tree_root digest '{}': expected 128 lowercase hex chars",
+                self.tree_root
+            ));
+        }
+        if let Some(ref manifest) = self.chunk_manifest {
+            if !valid_sha512(manifest) {
+                return Err(format!(
+                    "Invalid BlobRef chunk_manifest digest '{manifest}': expected 128 lowercase hex chars"
+                ));
+            }
+        }
+        if self.media_type.trim().is_empty() || self.media_type.len() > 256 {
+            return Err(format!("Invalid BlobRef media_type '{}'", self.media_type));
+        }
+        if self.codec_id.trim().is_empty() || self.codec_id.len() > 128 {
+            return Err(format!("Invalid BlobRef codec_id '{}'", self.codec_id));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Contract {
@@ -216,6 +268,9 @@ pub struct SemanticNode {
     /// Cross-language resource/contract assumptions recorded for this node.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assumptions: Vec<Assumption>,
+    /// Optional pointer-only binary asset reference (never embeds raw or base64 bytes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob_ref: Option<BlobRef>,
 }
 
 fn default_ts_lang() -> String {
@@ -247,6 +302,8 @@ pub struct SuperpositionVariant {
     pub witnesses: Vec<Witness>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub symbol_spans: Option<Vec<SymbolSpanRef>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob_ref: Option<BlobRef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -314,6 +371,8 @@ pub enum GraphOp {
         new_edges: Vec<Edge>,
         #[serde(default, rename = "newSymbolSpans", skip_serializing_if = "Option::is_none")]
         new_symbol_spans: Option<Vec<SymbolSpanRef>>,
+        #[serde(default, rename = "newBlobRef", skip_serializing_if = "Option::is_none")]
+        new_blob_ref: Option<BlobRef>,
     },
     ChangeContract {
         #[serde(rename = "nodeId")]
@@ -326,6 +385,8 @@ pub enum GraphOp {
         new_edges: Vec<Edge>,
         #[serde(default, rename = "newSymbolSpans", skip_serializing_if = "Option::is_none")]
         new_symbol_spans: Option<Vec<SymbolSpanRef>>,
+        #[serde(default, rename = "newBlobRef", skip_serializing_if = "Option::is_none")]
+        new_blob_ref: Option<BlobRef>,
     },
     RenameSymbol {
         #[serde(rename = "nodeId")]
@@ -361,6 +422,12 @@ pub enum GraphOp {
             skip_serializing_if = "Option::is_none"
         )]
         unified_symbol_spans: Option<Vec<SymbolSpanRef>>,
+        #[serde(
+            default,
+            rename = "unifiedBlobRef",
+            skip_serializing_if = "Option::is_none"
+        )]
+        unified_blob_ref: Option<BlobRef>,
     },
 }
 
@@ -386,6 +453,19 @@ impl GraphOp {
             }
             Self::ResolveSuperposition { unified_edges, .. } => unified_edges,
             _ => &[],
+        }
+    }
+
+    /// Return the [`BlobRef`] carried by this operation, if any.
+    pub const fn blob_ref(&self) -> Option<&BlobRef> {
+        match self {
+            Self::AddNode { node } => node.blob_ref.as_ref(),
+            Self::MutateBody { new_blob_ref, .. }
+            | Self::ChangeContract { new_blob_ref, .. } => new_blob_ref.as_ref(),
+            Self::ResolveSuperposition {
+                unified_blob_ref, ..
+            } => unified_blob_ref.as_ref(),
+            _ => None,
         }
     }
 }

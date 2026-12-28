@@ -271,6 +271,7 @@ fn build_patch_log(specs: &[PatchSpec]) -> Vec<CausalPatch> {
                 new_body: format!("fn body_{idx}() {{}}"),
                 new_edges: edges,
                 new_symbol_spans: None,
+                new_blob_ref: None,
             }],
             witnesses: vec![],
             principal,
@@ -470,6 +471,7 @@ fn build_rich_patch_log(specs: &[RichPatchSpec]) -> Vec<CausalPatch> {
                     span_indexed: spans.is_some(),
                     symbol_spans: spans.unwrap_or_default(),
                     assumptions: vec![],
+                    blob_ref: None,
                 },
             },
             1 => GraphOp::MoveNode {
@@ -484,12 +486,14 @@ fn build_rich_patch_log(specs: &[RichPatchSpec]) -> Vec<CausalPatch> {
                 new_body: body,
                 new_edges: edges,
                 new_symbol_spans: spans,
+                new_blob_ref: None,
             },
             _ => GraphOp::MutateBody {
                 node_id,
                 new_body: body,
                 new_edges: edges,
                 new_symbol_spans: spans,
+                new_blob_ref: None,
             },
         };
 
@@ -816,6 +820,7 @@ proptest! {
                 new_body: "fn a() {}".to_string(),
                 new_edges: edges,
                 new_symbol_spans: None,
+                new_blob_ref: None,
             }],
             witnesses: vec![],
             principal: None,

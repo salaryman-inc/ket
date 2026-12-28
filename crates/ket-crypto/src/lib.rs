@@ -2303,6 +2303,7 @@ mod tests {
                 new_body: "body".to_string(),
                 new_edges: vec![],
                 new_symbol_spans: None,
+                new_blob_ref: None,
             }],
             witnesses: vec![],
             principal: Some(Principal {
@@ -2569,6 +2570,7 @@ mod tests {
                 new_body: "body".to_string(),
                 new_edges: edges.clone(),
                 new_symbol_spans: None,
+                new_blob_ref: None,
             }];
             p.removed_witnesses = rem_w.into_iter().map(String::from).collect();
             p.co_signed = cosign;
@@ -2590,6 +2592,7 @@ mod tests {
                 unified_edges: edges,
                 supersedes: vec!["a".to_string(), "b".to_string()],
                 unified_symbol_spans: None,
+                unified_blob_ref: None,
             }];
             rust_ans.push(authorize_patch(&pol, &p).as_oracle_str());
         }
@@ -2745,6 +2748,7 @@ mod tests {
                 new_body: "body".to_string(),
                 new_edges: edges,
                 new_symbol_spans: None,
+                new_blob_ref: None,
             }];
             p.removed_witnesses = rem_w.iter().copied().map(String::from).collect();
             let extra: Vec<String> = extra_prot.iter().copied().map(String::from).collect();
@@ -2776,6 +2780,7 @@ mod tests {
                 kind: EdgeKind::Calls,
             }],
             new_symbol_spans: None,
+            new_blob_ref: None,
         }];
         let mut p3_assume_tainted = sample_patch("p3", "carol", "fn_assume");
         p3_assume_tainted.assumes = vec![ket_core::Assumption::Contract {
@@ -2795,6 +2800,7 @@ mod tests {
             unified_edges: vec![],
             supersedes: vec!["p1".to_string()],
             unified_symbol_spans: None,
+            unified_blob_ref: None,
         }];
         let p5_unrelated_clean = sample_patch("p5", "dave", "fn_clean");
         let excise_log = vec![
@@ -2921,6 +2927,7 @@ mod tests {
             symbol_spans: vec![],
             span_indexed: false,
             assumptions: vec![],
+            blob_ref: None,
         }
     }
 
@@ -3093,6 +3100,7 @@ mod tests {
             new_body: "export function spanUser(x: EvilType) { return x; }".to_string(),
             new_edges: vec![],
             new_symbol_spans: Some(vec![span_ref("type_evil")]),
+            new_blob_ref: None,
         }];
 
         let mut p3_sig_span = sample_patch("p3_sig_span", "carol", "fn_sig_user");
@@ -3106,6 +3114,7 @@ mod tests {
             new_body: "export function sigUser(x: any) {}".to_string(),
             new_edges: vec![],
             new_symbol_spans: Some(vec![]),
+            new_blob_ref: None,
         }];
 
         let mut p4_template_body = sample_patch("p4_tpl_body", "dave", "fn_tpl_body");
@@ -3114,6 +3123,7 @@ mod tests {
             new_body: "return @{fn_span_user}(1);".to_string(),
             new_edges: vec![],
             new_symbol_spans: None,
+            new_blob_ref: None,
         }];
 
         let mut p5_template_sig = sample_patch("p5_tpl_sig", "eve", "fn_tpl_sig");
@@ -3127,6 +3137,7 @@ mod tests {
             new_body: "export function tplSig(x: any) {}".to_string(),
             new_edges: vec![],
             new_symbol_spans: None,
+            new_blob_ref: None,
         }];
 
         let mut p6_add_node_spans = sample_patch("p6_add_spans", "frank", "fn_add_spans");
@@ -3147,6 +3158,7 @@ mod tests {
             unified_edges: vec![],
             supersedes: vec![],
             unified_symbol_spans: Some(vec![span_ref("fn_add_spans")]),
+            unified_blob_ref: None,
         }];
 
         let mut p8_literal_at_brace_clean = sample_patch("p8_literal_clean", "heidi", "fn_lit");
@@ -3155,6 +3167,7 @@ mod tests {
             new_body: "export const MSG = \"@{type_evil}\";".to_string(),
             new_edges: vec![],
             new_symbol_spans: Some(vec![]),
+            new_blob_ref: None,
         }];
 
         let p9_unrelated = sample_patch("p9_unrelated", "ivan", "fn_unrelated");
@@ -3209,6 +3222,7 @@ mod tests {
                     new_body: "return prev();".to_string(),
                     new_edges: vec![],
                     new_symbol_spans: Some(vec![span_ref(&prev)]),
+                    new_blob_ref: None,
                 }];
                 log.push(p);
             } else if i == 1101 {

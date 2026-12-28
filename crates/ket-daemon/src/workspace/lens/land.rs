@@ -1,10 +1,14 @@
 use super::{
     digest, language, merge, reconcile, sync_human_lens, FrontierId, Hashes, KetWorkspaceServer,
-    LocalLensManifest, NodeKind, SemanticGraph,
+    LensMaterializationMode, LocalLensManifest, NodeKind, SemanticGraph,
 };
 use ket_core::{Assumption, GraphOp, SemanticNode};
-use ket_lang::{try_asset_node, LanguageBindRequest, LanguageRegistry};
+use ket_lang::{
+    try_asset_node, try_asset_node_from_file, try_asset_node_with_store, ChunkStore,
+    LanguageBindRequest, LanguageRegistry, StorageCodecRegistry, BINARY_INLINE_THRESHOLD,
+};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::path::Path;
 
 #[derive(Default)]
@@ -36,22 +40,22 @@ fn module_name(rel: &str, lang: &str) -> String {
     }
 }
 
-fn asset_edit(
+fn asset_edit_from_node(
     graph: &SemanticGraph,
     rel: &str,
-    bytes: &[u8],
+    mut node: SemanticNode,
     existing: Option<&SemanticNode>,
-) -> Result<Edit, String> {
-    let mut node = try_asset_node(rel, bytes)?;
+) -> Edit {
     let op = if let Some(old) = existing {
-        if node.body == old.body {
-            return Ok(Edit::default());
+        if node.body == old.body && node.blob_ref == old.blob_ref {
+            return Edit::default();
         }
         GraphOp::MutateBody {
             node_id: old.id.clone(),
             new_body: node.body,
             new_edges: vec![],
             new_symbol_spans: Some(vec![]),
+            new_blob_ref: node.blob_ref,
         }
     } else {
         if graph.is_tombstoned(&node.id) || graph.get_node(&node.id).is_some() {
@@ -59,18 +63,42 @@ fn asset_edit(
         }
         GraphOp::AddNode { node }
     };
-    Ok(Edit {
+    Edit {
         ops: vec![op],
         assumes: vec![],
-    })
+    }
 }
 
-fn plan_file(
+fn asset_edit(
+    graph: &SemanticGraph,
+    rel: &str,
+    bytes: &[u8],
+    existing: Option<&SemanticNode>,
+    chunk_store: Option<&ChunkStore>,
+    codecs: &StorageCodecRegistry,
+) -> Result<Edit, String> {
+    let node = if let Some(store) = chunk_store {
+        try_asset_node_with_store(
+            rel,
+            bytes,
+            store,
+            existing.and_then(|n| n.blob_ref.as_ref()),
+            codecs,
+        )?
+    } else {
+        try_asset_node(rel, bytes)?
+    };
+    Ok(asset_edit_from_node(graph, rel, node, existing))
+}
+
+fn plan_file_with_store(
     registry: &LanguageRegistry,
     graph: &SemanticGraph,
     manifest: &LocalLensManifest,
     rel: &str,
     bytes: Option<&[u8]>,
+    chunk_store: Option<&ChunkStore>,
+    codecs: &StorageCodecRegistry,
 ) -> Result<Edit, String> {
     ket_core::validate_relative_path(rel)
         .map_err(|e| format!("Unsafe lens path {rel}: {e}"))?;
@@ -80,7 +108,7 @@ fn plan_file(
         manifest
             .file_hashes
             .contains_key(rel)
-            .then(|| graph.find_by_module_and_name("__assets__", rel))
+            .then(|| graph.find_asset_by_path(rel))
             .flatten()
     });
     let Some(bytes) = bytes else {
@@ -99,11 +127,15 @@ fn plan_file(
     };
     let Some(lang) = language(rel).filter(|_| {
         first.map_or_else(
-            || !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok(),
+            || {
+                bytes.len() < BINARY_INLINE_THRESHOLD
+                    && !bytes.contains(&0)
+                    && std::str::from_utf8(bytes).is_ok()
+            },
             |n| n.kind != NodeKind::Asset,
         )
     }) else {
-        return asset_edit(graph, rel, bytes, first);
+        return asset_edit(graph, rel, bytes, first, chunk_store, codecs);
     };
     let source = std::str::from_utf8(bytes).map_err(|e| format!("{rel}: {e}"))?;
     let script = merge::script(lang, source).ok_or_else(|| format!("Missing script in {rel}"))?;
@@ -190,6 +222,66 @@ fn plan_file(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn plan_lens_path_streaming(
+    registry: &LanguageRegistry,
+    graph: &SemanticGraph,
+    manifest: &LocalLensManifest,
+    work_dir: &Path,
+    rel: &str,
+    exists_on_disk: bool,
+    chunk_store: &ChunkStore,
+    codecs: &StorageCodecRegistry,
+) -> Result<Edit, String> {
+    if !exists_on_disk {
+        return plan_file_with_store(
+            registry,
+            graph,
+            manifest,
+            rel,
+            None,
+            Some(chunk_store),
+            codecs,
+        );
+    }
+    ket_core::validate_relative_path(rel)
+        .map_err(|e| format!("Unsafe lens path {rel}: {e}"))?;
+    let path = ket_lang::resolve_output_file(work_dir, rel)?;
+    let meta = fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let empty = Hashes::new();
+    let nodes = manifest.base_file_nodes.get(rel).unwrap_or(&empty);
+    let first = nodes.keys().find_map(|id| graph.get_node(id)).or_else(|| {
+        manifest
+            .file_hashes
+            .contains_key(rel)
+            .then(|| graph.find_asset_by_path(rel))
+            .flatten()
+    });
+    let treat_as_asset = meta.len() >= BINARY_INLINE_THRESHOLD as u64
+        || language(rel).is_none()
+        || first.is_some_and(|n| n.kind == NodeKind::Asset);
+    if treat_as_asset {
+        let node = try_asset_node_from_file(
+            &path,
+            rel,
+            Some(chunk_store),
+            first.and_then(|n| n.blob_ref.as_ref()),
+            codecs,
+        )?;
+        return Ok(asset_edit_from_node(graph, rel, node, first));
+    }
+    let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    plan_file_with_store(
+        registry,
+        graph,
+        manifest,
+        rel,
+        Some(&bytes),
+        Some(chunk_store),
+        codecs,
+    )
+}
+
 impl LocalLensManifest {
     /// Preview one file with the same language, asset and deletion handling as landing.
     pub fn file_ops(
@@ -199,11 +291,28 @@ impl LocalLensManifest {
         rel: &str,
         bytes: Option<&[u8]>,
     ) -> Result<Vec<GraphOp>, String> {
-        Ok(plan_file(registry, base, self, rel, bytes)?.ops)
+        let store = base.store_root().map(ChunkStore::open_readonly);
+        let codecs = StorageCodecRegistry::default();
+        Ok(
+            plan_file_with_store(registry, base, self, rel, bytes, store.as_ref(), &codecs)?
+                .ops,
+        )
     }
 }
 
 fn same_symbol(old: &SemanticNode, new: &SemanticNode) -> bool {
+    if old.kind == NodeKind::Asset && new.kind == NodeKind::Asset {
+        let old_path = old.file_path.as_deref().unwrap_or(&old.name);
+        let new_path = new.file_path.as_deref().unwrap_or(&new.name);
+        if old_path == new_path {
+            return false;
+        }
+        return match (&old.blob_ref, &new.blob_ref) {
+            (Some(a), Some(b)) => a.sha512 == b.sha512 && a.byte_len == b.byte_len,
+            (None, None) => !old.body.is_empty() && old.body == new.body,
+            _ => false,
+        };
+    }
     old.module != new.module
         && old.name == new.name
         && old.kind == new.kind
@@ -264,10 +373,26 @@ fn detect_moves(edits: &mut Vec<Edit>, graph: &SemanticGraph) {
                     let is_span = node.is_span_indexed();
                     batch.ops.push(GraphOp::MoveNode {
                         node_id: old.id.clone(),
-                        target_module: node.module,
-                        target_file_path: node.file_path,
+                        target_module: node.module.clone(),
+                        target_file_path: node.file_path.clone(),
                     });
-                    if old.contract.signature != node.contract.signature {
+                    if old.kind == NodeKind::Asset {
+                        if old.name != node.name {
+                            batch.ops.push(GraphOp::RenameSymbol {
+                                node_id: old.id.clone(),
+                                new_name: node.name,
+                            });
+                        }
+                        if old.body != node.body || old.blob_ref != node.blob_ref {
+                            batch.ops.push(GraphOp::MutateBody {
+                                node_id: old.id.clone(),
+                                new_body: node.body,
+                                new_edges: node.edges,
+                                new_symbol_spans: is_span.then_some(node.symbol_spans),
+                                new_blob_ref: node.blob_ref,
+                            });
+                        }
+                    } else if old.contract.signature != node.contract.signature {
                         let mut new_contract = old.contract.clone();
                         new_contract.signature = node.contract.signature;
                         new_contract.signature_spans = node.contract.signature_spans;
@@ -278,14 +403,19 @@ fn detect_moves(edits: &mut Vec<Edit>, graph: &SemanticGraph) {
                             new_body: node.body,
                             new_edges: node.edges,
                             new_symbol_spans: new_spans,
+                            new_blob_ref: node.blob_ref,
                         });
-                    } else if old.body != node.body || old.edges != node.edges {
+                    } else if old.body != node.body
+                        || old.edges != node.edges
+                        || old.blob_ref != node.blob_ref
+                    {
                         let new_spans = is_span.then_some(node.symbol_spans);
                         batch.ops.push(GraphOp::MutateBody {
                             node_id: old.id.clone(),
                             new_body: node.body,
                             new_edges: node.edges,
                             new_symbol_spans: new_spans,
+                            new_blob_ref: node.blob_ref,
                         });
                     }
                 }
@@ -319,16 +449,26 @@ pub fn land_human_lens_with_daemon(
         .graph_at_frontier(&manifest.base_frontier)
         .cloned();
     let graph = base.as_ref().unwrap_or(&server.repo.graph);
+    let codecs = StorageCodecRegistry::default();
     let mut edits = Vec::new();
     let mut processed = Vec::new();
     let mut accepted = Hashes::new();
     let current = manifest.base_frontier == server.repo.frontier_id();
-    for (rel, bytes) in manifest.changes(work_dir)? {
-        let edit = plan_file(&server.registry, graph, &manifest, &rel, bytes.as_deref())?;
+    for (rel, file_hash) in manifest.changed_paths(work_dir)? {
+        let edit = plan_lens_path_streaming(
+            &server.registry,
+            graph,
+            &manifest,
+            work_dir,
+            &rel,
+            file_hash.is_some(),
+            server.object_store.chunk_store(),
+            &codecs,
+        )?;
         if !edit.ops.is_empty() {
             if current {
-                if let Some(bytes) = bytes {
-                    accepted.insert(rel.clone(), digest(bytes));
+                if let Some(hash) = file_hash {
+                    accepted.insert(rel.clone(), hash);
                 }
             }
             processed.push(rel);
@@ -414,6 +554,23 @@ pub fn land_human_lens_with_daemon(
     }
     let frontier = server.repo.frontier_id();
     if !landed.is_empty() || !current {
+        let mode = if manifest.lazy_assets.is_empty() {
+            LensMaterializationMode::Eager
+        } else {
+            let mut hydrate_paths = BTreeSet::new();
+            for rel in manifest.file_hashes.keys() {
+                if !manifest.lazy_assets.contains_key(rel) {
+                    hydrate_paths.insert(rel.clone());
+                }
+            }
+            for rel in &processed {
+                hydrate_paths.insert(rel.clone());
+            }
+            LensMaterializationMode::Selective {
+                hydrate_node_ids: BTreeSet::new(),
+                hydrate_paths,
+            }
+        };
         reconcile(
             &server.registry,
             &server.repo.graph,
@@ -421,6 +578,7 @@ pub fn land_human_lens_with_daemon(
             &frontier,
             &manifest,
             &accepted,
+            &mode,
         )?;
     }
     Ok((landed, processed, frontier))

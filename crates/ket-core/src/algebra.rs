@@ -394,6 +394,7 @@ pub fn apply_patch_set(base: &SemanticGraph, patches: &[CausalPatch]) -> ApplyPa
                     new_body,
                     new_edges,
                     new_symbol_spans,
+                    new_blob_ref,
                     ..
                 } => {
                     variants.push(SuperpositionVariant {
@@ -406,6 +407,7 @@ pub fn apply_patch_set(base: &SemanticGraph, patches: &[CausalPatch]) -> ApplyPa
                         edges: new_edges.clone(),
                         witnesses: p.witnesses.clone(),
                         symbol_spans: new_symbol_spans.clone(),
+                        blob_ref: new_blob_ref.clone(),
                     });
                 }
                 GraphOp::ChangeContract {
@@ -413,6 +415,7 @@ pub fn apply_patch_set(base: &SemanticGraph, patches: &[CausalPatch]) -> ApplyPa
                     new_body,
                     new_edges,
                     new_symbol_spans,
+                    new_blob_ref,
                     ..
                 } => {
                     variants.push(SuperpositionVariant {
@@ -425,6 +428,7 @@ pub fn apply_patch_set(base: &SemanticGraph, patches: &[CausalPatch]) -> ApplyPa
                         edges: new_edges.clone(),
                         witnesses: p.witnesses.clone(),
                         symbol_spans: new_symbol_spans.clone(),
+                        blob_ref: new_blob_ref.clone(),
                     });
                 }
                 GraphOp::ResolveSuperposition {
@@ -432,6 +436,7 @@ pub fn apply_patch_set(base: &SemanticGraph, patches: &[CausalPatch]) -> ApplyPa
                     unified_body,
                     unified_edges,
                     unified_symbol_spans,
+                    unified_blob_ref,
                     ..
                 } => {
                     variants.push(SuperpositionVariant {
@@ -444,6 +449,7 @@ pub fn apply_patch_set(base: &SemanticGraph, patches: &[CausalPatch]) -> ApplyPa
                         edges: unified_edges.clone(),
                         witnesses: p.witnesses.clone(),
                         symbol_spans: unified_symbol_spans.clone(),
+                        blob_ref: unified_blob_ref.clone(),
                     });
                 }
                 _ => {}

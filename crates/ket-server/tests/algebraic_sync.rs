@@ -60,6 +60,7 @@ fn land_fn_edit(ws: &mut KetWorkspaceServer, key: &ActorKeyPair, func: &str, val
         new_body: format!("export function @{{self}}(): number {{ return {value}; }}"),
         new_edges: node.edges,
         new_symbol_spans: None,
+        new_blob_ref: None,
     };
     let pid = ws
         .land_ops_patch_with_signer(

@@ -19,7 +19,18 @@ fn candidates<'a>(
             continue;
         }
         let (first, second) = match pass {
+            0 if n.kind == NodeKind::Asset => (
+                n.module.clone(),
+                n.file_path.as_deref().unwrap_or(&n.name).to_string(),
+            ),
             0 => (n.module.clone(), n.name.clone()),
+            1 if n.kind == NodeKind::Asset => {
+                if let Some(ref br) = n.blob_ref {
+                    (n.module.clone(), format!("blob:{}", br.sha512))
+                } else {
+                    continue;
+                }
+            }
             _ if n.kind == NodeKind::Asset => continue,
             1 => (String::new(), n.name.clone()),
             2 => (
@@ -142,6 +153,7 @@ fn body_equal(a: &SemanticNode, b: &SemanticNode) -> bool {
         && a.contract == b.contract
         && a.symbol_spans == b.symbol_spans
         && a.span_indexed == b.span_indexed
+        && a.blob_ref == b.blob_ref
 }
 
 fn same(a: &SemanticNode, b: &SemanticNode) -> bool {
@@ -213,6 +225,7 @@ pub(super) fn delta(
                 new_body: new.body.clone(),
                 new_edges: new.edges.clone(),
                 new_symbol_spans: new.is_span_indexed().then(|| new.symbol_spans.clone()),
+                new_blob_ref: new.blob_ref.clone(),
             };
             if body_equal(old, cur) {
                 delta.clean.push(op);

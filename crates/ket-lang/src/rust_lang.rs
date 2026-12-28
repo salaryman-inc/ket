@@ -598,6 +598,7 @@ impl LanguageAdapter for RustLanguageAdapter {
                     symbol_spans,
                     span_indexed: true,
                     assumptions: vec![],
+                    blob_ref: None,
                 });
             }
         }
@@ -759,6 +760,7 @@ impl LanguageAdapter for RustLanguageAdapter {
                         new_body: item.body,
                         new_edges: merged_edges,
                         new_symbol_spans: Some(symbol_spans),
+                        new_blob_ref: None,
                     });
                 } else if body_changed || !renamed {
                     ops.push(GraphOp::MutateBody {
@@ -766,6 +768,7 @@ impl LanguageAdapter for RustLanguageAdapter {
                         new_body: item.body,
                         new_edges: merged_edges,
                         new_symbol_spans: Some(symbol_spans),
+                        new_blob_ref: None,
                     });
                 }
 
@@ -798,6 +801,7 @@ impl LanguageAdapter for RustLanguageAdapter {
                                 new_body: format!("// Tauri IPC Command Contract\n// {new_resolved}"),
                                 new_edges: tauri_node.edges.clone(),
                                 new_symbol_spans: Some(vec![]),
+                                new_blob_ref: None,
                             });
                         }
                     }
@@ -830,6 +834,7 @@ impl LanguageAdapter for RustLanguageAdapter {
                         symbol_spans,
                         span_indexed: true,
                         assumptions: vec![],
+                        blob_ref: None,
                     },
                 });
             }

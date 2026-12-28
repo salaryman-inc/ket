@@ -836,6 +836,7 @@ impl KetRepo {
                 new_body,
                 new_edges,
                 new_symbol_spans,
+                ..
             }
             | GraphOp::ChangeContract {
                 node_id,
@@ -1158,6 +1159,7 @@ impl KetRepo {
                         new_body,
                         new_edges,
                         new_symbol_spans,
+                        new_blob_ref,
                     } => {
                         let dag_head = self
                             .dag
@@ -1169,6 +1171,7 @@ impl KetRepo {
                                     || bn.contract != cur_node.contract
                                     || bn.edges != cur_node.edges
                                     || bn.symbol_spans != cur_node.symbol_spans
+                                    || bn.blob_ref != cur_node.blob_ref
                             });
                             if dag_head.is_some() || snapshot_diverged {
                                 let head_writer =
@@ -1199,6 +1202,7 @@ impl KetRepo {
                                             symbol_spans: cur_node
                                                 .is_span_indexed()
                                                 .then(|| cur_node.symbol_spans.clone()),
+                                            blob_ref: cur_node.blob_ref.clone(),
                                         },
                                         SuperpositionVariant {
                                             patch_id: p.id.clone(),
@@ -1210,6 +1214,7 @@ impl KetRepo {
                                             edges: new_edges.clone(),
                                             witnesses: p.witnesses.clone(),
                                             symbol_spans: new_symbol_spans.clone(),
+                                            blob_ref: new_blob_ref.clone(),
                                         },
                                     ],
                                 });
@@ -1222,6 +1227,7 @@ impl KetRepo {
                         new_body,
                         new_edges,
                         new_symbol_spans,
+                        new_blob_ref,
                     } => {
                         let dag_head = self
                             .dag
@@ -1233,6 +1239,7 @@ impl KetRepo {
                                     || bn.contract != cur_node.contract
                                     || bn.edges != cur_node.edges
                                     || bn.symbol_spans != cur_node.symbol_spans
+                                    || bn.blob_ref != cur_node.blob_ref
                             });
                             if dag_head.is_some() || snapshot_diverged {
                                 let head_writer =
@@ -1263,6 +1270,7 @@ impl KetRepo {
                                             symbol_spans: cur_node
                                                 .is_span_indexed()
                                                 .then(|| cur_node.symbol_spans.clone()),
+                                            blob_ref: cur_node.blob_ref.clone(),
                                         },
                                         SuperpositionVariant {
                                             patch_id: p.id.clone(),
@@ -1274,6 +1282,7 @@ impl KetRepo {
                                             edges: new_edges.clone(),
                                             witnesses: p.witnesses.clone(),
                                             symbol_spans: new_symbol_spans.clone(),
+                                            blob_ref: new_blob_ref.clone(),
                                         },
                                     ],
                                 });

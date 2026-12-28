@@ -59,10 +59,10 @@ use ket_lang::cache::{
 use ket_lang::suites::TestPolicy;
 use ket_lang::{
     create_default_language_registry, is_graph_typecheck_cached_clean,
-    relink_advanced_frontier_on_repo, replay_frontier_batch_on_repo, try_asset_node,
+    relink_advanced_frontier_on_repo, replay_frontier_batch_on_repo, try_asset_node_with_store,
     unsafe_unsandboxed_env_enabled, ExternalLanguagePluginPin, IncrementalRelinkReport,
-    LanguageBindRequest, LanguageBindResult, LanguageRegistry, SandboxPolicy, VerificationCache,
-    VerificationCacheConfig, WarmVerificationPool,
+    LanguageBindRequest, LanguageBindResult, LanguageRegistry, SandboxPolicy,
+    StorageCodecRegistry, VerificationCache, VerificationCacheConfig, WarmVerificationPool,
 };
 pub use probes::{finality_events, run_probe_worker, use_probe_process};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -1441,22 +1441,29 @@ impl KetWorkspaceServer {
             if let Some(genesis_cp) = object_store.load_raw_checkpoint("genesis")? {
                 let graph = object_store
                     .hydrate_graph(&genesis_cp)?
-                    .with_project_root(&source_dir);
+                    .with_project_root(&source_dir)
+                    .with_store_root(&store_root);
                 (graph, genesis_cp)
             } else {
-                let ingested = registry.ingest_polyglot_repo(&source_dir)?;
+                let codecs = StorageCodecRegistry::default();
+                let ingested = registry.ingest_polyglot_repo_with_store(
+                    &source_dir,
+                    Some(object_store.chunk_store()),
+                    &codecs,
+                )?;
+                let graph = ingested.graph.with_store_root(&store_root);
                 let (_, genesis_cp) = object_store.write_checkpoint_delta_locked(
                     Some("genesis"),
                     "F0",
                     0,
                     0,
-                    &ingested.graph,
+                    &graph,
                     None,
                     None,
                     None,
                     DEFAULT_MAX_DELTA_CHAIN_LEN,
                 )?;
-                (ingested.graph, genesis_cp)
+                (graph, genesis_cp)
             };
         let latest_cp = object_store.load_raw_checkpoint("latest")?;
         timings.checkpoint_hydrate_us = elapsed_us(cp_start);
@@ -1950,7 +1957,7 @@ impl KetWorkspaceServer {
                 |n| n.language.clone(),
             );
         let bound = if lang == "asset" {
-            Self::bind_asset_edit(&self.repo.graph, target_node_id.as_deref(), &module, &code)?
+            self.bind_asset_edit(&self.repo.graph, target_node_id.as_deref(), &module, &code)?
         } else {
             let adapter = self.registry.get_adapter(&lang)?;
             adapter.bind_edit(
@@ -2169,7 +2176,7 @@ impl KetWorkspaceServer {
                     })
                     .ok()?;
                 let bound = if lang == "asset" {
-                    Self::bind_asset_edit(
+                    self.bind_asset_edit(
                         &bind_graph,
                         target_node_id.as_deref(),
                         &module,
@@ -2347,33 +2354,42 @@ impl KetWorkspaceServer {
                         },
                     )
                     .ok()?;
-                let (unified_body, unified_edges, unified_contract, unified_symbol_spans) =
-                    bound.ops.iter().find_map(|op| match op {
-                        GraphOp::MutateBody {
-                            new_body,
-                            new_edges,
-                            new_symbol_spans,
-                            ..
-                        } => Some((
-                            new_body.clone(),
-                            new_edges.clone(),
-                            sup.base.contract.clone(),
-                            new_symbol_spans.clone(),
-                        )),
-                        GraphOp::ChangeContract {
-                            new_contract,
-                            new_body,
-                            new_edges,
-                            new_symbol_spans,
-                            ..
-                        } => Some((
-                            new_body.clone(),
-                            new_edges.clone(),
-                            new_contract.clone(),
-                            new_symbol_spans.clone(),
-                        )),
-                        _ => None,
-                    })?;
+                let (
+                    unified_body,
+                    unified_edges,
+                    unified_contract,
+                    unified_symbol_spans,
+                    unified_blob_ref,
+                ) = bound.ops.iter().find_map(|op| match op {
+                    GraphOp::MutateBody {
+                        new_body,
+                        new_edges,
+                        new_symbol_spans,
+                        new_blob_ref,
+                        ..
+                    } => Some((
+                        new_body.clone(),
+                        new_edges.clone(),
+                        sup.base.contract.clone(),
+                        new_symbol_spans.clone(),
+                        new_blob_ref.clone(),
+                    )),
+                    GraphOp::ChangeContract {
+                        new_contract,
+                        new_body,
+                        new_edges,
+                        new_symbol_spans,
+                        new_blob_ref,
+                        ..
+                    } => Some((
+                        new_body.clone(),
+                        new_edges.clone(),
+                        new_contract.clone(),
+                        new_symbol_spans.clone(),
+                        new_blob_ref.clone(),
+                    )),
+                    _ => None,
+                })?;
                 let synth_id = format!("p_synth_{}", self.patch_counter + 1);
                 let supersedes: Vec<String> =
                     sup.variants.iter().map(|v| v.patch_id.clone()).collect();
@@ -2401,6 +2417,7 @@ impl KetWorkspaceServer {
                         unified_edges,
                         supersedes,
                         unified_symbol_spans,
+                        unified_blob_ref,
                     }],
                     witnesses: vec![],
                     principal: Some(Principal {
@@ -2544,9 +2561,15 @@ impl KetWorkspaceServer {
     /// A fresh ingest may assign different IDs to declarations added through a lens.
     /// Restore stable identities before computing the dirty cone or overlaying tests.
     pub fn check_project(&self) -> Result<VerificationResult, String> {
-        let project = self.registry.ingest_polyglot_repo(&self.source_dir)?;
+        let codecs = StorageCodecRegistry::default();
+        let project = self.registry.ingest_polyglot_repo_with_store(
+            &self.source_dir,
+            Some(self.object_store.chunk_store()),
+            &codecs,
+        )?;
         let candidate = crate::git::align(&self.repo.graph, &project.graph, &BTreeSet::new())
-            .with_project_root(&self.source_dir);
+            .with_project_root(&self.source_dir)
+            .with_store_root(&self.store_root);
         let changed = self.repo.graph.diff_node_ids(&candidate);
         let witnesses: Vec<_> = self
             .repo
@@ -2886,28 +2909,54 @@ impl KetWorkspaceServer {
         Ok(relink)
     }
 
+    /// Read bytes for an asset node in this workspace (inline text, pointer-only [`ket_core::BlobRef`],
+    /// or legacy `\0ket-blob:sha384:` asset).
+    pub fn read_asset_bytes(&self, node: &ket_core::SemanticNode) -> Result<Vec<u8>, String> {
+        self.object_store.read_asset_bytes(node)
+    }
+
     fn bind_asset_edit(
+        &self,
         graph: &SemanticGraph,
         target_node_id: Option<&str>,
         module: &str,
         code: &str,
     ) -> Result<LanguageBindResult, String> {
+        let codecs = StorageCodecRegistry::default();
         if let Some(tid) = target_node_id {
             if let Some(existing) = graph.get_node(tid).filter(|n| n.kind == NodeKind::Asset) {
                 ket_core::validate_node_paths(existing)?;
+                let rel = existing.file_path.as_deref().unwrap_or(&existing.name);
+                let updated = try_asset_node_with_store(
+                    rel,
+                    code.as_bytes(),
+                    self.object_store.chunk_store(),
+                    existing.blob_ref.as_ref(),
+                    &codecs,
+                )?;
                 return Ok(LanguageBindResult {
                     ops: vec![GraphOp::MutateBody {
                         node_id: tid.to_string(),
-                        new_body: code.to_string(),
+                        new_body: updated.body,
                         new_edges: vec![],
                         new_symbol_spans: Some(vec![]),
+                        new_blob_ref: updated.blob_ref,
                     }],
                     assumes: vec![],
                     bound_symbols: vec![],
                 });
             }
         }
-        let node = try_asset_node(module, code.as_bytes())?;
+        let mut node = try_asset_node_with_store(
+            module,
+            code.as_bytes(),
+            self.object_store.chunk_store(),
+            None,
+            &codecs,
+        )?;
+        if graph.is_tombstoned(&node.id) || graph.get_node(&node.id).is_some() {
+            node.id = graph.allocate_deterministic_id("asset", &node.module, module);
+        }
         Ok(LanguageBindResult {
             ops: vec![GraphOp::AddNode { node }],
             assumes: vec![],
@@ -2918,6 +2967,9 @@ impl KetWorkspaceServer {
     fn validate_patch_paths(&self, patch: &CausalPatch) -> Result<(), String> {
         for op in &patch.mutates {
             ket_core::validate_graph_op_paths(op, Some(&self.repo.graph))?;
+            if let Some(blob_ref) = op.blob_ref() {
+                blob_ref.validate()?;
+            }
         }
         Ok(())
     }
@@ -3147,6 +3199,7 @@ impl KetWorkspaceServer {
                     new_body,
                     new_edges,
                     new_symbol_spans,
+                    ..
                 }
                 | GraphOp::ChangeContract {
                     node_id,
@@ -5374,7 +5427,7 @@ impl KetWorkspaceServer {
                 };
 
                 let bound = if lang == "asset" {
-                    Self::bind_asset_edit(&bind_graph, target_node_id.as_deref(), &module, &code)?
+                    self.bind_asset_edit(&bind_graph, target_node_id.as_deref(), &module, &code)?
                 } else {
                     let adapter = self.registry.get_adapter(&lang)?;
                     adapter.bind_edit(
@@ -5647,7 +5700,13 @@ impl KetWorkspaceServer {
                     },
                 )?;
 
-                let (unified_body, unified_edges, unified_contract, unified_symbol_spans) = bound
+                let (
+                    unified_body,
+                    unified_edges,
+                    unified_contract,
+                    unified_symbol_spans,
+                    unified_blob_ref,
+                ) = bound
                     .ops
                     .iter()
                     .find_map(|op| match op {
@@ -5655,24 +5714,28 @@ impl KetWorkspaceServer {
                             new_body,
                             new_edges,
                             new_symbol_spans,
+                            new_blob_ref,
                             ..
                         } => Some((
                             new_body.clone(),
                             new_edges.clone(),
                             sup.base.contract.clone(),
                             new_symbol_spans.clone(),
+                            new_blob_ref.clone(),
                         )),
                         GraphOp::ChangeContract {
                             new_contract,
                             new_body,
                             new_edges,
                             new_symbol_spans,
+                            new_blob_ref,
                             ..
                         } => Some((
                             new_body.clone(),
                             new_edges.clone(),
                             new_contract.clone(),
                             new_symbol_spans.clone(),
+                            new_blob_ref.clone(),
                         )),
                         _ => None,
                     })
@@ -5710,6 +5773,7 @@ impl KetWorkspaceServer {
                         unified_edges,
                         supersedes,
                         unified_symbol_spans,
+                        unified_blob_ref,
                     }],
                     witnesses: vec![],
                     principal: Some(Principal {
@@ -8125,8 +8189,9 @@ pub(crate) mod identity;
 pub use identity::InitKeyMode;
 mod lens;
 pub use lens::{
-    human_lens_status, land_human_lens, land_human_lens_with_daemon, open_human_lens,
-    sync_human_lens, LocalLensManifest,
+    human_lens_status, hydrate_lens_asset, hydrate_lens_cone, land_human_lens,
+    land_human_lens_with_daemon, open_human_lens, open_human_lens_with_mode, sync_human_lens,
+    sync_human_lens_with_mode, LensMaterializationMode, LocalLensManifest,
 };
 
 pub fn init_ket_workspace(

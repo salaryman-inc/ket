@@ -1,5 +1,8 @@
 use ket_core::{NodeKind, Witness};
-use ket_lang::{asset_bytes, asset_node, create_default_language_registry};
+use ket_lang::{
+    asset_bytes_with_store, create_default_language_registry, try_asset_node_with_store,
+    ChunkStore, StorageCodecRegistry,
+};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -49,9 +52,18 @@ fn ignores_nested_rules_and_exports_assets_without_typescript() {
     put(root, "Cargo.lock", "# @{lock}\r\nversion = 4\r\n");
     put(root, "large", vec![b'X'; 1_100_000]);
     let registry = create_default_language_registry();
-    let project = registry.ingest_polyglot_repo(root).unwrap();
+    let chunk_store = ChunkStore::open(root).unwrap();
+    let codecs = StorageCodecRegistry::default();
+    let project = registry
+        .ingest_polyglot_repo_with_store(root, Some(&chunk_store), &codecs)
+        .unwrap();
     assert!(project.languages_detected.is_empty());
     assert_eq!(project.assets_ingested, 10);
+    for path in ["public.tmp", "lib/keep.tmp", "lib/icon.png", "bin.rs", "extra.wasm", "large"] {
+        let asset = project.graph.find_asset_by_path(path).unwrap();
+        assert!(asset.body.is_empty(), "binary/large asset {path} must not inline body");
+        assert!(asset.blob_ref.is_some(), "binary/large asset {path} must carry BlobRef");
+    }
     let out = tempfile::tempdir().unwrap();
     let written = registry
         .export_polyglot_graph(&project.graph, out.path())
@@ -72,8 +84,20 @@ fn ignores_nested_rules_and_exports_assets_without_typescript() {
         );
     }
     let mut edited = project.graph.clone();
-    let replacement = asset_node("extra.wasm", &[0xff, 2]);
-    assert_eq!(asset_bytes(&replacement).unwrap(), [0xff, 2]);
+    let old_wasm = edited.find_asset_by_path("extra.wasm").unwrap().clone();
+    let mut replacement = try_asset_node_with_store(
+        "extra.wasm",
+        &[0xff, 2],
+        &chunk_store,
+        old_wasm.blob_ref.as_ref(),
+        &codecs,
+    )
+    .unwrap();
+    replacement.id = old_wasm.id;
+    assert_eq!(
+        asset_bytes_with_store(&replacement, Some(&chunk_store), &codecs).unwrap(),
+        [0xff, 2]
+    );
     edited.upsert_node(replacement);
     let written = registry
         .export_dirty_modules(&project.graph, &edited, out.path())

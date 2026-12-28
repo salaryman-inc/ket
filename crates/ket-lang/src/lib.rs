@@ -1,8 +1,26 @@
 mod assets;
 pub mod cache;
+pub mod chunk_store;
 pub mod contracts;
 mod files;
-pub use assets::{asset_bytes, asset_node, binary_asset_digest, try_asset_node};
+pub mod storage_codec;
+pub use assets::{
+    asset_bytes, asset_bytes_with_store, asset_node, asset_node_from_blob_ref, binary_asset_digest,
+    encode_legacy_binary_asset_body, is_binary_or_large_asset, legacy_binary_asset_digest,
+    stable_creation_asset_id, try_asset_node, try_asset_node_from_file, try_asset_node_with_store,
+    write_asset_with_store, BINARY_INLINE_THRESHOLD, LEGACY_BLOB_PREFIX,
+};
+pub use chunk_store::{ChunkStore, STREAMING_INGEST_THRESHOLD_BYTES};
+pub use storage_codec::{
+    build_chunk_tree, fastcdc_boundaries, fastcdc_boundaries_with_params, fastcdc_next_cut,
+    infer_media_type, sha512_hex, validate_sha512_hex, verify_chunk_tree, zstd_compress_delta,
+    zstd_decompress_delta, ChunkLeaf, ChunkManifest, ChunkResolver, ChunkTree, DecomposedBlob,
+    FastCdcCodec, RawBlobCodec, StorageCodec, StorageCodecRegistry, StorageRecipe,
+    ZstdCausalDeltaCodec, CHUNK_MANIFEST_VERSION, CODEC_ID_FASTCDC, CODEC_ID_RAW,
+    CODEC_ID_ZSTD_DELTA, DEFAULT_MAX_DELTA_CHAIN_DEPTH, DEFAULT_ZSTD_DELTA_LEVEL,
+    FASTCDC_AVG_SIZE, FASTCDC_MAX_SIZE, FASTCDC_MIN_SIZE, MAX_ZSTD_WINDOW_LOG,
+    ZSTD_DELTA_LOW_REUSE_DENOMINATOR, ZSTD_DELTA_LOW_REUSE_NUMERATOR,
+};
 pub use files::{
     output_path, project_files, resolve_output_file, verify_canonical_parent_within_root,
     write_output_file, ProjectIgnores,
@@ -318,6 +336,7 @@ mod tests {
                             .to_string(),
                         new_edges: vec![],
                         new_symbol_spans: None,
+                        new_blob_ref: None,
                     }],
                 ),
             ],
@@ -794,6 +813,7 @@ export function price(fee = 2): number { return baseTax + fee; }
                         .to_string(),
                     new_edges: vec![],
                     new_symbol_spans: None,
+                    new_blob_ref: None,
                 }],
             )],
         );
