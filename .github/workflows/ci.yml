@@ -19,11 +19,14 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
+    outputs:
+      code_changed: ${{ steps.changes.outputs.code_changed }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
 
       - name: Verify workflow hardening invariants
         shell: bash
@@ -43,23 +46,60 @@ jobs:
           fi
           echo "Workflow security checks passed."
 
-  lint-and-test:
-    name: Lean 4, Clippy & Workspace Tests
+      - name: Detect whether non-documentation files changed
+        id: changes
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "code_changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
+            CHANGED=$(git diff --name-only HEAD^1 HEAD)
+          else
+            echo "code_changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -z "$CHANGED" ]; then
+            echo "code_changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if printf '%s\n' "$CHANGED" | grep -qvE '^(docs/|site/|[^/]+\.md$|\.gitignore$)'; then
+            echo "code_changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Docs-only PR detected; skipping Rust/Lean build and test jobs."
+            echo "code_changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  linux-ci:
+    name: Linux CI (Full Suite & Lean 4)
+    needs: [workflow-security]
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 20
     permissions:
       contents: read
     env:
       CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
       RUSTFLAGS: "-D warnings"
       KET_REQUIRE_LEAN_ORACLE: "1"
     steps:
+      - name: Skip heavy checks on docs-only PR
+        if: needs.workflow-security.outputs.code_changed != 'true'
+        shell: bash
+        run: echo "Docs-only PR — skipping Linux build & test suite."
+
       - name: Checkout repository
+        if: needs.workflow-security.outputs.code_changed == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Ensure Lean 4 spec contains zero sorry placeholders
+        if: needs.workflow-security.outputs.code_changed == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -69,6 +109,7 @@ jobs:
           fi
 
       - name: Build Lean 4 specification and differential oracle
+        if: needs.workflow-security.outputs.code_changed == 'true'
         uses: leanprover/lean-action@841eaf6e2f0625d0822542fb7d8c2ebde453927c # v1
         with:
           lake-package-directory: spec
@@ -81,11 +122,19 @@ jobs:
           use-github-cache: "true"
 
       - name: Install Rust toolchain with clippy
+        if: needs.workflow-security.outputs.code_changed == 'true'
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy
 
+      - name: Install cargo-nextest
+        if: needs.workflow-security.outputs.code_changed == 'true'
+        uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2
+        with:
+          tool: nextest
+
       - name: Cache Cargo registry and build artifacts
+        if: needs.workflow-security.outputs.code_changed == 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -99,20 +148,24 @@ jobs:
             cargo-${{ runner.os }}-
 
       - name: Setup Node.js 24
+        if: needs.workflow-security.outputs.code_changed == 'true'
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
 
       - name: Install pinned TypeScript compiler (scripts disabled)
+        if: needs.workflow-security.outputs.code_changed == 'true'
         shell: bash
         run: npm install -g --ignore-scripts typescript@5.9.3
 
       - name: Setup Python 3.12
+        if: needs.workflow-security.outputs.code_changed == 'true'
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
       - name: Install bubblewrap for Linux OS witness sandbox tests
+        if: needs.workflow-security.outputs.code_changed == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -125,14 +178,20 @@ jobs:
           bwrap --unshare-net --ro-bind / / --dev /dev --proc /proc -- /bin/true
 
       - name: Run Clippy across workspace
+        if: needs.workflow-security.outputs.code_changed == 'true'
         shell: bash
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Run full Rust test suite, comment lint, and Lean 4 oracle
+        if: needs.workflow-security.outputs.code_changed == 'true'
         shell: bash
-        run: cargo test --workspace --locked
+        run: |
+          set -euo pipefail
+          cargo nextest run --locked --workspace --no-fail-fast
+          cargo test --doc --workspace --locked
 
       - name: Test TypeScript signing SDK against the CLI
+        if: needs.workflow-security.outputs.code_changed == 'true'
         working-directory: sdk/typescript
         env:
           KET_BIN: ../../target/debug/ket
@@ -140,27 +199,43 @@ jobs:
           npm ci --ignore-scripts
           npm test
 
-  macos-tests:
-    name: macOS Clippy & Workspace Tests
+  macos-ci:
+    name: macOS CI (Clippy & OS Tests)
+    needs: [workflow-security]
     runs-on: macos-latest
-    timeout-minutes: 25
+    timeout-minutes: 15
     permissions:
       contents: read
     env:
       CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
       RUSTFLAGS: "-D warnings"
     steps:
+      - name: Skip heavy checks on docs-only PR
+        if: needs.workflow-security.outputs.code_changed != 'true'
+        shell: bash
+        run: echo "Docs-only PR — skipping macOS build & OS tests."
+
       - name: Checkout repository
+        if: needs.workflow-security.outputs.code_changed == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Install Rust toolchain with clippy
+        if: needs.workflow-security.outputs.code_changed == 'true'
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy
 
+      - name: Install cargo-nextest
+        if: needs.workflow-security.outputs.code_changed == 'true'
+        uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2
+        with:
+          tool: nextest
+
       - name: Cache Cargo registry and build artifacts
+        if: needs.workflow-security.outputs.code_changed == 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -174,48 +249,80 @@ jobs:
             cargo-${{ runner.os }}-
 
       - name: Setup Node.js 24
+        if: needs.workflow-security.outputs.code_changed == 'true'
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
 
       - name: Install pinned TypeScript compiler (scripts disabled)
+        if: needs.workflow-security.outputs.code_changed == 'true'
         shell: bash
         run: npm install -g --ignore-scripts typescript@5.9.3
 
       - name: Setup Python 3.12
+        if: needs.workflow-security.outputs.code_changed == 'true'
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
       - name: Run Clippy across workspace
+        if: needs.workflow-security.outputs.code_changed == 'true'
         shell: bash
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
-      - name: Run full Rust test suite on macOS
+      - name: Run macOS OS-specific tests (Seatbelt sandbox, permissions, persistence, LSP, packaging)
+        if: needs.workflow-security.outputs.code_changed == 'true'
         shell: bash
-        run: cargo test --workspace --locked
+        run: |
+          set -euo pipefail
+          cargo nextest run --locked -p ket-lang --test sandbox --test path_safety
+          cargo nextest run --locked -p ket-daemon --test http --test sandbox_policy
+          cargo nextest run --locked -p ket-cli --test persistence --test access --test maintenance --test packaging_and_ci
+          cargo nextest run --locked -p ket-lsp --test lsp_integration
 
-  windows-persistence:
-    name: Windows workspace persistence
+  windows-ci:
+    name: Windows CI (Clippy & OS Tests)
+    needs: [workflow-security]
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 20
     permissions:
       contents: read
     env:
       CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
       RUSTFLAGS: "-D warnings"
     steps:
+      - name: Skip heavy checks on docs-only PR
+        if: needs.workflow-security.outputs.code_changed != 'true'
+        shell: pwsh
+        run: Write-Host "Docs-only PR — skipping Windows build & OS tests."
+
+      - name: Exclude build and temp paths from Windows Defender
+        if: needs.workflow-security.outputs.code_changed == 'true'
+        shell: pwsh
+        run: |
+          Add-MpPreference -ExclusionPath "$PWD", "$env:USERPROFILE\.cargo", "$env:TEMP" -ErrorAction SilentlyContinue
+
       - name: Checkout repository
+        if: needs.workflow-security.outputs.code_changed == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Install Rust toolchain with clippy
+        if: needs.workflow-security.outputs.code_changed == 'true'
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy
 
+      - name: Install cargo-nextest
+        if: needs.workflow-security.outputs.code_changed == 'true'
+        uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2
+        with:
+          tool: nextest
+
       - name: Cache Cargo registry and build artifacts
+        if: needs.workflow-security.outputs.code_changed == 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -229,22 +336,26 @@ jobs:
             cargo-${{ runner.os }}-
 
       - name: Setup Node.js 24
+        if: needs.workflow-security.outputs.code_changed == 'true'
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
 
       - name: Install pinned TypeScript compiler (scripts disabled)
+        if: needs.workflow-security.outputs.code_changed == 'true'
         shell: pwsh
         run: |
           npm install -g --ignore-scripts typescript@5.9.3
           tsc.cmd --version
 
       - name: Setup Python 3.12
+        if: needs.workflow-security.outputs.code_changed == 'true'
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
       - name: Grant AppContainer access to Windows NUL device for witness sandbox tests
+        if: needs.workflow-security.outputs.code_changed == 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -350,9 +461,20 @@ jobs:
           Write-Host "Windows NUL device AppContainer ACL: $([KetNulDeviceAcl]::EnsureAllAppPackagesReadWrite())"
 
       - name: Run Clippy across workspace
+        if: needs.workflow-security.outputs.code_changed == 'true'
         shell: pwsh
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
-      - name: Run full Rust test suite on Windows
+      - name: Run Windows OS-specific tests (AppContainer sandbox, NTFS paths, DACLs, persistence, LSP, install.ps1)
+        if: needs.workflow-security.outputs.code_changed == 'true'
         shell: pwsh
-        run: cargo test --workspace --locked
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo nextest run --locked -p ket-lang --test sandbox --test path_safety
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo nextest run --locked -p ket-daemon --test http --test sandbox_policy
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo nextest run --locked -p ket-cli --test persistence --test access --test maintenance --test packaging_and_ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo nextest run --locked -p ket-lsp --test lsp_integration
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
