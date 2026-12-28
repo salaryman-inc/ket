@@ -4212,3 +4212,6 @@ mod tests {
         assert_eq!(small_out.total_bytes, 11);
     }
 }
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) mod recipe;

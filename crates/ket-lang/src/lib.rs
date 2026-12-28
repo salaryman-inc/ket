@@ -42,6 +42,7 @@ pub mod rust_lang;
 pub(crate) mod rust_scope;
 pub use formatters::ProjectionFormatters;
 pub mod sandbox;
+pub mod derived;
 pub mod secrets;
 pub mod stubs;
 pub mod surgical;

@@ -185,6 +185,8 @@ struct CheckArgs {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Reproduce a pinned binary output and update its .ket-derived lock
+    Derive { sidecar: String },
     /// Replace the workspace superposition policy and update the config trust anchor
     SuperpositionPolicy(Box<SuperpositionPolicyArgs>),
     /// Inspect or refresh local dependency environments
@@ -876,6 +878,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 serde_json::to_string_pretty(&status).map_err(|e| e.to_string())?
             );
         }
+        Commands::Derive { sidecar } => ket_lang::derived::regenerate(Path::new("."), &sidecar)?,
         Commands::Check(args) => {
             let CheckArgs {
                 dir,
@@ -970,7 +973,18 @@ fn run(cli: Cli) -> Result<(), String> {
                     );
                 }
                 let registry = create_default_language_registry();
-                let project = registry.ingest_polyglot_repo(&dir)?;
+                let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
+                let chunks = ket_lang::ChunkStore::open(scratch.path())?;
+                let mut project = registry.ingest_polyglot_repo_with_store(
+                    &dir,
+                    Some(&chunks),
+                    &ket_lang::StorageCodecRegistry::default(),
+                )?;
+                project.graph = project.graph.with_store_root(scratch.path());
+                ket_lang::derived::verify(
+                    &project.graph,
+                    registry.resource_registry().map(AsRef::as_ref),
+                )?;
                 let policy = SandboxPolicy::default()
                     .with_unsafe_allow_unsandboxed(allow_unsandboxed);
                 let result =
