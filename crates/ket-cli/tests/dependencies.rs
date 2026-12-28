@@ -122,7 +122,6 @@ fn source_edits_skip_commands_and_authorized_refresh_is_reused_offline() {
     assert!(!p.root.join(".ket/deps").exists());
     assert!(!p.state().exists());
 
-    // Make successful verification depend on the newly staged node_modules.
     let compiler = p.root.parent().unwrap().join("tsc-test");
     fs::write(
         &compiler,

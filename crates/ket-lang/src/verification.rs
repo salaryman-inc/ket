@@ -29,7 +29,6 @@ fn overlay_roots(
         "cargo"
     };
     if let Some(root) = graph.dependency_root(key) {
-        // A staged environment is a boundary even for an empty or nested-only workspace.
         return Ok(Some((root.to_owned(), root.to_owned())));
     }
     let Some(root) = graph.project_root() else {

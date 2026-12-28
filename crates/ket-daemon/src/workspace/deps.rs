@@ -53,8 +53,8 @@ pub(super) fn ecosystem(path: &str) -> Option<&'static str> {
     }
 }
 
-// Use the graph's asset index, including proposed edits, never a walk of the live checkout.
-// Blob pointers already authenticate large lockfiles by content, independent of storage codec.
+/// Use the graph's asset index, including proposed edits, never a walk of the live checkout.
+/// Blob pointers already authenticate large lockfiles by content, independent of storage codec.
 fn fingerprints(graph: &SemanticGraph) -> Fingerprints {
     let mut files = BTreeMap::new();
     for node in graph.get_nodes_by_module("__assets__") {
@@ -85,8 +85,8 @@ fn fingerprints(graph: &SemanticGraph) -> Fingerprints {
         .collect()
 }
 
-// A networked installer must not see the checkout, the key store, unrelated sources or
-// decrypted graph contents. Cargo needs target paths for workspace discovery, not their code.
+/// A networked installer must not see the checkout, the key store, unrelated sources or
+/// decrypted graph contents. Cargo needs target paths for workspace discovery, not their code.
 fn project_inputs(graph: &SemanticGraph, key: &str, dir: &Path) -> Result<(), String> {
     let store = graph.store_root().map(ket_lang::ChunkStore::open_readonly);
     let codecs = ket_lang::StorageCodecRegistry::default();
@@ -101,8 +101,6 @@ fn project_inputs(graph: &SemanticGraph, key: &str, dir: &Path) -> Result<(), St
             ket_lang::write_output_file(dir, path, [])?;
         }
     }
-    // Cargo walks ancestors for a workspace. A standalone package staged under .ket
-    // must stop before it reaches the inaccessible, possibly stale checkout manifest.
     let manifest = dir.join("Cargo.toml");
     if key == "cargo" && manifest.is_file() {
         let mut text = fs::read_to_string(&manifest).map_err(|e| e.to_string())?;
@@ -119,7 +117,6 @@ fn project_inputs(graph: &SemanticGraph, key: &str, dir: &Path) -> Result<(), St
 
 #[derive(Default, Serialize, Deserialize)]
 struct State {
-    // Preserve earlier entries for concurrent checks and for switching Frontiers.
     installations: BTreeMap<String, String>,
     last_synced: Fingerprints,
 }
@@ -144,8 +141,6 @@ impl Dependencies {
         }
     }
 
-    // An empty replacement environment is distinct from the host when the last manifest
-    // for an ecosystem is removed. Never fall back to stale host dependencies on deletion.
     fn wanted(&self, graph: &SemanticGraph) -> Fingerprints {
         let mut wanted = fingerprints(graph);
         for key in self.host.keys() {
@@ -237,7 +232,6 @@ impl Dependencies {
         let present = fingerprints(graph);
         for key in keys {
             let hash = &wanted[key];
-            // Keep the final absolute path stable for venv shebangs. Publish only on success.
             let staging = tempfile::Builder::new()
                 .prefix(&format!("{hash}-"))
                 .tempdir_in(&cache)
@@ -379,7 +373,6 @@ impl KetWorkspaceServer {
         deps
     }
 
-    // A dry-run actorId alone is not proof of authority to run networked installers.
     pub(super) fn signed_dependency_check(&mut self, actor: &str, args: &Value) -> bool {
         let Some(signature) = args["depsSignature"].as_str() else {
             return false;
