@@ -52,10 +52,13 @@ fn rewrite_proxy_tool(tool: &mut Value) {
     match tool["name"].as_str() {
         Some("ket_explore") => {
             tool["description"] =
-                json!("Explore semantic graph nodes, active Frontier status, and superpositions.");
+                json!("Explore semantic graph nodes, active Frontier status, and superpositions with optional module/file/kind/query filters, limit/cursor pagination, or summaryOnly overview.");
+        }
+        Some("ket_search") => {
+            tool["description"] = json!("Search rendered code bodies, symbol names, and signatures by substring or regex, or query direct and cross-language callersOf/calleesOf references.");
         }
         Some("ket_read") => {
-            tool["description"] = json!("Read a semantic node by nodeId or module::name symbol alias; read tracking and authentication are handled automatically.");
+            tool["description"] = json!("Read a semantic node with neighborhood context (by nodeId or symbol) or a line-numbered projected file/module view (by file or module); read tracking and authentication are handled automatically.");
         }
         Some("ket_check") => {
             tool["description"] = json!("Dry-run check a plain-code edit against typechecking, witnesses, and capability policy without mutating the workspace.");
@@ -315,10 +318,14 @@ impl AgentSigner {
         let resolve = matches!(name, "ket_resolve" | "ket_resolve_superposition");
         let edit = matches!(name, "ket_land" | "ket_edit");
         let read = name == "ket_read";
-        if !edit && !resolve && !matches!(name, "ket_read" | "ket_check") {
+        let discovery = matches!(name, "ket_explore" | "ket_search");
+        if !edit && !resolve && !read && !discovery && name != "ket_check" {
             return send(&request);
         }
         let args = &mut request["params"]["arguments"];
+        if discovery && args.is_null() {
+            *args = json!({});
+        }
         if !args.is_object()
             || (!args["actorId"].is_null() && args["actorId"] != self.cert.actor_id)
         {
@@ -339,14 +346,37 @@ impl AgentSigner {
         }
         args["cert"] = json!(self.cert);
         if read {
-            let target = args["nodeId"]
+            let target = if let Some(id) = args["nodeId"]
                 .as_str()
-                .or_else(|| args["symbol"].as_str())
-                .unwrap_or_default();
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                id.to_string()
+            } else if let Some(sym) = args["symbol"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                sym.to_string()
+            } else if let Some(file) = args["file"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                format!("file:{file}")
+            } else if let Some(module) = args["module"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                format!("module:{module}")
+            } else {
+                String::new()
+            };
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs());
-            let read_payload = canonical_read_payload(&self.cert.actor_id, target, now)?;
+            let read_payload = canonical_read_payload(&self.cert.actor_id, &target, now)?;
             let sig = self.key.sign_bytes(&read_payload)?;
             args["timestamp"] = json!(now);
             args["readSignature"] = json!(sig);

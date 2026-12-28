@@ -1,0 +1,1263 @@
+//! Filtered semantic graph exploration, bounded regex/substring search, and polyglot
+//! caller/callee traversal with read-capability enforcement.
+
+use super::read::{
+    classify_node_read_access, filter_status_payload_for_policy, render_safe_node_code,
+    NodeReadAccess,
+};
+use ket_core::{
+    extract_contract_refs, extract_node_refs, EdgeKind, NodeId, NodeKind, SemanticGraph,
+    SemanticNode,
+};
+use ket_crypto::CapabilityPolicy;
+use regex_automata::meta::{Builder as RegexBuilder, Config as RegexConfig, Regex};
+use regex_automata::util::syntax::Config as SyntaxConfig;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+
+const MAX_EXPLORE_LIMIT: usize = 1000;
+const DEFAULT_SEARCH_LIMIT: usize = 50;
+const MAX_SEARCH_LIMIT: usize = 200;
+const MAX_REGEX_PATTERN_LEN: usize = 1024;
+const REGEX_NFA_SIZE_LIMIT: usize = 2 * 1024 * 1024;
+const REGEX_DFA_SIZE_LIMIT: usize = 2 * 1024 * 1024;
+const REGEX_NEST_LIMIT: u32 = 64;
+const MAX_CONTEXT_LINES_PER_NODE: usize = 12;
+
+#[derive(Default)]
+struct ModuleSummaryBucket {
+    files: BTreeSet<String>,
+    node_count: usize,
+    by_kind: BTreeMap<&'static str, usize>,
+}
+
+/// Directed semantic or polyglot-bridged reference link between two nodes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReferenceLink {
+    pub(crate) node_id: NodeId,
+    pub(crate) edge_kinds: BTreeSet<String>,
+    pub(crate) via_resource: Option<NodeId>,
+}
+
+pub(crate) fn normalize_rel_path(path: &str) -> String {
+    let mut normalized = path.trim().replace('\\', "/");
+    while let Some(stripped) = normalized.strip_prefix("./") {
+        normalized = stripped.to_string();
+    }
+    normalized
+}
+
+/// Derive the canonical workspace-relative file path for `node`, falling back to its module
+/// projection path when `file_path` is unset on a code node.
+pub(crate) fn effective_file_path(node: &SemanticNode) -> Option<String> {
+    if let Some(ref fp) = node.file_path {
+        let norm = normalize_rel_path(fp);
+        if !norm.is_empty() {
+            return Some(norm);
+        }
+    }
+    if node.kind == NodeKind::Asset {
+        let norm = normalize_rel_path(&node.name);
+        return (!norm.is_empty()).then_some(norm);
+    }
+    if node.kind.is_polyglot_resource() || node.kind.is_secret() {
+        return None;
+    }
+    let mod_path = node.module.replace("__", "/");
+    match node.language.as_str() {
+        "ts" | "tsx" => Some(format!("{mod_path}.ts")),
+        "py" => Some(format!("{mod_path}.py")),
+        "rs" => Some(format!("src/{mod_path}.rs")),
+        "svelte" => Some(format!("{mod_path}.svelte")),
+        _ => None,
+    }
+}
+
+pub(crate) const fn node_kind_str(kind: &NodeKind) -> &'static str {
+    match kind {
+        NodeKind::Function => "function",
+        NodeKind::Type => "type",
+        NodeKind::Const => "const",
+        NodeKind::Class => "class",
+        NodeKind::Statement => "statement",
+        NodeKind::Asset => "asset",
+        NodeKind::DbTable => "db_table",
+        NodeKind::DbColumn => "db_column",
+        NodeKind::DbMigration => "db_migration",
+        NodeKind::HttpRoute => "http_route",
+        NodeKind::TauriCommand => "tauri_command",
+        NodeKind::GraphQlType => "graph_ql_type",
+        NodeKind::GraphQlOperation => "graph_ql_operation",
+        NodeKind::EnvVar => "env_var",
+        NodeKind::PackageDep => "package_dep",
+        NodeKind::Secret => "secret",
+        NodeKind::ResourceDocument => "resource_document",
+        NodeKind::ResourceEntry => "resource_entry",
+        NodeKind::ResourceSchema => "resource_schema",
+        NodeKind::Heading => "heading",
+        NodeKind::Section => "section",
+        NodeKind::CodeBlock => "code_block",
+    }
+}
+
+pub(crate) const fn edge_kind_str(kind: &EdgeKind) -> &'static str {
+    match kind {
+        EdgeKind::Calls => "calls",
+        EdgeKind::UsesType => "uses_type",
+        EdgeKind::Reads => "reads",
+        EdgeKind::Implements => "implements",
+        EdgeKind::UsesResource => "uses_resource",
+        EdgeKind::OrderedAfter => "ordered_after",
+        EdgeKind::EffectNet => "effect_net",
+        EdgeKind::EffectDb => "effect_db",
+        EdgeKind::EffectFs => "effect_fs",
+        EdgeKind::EffectEnv => "effect_env",
+        EdgeKind::References => "references",
+    }
+}
+
+fn glob_match_flat(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_idx: Option<usize> = None;
+    let mut match_idx = 0usize;
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(si) = star_idx {
+            pi = si + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn glob_match_path_segments(pattern_segs: &[&str], text_segs: &[&str]) -> bool {
+    let m = pattern_segs.len();
+    let n = text_segs.len();
+    let mut prev = vec![false; n + 1];
+    let mut curr = vec![false; n + 1];
+    prev[0] = true;
+
+    for p_seg in pattern_segs {
+        curr.fill(false);
+        if *p_seg == "**" {
+            curr[0] = prev[0];
+            for j in 1..=n {
+                curr[j] = prev[j] || curr[j - 1];
+            }
+        } else {
+            for j in 1..=n {
+                if prev[j - 1] && glob_match_flat(p_seg, text_segs[j - 1]) {
+                    curr[j] = true;
+                }
+            }
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    let _ = m;
+    prev[n]
+}
+
+/// Match `module` against a glob or prefix filter (normalizing `/` and `::` to `__`).
+pub(crate) fn matches_module_filter(pattern: &str, module: &str) -> bool {
+    let pat_raw = pattern.trim();
+    if pat_raw.is_empty() || pat_raw == "*" || pat_raw == "**" {
+        return true;
+    }
+    let pat_slash = pat_raw.replace("::", "/").replace("__", "/");
+    let mod_slash = module.replace("__", "/");
+
+    if pat_raw.contains('*') || pat_raw.contains('?') {
+        if pat_slash.contains('/') {
+            let p_segs: Vec<&str> = pat_slash.split('/').filter(|s| !s.is_empty()).collect();
+            let m_segs: Vec<&str> = mod_slash.split('/').filter(|s| !s.is_empty()).collect();
+            if glob_match_path_segments(&p_segs, &m_segs) {
+                return true;
+            }
+        }
+        return glob_match_flat(pat_raw, module) || glob_match_flat(&pat_slash, &mod_slash);
+    }
+
+    let trimmed = pat_slash.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return true;
+    }
+    mod_slash == trimmed || mod_slash.starts_with(&format!("{trimmed}/"))
+}
+
+/// Match an optional file path against a glob or path-prefix filter.
+pub(crate) fn matches_file_filter(pattern: &str, file_path: Option<&str>) -> bool {
+    let pat_raw = normalize_rel_path(pattern);
+    if pat_raw.is_empty() || pat_raw == "*" || pat_raw == "**" {
+        return true;
+    }
+    let Some(candidate_raw) = file_path else {
+        return false;
+    };
+    let candidate = normalize_rel_path(candidate_raw);
+
+    if pat_raw.contains('*') || pat_raw.contains('?') {
+        if pat_raw.contains('/') {
+            let p_segs: Vec<&str> = pat_raw.split('/').filter(|s| !s.is_empty()).collect();
+            let c_segs: Vec<&str> = candidate.split('/').filter(|s| !s.is_empty()).collect();
+            return glob_match_path_segments(&p_segs, &c_segs);
+        }
+        let base = candidate.rsplit('/').next().unwrap_or(&candidate);
+        return glob_match_flat(&pat_raw, &candidate) || glob_match_flat(&pat_raw, base);
+    }
+
+    let trimmed = pat_raw.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return true;
+    }
+    if pat_raw.ends_with('/') {
+        return candidate.starts_with(&format!("{trimmed}/"));
+    }
+    candidate == trimmed || candidate.starts_with(&format!("{trimmed}/"))
+}
+
+fn is_test_node(node: &SemanticNode) -> bool {
+    if node
+        .contract
+        .behavior_tags
+        .iter()
+        .any(|tag| tag.eq_ignore_ascii_case("test"))
+    {
+        return true;
+    }
+    let lower_name = node.name.to_ascii_lowercase();
+    if lower_name.starts_with("test_") || lower_name.ends_with("_test") {
+        return true;
+    }
+    if node.body.contains("#[test]") || node.body.contains("#[tokio::test]") {
+        return true;
+    }
+    if let Some(fp) = effective_file_path(node) {
+        let lower_fp = fp.to_ascii_lowercase();
+        let file_name = lower_fp.rsplit('/').next().unwrap_or(&lower_fp);
+        if lower_fp.contains("/tests/")
+            || lower_fp.starts_with("tests/")
+            || lower_fp.contains("/__tests__/")
+            || file_name.contains(".test.")
+            || file_name.contains(".spec.")
+            || file_name.starts_with("test_")
+            || file_name.ends_with("_test.rs")
+            || file_name.ends_with("_test.py")
+            || file_name.ends_with("_test.ts")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn signature_has_keyword(signature: &str, keyword: &str) -> bool {
+    signature
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|tok| tok == keyword)
+}
+
+/// Match `node` against a single or comma-separated kind filter (including friendly aliases such
+/// as `struct`, `enum`, `interface`, `trait`, `test`, `resource`, and `polyglot`).
+pub(crate) fn matches_kind_filter(filter: &str, node: &SemanticNode) -> bool {
+    let kind_name = node_kind_str(&node.kind);
+    for raw_part in filter.split(',') {
+        let part = raw_part.trim().to_ascii_lowercase();
+        if part.is_empty() {
+            continue;
+        }
+        if part == kind_name {
+            return true;
+        }
+        let matched = match part.as_str() {
+            "fn" | "func" => node.kind == NodeKind::Function,
+            "var" | "constant" => node.kind == NodeKind::Const,
+            "struct" => {
+                node.kind == NodeKind::Type
+                    && signature_has_keyword(&node.contract.signature, "struct")
+            }
+            "enum" => {
+                node.kind == NodeKind::Type
+                    && signature_has_keyword(&node.contract.signature, "enum")
+            }
+            "interface" => {
+                node.kind == NodeKind::Type
+                    && signature_has_keyword(&node.contract.signature, "interface")
+            }
+            "trait" => {
+                node.kind == NodeKind::Type
+                    && signature_has_keyword(&node.contract.signature, "trait")
+            }
+            "graphql_type" => node.kind == NodeKind::GraphQlType,
+            "graphql_operation" => node.kind == NodeKind::GraphQlOperation,
+            "resource" => node.kind.is_resource_semantic() || node.kind.is_polyglot_resource(),
+            "polyglot" => node.kind.is_polyglot_resource(),
+            "test" => is_test_node(node),
+            _ => false,
+        };
+        if matched {
+            return true;
+        }
+    }
+    false
+}
+
+fn matches_explore_query(query_lower: &str, node: &SemanticNode) -> bool {
+    if node.name.to_ascii_lowercase().contains(query_lower)
+        || node.id.to_ascii_lowercase().contains(query_lower)
+        || node.module.to_ascii_lowercase().contains(query_lower)
+        || format!("{}::{}", node.module, node.name)
+            .to_ascii_lowercase()
+            .contains(query_lower)
+        || node
+            .contract
+            .signature
+            .to_ascii_lowercase()
+            .contains(query_lower)
+    {
+        return true;
+    }
+    effective_file_path(node).is_some_and(|fp| fp.to_ascii_lowercase().contains(query_lower))
+}
+
+fn parse_positive_limit(args: &Value, max: usize) -> Result<Option<usize>, String> {
+    match args.get("limit") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| "limit must be a positive integer".to_string())?;
+            if n == 0 {
+                return Err("limit must be at least 1".to_string());
+            }
+            Ok(Some((n as usize).min(max)))
+        }
+    }
+}
+
+fn parse_cursor(args: &Value) -> Result<Option<usize>, String> {
+    match args.get("cursor") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            let num_str = trimmed.strip_prefix("offset:").unwrap_or(trimmed);
+            let parsed = num_str
+                .parse::<usize>()
+                .map_err(|_| format!("Invalid cursor '{trimmed}': expected 'offset:<n>'"))?;
+            Ok(Some(parsed))
+        }
+        Some(_) => Err("cursor must be a string".to_string()),
+    }
+}
+
+fn node_explore_entry(node: &SemanticNode, access: NodeReadAccess) -> Value {
+    let mut item = json!({
+        "id": node.id,
+        "symbol": format!("{}::{}", node.module, node.name),
+        "module": node.module,
+        "name": node.name,
+        "kind": node.kind,
+        "language": node.language,
+        "filePath": effective_file_path(node),
+        "signature": node.contract.signature,
+    });
+    if access == NodeReadAccess::ContractStub {
+        item["redacted"] = json!(true);
+        item["confidentialityMode"] = json!(node.confidentiality_mode().as_str());
+    } else if access == NodeReadAccess::RedactedSecret || node.is_confidential() {
+        item["redacted"] = json!(true);
+        if node.is_confidential() {
+            item["confidentialityMode"] = json!(node.confidentiality_mode().as_str());
+        }
+    }
+    item
+}
+
+/// Build the `ket_explore` response from a base status payload and graph, applying read
+/// capabilities, optional filters (`module`, `file`, `kind`, `query`), deterministic pagination
+/// (`limit`, `cursor`), and `summaryOnly` compaction while staying backwards compatible when
+/// called with no filter arguments.
+pub(crate) fn build_explore_response(
+    raw_status: &Value,
+    graph: &SemanticGraph,
+    policy: Option<&CapabilityPolicy>,
+    args: &Value,
+) -> Result<Value, String> {
+    let module_filter = args["module"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let file_filter = args["file"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let kind_filter = args["kind"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let query_filter = args["query"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let limit = parse_positive_limit(args, MAX_EXPLORE_LIMIT)?;
+    let cursor = parse_cursor(args)?;
+    let summary_only = args["summaryOnly"].as_bool().unwrap_or(false);
+
+    let has_node_filters = module_filter.is_some()
+        || file_filter.is_some()
+        || kind_filter.is_some()
+        || query_filter.is_some();
+    let has_explore_opts = has_node_filters || limit.is_some() || cursor.is_some() || summary_only;
+
+    let base_status = match policy {
+        Some(pol) => filter_status_payload_for_policy(raw_status, graph, pol),
+        None => raw_status.clone(),
+    };
+
+    let mut visible_nodes: Vec<(&SemanticNode, NodeReadAccess)> = Vec::new();
+    let mut acl_filtered = base_status["filtered"].as_bool().unwrap_or(false);
+    for node in graph.nodes.values() {
+        let access = classify_node_read_access(node, policy);
+        if access == NodeReadAccess::Denied {
+            if policy.is_some() {
+                acl_filtered = true;
+            }
+            continue;
+        }
+        visible_nodes.push((node, access));
+    }
+    visible_nodes.sort_by(|(a, _), (b, _)| {
+        a.module
+            .cmp(&b.module)
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    if !has_explore_opts {
+        let mut out = base_status;
+        let nodes: Vec<Value> = visible_nodes
+            .iter()
+            .map(|(n, access)| node_explore_entry(n, *access))
+            .collect();
+        let total = nodes.len();
+        out["nodeCount"] = json!(total);
+        out["totalMatching"] = json!(total);
+        out["truncated"] = json!(false);
+        out["nextCursor"] = Value::Null;
+        out["nodes"] = Value::Array(nodes);
+        if acl_filtered {
+            out["filtered"] = json!(true);
+        }
+        return Ok(out);
+    }
+
+    let matching: Vec<(&SemanticNode, NodeReadAccess)> = visible_nodes
+        .into_iter()
+        .filter(|(node, _)| {
+            if let Some(m) = module_filter {
+                if !matches_module_filter(m, &node.module) {
+                    return false;
+                }
+            }
+            if let Some(f) = file_filter {
+                let fp = effective_file_path(node);
+                if !matches_file_filter(f, fp.as_deref()) {
+                    return false;
+                }
+            }
+            if let Some(k) = kind_filter {
+                if !matches_kind_filter(k, node) {
+                    return false;
+                }
+            }
+            if let Some(ref q) = query_filter {
+                if !matches_explore_query(q, node) {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+
+    let matching_ids: BTreeSet<&str> = matching.iter().map(|(n, _)| n.id.as_str()).collect();
+
+    let active_superpositions: Vec<Value> = base_status["activeSuperpositions"]
+        .as_array()
+        .map_or_else(Vec::new, |arr| {
+            arr.iter()
+                .filter(|sup| {
+                    !has_node_filters
+                        || sup["nodeId"]
+                            .as_str()
+                            .is_some_and(|nid| matching_ids.contains(nid))
+                })
+                .cloned()
+                .collect()
+        });
+    let active_causal_conflicts: Vec<Value> = base_status["activeCausalConflicts"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+
+    if summary_only {
+        let mut sup_by_module: BTreeMap<String, usize> = BTreeMap::new();
+        for sup in &active_superpositions {
+            if let Some(nid) = sup["nodeId"].as_str() {
+                if let Some(node) = graph.get_node(nid) {
+                    *sup_by_module.entry(node.module.clone()).or_default() += 1;
+                }
+            }
+        }
+        let mut by_kind_total: BTreeMap<&'static str, usize> = BTreeMap::new();
+        let mut modules_map: BTreeMap<String, ModuleSummaryBucket> = BTreeMap::new();
+        for (node, _) in &matching {
+            let k = node_kind_str(&node.kind);
+            *by_kind_total.entry(k).or_default() += 1;
+            let entry = modules_map.entry(node.module.clone()).or_default();
+            if let Some(fp) = effective_file_path(node) {
+                entry.files.insert(fp);
+            }
+            entry.node_count += 1;
+            *entry.by_kind.entry(k).or_default() += 1;
+        }
+        let modules: Vec<Value> = modules_map
+            .into_iter()
+            .map(|(module, bucket)| {
+                let sup_count = sup_by_module.get(&module).copied().unwrap_or(0);
+                json!({
+                    "module": module,
+                    "files": bucket.files.into_iter().collect::<Vec<_>>(),
+                    "nodeCount": bucket.node_count,
+                    "byKind": bucket.by_kind,
+                    "activeSuperpositions": sup_count,
+                })
+            })
+            .collect();
+        let pending_count = base_status["pendingPatches"].as_array().map_or(0, Vec::len);
+        let quarantined_count = base_status["quarantinedPatches"]
+            .as_array()
+            .map_or(0, Vec::len);
+        let count_visible_witnesses = |arr_opt: Option<&Vec<Value>>| -> usize {
+            arr_opt.map_or(0, |arr| {
+                arr.iter()
+                    .filter(|w| {
+                        let targets = w["targetNodes"].as_array();
+                        match targets {
+                            Some(ts) if !ts.is_empty() => ts
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .any(|tid| matching_ids.contains(tid)),
+                            _ => !has_node_filters,
+                        }
+                    })
+                    .count()
+            })
+        };
+        let witness_count = count_visible_witnesses(base_status["registeredWitnesses"].as_array())
+            + count_visible_witnesses(base_status["testWitnesses"].as_array());
+        let finality_count = base_status["finality"]
+            .as_object()
+            .map_or(0, serde_json::Map::len);
+        let mut out = json!({
+            "ok": true,
+            "frontier": base_status["frontier"],
+            "summaryOnly": true,
+            "nodeCount": matching.len(),
+            "totalMatching": matching.len(),
+            "moduleCount": modules.len(),
+            "modules": modules,
+            "byKind": by_kind_total,
+            "activeSuperpositionCount": active_superpositions.len(),
+            "activeCausalConflictCount": active_causal_conflicts.len(),
+            "totalConflictCount": active_superpositions.len() + active_causal_conflicts.len(),
+            "pendingPatchCount": pending_count,
+            "quarantinedPatchCount": quarantined_count,
+            "witnessCount": witness_count,
+            "finalityCount": finality_count,
+        });
+        if acl_filtered {
+            out["filtered"] = json!(true);
+        }
+        return Ok(out);
+    }
+
+    let total_matching = matching.len();
+    let offset = cursor.unwrap_or(0);
+    let page_limit = limit.unwrap_or_else(|| total_matching.max(1));
+    let page_nodes: Vec<Value> = matching
+        .iter()
+        .skip(offset)
+        .take(page_limit)
+        .map(|(n, access)| node_explore_entry(n, *access))
+        .collect();
+    let returned = page_nodes.len();
+    let truncated = offset.saturating_add(returned) < total_matching;
+    let next_cursor = truncated.then(|| format!("offset:{}", offset + returned));
+
+    let mut out = json!({
+        "ok": true,
+        "frontier": base_status["frontier"],
+        "nodeCount": returned,
+        "totalMatching": total_matching,
+        "truncated": truncated,
+        "nextCursor": next_cursor,
+        "nodes": page_nodes,
+        "pendingPatches": base_status["pendingPatches"],
+        "activeSuperpositions": active_superpositions,
+        "activeCausalConflicts": active_causal_conflicts,
+    });
+    if acl_filtered {
+        out["filtered"] = json!(true);
+    }
+    Ok(out)
+}
+
+/// Collect direct callers and cross-language polyglot callers of `target`, respecting `policy`.
+pub(crate) fn collect_direct_callers(
+    graph: &SemanticGraph,
+    target: &SemanticNode,
+    policy: Option<&CapabilityPolicy>,
+) -> Vec<ReferenceLink> {
+    let mut links: BTreeMap<NodeId, ReferenceLink> = BTreeMap::new();
+
+    for caller_id in graph.incoming_referrers(&target.id) {
+        if caller_id == target.id {
+            continue;
+        }
+        let Some(caller) = graph.get_node(&caller_id) else {
+            continue;
+        };
+        let access = classify_node_read_access(caller, policy);
+        if access == NodeReadAccess::Denied {
+            continue;
+        }
+        let mut kinds = BTreeSet::new();
+        if access == NodeReadAccess::ContractStub {
+            if extract_contract_refs(&caller.contract, caller.is_span_indexed())
+                .iter()
+                .any(|id| id == &target.id)
+            {
+                kinds.insert("uses_type".to_string());
+            } else {
+                for edge in &caller.edges {
+                    if edge.to == target.id && edge.kind == EdgeKind::UsesType {
+                        kinds.insert(edge_kind_str(&edge.kind).to_string());
+                    }
+                }
+            }
+        } else {
+            for edge in &caller.edges {
+                if edge.to == target.id && edge.kind != EdgeKind::OrderedAfter {
+                    kinds.insert(edge_kind_str(&edge.kind).to_string());
+                }
+            }
+            if kinds.is_empty()
+                && (extract_node_refs(caller).iter().any(|id| id == &target.id)
+                    || extract_contract_refs(&caller.contract, caller.is_span_indexed())
+                        .iter()
+                        .any(|id| id == &target.id))
+            {
+                kinds.insert("references".to_string());
+            }
+        }
+        if kinds.is_empty() {
+            continue;
+        }
+        let entry = links
+            .entry(caller.id.clone())
+            .or_insert_with(|| ReferenceLink {
+                node_id: caller.id.clone(),
+                edge_kinds: BTreeSet::new(),
+                via_resource: None,
+            });
+        entry.edge_kinds.extend(kinds);
+    }
+
+    for edge in &target.edges {
+        if edge.kind != EdgeKind::Implements {
+            continue;
+        }
+        let Some(resource) = graph.get_node(&edge.to) else {
+            continue;
+        };
+        if !resource.kind.is_polyglot_resource()
+            || classify_node_read_access(resource, policy) == NodeReadAccess::Denied
+        {
+            continue;
+        }
+        for consumer_id in graph.incoming_referrers(&resource.id) {
+            if consumer_id == target.id {
+                continue;
+            }
+            let Some(consumer) = graph.get_node(&consumer_id) else {
+                continue;
+            };
+            if classify_node_read_access(consumer, policy) == NodeReadAccess::Denied {
+                continue;
+            }
+            if !consumer
+                .edges
+                .iter()
+                .any(|e| e.to == resource.id && e.kind == EdgeKind::UsesResource)
+            {
+                continue;
+            }
+            let entry = links
+                .entry(consumer.id.clone())
+                .or_insert_with(|| ReferenceLink {
+                    node_id: consumer.id.clone(),
+                    edge_kinds: BTreeSet::new(),
+                    via_resource: Some(resource.id.clone()),
+                });
+            entry.edge_kinds.insert("uses_resource".to_string());
+            if entry.via_resource.is_none() {
+                entry.via_resource = Some(resource.id.clone());
+            }
+        }
+    }
+
+    sort_reference_links(graph, links)
+}
+
+/// Collect direct callees and cross-language polyglot targets referenced by `source`, respecting
+/// `policy` and withholding body-internal edges for `ContractStub` (`BodyOnly`) nodes.
+pub(crate) fn collect_direct_callees(
+    graph: &SemanticGraph,
+    source: &SemanticNode,
+    source_access: NodeReadAccess,
+    policy: Option<&CapabilityPolicy>,
+) -> Vec<ReferenceLink> {
+    let mut links: BTreeMap<NodeId, ReferenceLink> = BTreeMap::new();
+
+    if source_access == NodeReadAccess::ContractStub {
+        for ref_id in extract_contract_refs(&source.contract, source.is_span_indexed()) {
+            if ref_id == source.id {
+                continue;
+            }
+            let Some(callee) = graph.get_node(&ref_id) else {
+                continue;
+            };
+            if classify_node_read_access(callee, policy) == NodeReadAccess::Denied {
+                continue;
+            }
+            let entry = links
+                .entry(callee.id.clone())
+                .or_insert_with(|| ReferenceLink {
+                    node_id: callee.id.clone(),
+                    edge_kinds: BTreeSet::new(),
+                    via_resource: None,
+                });
+            entry.edge_kinds.insert("uses_type".to_string());
+        }
+        return sort_reference_links(graph, links);
+    }
+
+    for edge in &source.edges {
+        if edge.kind == EdgeKind::OrderedAfter || edge.to == source.id {
+            continue;
+        }
+        let Some(callee) = graph.get_node(&edge.to) else {
+            continue;
+        };
+        if classify_node_read_access(callee, policy) == NodeReadAccess::Denied {
+            continue;
+        }
+        let entry = links
+            .entry(callee.id.clone())
+            .or_insert_with(|| ReferenceLink {
+                node_id: callee.id.clone(),
+                edge_kinds: BTreeSet::new(),
+                via_resource: None,
+            });
+        entry
+            .edge_kinds
+            .insert(edge_kind_str(&edge.kind).to_string());
+
+        if edge.kind == EdgeKind::UsesResource && callee.kind.is_polyglot_resource() {
+            for provider_id in graph.incoming_referrers(&callee.id) {
+                if provider_id == source.id {
+                    continue;
+                }
+                let Some(provider) = graph.get_node(&provider_id) else {
+                    continue;
+                };
+                if provider.kind == NodeKind::Asset
+                    || classify_node_read_access(provider, policy) == NodeReadAccess::Denied
+                {
+                    continue;
+                }
+                if !provider
+                    .edges
+                    .iter()
+                    .any(|pe| pe.to == callee.id && pe.kind == EdgeKind::Implements)
+                {
+                    continue;
+                }
+                let p_entry = links
+                    .entry(provider.id.clone())
+                    .or_insert_with(|| ReferenceLink {
+                        node_id: provider.id.clone(),
+                        edge_kinds: BTreeSet::new(),
+                        via_resource: Some(callee.id.clone()),
+                    });
+                p_entry.edge_kinds.insert("implements".to_string());
+                if p_entry.via_resource.is_none() {
+                    p_entry.via_resource = Some(callee.id.clone());
+                }
+            }
+        }
+    }
+
+    for ref_id in extract_node_refs(source)
+        .into_iter()
+        .chain(extract_contract_refs(
+            &source.contract,
+            source.is_span_indexed(),
+        ))
+    {
+        if ref_id == source.id || links.contains_key(&ref_id) {
+            continue;
+        }
+        let Some(callee) = graph.get_node(&ref_id) else {
+            continue;
+        };
+        if classify_node_read_access(callee, policy) == NodeReadAccess::Denied {
+            continue;
+        }
+        let entry = links
+            .entry(callee.id.clone())
+            .or_insert_with(|| ReferenceLink {
+                node_id: callee.id.clone(),
+                edge_kinds: BTreeSet::new(),
+                via_resource: None,
+            });
+        entry.edge_kinds.insert("references".to_string());
+    }
+
+    sort_reference_links(graph, links)
+}
+
+fn sort_reference_links(
+    graph: &SemanticGraph,
+    links: BTreeMap<NodeId, ReferenceLink>,
+) -> Vec<ReferenceLink> {
+    let mut out: Vec<ReferenceLink> = links.into_values().collect();
+    out.sort_by(|a, b| {
+        let na = graph.get_node(&a.node_id);
+        let nb = graph.get_node(&b.node_id);
+        let ka = na.map_or(("", "", a.node_id.as_str()), |n| {
+            (n.module.as_str(), n.name.as_str(), n.id.as_str())
+        });
+        let kb = nb.map_or(("", "", b.node_id.as_str()), |n| {
+            (n.module.as_str(), n.name.as_str(), n.id.as_str())
+        });
+        ka.cmp(&kb)
+    });
+    out
+}
+
+enum QueryMatcher {
+    Substring {
+        needle: String,
+        case_sensitive: bool,
+    },
+    Regex(Box<Regex>),
+}
+
+impl QueryMatcher {
+    fn compile(pattern: &str, use_regex: bool, case_sensitive: bool) -> Result<Self, String> {
+        if !use_regex {
+            let needle = if case_sensitive {
+                pattern.to_string()
+            } else {
+                pattern.to_ascii_lowercase()
+            };
+            return Ok(Self::Substring {
+                needle,
+                case_sensitive,
+            });
+        }
+        if pattern.len() > MAX_REGEX_PATTERN_LEN {
+            return Err(format!(
+                "Regex pattern exceeds maximum length of {MAX_REGEX_PATTERN_LEN} bytes"
+            ));
+        }
+        let re = RegexBuilder::new()
+            .configure(
+                RegexConfig::new()
+                    .nfa_size_limit(Some(REGEX_NFA_SIZE_LIMIT))
+                    .dfa_size_limit(Some(REGEX_DFA_SIZE_LIMIT)),
+            )
+            .syntax(
+                SyntaxConfig::new()
+                    .case_insensitive(!case_sensitive)
+                    .nest_limit(REGEX_NEST_LIMIT),
+            )
+            .build(pattern)
+            .map_err(|e| format!("Invalid regex pattern: {e}"))?;
+        Ok(Self::Regex(Box::new(re)))
+    }
+
+    fn is_match(&self, text: &str) -> bool {
+        match self {
+            Self::Substring {
+                needle,
+                case_sensitive: true,
+            } => text.contains(needle.as_str()),
+            Self::Substring {
+                needle,
+                case_sensitive: false,
+            } => text.to_ascii_lowercase().contains(needle.as_str()),
+            Self::Regex(re) => re.is_match(text),
+        }
+    }
+}
+
+fn collect_code_context_lines(code: &str, matcher: &QueryMatcher) -> (Vec<usize>, Vec<Value>) {
+    let lines: Vec<&str> = code.lines().collect();
+    let mut matched_indices = Vec::new();
+    for (idx, line) in lines.iter().enumerate() {
+        if matcher.is_match(line) {
+            matched_indices.push(idx);
+        }
+    }
+    if matched_indices.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let matched_set: BTreeSet<usize> = matched_indices.iter().copied().collect();
+    let mut window_indices = BTreeSet::new();
+    for &idx in &matched_indices {
+        if idx > 0 {
+            window_indices.insert(idx - 1);
+        }
+        window_indices.insert(idx);
+        if idx + 1 < lines.len() {
+            window_indices.insert(idx + 1);
+        }
+        if window_indices.len() >= MAX_CONTEXT_LINES_PER_NODE {
+            break;
+        }
+    }
+    let context_lines: Vec<Value> = window_indices
+        .into_iter()
+        .take(MAX_CONTEXT_LINES_PER_NODE)
+        .map(|idx| {
+            json!({
+                "line": idx + 1,
+                "text": lines[idx],
+                "isMatch": matched_set.contains(&idx),
+            })
+        })
+        .collect();
+    let matched_line_numbers: Vec<usize> = matched_indices.into_iter().map(|i| i + 1).collect();
+    (matched_line_numbers, context_lines)
+}
+
+/// Execute `ket_search` supporting substring/regex search across rendered code, symbols, and
+/// signatures, as well as `callersOf` / `calleesOf` semantic & polyglot reference traversal,
+/// strictly enforcing read confidentiality and access control.
+pub(crate) fn execute_search(
+    graph: &SemanticGraph,
+    frontier: &str,
+    policy: Option<&CapabilityPolicy>,
+    args: &Value,
+) -> Result<Value, String> {
+    let query = args["query"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let incoming_target = args["callersOf"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let outgoing_source = args["calleesOf"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if query.is_none() && incoming_target.is_none() && outgoing_source.is_none() {
+        return Err("ket_search requires query, callersOf, or calleesOf".to_string());
+    }
+
+    let use_regex = args["regex"].as_bool().unwrap_or(false);
+    let case_sensitive = args["caseSensitive"].as_bool().unwrap_or(false);
+    let module_filter = args["module"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let file_filter = args["file"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let kind_filter = args["kind"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let limit = parse_positive_limit(args, MAX_SEARCH_LIMIT)?.unwrap_or(DEFAULT_SEARCH_LIMIT);
+
+    let matcher = query
+        .map(|q| QueryMatcher::compile(q, use_regex, case_sensitive))
+        .transpose()?;
+
+    let mut incoming_meta: Option<Value> = None;
+    let mut outgoing_meta: Option<Value> = None;
+    let mut incoming_map: Option<BTreeMap<NodeId, ReferenceLink>> = None;
+    let mut outgoing_map: Option<BTreeMap<NodeId, ReferenceLink>> = None;
+
+    if let Some(target_ref) = incoming_target {
+        let Some(target_id) = super::read::resolve_symbol_alias(graph, target_ref) else {
+            return Err(format!("Node not found for callersOf: {target_ref}"));
+        };
+        let target = graph
+            .get_node(&target_id)
+            .ok_or_else(|| format!("Node not found for callersOf: {target_id}"))?;
+        let access = classify_node_read_access(target, policy);
+        if access == NodeReadAccess::Denied {
+            let reason = if target.is_opaque_scope() {
+                "opaque_scope_read_denied"
+            } else if target.kind.is_secret() {
+                "secret_scope_read_denied"
+            } else {
+                "read_module_denied"
+            };
+            return Ok(super::read::reject_read(reason, None));
+        }
+        incoming_meta = Some(json!({
+            "nodeId": target.id,
+            "symbol": format!("{}::{}", target.module, target.name),
+            "kind": target.kind,
+        }));
+        let map = collect_direct_callers(graph, target, policy)
+            .into_iter()
+            .map(|l| (l.node_id.clone(), l))
+            .collect();
+        incoming_map = Some(map);
+    }
+
+    if let Some(source_ref) = outgoing_source {
+        let Some(source_id) = super::read::resolve_symbol_alias(graph, source_ref) else {
+            return Err(format!("Node not found for calleesOf: {source_ref}"));
+        };
+        let source = graph
+            .get_node(&source_id)
+            .ok_or_else(|| format!("Node not found for calleesOf: {source_id}"))?;
+        let access = classify_node_read_access(source, policy);
+        if access == NodeReadAccess::Denied {
+            let reason = if source.is_opaque_scope() {
+                "opaque_scope_read_denied"
+            } else if source.kind.is_secret() {
+                "secret_scope_read_denied"
+            } else {
+                "read_module_denied"
+            };
+            return Ok(super::read::reject_read(reason, None));
+        }
+        outgoing_meta = Some(json!({
+            "nodeId": source.id,
+            "symbol": format!("{}::{}", source.module, source.name),
+            "kind": source.kind,
+        }));
+        let map = collect_direct_callees(graph, source, access, policy)
+            .into_iter()
+            .map(|l| (l.node_id.clone(), l))
+            .collect();
+        outgoing_map = Some(map);
+    }
+
+    let mut filtered_by_acl = false;
+    let mut candidate_nodes: Vec<&SemanticNode> = match (&incoming_map, &outgoing_map) {
+        (Some(cm), Some(dm)) => cm
+            .keys()
+            .filter(|id| dm.contains_key(*id))
+            .filter_map(|id| graph.get_node(id))
+            .collect(),
+        (Some(cm), None) => cm.keys().filter_map(|id| graph.get_node(id)).collect(),
+        (None, Some(dm)) => dm.keys().filter_map(|id| graph.get_node(id)).collect(),
+        (None, None) => graph.nodes.values().collect(),
+    };
+    candidate_nodes.sort_by(|a, b| {
+        a.module
+            .cmp(&b.module)
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    if let (Some(target_ref), Some(_)) = (incoming_target, policy) {
+        if let Some(tid) = super::read::resolve_symbol_alias(graph, target_ref) {
+            for inc in graph.incoming_referrers(&tid) {
+                if let Some(n) = graph.get_node(&inc) {
+                    if classify_node_read_access(n, policy) == NodeReadAccess::Denied {
+                        filtered_by_acl = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if let (Some(source_ref), Some(_)) = (outgoing_source, policy) {
+        if let Some(sid) = super::read::resolve_symbol_alias(graph, source_ref) {
+            if let Some(src) = graph.get_node(&sid) {
+                for e in &src.edges {
+                    if let Some(n) = graph.get_node(&e.to) {
+                        if classify_node_read_access(n, policy) == NodeReadAccess::Denied {
+                            filtered_by_acl = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut total_matching = 0usize;
+    let mut results = Vec::new();
+
+    for node in candidate_nodes {
+        let access = classify_node_read_access(node, policy);
+        if access == NodeReadAccess::Denied {
+            if policy.is_some() {
+                filtered_by_acl = true;
+            }
+            continue;
+        }
+        if let Some(m) = module_filter {
+            if !matches_module_filter(m, &node.module) {
+                continue;
+            }
+        }
+        let file = effective_file_path(node);
+        if let Some(f) = file_filter {
+            if !matches_file_filter(f, file.as_deref()) {
+                continue;
+            }
+        }
+        if let Some(k) = kind_filter {
+            if !matches_kind_filter(k, node) {
+                continue;
+            }
+        }
+
+        let symbol = format!("{}::{}", node.module, node.name);
+        let mut matched_in = Vec::new();
+        let mut matched_lines = Vec::new();
+        let mut context_lines = Vec::new();
+
+        if let Some(ref re) = matcher {
+            if re.is_match(&node.name) || re.is_match(&symbol) {
+                matched_in.push("symbol");
+            }
+            if re.is_match(&node.contract.signature) {
+                matched_in.push("signature");
+            }
+            let rendered = render_safe_node_code(node, graph)?;
+            let (line_nums, ctx) = collect_code_context_lines(&rendered, re);
+            if !line_nums.is_empty() {
+                matched_in.push("code");
+                matched_lines = line_nums;
+                context_lines = ctx;
+            }
+            if matched_in.is_empty() {
+                continue;
+            }
+        }
+
+        total_matching += 1;
+        if results.len() >= limit {
+            continue;
+        }
+
+        let mut item = json!({
+            "nodeId": node.id,
+            "symbol": symbol,
+            "module": node.module,
+            "name": node.name,
+            "file": file,
+            "kind": node.kind,
+            "language": node.language,
+            "signature": node.contract.signature,
+        });
+
+        if !matched_in.is_empty() {
+            item["matchedIn"] = json!(matched_in);
+            item["matchedLines"] = json!(matched_lines);
+            item["contextLines"] = json!(context_lines);
+        }
+
+        let mut edge_kinds = BTreeSet::new();
+        let mut via_resource: Option<String> = None;
+        let relation = match (
+            incoming_map.as_ref().and_then(|m| m.get(&node.id)),
+            outgoing_map.as_ref().and_then(|m| m.get(&node.id)),
+        ) {
+            (Some(c), Some(d)) => {
+                edge_kinds.extend(c.edge_kinds.iter().cloned());
+                edge_kinds.extend(d.edge_kinds.iter().cloned());
+                via_resource = c.via_resource.clone().or_else(|| d.via_resource.clone());
+                Some("caller_and_callee")
+            }
+            (Some(c), None) => {
+                edge_kinds.extend(c.edge_kinds.iter().cloned());
+                via_resource.clone_from(&c.via_resource);
+                Some("caller")
+            }
+            (None, Some(d)) => {
+                edge_kinds.extend(d.edge_kinds.iter().cloned());
+                via_resource.clone_from(&d.via_resource);
+                Some("callee")
+            }
+            (None, None) => None,
+        };
+        if let Some(rel) = relation {
+            item["relation"] = json!(rel);
+            item["edgeKinds"] = json!(edge_kinds.into_iter().collect::<Vec<_>>());
+            if let Some(res_id) = via_resource {
+                item["viaResource"] = json!(res_id);
+            }
+        }
+
+        if access == NodeReadAccess::ContractStub {
+            item["redacted"] = json!(true);
+            item["confidentialityMode"] = json!(node.confidentiality_mode().as_str());
+        } else if access == NodeReadAccess::RedactedSecret {
+            item["redacted"] = json!(true);
+        }
+
+        results.push(item);
+    }
+
+    let truncated = total_matching > results.len();
+    let mut out = json!({
+        "ok": true,
+        "frontier": frontier,
+        "count": results.len(),
+        "totalMatching": total_matching,
+        "truncated": truncated,
+        "filtered": filtered_by_acl,
+        "matches": results,
+    });
+    if let Some(meta) = incoming_meta {
+        out["callersOf"] = meta;
+    }
+    if let Some(meta) = outgoing_meta {
+        out["calleesOf"] = meta;
+    }
+    Ok(out)
+}

@@ -93,12 +93,13 @@ pub(super) fn get(params: &Value) -> Result<Value, (i32, String)> {
             let goal_id = optional_string_arg(args, "goalId")?;
             let module = optional_string_arg(args, "module")?;
             let mut text = String::from(
-                "Use Ket's verified semantic workflow: explore -> read -> check -> land -> resolve.\n\
-                 1. Explore: Call `ket_explore` (or read `ket://frontier` and `ket://status`) to inspect nodes, active Frontier, and superpositions.\n\
-                 2. Read: Always call `ket_read` with `symbol` (`module::name`) or `nodeId` before editing a node so Ket tracks your causal read dependency.\n\
-                 3. Check: Call `ket_check` with the complete updated declaration in `code` and target `symbol`/`nodeId` (or `module` and `language` for a new node) to dry-run typechecking, witnesses, and capability policy.\n\
-                 4. Land: Call `ket_land` with `code`, target `symbol`/`nodeId` (or `module`), a concise `intent`, and optional `goalId`. Keep patches small and symbol-scoped. Through `ket agent-proxy`, signing is handled automatically.\n\
-                 5. Resolve & Monitor: If `ket_land` returns `status: \"superposition\"`, resolve it with `ket_resolve` (see prompt `ket-resolve-superposition`). Subscribe to `ket://status` or `ket://frontier` to monitor tentative behavioral verification (`settled` vs `excised`).",
+                "Use Ket's verified semantic workflow: explore -> search -> read -> check -> land -> resolve.\n\
+                 1. Explore: Call `ket_explore` (use `summaryOnly: true` on large repos, or filter by `module`, `file`, `kind`, `query`, `limit`/`cursor`) or read `ket://frontier` and `ket://status` to inspect nodes, active Frontier, and superpositions.\n\
+                 2. Search: Call `ket_search` for substring/regex search across rendered code (`query`, `regex`) or graph reference traversal (`callersOf`, `calleesOf`).\n\
+                 3. Read: Always call `ket_read` with `symbol` (`module::name`) or `nodeId` (with neighborhood context) or `file`/`module` (for a line-numbered projected view) before editing so Ket tracks your causal read dependency.\n\
+                 4. Check: Call `ket_check` with the complete updated declaration in `code` and target `symbol`/`nodeId` (or `module` and `language` for a new node) to dry-run typechecking, witnesses, and capability policy.\n\
+                 5. Land: Call `ket_land` with `code`, target `symbol`/`nodeId` (or `module`), a concise `intent`, and optional `goalId`. Keep patches small and symbol-scoped. Through `ket agent-proxy`, signing is handled automatically.\n\
+                 6. Resolve & Monitor: If `ket_land` returns `status: \"superposition\"`, resolve it with `ket_resolve` (see prompt `ket-resolve-superposition`). Subscribe to `ket://status` or `ket://frontier` to monitor tentative behavioral verification (`settled` vs `excised`).",
             );
             if let Some(module) = module {
                 let _ = write!(text, "\nFocus module: `{module}`.");

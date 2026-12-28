@@ -1,8 +1,8 @@
 use super::handle_json_rpc;
 use crate::workspace::{
-    check_tool_profile, filter_status_payload_for_policy, reject_read, render_safe_node_code,
-    unix_now_secs, KetWorkspaceServer, McpProfile, PreparedCheck, ReadAuthoritySnapshot,
-    ReadTracking,
+    build_explore_response, check_tool_profile, execute_search, filter_status_payload_for_policy,
+    reject_read, render_safe_node_code, unix_now_secs, KetWorkspaceServer, McpProfile,
+    PreparedCheck, ReadAuthoritySnapshot, ReadContextData, ReadTracking,
 };
 use ket_core::{CausalPatch, EdgeKind, GraphOp, SemanticGraph};
 use ket_crypto::{verify_landing_approval, verify_patch_signature};
@@ -25,6 +25,7 @@ pub(super) struct Snapshot {
     pub(super) tips: Vec<String>,
     pub(super) ui_state: Value,
     tracking: ReadTracking,
+    read_context: ReadContextData,
     authority: ReadAuthoritySnapshot,
     excised: BTreeSet<String>,
     finality: ket_core::FinalityController,
@@ -312,6 +313,7 @@ impl Snapshot {
         let frontier = ws.repo.frontier_id();
         let tips = ws.repo.tip_patch_ids_at(&frontier);
         let ui_state = build_ui_state(ws, &status, &envs, &frontier, &tips)?;
+        let read_context = ws.build_read_context_data()?;
         Ok(Self {
             status,
             envs,
@@ -320,6 +322,7 @@ impl Snapshot {
             tips,
             ui_state,
             tracking: ws.read_tracking.clone(),
+            read_context,
             authority: ReadAuthoritySnapshot::from_workspace(ws),
             excised: ws.excised_patch_ids.clone(),
             finality: ws.finality.clone(),
@@ -385,7 +388,7 @@ impl Snapshot {
 
     fn read(&self, name: &str, args: &Value) -> Result<Value, String> {
         match name {
-            "ket_status" | "ket_explore" => {
+            "ket_status" => {
                 if let Some(actor_id) = args["actorId"]
                     .as_str()
                     .map(str::trim)
@@ -403,12 +406,47 @@ impl Snapshot {
                     Ok(self.status.clone())
                 }
             }
+            "ket_explore" => {
+                let policy = if let Some(actor_id) = args["actorId"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    match self.authority.resolve_actor_policy(actor_id, &args["cert"]) {
+                        Ok((_, pol)) => Some(pol),
+                        Err((reason, cert_decision)) => {
+                            return Ok(reject_read(&reason, cert_decision));
+                        }
+                    }
+                } else {
+                    None
+                };
+                build_explore_response(&self.status, &self.graph, policy.as_ref(), args)
+            }
+            "ket_search" => {
+                let policy = if let Some(actor_id) = args["actorId"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    match self.authority.resolve_actor_policy(actor_id, &args["cert"]) {
+                        Ok((_, pol)) => Some(pol),
+                        Err((reason, cert_decision)) => {
+                            return Ok(reject_read(&reason, cert_decision));
+                        }
+                    }
+                } else {
+                    None
+                };
+                execute_search(&self.graph, &self.frontier, policy.as_ref(), args)
+            }
             "ket_envs" => Ok(self.envs.clone()),
             "ket_read" => self.tracking.read_authenticated(
                 &self.graph,
                 &self.frontier,
                 args,
                 unix_now_secs(),
+                &self.read_context,
                 |actor, cert| self.authority.resolve_actor_policy(actor, cert),
             ),
             _ => Err(format!("Not a snapshot tool: {name}")),
@@ -715,7 +753,10 @@ impl Dispatcher {
         }
         let name = req["params"]["name"].as_str().unwrap_or_default();
         if req["method"] != "tools/call"
-            || matches!(name, "ket_read" | "ket_status" | "ket_explore" | "ket_envs")
+            || matches!(
+                name,
+                "ket_read" | "ket_status" | "ket_explore" | "ket_search" | "ket_envs"
+            )
         {
             let view = self.snapshot();
             let profile = self.profile;
