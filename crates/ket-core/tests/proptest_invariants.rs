@@ -42,6 +42,7 @@ fn make_fn(id: &str, module: &str, name: &str, body: &str) -> SemanticNode {
 
 fn make_patch(id: &str, author: &str, base_frontier: &str, mutates: Vec<GraphOp>) -> CausalPatch {
     CausalPatch {
+        metadata: std::collections::BTreeMap::new(),
         id: id.to_string(),
         author: author.to_string(),
         intent: id.to_string(),

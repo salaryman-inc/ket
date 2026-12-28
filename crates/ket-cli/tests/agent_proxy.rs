@@ -1470,8 +1470,18 @@ fn agent_proxy_and_stdio_expose_clean_schemas_descriptions_and_prompts() {
     assert!(proxy_land["inputSchema"].get("required").is_none());
     let proxy_land_props = proxy_land["inputSchema"]["properties"].as_object().unwrap();
     for expected in [
-        "code", "edits", "patch", "changes", "symbol", "nodeId", "file", "module", "intent",
+        "code",
+        "edits",
+        "patch",
+        "changes",
+        "symbol",
+        "nodeId",
+        "file",
+        "module",
+        "intent",
         "goalId",
+        "sessionId",
+        "metadata",
     ] {
         assert!(proxy_land_props.contains_key(expected));
     }
@@ -1488,7 +1498,18 @@ fn agent_proxy_and_stdio_expose_clean_schemas_descriptions_and_prompts() {
     let proxy_resolve_props = proxy_resolve["inputSchema"]["properties"]
         .as_object()
         .unwrap();
-    for expected in ["code", "take", "baseVariant", "edits", "symbol", "nodeId", "rationale"] {
+    for expected in [
+        "code",
+        "take",
+        "baseVariant",
+        "edits",
+        "symbol",
+        "nodeId",
+        "rationale",
+        "goalId",
+        "sessionId",
+        "metadata",
+    ] {
         assert!(proxy_resolve_props.contains_key(expected));
     }
     assert!(proxy_resolve["description"]
@@ -3273,6 +3294,7 @@ fn agent_signer_verifies_take_and_base_variant_resolve_and_rejects_tampered_daem
             "arguments": {
                 "symbol": "billing::pay",
                 "take": 2,
+                "goalId":"billing","sessionId":"agent","metadata":{"task":"42"},
                 "rationale": "Take variant 2 via zero-trust proxy"
             }
         }

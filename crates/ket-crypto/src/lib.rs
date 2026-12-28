@@ -168,6 +168,7 @@ pub fn canonical_domain_payload<T: Serialize>(
 }
 
 pub fn patch_digest_sha512(patch: &CausalPatch) -> Result<String, String> {
+    ket_core::validate_metadata(&patch.metadata)?;
     let mut unsigned = patch.clone();
     unsigned.signature = None;
     unsigned.authorization = None;
@@ -409,6 +410,7 @@ pub fn verify_landing_approval(auth: &LandingAuthorization, cosigner_kp: &ActorK
 }
 
 pub fn canonical_patch_payload(patch: &CausalPatch) -> Result<Vec<u8>, String> {
+    ket_core::validate_metadata(&patch.metadata)?;
     let mut unsigned = patch.clone();
     unsigned.signature = None;
     if let Some(ref mut auth) = unsigned.authorization {
@@ -479,7 +481,8 @@ pub fn verify_patch_signature(patch: &CausalPatch, kp: &ActorKeyPair) -> bool {
     if kp.verify_bytes(&payload, sig) {
         return true;
     }
-    patch.authorization.is_some()
+    patch.metadata.is_empty()
+        && patch.authorization.is_some()
         && legacy_patch_payload_target_env(patch).is_ok_and(|legacy| kp.verify_bytes(&legacy, sig))
 }
 
@@ -2289,6 +2292,7 @@ impl PatchLogStore {
     }
 
     pub fn compute_entry_hash(prev_hash: &str, patch: &CausalPatch) -> Result<String, String> {
+        ket_core::validate_metadata(&patch.metadata)?;
         let patch_bytes = serde_json::to_vec(patch)
             .map_err(|e| format!("Canonical log entry serialization failed: {e}"))?;
         let mut h = Sha512::new();
@@ -2322,7 +2326,8 @@ impl PatchLogStore {
         if Self::compute_entry_hash(prev_hash, patch)? == expected_entry_hash {
             return Ok(true);
         }
-        if patch.authorization.is_some()
+        if patch.metadata.is_empty()
+            && patch.authorization.is_some()
             && Self::compute_legacy_entry_hash_target_env(prev_hash, patch)? == expected_entry_hash
         {
             return Ok(true);
@@ -2750,6 +2755,7 @@ mod tests {
 
     fn sample_patch(id: &str, actor: &str, target: &str) -> CausalPatch {
         CausalPatch {
+            metadata: std::collections::BTreeMap::new(),
             id: id.to_string(),
             author: actor.to_string(),
             intent: id.to_string(),
@@ -2777,6 +2783,51 @@ mod tests {
             co_signed: false,
             authorization: None,
         }
+    }
+
+    #[test]
+    fn signed_metadata_is_bounded_and_legacy_bytes_are_stable() {
+        let key = ActorKeyPair::generate("alice").unwrap();
+        let mut patch = sample_patch("p1", "alice", "tax");
+        let old = serde_json::to_vec(&LegacyCausalPatchRef::from_patch(&patch, false)).unwrap();
+        assert_eq!(serde_json::to_vec(&patch).unwrap(), old);
+        assert_eq!(serde_json::from_slice::<CausalPatch>(&old).unwrap(), patch);
+        let digest = patch_digest_sha512(&patch).unwrap();
+        sign_patch(&mut patch, &key).unwrap();
+        patch.metadata.insert("run".into(), "計".repeat(256));
+        assert!(!verify_patch_signature(&patch, &key.public_only()));
+        assert_ne!(patch_digest_sha512(&patch).unwrap(), digest);
+        sign_patch(&mut patch, &key).unwrap();
+        assert!(verify_patch_signature(&patch, &key.public_only()));
+        patch.metadata.insert("run".into(), "different".into());
+        assert!(!verify_patch_signature(&patch, &key.public_only()));
+        patch.metadata.clear();
+        assert!(!verify_patch_signature(&patch, &key.public_only()));
+
+        for (k, v) in [
+            (String::new(), "ok".into()),
+            ("a".repeat(65), "ok".into()),
+            ("非".into(), "ok".into()),
+            ("bad key".into(), "ok".into()),
+            ("a".into(), "bad\nvalue".into()),
+            ("a".into(), "x".repeat(257)),
+        ] {
+            patch.metadata = BTreeMap::from([(k, v)]);
+            assert!(sign_patch(&mut patch, &key).is_err());
+            assert!(patch_digest_sha512(&patch).is_err());
+            assert!(
+                serde_json::from_value::<CausalPatch>(serde_json::to_value(&patch).unwrap())
+                    .is_err()
+            );
+        }
+        patch.metadata = (0..16).map(|i| (format!("{i:064}"), "x".into())).collect();
+        sign_patch(&mut patch, &key).unwrap();
+        patch.metadata.insert("17".into(), "extra".into());
+        assert!(sign_patch(&mut patch, &key).is_err());
+        assert!(serde_json::from_str::<ket_core::PatchCorrelation>(
+            r#"{"metadata":{"k":"a","k":"b"}}"#
+        )
+        .is_err());
     }
 
     #[test]
@@ -3945,6 +3996,7 @@ mod tests {
             ..CapabilityPolicy::default()
         };
         let mut edit_spec = CausalPatch {
+            metadata: std::collections::BTreeMap::new(),
             id: "p_spec".to_string(),
             author: "coder".to_string(),
             intent: "weaken model".to_string(),

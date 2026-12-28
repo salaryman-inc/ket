@@ -91,10 +91,10 @@ fn rewrite_proxy_tool(tool: &mut Value) {
             tool["description"] = json!("Run on-demand typechecking and tests on the live Frontier (with {} or optional symbol/nodeId/file/module/witnessId/witnessIds/testsOnly/typecheckOnly filters) or dry-run check a proposed edit/changes batch with compiler-style diagnostics without mutating the workspace.");
         }
         Some("ket_land" | "ket_edit") => {
-            tool["description"] = json!("Land a verified semantic edit using code, surgical edits, or unified patch (targeting symbol, nodeId, file, or module) or an atomic multi-symbol/multi-file changes batch (with optional intent and goalId); signing is handled automatically.");
+            tool["description"] = json!("Land a verified semantic edit using code, surgical edits, or unified patch (targeting symbol, nodeId, file, or module) or an atomic multi-symbol/multi-file changes batch (with optional intent, goalId, sessionId and metadata); signing is handled automatically.");
         }
         Some("ket_resolve" | "ket_resolve_superposition") => {
-            tool["description"] = json!("Resolve an active A ⊕ B superposition by accepting a variant (take: 1 | 2), surgically editing a variant (baseVariant + edits), or supplying unified code with a nodeId or symbol (with optional rationale); signing is handled automatically.");
+            tool["description"] = json!("Resolve an active A ⊕ B superposition by accepting a variant (take: 1 | 2), surgically editing a variant (baseVariant + edits), or supplying unified code with a nodeId or symbol (with optional rationale, goalId, sessionId and metadata); signing is handled automatically.");
         }
         _ => {}
     }
@@ -621,6 +621,7 @@ impl AgentSigner {
         resolve: bool,
     ) -> Result<BindingContextCache, String> {
         let actor = args["actorId"].as_str().ok_or("Missing actor")?;
+        let correlation = ket_core::PatchCorrelation::from_args(args)?;
         let principal = Principal {
             actor_id: actor.to_owned(),
             actor_type: if resolve {
@@ -629,7 +630,7 @@ impl AgentSigner {
                 ActorType::Agent
             },
             delegated_by: "ket-operator".into(),
-            session_id: None,
+            session_id: correlation.session_id,
         };
         let intent = if resolve {
             args["rationale"]
@@ -650,6 +651,7 @@ impl AgentSigner {
         .filter(|n| *n > 0)
         .ok_or("Unexpected patch ID")?;
         let mut expected = CausalPatch {
+            metadata: correlation.metadata,
             id: if resolve {
                 format!("p_synth_{sequence}")
             } else {
@@ -657,7 +659,7 @@ impl AgentSigner {
             },
             author: actor.to_owned(),
             intent: intent.to_owned(),
-            goal_id: None,
+            goal_id: correlation.goal_id,
             base_frontier: prepared["baseFrontier"]
                 .as_str()
                 .ok_or("Missing base Frontier")?
@@ -925,7 +927,6 @@ impl AgentSigner {
             }
             let compiled = compile_change_specs(&registry, &working.graph, &specs, None)?;
             expected.assumes = compiled.assumes;
-            expected.goal_id = args["goalId"].as_str().map(String::from);
             expected.parents = serde_json::from_value(
                 args.get("parents")
                     .unwrap_or_else(|| &prepared["tips"])

@@ -1444,6 +1444,7 @@ fn enforces_cosign_envelope_log_reload_signatures_trust_anchor_seals_and_lens_ef
 
     let forged_cosign_patch = {
         let mut p = ket_core::CausalPatch {
+            metadata: std::collections::BTreeMap::new(),
             id: "p_forged_cosign".to_string(),
             author: "narrow-lens".to_string(),
             intent: "forged cosign without envelope".to_string(),
@@ -1528,6 +1529,7 @@ fn enforces_cosign_envelope_log_reload_signatures_trust_anchor_seals_and_lens_ef
     let ws_id = shared.lock().unwrap().workspace_id();
 
     let mut stripped_net_patch = ket_core::CausalPatch {
+        metadata: std::collections::BTreeMap::new(),
         id: "p_1_narrow-lens".to_string(),
         author: "narrow-lens".to_string(),
         intent: "sneaky fetch with stripped edges".to_string(),

@@ -1548,11 +1548,24 @@ mod tests {
         let request = sign_edit(
             &mut ws,
             &human_kp,
-            json!({"actorId": "alice-human", "module": "m", "symbol": "pay", "code": signed_code}),
+            json!({"actorId": "alice-human", "module": "m", "symbol": "pay", "code": signed_code, "goalId":"pay", "sessionId":"s1", "metadata":{"ticket":"A-1"}}),
         );
+        let mut malformed = request.clone();
+        malformed["metadata"] = json!({"bad":42});
+        assert!(ws.call_tool("ket_land", &malformed).is_err());
+        let mut tampered = request.clone();
+        tampered["metadata"]["ticket"] = json!("forged");
+        assert_eq!(ws.call_tool("ket_land", &tampered).unwrap()["ok"], false);
         let signed_ok = ws.call_tool("ket_land", &request).unwrap();
         assert_eq!(signed_ok["ok"], true);
         assert_eq!(signed_ok["status"], "collapsed");
+        let story = ws.call_tool("ket_story", &json!({"goalId":"pay"})).unwrap();
+        assert_eq!(story["entries"][0]["sessionId"], "s1");
+        assert_eq!(story["entries"][0]["metadata"]["ticket"], "A-1");
+        let other = ws
+            .call_tool("ket_story", &json!({"goalId":"pay", "sessionId":"s2"}))
+            .unwrap();
+        assert_eq!(other["entries"], json!([]));
 
         let bot1 = ActorKeyPair::generate("bot-1").unwrap();
         ws.register_public_key_agent("bot-1", &bot1.public_key_b64, CapabilityPolicy::default());
@@ -1966,6 +1979,7 @@ mod tests {
         commit_signed_patch(
             &mut ws,
             ket_core::CausalPatch {
+                metadata: std::collections::BTreeMap::new(),
                 id: "p_evil_type".to_string(),
                 author: "compromised".to_string(),
                 intent: "add evil type".to_string(),
@@ -2040,6 +2054,7 @@ mod tests {
         commit_signed_patch(
             &mut ws,
             ket_core::CausalPatch {
+                metadata: std::collections::BTreeMap::new(),
                 id: "p_bob_span_only".to_string(),
                 author: "bob".to_string(),
                 intent: "type-only span reference without Calls edge".to_string(),
@@ -2098,6 +2113,7 @@ mod tests {
         commit_signed_patch(
             &mut ws,
             ket_core::CausalPatch {
+                metadata: std::collections::BTreeMap::new(),
                 id: "p_carol_tpl_only".to_string(),
                 author: "carol".to_string(),
                 intent: "legacy template ref without edges".to_string(),
@@ -2131,6 +2147,7 @@ mod tests {
         commit_signed_patch(
             &mut ws,
             ket_core::CausalPatch {
+                metadata: std::collections::BTreeMap::new(),
                 id: "p_dave_mod_query".to_string(),
                 author: "dave".to_string(),
                 intent: "module query assumption on m".to_string(),
@@ -2262,6 +2279,7 @@ mod tests {
         );
 
         let mut remove_patch = ket_core::CausalPatch {
+            metadata: std::collections::BTreeMap::new(),
             id: "p_del_vault_secret".to_string(),
             author: "compromised".to_string(),
             intent: "delete genesis node in vault".to_string(),
@@ -2312,6 +2330,7 @@ mod tests {
         ));
 
         let mut bob_patch = ket_core::CausalPatch {
+            metadata: std::collections::BTreeMap::new(),
             id: "p_bob_assumes_empty_vault".to_string(),
             author: "bob".to_string(),
             intent: "assumes vault module is empty".to_string(),
@@ -3093,6 +3112,7 @@ mod tests {
                     }
                 };
                 let mut p = ket_core::CausalPatch {
+                    metadata: std::collections::BTreeMap::new(),
                     id: format!("p{i}"),
                     author: "bench".into(),
                     principal: None,
@@ -3539,6 +3559,7 @@ mod tests {
         assert_eq!(ws.tracks.tracks["prod"].frontier_index, 1);
 
         let mut p_drop = ket_core::CausalPatch {
+            metadata: std::collections::BTreeMap::new(),
             id: "p_drop".into(),
             author: "coder-bot".into(),
             intent: "drop witness".into(),

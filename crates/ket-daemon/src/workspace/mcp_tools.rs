@@ -222,6 +222,16 @@ fn check_schema() -> Value {
     })
 }
 
+fn metadata_schema() -> Value {
+    json!({
+        "type":"object",
+        "maxProperties":16,
+        "propertyNames":{"pattern":"^[!-~]{1,64}$"},
+        "additionalProperties":{"type":"string","maxLength":256},
+        "description":"Public signed correlation tags. Do not include secrets."
+    })
+}
+
 fn edit_schema() -> Value {
     json!({
         "type": "object",
@@ -245,6 +255,8 @@ fn edit_schema() -> Value {
             "module": { "type": "string", "description": "Target module name (required when adding a new node without nodeId, symbol, or file)" },
             "language": { "type": "string", "description": "Language identifier for new nodes (defaults to ts)" },
             "intent": { "type": "string", "description": "Concise description of why this edit is being made" },
+            "sessionId": {"type":"string","description":"Opaque principal session identifier"},
+            "metadata": metadata_schema(),
             "goalId": { "type": "string", "description": "Optional goal identifier for grouping related edits in ket_story" },
             "baseFrontier": { "type": "string", "description": "Optional base Frontier ID (defaults to tracked read frontier or active Frontier)" },
             "parents": {
@@ -312,6 +324,9 @@ fn resolve_schema() -> Value {
             },
             "nodeId": { "type": "string", "description": "Target superposed semantic node ID (provide nodeId or symbol)" },
             "symbol": { "type": "string", "description": "Target superposed symbol (name or module::name) (provide nodeId or symbol)" },
+            "sessionId": {"type":"string","description":"Opaque principal session identifier"},
+            "metadata": metadata_schema(),
+            "goalId": {"type":"string","description":"Goal identifier for ket_story"},
             "rationale": { "type": "string", "description": "Explanation of how the unified code reconciles both variants" },
             "parents": {
                 "type": "array",
@@ -498,6 +513,8 @@ pub(super) fn tool_definitions(profile: McpProfile) -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "goalId": { "type": "string", "description": "Goal identifier to query narrative entries for" },
+                    "sessionId": {"type":"string","description":"Match this principal session"},
+                    "metadata": metadata_schema(),
                     "actorId": { "type": "string", "description": "Optional actor ID for capability-filtered entries" },
                     "cert": cert_prop("Optional short-lived ML-DSA-87 actor certificate")
                 },

@@ -37,6 +37,14 @@ pub struct NodeChangeProvenance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "ket_core::deserialize_metadata"
+    )]
+    pub metadata: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frontier: Option<FrontierId>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub op_kinds: Vec<String>,
@@ -92,6 +100,8 @@ pub fn compute_node_provenance(
                     author: patch.author.clone(),
                     intent: patch.intent.clone(),
                     goal_id: patch.goal_id.clone(),
+                    session_id: patch.session_id().map(str::to_owned),
+                    metadata: patch.metadata.clone(),
                     frontier: frontier.clone(),
                     op_kinds,
                 },
@@ -307,6 +317,8 @@ impl LensCheckEditRequest {
             source_dir: None,
             actor_id: None,
             goal_id: None,
+            session_id: None,
+            metadata: std::collections::BTreeMap::new(),
             key_file: None,
             cert_file: None,
         }

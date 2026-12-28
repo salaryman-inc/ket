@@ -449,6 +449,12 @@ fn resolve_agent_conflict_across_processes_with_enrolled_human() {
         &[
             "resolve",
             "b::tax",
+            "--goal",
+            "billing",
+            "--session",
+            "decision",
+            "--meta",
+            "issue=42",
             "--file",
             answer.path().to_str().unwrap(),
         ],
@@ -460,6 +466,9 @@ fn resolve_agent_conflict_across_processes_with_enrolled_human() {
         .contains("return 13"));
     let resolution = &ws.log.entries.last().unwrap().patch;
     assert_eq!(resolution.author, "alice");
+    assert_eq!(resolution.goal_id.as_deref(), Some("billing"));
+    assert_eq!(resolution.session_id(), Some("decision"));
+    assert_eq!(resolution.metadata["issue"], "42");
     assert!(matches!(
         resolution.mutates[0],
         ket_core::GraphOp::ResolveSuperposition { .. }
@@ -1704,13 +1713,21 @@ fn range_diff_exact_refs_and_reverse_history() {
     let tmp = workspace();
     let root = tmp.path();
     fs::write(root.join("b.py"), "def tax():\n    return 7\n").unwrap();
-    ket(root, &["land"]);
+    ket(root, &["land", "--session", "run-17", "--meta", "ticket=SHOP-42"]);
     ket(root, &["proposal", "create", "checkout", "p_1_alice"]);
     let diff = |range: &str| -> serde_json::Value {
         serde_json::from_str(&ket(root, &["diff", range, "--json"])).unwrap()
     };
     let forward = diff("F0..F1");
     assert_eq!(forward["patchIds"], json!(["p_1_alice"]));
+    for args in [&["log", "--json"][..], &["show", "F1", "--json"][..]] {
+        let history: serde_json::Value = serde_json::from_str(&ket(root, args)).unwrap();
+        let entry = &history["entries"][0];
+        assert_eq!(entry["patchId"], forward["patchIds"][0]);
+        assert_eq!(entry["sessionId"], "run-17");
+        assert_eq!(entry["metadata"]["ticket"], "SHOP-42");
+        assert_eq!(entry["signatureVerified"], true);
+    }
     assert_eq!(forward["changes"], diff("prod..dev")["changes"]);
     assert_eq!(
         forward["changes"],

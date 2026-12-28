@@ -2793,6 +2793,7 @@ fn build_reconciled_patch(
     };
 
     let mut patch = CausalPatch {
+        metadata: orig.metadata.clone(),
         id: new_id,
         author: signer.actor_id.clone(),
         intent,

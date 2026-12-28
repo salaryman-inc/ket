@@ -147,6 +147,7 @@ impl KetWorkspaceServer {
         &self,
         outcome: &super::LensPatchOutcome,
         actor: &str,
+        correlation: &ket_core::PatchCorrelation,
     ) -> Option<(serde_json::Value, String)> {
         let super::LensPatchOutcome::Superposition {
             patch_id,
@@ -176,6 +177,9 @@ impl KetWorkspaceServer {
         Some((
             serde_json::json!({
                 "nodeId":sup.node_id,"actorId":actor,"prepareOnly":true,
+                "goalId":correlation.goal_id,
+                "sessionId":correlation.session_id,
+                "metadata":correlation.metadata,
                 "rationale":"Merge independent text edits (ket-lines-v1)",
                 "textMerge":{"strategy":text_merge::STRATEGY,"choices":[],"parents":sup.variants.iter().map(|v|&v.patch_id).collect::<Vec<_>>()}
             }),
@@ -227,7 +231,8 @@ impl KetWorkspaceServer {
         else {
             return Ok(None);
         };
-        if patch.author != signer.actor_id
+        if patch.correlation() != ket_core::PatchCorrelation::from_args(&request)?
+            || patch.author != signer.actor_id
             || patch.base_frontier != frontier
             || *unified_contract != contract
             || unified_symbol_spans.as_ref().is_some_and(|s| !s.is_empty())

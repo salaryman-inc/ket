@@ -125,6 +125,8 @@ pub(crate) fn render_superposition(
             let mut item = json!({
                 "variant": idx + 1,
                 "goalId": v.goal_id,
+                "sessionId": v.session_id,
+                "metadata": v.metadata,
                 "witnessIds": v.witnesses.iter().map(|w| &w.id).collect::<Vec<_>>(),
                 "patchId": v.patch_id,
                 "author": v.author,
@@ -422,7 +424,7 @@ impl KetWorkspaceServer {
                     .collect();
                 item["story"] = json!(story);
                 if story.is_empty() && variant.goal_id.is_some() {
-                    item["story"] = json!([{"patchId": variant.patch_id, "goalId": variant.goal_id, "actorId": variant.author, "summary": variant.intent}]);
+                    item["story"] = json!([{"patchId": variant.patch_id, "goalId": variant.goal_id, "sessionId": variant.session_id, "metadata": variant.metadata, "actorId": variant.author, "summary": variant.intent}]);
                 }
             }
         }

@@ -493,6 +493,8 @@ pub fn apply_patch_set(base: &SemanticGraph, patches: &[CausalPatch]) -> ApplyPa
                 } => {
                     variants.push(SuperpositionVariant {
                         goal_id: p.goal_id.clone(),
+                        session_id: p.session_id().map(str::to_owned),
+                        metadata: p.metadata.clone(),
                         patch_id: p.id.clone(),
                         author: p.author.clone(),
                         intent: p.intent.clone(),
@@ -515,6 +517,8 @@ pub fn apply_patch_set(base: &SemanticGraph, patches: &[CausalPatch]) -> ApplyPa
                 } => {
                     variants.push(SuperpositionVariant {
                         goal_id: p.goal_id.clone(),
+                        session_id: p.session_id().map(str::to_owned),
+                        metadata: p.metadata.clone(),
                         patch_id: p.id.clone(),
                         author: p.author.clone(),
                         intent: p.intent.clone(),
@@ -537,6 +541,8 @@ pub fn apply_patch_set(base: &SemanticGraph, patches: &[CausalPatch]) -> ApplyPa
                 } => {
                     variants.push(SuperpositionVariant {
                         goal_id: p.goal_id.clone(),
+                        session_id: p.session_id().map(str::to_owned),
+                        metadata: p.metadata.clone(),
                         patch_id: p.id.clone(),
                         author: p.author.clone(),
                         intent: p.intent.clone(),

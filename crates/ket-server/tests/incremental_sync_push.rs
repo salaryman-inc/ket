@@ -196,6 +196,7 @@ fn make_signed_entry(
     parents: Vec<String>,
 ) -> LogEntry {
     let mut patch = CausalPatch {
+        metadata: std::collections::BTreeMap::new(),
         id: patch_id.to_string(),
         author: signer.actor_id.clone(),
         intent: format!("Update {node_id} to {val}"),
@@ -422,7 +423,8 @@ fn differential_parity_between_incremental_and_full_replay_across_valid_and_adve
         .unwrap();
     assert_eq!(r_inc, r_full);
 
-    let e1 = make_signed_entry(
+    let mut events = mgr_inc.subscribe_repo_events("acme", "diff");
+    let mut e1 = make_signed_entry(
         1,
         &e0.entry_hash,
         &bob,
@@ -431,10 +433,41 @@ fn differential_parity_between_incremental_and_full_replay_across_valid_and_adve
         20,
         vec!["p_1_alice".to_string()],
     );
+    e1.patch.goal_id = Some("tax".into());
+    e1.patch.principal.as_mut().unwrap().session_id = Some("bob-session".into());
+    e1.patch.metadata.insert("task".into(), "B-123".into());
+    sign_patch(&mut e1.patch, &bob).unwrap();
+    e1.entry_hash = PatchLogStore::compute_entry_hash(&e1.prev_hash, &e1.patch).unwrap();
     audit_hashes.push(put_both(&e1));
     frontier_tips.insert("F2".to_string(), vec!["p_2_bob".to_string()]);
     apply_entry_to_graph(&mut graph, &e1);
     let cp2 = cp_both(2, 2, &graph);
+    let mut oversized = e1.clone();
+    oversized
+        .patch
+        .metadata
+        .insert("run".into(), "x".repeat(257));
+    let bad = build_push_request(
+        &alice,
+        g_inc.clone(),
+        cp2.clone(),
+        vec![audit_hashes[0].clone(), put_both(&oversized)],
+        frontier_tips.clone(),
+        pub_keys.clone(),
+    );
+    for (manager, caller, mode) in [
+        (&mgr_inc, &caller_inc, SyncVerificationMode::Auto),
+        (
+            &mgr_full,
+            &caller_full,
+            SyncVerificationMode::ForceFullReplay,
+        ),
+    ] {
+        let error = manager
+            .commit_sync_push_with_mode(caller, bad.clone(), mode)
+            .unwrap_err();
+        assert!(error.to_string().contains("metadata"), "{error}");
+    }
     let req2 = build_push_request(
         &alice,
         g_inc.clone(),
@@ -451,6 +484,10 @@ fn differential_parity_between_incremental_and_full_replay_across_valid_and_adve
         .unwrap();
     assert_eq!(r_inc, r_full);
     assert_eq!(mgr_inc.incremental_push_count(), 1);
+    let event = events.try_recv().unwrap().event;
+    assert_eq!(event.goal_id.as_deref(), Some("tax"));
+    assert_eq!(event.session_id.as_deref(), Some("bob-session"));
+    assert_eq!(event.metadata["task"], "B-123");
 
     let bad_prev = make_signed_entry(
         2,

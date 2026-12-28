@@ -531,6 +531,7 @@ mod tests {
         let mut log = PatchLogStore::from_entries(dir.join("log.jsonl"), vec![]);
         for i in 1..=entry_count {
             let mut p = CausalPatch {
+                metadata: std::collections::BTreeMap::new(),
                 id: format!("p_{i}"),
                 author: "alice".to_string(),
                 intent: format!("edit {i}"),
@@ -615,6 +616,7 @@ mod tests {
         let prev_metrics_sha = hex::encode(Sha512::digest(initial_metric.as_bytes()));
 
         let mut next_patch = CausalPatch {
+            metadata: std::collections::BTreeMap::new(),
             id: "p_13".to_string(),
             author: "alice".to_string(),
             intent: "edit 13".to_string(),

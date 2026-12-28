@@ -34,6 +34,8 @@ pub(super) fn resolve_diff_format(explicit: Option<DiffFormat>) -> DiffFormat {
 
 #[derive(clap::Args)]
 pub(crate) struct Args {
+    #[command(flatten)]
+    correlation: crate::CorrelationArgs,
     /// Node ID, symbol, `module::symbol` or competing patch ID
     target: String,
     /// File containing one unified definition
@@ -165,7 +167,7 @@ pub(super) fn superposition_json(
             "nodeId":s.node_id,"filePath":s.base.file_path,"name":s.base.name,
             "language":s.base.language,"resolution":s.resolution,
             "variants":s.variants.iter().enumerate().map(|(i,v)|json!({
-                "index":i+1,"patchId":v.patch_id,"author":v.author,"intent":v.intent
+                "index":i+1,"patchId":v.patch_id,"goalId":v.goal_id,"sessionId":v.session_id,"metadata":v.metadata,"author":v.author,"intent":v.intent
             })).collect::<Vec<_>>()
         });
         match ws.text_merge(s) {
@@ -199,6 +201,9 @@ pub(super) fn superposition_json(
             json!({
                 "index": i + 1,
                 "patchId": v.patch_id,
+                "goalId": v.goal_id,
+                "sessionId": v.session_id,
+                "metadata": v.metadata,
                 "author": v.author,
                 "intent": v.intent,
                 "baseFrontier": v.base_frontier,
@@ -693,13 +698,16 @@ pub(super) fn run(
     let node_id = sup_cloned.node_id;
     *ws = latest;
     let daemon = DaemonClient::discover(&ws.store_root)?;
-    let mut request = json!({
-        "nodeId": node_id,
-        "actorId": key.actor_id,
-        "code": code,
-        "rationale": args.message,
-        "prepareOnly": true,
-    });
+    let mut correlation = args.correlation.parse()?;
+    if let Some(lens) = lens_hint {
+        correlation = lens.manifest.patch_correlation(correlation)?;
+    }
+    let mut request = serde_json::to_value(&correlation).map_err(|e| e.to_string())?;
+    request["nodeId"] = json!(node_id);
+    request["actorId"] = json!(key.actor_id);
+    request["code"] = json!(code);
+    request["rationale"] = json!(args.message);
+    request["prepareOnly"] = json!(true);
     if args.merge {
         request.as_object_mut().unwrap().remove("code");
         request["textMerge"] = json!({
@@ -716,7 +724,8 @@ pub(super) fn run(
     };
     let mut patch: CausalPatch = serde_json::from_value(prepared["unsignedPatch"].clone())
         .map_err(|_| format!("Cannot prepare resolution: {prepared}"))?;
-    if patch.author != key.actor_id
+    if patch.correlation() != correlation
+        || patch.author != key.actor_id
         || patch.base_frontier != ws.repo.frontier_id()
         || patch.parents != expected
         || !matches!(patch.mutates.as_slice(),
@@ -775,6 +784,9 @@ pub(super) fn run(
             serde_json::to_string_pretty(&json!({
                 "ok": true,
                 "resolutionPatchId": patch.id,
+                "goalId": patch.goal_id,
+                "sessionId": patch.session_id(),
+                "metadata": patch.metadata,
                 "resolvedNodeId": node_id,
                 "frontier": new_frontier,
                 "remainingSuperpositions": result["remainingSuperpositions"],

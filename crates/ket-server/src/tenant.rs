@@ -290,7 +290,7 @@ impl RepoEventHub {
         &self,
         event_type: impl Into<String>,
         actor_id: Option<String>,
-        goal_id: Option<String>,
+        correlation: Option<ket_core::PatchCorrelation>,
         payload: Value,
         scope: RepoEventScope,
     ) -> RepoSseEvent {
@@ -302,7 +302,7 @@ impl RepoEventHub {
         let (_seq, item) = guard.buffer.push_with(|seq| RepoSseEvent {
             event: KetEvent::new(seq, event_type, tenant, payload)
                 .with_actor_id(actor_id)
-                .with_goal_id(goal_id),
+                .with_correlation(correlation),
             touched_modules: scope.touched_modules,
             touched_secret_scopes: scope.touched_secret_scopes,
             opaque_scopes: scope.opaque_scopes,
@@ -1794,11 +1794,13 @@ impl TenantManager {
         mode: SyncVerificationMode,
     ) -> Result<SyncPushResponse, TenantError> {
         let ns = format!("{}/{}", caller.org, caller.repo);
-        let _span = tracing::info_span!(
+        let push_span = tracing::info_span!(
             "ket.server.sync_push",
             tenant = %ns,
             actor = %caller.actor_id,
             signer = %req.head.signer,
+            goalId = tracing::field::Empty,
+            sessionId = tracing::field::Empty,
         )
         .entered();
 
@@ -2903,16 +2905,21 @@ impl TenantManager {
             );
         }
 
-        let latest_goal_id = new_entries
-            .iter()
-            .rev()
-            .find_map(|entry| entry.patch.goal_id.clone());
+        let latest = new_entries.last().map(|entry| entry.patch.correlation());
+        if let Some(tags) = &latest {
+            if let Some(goal) = &tags.goal_id {
+                push_span.record("goalId", goal);
+            }
+            if let Some(session) = &tags.session_id {
+                push_span.record("sessionId", session);
+            }
+        }
 
         self.broadcast_repo_event_scoped(
             &ns,
             event_types::FRONTIER_ADVANCED,
             Some(caller.actor_id.clone()),
-            latest_goal_id,
+            latest,
             json!({
                 "frontier": frontier,
                 "newEntries": new_entries_count,
@@ -4475,7 +4482,10 @@ impl TenantManager {
             ns,
             event_type,
             actor_id,
-            goal_id,
+            goal_id.map(|id| ket_core::PatchCorrelation {
+                goal_id: Some(id),
+                ..Default::default()
+            }),
             payload,
             RepoEventScope::default(),
         );
@@ -4486,12 +4496,12 @@ impl TenantManager {
         ns: &str,
         event_type: &str,
         actor_id: Option<String>,
-        goal_id: Option<String>,
+        correlation: Option<ket_core::PatchCorrelation>,
         payload: Value,
         scope: RepoEventScope,
     ) {
         let hub = self.repo_event_hub(ns);
-        hub.publish_scoped(event_type, actor_id, goal_id, payload, scope);
+        hub.publish_scoped(event_type, actor_id, correlation, payload, scope);
     }
 
     fn load_verified_json_object<T: serde::de::DeserializeOwned>(
@@ -4974,6 +4984,7 @@ fn validate_patch_causal_parents(
     committed_ids: &HashSet<String>,
     batch_ids: &HashSet<String>,
 ) -> Result<(), String> {
+    ket_core::validate_metadata(&patch.metadata)?;
     let superseded: BTreeSet<&str> = patch
         .mutates
         .iter()

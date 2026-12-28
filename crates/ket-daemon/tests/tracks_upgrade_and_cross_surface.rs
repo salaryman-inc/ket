@@ -226,6 +226,7 @@ fn pre_track_signed_history_with_target_env_verifies_offline_and_rejects_tamperi
     drop(ws);
 
     let mut base_patch = CausalPatch {
+        metadata: std::collections::BTreeMap::new(),
         id: "p_legacy_1".to_string(),
         author: "author-legacy".to_string(),
         intent: "legacy pre-211 signed edit".to_string(),
@@ -354,6 +355,19 @@ fn pre_track_signed_history_with_target_env_verifies_offline_and_rejects_tamperi
         PatchLogStore::from_entries(dir.path().join("legacy.jsonl"), vec![decoded_entry.clone()]);
     let report = log_store.verify_integrity(Some(&registry));
     assert!(report.ok, "legacy log must verify: {:?}", report.errors);
+
+    assert!(decoded_entry.patch.metadata.is_empty());
+    let mut injected = decoded_entry.clone();
+    injected
+        .patch
+        .metadata
+        .insert("run".into(), "forged".into());
+    assert!(!verify_patch_signature(
+        &injected.patch,
+        &author.public_only()
+    ));
+    let forged = PatchLogStore::from_entries(dir.path().join("injected.jsonl"), vec![injected]);
+    assert!(!forged.verify_integrity(None).ok);
 
     let mut tampered = decoded_entry.patch.clone();
     tampered.authorization.as_mut().unwrap().target_track = "dev".to_string();

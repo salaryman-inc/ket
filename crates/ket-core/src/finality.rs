@@ -158,6 +158,14 @@ impl FinalityController {
 #[serde(rename_all = "camelCase")]
 pub struct NarrativeEntry {
     pub goal_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "crate::deserialize_metadata"
+    )]
+    pub metadata: BTreeMap<String, String>,
     pub frontier: FrontierId,
     pub actor_id: ActorId,
     pub patch_id: PatchId,
