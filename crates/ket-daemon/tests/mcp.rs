@@ -283,8 +283,12 @@ fn http_mcp_tools_list_schemas_and_builtin_prompts() {
             for expected in [
                 "actorId",
                 "code",
+                "edits",
+                "patch",
+                "changes",
                 "nodeId",
                 "symbol",
+                "file",
                 "module",
                 "language",
                 "intent",
@@ -304,11 +308,20 @@ fn http_mcp_tools_list_schemas_and_builtin_prompts() {
                     "direct ket_land missing property {expected}"
                 );
             }
-            assert_eq!(land["inputSchema"]["required"], json!(["actorId", "code"]));
+            assert_eq!(land["inputSchema"]["required"], json!(["actorId"]));
             assert_eq!(
                 land_props["solveMode"]["enum"],
                 json!(["immediate", "queue"])
             );
+
+            let check = tools.iter().find(|t| t["name"] == "ket_check").unwrap();
+            let check_props = check["inputSchema"]["properties"].as_object().unwrap();
+            for expected in ["code", "edits", "patch", "changes", "nodeId", "symbol", "file", "module"] {
+                assert!(
+                    check_props.contains_key(expected),
+                    "direct ket_check missing property {expected}"
+                );
+            }
 
             let read = tools.iter().find(|t| t["name"] == "ket_read").unwrap();
             let read_props = read["inputSchema"]["properties"].as_object().unwrap();

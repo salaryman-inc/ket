@@ -12,6 +12,10 @@ use ket_core::{
     SymbolSpanRef, BINDING_CONTEXT_VERSION,
 };
 use ket_crypto::{canonical_read_payload, patch_digest_sha512, sign_patch, ActorKeyPair, ShortLivedCert};
+use ket_lang::surgical::{
+    compile_change_specs, parse_change_specs, resolve_file_nodes, resolve_symbol_alias,
+    ChangeTarget, EditPayload,
+};
 use ket_lang::{create_default_language_registry, LanguageBindRequest};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -61,10 +65,10 @@ fn rewrite_proxy_tool(tool: &mut Value) {
             tool["description"] = json!("Read a semantic node with neighborhood context (by nodeId or symbol) or a line-numbered projected file/module view (by file or module); read tracking and authentication are handled automatically.");
         }
         Some("ket_check") => {
-            tool["description"] = json!("Dry-run check a plain-code edit against typechecking, witnesses, and capability policy without mutating the workspace.");
+            tool["description"] = json!("Dry-run check a single edit (code, surgical edits, or unified patch targeting symbol/nodeId/file/module) or atomic multi-target changes batch against typechecking, witnesses, and capability policy without mutating the workspace.");
         }
         Some("ket_land" | "ket_edit") => {
-            tool["description"] = json!("Land a verified semantic edit by supplying code and a nodeId, symbol, or module (with optional intent and goalId); signing is handled automatically.");
+            tool["description"] = json!("Land a verified semantic edit using code, surgical edits, or unified patch (targeting symbol, nodeId, file, or module) or an atomic multi-symbol/multi-file changes batch (with optional intent and goalId); signing is handled automatically.");
         }
         Some("ket_resolve" | "ket_resolve_superposition") => {
             tool["description"] = json!("Resolve an active A ⊕ B superposition with unified code and a nodeId or symbol (with optional rationale); signing is handled automatically.");
@@ -542,104 +546,58 @@ impl AgentSigner {
         };
         working.apply_context(context)?;
 
-        let target = args["nodeId"]
-            .as_str()
-            .or_else(|| args["symbol"].as_str())
-            .map(|id| {
-                let node = working
-                    .graph
-                    .get_node(id)
-                    .or_else(|| {
-                        if let Some((module, name)) = id.split_once("::") {
-                            working
-                                .graph
-                                .find_by_module_and_name(module, name)
-                                .or_else(|| {
-                                    working
-                                        .graph
-                                        .get_nodes_by_module(module)
-                                        .into_iter()
-                                        .find(|n| n.previous_names.iter().any(|prev| prev == name))
-                                })
-                        } else {
-                            working.graph.find_by_name(id).into_iter().next()
-                        }
-                    })
-                    .ok_or_else(|| {
-                        format!("Incomplete binding context: missing edit target '{id}'")
-                    })?;
-                if !working.full_nodes.contains_key(&node.id) {
-                    return Err(format!(
-                        "Incomplete binding context: target node '{}' is missing full definition",
-                        node.id
-                    ));
-                }
-                Ok(node)
-            })
-            .transpose()?;
-
-        if let Some(node) = target {
-            for ref_id in extract_contract_refs(&node.contract, node.is_span_indexed()) {
-                if working.graph.get_node(&ref_id).is_none() {
-                    return Err(format!(
-                        "Incomplete binding context: missing signature symbol '{ref_id}' referenced by '{}'",
-                        node.id
-                    ));
-                }
-            }
-            for edge in &node.edges {
-                if edge.kind == EdgeKind::Implements
-                    && !edge.to.starts_with("effect:")
-                    && working.graph.get_node(&edge.to).is_none()
-                {
-                    return Err(format!(
-                        "Incomplete binding context: missing implemented resource '{}' for '{}'",
-                        edge.to, node.id
-                    ));
-                }
-            }
-        }
-
         verify_patch_context_completeness(&working.graph, patch)?;
 
-        let module = target
-            .map(|node| node.module.as_str())
-            .or_else(|| args["module"].as_str())
-            .ok_or("Missing module")?;
-        if args["module"].as_str().is_some_and(|m| m != module)
-            || args["baseFrontier"]
-                .as_str()
-                .is_some_and(|f| f != expected.base_frontier)
+        if args["baseFrontier"]
+            .as_str()
+            .is_some_and(|f| f != expected.base_frontier)
         {
             return Err("Unexpected module or base Frontier".into());
         }
-        let lang = target.map_or_else(
-            || args["language"].as_str().unwrap_or("ts"),
-            |n| n.language.as_str(),
-        );
-        if args["nodeId"]
-            .as_str()
-            .is_some_and(|id| target.is_none_or(|node| node.id != id))
-            || args["language"]
+
+        let registry = create_default_language_registry();
+        if resolve {
+            let target = args["nodeId"]
                 .as_str()
-                .is_some_and(|language| language != lang)
-        {
-            return Err("Unexpected target node or language".into());
-        }
-        let bound = create_default_language_registry()
-            .get_adapter(lang)?
-            .bind_edit(
+                .or_else(|| args["symbol"].as_str())
+                .map(|id| {
+                    let resolved_id = resolve_symbol_alias(&working.graph, id).ok_or_else(|| {
+                        format!("Incomplete binding context: missing edit target '{id}'")
+                    })?;
+                    let node = working.graph.get_node(&resolved_id).ok_or_else(|| {
+                        format!("Incomplete binding context: missing edit target '{id}'")
+                    })?;
+                    if !working.full_nodes.contains_key(&node.id) {
+                        return Err(format!(
+                            "Incomplete binding context: target node '{}' is missing full definition",
+                            node.id
+                        ));
+                    }
+                    Ok(node)
+                })
+                .transpose()?;
+            let node = target.ok_or("Missing resolution target")?;
+            verify_target_node_refs(&working.graph, node)?;
+            let module = node.module.as_str();
+            let lang = node.language.as_str();
+            if args["module"].as_str().is_some_and(|m| m != module) {
+                return Err("Unexpected module or base Frontier".into());
+            }
+            if args["nodeId"].as_str().is_some_and(|id| node.id != id)
+                || args["language"].as_str().is_some_and(|language| language != lang)
+            {
+                return Err("Unexpected target node or language".into());
+            }
+            let bound = registry.get_adapter(lang)?.bind_edit(
                 &working.graph,
                 &LanguageBindRequest {
                     module: module.to_owned(),
                     code: args["code"].as_str().ok_or("Missing code")?.to_owned(),
-                    target_node_id: target.map(|n| n.id.clone()),
+                    target_node_id: Some(node.id.clone()),
                     behavior_tags: vec![],
                 },
             )?;
-        expected.assumes = bound.assumes;
-        if resolve {
-            let node = target.ok_or("Missing resolution target")?;
+            expected.assumes = bound.assumes;
             let sup: SuperpositionNode = serde_json::from_value(prepared["superposition"].take())
                 .map_err(|e| e.to_string())?;
             if sup.node_id != node.id
@@ -709,6 +667,75 @@ impl AgentSigner {
                 unified_blob_ref,
             }];
         } else {
+            let specs = parse_change_specs(args, "ket_land")?;
+            for spec in &specs {
+                match &spec.target {
+                    ChangeTarget::SymbolOrNode {
+                        node_id,
+                        symbol,
+                        module,
+                        language,
+                    } => {
+                        let raw_ref = node_id.as_deref().or(symbol.as_deref());
+                        if let Some(raw) = raw_ref {
+                            let resolved = resolve_symbol_alias(&working.graph, raw)
+                                .and_then(|id| working.graph.get_node(&id));
+                            if let Some(node) = resolved {
+                                if !working.full_nodes.contains_key(&node.id) {
+                                    return Err(format!(
+                                        "Incomplete binding context: target node '{}' is missing full definition",
+                                        node.id
+                                    ));
+                                }
+                                if let Some(explicit_id) = node_id.as_deref() {
+                                    if node.id != explicit_id {
+                                        return Err("Unexpected target node or language".into());
+                                    }
+                                }
+                                if let Some(explicit_mod) = module.as_deref() {
+                                    if node.module != explicit_mod {
+                                        return Err("Unexpected module or base Frontier".into());
+                                    }
+                                }
+                                if let Some(explicit_lang) = language.as_deref() {
+                                    if node.language != explicit_lang {
+                                        return Err("Unexpected target node or language".into());
+                                    }
+                                }
+                                verify_target_node_refs(&working.graph, node)?;
+                            } else if module.is_none()
+                                || !matches!(spec.payload, EditPayload::Code(_))
+                            {
+                                return Err(format!(
+                                    "Incomplete binding context: missing edit target '{raw}'"
+                                ));
+                            }
+                        }
+                    }
+                    ChangeTarget::File { file, .. } => {
+                        let (_, file_nodes) = resolve_file_nodes(&working.graph, file);
+                        if file_nodes.is_empty()
+                            && !matches!(spec.payload, EditPayload::Code(_))
+                        {
+                            return Err(format!(
+                                "Incomplete binding context: missing target file '{file}'"
+                            ));
+                        }
+                        for node in file_nodes {
+                            if !working.full_nodes.contains_key(&node.id) {
+                                return Err(format!(
+                                    "Incomplete binding context: file target node '{}' is missing full definition",
+                                    node.id
+                                ));
+                            }
+                            verify_target_node_refs(&working.graph, node)?;
+                        }
+                    }
+                    ChangeTarget::Module { .. } => {}
+                }
+            }
+            let compiled = compile_change_specs(&registry, &working.graph, &specs, None)?;
+            expected.assumes = compiled.assumes;
             expected.goal_id = args["goalId"].as_str().map(String::from);
             expected.parents = serde_json::from_value(
                 args.get("parents")
@@ -727,7 +754,7 @@ impl AgentSigner {
                     .unwrap_or_else(|| json!([])),
             )
             .map_err(|e| e.to_string())?;
-            expected.mutates = bound.ops;
+            expected.mutates = compiled.ops;
         }
         let mut unique_parents = BTreeSet::new();
         for parent in &expected.parents {
@@ -783,14 +810,45 @@ impl AgentSigner {
     }
 }
 
+fn verify_target_node_refs(graph: &SemanticGraph, node: &SemanticNode) -> Result<(), String> {
+    for ref_id in extract_contract_refs(&node.contract, node.is_span_indexed()) {
+        if graph.get_node(&ref_id).is_none() {
+            return Err(format!(
+                "Incomplete binding context: missing signature symbol '{ref_id}' referenced by '{}'",
+                node.id
+            ));
+        }
+    }
+    for edge in &node.edges {
+        if edge.kind == EdgeKind::Implements
+            && !edge.to.starts_with("effect:")
+            && graph.get_node(&edge.to).is_none()
+        {
+            return Err(format!(
+                "Incomplete binding context: missing implemented resource '{}' for '{}'",
+                edge.to, node.id
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn verify_patch_context_completeness(
     graph: &SemanticGraph,
     patch: &CausalPatch,
 ) -> Result<(), String> {
+    let added_ids: BTreeSet<&str> = patch
+        .mutates
+        .iter()
+        .filter_map(|op| match op {
+            GraphOp::AddNode { node } => Some(node.id.as_str()),
+            _ => None,
+        })
+        .collect();
     for assumption in &patch.assumes {
         match assumption {
             Assumption::Contract { node_id, .. } | Assumption::BehaviorTag { node_id, .. } => {
-                if graph.get_node(node_id).is_none() {
+                if graph.get_node(node_id).is_none() && !added_ids.contains(node_id.as_str()) {
                     return Err(format!(
                         "Incomplete binding context: missing referenced symbol '{node_id}' required by patch assumptions"
                     ));
@@ -806,7 +864,13 @@ fn verify_patch_context_completeness(
                 new_symbol_spans,
                 ..
             } => {
-                check_body_refs_present(graph, new_body, new_symbol_spans.as_deref(), new_symbol_spans.is_some())?;
+                check_body_refs_present(
+                    graph,
+                    &added_ids,
+                    new_body,
+                    new_symbol_spans.as_deref(),
+                    new_symbol_spans.is_some(),
+                )?;
             }
             GraphOp::ChangeContract {
                 new_contract,
@@ -814,8 +878,19 @@ fn verify_patch_context_completeness(
                 new_symbol_spans,
                 ..
             } => {
-                check_contract_refs_present(graph, new_contract, new_symbol_spans.is_some())?;
-                check_body_refs_present(graph, new_body, new_symbol_spans.as_deref(), new_symbol_spans.is_some())?;
+                check_contract_refs_present(
+                    graph,
+                    &added_ids,
+                    new_contract,
+                    new_symbol_spans.is_some(),
+                )?;
+                check_body_refs_present(
+                    graph,
+                    &added_ids,
+                    new_body,
+                    new_symbol_spans.as_deref(),
+                    new_symbol_spans.is_some(),
+                )?;
             }
             GraphOp::ResolveSuperposition {
                 unified_contract,
@@ -823,18 +898,30 @@ fn verify_patch_context_completeness(
                 unified_symbol_spans,
                 ..
             } => {
-                check_contract_refs_present(graph, unified_contract, unified_symbol_spans.is_some())?;
+                check_contract_refs_present(
+                    graph,
+                    &added_ids,
+                    unified_contract,
+                    unified_symbol_spans.is_some(),
+                )?;
                 check_body_refs_present(
                     graph,
+                    &added_ids,
                     unified_body,
                     unified_symbol_spans.as_deref(),
                     unified_symbol_spans.is_some(),
                 )?;
             }
             GraphOp::AddNode { node } => {
-                check_contract_refs_present(graph, &node.contract, node.is_span_indexed())?;
+                check_contract_refs_present(
+                    graph,
+                    &added_ids,
+                    &node.contract,
+                    node.is_span_indexed(),
+                )?;
                 check_body_refs_present(
                     graph,
+                    &added_ids,
                     &node.body,
                     Some(&node.symbol_spans),
                     node.is_span_indexed(),
@@ -851,6 +938,7 @@ fn verify_patch_context_completeness(
 
 fn check_body_refs_present(
     graph: &SemanticGraph,
+    added_ids: &BTreeSet<&str>,
     body: &str,
     spans: Option<&[SymbolSpanRef]>,
     span_indexed: bool,
@@ -867,7 +955,7 @@ fn check_body_refs_present(
         extract_template_refs(body)
     };
     for ref_id in refs {
-        if graph.get_node(&ref_id).is_none() {
+        if graph.get_node(&ref_id).is_none() && !added_ids.contains(ref_id.as_str()) {
             return Err(format!(
                 "Incomplete binding context: missing referenced symbol '{ref_id}'"
             ));
@@ -878,11 +966,12 @@ fn check_body_refs_present(
 
 fn check_contract_refs_present(
     graph: &SemanticGraph,
+    added_ids: &BTreeSet<&str>,
     contract: &ket_core::Contract,
     span_indexed: bool,
 ) -> Result<(), String> {
     for ref_id in extract_contract_refs(contract, span_indexed) {
-        if graph.get_node(&ref_id).is_none() {
+        if graph.get_node(&ref_id).is_none() && !added_ids.contains(ref_id.as_str()) {
             return Err(format!(
                 "Incomplete binding context: missing referenced symbol '{ref_id}'"
             ));

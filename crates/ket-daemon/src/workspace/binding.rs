@@ -1,8 +1,8 @@
 //! Minimal, frontier-validated binding context construction for local agent signing.
 
 use ket_core::{
-    extract_contract_refs, extract_span_refs, extract_template_refs, Assumption, BindingContext,
-    BindingContextCacheHint, BindingSymbolStub, Contract, EdgeKind, GraphOp, NodeId,
+    extract_contract_refs, extract_node_refs, extract_span_refs, extract_template_refs, Assumption,
+    BindingContext, BindingContextCacheHint, BindingSymbolStub, Contract, GraphOp, NodeId, NodeKind,
     SemanticGraph, SymbolSpanRef, BINDING_CONTEXT_VERSION,
 };
 use ket_lang::BoundSymbol;
@@ -90,11 +90,11 @@ pub(super) fn build_binding_context(
     graph: &SemanticGraph,
     workspace_id: &str,
     frontier: &str,
-    target_node_id: Option<&str>,
+    target_node_ids: &BTreeSet<NodeId>,
     ops: &[GraphOp],
     assumes: &[Assumption],
     bound_symbols: &[BoundSymbol],
-    code: &str,
+    codes: &[String],
     args: &Value,
 ) -> Result<BindingContext, String> {
     let version = parse_binding_context_version(args)?;
@@ -102,9 +102,9 @@ pub(super) fn build_binding_context(
     let mut target_ids: BTreeSet<NodeId> = BTreeSet::new();
     let mut stub_ids: BTreeSet<NodeId> = BTreeSet::new();
 
-    if let Some(tid) = target_node_id {
+    for tid in target_node_ids {
         if graph.get_node(tid).is_some() {
-            target_ids.insert(tid.to_owned());
+            target_ids.insert(tid.clone());
         }
     }
 
@@ -193,12 +193,14 @@ pub(super) fn build_binding_context(
                 }
             }
             GraphOp::AddNode { node } => {
-                if let Some(sibling) = graph
-                    .get_nodes_by_module(&node.module)
-                    .into_iter()
-                    .find(|n| n.language == node.language)
-                {
-                    stub_ids.insert(sibling.id.clone());
+                if node.kind != NodeKind::Asset {
+                    if let Some(sibling) = graph
+                        .get_nodes_by_module(&node.module)
+                        .into_iter()
+                        .find(|n| n.language == node.language)
+                    {
+                        stub_ids.insert(sibling.id.clone());
+                    }
                 }
                 collect_symbol_and_edge_stubs(
                     graph,
@@ -210,9 +212,11 @@ pub(super) fn build_binding_context(
                     &mut stub_ids,
                 );
                 if node.language == "py" {
-                    for norm in python_import_modules(code) {
-                        if let Some(first) = graph.get_nodes_by_module(&norm).into_iter().next() {
-                            stub_ids.insert(first.id.clone());
+                    for code in codes {
+                        for norm in python_import_modules(code) {
+                            if let Some(first) = graph.get_nodes_by_module(&norm).into_iter().next() {
+                                stub_ids.insert(first.id.clone());
+                            }
                         }
                     }
                 }
@@ -243,11 +247,13 @@ pub(super) fn build_binding_context(
                     stub_ids.insert(ref_id);
                 }
             }
+            for ref_id in extract_node_refs(node) {
+                if graph.get_node(&ref_id).is_some() {
+                    stub_ids.insert(ref_id);
+                }
+            }
             for edge in &node.edges {
-                if matches!(edge.kind, EdgeKind::Implements | EdgeKind::UsesResource)
-                    && !edge.to.starts_with("effect:")
-                    && graph.get_node(&edge.to).is_some()
-                {
+                if !edge.to.starts_with("effect:") && graph.get_node(&edge.to).is_some() {
                     stub_ids.insert(edge.to.clone());
                 }
             }

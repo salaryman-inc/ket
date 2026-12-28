@@ -1486,9 +1486,12 @@ fn agent_proxy_and_stdio_expose_clean_schemas_descriptions_and_prompts() {
     }
 
     let proxy_land = proxy_tools.iter().find(|t| t["name"] == "ket_land").unwrap();
-    assert_eq!(proxy_land["inputSchema"]["required"], json!(["code"]));
+    assert!(proxy_land["inputSchema"].get("required").is_none());
     let proxy_land_props = proxy_land["inputSchema"]["properties"].as_object().unwrap();
-    for expected in ["code", "symbol", "nodeId", "module", "intent", "goalId"] {
+    for expected in [
+        "code", "edits", "patch", "changes", "symbol", "nodeId", "file", "module", "intent",
+        "goalId",
+    ] {
         assert!(proxy_land_props.contains_key(expected));
     }
     assert!(proxy_land["description"]
@@ -1516,7 +1519,7 @@ fn agent_proxy_and_stdio_expose_clean_schemas_descriptions_and_prompts() {
         .unwrap();
     assert_eq!(
         direct_land["inputSchema"]["required"],
-        json!(["actorId", "code"])
+        json!(["actorId"])
     );
     assert!(direct_land["inputSchema"]["properties"]
         .as_object()
@@ -1785,4 +1788,330 @@ fn agent_proxy_filtered_explore_search_and_projected_file_read_deps() {
         land_b["status"], "superposition",
         "projected module read via proxy must track base frontier for concurrent conflict detection: {land_b}"
     );
+}
+
+#[test]
+fn agent_signer_verifies_surgical_file_batch_and_rejects_tampered_daemon() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(
+        root.path().join("pricing.py"),
+        "def compute_tax(amount: int) -> int:\n    return amount * 8 // 100\n\ndef compute_shipping(amount: int) -> int:\n    return 0 if amount > 5000 else 500\n",
+    )
+    .unwrap();
+    fs::write(
+        root.path().join("orders.py"),
+        "from pricing import compute_tax\n\ndef order_total(amount: int) -> int:\n    return amount + compute_tax(amount)\n",
+    )
+    .unwrap();
+
+    let mut ws = KetWorkspaceServer::new(root.path(), None, McpProfile::Full).unwrap();
+    let ca = ActorKeyPair::generate("issuer").unwrap();
+    ws.add_trusted_ca(&ca);
+    let key = ActorKeyPair::generate("alice").unwrap();
+    let cert = issue_signed_cert(
+        &ca,
+        "id-188",
+        "alice",
+        &key.public_key_b64,
+        0,
+        u64::MAX,
+        vec!["*".into()],
+    )
+    .unwrap();
+    let signer = AgentSigner::new(key, cert).unwrap();
+
+    let surgical_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "ket_land",
+            "arguments": {
+                "file": "pricing.py",
+                "intent": "Surgical file edit",
+                "edits": [{ "old": "8 // 100", "new": "9 // 100" }]
+            }
+        }
+    });
+
+    let extra_op_err = signer
+        .forward(surgical_req.clone(), |req| {
+            let args = &req["params"]["arguments"];
+            let mut prepared = ws.call_tool("ket_land", args)?;
+            assert_eq!(prepared["ok"], true, "{prepared}");
+            prepared["unsignedPatch"]["mutates"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({ "kind": "RemoveNode", "nodeId": "py_fn_pricing_compute_shipping" }));
+            Ok(json!({"result":{"content":[{"type":"text","text":prepared.to_string()}]}}))
+        })
+        .unwrap_err();
+    assert!(extra_op_err.contains("differs"), "{extra_op_err}");
+    assert!(ws.log.entries.is_empty());
+
+    let altered_body_err = signer
+        .forward(surgical_req.clone(), |req| {
+            let args = &req["params"]["arguments"];
+            let mut prepared = ws.call_tool("ket_land", args)?;
+            prepared["unsignedPatch"]["mutates"][0]["newBody"] =
+                json!("def compute_tax(amount: int) -> int:\n    return 0");
+            Ok(json!({"result":{"content":[{"type":"text","text":prepared.to_string()}]}}))
+        })
+        .unwrap_err();
+    assert!(altered_body_err.contains("differs"), "{altered_body_err}");
+    assert!(ws.log.entries.is_empty());
+
+    let ok_surgical = signer
+        .forward(surgical_req, |req| {
+            let args = &req["params"]["arguments"];
+            let result = ws.call_tool("ket_land", args)?;
+            Ok(json!({"result":{"isError":result["ok"]==false,"content":[{"type":"text","text":result.to_string()}]}}))
+        })
+        .unwrap();
+    let landed: Value =
+        serde_json::from_str(ok_surgical["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap();
+    assert_eq!(landed["status"], "collapsed", "{landed}");
+    assert_eq!(ws.log.entries.len(), 1);
+    assert_eq!(ws.log.entries[0].patch.mutates.len(), 1);
+
+    let batch_req = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "ket_land",
+            "arguments": {
+                "intent": "Atomic batch signature + caller + test",
+                "changes": [
+                    {
+                        "symbol": "pricing::compute_tax",
+                        "edits": [
+                            { "old": "def compute_tax(amount: int) -> int:", "new": "def compute_tax(amount: int, rate: int) -> int:" },
+                            { "old": "9 // 100", "new": "rate // 100" }
+                        ]
+                    },
+                    {
+                        "file": "orders.py",
+                        "patch": "@@ -1,4 +1,4 @@\n from pricing import compute_tax\n \n def order_total(amount: int) -> int:\n-    return amount + compute_tax(amount)\n+    return amount + compute_tax(amount, 10)\n"
+                    },
+                    {
+                        "file": "tests/test_pricing.py",
+                        "code": "from orders import order_total\n\ndef test_order_total():\n    assert order_total(100) == 110\n"
+                    }
+                ]
+            }
+        }
+    });
+
+    let omitted_batch_err = signer
+        .forward(batch_req.clone(), |req| {
+            let args = &req["params"]["arguments"];
+            let mut prepared = ws.call_tool("ket_land", args)?;
+            prepared["unsignedPatch"]["mutates"]
+                .as_array_mut()
+                .unwrap()
+                .pop();
+            Ok(json!({"result":{"content":[{"type":"text","text":prepared.to_string()}]}}))
+        })
+        .unwrap_err();
+    assert!(omitted_batch_err.contains("differs"), "{omitted_batch_err}");
+    assert_eq!(ws.log.entries.len(), 1);
+
+    let ok_batch = signer
+        .forward(batch_req, |req| {
+            let args = &req["params"]["arguments"];
+            let result = ws.call_tool("ket_land", args)?;
+            Ok(json!({"result":{"isError":result["ok"]==false,"content":[{"type":"text","text":result.to_string()}]}}))
+        })
+        .unwrap();
+    let batch_landed: Value =
+        serde_json::from_str(ok_batch["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(batch_landed["status"], "collapsed", "{batch_landed}");
+    assert_eq!(ws.log.entries.len(), 2);
+    assert_eq!(ws.log.entries[1].patch.mutates.len(), 3);
+    assert!(ws.log.verify_integrity(Some(&ws.keys)).ok);
+}
+
+#[test]
+fn agent_proxy_supports_same_file_commutation_and_atomic_red_to_green_refactor() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(root.join("tests")).unwrap();
+    fs::write(
+        root.join("pricing.py"),
+        "def compute_tax(amount: int) -> int:\n    return amount * 8 // 100\n\ndef compute_shipping(amount: int) -> int:\n    return 0 if amount > 5000 else 500\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("orders.py"),
+        "from pricing import compute_tax\n\ndef order_total(amount: int) -> int:\n    return amount + compute_tax(amount)\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/test_pricing.py"),
+        "from orders import order_total\n\ndef test_base_order():\n    assert order_total(100) == 108\n",
+    )
+    .unwrap();
+    run(&root, &["init"]);
+
+    let cfg_path = root.join(".ket/config.json");
+    let mut cfg: Value = serde_json::from_slice(&fs::read(&cfg_path).unwrap()).unwrap();
+    let runner_script = r"import importlib.util, pathlib, sys, xml.etree.ElementTree as ET
+out = None
+for a in sys.argv[1:]:
+    if a.startswith('--junitxml='):
+        out = a.split('=', 1)[1]
+suite = ET.Element('testsuite', name='pytest')
+failed = 0
+sys.path.insert(0, '.')
+for p in sorted(pathlib.Path('tests').glob('test_*.py')):
+    spec = importlib.util.spec_from_file_location(p.stem, p)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    for name in sorted(dir(mod)):
+        if name.startswith('test_'):
+            tc = ET.SubElement(suite, 'testcase', classname=p.stem, name=name)
+            try:
+                getattr(mod, name)()
+            except Exception as e:
+                failed += 1
+                ET.SubElement(tc, 'failure', message=str(e)).text = str(e)
+if out:
+    ET.ElementTree(suite).write(out, encoding='utf-8', xml_declaration=True)
+sys.exit(1 if failed else 0)
+";
+    let python_bin = if Command::new("python3").arg("--version").output().is_ok() {
+        "python3"
+    } else {
+        "python"
+    };
+    cfg["tests"] = json!({
+        "runners": { "pytest": [python_bin, "-c", runner_script] },
+        "redToGreen": true
+    });
+    fs::write(&cfg_path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+
+    for actor in ["alice", "bob"] {
+        run(
+            &root,
+            &[
+                "actor",
+                "keygen",
+                actor,
+                "--key",
+                &format!("../{actor}.key"),
+                "--public-out",
+                &format!("../{actor}.pub"),
+            ],
+        );
+        run(
+            &root,
+            &[
+                "cert",
+                "issue",
+                actor,
+                "--public-key",
+                &format!("../{actor}.pub"),
+                "--out",
+                &format!("../{actor}.cert"),
+                "--allowed-modules",
+                "*",
+            ],
+        );
+    }
+
+    let mut daemon = Process(
+        ket(&root)
+            .env("KET_TRUST_PROJECT_RUNNERS", "1")
+            .args(["serve-http", ".", "--profile", "agent", "--port", "0"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let start = Instant::now();
+    let descriptor: Value = loop {
+        if let Ok(raw) = fs::read(root.join(".ket/daemon.json")) {
+            break serde_json::from_slice(&raw).unwrap();
+        }
+        assert!(
+            daemon.0.try_wait().unwrap().is_none() && start.elapsed() < Duration::from_secs(20)
+        );
+        thread::sleep(Duration::from_millis(25));
+    };
+
+    let proxy = |actor: &str| {
+        Peer::start(
+            &root,
+            &[
+                "agent-proxy",
+                "--daemon",
+                descriptor["addr"].as_str().unwrap(),
+                "--cert",
+                &format!("../{actor}.cert"),
+                "--key",
+                &format!("../{actor}.key"),
+            ],
+        )
+    };
+    let mut alice = proxy("alice");
+    let mut bob = proxy("bob");
+
+    let read_a = alice.tool("ket_read", &json!({ "file": "pricing.py" }));
+    assert_eq!(read_a["baseFrontier"], "F0");
+    let read_b = bob.tool("ket_read", &json!({ "file": "pricing.py" }));
+    assert_eq!(read_b["baseFrontier"], "F0");
+
+    let land_a = alice.tool(
+        "ket_land",
+        &json!({
+            "file": "pricing.py",
+            "intent": "Adjust free shipping threshold",
+            "edits": [{ "old": "5000 else 500", "new": "4000 else 600" }]
+        }),
+    );
+    assert_eq!(land_a["status"], "collapsed", "{land_a}");
+    assert_eq!(land_a["frontier"], "F1");
+
+    let land_b = bob.tool(
+        "ket_land",
+        &json!({
+            "intent": "Add configurable tax rate, update caller, and add red-to-green regression test",
+            "changes": [
+                {
+                    "file": "pricing.py",
+                    "edits": [
+                        { "old": "def compute_tax(amount: int) -> int:", "new": "def compute_tax(amount: int, rate: int = 8) -> int:" },
+                        { "old": "amount * 8 // 100", "new": "amount * rate // 100" }
+                    ]
+                },
+                {
+                    "file": "orders.py",
+                    "edits": [
+                        { "old": "def order_total(amount: int) -> int:", "new": "def order_total(amount: int, rate: int = 8) -> int:" },
+                        { "old": "compute_tax(amount)", "new": "compute_tax(amount, rate)" }
+                    ]
+                },
+                {
+                    "file": "tests/test_pricing.py",
+                    "edits": [
+                        {
+                            "old": "def test_base_order():\n    assert order_total(100) == 108",
+                            "new": "def test_base_order():\n    assert order_total(100) == 108\n\ndef test_custom_tax_rate():\n    assert order_total(100, 15) == 115"
+                        }
+                    ]
+                }
+            ]
+        }),
+    );
+    assert_eq!(
+        land_b["status"], "collapsed",
+        "atomic signature+caller+redToGreen test refactor must commute with alice's disjoint same-file edit: {land_b}"
+    );
+    assert_eq!(land_b["frontier"], "F2");
+
+    let final_pricing = alice.tool("ket_read", &json!({ "file": "pricing.py" }));
+    let code = final_pricing["code"].as_str().unwrap();
+    assert!(code.contains("4000 else 600"), "{code}");
+    assert!(code.contains("rate: int = 8"), "{code}");
 }

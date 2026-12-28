@@ -40,6 +40,7 @@ pub(crate) mod rust_scope;
 pub mod sandbox;
 pub mod secrets;
 pub mod stubs;
+pub mod surgical;
 pub mod svelte;
 pub mod tauri_bridge;
 pub mod ts;
