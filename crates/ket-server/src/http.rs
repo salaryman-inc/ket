@@ -2151,6 +2151,44 @@ async fn repo_mcp_delete(
     }
 }
 
+async fn list_releases(
+    State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    Path((org, repo)): Path<(String, String)>,
+    Query(query): Query<std::collections::BTreeMap<String, String>>,
+) -> Response {
+    let state_clone = state.clone();
+    match run_blocking(&state, move || {
+        let caller = match authenticate_repo(
+            &state_clone,
+            &org,
+            &repo,
+            &method,
+            &uri,
+            &headers,
+            &[],
+            false,
+        ) {
+            Ok(c) => c,
+            Err(err) => return error_response(&err),
+        };
+        match state_clone
+            .manager
+            .list_releases(&caller, query.get("label").map(String::as_str))
+        {
+            Ok(records) => (StatusCode::OK, Json(records)).into_response(),
+            Err(err) => error_response(&err),
+        }
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(err) => error_response(&err),
+    }
+}
+
 async fn range_diff(
     State(state): State<AppState>,
     method: Method,
@@ -2744,7 +2782,10 @@ fn build_router(state: AppState) -> Router {
             "/v1/repos/{org}/{repo}/proposals/{slug}/approve",
             post(approve_proposal),
         )
-        .route("/v1/repos/{org}/{repo}/releases", post(attach_release))
+        .route(
+            "/v1/repos/{org}/{repo}/releases",
+            get(list_releases).post(attach_release),
+        )
         .route("/v1/repos/{org}/{repo}/provenance", get(export_provenance))
         .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
         .with_state(state)

@@ -18,8 +18,173 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[derive(clap::Args)]
+pub(crate) struct Create {
+    label: String,
+    #[arg(long, conflicts_with = "frontier")]
+    track: Option<String>,
+    #[arg(long)]
+    frontier: Option<String>,
+    #[arg(long)]
+    title: Option<String>,
+    #[arg(long)]
+    notes: Option<String>,
+    /// JSON object with string keys and values
+    #[arg(long)]
+    metadata: Option<String>,
+    #[arg(long)]
+    sha512sums: Option<PathBuf>,
+    #[command(flatten)]
+    signing: Signing,
+}
+
+#[derive(clap::Args)]
+pub(crate) struct Signing {
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+    #[arg(long, conflicts_with = "external_pubkey")]
+    key_file: Option<PathBuf>,
+    /// Pinned public key JSON for `KET_RELEASE_SIGNING_ENDPOINT`
+    #[arg(long)]
+    external_pubkey: Option<PathBuf>,
+    #[arg(long)]
+    allow_ephemeral_dryrun: bool,
+}
+
+type Signer = Box<dyn FnOnce(ket_crypto::ReleaseManifest) -> Result<LmsReleaseAttestation, String>>;
+
+impl Signing {
+    fn open(self) -> Result<(KetWorkspaceServer, LmsReleasePublicKey, Signer), String> {
+        let ws = KetWorkspaceServer::new(&self.repo, None, McpProfile::Full)?;
+        if let Some(path) = self.external_pubkey {
+            let public: LmsReleasePublicKey =
+                serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?)
+                    .map_err(|e| e.to_string())?;
+            return Ok((ws, public, Box::new(|m| external_sign(&m))));
+        }
+        let path = match self.key_file {
+            Some(p) => p,
+            None => ws.release_key_path()?,
+        };
+        guard_ephemeral_ci_state_path(&path, self.allow_ephemeral_dryrun)?;
+        let mut key = LmsReleaseKeyPair::load(&path)?;
+        Ok((
+            ws,
+            key.public.clone(),
+            Box::new(move |m| key.sign_release_persisted(&path, m)),
+        ))
+    }
+}
+
+fn external_sign(m: &ket_crypto::ReleaseManifest) -> Result<LmsReleaseAttestation, String> {
+    let endpoint = std::env::var("KET_RELEASE_SIGNING_ENDPOINT")
+        .map_err(|_| "Set KET_RELEASE_SIGNING_ENDPOINT")?;
+    if !endpoint.starts_with("https://") {
+        return Err("Signing endpoint must use HTTPS".into());
+    }
+    let token =
+        std::env::var("KET_RELEASE_SIGNING_TOKEN").map_err(|_| "Set KET_RELEASE_SIGNING_TOKEN")?;
+    let id = ket_lang::sha512_hex(&ket_crypto::canonical_release_manifest_bytes(m)?);
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .max_redirects(0)
+        .timeout_global(Some(std::time::Duration::from_secs(30)))
+        .build()
+        .into();
+    agent
+        .post(format!(
+            "{}/v1/release/sign",
+            endpoint.trim_end_matches('/')
+        ))
+        .header("Authorization", format!("Bearer {token}"))
+        .header("Idempotency-Key", &id)
+        .send_json(json!({
+            "releaseTag": m.release_tag,
+            "commitSha": m.graph_sha512,
+            "idempotencyKey": id,
+            "manifest": m
+        }))
+        .map_err(|e| e.to_string())?
+        .body_mut()
+        .read_json()
+        .map_err(|e| e.to_string())
+}
+
+fn verify_record(
+    repo: &Path,
+    label: &str,
+    pubkey: Option<PathBuf>,
+    roots: Option<PathBuf>,
+    sums: Option<PathBuf>,
+    expected: Option<String>,
+) -> Result<(), String> {
+    if pubkey.is_some() && roots.is_some() {
+        return Err("Choose either --pubkey or --trust-roots".into());
+    }
+    let ws = KetWorkspaceServer::new(repo, None, McpProfile::Full)?;
+    let r = ws.releases().get(label).ok_or("Unknown release")?;
+    if expected.is_some_and(|s| s != label) {
+        return Err("Release label mismatch".into());
+    }
+    ws.release_graph(&format!("release:{label}"))?;
+    let roots = if let Some(path) = roots {
+        load_external_trust_roots(&path)?
+    } else if let Some(path) = pubkey {
+        let pk = serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+        vec![ReleaseTrustRoot::active_from_public(&pk, 0, None)?]
+    } else {
+        ws.release_trust_roots.clone()
+    };
+    let mut status = r.summary(&roots);
+    status["signatureValid"] = json!(true);
+    let artifact = if let Some(path) = sums {
+        if r.proof.attestation.manifest.sha512_sums_sha512.as_deref()
+            != Some(&file_sha512_hex(&path)?)
+        {
+            return Err("SHA512SUMS checksum mismatch".into());
+        }
+        "verified"
+    } else {
+        "unchecked"
+    };
+    status["artifactVerification"] = json!(artifact);
+    println!("{status}");
+    verify_lms_release_against_pinned_roots(&roots, &r.proof.attestation)?;
+    if let Some(w) = &r.withdrawal {
+        verify_lms_release_against_pinned_roots(&roots, &w.proof.attestation)?;
+    }
+    Ok(())
+}
+
 #[derive(Subcommand)]
 pub(crate) enum ReleaseAction {
+    /// Sign and register an immutable Track or numbered Frontier
+    Create(Box<Create>),
+    /// Pin a release public key obtained independently from the signing service
+    Pin {
+        pubkey: PathBuf,
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+    },
+    /// List registered labels, trust and withdrawal status
+    List {
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+    },
+    /// Inspect the full signed record and any withdrawal
+    Show {
+        label: String,
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+    },
+    /// Sign an irreversible withdrawal while retaining the record
+    Withdraw {
+        label: String,
+        #[arg(long)]
+        reason: String,
+        #[command(flatten)]
+        signing: Signing,
+    },
     /// Generate a standards-compliant RFC 8554 / SP 800-208 LMS/HSS release keypair
     Keygen {
         #[arg(default_value = ".")]
@@ -358,6 +523,84 @@ const fn status_label(status: ReleaseTrustRootStatus) -> &'static str {
 
 pub(crate) fn run(action: ReleaseAction) -> Result<(), String> {
     match action {
+        ReleaseAction::Pin { pubkey, repo } => {
+            let mut ws = KetWorkspaceServer::new(&repo, None, McpProfile::Full)?;
+            let actor = ws.local_signer()?;
+            if !ws
+                .effective_actor_policy(&actor.actor_id)
+                .is_some_and(|p| p.can_manage_policy)
+            {
+                return Err("Pinning requires repository policy authority".into());
+            }
+            let pk = serde_json::from_slice(&fs::read(pubkey).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+            println!("{}", json!(ws.pin_release_trust_root(&pk, unix_now())?));
+            Ok(())
+        }
+        ReleaseAction::Create(args) => {
+            let Create {
+                label,
+                track,
+                frontier,
+                title,
+                notes,
+                metadata,
+                sha512sums,
+                signing,
+            } = *args;
+            let (mut ws, public, sign) = signing.open()?;
+            let source = track
+                .map(|t| format!("track:{t}"))
+                .or(frontier)
+                .unwrap_or_else(|| ws.repo.frontier_id());
+            let details = ket_daemon::releases::Details {
+                title,
+                notes,
+                metadata: metadata
+                    .map(|s| serde_json::from_str(&s))
+                    .transpose()
+                    .map_err(|e| e.to_string())?
+                    .unwrap_or_default(),
+            };
+            let record = ws.create_release(
+                &label,
+                &source,
+                details,
+                sha512sums.as_deref().map(file_sha512_hex).transpose()?,
+                &public,
+                sign,
+            )?;
+            println!("{}", record.summary(&ws.release_trust_roots));
+            Ok(())
+        }
+        ReleaseAction::Withdraw {
+            label,
+            reason,
+            signing,
+        } => {
+            let (mut ws, public, sign) = signing.open()?;
+            let record = ws.withdraw_release(&label, &reason, &public, sign)?;
+            println!("{}", record.summary(&ws.release_trust_roots));
+            Ok(())
+        }
+        ReleaseAction::List { repo } => {
+            let ws = KetWorkspaceServer::new(&repo, None, McpProfile::Full)?;
+            println!(
+                "{}",
+                json!(ws
+                    .releases()
+                    .values()
+                    .map(|r| r.summary(&ws.release_trust_roots))
+                    .collect::<Vec<_>>())
+            );
+            Ok(())
+        }
+        ReleaseAction::Show { label, repo } => {
+            let ws = KetWorkspaceServer::new(&repo, None, McpProfile::Full)?;
+            let r = ws.releases().get(&label).ok_or("Unknown release")?;
+            println!("{}", r.inspect(&ws.release_trust_roots));
+            Ok(())
+        }
         ReleaseAction::Keygen {
             src_dir,
             key_id,
@@ -596,6 +839,19 @@ pub(crate) fn run(action: ReleaseAction) -> Result<(), String> {
             sha512sums,
             expected_tag,
         } => {
+            let name = attestation.to_string_lossy();
+            if name.starts_with("release:")
+                || !attestation.try_exists().map_err(|e| e.to_string())?
+            {
+                return verify_record(
+                    &repo,
+                    name.strip_prefix("release:").unwrap_or(&name),
+                    pubkey,
+                    trust_roots,
+                    sha512sums,
+                    expected_tag,
+                );
+            }
             let att: LmsReleaseAttestation = serde_json::from_str(
                 &fs::read_to_string(&attestation).map_err(|e| e.to_string())?,
             )

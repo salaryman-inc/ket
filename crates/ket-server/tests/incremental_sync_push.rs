@@ -134,6 +134,7 @@ fn build_push_request(
 ) -> SyncPushRequest {
     let inventory = SyncInventory {
         goals: BTreeMap::new(),
+        releases: BTreeMap::new(),
         version: 1,
         genesis: genesis_hash,
         latest: latest_hash,

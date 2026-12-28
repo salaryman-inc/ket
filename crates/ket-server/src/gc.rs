@@ -895,7 +895,7 @@ impl TenantManager {
                                 &entry.patch,
                                 &mut excised_keys,
                             );
-                        } else if idx >= retain_start {
+                        } else if idx >= retain_start || !inv.releases.is_empty() {
                             collect_patch_keys(
                                 self.objects.as_ref(),
                                 &ns,

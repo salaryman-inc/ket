@@ -126,6 +126,8 @@ pub struct SyncInventory {
     /// Suppress range hunks for explicitly opaque paths without publishing path names.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub opaque_path_hashes: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub releases: crate::releases::Releases,
 }
 
 /// Response returned by `GET /v1/repos/{org}/{repo}/sync/refs` and `POST /v1/repos/{org}/{repo}/sync/pull`.
@@ -1836,6 +1838,7 @@ fn build_push_bundle(
         .collect();
     let inventory = SyncInventory {
         goals: ws.goals.clone(),
+        releases: ws.releases.clone(),
         version: 1,
         genesis: digest(&encode(&initial)?),
         latest: digest(&encode(&checkpoint)?),
@@ -1916,6 +1919,7 @@ pub fn push_with_lock_ttl(
     let path = remote.join("HEAD");
     let unchanged = if path.try_exists().map_err(err)? {
         let (prev, _, _) = store.read_head(ws)?;
+        crate::releases::ensure_extension(&prev.releases, &inventory.releases)?;
         let authorized_excision_advance = inventory.excision_epoch > prev.excision_epoch
             && inventory
                 .excision_records
@@ -2030,6 +2034,7 @@ pub fn push_url_with_timeouts(
         ..Transfer::default()
     };
     let existing_audit_len = if let Some(prev) = previous {
+        crate::releases::ensure_extension(&prev.releases, &inventory.releases)?;
         let authorized_excision_advance = inventory.excision_epoch > prev.excision_epoch
             && inventory
                 .excision_records
@@ -2288,6 +2293,7 @@ pub fn sync_with_retries(
         if local_audit == remote_inv.audit
             && local_excision_epoch == remote_inv.excision_epoch
             && ws.goals == remote_inv.goals
+            && ws.releases == remote_inv.releases
         {
             total.frontier = ws.repo.frontier_id();
             total.superpositions = ws.repo.active_superpositions.len();
@@ -2301,8 +2307,12 @@ pub fn sync_with_retries(
             .all(|(id, g)| ws.goals.get(id).is_some_and(|l| l.succeeds(g)))
             && local_audit.starts_with(&remote_inv.audit)
             && local_excision_epoch >= remote_inv.excision_epoch
-            && ws.excision_records.starts_with(&remote_inv.excision_records);
-        if local_ahead_only {
+            && ws
+                .excision_records
+                .starts_with(&remote_inv.excision_records);
+        if local_ahead_only
+            && crate::releases::merge(&ws.releases, &remote_inv.releases)? == ws.releases
+        {
             match push(ws, remote) {
                 Ok(pushed) => {
                     record_pushed_anchor(ws, &remote_key)?;
@@ -2337,6 +2347,7 @@ pub fn sync_with_retries(
         if post_pull_audit == remote_inv.audit
             && ws.goals == remote_inv.goals
             && post_pull_excision_epoch == remote_inv.excision_epoch
+            && ws.releases == remote_inv.releases
         {
             return Ok(total);
         }
@@ -2418,6 +2429,7 @@ pub fn sync_url_with_options(
         if local_audit == remote_inv.audit
             && local_excision_epoch == remote_inv.excision_epoch
             && ws.goals == remote_inv.goals
+            && ws.releases == remote_inv.releases
         {
             total.frontier = ws.repo.frontier_id();
             total.superpositions = ws.repo.active_superpositions.len();
@@ -2431,8 +2443,12 @@ pub fn sync_url_with_options(
             .all(|(id, g)| ws.goals.get(id).is_some_and(|l| l.succeeds(g)))
             && local_audit.starts_with(&remote_inv.audit)
             && local_excision_epoch >= remote_inv.excision_epoch
-            && ws.excision_records.starts_with(&remote_inv.excision_records);
-        if local_ahead_only {
+            && ws
+                .excision_records
+                .starts_with(&remote_inv.excision_records);
+        if local_ahead_only
+            && crate::releases::merge(&ws.releases, &remote_inv.releases)? == ws.releases
+        {
             match push_url_with_timeouts(ws, remote_url, auth, connect_timeout, request_timeout) {
                 Ok(pushed) => {
                     record_pushed_anchor(ws, &remote_key)?;
@@ -2468,6 +2484,7 @@ pub fn sync_url_with_options(
         if post_pull_audit == remote_inv.audit
             && ws.goals == remote_inv.goals
             && post_pull_excision_epoch == remote_inv.excision_epoch
+            && ws.releases == remote_inv.releases
         {
             return Ok(total);
         }
@@ -2882,6 +2899,7 @@ fn pull_from_store_locked(
     crl: Option<&SignedCrl>,
 ) -> Result<Transfer> {
     ws.check_remote_sync_anchor(remote_key, inventory)?;
+    let merged_releases = crate::releases::merge(&ws.releases, &inventory.releases)?;
     for (id, digest) in &inventory.required_plugins {
         let pin = ws.external_plugins.iter()
             .find(|pin| pin.id == *id && pin.expected_sha512 == *digest)
@@ -2924,7 +2942,54 @@ fn pull_from_store_locked(
         }
     }
 
+    let mut combined_crls = ws.signed_crls.clone();
+    if let Some(c) = crl {
+        combined_crls.push(c.clone());
+    }
+    let validate_releases = |history: &crate::range::History<'_>| -> Result<()> {
+        for (_, label, proof) in crate::releases::additions(&ws.releases, &merged_releases) {
+            let actor = &proof.issuer;
+            let authorized = verified_certs.get(actor).map_or_else(
+                || {
+                    ws.policies.get(actor).map_or_else(
+                        || ws.keys.get(actor).is_some() && !ws.release_trust_roots.is_empty(),
+                        |p| p.can_manage_policy,
+                    )
+                },
+                |cert| policy_from_sync_cert(cert, ws.policies.get(actor)).can_manage_policy,
+            );
+            if !authorized || is_actor_revoked_for_pull(ws, &combined_crls, actor) {
+                return Err("Unauthorized release issuer; enroll the issuer or clone with --release-root PUBLIC_KEY".into());
+            }
+            if !matches!(
+                proof.trust(&ws.release_trust_roots),
+                Some(
+                    ket_crypto::ReleaseTrustRootStatus::Active
+                        | ket_crypto::ReleaseTrustRootStatus::Archived
+                )
+            ) {
+                return Err(
+                    "Untrusted release signer; supply an independent --release-root at clone"
+                        .into(),
+                );
+            }
+            let record = &merged_releases[label];
+            record.validate(label, keys)?;
+            history.verify_release(record)?;
+        }
+        Ok(())
+    };
     if common_prefix_len == remote_len && local_len > remote_len && !has_new_excision {
+        if merged_releases != ws.releases {
+            let mut history = ws.history()?;
+            history.entries = &history.entries[..remote_len];
+            validate_releases(&history)?;
+            ws.releases = merged_releases;
+            return Ok(Transfer {
+                frontier: ws.repo.frontier_id(),
+                ..Transfer::default()
+            });
+        }
         return Err("invalid or older remote checkpoint".into());
     }
 
@@ -2947,10 +3012,6 @@ fn pull_from_store_locked(
         }
     }
 
-    let mut combined_crls = ws.signed_crls.clone();
-    if let Some(c) = crl {
-        combined_crls.push(c.clone());
-    }
     let mut stats = Transfer {
         frontier: latest.frontier_id.clone(),
         ..Transfer::default()
@@ -3072,6 +3133,21 @@ fn pull_from_store_locked(
             || cosigner.is_some_and(|c| is_actor_revoked_for_pull(ws, &combined_crls, c))
         {
             return Err("Incoming patch signed or co-signed by a revoked actor".into());
+        }
+    }
+    let history = crate::range::History {
+        registry: &ws.registry,
+        tracks: &ws.tracks,
+        genesis: &initial,
+        entries: log.entries.try_as_slice()?,
+        tips: &inventory.frontier_tips,
+        latest: latest.frontier_index,
+        excised: &verified_excised,
+    };
+    validate_releases(&history)?;
+    if is_diverged {
+        for record in ws.releases.values() {
+            history.verify_release(record)?;
         }
     }
     let graph = store.download_checkpoint(ws, &latest, &mut stats)?;
@@ -3260,6 +3336,7 @@ fn pull_from_store_locked(
                 private_key_b64: None,
             });
     }
+    ws.releases = merged_releases;
     ws.install_synced_history(log, repo);
     ws.record_remote_sync_anchor(
         remote_key,

@@ -843,3 +843,71 @@ fn release_cli_warns_on_low_leaves_fails_closed_on_exhaustion_and_rotates_hss_su
         ],
     );
 }
+
+#[test]
+fn immutable_registry_and_withdrawal() {
+    let tmp = init_workspace();
+    let root = &tmp.path().join("project");
+    ket(
+        root,
+        &[
+            "release",
+            "keygen",
+            "--pin",
+            "--heights",
+            "5",
+            "--levels",
+            "1",
+        ],
+    );
+    fs::write(root.join("SHA512SUMS"), "checksum").unwrap();
+    ket(
+        root,
+        &[
+            "release",
+            "create",
+            "dev",
+            "--track",
+            "dev",
+            "--sha512sums",
+            "SHA512SUMS",
+            "--title",
+            "Preview",
+        ],
+    );
+    run_out(root, &["checkout", "dev"], false);
+    ket(root, &["checkout", "release:dev"]);
+    ket(
+        root,
+        &["release", "verify", "dev", "--sha512sums", "SHA512SUMS"],
+    );
+    fs::write(root.join("SHA512SUMS"), "tampered").unwrap();
+    run_out(
+        root,
+        &["release", "verify", "dev", "--sha512sums", "SHA512SUMS"],
+        false,
+    );
+    ket(
+        root,
+        &["release", "create", "winter-preview", "--frontier", "F0"],
+    );
+    ket(root, &["diff", "release:dev..winter-preview", "--json"]);
+    ket(root, &["track", "create", "lts", "--from", "release:dev"]);
+    ket(
+        root,
+        &["release", "withdraw", "dev", "--reason", "bad build"],
+    );
+    run_out(root, &["release", "create", "dev"], false);
+    run_out(
+        root,
+        &["release", "withdraw", "dev", "--reason", "again"],
+        false,
+    );
+    let verified: Value = serde_json::from_str(&ket(root, &["release", "verify", "dev"])).unwrap();
+    assert_eq!(verified["withdrawn"], true);
+    assert_eq!(verified["signatureValid"], true);
+    let shown: Value = serde_json::from_str(&ket(root, &["release", "show", "dev"])).unwrap();
+    assert_eq!(shown["record"]["withdrawal"]["reason"], "bad build");
+    let list: Value = serde_json::from_str(&ket(root, &["release", "list"])).unwrap();
+    assert_eq!(list.as_array().unwrap().len(), 2);
+}

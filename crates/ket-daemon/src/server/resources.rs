@@ -2,11 +2,12 @@ use super::state::Snapshot;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
-const RESOURCES: [(&str, &str); 5] = [
+const RESOURCES: &[(&str, &str)] = &[
     ("ket://goals", "Goals"),
     ("ket://frontier", "Frontier"),
     ("ket://status", "Workspace status"),
     ("ket://superpositions", "Active superpositions"),
+    ("ket://releases", "Signed releases"),
     ("ket://tracks", "Tracks and proposals"),
 ];
 
@@ -24,9 +25,9 @@ fn dispatch(
 ) -> Result<Value, (i32, String)> {
     match method {
         "resources/list" => {
-            return Ok(json!({"resources": RESOURCES.map(|(uri,name)| json!({
+            return Ok(json!({"resources": RESOURCES.iter().map(|(uri,name)| json!({
                 "uri":uri, "name":name, "mimeType":"application/json"
-            }))}))
+            })).collect::<Vec<_>>()}))
         }
         "resources/templates/list" => {
             return Ok(json!({"resourceTemplates":[{
@@ -54,6 +55,10 @@ fn dispatch(
     }
     let body = match uri {
         "ket://status" => view.status.clone(),
+        "ket://releases" => {
+            crate::releases::discovery(&view.releases, &view.release_roots, &Value::Null)
+                .map_err(|e| (-32603, e))?
+        }
         "ket://tracks" => view.tracks.clone(),
         "ket://goals" => view.goals.clone(),
         "ket://frontier" => json!({"frontier": view.frontier, "tips": view.tips,
@@ -97,6 +102,7 @@ pub(super) fn affected(uri: &str, event: &str) -> bool {
         "excision" | "reset" | "stream.reset" => true,
         "finality" | "pending" | "frontier.pending" => uri == "ket://status",
         "goal.updated" => uri == "ket://goals",
+        e if e.starts_with("release.") => uri == "ket://releases",
         "tracks" => uri == "ket://tracks",
         e if e.starts_with("frontier.") => uri != "ket://superpositions",
         e if e.starts_with("superposition.")

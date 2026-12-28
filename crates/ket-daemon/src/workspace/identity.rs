@@ -265,6 +265,9 @@ pub(crate) fn compute_state_trust_anchor_mac(
     if !state.excision_records.is_empty() {
         canonical["excisionRecords"] = serde_json::json!(&state.excision_records);
     }
+    if !state.releases.is_empty() {
+        canonical["releases"] = serde_json::json!(&state.releases);
+    }
     if !state.remote_sync_anchors.is_empty() {
         canonical["remoteSyncAnchors"] = serde_json::json!(&state.remote_sync_anchors);
     }

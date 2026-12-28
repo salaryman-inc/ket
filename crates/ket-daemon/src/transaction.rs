@@ -580,6 +580,7 @@ mod tests {
             goals: BTreeMap::new(),
             consumed_action_nonces: vec![],
             excision_records: vec![],
+            releases: BTreeMap::new(),
             remote_sync_anchors: BTreeMap::new(),
             trust_anchor_mac: None,
         };
