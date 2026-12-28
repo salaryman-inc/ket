@@ -18,9 +18,9 @@ use ket_daemon::workspace::{
     dry_check_human_lens, land_human_lens_with_options, LensLandOptions,
 };
 use ket_daemon::{
-    export_frontier_to_git_with_options, init_ket_workspace_with_mode, open_human_lens,
+    export_frontier_to_git_with_options, init_ket_workspace_with_options, open_human_lens,
     register_lens, serve_stdio, sync_human_lens, GitExportOptions, InitKeyMode, KetHttpDaemon,
-    KetWorkspaceServer, LensRegistryEntry, McpProfile,
+    KetWorkspaceServer, LensRegistryEntry, McpProfile, TracksConfig,
 };
 use ket_lang::{
     create_default_language_registry, unsafe_unsandboxed_env_enabled, SandboxPolicy,
@@ -71,6 +71,9 @@ enum Commands {
         /// Recover an interrupted init by verifying and enrolling an existing private key file
         #[arg(long, conflicts_with = "new_identity")]
         recover_key: Option<PathBuf>,
+        /// Comma-separated declarative track topology (e.g. `main` or `dev,staging,prod`)
+        #[arg(long, value_delimiter = ',')]
+        tracks: Option<Vec<String>>,
     },
     /// Open a local IDE Lens workspace from the active Frontier
     Open {
@@ -272,7 +275,10 @@ fn main() {
     let result = std::thread::Builder::new()
         .name("ket-main".to_string())
         .stack_size(8 * 1024 * 1024)
-        .spawn(|| run(Cli::parse()))
+        .spawn(|| {
+            let cli = Cli::parse();
+            run(cli)
+        })
         .map_err(|e| format!("Failed to spawn CLI execution thread: {e}"))
         .and_then(|handle| {
             handle
@@ -347,6 +353,7 @@ fn run(cli: Cli) -> Result<(), String> {
             actor,
             new_identity,
             recover_key,
+            tracks,
         } => {
             let store_root = store.as_ref().unwrap_or(&src_dir);
             if store_root.join(".ket/config.json").exists() {
@@ -354,6 +361,10 @@ fn run(cli: Cli) -> Result<(), String> {
                     "Workspace already initialized. Refusing to replace keys or policies".into(),
                 );
             }
+            let tracks_cfg = match tracks {
+                Some(ref names) => Some(TracksConfig::from_track_names(names, true)?),
+                None => None,
+            };
             let mode = if let Some(path) = recover_key {
                 InitKeyMode::RecoverKey(path)
             } else if new_identity {
@@ -361,8 +372,13 @@ fn run(cli: Cli) -> Result<(), String> {
             } else {
                 InitKeyMode::Default
             };
-            let (cfg, key, kp) =
-                init_ket_workspace_with_mode(store_root, actor.as_deref(), None, &mode)?;
+            let (cfg, key, kp) = init_ket_workspace_with_options(
+                store_root,
+                actor.as_deref(),
+                None,
+                &mode,
+                tracks_cfg,
+            )?;
             if store.is_none() {
                 let mut ws = KetWorkspaceServer::new(&src_dir, None, McpProfile::Full)?;
                 ws.with_snapshot(daily::initialize)?;
@@ -411,7 +427,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     cert_file: None,
                     key_file: None,
                     allowed_modules: Vec::new(),
-                    allowed_envs: Vec::new(),
+                    allowed_tracks: Vec::new(),
                     created_at: now,
                 },
             );
@@ -928,4 +944,70 @@ fn run(cli: Cli) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_types_stay_compact_and_init_fits_under_1mib_stack() {
+        assert!(
+            std::mem::size_of::<Cli>() <= 512,
+            "Cli stack size regressed to {} bytes",
+            std::mem::size_of::<Cli>()
+        );
+        assert!(
+            std::mem::size_of::<daily::Command>() <= 128,
+            "daily::Command stack size regressed to {} bytes",
+            std::mem::size_of::<daily::Command>()
+        );
+
+        let handle = std::thread::Builder::new()
+            .name("ket-1mib-stack-test".into())
+            .stack_size(1024 * 1024)
+            .spawn(|| -> Result<(), String> {
+                let parsed = Cli::try_parse_from(["ket", "init", "--tracks", "main"])
+                    .map_err(|e| e.to_string())?;
+                assert!(matches!(parsed.command, Commands::Init { .. }));
+
+                let tmp = std::env::temp_dir().join(format!(
+                    "ket_1mib_stack_{}_{}",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_nanos()
+                ));
+                let _ = std::fs::remove_dir_all(&tmp);
+                std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+
+                let key_home = tmp.join("key_home");
+                std::fs::create_dir_all(&key_home).map_err(|e| e.to_string())?;
+                let store_root = tmp.join(".ket");
+                let tracks_cfg = TracksConfig::from_track_names(&["main".to_string()], true)?;
+                init_ket_workspace_with_options(
+                    &store_root,
+                    Some("stack-tester"),
+                    Some(&key_home),
+                    &InitKeyMode::NewIdentity,
+                    Some(tracks_cfg),
+                )?;
+                let mut ws = KetWorkspaceServer::new_with_key_home(
+                    &tmp,
+                    None,
+                    McpProfile::Full,
+                    Some(key_home),
+                )?;
+                ws.with_snapshot(daily::initialize)?;
+                let _ = std::fs::remove_dir_all(&tmp);
+                Ok(())
+            })
+            .expect("spawn 1 MiB stack thread");
+
+        handle
+            .join()
+            .expect("1 MiB stack thread panicked")
+            .expect("1 MiB stack init failed");
+    }
 }

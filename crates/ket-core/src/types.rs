@@ -597,7 +597,8 @@ pub struct LandingAuthorization {
     pub version: u32,
     pub patch_digest_sha512: String,
     pub workspace_id: String,
-    pub target_env: String,
+    #[serde(alias = "targetEnv")]
+    pub target_track: String,
     pub solve_mode: String,
     #[serde(
         default,

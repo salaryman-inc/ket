@@ -29,25 +29,25 @@ pub use workspace::{
     deliver_webhook_json, dry_check_human_lens, evaluate_lens_check_edit, export_frontier_to_git,
     export_frontier_to_git_with_options, flush_webhook_outbox, flush_webhook_outbox_redacted,
     generate_action_nonce, human_lens_status, hydrate_lens_asset, hydrate_lens_cone,
-    init_ket_workspace, init_ket_workspace_in, init_ket_workspace_with_mode, land_human_lens,
-    land_human_lens_detailed, land_human_lens_with_daemon, land_human_lens_with_options,
-    load_lens_conflicts_sidecar, load_lens_registry, load_pinned_release_trust_roots,
-    open_agent_lens, open_human_lens, open_human_lens_with_mode, open_lens_for_actor,
-    refresh_lens_after_resolve, refresh_lens_conflicts_sidecar, register_lens, sign_read_args,
-    sign_rpc_action, sync_human_lens, sync_human_lens_with_mode, unregister_lens,
-    update_lens_conflicts_sidecar, validate_external_key_path, verify_webhook_signature,
-    CausalConflictDetail, ConcurrentChangeKind, ConcurrentModificationWarning,
-    ContractDriftWarning, DecryptedGraphView, EnvironmentsConfig, FileMetadataStamp,
-    GrantScopeReport, HttpProposalWebhookHook, InitKeyMode, KetWorkspaceServer, LensBinding,
-    LensCheckEditReport, LensCheckEditRequest, LensCheckReport, LensConflictsSidecar,
+    init_ket_workspace, init_ket_workspace_in, init_ket_workspace_with_mode,
+    init_ket_workspace_with_options, land_human_lens, land_human_lens_detailed,
+    land_human_lens_with_daemon, land_human_lens_with_options, load_lens_conflicts_sidecar,
+    load_lens_registry, load_pinned_release_trust_roots, open_agent_lens, open_human_lens,
+    open_human_lens_with_mode, open_lens_for_actor, refresh_lens_after_resolve,
+    refresh_lens_conflicts_sidecar, register_lens, sign_read_args, sign_rpc_action,
+    sync_human_lens, sync_human_lens_with_mode, unregister_lens, update_lens_conflicts_sidecar,
+    validate_external_key_path, verify_webhook_signature, CausalConflictDetail,
+    ConcurrentChangeKind, ConcurrentModificationWarning, ContractDriftWarning, DecryptedGraphView,
+    FileMetadataStamp, GrantScopeReport, HttpProposalWebhookHook, InitKeyMode, KetWorkspaceServer,
+    LensBinding, LensCheckEditReport, LensCheckEditRequest, LensCheckReport, LensConflictsSidecar,
     LensFileConflicts, LensLandOptions, LensLandReport, LensLandStatus, LensMaterializationMode,
     LensPatchOutcome, LensRegistry, LensRegistryEntry, LocalLensManifest, McpProfile,
     NodeChangeProvenance, PersistedKetConfig, PreservedBase, QuarantinedPatch,
     ReadOnlyWorkspaceSnapshot, RevokeScopeReport, ScopeAuditEntry, SecretAuditReport,
     SecretKeyAuditEntry, SecretNeedsRotationEntry, SetConfidentialityReport, SetSecretReport,
     SetSecretRequest, ShredScopeReport, StartupTimings, StructuralConflictDetail,
-    SuperpositionDetail, SuperpositionVariantSummary, VerificationFailureDetail, WebhookConfig,
-    WebhookFlushReport, WebhookOutbox, WebhookOutboxEntry, WebhookOutboxStatus,
+    SuperpositionDetail, SuperpositionVariantSummary, TracksConfig, VerificationFailureDetail,
+    WebhookConfig, WebhookFlushReport, WebhookOutbox, WebhookOutboxEntry, WebhookOutboxStatus,
     WorkspaceDirFingerprint, LENS_CONFLICTS_SCHEMA_VERSION,
 };
 
@@ -387,7 +387,7 @@ mod tests {
         })
         .unwrap();
         ws.update_policy("prod-approver", |p, _| {
-            p.can_approve_envs = vec!["prod".to_string()];
+            p.can_approve_tracks = vec!["prod".to_string()];
         })
         .unwrap();
         let recovery_kp = LmsReleaseKeyPair::generate_with_params(
@@ -575,7 +575,7 @@ mod tests {
             json!({
                 "slug": "promo-deal",
                 "author": "agent-http",
-                "baseEnv": "prod",
+                "baseTrack": "prod",
                 "patchIds": [pid]
             }),
             &agent_http,
@@ -597,7 +597,7 @@ mod tests {
     }
 
     #[test]
-    fn default_proposal_base_reads_environments_config_and_emits_lifecycle_events() {
+    fn default_proposal_base_reads_tracks_config_and_emits_lifecycle_events() {
         let src = tempfile::tempdir().unwrap();
         let store = tempfile::tempdir().unwrap();
         fs::write(
@@ -616,10 +616,13 @@ mod tests {
         )
         .unwrap();
         attach_oxc_fallback_if_no_tsc(&mut ws);
-        ws.environments_config = Some(EnvironmentsConfig {
-            default_proposal_base: Some("staging".to_string()),
-        });
-        ws.set_env_require_approval("staging", true).unwrap();
+        let mut tracks_cfg = ws.effective_tracks_config();
+        tracks_cfg.default_proposal_base = Some("staging".to_string());
+        if let Some(def) = tracks_cfg.definitions.get_mut("staging") {
+            def.require_approval = true;
+        }
+        ws.tracks_config = Some(tracks_cfg);
+        ws.set_track_require_approval("staging", true).unwrap();
         let bot = ActorKeyPair::generate("bot").unwrap();
         ws.register_public_key_agent("bot", &bot.public_key_b64, CapabilityPolicy::default());
         ws.persist_all().unwrap();
@@ -658,7 +661,7 @@ mod tests {
             &bot,
         );
         assert_eq!(created["ok"], true, "{created}");
-        assert_eq!(created["proposal"]["baseEnv"], "staging");
+        assert_eq!(created["proposal"]["baseTrack"], "staging");
 
         let approved = signed_call(
             &mut ws,
@@ -671,27 +674,27 @@ mod tests {
         );
         assert_eq!(approved["ok"], true, "{approved}");
 
-        let promoted = signed_call(
+        let integrated = signed_call(
             &mut ws,
-            "ket_promote",
+            "ket_integrate",
             json!({
                 "proposalSlug": "default-base-prop",
-                "toEnv": "staging",
-                "promotedBy": "reviewer"
+                "toTrack": "staging",
+                "integratedBy": "reviewer"
             }),
             &reviewer,
         );
-        assert_eq!(promoted["ok"], true, "{promoted}");
+        assert_eq!(integrated["ok"], true, "{integrated}");
 
         let kinds: Vec<&str> = ws
-            .envs
+            .tracks
             .emitted_events
             .iter()
             .map(|e| e.kind.as_event_name())
             .collect();
         assert_eq!(
             kinds,
-            vec!["proposal.created", "proposal.approved", "proposal.promoted"]
+            vec!["proposal.created", "proposal.approved", "proposal.integrated"]
         );
     }
 
@@ -957,13 +960,13 @@ mod tests {
                 &human,
             ),
             (
-                "ket_promote",
-                json!({"fromEnv":"dev","toEnv":"staging","promotedBy":"reviewer"}),
+                "ket_integrate",
+                json!({"fromTrack":"dev","toTrack":"staging","integratedBy":"reviewer"}),
                 &human,
             ),
             (
-                "ket_promote",
-                json!({"proposalSlug":"feature","toEnv":"prod","promotedBy":"reviewer"}),
+                "ket_integrate",
+                json!({"proposalSlug":"feature","toTrack":"prod","integratedBy":"reviewer"}),
                 &human,
             ),
             (
@@ -981,22 +984,22 @@ mod tests {
             attach_oxc_fallback_if_no_tsc(&mut ws);
             let res = signed_call(&mut ws, name, args, signer_key);
             assert_eq!(res["ok"], true, "{name}: {res}");
-            let before = ws.call_tool("ket_envs", &json!({})).unwrap();
+            let before = ws.call_tool("ket_tracks", &json!({})).unwrap();
             drop(ws);
-            let after = open().call_tool("ket_envs", &json!({})).unwrap();
+            let after = open().call_tool("ket_tracks", &json!({})).unwrap();
             assert_eq!(after["proposals"], before["proposals"], "{name}");
-            assert_eq!(after["environments"], before["environments"], "{name}");
+            assert_eq!(after["tracks"], before["tracks"], "{name}");
         }
         let ws = open();
         assert!(ws.repo.pending_patches.is_empty());
-        assert!(ws.envs.proposals["draft"].patch_ids.is_empty());
+        assert!(ws.tracks.proposals["draft"].patch_ids.is_empty());
         assert_eq!(
-            ws.envs.environments["prod"].patch_ids,
+            ws.tracks.tracks["prod"].patch_ids,
             [edit["patchId"].as_str().unwrap()]
         );
         assert_eq!(
-            ws.envs.environments["staging"].patch_ids,
-            ws.envs.environments["prod"].patch_ids
+            ws.tracks.tracks["staging"].patch_ids,
+            ws.tracks.tracks["prod"].patch_ids
         );
     }
 
@@ -1037,8 +1040,8 @@ mod tests {
         assert_eq!(l2["status"], "collapsed");
         assert_eq!(ws.repo.frontier_id(), "F2");
         let mat_dev = ws
-            .envs
-            .materialize_graph(&ws.envs.environments["dev"].patch_ids)
+            .tracks
+            .materialize_graph(&ws.tracks.tracks["dev"].patch_ids)
             .unwrap();
         assert!(mat_dev.get_node("fn_m_f").unwrap().body.contains("return 2"));
         drop(ws);
@@ -1133,10 +1136,10 @@ mod tests {
             &key_a,
         );
         assert_eq!(landed["status"], "collapsed");
-        assert!(ws.envs.environments["prod"].patch_ids.is_empty());
+        assert!(ws.tracks.tracks["prod"].patch_ids.is_empty());
         assert!(ws
-            .envs
-            .materialize_graph(&ws.envs.environments["prod"].patch_ids)
+            .tracks
+            .materialize_graph(&ws.tracks.tracks["prod"].patch_ids)
             .unwrap()
             .get_node("fn_m_f")
             .unwrap()
@@ -1151,10 +1154,10 @@ mod tests {
             McpProfile::Full,
         )
         .unwrap();
-        assert!(reopened.envs.environments["prod"].patch_ids.is_empty());
+        assert!(reopened.tracks.tracks["prod"].patch_ids.is_empty());
         let prod_graph = reopened
-            .envs
-            .materialize_graph(&reopened.envs.environments["prod"].patch_ids)
+            .tracks
+            .materialize_graph(&reopened.tracks.tracks["prod"].patch_ids)
             .unwrap();
         assert!(prod_graph
             .get_node("fn_m_f")
@@ -1162,8 +1165,8 @@ mod tests {
             .body
             .contains("return 0"));
         let dev_graph = reopened
-            .envs
-            .materialize_graph(&reopened.envs.environments["dev"].patch_ids)
+            .tracks
+            .materialize_graph(&reopened.tracks.tracks["dev"].patch_ids)
             .unwrap();
         assert!(dev_graph
             .get_node("fn_m_f")
@@ -1622,14 +1625,14 @@ mod tests {
                     "actorId": "bot-1",
                     "module": "m",
                     "symbol": "other",
-                    "targetEnv": "prod",
+                    "targetTrack": "prod",
                     "code": "export function other(x: number): number { return x + 2; }",
                 }),
             )
             .unwrap();
         assert_eq!(direct_prod["ok"], false);
         assert_eq!(direct_prod["status"], "security_rejected");
-        assert!(ws.envs.environments["prod"].patch_ids.is_empty());
+        assert!(ws.tracks.tracks["prod"].patch_ids.is_empty());
 
         let queued = signed_call(
             &mut ws,
@@ -1647,7 +1650,7 @@ mod tests {
         let prop_created = signed_call(
             &mut ws,
             "ket_proposal_create",
-            json!({ "slug": "feat-other", "author": "bot-1", "baseEnv": "prod", "patchIds": [q_pid] }),
+            json!({ "slug": "feat-other", "author": "bot-1", "baseTrack": "prod", "patchIds": [q_pid] }),
             &bot1,
         );
         assert_eq!(prop_created["ok"], true, "{prop_created}");
@@ -1834,8 +1837,8 @@ mod tests {
         assert!(clean_read["code"].as_str().unwrap().contains("return x + 100;"));
 
         let dev_graph = ws
-            .envs
-            .materialize_graph(&ws.envs.environments["dev"].patch_ids)
+            .tracks
+            .materialize_graph(&ws.tracks.tracks["dev"].patch_ids)
             .unwrap();
         assert!(dev_graph.get_node("fn_m_pay").unwrap().body.contains("return x;"));
         assert!(dev_graph
@@ -1937,7 +1940,7 @@ mod tests {
             )
             .unwrap();
             ws.log.append(patch.clone()).unwrap();
-            ws.envs.land_in_env("dev", patch.clone()).unwrap();
+            ws.tracks.land_in_track("dev", patch.clone()).unwrap();
             ws.finality.settle_with_reason(&patch.id, "test-settled");
         };
 
@@ -2300,7 +2303,7 @@ mod tests {
         )
         .unwrap();
         ws.log.append(remove_patch.clone()).unwrap();
-        ws.envs.land_in_env("dev", remove_patch.clone()).unwrap();
+        ws.tracks.land_in_track("dev", remove_patch.clone()).unwrap();
         ws.finality
             .settle_with_reason(&remove_patch.id, "test-settled");
 
@@ -2354,7 +2357,7 @@ mod tests {
         )
         .unwrap();
         ws.log.append(bob_patch.clone()).unwrap();
-        ws.envs.land_in_env("dev", bob_patch.clone()).unwrap();
+        ws.tracks.land_in_track("dev", bob_patch.clone()).unwrap();
         ws.finality
             .settle_with_reason(&bob_patch.id, "test-settled");
 
@@ -3400,7 +3403,7 @@ mod tests {
             &qa_bot.public_key_b64,
             CapabilityPolicy {
                 can_approve_proposals: true,
-                can_approve_envs: vec!["staging".into()],
+                can_approve_tracks: vec!["staging".into()],
                 ..CapabilityPolicy::default()
             },
         );
@@ -3420,7 +3423,7 @@ mod tests {
             &release_bot.public_key_b64,
             CapabilityPolicy {
                 can_approve_proposals: true,
-                can_approve_envs: vec!["prod".into()],
+                can_approve_tracks: vec!["prod".into()],
                 can_excise_actors: true,
                 ..CapabilityPolicy::default()
             },
@@ -3512,7 +3515,7 @@ mod tests {
             json!({
                 "slug": "feat-agent-approved",
                 "author": "coder-bot",
-                "baseEnv": "prod",
+                "baseTrack": "prod",
                 "patchIds": [landed_pid]
             }),
             &coder,
@@ -3540,17 +3543,17 @@ mod tests {
             &release_bot,
         );
         assert_eq!(rel_ok["ok"], true, "{rel_ok}");
-        let promoted = signed_call(
+        let integrated = signed_call(
             &mut ws,
-            "ket_promote",
+            "ket_integrate",
             json!({
                 "proposalSlug": "feat-agent-approved",
-                "toEnv": "prod",
-                "promotedBy": "release-bot"
+                "toTrack": "prod",
+                "integratedBy": "release-bot"
             }),
             &release_bot,
         );
-        assert_eq!(promoted["ok"], true, "{promoted}");
+        assert_eq!(integrated["ok"], true, "{integrated}");
 
         let mut p_drop = ket_core::CausalPatch {
             id: "p_drop".into(),

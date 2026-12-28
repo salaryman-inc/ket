@@ -10,7 +10,7 @@
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 use hmac::{Hmac, Mac};
-use ket_core::PersistedEnvState;
+use ket_core::PersistedTrackState;
 use ket_crypto::persistence::{ensure_directory, write_atomic, WorkspaceLock};
 use ket_crypto::{
     CapabilityPolicy, LmsReleaseAttestation, OrgCapabilityPolicy, ReleaseTrustRoot,
@@ -1854,7 +1854,7 @@ pub struct RepoRecord {
     #[serde(default)]
     pub release_attestations: Vec<LmsReleaseAttestation>,
     #[serde(default)]
-    pub env_state: PersistedEnvState,
+    pub track_state: PersistedTrackState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github_repository_id: Option<String>,
     #[serde(default)]
@@ -2828,13 +2828,19 @@ impl<B: SqlTableBackend> MetadataStore for StructuredSqlMetadataStore<B> {
         expected_version: u64,
         mut updated: RepoRecord,
     ) -> Result<RepoRecord, StorageError> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct RepoVersionOnly {
+            #[serde(default)]
+            version: u64,
+        }
         validate_identifier(&updated.org, "org")?;
         validate_identifier(&updated.repo, "repo")?;
         let pk = updated.namespace();
         let Some(existing_raw) = self.backend.select_row("repos", &pk)? else {
             return Err(StorageError::NotFound(format!("repo '{pk}' not found")));
         };
-        let existing: RepoRecord = serde_json::from_str(&existing_raw)
+        let existing: RepoVersionOnly = serde_json::from_str(&existing_raw)
             .map_err(|e| StorageError::Codec(e.to_string()))?;
         if existing.version != expected_version {
             return Err(StorageError::Conflict(format!(
@@ -2856,6 +2862,14 @@ impl<B: SqlTableBackend> MetadataStore for StructuredSqlMetadataStore<B> {
     }
 
     fn commit_sync_atomic(&self, commit: SyncCommit) -> Result<RepoRecord, StorageError> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct RepoVersionHead {
+            #[serde(default)]
+            version: u64,
+            #[serde(default)]
+            head: Option<SyncHead>,
+        }
         let org = commit.updated_repo.org.clone();
         let repo_name = commit.updated_repo.repo.clone();
         validate_identifier(&org, "org")?;
@@ -2866,7 +2880,7 @@ impl<B: SqlTableBackend> MetadataStore for StructuredSqlMetadataStore<B> {
         let Some(existing_raw) = self.backend.select_row("repos", &pk)? else {
             return Err(StorageError::NotFound(format!("repo '{pk}' not found")));
         };
-        let existing: RepoRecord = serde_json::from_str(&existing_raw)
+        let existing: RepoVersionHead = serde_json::from_str(&existing_raw)
             .map_err(|e| StorageError::Codec(e.to_string()))?;
         if existing.version != commit.expected_version {
             return Err(StorageError::Conflict(format!(
@@ -3187,7 +3201,7 @@ mod tests {
             tip_state: None,
             release_trust_roots: vec![],
             release_attestations: vec![],
-            env_state: PersistedEnvState::default(),
+            track_state: PersistedTrackState::default(),
             github_repository_id: None,
             enrolled_keys: BTreeMap::new(),
             enrolled_policies: BTreeMap::new(),

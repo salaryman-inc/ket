@@ -35,7 +35,7 @@ pub mod event_types {
     pub const PROPOSAL_CREATED: &str = "proposal.created";
     pub const PROPOSAL_REFRESHED: &str = "proposal.refreshed";
     pub const PROPOSAL_APPROVED: &str = "proposal.approved";
-    pub const PROPOSAL_PROMOTED: &str = "proposal.promoted";
+    pub const PROPOSAL_INTEGRATED: &str = "proposal.integrated";
     pub const PROPOSAL_DELETED: &str = "proposal.deleted";
     pub const PROPOSAL_UPDATED: &str = "proposal.updated";
 

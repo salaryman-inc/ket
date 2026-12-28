@@ -219,7 +219,7 @@ fn two_certified_proxies_and_stdio_observe_land_conflict_and_resolution() {
         "ket://node/{id}"
     );
     assert_eq!(a.read(frontier)["frontier"], "F0");
-    assert!(a.read("ket://envs")["environments"].is_array());
+    assert!(a.read("ket://tracks")["tracks"].is_array());
     assert_eq!(
         a.rpc("tools/list", json!({}))["tools"][0]["inputSchema"]["type"],
         "object"
@@ -431,7 +431,7 @@ fn agent_signer_rejects_invalid_and_self_referencing_parents() {
 #[test]
 fn agent_signer_rejects_altered_target_env_or_solve_mode_during_preparation() {
     let (_root, mut ws, signer, _secret, request) = signer_fixture();
-    for (field, value) in [("targetEnv", "prod"), ("solveMode", "queue")] {
+    for (field, value) in [("targetTrack", "prod"), ("solveMode", "queue")] {
         let err = signer
             .forward(request.clone(), |req| {
                 let args = &req["params"]["arguments"];
@@ -480,7 +480,7 @@ fn restricted_multi_module_fixture(
             allowed_nodes: vec!["*".into()],
             scope: Some(CertScope {
                 allowed_modules,
-                allowed_envs: vec!["dev".into()],
+                allowed_tracks: vec!["dev".into()],
                 ..CertScope::default()
             }),
             issuer_cert_id: None,
@@ -997,7 +997,7 @@ fn restricted_module_client_resolves_superposition_with_minimal_context_and_chec
             allowed_nodes: vec!["*".into()],
             scope: Some(CertScope {
                 allowed_modules: vec!["billing".into()],
-                allowed_envs: vec!["dev".into()],
+                allowed_tracks: vec!["dev".into()],
                 ..CertScope::default()
             }),
             issuer_cert_id: None,
@@ -1149,7 +1149,7 @@ fn excision_invalidates_frontier_cache_via_merkle_root_and_tauri_handler_binds_m
             allowed_nodes: vec!["*".into()],
             scope: Some(CertScope {
                 allowed_modules: vec!["billing".into()],
-                allowed_envs: vec!["dev".into()],
+                allowed_tracks: vec!["dev".into()],
                 ..CertScope::default()
             }),
             issuer_cert_id: None,
@@ -1172,7 +1172,7 @@ fn excision_invalidates_frontier_cache_via_merkle_root_and_tauri_handler_binds_m
             allowed_nodes: vec!["*".into()],
             scope: Some(CertScope {
                 allowed_modules: vec!["billing".into()],
-                allowed_envs: vec!["dev".into()],
+                allowed_tracks: vec!["dev".into()],
                 ..CertScope::default()
             }),
             issuer_cert_id: None,
@@ -1327,7 +1327,7 @@ fn excision_invalidates_frontier_cache_via_merkle_root_and_tauri_handler_binds_m
             allowed_nodes: vec!["*".into()],
             scope: Some(CertScope {
                 allowed_modules: vec!["commands".into(), "__tauri__".into()],
-                allowed_envs: vec!["dev".into()],
+                allowed_tracks: vec!["dev".into()],
                 ..CertScope::default()
             }),
             issuer_cert_id: None,
@@ -2375,7 +2375,7 @@ fn short_ttl_hosted_ca_oidc_renewal_rotates_and_revocation_fails_closed() {
             allowed_nodes: vec!["*".into()],
             requested_scope: CertScope {
                 allowed_modules: vec!["m".into()],
-                allowed_envs: vec!["dev".into()],
+                allowed_tracks: vec!["dev".into()],
                 allowed_repos: vec!["acme/app".into()],
                 ..CertScope::default()
             },
@@ -2622,7 +2622,7 @@ fn delegated_ca_renewal_via_ca_delegate_rotates_and_rejects_revoked_parent() {
             allowed_nodes: vec!["*".into()],
             requested_scope: CertScope {
                 allowed_modules: vec!["*".into()],
-                allowed_envs: vec!["dev".into()],
+                allowed_tracks: vec!["dev".into()],
                 allowed_repos: vec!["acme/app".into()],
                 can_issue_certs: true,
                 ..CertScope::default()
@@ -2645,7 +2645,7 @@ fn delegated_ca_renewal_via_ca_delegate_rotates_and_rejects_revoked_parent() {
             allowed_nodes: vec!["fn_m_*".into()],
             scope: Some(CertScope {
                 allowed_modules: vec!["m".into()],
-                allowed_envs: vec!["dev".into()],
+                allowed_tracks: vec!["dev".into()],
                 allowed_repos: vec!["acme/app".into()],
                 ..CertScope::default()
             }),

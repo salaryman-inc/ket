@@ -1,6 +1,6 @@
 use super::vcs::{checked, History, Repo};
 use super::{body, micros, node, patch, Report, Result, Track};
-use ket_core::{CausalPatch, Edge, EdgeKind, EnvironmentManager, GraphOp, KetRepo, SemanticGraph};
+use ket_core::{CausalPatch, Edge, EdgeKind, GraphOp, KetRepo, SemanticGraph, TrackManager};
 use ket_crypto::partition_for_excision;
 use ket_daemon::{ContentObjectStore, KetWorkspaceServer, McpProfile};
 use ket_lang::{LanguageAdapter, RustLanguageAdapter};
@@ -417,7 +417,7 @@ fn proposals(report: &mut Report<'_>, system: System) -> Result<()> {
     let mut us = 0.0;
     let combined_us;
     if system == System::Ket {
-        let mut manager = EnvironmentManager::new(graph);
+        let mut manager = TrackManager::new(graph);
         let mut ids = vec![];
         for i in 0..10 {
             let p = mutation(i);
@@ -429,7 +429,7 @@ fn proposals(report: &mut Report<'_>, system: System) -> Result<()> {
             let mut p = mutation(i);
             p.co_signed = true;
             let start = Instant::now();
-            manager.land_in_env("prod", p)?;
+            manager.land_in_track("prod", p)?;
             us += micros(start);
             conflicts += manager
                 .proposals
@@ -445,7 +445,7 @@ fn proposals(report: &mut Report<'_>, system: System) -> Result<()> {
         let start = Instant::now();
         let combined = manager.create_proposal("combined", "agent", "prod", ids)?;
         combined_us = micros(start);
-        let mut all = manager.environments["prod"].patch_ids.clone();
+        let mut all = manager.tracks["prod"].patch_ids.clone();
         all.extend(combined.patch_ids);
         if !combined.clean || manager.materialize_graph(&all)? != expected {
             return Err("incorrect combined ket proposal".into());

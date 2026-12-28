@@ -1,6 +1,6 @@
 use super::{KetWorkspaceServer, KeyRegistry, PatchLogStore, Result, WorkspaceState};
 use crate::FrontierCheckpoint;
-use ket_core::{CausalPatch, EnvironmentManager, GraphOp, SemanticGraph};
+use ket_core::{CausalPatch, GraphOp, SemanticGraph, TrackManager};
 use ket_crypto::{
     canonical_proposal_approval_payload, verify_landing_approval, verify_patch_signature,
 };
@@ -46,7 +46,7 @@ pub(super) fn check(
             let superseded = patch.mutates.iter().any(|op| {
                 matches!(op,
                 GraphOp::ResolveSuperposition{supersedes,..} if supersedes.contains(parent))
-            }) && state.is_some_and(|s| s.env.patch_catalog.contains_key(parent));
+            }) && state.is_some_and(|s| s.track.patch_catalog.contains_key(parent));
             if parent == &patch.id
                 || !unique.insert(parent)
                 || (!committed.contains(parent) && !superseded)
@@ -59,7 +59,7 @@ pub(super) fn check(
         }
     }
     let empty = BTreeSet::new();
-    let excised = state.map_or(&empty, |s| &s.env.excised_patch_ids);
+    let excised = state.map_or(&empty, |s| &s.track.excised_patch_ids);
     if let Some(s) = state {
         if s.log_tip
             .as_ref()
@@ -186,8 +186,8 @@ fn check_state(
     genesis: &SemanticGraph,
     expected_workspace_id: &str,
 ) -> Result<()> {
-    let env = &s.env;
-    let excised = &env.excised_patch_ids;
+    let track_state = &s.track;
+    let excised = &track_state.excised_patch_ids;
     if !excised.is_subset(committed) {
         return Err("Unknown excised patch in state.json".into());
     }
@@ -206,14 +206,14 @@ fn check_state(
         }
     }
     for entry in &log.entries {
-        if env.patch_catalog.get(&entry.patch.id) != Some(&entry.patch) {
+        if track_state.patch_catalog.get(&entry.patch.id) != Some(&entry.patch) {
             return Err(format!(
                 "Patch catalog disagrees with log for {}",
                 entry.patch.id
             ));
         }
     }
-    for (id, patch) in &env.patch_catalog {
+    for (id, patch) in &track_state.patch_catalog {
         if id != &patch.id {
             return Err(format!("Invalid catalog ID {id}"));
         }
@@ -225,35 +225,33 @@ fn check_state(
     for patch in &s.pending {
         if !pending.insert(&patch.id)
             || committed.contains(&patch.id)
-            || env.patch_catalog.get(&patch.id) != Some(patch)
+            || track_state.patch_catalog.get(&patch.id) != Some(patch)
         {
             return Err(format!("Inconsistent pending patch {}", patch.id));
         }
     }
-    if !["dev", "staging", "prod"]
-        .iter()
-        .all(|name| env.environments.contains_key(*name))
-    {
-        return Err("Invalid environment configuration".into());
+    if track_state.tracks.is_empty() {
+        return Err("Invalid track configuration: no tracks defined".into());
     }
-    let mut manager = EnvironmentManager::new(genesis.clone());
-    manager.restore_persisted_state(env.clone());
+    let mut manager = TrackManager::new(genesis.clone());
+    manager.restore_persisted_state(track_state.clone());
+    manager.validate_topology()?;
     let valid_ids = |ids: &[String]| {
         let mut seen = BTreeSet::new();
         ids.iter().all(|id| {
-            env.patch_catalog.contains_key(id) && !excised.contains(id) && seen.insert(id)
+            track_state.patch_catalog.contains_key(id) && !excised.contains(id) && seen.insert(id)
         })
     };
-    for (name, environment) in &env.environments {
-        if name != &environment.name || !valid_ids(&environment.patch_ids) {
-            return Err(format!("Inconsistent environment {name}"));
+    for (name, track) in &track_state.tracks {
+        if name != &track.name || !valid_ids(&track.patch_ids) {
+            return Err(format!("Inconsistent track {name}"));
         }
-        manager.materialize_graph(&environment.patch_ids)?;
+        manager.materialize_graph(&track.patch_ids)?;
     }
-    for (name, proposal) in &env.proposals {
+    for (name, proposal) in &track_state.proposals {
         let mut authors = proposal.all_authors();
         for pid in &proposal.patch_ids {
-            if let Some(patch) = env.patch_catalog.get(pid) {
+            if let Some(patch) = track_state.patch_catalog.get(pid) {
                 authors.insert(patch.author.clone());
             }
         }
@@ -261,7 +259,7 @@ fn check_state(
         let approvals_valid = proposal.approvals.iter().all(|rec| {
             rec.workspace_id == expected_workspace_id
                 && rec.slug == proposal.slug
-                && env.environments.contains_key(&rec.target_env)
+                && track_state.tracks.contains_key(&rec.target_track)
                 && rec.base_frontier == proposal.base_frontier
                 && rec.patch_ids_digest == digest
                 && !authors.contains(&rec.approver_id)
@@ -269,7 +267,7 @@ fn check_state(
                     canonical_proposal_approval_payload(
                         &rec.workspace_id,
                         &rec.slug,
-                        &rec.target_env,
+                        &rec.target_track,
                         &rec.base_frontier,
                         &rec.patch_ids_digest,
                         &rec.approver_id,
@@ -281,7 +279,7 @@ fn check_state(
                 })
         });
         if name != &proposal.slug
-            || !env.environments.contains_key(&proposal.base_env)
+            || !track_state.tracks.contains_key(&proposal.base_track)
             || !valid_ids(&proposal.patch_ids)
             || proposal.approved_by.iter().any(|a| authors.contains(a))
             || !approvals_valid

@@ -497,7 +497,7 @@ pub fn prepare_legacy_recovery(
         .map(|e| e.patch.id.clone())
         .collect();
     let excised: BTreeSet<String> = loaded.state.as_ref().map_or_default(|s| {
-        s.env
+        s.track
             .excised_patch_ids
             .iter()
             .filter(|id| prefix_ids.contains(*id))
@@ -510,13 +510,22 @@ pub fn prepare_legacy_recovery(
         ws.set_key_home(Some(home.to_path_buf()));
     }
     ws.excised_patch_ids.clone_from(&excised);
+    let default_landing = ws.default_landing_track();
     for entry in loaded.entries.iter().take(report.last_verified_prefix) {
-        ws.envs.record_patch(entry.patch.clone());
+        ws.tracks.record_patch(entry.patch.clone());
         if excised.contains(&entry.patch.id) {
             ws.finality
                 .excise(&entry.patch.id, "Preserved excised prefix entry");
         } else {
-            ws.envs.land_in_env("dev", entry.patch.clone())?;
+            let target_track = entry
+                .patch
+                .authorization
+                .as_ref()
+                .map(|a| a.target_track.as_str())
+                .filter(|name| ws.tracks.tracks.contains_key(*name))
+                .unwrap_or(default_landing.as_str())
+                .to_string();
+            ws.tracks.land_in_track(&target_track, entry.patch.clone())?;
             ws.finality
                 .settle_with_reason(&entry.patch.id, "Verified prefix entry");
         }

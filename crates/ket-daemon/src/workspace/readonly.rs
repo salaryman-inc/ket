@@ -277,7 +277,7 @@ impl ReadOnlyWorkspaceSnapshot {
         let mut repo = KetRepo::new(genesis_graph.clone(), vec![]);
         let mut excised_patch_ids = BTreeSet::new();
         if let Some(st) = parsed_state {
-            excised_patch_ids = st.env.excised_patch_ids;
+            excised_patch_ids = st.track.excised_patch_ids;
             repo.frontier_tips.extend(st.frontier_tips);
             repo.pending_patches = st.pending;
             repo.active_superpositions = st.superpositions;

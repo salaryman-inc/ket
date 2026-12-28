@@ -218,7 +218,7 @@ fn ket_server_enforces_read_filtering_on_sync_mcp_and_sse() {
             issuer_cert_id: None,
             scope: Some(CertScope {
                 allowed_repos: vec!["acme/vault".to_string()],
-                allowed_envs: vec!["*".to_string()],
+                allowed_tracks: vec!["*".to_string()],
                 allowed_modules: vec!["*".to_string()],
                 allowed_read_modules: vec!["*".to_string()],
                 allowed_secret_scopes: vec!["*".to_string()],
@@ -256,7 +256,7 @@ fn ket_server_enforces_read_filtering_on_sync_mcp_and_sse() {
             issuer_cert_id: None,
             scope: Some(CertScope {
                 allowed_repos: vec!["acme/vault".to_string()],
-                allowed_envs: vec!["*".to_string()],
+                allowed_tracks: vec!["*".to_string()],
                 allowed_modules: vec!["public_api".to_string()],
                 allowed_read_modules: vec![
                     "public_api".to_string(),

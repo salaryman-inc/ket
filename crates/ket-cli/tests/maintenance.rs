@@ -232,7 +232,7 @@ fn persistence_fsck_refuses_unsigned_or_forged_rehashed_entries_bad_state_and_to
     let saved = json_file(&state);
     for pointer in [
         "/frontierTips/F1/0",
-        "/environments/dev/patchIds/0",
+        "/tracks/dev/patchIds/0",
         "/logTip",
     ] {
         let mut broken = saved.clone();
@@ -769,7 +769,7 @@ fn signed_landing_authorization_binds_env_mode_workspace_and_persists_through_qu
         "actorId": "agent-auth",
         "symbol": "price",
         "language": "py",
-        "targetEnv": "prod",
+        "targetTrack": "prod",
         "solveMode": "queue",
         "humanCoSignerId": "reviewer",
         "prepareOnly": true,
@@ -781,7 +781,7 @@ fn signed_landing_authorization_binds_env_mode_workspace_and_persists_through_qu
     let mut auth: ket_core::LandingAuthorization =
         serde_json::from_value(prepared["authorization"].clone()).unwrap();
     assert_eq!(auth.version, 1);
-    assert_eq!(auth.target_env, "prod");
+    assert_eq!(auth.target_track, "prod");
     assert_eq!(auth.solve_mode, "queue");
     assert_eq!(auth.workspace_id, ws.workspace_id());
 
@@ -792,7 +792,7 @@ fn signed_landing_authorization_binds_env_mode_workspace_and_persists_through_qu
     req["humanCoSignature"] = json!(human_sig);
 
     for (field, value) in [
-        ("targetEnv", json!("staging")),
+        ("targetTrack", json!("staging")),
         ("solveMode", json!("immediate")),
         ("intent", json!("tampered intent")),
         ("code", json!("def price():\n    return 12\n")),
@@ -815,11 +815,11 @@ fn signed_landing_authorization_binds_env_mode_workspace_and_persists_through_qu
     let solved = signed_solve(&mut reopened, &human).unwrap();
     assert_eq!(solved["ok"], true, "{solved}");
     assert!(
-        reopened.envs.environments["prod"]
+        reopened.tracks.tracks["prod"]
             .patch_ids
             .contains(&patch_id),
         "{:?}",
-        reopened.envs.environments["prod"].patch_ids
+        reopened.tracks.tracks["prod"].patch_ids
     );
     assert!(reopened.log.verify_integrity(Some(&reopened.keys)).ok);
     drop(reopened);

@@ -196,8 +196,8 @@ private def handleBatchLine (line : String) : String :=
     }
     formatAuth (authorizePatchWithContext policy patch (splitCsv extraProtCsv) (splitCsv touchedCsv))
   | ["authorize-cosigner", authorAllowed, authorNet, authorDb, authorProt, authorAllowProtEdits,
-      authorReqApp, cosignerAllowed, cosigEff, cosigWit, cosigPrev, cosigEnvs,
-      authorId, cosignerId, targetNode, hasNet, hasDb, removedW, targetEnv, envReqApp,
+      authorReqApp, cosignerAllowed, cosigEff, cosigWit, cosigPrev, cosigTracks,
+      authorId, cosignerId, targetNode, hasNet, hasDb, removedW, targetTrack, trackReqApp,
       extraProtCsv, touchedCsv] =>
     let authorPol : CapabilityPolicy := {
       allowedNodes := splitCsv authorAllowed,
@@ -214,7 +214,7 @@ private def handleBatchLine (line : String) : String :=
       canApproveEffects := cosigEff == "true",
       canApproveProtectedWitnesses := cosigWit == "true",
       canApproveProposals := cosigPrev == "true",
-      canApproveEnvs := splitCsv cosigEnvs
+      canApproveTracks := splitCsv cosigTracks
     }
     let edges : List Edge :=
       (if hasNet == "true" then [{ to := "ext_net", kind := .effect_net }] else []) ++
@@ -231,7 +231,7 @@ private def handleBatchLine (line : String) : String :=
     }
     toString (authorizeCosignerWithContext
       authorPol cosignerPol (authorReqApp == "true") patch cosignerId
-      targetEnv (envReqApp == "true") (splitCsv extraProtCsv) (splitCsv touchedCsv))
+      targetTrack (trackReqApp == "true") (splitCsv extraProtCsv) (splitCsv touchedCsv))
   | ["excise", badActor, entriesCsv] =>
     let log : List SignedPatch := (splitSemi entriesCsv).filterMap parseExcisePatch
     let part := partitionForExcision log badActor

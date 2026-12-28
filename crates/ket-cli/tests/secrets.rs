@@ -99,7 +99,7 @@ fn cli_secret_lifecycle_zero_disk_run_honest_revocation_and_zero_key_fsck() {
             "STRIPE_SECRET_KEY",
             "--type",
             "secret",
-            "--required-envs",
+            "--required-tracks",
             "prod",
         ]),
         format!("{secret_v1}\n").as_bytes(),
@@ -118,7 +118,7 @@ fn cli_secret_lifecycle_zero_disk_run_honest_revocation_and_zero_key_fsck() {
     let run_out = run_ok(ket_cmd(&repo, &alice_home).args([
         "secret",
         "run",
-        "--env",
+        "--track",
         "prod",
         "--",
         "sh",
@@ -171,7 +171,7 @@ fn cli_secret_lifecycle_zero_disk_run_honest_revocation_and_zero_key_fsck() {
         .args([
             "secret",
             "run",
-            "--env",
+            "--track",
             "prod",
             "--encryption-key",
             bob_enc_priv.to_str().unwrap(),
@@ -196,7 +196,7 @@ fn cli_secret_lifecycle_zero_disk_run_honest_revocation_and_zero_key_fsck() {
     let bob_after_grant = run_ok(ket_cmd(&repo, &empty_home).args([
         "secret",
         "run",
-        "--env",
+        "--track",
         "prod",
         "--encryption-key",
         bob_enc_priv.to_str().unwrap(),
@@ -231,7 +231,7 @@ fn cli_secret_lifecycle_zero_disk_run_honest_revocation_and_zero_key_fsck() {
         .args([
             "secret",
             "run",
-            "--env",
+            "--track",
             "prod",
             "--encryption-key",
             bob_enc_priv.to_str().unwrap(),
@@ -256,7 +256,7 @@ fn cli_secret_lifecycle_zero_disk_run_honest_revocation_and_zero_key_fsck() {
             "STRIPE_SECRET_KEY",
             "--type",
             "secret",
-            "--required-envs",
+            "--required-tracks",
             "prod",
         ]),
         format!("{secret_v2}\n").as_bytes(),
@@ -269,7 +269,7 @@ fn cli_secret_lifecycle_zero_disk_run_honest_revocation_and_zero_key_fsck() {
     let alice_run_v2 = run_ok(ket_cmd(&repo, &alice_home).args([
         "secret",
         "run",
-        "--env",
+        "--track",
         "prod",
         "--",
         "sh",

@@ -194,7 +194,7 @@ fn check_schema() -> Value {
             "typecheckOnly": { "type": "boolean", "description": "On-demand mode: when true, run typechecking without executing witnesses or project test suites" },
             "language": { "type": "string", "description": "Language identifier for new nodes in edit mode (defaults to ts)" },
             "intent": { "type": "string", "description": "Optional description of the proposed edit" },
-            "targetEnv": { "type": "string", "description": "Target environment to check against (defaults to dev)" },
+            "targetTrack": { "type": "string", "description": "Target track to check against (defaults to configured tracks.defaultLanding)" },
             "witnesses": {
                 "type": "array",
                 "items": witness_schema(),
@@ -251,7 +251,7 @@ fn edit_schema() -> Value {
                 "description": "Whether to solve immediately (default) or enqueue the patch"
             },
             "solve": { "type": "boolean", "description": "Legacy shorthand for solveMode (false queues instead of solving immediately)" },
-            "targetEnv": { "type": "string", "description": "Target environment name (defaults to dev)" },
+            "targetTrack": { "type": "string", "description": "Target track name (defaults to configured tracks.defaultLanding)" },
             "witnesses": {
                 "type": "array",
                 "items": witness_schema(),
@@ -268,7 +268,7 @@ fn edit_schema() -> Value {
             "includeBindingContext": { "type": "boolean", "description": "When true with prepareOnly, returns a minimal bindingContext for local verification" },
             "bindingContextVersion": { "type": "integer", "description": "Binding context protocol version" },
             "bindingContextCache": { "type": "object", "description": "Optional frontier binding context cache hint" },
-            "cosignerId": { "type": "string", "description": "Optional independent co-signer actor ID for protected edits or gated environments" },
+            "cosignerId": { "type": "string", "description": "Optional independent co-signer actor ID for protected edits or gated tracks" },
             "cosignature": { "type": "string", "description": "Optional ML-DSA-87 co-signature over landing authorization" },
             "cosignerCert": cert_prop("Optional short-lived ML-DSA-87 certificate for the co-signer")
         },
@@ -443,11 +443,103 @@ pub(super) fn tool_definitions(profile: McpProfile) -> Vec<Value> {
             }
         }),
         json!({
-            "name": "ket_envs",
-            "description": "List configured environments and active proposals",
+            "name": "ket_tracks",
+            "description": "List configured tracks, integration graph, gates, and active proposals",
             "inputSchema": {
                 "type": "object",
                 "properties": {}
+            }
+        }),
+        json!({
+            "name": "ket_track_show",
+            "description": "Inspect one track's Frontier label, integration graph, gates, and secret scope binding",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Track name to inspect" }
+                },
+                "required": ["name"]
+            }
+        }),
+        json!({
+            "name": "ket_track_create",
+            "description": "Create a new project track with declarative gates (requires canManagePolicy + ML-DSA-87 signature)",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "New track name" },
+                    "actorId": { "type": "string", "description": "Authorized operator actor ID holding canManagePolicy" },
+                    "fromTrack": { "type": "string", "description": "Optional existing track whose patches seed the new track" },
+                    "integrateFrom": { "type": "array", "items": { "type": "string" }, "description": "Allowed upstream tracks in the integration DAG" },
+                    "requireApproval": { "type": "boolean", "description": "Require independent approval (approver != author)" },
+                    "minVerificationTier": { "type": "string", "enum": ["none", "self_attested", "runner_attested"], "description": "Minimum verification attestation tier" },
+                    "secretScope": { "type": "string", "description": "Confidentiality scope binding (defaults to secrets/<track>; pass \"none\" to disable)" },
+                    "protected": { "type": "boolean", "description": "Prevent accidental deletion via ket track delete" },
+                    "initSecretScope": { "type": "boolean", "description": "Initialize the configured secretScope in .ket/keyring.json" },
+                    "cert": cert_prop("Optional short-lived ML-DSA-87 actor certificate"),
+                    "prepareOnly": { "type": "boolean", "description": "Return canonical RPC action payload for client-side ML-DSA-87 signing" },
+                    "signature": { "type": "string", "description": "ML-DSA-87 signature over the canonical RPC action payload" },
+                    "nonce": { "type": "string", "description": "Single-use replay-protection nonce from prepareOnly" },
+                    "timestamp": { "type": "integer", "description": "Unix timestamp in seconds bound to the signature" }
+                },
+                "required": ["name", "actorId"]
+            }
+        }),
+        json!({
+            "name": "ket_track_update",
+            "description": "Update declarative gates on an existing track (requires canManagePolicy + ML-DSA-87 signature)",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Existing track name to update" },
+                    "actorId": { "type": "string", "description": "Authorized operator actor ID holding canManagePolicy" },
+                    "requireApproval": { "type": "boolean", "description": "Require independent approval (approver != author)" },
+                    "integrateFrom": { "type": "array", "items": { "type": "string" }, "description": "Allowed upstream tracks in the integration DAG (empty array clears)" },
+                    "minVerificationTier": { "type": "string", "enum": ["none", "self_attested", "runner_attested"], "description": "Minimum verification attestation tier" },
+                    "secretScope": { "type": "string", "description": "Updated confidentiality scope binding (\"none\" disables, \"default\" resets)" },
+                    "protected": { "type": "boolean", "description": "Prevent accidental deletion" },
+                    "cert": cert_prop("Optional short-lived ML-DSA-87 actor certificate"),
+                    "prepareOnly": { "type": "boolean", "description": "Return canonical RPC action payload for client-side ML-DSA-87 signing" },
+                    "signature": { "type": "string", "description": "ML-DSA-87 signature over the canonical RPC action payload" },
+                    "nonce": { "type": "string", "description": "Single-use replay-protection nonce from prepareOnly" },
+                    "timestamp": { "type": "integer", "description": "Unix timestamp in seconds bound to the signature" }
+                },
+                "required": ["name", "actorId"]
+            }
+        }),
+        json!({
+            "name": "ket_track_set_default",
+            "description": "Set defaultLanding and/or defaultProposalBase tracks (requires canManagePolicy + ML-DSA-87 signature)",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "defaultLanding": { "type": "string", "description": "Default landing track name" },
+                    "defaultProposalBase": { "type": "string", "description": "Default proposal base track name" },
+                    "actorId": { "type": "string", "description": "Authorized operator actor ID holding canManagePolicy" },
+                    "cert": cert_prop("Optional short-lived ML-DSA-87 actor certificate"),
+                    "prepareOnly": { "type": "boolean", "description": "Return canonical RPC action payload for client-side ML-DSA-87 signing" },
+                    "signature": { "type": "string", "description": "ML-DSA-87 signature over the canonical RPC action payload" },
+                    "nonce": { "type": "string", "description": "Single-use replay-protection nonce from prepareOnly" },
+                    "timestamp": { "type": "integer", "description": "Unix timestamp in seconds bound to the signature" }
+                },
+                "required": ["actorId"]
+            }
+        }),
+        json!({
+            "name": "ket_track_delete",
+            "description": "Delete a non-protected, non-default track not targeted by open proposals (requires canManagePolicy + ML-DSA-87 signature)",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Track name to delete" },
+                    "actorId": { "type": "string", "description": "Authorized operator actor ID holding canManagePolicy" },
+                    "cert": cert_prop("Optional short-lived ML-DSA-87 actor certificate"),
+                    "prepareOnly": { "type": "boolean", "description": "Return canonical RPC action payload for client-side ML-DSA-87 signing" },
+                    "signature": { "type": "string", "description": "ML-DSA-87 signature over the canonical RPC action payload" },
+                    "nonce": { "type": "string", "description": "Single-use replay-protection nonce from prepareOnly" },
+                    "timestamp": { "type": "integer", "description": "Unix timestamp in seconds bound to the signature" }
+                },
+                "required": ["name", "actorId"]
             }
         }),
         json!({
@@ -458,7 +550,7 @@ pub(super) fn tool_definitions(profile: McpProfile) -> Vec<Value> {
                 "properties": {
                     "slug": { "type": "string", "description": "Unique URL-safe slug for the new Proposal" },
                     "actorId": { "type": "string", "description": "Creator actor ID (also accepts author)" },
-                    "baseEnv": { "type": "string", "description": "Base environment name (defaults to configured environments.defaultProposalBase)" },
+                    "baseTrack": { "type": "string", "description": "Base track name (defaults to configured tracks.defaultProposalBase)" },
                     "patchIds": {
                         "type": "array",
                         "items": { "type": "string" },
@@ -475,7 +567,7 @@ pub(super) fn tool_definitions(profile: McpProfile) -> Vec<Value> {
         }),
         json!({
             "name": "ket_proposal_combine",
-            "description": "Algebraically combine multiple proposals onto a shared base environment",
+            "description": "Algebraically combine multiple proposals onto a shared base track",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -486,7 +578,7 @@ pub(super) fn tool_definitions(profile: McpProfile) -> Vec<Value> {
                         "description": "Existing proposal slugs to combine"
                     },
                     "actorId": { "type": "string", "description": "Creator actor ID (also accepts author)" },
-                    "baseEnv": { "type": "string", "description": "Optional shared base environment name" },
+                    "baseTrack": { "type": "string", "description": "Optional shared base track name" },
                     "cert": cert_prop("Optional short-lived ML-DSA-87 actor certificate"),
                     "prepareOnly": { "type": "boolean", "description": "Return canonical RPC action payload for client-side ML-DSA-87 signing" },
                     "signature": { "type": "string", "description": "ML-DSA-87 signature over the canonical RPC action payload" },
@@ -504,7 +596,7 @@ pub(super) fn tool_definitions(profile: McpProfile) -> Vec<Value> {
                 "properties": {
                     "slug": { "type": "string", "description": "Proposal slug to approve" },
                     "approverId": { "type": "string", "description": "Independent approver actor ID" },
-                    "targetEnv": { "type": "string", "description": "Target environment name (defaults to the proposal baseEnv)" },
+                    "targetTrack": { "type": "string", "description": "Target track name (defaults to the proposal baseTrack)" },
                     "approverCert": cert_prop("Optional short-lived ML-DSA-87 certificate for the approver"),
                     "cert": cert_prop("Optional short-lived ML-DSA-87 certificate for the approver"),
                     "prepareOnly": { "type": "boolean", "description": "Return canonical proposal approval payload for client-side signing" },
@@ -516,16 +608,16 @@ pub(super) fn tool_definitions(profile: McpProfile) -> Vec<Value> {
             }
         }),
         json!({
-            "name": "ket_promote",
-            "description": "Promote an environment or approved proposal to a target environment",
+            "name": "ket_integrate",
+            "description": "Integrate a source track or approved proposal into a destination track while preserving destination-only work",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "toEnv": { "type": "string", "description": "Target environment name (defaults to proposal baseEnv or defaultProposalBase)" },
-                    "fromEnv": { "type": "string", "description": "Source environment name when promoting directly" },
-                    "proposalSlug": { "type": "string", "description": "Proposal slug to promote instead of fromEnv" },
-                    "promotedBy": { "type": "string", "description": "Promoting principal actor ID (provide promotedBy or actorId)" },
-                    "actorId": { "type": "string", "description": "Alias for promotedBy" },
+                    "toTrack": { "type": "string", "description": "Destination track name (defaults to proposal baseTrack or defaultProposalBase)" },
+                    "fromTrack": { "type": "string", "description": "Source track name when integrating directly" },
+                    "proposalSlug": { "type": "string", "description": "Proposal slug to integrate instead of fromTrack" },
+                    "integratedBy": { "type": "string", "description": "Integrating principal actor ID (provide integratedBy or actorId)" },
+                    "actorId": { "type": "string", "description": "Alias for integratedBy" },
                     "cert": cert_prop("Optional short-lived ML-DSA-87 actor certificate"),
                     "prepareOnly": { "type": "boolean", "description": "Return canonical RPC action payload for client-side ML-DSA-87 signing" },
                     "signature": { "type": "string", "description": "ML-DSA-87 signature over the canonical RPC action payload" },
@@ -667,7 +759,7 @@ pub(super) fn tool_definitions(profile: McpProfile) -> Vec<Value> {
                     "failingPatchId": { "type": "string", "description": "Optional patch ID used to verify red-to-green detection" },
                     "allowFailing": { "type": "boolean", "description": "Allow pinning a witness that fails on the current Frontier (privileged)" },
                     "goalId": { "type": "string", "description": "Optional goal identifier for narrative tracking" },
-                    "targetEnv": { "type": "string", "description": "Target environment name (defaults to dev)" },
+                    "targetTrack": { "type": "string", "description": "Target track name (defaults to configured tracks.defaultLanding)" },
                     "cert": cert_prop("Optional short-lived ML-DSA-87 actor certificate"),
                     "prepareOnly": { "type": "boolean", "description": "When true, returns unsignedPatch and authorization without mutating state" },
                     "clientSignature": { "type": "string", "description": "ML-DSA-87 signature over unsignedPatch (required when prepareOnly is not true)" },

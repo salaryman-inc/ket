@@ -5,9 +5,27 @@
 //! and fail closed on any unauthorized escalation.
 
 use crate::{allows_pattern, intersect_patterns, patterns_attenuate, CapabilityPolicy};
-use ket_core::NodeId;
+use ket_core::{NodeId, TracksConfig, VerificationTier};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+
+/// Org-wide guardrail rule matched by glob pattern (e.g. `"prod*"`, `"*-prod"`) against custom
+/// repository track names.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgTrackPolicyRule {
+    pub track_pattern: String,
+    #[serde(default)]
+    pub require_approval: bool,
+    #[serde(default, skip_serializing_if = "VerificationTier::is_none")]
+    pub min_verification_tier: VerificationTier,
+    #[serde(default)]
+    pub require_protected: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_integrate_from: Vec<String>,
+    #[serde(default)]
+    pub forbid_disabled_secret_scope: bool,
+}
 
 const fn default_max_cert_ttl() -> u64 {
     3600
@@ -35,9 +53,9 @@ pub struct OrgCapabilityPolicy {
     /// Maximum short-lived certificate lifetime in seconds permitted by the org CA.
     #[serde(default = "default_max_cert_ttl")]
     pub max_cert_ttl_secs: u64,
-    /// Allowed environment patterns that repositories and certificates in this org may target.
+    /// Allowed track patterns that repositories and certificates in this org may target.
     #[serde(default = "default_star_patterns")]
-    pub allowed_envs: Vec<String>,
+    pub allowed_tracks: Vec<String>,
     /// Allowed module patterns that repositories and certificates in this org may target.
     #[serde(default = "default_star_patterns")]
     pub allowed_modules: Vec<String>,
@@ -53,6 +71,9 @@ pub struct OrgCapabilityPolicy {
     /// Ceiling permitting repositories/principals in this org to rotate scope DEKs.
     #[serde(default)]
     pub can_rotate_deks: bool,
+    /// Pattern-matched track ceilings (e.g. `prod*`, `*-prod`) enforced across org repos.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub track_policies: Vec<OrgTrackPolicyRule>,
 }
 
 impl OrgCapabilityPolicy {
@@ -69,31 +90,115 @@ impl OrgCapabilityPolicy {
             network_effect_allowed_repos: Vec::new(),
             db_effect_allowed_repos: Vec::new(),
             max_cert_ttl_secs: default_max_cert_ttl(),
-            allowed_envs: default_star_patterns(),
+            allowed_tracks: default_star_patterns(),
             allowed_modules: default_star_patterns(),
             allowed_read_modules,
             allowed_secret_scopes,
             can_manage_scopes,
             can_rotate_deks,
+            track_policies: Vec::new(),
         }
     }
 
-    /// Resolve effective `(allowed_envs, allowed_modules)` for `repo_name`, failing closed on any escalation.
+    /// Resolve the strictest combined [`OrgTrackPolicyRule`] ceiling matching `track_name`.
+    pub fn effective_track_policy(&self, track_name: &str) -> OrgTrackPolicyRule {
+        let mut combined = OrgTrackPolicyRule {
+            track_pattern: track_name.to_string(),
+            ..OrgTrackPolicyRule::default()
+        };
+        for rule in &self.track_policies {
+            if allows_pattern(std::slice::from_ref(&rule.track_pattern), track_name) {
+                combined.require_approval |= rule.require_approval;
+                if rule.min_verification_tier > combined.min_verification_tier {
+                    combined.min_verification_tier = rule.min_verification_tier;
+                }
+                combined.require_protected |= rule.require_protected;
+                combined.forbid_disabled_secret_scope |= rule.forbid_disabled_secret_scope;
+            }
+        }
+        combined
+    }
+
+    /// Validate a repository's declarative [`TracksConfig`] against org `allowedTracks` and
+    /// glob-matched `trackPolicies` ceilings, failing closed on any unauthorized escalation.
+    pub fn validate_tracks_config(
+        &self,
+        repo_name: &str,
+        track_cfg: &TracksConfig,
+        effective_allowed_tracks: &[String],
+    ) -> Result<(), String> {
+        track_cfg.validate()?;
+        for (track_name, def) in &track_cfg.definitions {
+            if !allows_pattern(effective_allowed_tracks, track_name) {
+                return Err(format!(
+                    "Repo '{repo_name}' defines track '{track_name}' disallowed by org '{}' allowedTracks",
+                    self.org_id
+                ));
+            }
+            for rule in &self.track_policies {
+                if !allows_pattern(std::slice::from_ref(&rule.track_pattern), track_name) {
+                    continue;
+                }
+                if rule.require_approval && !def.require_approval {
+                    return Err(format!(
+                        "Repo '{repo_name}' track '{track_name}' matches org '{}' rule '{}' which mandates requireApproval=true",
+                        self.org_id, rule.track_pattern
+                    ));
+                }
+                if def.min_verification_tier < rule.min_verification_tier {
+                    return Err(format!(
+                        "Repo '{repo_name}' track '{track_name}' minVerificationTier '{}' is below org '{}' rule '{}' minimum '{}'",
+                        def.min_verification_tier.as_str(),
+                        self.org_id,
+                        rule.track_pattern,
+                        rule.min_verification_tier.as_str()
+                    ));
+                }
+                if rule.require_protected && !def.protected {
+                    return Err(format!(
+                        "Repo '{repo_name}' track '{track_name}' matches org '{}' rule '{}' which mandates protected=true",
+                        self.org_id, rule.track_pattern
+                    ));
+                }
+                if rule.forbid_disabled_secret_scope && def.secret_scope.is_disabled() {
+                    return Err(format!(
+                        "Repo '{repo_name}' track '{track_name}' matches org '{}' rule '{}' which forbids disabling secretScope",
+                        self.org_id, rule.track_pattern
+                    ));
+                }
+                if !rule.required_integrate_from.is_empty()
+                    && (def.integrate_from.is_empty()
+                        || def
+                            .integrate_from
+                            .iter()
+                            .any(|u| !allows_pattern(&rule.required_integrate_from, u)))
+                {
+                    return Err(format!(
+                        "Repo '{repo_name}' track '{track_name}' integrateFrom {:?} violates org '{}' rule '{}' requiredIntegrateFrom {:?}",
+                        def.integrate_from, self.org_id, rule.track_pattern, rule.required_integrate_from
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolve effective `(allowed_tracks, allowed_modules)` for `repo_name`, failing closed on any escalation.
     pub fn effective_scope_bounds(
         &self,
         repo_name: &str,
         override_cfg: &RepoCapabilityOverride,
     ) -> Result<(Vec<String>, Vec<String>), String> {
-        let envs = if let Some(ref req_envs) = override_cfg.allowed_envs {
-            if !patterns_attenuate(&self.allowed_envs, req_envs) {
+        let tracks = if let Some(ref req_tracks) = override_cfg.allowed_tracks {
+            if !patterns_attenuate(&self.allowed_tracks, req_tracks) {
                 return Err(format!(
-                    "Repo '{repo_name}' override allowedEnvs escalates beyond org '{}' policy",
+                    "Repo '{repo_name}' override allowedTracks escalates beyond org '{}' policy",
                     self.org_id
                 ));
             }
-            req_envs.clone()
+            req_tracks.clone()
         } else {
-            self.allowed_envs.clone()
+            self.allowed_tracks.clone()
         };
         let modules = if let Some(ref req_modules) = override_cfg.allowed_modules {
             if !patterns_attenuate(&self.allowed_modules, req_modules) {
@@ -106,7 +211,7 @@ impl OrgCapabilityPolicy {
         } else {
             self.allowed_modules.clone()
         };
-        Ok((envs, modules))
+        Ok((tracks, modules))
     }
 
     /// Resolve effective `(allowed_read_modules, allowed_secret_scopes)` for `repo_name`,
@@ -240,14 +345,14 @@ impl OrgCapabilityPolicy {
             override_cfg.can_approve_proposals,
             &mut effective.can_approve_proposals,
         )?;
-        if let Some(ref envs) = override_cfg.can_approve_envs {
-            if !patterns_attenuate(&self.baseline.can_approve_envs, envs) {
+        if let Some(ref tracks) = override_cfg.can_approve_tracks {
+            if !patterns_attenuate(&self.baseline.can_approve_tracks, tracks) {
                 return Err(format!(
-                    "Repo '{repo_name}' override canApproveEnvs escalates beyond org '{}' baseline",
+                    "Repo '{repo_name}' override canApproveTracks escalates beyond org '{}' baseline",
                     self.org_id
                 ));
             }
-            effective.can_approve_envs.clone_from(envs);
+            effective.can_approve_tracks.clone_from(tracks);
         }
         check_bool_override(
             repo_name,
@@ -352,7 +457,7 @@ impl OrgCapabilityPolicy {
             can_approve_effects: Some(repo_policy.can_approve_effects),
             can_approve_protected_witnesses: Some(repo_policy.can_approve_protected_witnesses),
             can_approve_proposals: Some(repo_policy.can_approve_proposals),
-            can_approve_envs: Some(repo_policy.can_approve_envs.clone()),
+            can_approve_tracks: Some(repo_policy.can_approve_tracks.clone()),
             can_issue_certs: Some(repo_policy.can_issue_certs),
             can_land_lens: Some(repo_policy.can_land_lens),
             can_sync_remote: Some(repo_policy.can_sync_remote),
@@ -361,7 +466,7 @@ impl OrgCapabilityPolicy {
             can_manage_scopes: Some(repo_policy.can_manage_scopes),
             can_rotate_deks: Some(repo_policy.can_rotate_deks),
             require_approval: Some(repo_require_approval),
-            allowed_envs: None,
+            allowed_tracks: None,
             allowed_modules: None,
         };
         self.merge_repo_override(repo_name, &override_cfg)
@@ -412,7 +517,7 @@ pub struct RepoCapabilityOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub can_approve_proposals: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub can_approve_envs: Option<Vec<String>>,
+    pub can_approve_tracks: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub can_issue_certs: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -430,7 +535,7 @@ pub struct RepoCapabilityOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub require_approval: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub allowed_envs: Option<Vec<String>>,
+    pub allowed_tracks: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_modules: Option<Vec<String>>,
 }

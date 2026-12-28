@@ -292,23 +292,43 @@
     renderActors();
   }
 
+  function populateTrackSelect(selectEl, tracks, preferred) {
+    if (!selectEl) return;
+    const prev = selectEl.value;
+    selectEl.innerHTML = tracks
+      .map((t) => '<option value="' + escapeHtml(t.name) + '">' + escapeHtml(t.name) + "</option>")
+      .join("");
+    if (tracks.some((t) => t.name === prev)) {
+      selectEl.value = prev;
+    } else if (preferred && tracks.some((t) => t.name === preferred)) {
+      selectEl.value = preferred;
+    }
+  }
+
   function renderEnvironments() {
-    const envs = (state.envs && state.envs.environments) || [];
+    const tracks = (state.tracks && state.tracks.tracks) || [];
+    const defaultLanding = (state.tracks && state.tracks.defaultLanding) || (tracks[0] && tracks[0].name) || "";
+    const defaultProposalBase = (state.tracks && state.tracks.defaultProposalBase) || defaultLanding;
+    populateTrackSelect($("apr-env"), tracks, defaultProposalBase);
+    populateTrackSelect($("cos-env"), tracks, defaultLanding);
     const el = $("envs-list");
-    if (!envs.length) {
-      el.innerHTML = '<p class="hint">No environments configured.</p>';
+    if (!tracks.length) {
+      el.innerHTML = '<p class="hint">No tracks configured.</p>';
       return;
     }
-    el.innerHTML = envs
-      .map((e) => {
-        const label = e.name + "@F" + (e.frontierIndex != null ? e.frontierIndex : (e.patchIds || []).length);
-        const gate = e.requireApproval
+    el.innerHTML = tracks
+      .map((t) => {
+        const label = t.name + "@F" + (t.frontierIndex != null ? t.frontierIndex : (t.patchIds || []).length);
+        const gate = t.requireApproval
           ? '<span class="pill pill-warn">Approval Gate</span>'
           : '<span class="pill pill-ok">Direct</span>';
+        const upstreams = (t.integrateFrom || []).length
+          ? ' &bull; from: ' + escapeHtml(t.integrateFrom.join(", "))
+          : "";
         return (
           '<div class="env-card">' +
           '<div class="env-name">' + escapeHtml(label) + "</div>" +
-          '<div class="env-meta">Patches: ' + ((e.patchIds || []).length) + "</div>" +
+          '<div class="env-meta">Patches: ' + ((t.patchIds || []).length) + upstreams + "</div>" +
           '<div class="env-gate">' + gate + "</div>" +
           "</div>"
         );
@@ -317,7 +337,8 @@
   }
 
   function renderProposals() {
-    const proposals = (state.envs && state.envs.proposals) || [];
+    const proposals = (state.tracks && state.tracks.proposals) || [];
+    const defaultProposalBase = (state.tracks && state.tracks.defaultProposalBase) || "";
     const el = $("proposals-list");
     if (!proposals.length) {
       el.innerHTML = '<p class="hint">No active proposals. Create one with <code>ket proposal create</code>.</p>';
@@ -329,24 +350,24 @@
           ? '<span class="pill pill-ok">clean</span>'
           : '<span class="pill pill-danger">' + escapeHtml(p.conflictCount || 0) + ' conflict(s)</span>';
         const approved = (p.approvals || []).length
-          ? "Approved by: " + escapeHtml(p.approvals.map((a) => a.approverId + " (" + a.targetEnv + ")").join(", "))
+          ? "Approved by: " + escapeHtml(p.approvals.map((a) => a.approverId + " (" + a.targetTrack + ")").join(", "))
           : (p.approvedBy || []).length
             ? "Approved by: " + escapeHtml(p.approvedBy.join(", "))
             : "Awaiting independent approval";
         const propAuthors = (p.authors && p.authors.length ? p.authors : [p.author]).join(", ");
-        const targetEnv = p.baseEnv || "prod";
+        const targetTrack = p.baseTrack || defaultProposalBase;
         return (
           '<div class="proposal-item">' +
           "<div>" +
           '<div><strong class="mono">proposal:' + escapeHtml(p.slug) + "</strong> " +
           cleanPill + " " +
-          '<span class="pill pill-muted">base ' + escapeHtml(p.baseFrontier || targetEnv) + "</span> " +
+          '<span class="pill pill-muted">base ' + escapeHtml(p.baseFrontier || targetTrack) + "</span> " +
           '<span class="pill pill-muted">rebases: ' + escapeHtml(p.rebaseCount || 0) + "</span></div>" +
           '<div class="hint">Author: <code>' + escapeHtml(propAuthors) + "</code> &bull; " + approved + "</div>" +
           "</div>" +
           '<div class="btn-row">' +
-          '<button class="btn btn-sm btn-primary" data-approve-slug="' + escapeHtml(p.slug) + '" data-target-env="' + escapeHtml(targetEnv) + '" type="button">Approve</button>' +
-          '<button class="btn btn-sm btn-success" data-promote-slug="' + escapeHtml(p.slug) + '" data-target-env="' + escapeHtml(targetEnv) + '" type="button">Promote to ' + escapeHtml(targetEnv) + "</button>" +
+          '<button class="btn btn-sm btn-primary" data-approve-slug="' + escapeHtml(p.slug) + '" data-target-track="' + escapeHtml(targetTrack) + '" type="button">Approve</button>' +
+          '<button class="btn btn-sm btn-success" data-integrate-slug="' + escapeHtml(p.slug) + '" data-target-track="' + escapeHtml(targetTrack) + '" type="button">Integrate into ' + escapeHtml(targetTrack) + "</button>" +
           "</div>" +
           "</div>"
         );
@@ -357,15 +378,15 @@
       btn.addEventListener("click", () => {
         $("apr-slug").value = btn.getAttribute("data-approve-slug");
         $("apr-kind").value = "proposal_approve";
-        $("apr-env").value = btn.getAttribute("data-target-env") || "prod";
+        $("apr-env").value = btn.getAttribute("data-target-track") || defaultProposalBase;
         activateTab("approvals");
       });
     });
-    el.querySelectorAll("[data-promote-slug]").forEach((btn) => {
+    el.querySelectorAll("[data-integrate-slug]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        $("apr-slug").value = btn.getAttribute("data-promote-slug");
-        $("apr-kind").value = "promote_proposal";
-        $("apr-env").value = btn.getAttribute("data-target-env") || "prod";
+        $("apr-slug").value = btn.getAttribute("data-integrate-slug");
+        $("apr-kind").value = "integrate_proposal";
+        $("apr-env").value = btn.getAttribute("data-target-track") || defaultProposalBase;
         activateTab("approvals");
       });
     });
@@ -565,7 +586,7 @@
           "<td>" + status + "</td>" +
           "<td>" + yn(cap.canApproveProposals) + "</td>" +
           "<td>" + yn(cap.canApproveEffects) + "</td>" +
-          '<td class="mono">' + escapeHtml((cap.canApproveEnvs || []).join(", ") || "-") + "</td>" +
+          '<td class="mono">' + escapeHtml((cap.canApproveTracks || []).join(", ") || "-") + "</td>" +
           "<td>" + yn(cap.canExciseActors) + "</td>" +
           '<td class="mono">' + escapeHtml((cap.allowedNodes || []).join(", ") || "-") + "</td>" +
           "</tr>"
@@ -771,14 +792,14 @@
                 kind,
                 slug: $("apr-slug").value.trim(),
                 approverId: $("apr-actor").value.trim(),
-                targetEnv: $("apr-env").value,
+                targetTrack: $("apr-env").value,
                 approverCert: parseOptionalJson($("apr-cert").value),
               }
             : {
                 kind,
                 slug: $("apr-slug").value.trim(),
                 actorId: $("apr-actor").value.trim(),
-                toEnv: $("apr-env").value,
+                toTrack: $("apr-env").value,
                 cert: parseOptionalJson($("apr-cert").value),
               };
         const res = await apiFetch("/api/ui/prepare-approve", {
@@ -817,7 +838,7 @@
                 slug: $("apr-slug").value.trim(),
                 approverId: $("apr-actor").value.trim(),
                 approverSignature: $("apr-sig").value.trim(),
-                targetEnv: $("apr-env").value,
+                targetTrack: $("apr-env").value,
                 approverCert: parseOptionalJson($("apr-cert").value),
                 nonce,
                 timestamp,
@@ -826,7 +847,7 @@
                 kind,
                 slug: $("apr-slug").value.trim(),
                 actorId: $("apr-actor").value.trim(),
-                toEnv: $("apr-env").value,
+                toTrack: $("apr-env").value,
                 signature: $("apr-sig").value.trim(),
                 cert: parseOptionalJson($("apr-cert").value),
                 nonce,
@@ -858,7 +879,7 @@
             actorId: $("cos-author").value.trim(),
             cosignerId: $("cos-cosigner").value.trim(),
             symbol: $("cos-symbol").value.trim(),
-            targetEnv: $("cos-env").value,
+            targetTrack: $("cos-env").value,
             code: $("cos-code").value,
           }),
         });
@@ -887,7 +908,7 @@
             actorId: $("cos-author").value.trim(),
             cosignerId: $("cos-cosigner").value.trim(),
             symbol: $("cos-symbol").value.trim(),
-            targetEnv: $("cos-env").value,
+            targetTrack: $("cos-env").value,
             code: $("cos-code").value,
             clientSignature: $("cos-author-sig").value.trim(),
             cosignature: $("cos-cosigner-sig").value.trim(),

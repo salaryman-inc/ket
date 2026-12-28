@@ -72,6 +72,16 @@ struct DeclaredEnvContract {
     contract: Contract,
     is_secret_node: bool,
     encrypted_envs: BTreeSet<String>,
+    encrypted_scopes: BTreeSet<String>,
+}
+
+/// Declarative track context for `.env` / `SecretNode` contract verification.
+#[derive(Debug, Clone, Default)]
+pub struct TrackSecretCheckContext<'a> {
+    pub target_track: Option<&'a str>,
+    pub enforce_referenced_secrets: bool,
+    pub secret_scope: Option<&'a str>,
+    pub secret_scope_disabled: bool,
 }
 
 fn asset_path(node: &SemanticNode) -> &str {
@@ -508,6 +518,11 @@ fn collect_declared_env_contracts(
                         contract: node.contract.clone(),
                         is_secret_node: true,
                         encrypted_envs: meta.encrypted_values.keys().cloned().collect(),
+                        encrypted_scopes: meta
+                            .encrypted_values
+                            .values()
+                            .map(|e| e.scope_id.clone())
+                            .collect(),
                     },
                 );
             }
@@ -561,6 +576,7 @@ fn collect_declared_env_contracts(
                     contract,
                     is_secret_node: false,
                     encrypted_envs: BTreeSet::new(),
+                    encrypted_scopes: BTreeSet::new(),
                 },
             );
             synthesized_env_nodes.push((env_node, node.id.clone()));
@@ -640,12 +656,29 @@ pub fn link_env_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkResult {
     }
 }
 
-/// Validate live code <-> `.env` contracts across `graph`, optionally enforcing target-environment
-/// encrypted values for promotions to `staging`/`prod`.
+/// Validate live code <-> `.env` contracts across `graph`.
 pub fn validate_env_contracts(
     graph: &SemanticGraph,
-    target_env: Option<&str>,
+    target_track: Option<&str>,
 ) -> Vec<EnvContractViolation> {
+    validate_env_contracts_with_context(
+        graph,
+        &TrackSecretCheckContext {
+            target_track,
+            enforce_referenced_secrets: false,
+            secret_scope: None,
+            secret_scope_disabled: false,
+        },
+    )
+}
+
+/// Validate live code <-> `.env` contracts across `graph` using explicit track topology
+/// and `secretScope` context.
+pub fn validate_env_contracts_with_context(
+    graph: &SemanticGraph,
+    ctx: &TrackSecretCheckContext<'_>,
+) -> Vec<EnvContractViolation> {
+    let target_env = ctx.target_track;
     let mut violations = Vec::new();
     let (declared, _) = collect_declared_env_contracts(graph);
 
@@ -727,33 +760,39 @@ pub fn validate_env_contracts(
         }
     }
 
-    if let Some(env_name) = target_env {
-        let is_promoted_env = matches!(env_name, "staging" | "prod");
-        for decl in declared.values() {
-            if !decl.is_secret_node {
-                continue;
-            }
-            let explicitly_required = decl.required_envs.iter().any(|e| e == env_name);
-            let implicitly_required = is_promoted_env
-                && decl.value_kind == SecretValueKind::Secret
-                && (decl.required_envs.is_empty() || referenced_keys.contains(&decl.key_name));
-            if !explicitly_required && !implicitly_required {
-                continue;
-            }
-            let has_encrypted = decl.encrypted_envs.contains(env_name);
-            let has_non_secret_default =
-                decl.value_kind != SecretValueKind::Secret && decl.default_value.is_some();
-            if !has_encrypted && !has_non_secret_default {
-                violations.push(EnvContractViolation {
-                    kind: EnvContractViolationKind::MissingTargetEnvValue,
-                    node_id: decl.node_id.clone(),
-                    key: decl.key_name.clone(),
-                    target_env: Some(env_name.to_string()),
-                    message: format!(
-                        "Secret '{}' (scope '{}') is missing an encrypted value for target environment '{env_name}'",
-                        decl.key_name, decl.scope_id
-                    ),
-                });
+    if let Some(track_name) = target_env {
+        if !ctx.secret_scope_disabled {
+            let enforce_implicit = ctx.enforce_referenced_secrets;
+            for decl in declared.values() {
+                if !decl.is_secret_node {
+                    continue;
+                }
+                let explicitly_required = decl.required_envs.iter().any(|e| e == track_name);
+                let implicitly_required = enforce_implicit
+                    && decl.value_kind == SecretValueKind::Secret
+                    && (decl.required_envs.is_empty() || referenced_keys.contains(&decl.key_name));
+                if !explicitly_required && !implicitly_required {
+                    continue;
+                }
+                let has_encrypted = decl.encrypted_envs.contains(track_name)
+                    || ctx
+                        .secret_scope
+                        .is_some_and(|scope| decl.encrypted_scopes.contains(scope));
+                let has_non_secret_default =
+                    decl.value_kind != SecretValueKind::Secret && decl.default_value.is_some();
+                if !has_encrypted && !has_non_secret_default {
+                    let expected_scope = ctx.secret_scope.unwrap_or(&decl.scope_id);
+                    violations.push(EnvContractViolation {
+                        kind: EnvContractViolationKind::MissingTargetEnvValue,
+                        node_id: decl.node_id.clone(),
+                        key: decl.key_name.clone(),
+                        target_env: Some(track_name.to_string()),
+                        message: format!(
+                            "Secret '{}' (scope '{expected_scope}') is missing an encrypted value for target track '{track_name}'",
+                            decl.key_name
+                        ),
+                    });
+                }
             }
         }
     }
@@ -973,7 +1012,23 @@ pub fn scan_graph_for_plaintext_secrets(graph: &SemanticGraph) -> Vec<SecretLeak
 /// repositories incur zero noise.
 pub fn evaluate_secret_and_env_witnesses(
     graph: &SemanticGraph,
-    target_env: Option<&str>,
+    target_track: Option<&str>,
+) -> Vec<WitnessResult> {
+    evaluate_secret_and_env_witnesses_with_context(
+        graph,
+        &TrackSecretCheckContext {
+            target_track,
+            enforce_referenced_secrets: false,
+            secret_scope: None,
+            secret_scope_disabled: false,
+        },
+    )
+}
+
+/// Run Loop-1 secret scanning and `.env` contract checks using explicit track topology context.
+pub fn evaluate_secret_and_env_witnesses_with_context(
+    graph: &SemanticGraph,
+    ctx: &TrackSecretCheckContext<'_>,
 ) -> Vec<WitnessResult> {
     let mut results = Vec::new();
 
@@ -990,7 +1045,7 @@ pub fn evaluate_secret_and_env_witnesses(
         });
     }
 
-    let env_violations = validate_env_contracts(graph, target_env);
+    let env_violations = validate_env_contracts_with_context(graph, ctx);
     if !env_violations.is_empty() {
         let messages: Vec<String> = env_violations.into_iter().map(|v| v.message).collect();
         results.push(WitnessResult {

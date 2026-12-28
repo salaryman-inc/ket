@@ -394,13 +394,13 @@ pub fn secret_node_id(key_name: &str) -> NodeId {
     format!("secret_{key_name}")
 }
 
-/// Infer the default target environment name from a scope path (e.g., `secrets/prod` -> `prod`).
-pub fn infer_env_from_scope(scope_id: &str) -> String {
-    let tail = scope_id.rsplit('/').next().unwrap_or(scope_id);
-    match tail.to_ascii_lowercase().as_str() {
-        "prod" | "production" => "prod".to_string(),
-        "staging" | "stage" => "staging".to_string(),
-        _ => "dev".to_string(),
+/// Infer the default target track name from a scope path (e.g., `secrets/qa` -> `qa`).
+pub fn infer_track_from_scope(scope_id: &str) -> String {
+    let tail = scope_id.rsplit('/').next().unwrap_or(scope_id).trim();
+    if tail.is_empty() {
+        scope_id.trim().to_string()
+    } else {
+        tail.to_string()
     }
 }
 

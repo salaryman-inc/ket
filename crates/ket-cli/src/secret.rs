@@ -1,5 +1,5 @@
 use clap::Subcommand;
-use ket_core::{infer_env_from_scope, SecretValueKind};
+use ket_core::{infer_track_from_scope, SecretValueKind};
 use ket_crypto::persistence::write_private;
 use ket_crypto::{schema, ActorEncryptionKeyPair, ActorKeyPair};
 use ket_daemon::{KetWorkspaceServer, McpProfile, SetSecretRequest};
@@ -33,15 +33,15 @@ pub(super) enum SecretAction {
     Set {
         scope: String,
         key: String,
-        /// Target environment (defaults to scope suffix, e.g. secrets/prod -> prod)
+        /// Target track (defaults to scope suffix, e.g. secrets/prod -> prod)
         #[arg(long)]
-        env: Option<String>,
+        track: Option<String>,
         /// Value validator type: string, url, int, bool, or secret
         #[arg(long = "type", default_value = "secret")]
         value_type: String,
-        /// Environments where this key is required (comma-separated)
+        /// Tracks where this key is required (comma-separated)
         #[arg(long, value_delimiter = ',')]
-        required_envs: Vec<String>,
+        required_tracks: Vec<String>,
         /// Optional rotation TTL in seconds
         #[arg(long)]
         rotation_ttl: Option<u64>,
@@ -96,10 +96,10 @@ pub(super) enum SecretAction {
         #[arg(long)]
         json: bool,
     },
-    /// Decrypt authorized environment secrets strictly in memory and inject into a child command
+    /// Decrypt authorized track secrets strictly in memory and inject into a child command
     Run {
         #[arg(long)]
-        env: String,
+        track: String,
         #[arg(long)]
         encryption_key: Option<PathBuf>,
         #[arg(long)]
@@ -196,9 +196,9 @@ pub(super) fn run(action: SecretAction) -> Result<(), String> {
         SecretAction::Set {
             scope,
             key,
-            env,
+            track,
             value_type,
-            required_envs,
+            required_tracks,
             rotation_ttl,
             default,
             client_exposed,
@@ -208,9 +208,9 @@ pub(super) fn run(action: SecretAction) -> Result<(), String> {
             store,
             json: as_json,
         } => {
-            let env_name = env.unwrap_or_else(|| infer_env_from_scope(&scope));
+            let track_name = track.unwrap_or_else(|| infer_track_from_scope(&scope));
             let value_kind = SecretValueKind::parse_kind(&value_type)?;
-            let plaintext_value = read_secret_from_stdin(&key, &scope, &env_name)?;
+            let plaintext_value = read_secret_from_stdin(&key, &scope, &track_name)?;
             let mut ws = open_workspace(store)?;
             let signer = key_file.as_deref().map(read_signing_key).transpose()?;
             let enc_kp = encryption_key
@@ -221,9 +221,9 @@ pub(super) fn run(action: SecretAction) -> Result<(), String> {
                 SetSecretRequest {
                     scope_id: scope,
                     key_name: key,
-                    env_name,
+                    env_name: track_name,
                     value_kind,
-                    required_envs,
+                    required_envs: required_tracks,
                     rotation_ttl_secs: rotation_ttl,
                     default_value: default,
                     client_exposed,
@@ -392,7 +392,7 @@ pub(super) fn run(action: SecretAction) -> Result<(), String> {
             Ok(())
         }
         SecretAction::Run {
-            env,
+            track,
             encryption_key,
             store,
             command,
@@ -405,7 +405,7 @@ pub(super) fn run(action: SecretAction) -> Result<(), String> {
                 Some(path) => ws.encryption_key_at(path)?,
                 None => ws.local_encryption_key()?,
             };
-            let decrypted = ws.decrypt_env_secrets_in_memory(&env, &enc_kp)?;
+            let decrypted = ws.decrypt_track_secrets_in_memory(&track, &enc_kp)?;
             let status = Command::new(program)
                 .args(args)
                 .envs(&decrypted)

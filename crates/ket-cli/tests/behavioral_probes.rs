@@ -219,7 +219,7 @@ print(json.dumps({"passed": True}))
     assert!(ws_after.repo.graph.find_by_name("shipping_fee")[0]
         .body
         .contains("return 9"));
-    assert_eq!(ws_after.envs.environments["dev"].patch_ids, ["p_2_alice"]);
+    assert_eq!(ws_after.tracks.tracks["dev"].patch_ids, ["p_2_alice"]);
 
     let fsck = ket(root, &["fsck"]);
     assert!(fsck.contains("OK") || !fsck.is_empty());
@@ -366,14 +366,14 @@ if res < 0:
                     "maxExamples": 200,
                     "targetPaths": ["ledger.py"],
                     "runAsBackgroundProbe": false,
-                    "requireOnPromoteEnvs": ["prod"],
+                    "requireOnIntegrateTracks": ["prod"],
                     "allowCache": true
                 }
             ]
         }),
     );
 
-    ket(root, &["env", "set-approval", "prod", "false"]);
+    ket(root, &["track", "set-approval", "prod", "false"]);
 
     fs::write(
         root.join("ledger.py"),
@@ -382,10 +382,10 @@ if res < 0:
     .unwrap();
     ket(root, &["land"]);
 
-    let blocked = invoke(root, &["promote", "dev", "prod"], true);
+    let blocked = invoke(root, &["integrate", "dev", "prod"], true);
     assert!(
         !blocked.status.success(),
-        "Promotion to prod should be blocked by failing hypothesis probe"
+        "Integration to prod should be blocked by failing hypothesis probe"
     );
     let stderr = String::from_utf8_lossy(&blocked.stderr);
     assert!(
@@ -395,25 +395,25 @@ if res < 0:
 
     let ws_for_sig = open(root);
     let alice_key = ws_for_sig.local_signer().unwrap();
-    let promote_nonce = ket_daemon::generate_action_nonce().unwrap();
-    let promote_ts = std::time::SystemTime::now()
+    let integrate_nonce = ket_daemon::generate_action_nonce().unwrap();
+    let integrate_ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let dev_env = &ws_for_sig.envs.environments["dev"];
-    let promote_sig = ket_daemon::sign_rpc_action(
-        "ket_promote",
+    let dev_track = &ws_for_sig.tracks.tracks["dev"];
+    let integrate_sig = ket_daemon::sign_rpc_action(
+        "ket_integrate",
         &ws_for_sig.workspace_id(),
         &ws_for_sig.repo.frontier_id(),
         &alice_key,
         &json!({
-            "fromEnv": "dev",
-            "toEnv": "prod",
-            "baseFrontier": dev_env.frontier_label(),
-            "patchIdsDigest": ket_core::proposal_patch_ids_digest(&dev_env.patch_ids),
+            "fromTrack": "dev",
+            "toTrack": "prod",
+            "baseFrontier": dev_track.frontier_label(),
+            "patchIdsDigest": ket_core::proposal_patch_ids_digest(&dev_track.patch_ids),
         }),
-        &promote_nonce,
-        promote_ts,
+        &integrate_nonce,
+        integrate_ts,
     )
     .unwrap();
     drop(ws_for_sig);
@@ -422,14 +422,14 @@ if res < 0:
         "id": 1,
         "method": "tools/call",
         "params": {
-            "name": "ket_promote",
+            "name": "ket_integrate",
             "arguments": {
-                "fromEnv": "dev",
-                "toEnv": "prod",
-                "promotedBy": "alice",
-                "nonce": promote_nonce,
-                "timestamp": promote_ts,
-                "signature": promote_sig
+                "fromTrack": "dev",
+                "toTrack": "prod",
+                "integratedBy": "alice",
+                "nonce": integrate_nonce,
+                "timestamp": integrate_ts,
+                "signature": integrate_sig
             }
         }
     });
@@ -487,10 +487,10 @@ if res < 0:
     .unwrap();
     ket(root, &["land"]);
 
-    let promoted = ket(root, &["promote", "dev", "prod"]);
-    assert!(promoted.contains("prod@F"), "{promoted}");
+    let integrated = ket(root, &["integrate", "dev", "prod"]);
+    assert!(integrated.contains("prod@F"), "{integrated}");
     let ws_final = open(root);
-    assert_eq!(ws_final.envs.environments["prod"].patch_ids.len(), 2);
+    assert_eq!(ws_final.tracks.tracks["prod"].patch_ids.len(), 2);
 }
 
 #[test]

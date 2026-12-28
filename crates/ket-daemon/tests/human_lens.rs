@@ -802,7 +802,7 @@ fn manifest_bindings_preserve_across_sync_and_fail_closed_on_in_repo_key_file() 
             cert_file: None,
             key_file: None,
             allowed_modules: vec!["m".into()],
-            allowed_envs: vec!["dev".into()],
+            allowed_tracks: vec!["dev".into()],
             created_at: 100,
         },
     )

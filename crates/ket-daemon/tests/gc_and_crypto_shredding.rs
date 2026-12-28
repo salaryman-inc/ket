@@ -345,7 +345,7 @@ fn local_gc_shred_scope_destroys_dek_immediately_and_purges_ciphertext_chunks() 
     .unwrap();
 
     let before = ws
-        .decrypt_env_secrets_in_memory("dev", &admin_enc)
+        .decrypt_track_secrets_in_memory("dev", &admin_enc)
         .unwrap();
     assert_eq!(
         before.get("EPHEMERAL_TOKEN").map(String::as_str),
@@ -393,7 +393,7 @@ fn local_gc_shred_scope_destroys_dek_immediately_and_purges_ciphertext_chunks() 
         .unwrap_dek("secrets/ephemeral-lens", 1, &admin_enc)
         .is_err());
     assert!(ws
-        .decrypt_env_secrets_in_memory("dev", &admin_enc)
+        .decrypt_track_secrets_in_memory("dev", &admin_enc)
         .is_err());
 
     drop(ws);

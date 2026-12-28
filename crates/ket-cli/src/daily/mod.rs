@@ -1,6 +1,6 @@
-mod env;
 mod history;
 mod resolve;
+mod track;
 mod tree;
 
 use base64::engine::general_purpose::STANDARD as B64;
@@ -36,7 +36,7 @@ pub(super) enum Command {
     /// Inspect one patch or frontier (e.g. F2)
     Show { revision: String },
     /// Compare competing variants and sign a resolution
-    Resolve(resolve::Args),
+    Resolve(Box<resolve::Args>),
     /// Land a signed inverse without changing working files
     Revert { patch: String },
     /// Inspect a frontier or export it into a new directory
@@ -45,17 +45,17 @@ pub(super) enum Command {
         #[arg(long, visible_alias = "out-dir")]
         out: Option<PathBuf>,
     },
-    /// Inspect and promote environments or manage proposals
-    Env {
+    /// Inspect, configure, and integrate tracks or manage proposals
+    Track {
         #[command(subcommand)]
-        action: Option<env::Action>,
+        action: Option<Box<track::Action>>,
     },
-    /// Promote an environment or proposal
-    Promote(env::Promote),
+    /// Integrate a source track or proposal:<slug> into a destination track
+    Integrate(Box<track::Integrate>),
     /// Create, combine, approve, or list proposals
     Proposal {
         #[command(subcommand)]
-        action: env::Proposal,
+        action: Box<track::Proposal>,
     },
     /// Excise a compromised actor and causally tainted changes
     Excise {
@@ -350,13 +350,15 @@ pub(super) fn run(command: Command) -> Result<(), String> {
         Command::Checkout { frontier, out } => history::checkout(&ws, &frontier, out.as_deref()),
         Command::Revert { patch } => history::revert(&mut ws, &patch),
         Command::Resolve(_) => unreachable!(),
-        Command::Env { action } => env::run(&mut ws, action.unwrap_or(env::Action::List)),
-        Command::Promote(args) => env::run(&mut ws, env::Action::Promote(args)),
-        Command::Proposal { action } => env::run(&mut ws, env::Action::Proposal { action }),
+        Command::Track { action } => {
+            track::run(&mut ws, action.map_or(track::Action::List { json: false }, |a| *a))
+        }
+        Command::Integrate(args) => track::run(&mut ws, track::Action::Integrate(args)),
+        Command::Proposal { action } => track::run(&mut ws, track::Action::Proposal { action }),
         Command::Excise {
             actor,
             key_file,
             cert_file,
-        } => env::excise(&mut ws, &actor, key_file, cert_file),
+        } => track::excise(&mut ws, &actor, key_file, cert_file),
     }
 }

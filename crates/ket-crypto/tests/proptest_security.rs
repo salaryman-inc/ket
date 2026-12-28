@@ -89,7 +89,7 @@ fn arb_capability_policy() -> impl Strategy<Value = CapabilityPolicy> {
                 can_approve_effects,
                 can_approve_protected_witnesses,
                 can_approve_proposals,
-                can_approve_envs,
+                can_approve_tracks,
                 (
                     can_issue_certs,
                     can_land_lens,
@@ -110,7 +110,7 @@ fn arb_capability_policy() -> impl Strategy<Value = CapabilityPolicy> {
                 can_approve_effects,
                 can_approve_protected_witnesses,
                 can_approve_proposals,
-                can_approve_envs,
+                can_approve_tracks,
                 can_issue_certs,
                 can_land_lens,
                 can_sync_remote,
@@ -165,7 +165,7 @@ fn arb_repo_override() -> impl Strategy<Value = RepoCapabilityOverride> {
                     can_approve_effects,
                     can_approve_protected_witnesses,
                     can_approve_proposals,
-                    can_approve_envs,
+                    can_approve_tracks,
                 ),
                 (
                     can_issue_certs,
@@ -176,7 +176,7 @@ fn arb_repo_override() -> impl Strategy<Value = RepoCapabilityOverride> {
                     can_manage_scopes,
                     can_rotate_deks,
                 ),
-                (require_approval, allowed_envs, allowed_modules),
+                (require_approval, allowed_tracks, allowed_modules),
             )| RepoCapabilityOverride {
                 allowed_nodes,
                 allowed_read_modules,
@@ -188,7 +188,7 @@ fn arb_repo_override() -> impl Strategy<Value = RepoCapabilityOverride> {
                 can_approve_effects,
                 can_approve_protected_witnesses,
                 can_approve_proposals,
-                can_approve_envs,
+                can_approve_tracks,
                 can_issue_certs,
                 can_land_lens,
                 can_sync_remote,
@@ -197,7 +197,7 @@ fn arb_repo_override() -> impl Strategy<Value = RepoCapabilityOverride> {
                 can_manage_scopes,
                 can_rotate_deks,
                 require_approval,
-                allowed_envs,
+                allowed_tracks,
                 allowed_modules,
             },
         )
@@ -791,12 +791,12 @@ proptest! {
     ) {
         let mut org = OrgCapabilityPolicy::new("acme", baseline.clone());
         org.require_approval = org_req_approval;
-        org.allowed_envs = org_envs;
+        org.allowed_tracks = org_envs;
         org.allowed_modules = org_mods;
 
         if let Ok((eff, eff_req_approval)) = org.merge_repo_override("payments", &override_cfg) {
             prop_assert!(patterns_attenuate(&baseline.allowed_nodes, &eff.allowed_nodes));
-            prop_assert!(patterns_attenuate(&baseline.can_approve_envs, &eff.can_approve_envs));
+            prop_assert!(patterns_attenuate(&baseline.can_approve_tracks, &eff.can_approve_tracks));
             prop_assert!(!eff.allow_new_network_effect || baseline.allow_new_network_effect);
             prop_assert!(!eff.allow_new_db_effect || baseline.allow_new_db_effect);
             prop_assert!(!eff.allow_protected_witness_edits || baseline.allow_protected_witness_edits);

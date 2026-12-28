@@ -108,11 +108,13 @@ pub use sandbox::{
     DEFAULT_WORKER_REQUEST_TIMEOUT, UNSAFE_UNSANDBOXED_ENV,
 };
 pub use secrets::{
-    evaluate_secret_and_env_witnesses, extract_env_var_refs, is_client_bundle_node, is_env_asset,
-    link_env_contracts, render_redacted_env_projection, scan_graph_for_plaintext_secrets,
+    evaluate_secret_and_env_witnesses, evaluate_secret_and_env_witnesses_with_context,
+    extract_env_var_refs, is_client_bundle_node, is_env_asset, link_env_contracts,
+    render_redacted_env_projection, scan_graph_for_plaintext_secrets,
     scan_text_for_plaintext_secrets, scrub_secrets_from_text, scrub_verification_result,
-    scrub_verification_result_with_registry, validate_env_contracts, EnvContractViolation,
-    EnvContractViolationKind, EnvVarReference, SecretLeakFinding, ENV_CONTRACT_WITNESS_ID,
+    scrub_verification_result_with_registry, validate_env_contracts,
+    validate_env_contracts_with_context, EnvContractViolation, EnvContractViolationKind,
+    EnvVarReference, SecretLeakFinding, TrackSecretCheckContext, ENV_CONTRACT_WITNESS_ID,
     SCRUBBED_SECRET_PLACEHOLDER, SECRET_SCANNER_WITNESS_ID,
 };
 pub use stubs::{

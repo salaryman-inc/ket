@@ -266,7 +266,7 @@ pub struct OidcClaimPolicyRule {
     #[serde(default)]
     pub allowed_repos: Vec<String>,
     #[serde(default)]
-    pub allowed_envs: Vec<String>,
+    pub allowed_tracks: Vec<String>,
     #[serde(default)]
     pub allowed_modules: Vec<String>,
     #[serde(default)]
@@ -880,8 +880,8 @@ fn map_provider_claims(
             if !rule.allowed_repos.is_empty() {
                 mapped_repos = intersect_patterns(&mapped_repos, &rule.allowed_repos);
             }
-            if !rule.allowed_envs.is_empty() {
-                mapped_envs = intersect_patterns(&mapped_envs, &rule.allowed_envs);
+            if !rule.allowed_tracks.is_empty() {
+                mapped_envs = intersect_patterns(&mapped_envs, &rule.allowed_tracks);
             }
             if !rule.allowed_modules.is_empty() {
                 mapped_modules = intersect_patterns(&mapped_modules, &rule.allowed_modules);
@@ -1297,10 +1297,10 @@ impl CaService {
                 "Requested allowedRepos escapes target repository '{target_namespace}'"
             )));
         }
-        if !patterns_attenuate(&effective_allowed_envs, &scope.allowed_envs) {
+        if !patterns_attenuate(&effective_allowed_envs, &scope.allowed_tracks) {
             return Err(CaError::Forbidden(format!(
-                "Requested allowedEnvs {:?} exceeds org/OIDC policy {:?}",
-                scope.allowed_envs, effective_allowed_envs
+                "Requested allowedTracks {:?} exceeds org/OIDC policy {:?}",
+                scope.allowed_tracks, effective_allowed_envs
             )));
         }
         if !patterns_attenuate(&effective_allowed_modules, &scope.allowed_modules) {

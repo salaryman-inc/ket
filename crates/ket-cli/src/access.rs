@@ -101,8 +101,8 @@ pub(super) struct Issue {
     allowed_nodes: Vec<String>,
     #[arg(long, value_delimiter = ',', default_value = "*")]
     allowed_modules: Vec<String>,
-    #[arg(long, value_delimiter = ',', default_value = "dev")]
-    allowed_envs: Vec<String>,
+    #[arg(long, value_delimiter = ',')]
+    allowed_tracks: Option<Vec<String>>,
     #[arg(long)]
     allow_network_effects: bool,
     #[arg(long)]
@@ -118,7 +118,7 @@ pub(super) struct Issue {
     #[arg(long)]
     can_approve_proposals: bool,
     #[arg(long, value_delimiter = ',')]
-    can_approve_envs: Vec<String>,
+    can_approve_tracks: Vec<String>,
     #[arg(long)]
     can_issue_certs: bool,
     #[arg(long)]
@@ -169,7 +169,7 @@ pub(super) enum Policy {
         #[arg(long, action = clap::ArgAction::Set)]
         can_approve_proposals: Option<bool>,
         #[arg(long, value_delimiter = ',')]
-        can_approve_envs: Option<Vec<String>>,
+        can_approve_tracks: Option<Vec<String>>,
         #[arg(long, action = clap::ArgAction::Set)]
         can_issue_certs: Option<bool>,
         #[arg(long, action = clap::ArgAction::Set)]
@@ -228,7 +228,9 @@ fn issue(ws: &mut KetWorkspaceServer, args: Issue) -> Result<(), String> {
             .allowed_read_modules
             .unwrap_or_else(|| vec!["*".to_string()]),
         allowed_secret_scopes: args.allowed_secret_scopes,
-        allowed_envs: args.allowed_envs,
+        allowed_tracks: args
+            .allowed_tracks
+            .unwrap_or_else(|| vec![ws.default_landing_track()]),
         allow_network_effects: args.allow_network_effects,
         allow_db_effects: args.allow_db_effects,
         require_approval: args.require_approval,
@@ -236,7 +238,7 @@ fn issue(ws: &mut KetWorkspaceServer, args: Issue) -> Result<(), String> {
         can_approve_effects: args.can_approve_effects,
         can_approve_protected_witnesses: args.can_approve_protected_witnesses,
         can_approve_proposals: args.can_approve_proposals,
-        can_approve_envs: args.can_approve_envs,
+        can_approve_tracks: args.can_approve_tracks,
         can_issue_certs: args.can_issue_certs,
         can_land_lens: args.can_land_lens,
         can_sync_remote: args.can_sync_remote,
@@ -286,7 +288,7 @@ fn policy(ws: &mut KetWorkspaceServer, action: Policy) -> Result<(), String> {
             can_approve_effects,
             can_approve_protected_witnesses,
             can_approve_proposals,
-            can_approve_envs,
+            can_approve_tracks,
             can_issue_certs,
             can_land_lens,
             can_sync_remote,
@@ -329,8 +331,8 @@ fn policy(ws: &mut KetWorkspaceServer, action: Policy) -> Result<(), String> {
                 if let Some(v) = can_approve_proposals {
                     policy.can_approve_proposals = v;
                 }
-                if let Some(envs) = can_approve_envs {
-                    policy.can_approve_envs = envs;
+                if let Some(tracks) = can_approve_tracks {
+                    policy.can_approve_tracks = tracks;
                 }
                 if let Some(v) = can_issue_certs {
                     policy.can_issue_certs = v;
@@ -383,7 +385,7 @@ fn policy(ws: &mut KetWorkspaceServer, action: Policy) -> Result<(), String> {
                         "canApproveEffects": p.can_approve_effects,
                         "canApproveProtectedWitnesses": p.can_approve_protected_witnesses,
                         "canApproveProposals": p.can_approve_proposals,
-                        "canApproveEnvs": p.can_approve_envs,
+                        "canApproveTracks": p.can_approve_tracks,
                         "canIssueCerts": p.can_issue_certs,
                         "canLandLens": p.can_land_lens,
                         "canSyncRemote": p.can_sync_remote,

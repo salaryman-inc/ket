@@ -1,4 +1,4 @@
-//! The log, environments, actor keys, metrics, and webhook outbox form a single commit.
+//! The log, tracks, actor keys, metrics, and webhook outbox form a single commit.
 //! A synced redo record makes publishing them idempotent across process death. Append-only
 //! JSONL files (`log.jsonl` and `metrics.jsonl`) use suffix journaling (`prev_len`,
 //! `prev_sha512`, `appended_suffix`) so commits stay `O(1)` in history size while remaining
@@ -488,7 +488,7 @@ mod tests {
     use super::*;
     use crate::workspace::AccessControl;
     use crate::{McpProfile, PersistedKetConfig};
-    use ket_core::{CausalPatch, FinalityController, GraphOp, MetricEvent, PersistedEnvState};
+    use ket_core::{CausalPatch, FinalityController, GraphOp, MetricEvent, PersistedTrackState};
     use ket_crypto::{schema, sign_patch, ActorKeyPair, CapabilityPolicy, PatchLogStore};
     use ket_lang::suites::TestPolicy;
     use std::collections::{BTreeMap, BTreeSet};
@@ -511,7 +511,7 @@ mod tests {
             public_keys,
             human_actors: BTreeSet::new(),
             webhook_urls: vec![],
-            environments: None,
+            tracks: None,
             tests: TestPolicy::default(),
             access: AccessControl::default(),
             trusted_ca_keys: BTreeMap::new(),
@@ -557,7 +557,7 @@ mod tests {
             log.stage(p).unwrap();
         }
         let state = crate::workspace::WorkspaceState {
-            env: PersistedEnvState::default(),
+            track: PersistedTrackState::default(),
             patch_counter: entry_count,
             log_entry_count: log.entries.len(),
             log_tip: Some(log.tip_hash()),

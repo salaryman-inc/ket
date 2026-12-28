@@ -147,7 +147,7 @@ fn persistence_concurrent_cli_lands_and_stale_daemon_preserve_every_edit() {
     assert_eq!(reopened.log.entries.len(), 3);
     assert!(reopened.log.verify_integrity(Some(&reopened.keys)).ok);
     assert_eq!(reopened.metrics.summarize().edits_collapsed, 3);
-    assert_eq!(reopened.envs.environments["dev"].patch_ids.len(), 3);
+    assert_eq!(reopened.tracks.tracks["dev"].patch_ids.len(), 3);
     for name in ["left", "right", "daemon"] {
         let node = reopened
             .repo
@@ -273,7 +273,7 @@ fn persistence_interrupted_publication_finishes_before_next_reader() {
     for _ in 0..2 {
         let restored = open(root).unwrap();
         assert_eq!(restored.log.entries.len(), 1);
-        assert_eq!(restored.envs.environments["dev"].patch_ids.len(), 1);
+        assert_eq!(restored.tracks.tracks["dev"].patch_ids.len(), 1);
         assert_eq!(restored.metrics.summarize().edits_collapsed, 1);
         assert!(!journal.exists());
     }
@@ -335,7 +335,7 @@ fn persistence_simultaneous_stdio_daemons_refresh_without_a_log_advance() {
             &ws_id,
             &frontier,
             &human,
-            &json!({"slug": slug, "baseEnv": "prod", "patchIds": []}),
+            &json!({"slug": slug, "baseTrack": "prod", "patchIds": []}),
             &nonce,
             now_ts,
         )
@@ -369,7 +369,7 @@ fn persistence_simultaneous_stdio_daemons_refresh_without_a_log_advance() {
         assert_eq!(result["result"]["isError"], false, "{line}");
     }
     let ws = open(dir.path()).unwrap();
-    assert_eq!(ws.envs.proposals.len(), 2);
+    assert_eq!(ws.tracks.proposals.len(), 2);
     assert!(ws.log.entries.is_empty());
 }
 

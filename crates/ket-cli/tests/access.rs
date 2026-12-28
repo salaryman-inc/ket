@@ -216,7 +216,7 @@ fn certificates_limit_actual_patches_and_survive_daemon_reload() {
         "../bot.pub",
         "--allowed-modules",
         "m",
-        "--allowed-envs",
+        "--allowed-tracks",
         "dev",
         "--out",
         "../bot.cert",
@@ -242,12 +242,12 @@ fn certificates_limit_actual_patches_and_survive_daemon_reload() {
         "denied_invalid_signature"
     );
     args["cert"] = cert;
-    args["targetEnv"] = json!("elsewhere");
+    args["targetTrack"] = json!("elsewhere");
     assert_eq!(
         ws.call_tool("ket_land", &args).unwrap()["decision"]["reason"],
-        "environment_out_of_scope"
+        "track_out_of_scope"
     );
-    args["targetEnv"] = json!("dev");
+    args["targetTrack"] = json!("dev");
     let mut outside = args.clone();
     outside["symbol"] = json!("tax");
     outside["module"] = json!("n");
@@ -652,7 +652,7 @@ fn delegated_agent_lens_sync_subdelegation_and_legacy_store_compat() {
             "1200",
             "--allowed-modules",
             "m",
-            "--allowed-envs",
+            "--allowed-tracks",
             "dev",
             "--can-issue-certs",
         ],
@@ -688,7 +688,7 @@ fn delegated_agent_lens_sync_subdelegation_and_legacy_store_compat() {
             "2400",
             "--allowed-modules",
             "m",
-            "--allowed-envs",
+            "--allowed-tracks",
             "dev",
         ],
         false,
@@ -711,7 +711,7 @@ fn delegated_agent_lens_sync_subdelegation_and_legacy_store_compat() {
             "600",
             "--allowed-modules",
             "n",
-            "--allowed-envs",
+            "--allowed-tracks",
             "dev",
         ],
         false,
@@ -734,7 +734,7 @@ fn delegated_agent_lens_sync_subdelegation_and_legacy_store_compat() {
             "600",
             "--allowed-modules",
             "m",
-            "--allowed-envs",
+            "--allowed-tracks",
             "dev",
             "--allow-network-effects",
         ],
@@ -759,7 +759,7 @@ fn delegated_agent_lens_sync_subdelegation_and_legacy_store_compat() {
             "600",
             "--allowed-modules",
             "m",
-            "--allowed-envs",
+            "--allowed-tracks",
             "dev",
         ],
     );
@@ -791,9 +791,9 @@ fn delegated_agent_lens_sync_subdelegation_and_legacy_store_compat() {
     ket(&root, &["actor", "revoke", "orchestrator"]);
     run(&root, &["cert", "verify", "../worker-1.cert"], false);
 
-    ket(&root, &["env", "set-approval", "prod", "false"]);
+    ket(&root, &["track", "set-approval", "prod", "false"]);
     ket(&root, &["fsck"]);
-    ket(&root, &["env", "set-approval", "prod", "true"]);
+    ket(&root, &["track", "set-approval", "prod", "true"]);
 
     let bucket_dir = fs::read_dir(tmp.path().join("private/keys"))
         .unwrap()

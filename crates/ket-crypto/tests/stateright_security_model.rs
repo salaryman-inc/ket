@@ -61,13 +61,13 @@ impl CertChainCrlModel {
 
         let manager_scope = CertScope {
             allowed_modules: vec!["pricing/*".to_string()],
-            allowed_envs: vec!["dev".to_string(), "staging".to_string()],
+            allowed_tracks: vec!["dev".to_string(), "staging".to_string()],
             can_issue_certs: true,
             ..CertScope::default()
         };
         let agent_scope = CertScope {
             allowed_modules: vec!["pricing/tax".to_string()],
-            allowed_envs: vec!["dev".to_string()],
+            allowed_tracks: vec!["dev".to_string()],
             can_issue_certs: false,
             ..CertScope::default()
         };

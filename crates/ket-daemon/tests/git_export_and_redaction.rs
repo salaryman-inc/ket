@@ -817,7 +817,7 @@ fn metrics_jsonl_webhook_outbox_and_diagnostics_redact_secrets_and_opaque_scopes
         json!({
             "actorId": "alice",
             "slug": sensitive_slug,
-            "baseEnv": "dev",
+            "baseTrack": "dev",
             "patchIds": []
         }),
         &alice_kp,

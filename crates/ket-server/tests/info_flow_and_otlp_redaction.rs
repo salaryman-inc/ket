@@ -113,7 +113,7 @@ fn ket_server_sync_push_rejects_write_down_and_redacts_prometheus_metrics() {
             issuer_cert_id: None,
             scope: Some(CertScope {
                 allowed_repos: vec!["acme/app".to_string()],
-                allowed_envs: vec!["*".to_string()],
+                allowed_tracks: vec!["*".to_string()],
                 allowed_modules: vec!["*".to_string()],
                 allowed_read_modules: vec!["*".to_string()],
                 allowed_secret_scopes: vec!["*".to_string()],

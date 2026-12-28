@@ -11,7 +11,7 @@ structure CapabilityPolicy where
   canApproveEffects : Bool := false
   canApproveProtectedWitnesses : Bool := false
   canApproveProposals : Bool := false
-  canApproveEnvs : List String := []
+  canApproveTracks : List String := []
   canIssueCerts : Bool := false
   canExciseActors : Bool := false
   deriving DecidableEq, Repr, BEq
@@ -46,11 +46,11 @@ def patternsAttenuate (issuerPatterns childPatterns : List String) : Bool :=
 def nodeAllowed (pol : CapabilityPolicy) (nodeId : NodeID) : Bool :=
   allowsPattern pol.allowedNodes nodeId
 
-def hasAnyApprovalCapability (pol : CapabilityPolicy) (targetEnv : String) : Bool :=
+def hasAnyApprovalCapability (pol : CapabilityPolicy) (targetTrack : String) : Bool :=
   pol.canApproveEffects ||
   pol.canApproveProtectedWitnesses ||
   pol.canApproveProposals ||
-  allowsPattern pol.canApproveEnvs targetEnv
+  allowsPattern pol.canApproveTracks targetTrack
 
 def normalizePatternChars (cs : List Char) : List Char :=
   let slash := cs.map (fun c => if c == '\\' then '/' else c)
@@ -177,15 +177,15 @@ def authorizePatch (pol : CapabilityPolicy) (p : SignedPatch) : AuthDecision :=
   Capability-based independent co-signer authorization (separation of duties + least privilege).
   Matches `ket_crypto::authorize_cosigner_with_context`: verifies non-self-approval,
   node scope (including `"*"` wildcards), escalated effect approval, protected witness/glob
-  approval, target environment approval, and fallback general approval capability.
+  approval, target track approval, and fallback general approval capability.
 -/
 def authorizeCosignerWithContext
     (authorPol cosignerPol : CapabilityPolicy)
     (authorRequiresApproval : Bool)
     (p : SignedPatch)
     (cosignerId : ActorID)
-    (targetEnv : String)
-    (envRequiresApproval : Bool)
+    (targetTrack : String)
+    (trackRequiresApproval : Bool)
     (extraProtectedPatterns : List WitnessID := [])
     (touchedTargets : List String := []) : Bool :=
   let needsEffectApproval :=
@@ -195,24 +195,24 @@ def authorizeCosignerWithContext
     !authorPol.allowProtectedWitnessEdits &&
     dropsProtectedWitness authorPol p extraProtectedPatterns touchedTargets
   let needsFallbackApproval :=
-    !needsEffectApproval && !needsWitnessApproval && !envRequiresApproval
+    !needsEffectApproval && !needsWitnessApproval && !trackRequiresApproval
   let _ := authorRequiresApproval
   cosignerId != p.principal.actorId &&
   allOpsInScope cosignerPol p &&
   (!needsEffectApproval || cosignerPol.canApproveEffects) &&
   (!needsWitnessApproval || cosignerPol.canApproveProtectedWitnesses) &&
-  (!envRequiresApproval || allowsPattern cosignerPol.canApproveEnvs targetEnv) &&
-  (!needsFallbackApproval || hasAnyApprovalCapability cosignerPol targetEnv)
+  (!trackRequiresApproval || allowsPattern cosignerPol.canApproveTracks targetTrack) &&
+  (!needsFallbackApproval || hasAnyApprovalCapability cosignerPol targetTrack)
 
 def authorizeCosigner
     (authorPol cosignerPol : CapabilityPolicy)
     (p : SignedPatch)
     (cosignerId : ActorID)
-    (targetEnv : String := "dev")
-    (envRequiresApproval : Bool := false)
+    (targetTrack : String := "dev")
+    (trackRequiresApproval : Bool := false)
     (authorRequiresApproval : Bool := false) : Bool :=
   authorizeCosignerWithContext
-    authorPol cosignerPol authorRequiresApproval p cosignerId targetEnv envRequiresApproval [] []
+    authorPol cosignerPol authorRequiresApproval p cosignerId targetTrack trackRequiresApproval [] []
 
 /-- Strict capability attenuation for delegated certificates. -/
 def attenuatesPolicy (issuer child : CapabilityPolicy) : Bool :=
@@ -224,7 +224,7 @@ def attenuatesPolicy (issuer child : CapabilityPolicy) : Bool :=
   (!child.canApproveEffects || issuer.canApproveEffects) &&
   (!child.canApproveProtectedWitnesses || issuer.canApproveProtectedWitnesses) &&
   (!child.canApproveProposals || issuer.canApproveProposals) &&
-  patternsAttenuate issuer.canApproveEnvs child.canApproveEnvs &&
+  patternsAttenuate issuer.canApproveTracks child.canApproveTracks &&
   (!child.canIssueCerts || issuer.canIssueCerts) &&
   (!child.canExciseActors || issuer.canExciseActors)
 
@@ -392,29 +392,29 @@ theorem cosigner_requires_witness_capability (authorPol cosignerPol : Capability
     authorizeCosigner authorPol cosignerPol p cosignerId = false := by
   simp [authorizeCosigner, authorizeCosignerWithContext, hNoDirect, hDrops, hNoCap]
 
-/-- Environment-gated co-signing: when `targetEnv` requires approval, the co-signer must hold matching `canApproveEnvs`. -/
-theorem cosigner_requires_env_approval_capability
+/-- Track-gated co-signing: when `targetTrack` requires approval, the co-signer must hold matching `canApproveTracks`. -/
+theorem cosigner_requires_track_approval_capability
     (authorPol cosignerPol : CapabilityPolicy)
     (authorReq : Bool) (p : SignedPatch) (cosignerId : ActorID)
-    (targetEnv : String) (extraPat : List WitnessID) (touched : List String)
-    (hNoEnv : allowsPattern cosignerPol.canApproveEnvs targetEnv = false) :
-    authorizeCosignerWithContext authorPol cosignerPol authorReq p cosignerId targetEnv true extraPat touched = false := by
-  simp [authorizeCosignerWithContext, hNoEnv]
+    (targetTrack : String) (extraPat : List WitnessID) (touched : List String)
+    (hNoTrack : allowsPattern cosignerPol.canApproveTracks targetTrack = false) :
+    authorizeCosignerWithContext authorPol cosignerPol authorReq p cosignerId targetTrack true extraPat touched = false := by
+  simp [authorizeCosignerWithContext, hNoTrack]
 
-/-- A co-signer holding zero approval capabilities for `targetEnv` is always rejected,
-    even when no effect, witness, or environment escalation gate fired. -/
+/-- A co-signer holding zero approval capabilities for `targetTrack` is always rejected,
+    even when no effect, witness, or track escalation gate fired. -/
 theorem cosigner_requires_some_approval_capability
     (authorPol cosignerPol : CapabilityPolicy)
-    (authorReq envReq : Bool) (p : SignedPatch) (cosignerId : ActorID)
-    (targetEnv : String) (extraPat : List WitnessID) (touched : List String)
+    (authorReq trackReq : Bool) (p : SignedPatch) (cosignerId : ActorID)
+    (targetTrack : String) (extraPat : List WitnessID) (touched : List String)
     (hEff : cosignerPol.canApproveEffects = false)
     (hWit : cosignerPol.canApproveProtectedWitnesses = false)
     (hPrev : cosignerPol.canApproveProposals = false)
-    (hEnv : allowsPattern cosignerPol.canApproveEnvs targetEnv = false) :
-    authorizeCosignerWithContext authorPol cosignerPol authorReq p cosignerId targetEnv envReq extraPat touched = false := by
+    (hTrack : allowsPattern cosignerPol.canApproveTracks targetTrack = false) :
+    authorizeCosignerWithContext authorPol cosignerPol authorReq p cosignerId targetTrack trackReq extraPat touched = false := by
   unfold authorizeCosignerWithContext hasAnyApprovalCapability
-  simp only [hEff, hWit, hPrev, hEnv, Bool.or_false]
-  cases envReq <;>
+  simp only [hEff, hWit, hPrev, hTrack, Bool.or_false]
+  cases trackReq <;>
   cases ((!authorPol.allowNewNetworkEffect && introducesEffect p .effect_net) ||
          (!authorPol.allowNewDbEffect && introducesEffect p .effect_db)) <;>
   cases (!authorPol.allowProtectedWitnessEdits &&
@@ -453,14 +453,14 @@ theorem attenuated_child_cannot_escalate_net (issuer child : CapabilityPolicy)
   unfold attenuatesPolicy at hAtt
   cases hc : child.allowNewNetworkEffect <;> simp [hNoNet, hc] at hAtt ⊢
 
-/-- Attenuated sub-delegation: a child certificate cannot escalate environment approval beyond its issuer. -/
-theorem attenuated_child_cannot_escalate_env_approval (issuer child : CapabilityPolicy) (env : String)
+/-- Attenuated sub-delegation: a child certificate cannot escalate track approval beyond its issuer. -/
+theorem attenuated_child_cannot_escalate_track_approval (issuer child : CapabilityPolicy) (track : String)
     (hAtt : attenuatesPolicy issuer child = true)
-    (hChildEnv : allowsPattern child.canApproveEnvs env = true) :
-    allowsPattern issuer.canApproveEnvs env = true := by
+    (hChildTrack : allowsPattern child.canApproveTracks track = true) :
+    allowsPattern issuer.canApproveTracks track = true := by
   unfold attenuatesPolicy at hAtt
   simp only [Bool.and_eq_true] at hAtt
-  exact patternsAttenuate_preserves_allows issuer.canApproveEnvs child.canApproveEnvs env hAtt.1.1.2 hChildEnv
+  exact patternsAttenuate_preserves_allows issuer.canApproveTracks child.canApproveTracks track hAtt.1.1.2 hChildTrack
 
 /-- Attenuated sub-delegation: a child certificate cannot escalate actor excision beyond its issuer. -/
 theorem attenuated_child_cannot_escalate_excise (issuer child : CapabilityPolicy)

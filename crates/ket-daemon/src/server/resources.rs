@@ -6,7 +6,7 @@ const RESOURCES: [(&str, &str); 4] = [
     ("ket://frontier", "Frontier"),
     ("ket://status", "Workspace status"),
     ("ket://superpositions", "Active superpositions"),
-    ("ket://envs", "Environments and proposals"),
+    ("ket://tracks", "Tracks and proposals"),
 ];
 
 pub(super) type Subscriptions = BTreeSet<String>;
@@ -53,7 +53,7 @@ fn dispatch(
     }
     let body = match uri {
         "ket://status" => view.status.clone(),
-        "ket://envs" => view.envs.clone(),
+        "ket://tracks" => view.tracks.clone(),
         "ket://frontier" => json!({"frontier": view.frontier, "tips": view.tips,
             "merkleRoot": view.graph.nodes.merkle_root_hex()}),
         "ket://superpositions" => json!({
@@ -94,14 +94,14 @@ pub(super) fn affected(uri: &str, event: &str) -> bool {
         "superposition" => matches!(uri, "ket://status" | "ket://superpositions"),
         "excision" | "reset" | "stream.reset" => true,
         "finality" | "pending" | "frontier.pending" => uri == "ket://status",
-        "envs" => uri == "ket://envs",
+        "tracks" => uri == "ket://tracks",
         e if e.starts_with("frontier.") => uri != "ket://superpositions",
         e if e.starts_with("superposition.") => {
             matches!(uri, "ket://status" | "ket://superpositions")
         }
         e if e.starts_with("security.") || e.starts_with("crl.") => true,
         e if e.starts_with("finality.") => uri == "ket://status",
-        e if e.starts_with("proposal.") => uri == "ket://envs",
+        e if e.starts_with("proposal.") => uri == "ket://tracks",
         _ => false,
     }
 }
@@ -114,14 +114,14 @@ mod tests {
     fn finality_changes_status_and_excision_invalidates_all_views() {
         assert!(affected("ket://status", "finality.settled"));
         assert!(!affected("ket://superpositions", "finality.settled"));
-        assert!(affected("ket://envs", "proposal.created"));
+        assert!(affected("ket://tracks", "proposal.created"));
         assert!(affected("ket://frontier", "frontier.advanced"));
         assert!(affected("ket://superpositions", "superposition.opened"));
         for uri in [
             "ket://status",
             "ket://frontier",
             "ket://superpositions",
-            "ket://envs",
+            "ket://tracks",
             "ket://node/a",
         ] {
             assert!(affected(uri, "security.excision"));

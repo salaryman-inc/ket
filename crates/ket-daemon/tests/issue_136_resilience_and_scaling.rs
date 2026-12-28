@@ -853,7 +853,7 @@ fn durable_transactional_webhook_outbox_never_fires_pre_commit_and_retries_until
         &json!({
             "slug": "bad-proposal",
             "author": "agent-wh",
-            "baseEnv": "nonexistent-env",
+            "baseTrack": "nonexistent-track",
             "patchIds": [&pid]
         }),
     );
@@ -867,13 +867,13 @@ fn durable_transactional_webhook_outbox_never_fires_pre_commit_and_retries_until
         &agent,
         &json!({
             "slug": "good-proposal",
-            "baseEnv": "prod",
+            "baseTrack": "prod",
             "patchIds": [&pid]
         }),
         json!({
             "slug": "good-proposal",
             "author": "agent-wh",
-            "baseEnv": "prod",
+            "baseTrack": "prod",
             "patchIds": [pid]
         }),
         "signature",
@@ -986,13 +986,13 @@ fn durable_transactional_webhook_outbox_never_fires_pre_commit_and_retries_until
         &agent,
         &json!({
             "slug": "dead-letter-proposal",
-            "baseEnv": "prod",
+            "baseTrack": "prod",
             "patchIds": [&q2_pid]
         }),
         json!({
             "slug": "dead-letter-proposal",
             "author": "agent-wh",
-            "baseEnv": "prod",
+            "baseTrack": "prod",
             "patchIds": [q2_pid]
         }),
         "signature",

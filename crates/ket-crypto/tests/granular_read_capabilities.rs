@@ -91,7 +91,7 @@ fn org_repo_override_and_sub_delegation_reject_read_and_scope_escalations() {
         ..CapabilityPolicy::default()
     };
     let mut org = OrgCapabilityPolicy::new("acme", baseline);
-    org.allowed_envs = vec!["dev".to_string()];
+    org.allowed_tracks = vec!["dev".to_string()];
 
     let escalating_read_override = RepoCapabilityOverride {
         allowed_read_modules: Some(vec!["*".to_string()]),
@@ -145,7 +145,7 @@ fn org_repo_override_and_sub_delegation_reject_read_and_scope_escalations() {
 
     let parent_scope = CertScope {
         allowed_repos: vec!["acme/app".to_string()],
-        allowed_envs: vec!["dev".to_string()],
+        allowed_tracks: vec!["dev".to_string()],
         allowed_modules: vec!["public_api".to_string()],
         allowed_read_modules: vec!["public_api".to_string()],
         allowed_secret_scopes: vec!["secrets/dev/api".to_string()],

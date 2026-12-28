@@ -1,11 +1,11 @@
 //! Exhaustive finite-state model checks using `stateright` for core `ket-core` state machines:
 //! - `FinalityController` (Theorem 11: Loop-2 finality safety)
-//! - `EnvironmentManager` (proposal separation-of-duties, auto-rebase approval invalidation, excision)
+//! - `TrackManager` (proposal separation-of-duties, auto-rebase approval invalidation, excision)
 //! - `KetRepo` (concurrent submission, superposition formation, partial advancement, and resolution)
 
 use ket_core::{
-    CausalPatch, Contract, EnvironmentManager, FinalityController, FinalityState, GraphOp,
-    KetRepo, NodeKind, PersistedEnvState, SemanticGraph, SemanticNode,
+    CausalPatch, Contract, FinalityController, FinalityState, GraphOp, KetRepo, NodeKind,
+    PersistedTrackState, SemanticGraph, SemanticNode, TrackManager,
 };
 use stateright::{Checker, Model, Property};
 use std::collections::{BTreeMap, BTreeSet};
@@ -234,73 +234,73 @@ fn stateright_finality_controller_theorem_11() {
         .assert_properties();
 }
 
-/// Finite-state model checking `EnvironmentManager` multi-actor proposal, promotion,
+/// Finite-state model checking `TrackManager` multi-actor proposal, integration,
 /// auto-rebase approval invalidation, and excision workflows.
 #[derive(Debug, Clone)]
-struct EnvironmentWorkflowModel {
+struct TrackWorkflowModel {
     base_graph: SemanticGraph,
     patches: BTreeMap<String, CausalPatch>,
 }
 
 #[derive(Debug, Clone)]
-struct EnvModelState {
-    persisted: PersistedEnvState,
+struct TrackModelState {
+    persisted: PersistedTrackState,
     excised: BTreeSet<String>,
     stale_approval_detected: bool,
     unapproved_prod_bypass: bool,
-    dirty_proposal_promoted: bool,
+    dirty_proposal_integrated: bool,
     depth: u8,
 }
 
-impl EnvModelState {
+impl TrackModelState {
     fn canonical_key(&self) -> Vec<u8> {
         serde_json::to_vec(&(
-            &self.persisted.environments,
+            &self.persisted.tracks,
             &self.persisted.proposals,
             &self.excised,
             self.stale_approval_detected,
             self.unapproved_prod_bypass,
-            self.dirty_proposal_promoted,
+            self.dirty_proposal_integrated,
             self.depth,
         ))
         .unwrap_or_default()
     }
 }
 
-impl PartialEq for EnvModelState {
+impl PartialEq for TrackModelState {
     fn eq(&self, other: &Self) -> bool {
         self.canonical_key() == other.canonical_key()
     }
 }
 
-impl Eq for EnvModelState {}
+impl Eq for TrackModelState {}
 
-impl Hash for EnvModelState {
+impl Hash for TrackModelState {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.canonical_key().hash(state);
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum EnvAction {
+enum TrackAction {
     LandInDev(&'static str),
     LandInProdUncosigned(&'static str),
     LandInProdCosigned(&'static str),
     CreateProposal {
         slug: &'static str,
         patch_id: &'static str,
-        base_env: &'static str,
+        base_track: &'static str,
     },
     ApproveProposal {
         slug: &'static str,
         approver: &'static str,
     },
-    PromoteProposalToProd(&'static str),
-    PromoteDevToProd,
+    IntegrateProposalToProd(&'static str),
+    IntegrateDevToProd,
     ExcisePatch(&'static str),
 }
 
-impl EnvironmentWorkflowModel {
+impl TrackWorkflowModel {
     fn new() -> Self {
         let base_graph = SemanticGraph::new([
             make_fn("n1", "m", "f1", "export function @{self}() { return 1; }"),
@@ -361,28 +361,28 @@ impl EnvironmentWorkflowModel {
         }
     }
 
-    fn hydrate(&self, state: &EnvModelState) -> EnvironmentManager {
-        let mut mgr = EnvironmentManager::new(self.base_graph.clone());
+    fn hydrate(&self, state: &TrackModelState) -> TrackManager {
+        let mut mgr = TrackManager::new(self.base_graph.clone());
         mgr.restore_persisted_state(state.persisted.clone());
         mgr
     }
 }
 
-impl Model for EnvironmentWorkflowModel {
-    type State = EnvModelState;
-    type Action = EnvAction;
+impl Model for TrackWorkflowModel {
+    type State = TrackModelState;
+    type Action = TrackAction;
 
     fn init_states(&self) -> Vec<Self::State> {
-        let mut mgr = EnvironmentManager::new(self.base_graph.clone());
+        let mut mgr = TrackManager::new(self.base_graph.clone());
         for p in self.patches.values() {
             mgr.record_patch(p.clone());
         }
-        vec![EnvModelState {
+        vec![TrackModelState {
             persisted: mgr.export_persisted_state(),
             excised: BTreeSet::new(),
             stale_approval_detected: false,
             unapproved_prod_bypass: false,
-            dirty_proposal_promoted: false,
+            dirty_proposal_integrated: false,
             depth: 0,
         }]
     }
@@ -391,26 +391,26 @@ impl Model for EnvironmentWorkflowModel {
         if state.depth >= 4 {
             return;
         }
-        actions.push(EnvAction::LandInDev("p_alice"));
-        actions.push(EnvAction::LandInProdUncosigned("p_alice"));
-        actions.push(EnvAction::LandInProdCosigned("p_bob_n2"));
-        actions.push(EnvAction::LandInProdCosigned("p_bob_conflict_n1"));
-        actions.push(EnvAction::CreateProposal {
+        actions.push(TrackAction::LandInDev("p_alice"));
+        actions.push(TrackAction::LandInProdUncosigned("p_alice"));
+        actions.push(TrackAction::LandInProdCosigned("p_bob_n2"));
+        actions.push(TrackAction::LandInProdCosigned("p_bob_conflict_n1"));
+        actions.push(TrackAction::CreateProposal {
             slug: "prop1",
             patch_id: "p_alice",
-            base_env: "prod",
+            base_track: "prod",
         });
-        actions.push(EnvAction::ApproveProposal {
+        actions.push(TrackAction::ApproveProposal {
             slug: "prop1",
             approver: "alice",
         });
-        actions.push(EnvAction::ApproveProposal {
+        actions.push(TrackAction::ApproveProposal {
             slug: "prop1",
             approver: "carol",
         });
-        actions.push(EnvAction::PromoteProposalToProd("prop1"));
-        actions.push(EnvAction::PromoteDevToProd);
-        actions.push(EnvAction::ExcisePatch("p_alice"));
+        actions.push(TrackAction::IntegrateProposalToProd("prop1"));
+        actions.push(TrackAction::IntegrateDevToProd);
+        actions.push(TrackAction::ExcisePatch("p_alice"));
     }
 
     fn next_state(&self, last_state: &Self::State, action: Self::Action) -> Option<Self::State> {
@@ -425,57 +425,57 @@ impl Model for EnvironmentWorkflowModel {
             .collect();
 
         match action {
-            EnvAction::LandInDev(pid) => {
+            TrackAction::LandInDev(pid) => {
                 if next.excised.contains(pid) {
                     return None;
                 }
                 let p = self.patches.get(pid)?.clone();
-                if mgr.land_in_env("dev", p).is_err() {
+                if mgr.land_in_track("dev", p).is_err() {
                     return None;
                 }
             }
-            EnvAction::LandInProdUncosigned(pid) => {
+            TrackAction::LandInProdUncosigned(pid) => {
                 if next.excised.contains(pid) {
                     return None;
                 }
                 let mut p = self.patches.get(pid)?.clone();
                 p.co_signed = false;
-                if mgr.land_in_env("prod", p).is_ok() {
+                if mgr.land_in_track("prod", p).is_ok() {
                     next.unapproved_prod_bypass = true;
                 } else {
                     return None;
                 }
             }
-            EnvAction::LandInProdCosigned(pid) => {
+            TrackAction::LandInProdCosigned(pid) => {
                 if next.excised.contains(pid) {
                     return None;
                 }
                 let p = self.patches.get(pid)?.clone();
-                if mgr.land_in_env("prod", p).is_err() {
+                if mgr.land_in_track("prod", p).is_err() {
                     return None;
                 }
             }
-            EnvAction::CreateProposal {
+            TrackAction::CreateProposal {
                 slug,
                 patch_id,
-                base_env,
+                base_track,
             } => {
                 if next.excised.contains(patch_id) {
                     return None;
                 }
                 if mgr
-                    .create_proposal(slug, "alice", base_env, vec![patch_id.to_string()])
+                    .create_proposal(slug, "alice", base_track, vec![patch_id.to_string()])
                     .is_err()
                 {
                     return None;
                 }
             }
-            EnvAction::ApproveProposal { slug, approver } => {
+            TrackAction::ApproveProposal { slug, approver } => {
                 if mgr.approve_proposal(slug, approver).is_err() {
                     return None;
                 }
             }
-            EnvAction::PromoteProposalToProd(slug) => {
+            TrackAction::IntegrateProposalToProd(slug) => {
                 let was_dirty = mgr
                     .proposals
                     .get(slug)
@@ -484,9 +484,9 @@ impl Model for EnvironmentWorkflowModel {
                     .proposals
                     .get(slug)
                     .is_some_and(|prop| prop.has_approval_for("prod"));
-                if mgr.promote_proposal(slug, "prod", "carol").is_ok() {
+                if mgr.integrate_proposal(slug, "prod", "carol").is_ok() {
                     if was_dirty {
-                        next.dirty_proposal_promoted = true;
+                        next.dirty_proposal_integrated = true;
                     }
                     if !had_approval {
                         next.unapproved_prod_bypass = true;
@@ -495,14 +495,14 @@ impl Model for EnvironmentWorkflowModel {
                     return None;
                 }
             }
-            EnvAction::PromoteDevToProd => {
-                if mgr.promote_env("dev", "prod").is_ok() {
+            TrackAction::IntegrateDevToProd => {
+                if mgr.integrate_track("dev", "prod").is_ok() {
                     next.unapproved_prod_bypass = true;
                 } else {
                     return None;
                 }
             }
-            EnvAction::ExcisePatch(pid) => {
+            TrackAction::ExcisePatch(pid) => {
                 let mut set = BTreeSet::new();
                 set.insert(pid.to_string());
                 mgr.excise_patches(&set);
@@ -529,8 +529,8 @@ impl Model for EnvironmentWorkflowModel {
             Property::<Self>::always("no unapproved prod bypass", |_, s| {
                 !s.unapproved_prod_bypass
             }),
-            Property::<Self>::always("dirty proposals are never promoted", |_, s| {
-                !s.dirty_proposal_promoted
+            Property::<Self>::always("dirty proposals are never integrated", |_, s| {
+                !s.dirty_proposal_integrated
             }),
             Property::<Self>::always("rebasing a proposal always clears stale approvals", |_, s| {
                 !s.stale_approval_detected
@@ -548,26 +548,26 @@ impl Model for EnvironmentWorkflowModel {
                     .values()
                     .all(|prop| prop.clean == (prop.conflict_count == 0))
             }),
-            Property::<Self>::always("excised patches never remain in envs or proposals", |_, s| {
-                let env_clean = s.persisted.environments.values().all(|env| {
-                    env.patch_ids.iter().all(|pid| !s.excised.contains(pid))
+            Property::<Self>::always("excised patches never remain in tracks or proposals", |_, s| {
+                let track_clean = s.persisted.tracks.values().all(|track| {
+                    track.patch_ids.iter().all(|pid| !s.excised.contains(pid))
                 });
                 let prop_clean = s.persisted.proposals.values().all(|prop| {
                     prop.patch_ids.iter().all(|pid| !s.excised.contains(pid))
                 });
-                env_clean && prop_clean
+                track_clean && prop_clean
             }),
-            Property::<Self>::always("all environments remain cleanly materializable", |m, s| {
+            Property::<Self>::always("all tracks remain cleanly materializable", |m, s| {
                 let mgr = m.hydrate(s);
-                mgr.environments
+                mgr.tracks
                     .values()
-                    .all(|env| mgr.materialize_graph(&env.patch_ids).is_ok())
+                    .all(|track| mgr.materialize_graph(&track.patch_ids).is_ok())
             }),
-            Property::<Self>::sometimes("can create, approve, and promote proposal to prod", |_, s| {
+            Property::<Self>::sometimes("can create, approve, and integrate proposal to prod", |_, s| {
                 s.persisted
-                    .environments
+                    .tracks
                     .get("prod")
-                    .is_some_and(|env| env.patch_ids.contains(&"p_alice".to_string()))
+                    .is_some_and(|track| track.patch_ids.contains(&"p_alice".to_string()))
             }),
             Property::<Self>::sometimes("auto-rebase invalidates approval when prod moves", |_, s| {
                 s.persisted
@@ -580,8 +580,8 @@ impl Model for EnvironmentWorkflowModel {
 }
 
 #[test]
-fn stateright_environment_manager_invariants() {
-    EnvironmentWorkflowModel::new()
+fn stateright_track_manager_invariants() {
+    TrackWorkflowModel::new()
         .checker()
         .spawn_bfs()
         .join()

@@ -173,7 +173,7 @@ fn daemon_threads_authorized_network_effect_and_cert_attenuation_into_sandbox_po
     let worker = ActorKeyPair::generate("cert-worker").unwrap();
     let scope = CertScope {
         allowed_modules: vec!["*".to_string()],
-        allowed_envs: vec!["dev".to_string()],
+        allowed_tracks: vec!["dev".to_string()],
         allow_network_effects: false,
         ..CertScope::default()
     };

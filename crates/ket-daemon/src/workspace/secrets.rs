@@ -1488,14 +1488,78 @@ impl KetWorkspaceServer {
         }
     }
 
-    /// Decrypt all authorized secrets for `env_name` strictly in memory with ZERO disk writes.
+    /// Optionally initialize a track's configured `secretScope` in `.ket/keyring.json`.
+    ///
+    /// When `explicit_init` is `false`, only initializes if a local signing key and registered
+    /// encryption key are already present; when `explicit_init` is `true`, creates or loads
+    /// the local encryption key and fails closed if the signing key is unavailable.
+    pub(super) fn maybe_init_track_secret_scope(
+        &mut self,
+        scope_id: &str,
+        actor_id: &str,
+        explicit_init: bool,
+    ) -> Result<bool, String> {
+        validate_scope_id(scope_id)?;
+        let existing_manifest = self.load_verified_keyring()?;
+        if existing_manifest
+            .as_ref()
+            .is_some_and(|m| m.scopes.contains_key(scope_id))
+        {
+            return Ok(false);
+        }
+        let Ok(signer_kp) = self.local_signer() else {
+            if explicit_init {
+                return Err(format!(
+                    "Cannot initialize secretScope '{scope_id}': local signing key for '{actor_id}' is unavailable"
+                ));
+            }
+            return Ok(false);
+        };
+        if signer_kp.actor_id != actor_id {
+            if explicit_init {
+                return Err(format!(
+                    "Cannot initialize secretScope '{scope_id}': local signing key belongs to '{}', not '{actor_id}'",
+                    signer_kp.actor_id
+                ));
+            }
+            return Ok(false);
+        }
+        let now = unix_now_secs();
+        let workspace_id = self.workspace_id();
+        let mut manifest =
+            existing_manifest.unwrap_or_else(|| KeyringManifest::new(workspace_id, now));
+        if !manifest.encryption_keys.contains_key(actor_id) {
+            if !explicit_init {
+                return Ok(false);
+            }
+            let (_, enc_kp) = self.ensure_local_encryption_key(&signer_kp)?;
+            manifest.register_encryption_key(&enc_kp.public_only(), &signer_kp.public_only())?;
+        }
+        let _ = manifest.create_or_rotate_scope(
+            scope_id,
+            std::slice::from_ref(&signer_kp.actor_id),
+            vec![],
+            &signer_kp.actor_id,
+            now,
+            &self.keys,
+        )?;
+        self.save_signed_keyring(&mut manifest, &signer_kp)?;
+        if let Some(pol) = self.policies.get_mut(actor_id) {
+            if !pol.allows_secret_scope(scope_id) {
+                pol.allowed_secret_scopes.push(scope_id.to_string());
+            }
+        }
+        Ok(true)
+    }
+
+    /// Decrypt all authorized secrets for `track_name` strictly in memory with ZERO disk writes.
     ///
     /// Fails closed if the keyring manifest is missing/unverified, the caller is unauthorized
-    /// for a secret's scope/epoch, a required secret is missing for `env_name`, or any AAD/tag/
+    /// for a secret's scope/epoch, a required secret is missing for `track_name`, or any AAD/tag/
     /// signature verification check fails.
-    pub fn decrypt_env_secrets_in_memory(
+    pub fn decrypt_track_secrets_in_memory(
         &self,
-        env_name: &str,
+        track_name: &str,
         enc_kp: &ActorEncryptionKeyPair,
     ) -> Result<BTreeMap<String, String>, String> {
         let caller_signer = self.keys.get(&enc_kp.actor_id).ok_or_else(|| {
@@ -1508,6 +1572,12 @@ impl KetWorkspaceServer {
             return Err(format!("Actor '{}' is revoked", enc_kp.actor_id));
         }
         enc_kp.verify_binding(caller_signer)?;
+
+        let track_state = self.tracks.tracks.get(track_name);
+        let track_secret_scope_disabled =
+            track_state.is_some_and(|t| t.secret_scope.is_disabled());
+        let track_configured_scope =
+            track_state.and_then(ket_core::TrackState::resolved_secret_scope);
 
         let manifest = self.load_verified_keyring()?;
         let workspace_id = self.workspace_id();
@@ -1528,7 +1598,18 @@ impl KetWorkspaceServer {
                 .secret_metadata
                 .as_ref()
                 .ok_or_else(|| format!("Secret node '{}' missing secretMetadata", node.id))?;
-            if let Some(envelope) = meta.encrypted_values.get(env_name) {
+            let matched_envelope = if track_secret_scope_disabled {
+                None
+            } else {
+                meta.encrypted_values.get(track_name).or_else(|| {
+                    track_configured_scope.as_deref().and_then(|scope| {
+                        meta.encrypted_values
+                            .values()
+                            .find(|env| env.scope_id == scope)
+                    })
+                })
+            };
+            if let Some(envelope) = matched_envelope {
                 if let Some(actor_pol) = self.effective_actor_policy(&enc_kp.actor_id) {
                     if !actor_pol.allows_secret_scope(&envelope.scope_id) {
                         return Err(format!(
@@ -1539,7 +1620,7 @@ impl KetWorkspaceServer {
                 }
                 let m = manifest.as_ref().ok_or_else(|| {
                     format!(
-                        "Missing signed .ket/keyring.json required to decrypt '{}' ({env_name})",
+                        "Missing signed .ket/keyring.json required to decrypt '{}' ({track_name})",
                         meta.key_name
                     )
                 })?;
@@ -1560,7 +1641,7 @@ impl KetWorkspaceServer {
                 };
                 let author_pk = self.keys.get(&envelope.author).ok_or_else(|| {
                     format!(
-                        "Secret '{}' env '{env_name}' signed by unknown actor '{}'",
+                        "Secret '{}' track '{track_name}' signed by unknown actor '{}'",
                         meta.key_name, envelope.author
                     )
                 })?;
@@ -1586,16 +1667,23 @@ impl KetWorkspaceServer {
             } else if meta.value_kind != SecretValueKind::Secret {
                 if let Some(ref def) = meta.default_value {
                     decrypted.insert(meta.key_name.clone(), def.clone());
-                } else if meta.required_envs.iter().any(|e| e == env_name) {
+                } else if !track_secret_scope_disabled
+                    && meta.required_envs.iter().any(|e| e == track_name)
+                {
                     return Err(format!(
-                        "Required key '{}' has no value or default configured for environment '{env_name}'",
+                        "Required key '{}' has no value or default configured for track '{track_name}'",
                         meta.key_name
                     ));
                 }
-            } else if meta.required_envs.iter().any(|e| e == env_name) {
+            } else if !track_secret_scope_disabled
+                && meta.required_envs.iter().any(|e| e == track_name)
+            {
+                let expected_scope = track_configured_scope
+                    .as_deref()
+                    .unwrap_or(&meta.scope_id);
                 return Err(format!(
-                    "Required secret '{}' (scope '{}') has no encrypted value for environment '{env_name}'",
-                    meta.key_name, meta.scope_id
+                    "Required secret '{}' (scope '{expected_scope}') has no encrypted value for track '{track_name}'",
+                    meta.key_name
                 ));
             }
         }

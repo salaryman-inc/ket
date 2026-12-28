@@ -811,7 +811,7 @@ pub(crate) fn run_local_gc_locked(
     let empty_excised = BTreeSet::new();
     let excised_ids = state
         .as_ref()
-        .map_or(&empty_excised, |s| &s.env.excised_patch_ids);
+        .map_or(&empty_excised, |s| &s.track.excised_patch_ids);
 
     let (pinned_frontiers, pinned_roots) = load_pinned_release_frontiers(store_root)?;
 
@@ -895,17 +895,17 @@ pub(crate) fn run_local_gc_locked(
     }
 
     if let Some(ref st) = state {
-        for proposal in st.env.proposals.values() {
+        for proposal in st.track.proposals.values() {
             for pid in &proposal.patch_ids {
-                if let Some(patch) = st.env.patch_catalog.get(pid) {
+                if let Some(patch) = st.track.patch_catalog.get(pid) {
                     collect_patch_refs(chunk_store, patch, &mut live);
                 }
             }
         }
-        for env_state in st.env.environments.values() {
-            for pid in &env_state.patch_ids {
+        for track_state in st.track.tracks.values() {
+            for pid in &track_state.patch_ids {
                 if !excised_ids.contains(pid) {
-                    if let Some(patch) = st.env.patch_catalog.get(pid) {
+                    if let Some(patch) = st.track.patch_catalog.get(pid) {
                         collect_patch_refs(chunk_store, patch, &mut live);
                     }
                 }
@@ -935,7 +935,7 @@ pub(crate) fn run_local_gc_locked(
             &mut live
         };
         for pid in &rp.patch_ids {
-            if let Some(patch) = state.as_ref().and_then(|s| s.env.patch_catalog.get(pid)) {
+            if let Some(patch) = state.as_ref().and_then(|s| s.track.patch_catalog.get(pid)) {
                 collect_patch_refs(chunk_store, patch, target);
             }
         }

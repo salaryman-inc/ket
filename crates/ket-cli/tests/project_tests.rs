@@ -399,7 +399,7 @@ assert price() == 1";
     let ws = open(root);
     assert_eq!(before, fs::read(root.join(".ket/log.jsonl")).unwrap());
     assert!(ws.log.verify_integrity(Some(&ws.keys)).ok);
-    assert_eq!(ws.envs.environments["dev"].patch_ids, ["p_2_alice"]);
+    assert_eq!(ws.tracks.tracks["dev"].patch_ids, ["p_2_alice"]);
     assert!(ws.repo.graph.find_by_name("price")[0]
         .body
         .contains("return 1"));

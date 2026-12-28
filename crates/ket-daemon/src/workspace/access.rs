@@ -137,8 +137,8 @@ fn resolve_cert_policy_from_maps(
         policy.can_approve_effects &= scope.can_approve_effects;
         policy.can_approve_protected_witnesses &= scope.can_approve_protected_witnesses;
         policy.can_approve_proposals &= scope.can_approve_proposals;
-        policy.can_approve_envs =
-            intersect_patterns(&policy.can_approve_envs, &scope.can_approve_envs);
+        policy.can_approve_tracks =
+            intersect_patterns(&policy.can_approve_tracks, &scope.can_approve_tracks);
         policy.can_issue_certs &= scope.can_issue_certs;
         policy.can_land_lens &= scope.can_land_lens;
         policy.can_sync_remote &= scope.can_sync_remote;
@@ -366,11 +366,11 @@ impl EffectivePolicy {
         &self,
         ws: &KetWorkspaceServer,
         patch: &CausalPatch,
-        env: &str,
+        track: &str,
     ) -> AuthDecision {
         if let Some(scope) = self.cert.as_ref().and_then(|c| c.scope.as_ref()) {
-            if !allows(&scope.allowed_envs, env) {
-                return deny("environment_out_of_scope");
+            if !allows(&scope.allowed_tracks, track) {
+                return deny("track_out_of_scope");
             }
             if scope.require_approval && !patch.co_signed {
                 return deny("approval_required");
@@ -511,7 +511,7 @@ impl KetWorkspaceServer {
                 ws.revoke_cert(cert_id);
             }
 
-            for proposal in ws.envs.proposals.values_mut() {
+            for proposal in ws.tracks.proposals.values_mut() {
                 proposal.remove_approvals_for(id);
             }
             let pending: Vec<_> = ws
@@ -852,8 +852,8 @@ impl KetWorkspaceServer {
             policy.can_approve_effects &= scope.can_approve_effects;
             policy.can_approve_protected_witnesses &= scope.can_approve_protected_witnesses;
             policy.can_approve_proposals &= scope.can_approve_proposals;
-            policy.can_approve_envs =
-                intersect_patterns(&policy.can_approve_envs, &scope.can_approve_envs);
+            policy.can_approve_tracks =
+                intersect_patterns(&policy.can_approve_tracks, &scope.can_approve_tracks);
             policy.can_issue_certs &= scope.can_issue_certs;
             policy.can_land_lens &= scope.can_land_lens;
             policy.can_sync_remote &= scope.can_sync_remote;
